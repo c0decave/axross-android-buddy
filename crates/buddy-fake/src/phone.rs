@@ -75,6 +75,8 @@ pub struct Phone {
     pub commands: Vec<String>,
     pub installed: Vec<Vec<u8>>,
     pub abstract_sockets: BTreeSet<String>,
+    /// The axross companion, installed (revision 3).
+    pub companion: Option<crate::FakeCompanion>,
 }
 
 impl Default for Phone {
@@ -169,7 +171,36 @@ impl Phone {
             commands: Vec::new(),
             installed: Vec::new(),
             abstract_sockets: BTreeSet::new(),
+            companion: None,
         }
+    }
+
+    /// The companion installed (its APK, its package), not running yet.
+    pub fn with_companion(mut self, c: crate::FakeCompanion) -> Phone {
+        self.files.insert(
+            crate::companion::APK_PATH.to_vec(),
+            Node::file(crate::companion::APK),
+        );
+        let dir =
+            &crate::companion::APK_PATH[..crate::companion::APK_PATH.len() - "/base.apk".len()];
+        self.files.insert(dir.to_vec(), Node::dir());
+        self.files.insert(b"/data/app/~~c==".to_vec(), Node::dir());
+        self.files
+            .entry(b"/data/app".to_vec())
+            .or_insert_with(Node::dir);
+        self.files
+            .entry(b"/data".to_vec())
+            .or_insert_with(Node::dir);
+        self.packages.push(FakePackage {
+            name: crate::companion::PACKAGE.into(),
+            path: String::from_utf8_lossy(crate::companion::APK_PATH).into_owned(),
+            version_code: 200,
+            uid: 10200,
+            system: false,
+            disabled: false,
+        });
+        self.companion = Some(c);
+        self
     }
 
     /// The node a path leads to, symlinks followed (one level is enough).

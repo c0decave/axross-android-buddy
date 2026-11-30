@@ -9,7 +9,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-fake"]
+members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-fake"]
 
 [workspace.package]
 edition = "2024"

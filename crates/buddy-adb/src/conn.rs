@@ -54,6 +54,25 @@ impl Conn {
         })
     }
 
+    /// A second handle on the same connection (one thread reads, another
+    /// writes), with its own limits.
+    pub fn try_clone(&self, ctl: Ctl) -> Result<Conn> {
+        let stream = self
+            .stream
+            .try_clone()
+            .map_err(|e| AdbError::Io(e.to_string()))?;
+        Ok(Conn {
+            stream,
+            ctl,
+            last: Instant::now(),
+        })
+    }
+
+    /// Closes both directions (the other handle's reads end).
+    pub fn shutdown(&self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+
     pub fn ctl(&self) -> &Ctl {
         &self.ctl
     }

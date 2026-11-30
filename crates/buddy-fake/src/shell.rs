@@ -338,7 +338,40 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         "cmd" if args.first().map(|a| a.as_slice()) == Some(b"package") => {
             pm(slot, &args[1..], sink)
         }
-        "am" => Ok(0),
+        "am" => {
+            let comp = args
+                .iter()
+                .position(|a| a == b"-n")
+                .and_then(|i| args.get(i + 1))
+                .map(|a| s(a));
+            let token = args
+                .windows(3)
+                .find(|w| w[0] == b"--es" && w[1] == b"token")
+                .map(|w| s(&w[2]));
+            if let Some(c) = comp {
+                crate::companion::am(slot, &c, token.as_deref());
+            }
+            Ok(0)
+        }
+        "sha256sum" => {
+            let mut status = 0;
+            for a in operands(args) {
+                let data = match ph.lock().unwrap().resolve(&a) {
+                    Some((_, Node::File { data, .. })) => Some(data.clone()),
+                    _ => None,
+                };
+                match data {
+                    Some(d) => sink.out(
+                        format!("{}  {}\n", crate::companion::sha256_hex(&d), s(&a)).as_bytes(),
+                    )?,
+                    None => {
+                        sink.err(b"sha256sum: no such file\n")?;
+                        status = 1;
+                    }
+                }
+            }
+            Ok(status)
+        }
         "mkdir" => {
             let mut p = ph.lock().unwrap();
             for d in operands(args) {

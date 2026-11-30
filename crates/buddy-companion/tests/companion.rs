@@ -1,0 +1,344 @@
+//! buddy-companion against the fake companion (revision 3).
+
+use std::time::{Duration, Instant};
+
+use buddy_adb::{Adb, Ctl, Server, Transport};
+use buddy_companion::remote::{self, StreamParams};
+use buddy_companion::setup::{self, SetupError, Trust};
+use buddy_companion::{Error, MediaType, Session, Token};
+use buddy_device::Device;
+use buddy_fake::{Consent, FakeCompanion, FakeServer, Phone};
+
+fn phone(f: &FakeServer, c: FakeCompanion) -> (Device, u64) {
+    let id = f.add_phone("C1", Phone::default().with_companion(c));
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    let t = Transport {
+        serial: "C1".into(),
+        transport_id: Some(id),
+    };
+    (
+        Device::open(&adb, &t, &Ctl::timeout(Duration::from_secs(5))).unwrap(),
+        id,
+    )
+}
+
+const DEV: Trust = Trust {
+    allow_unpinned: true,
+    allow_debug: false,
+};
+
+fn connected(f: &FakeServer, c: FakeCompanion) -> (Device, u64, setup::Installed, Token, Session) {
+    let (d, id) = phone(f, c);
+    let inst = setup::find(&d, DEV).unwrap();
+    let token = Token::generate();
+    setup::start(&d, &inst, &token).unwrap();
+    let s = setup::connect(&d, &inst, &token, "test", Duration::from_secs(5)).unwrap();
+    (d, id, inst, token, s)
+}
+
+#[test]
+fn an_unknown_build_is_refused_unless_allowed() {
+    let f = FakeServer::start();
+    let (d, _) = phone(&f, FakeCompanion::new());
+    match setup::find(&d, Trust::default()) {
+        Err(SetupError::NotTrusted { sha256 }) => assert_eq!(sha256.len(), 64),
+        r => panic!("{r:?}"),
+    }
+    let i = setup::find(&d, DEV).unwrap();
+    assert_eq!(i.release, None);
+    assert_eq!(i.package, setup::PACKAGE);
+    let bare = Phone::default();
+    let id = f.add_phone("C2", bare);
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    let d2 = Device::open(
+        &adb,
+        &Transport {
+            serial: "C2".into(),
+            transport_id: Some(id),
+        },
+        &Ctl::timeout(Duration::from_secs(5)),
+    )
+    .unwrap();
+    assert_eq!(setup::find(&d2, DEV), Err(SetupError::NotInstalled));
+}
+
+#[test]
+fn handshake_and_hello() {
+    let f = FakeServer::start();
+    let (_d, id, _i, token, s) = connected(&f, FakeCompanion::new());
+    assert_eq!(s.hello.revision, 3);
+    assert!(s.hello.has("screen.jpeg") && s.hello.has("input") && s.hello.has("clipboard.set"));
+    assert!(s.hello.optins.screen && s.hello.optins.control && s.hello.optins.clipboard);
+    assert!(s.hello.accessibility);
+    assert_eq!(s.hello.display.unwrap().width, 1080);
+    assert_eq!(
+        s.call("ping", serde_json::json!({}), Duration::from_secs(5))
+            .unwrap()["time"],
+        1
+    );
+    // the token went by the shell only; the session never sent it
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert!(
+        p.commands
+            .iter()
+            .any(|c| c.contains("start-foreground-service") && c.contains(token.hex()))
+    );
+    assert!(
+        p.companion
+            .as_ref()
+            .unwrap()
+            .tokens
+            .contains(&token.hex().to_owned())
+    );
+}
+
+#[test]
+fn an_impostor_is_refused_before_anything_is_sent() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        impostor: true,
+        ..FakeCompanion::new()
+    };
+    let (d, id) = phone(&f, c);
+    let inst = setup::find(&d, DEV).unwrap();
+    let token = Token::generate();
+    setup::start(&d, &inst, &token).unwrap();
+    let r = setup::connect(&d, &inst, &token, "test", Duration::from_secs(5));
+    assert!(
+        matches!(r, Err(SetupError::Companion(Error::Impostor))),
+        "{r:?}"
+    );
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .inputs
+            .is_empty()
+    );
+}
+
+#[test]
+fn an_unknown_token_is_given_again_once() {
+    let f = FakeServer::start();
+    let (d, id) = phone(&f, FakeCompanion::new());
+    let inst = setup::find(&d, DEV).unwrap();
+    // the service runs (another token), this one was never given
+    setup::start(&d, &inst, &Token::generate()).unwrap();
+    let token = Token::generate();
+    let s = setup::connect(&d, &inst, &token, "test", Duration::from_secs(5)).unwrap();
+    assert!(s.is_open());
+    assert_eq!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .tokens
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn not_listening_yet_is_retried_within_the_wait() {
+    let f = FakeServer::start();
+    let (d, _) = phone(&f, FakeCompanion::new());
+    let inst = setup::find(&d, DEV).unwrap();
+    let token = Token::generate();
+    let t = Instant::now();
+    let r = setup::connect(&d, &inst, &token, "test", Duration::from_millis(600));
+    assert!(r.is_err());
+    assert!(t.elapsed() < Duration::from_secs(3));
+}
+
+fn wait_event(s: &Session, name: &str) -> serde_json::Value {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let ev = s.events().recv_deadline(until).expect(name);
+        if ev.name == name {
+            return ev.data;
+        }
+    }
+}
+
+#[test]
+fn the_screen_stream_with_consent() {
+    let f = FakeServer::start();
+    let (d, _id, inst, token, control) = connected(&f, FakeCompanion::new());
+    let screen = setup::connect(&d, &inst, &token, "test", Duration::from_secs(5)).unwrap();
+    assert!(!remote::screen_prepare(&control).unwrap());
+    // without a consent: refused
+    let e = remote::screen_start(&screen, StreamParams::default()).unwrap_err();
+    assert_eq!(e.code(), Some("consent_required"));
+    setup::ask_screen_consent(&d, &inst).unwrap();
+    assert_eq!(wait_event(&control, "screen.state")["state"], "ready");
+    let sid = remote::screen_start(&screen, StreamParams::default()).unwrap();
+    let fmt = wait_event(&screen, "screen.format");
+    assert_eq!(fmt["codec"], "jpeg");
+    let m = screen.media().recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(m.stream, sid);
+    assert_eq!(m.kind, MediaType::Jpeg);
+    assert!(m.key);
+    let pic = buddy_media::JpegDecoder.decode_frame(&m.data).unwrap();
+    assert_eq!((pic.width, pic.height), (90, 160));
+    // a second start while it runs: busy
+    assert_eq!(
+        remote::screen_start(&screen, StreamParams::default())
+            .unwrap_err()
+            .code(),
+        Some("busy")
+    );
+    remote::screen_stop(&control).unwrap();
+    // the consent was used: a new stream needs a new one
+    assert!(!remote::screen_prepare(&control).unwrap());
+}
+
+#[test]
+fn a_slow_consumer_keeps_the_newest_frames() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        consent_ready: true,
+        fps: 60,
+        ..FakeCompanion::new()
+    };
+    let (d, _id, inst, token, _control) = connected(&f, c);
+    let screen = setup::connect(&d, &inst, &token, "test", Duration::from_secs(5)).unwrap();
+    remote::screen_start(
+        &screen,
+        StreamParams {
+            max_fps: 60,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // nobody takes the pictures for a second
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(screen.media().len() <= buddy_companion::session::MEDIA_QUEUE);
+    let (_, dropped) = screen.dropped();
+    assert!(dropped > 10, "dropped {dropped}");
+    // what is left is the newest: the first pictures were pushed out
+    let mut first = None;
+    let mut last = 0;
+    while let Ok(m) = screen.media().try_recv() {
+        assert!(m.pts_us >= last);
+        first.get_or_insert(m.pts_us);
+        last = m.pts_us;
+    }
+    let first = first.expect("pictures kept");
+    assert!(
+        first > 10 * 1_000_000 / 60,
+        "the oldest kept is from {first} us"
+    );
+    // and requests still go through while pictures flood in
+    assert!(
+        screen
+            .call("ping", serde_json::json!({}), Duration::from_secs(5))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_dying_companion_ends_the_session() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        consent_ready: true,
+        close_after_frames: Some(5),
+        ..FakeCompanion::new()
+    };
+    let (d, _id, inst, token, _control) = connected(&f, c);
+    let screen = setup::connect(&d, &inst, &token, "test", Duration::from_secs(5)).unwrap();
+    remote::screen_start(&screen, StreamParams::default()).unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while screen.is_open() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!screen.is_open());
+    let e = screen
+        .call("ping", serde_json::json!({}), Duration::from_secs(2))
+        .unwrap_err();
+    assert!(matches!(e, Error::Closed(_)), "{e:?}");
+}
+
+#[test]
+fn input_and_clipboard() {
+    let f = FakeServer::start();
+    let (_d, id, _inst, _token, s) = connected(&f, FakeCompanion::new());
+    remote::tap(&s, 10, 20).unwrap();
+    remote::long_press(&s, 5, 6, 800).unwrap();
+    remote::swipe(&s, &[(0, 0), (10, 10), (20, 400)], 300).unwrap();
+    remote::global(&s, "back").unwrap();
+    remote::text(&s, "héllo", true).unwrap();
+    remote::clipboard_set(&s, "copied").unwrap();
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    let c = p.companion.as_ref().unwrap();
+    let methods: Vec<&str> = c.inputs.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(
+        methods,
+        [
+            "input.tap",
+            "input.long_press",
+            "input.swipe",
+            "input.global",
+            "input.text",
+            "clipboard.set"
+        ]
+    );
+    assert_eq!(c.inputs[0].1["point"], serde_json::json!([10, 20]));
+    assert_eq!(c.inputs[2].1["points"].as_array().unwrap().len(), 3);
+    assert_eq!(c.inputs[4].1["mode"], "append");
+    assert_eq!(c.clipboard.as_deref(), Some("copied"));
+}
+
+#[test]
+fn switches_off_and_service_disabled_are_said() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        control: false,
+        clipboard_optin: false,
+        screen: false,
+        ..FakeCompanion::new()
+    };
+    let (_d, _id, _i, _t, s) = connected(&f, c);
+    assert_eq!(
+        remote::tap(&s, 1, 1).unwrap_err().code(),
+        Some("opt_in_required")
+    );
+    assert_eq!(
+        remote::clipboard_set(&s, "x").unwrap_err().code(),
+        Some("opt_in_required")
+    );
+    assert_eq!(
+        remote::screen_prepare(&s).unwrap_err().code(),
+        Some("opt_in_required")
+    );
+    let f2 = FakeServer::start();
+    let c = FakeCompanion {
+        accessibility: false,
+        ..FakeCompanion::new()
+    };
+    let (_d, _id, _i, _t, s) = connected(&f2, c);
+    assert_eq!(
+        remote::global(&s, "home").unwrap_err().code(),
+        Some("service_disabled")
+    );
+}
+
+#[test]
+fn consent_denied_is_an_event() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        consent: Consent::Deny,
+        ..FakeCompanion::new()
+    };
+    let (d, _id, inst, _t, s) = connected(&f, c);
+    setup::ask_screen_consent(&d, &inst).unwrap();
+    let ev = wait_event(&s, "screen.state");
+    assert_eq!(ev["state"], "denied");
+    assert_eq!(ev["reason"], "user");
+}

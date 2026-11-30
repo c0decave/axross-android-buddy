@@ -1,0 +1,19 @@
+[package]
+name = "buddy-companion"
+version = "0.0.1"
+description = "The axross companion's protocol 2 (revision 3) on the computer's side: frames, the mutual HMAC handshake, sessions, the screen stream and input"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+buddy-adb = { path = "../buddy-adb" }
+buddy-device = { path = "../buddy-device" }
+crossbeam-channel = "0.5.17"
+# (already in axross-amp's reviewed tree: HMAC-SHA256, SHA-256, the OS's randomness)
+ring = "0.17.14"
+serde_json = "1.0.154"
+
+[dev-dependencies]
+buddy-fake = { path = "../buddy-fake" }
+buddy-media = { path = "../buddy-media" }

@@ -1,0 +1,228 @@
+//! Finding the companion on the phone, checking it is a known release
+//! (its APK's SHA-256 pinned - never "signed with the right key", axross
+//! review M2:N-H1), starting it with a token (only the shell can), and
+//! connecting with retries.
+
+use std::time::{Duration, Instant};
+
+use buddy_adb::{AdbError, Ctl};
+use buddy_device::{Cmd, Device, SHORT};
+
+use crate::auth::Token;
+use crate::session::{Error, Session};
+
+pub const PACKAGE: &str = "io.github.c0decave.axross.companion";
+pub const DEBUG_PACKAGE: &str = "io.github.c0decave.axross.companion.debug";
+/// The classes keep the release's names in the debug build too.
+pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
+
+/// Released companion APKs (their SHA256SUMS), newest first. Revision 3
+/// (0.2.0) is not released yet: until it is, a phone with a development
+/// build needs [`Trust::allow_unpinned`].
+pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.1.3",
+        "e8c52d166c996033ddad355e4a9ff7f029a6a4a8fb3ac1cc862f614815177812",
+    ),
+    (
+        "0.1.2",
+        "4f71cf5d99f28029d3097103f6ad6494d2864764752518fee98999e09416c03d",
+    ),
+    (
+        "0.1.1",
+        "19469d969201beece1a0611c6bd9596fa9ac1eb631019d6de7b41c2f498fa582",
+    ),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trust {
+    /// Accept an APK whose digest is not a known release (development).
+    pub allow_unpinned: bool,
+    /// Accept the debug package.
+    pub allow_debug: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Installed {
+    pub package: String,
+    pub apk: Vec<u8>,
+    pub sha256: String,
+    /// The release it is, when the digest is pinned.
+    pub release: Option<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetupError {
+    NotInstalled,
+    /// An APK that is not a known release (its digest, for the user).
+    NotTrusted {
+        sha256: String,
+    },
+    Adb(AdbError),
+    Companion(Error),
+}
+
+impl std::fmt::Display for SetupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SetupError::NotInstalled => {
+                f.write_str("the axross companion is not installed on the phone")
+            }
+            SetupError::NotTrusted { sha256 } => write!(
+                f,
+                "the installed companion is not a known release (SHA-256 {}…); allow development builds to use it",
+                &sha256[..16.min(sha256.len())]
+            ),
+            SetupError::Adb(e) => write!(f, "{e}"),
+            SetupError::Companion(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<AdbError> for SetupError {
+    fn from(e: AdbError) -> Self {
+        SetupError::Adb(e)
+    }
+}
+
+impl From<Error> for SetupError {
+    fn from(e: Error) -> Self {
+        SetupError::Companion(e)
+    }
+}
+
+/// The installed companion, its digest checked against the pins.
+pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
+    let mut packages = vec![PACKAGE];
+    if trust.allow_debug {
+        packages.push(DEBUG_PACKAGE);
+    }
+    for package in packages {
+        let out = dev.run(
+            &Cmd::new("pm").lit("path").arg(package)?,
+            &Ctl::timeout(SHORT),
+        )?;
+        let Some(apk) = out
+            .stdout
+            .split(|&c| c == b'\n')
+            .filter_map(|l| l.strip_prefix(b"package:"))
+            .map(|p| p.strip_suffix(b"\r").unwrap_or(p))
+            .find(|p| p.starts_with(b"/") && p.ends_with(b"/base.apk"))
+        else {
+            continue;
+        };
+        let sums = dev.run_ok(
+            &Cmd::new("sha256sum").lit("--").path(apk)?,
+            &Ctl::timeout(Duration::from_secs(30)),
+        )?;
+        let sha256: String = sums
+            .stdout_text()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !crate::auth::is_hex(&sha256, 64) {
+            return Err(SetupError::Adb(AdbError::Protocol(
+                "sha256sum gave no digest".into(),
+            )));
+        }
+        let release = PINNED.iter().find(|(_, d)| *d == sha256).map(|(v, _)| *v);
+        if release.is_none() && !trust.allow_unpinned {
+            return Err(SetupError::NotTrusted { sha256 });
+        }
+        return Ok(Installed {
+            package: package.to_owned(),
+            apk: apk.to_vec(),
+            sha256,
+            release,
+        });
+    }
+    Err(SetupError::NotInstalled)
+}
+
+fn component(i: &Installed, class: &str) -> String {
+    format!("{}/{CLASS_PREFIX}.{class}", i.package)
+}
+
+/// Starts (or nudges) the service with `token`: the shell starts it (it is
+/// guarded by DUMP); where Android refuses, ShellStartActivity does.
+pub fn start(dev: &Device, i: &Installed, token: &Token) -> Result<(), SetupError> {
+    let out = dev.run(
+        &Cmd::new("am")
+            .lit("start-foreground-service")
+            .lit("-n")
+            .arg(&component(i, "CompanionService"))?
+            .lit("--es")
+            .lit("token")
+            .arg(token.hex())?,
+        &Ctl::timeout(SHORT),
+    )?;
+    let text = out.stdout_text() + &String::from_utf8_lossy(&out.stderr);
+    if out.status == 0 && !text.contains("Error") {
+        return Ok(());
+    }
+    dev.run_ok(
+        &Cmd::new("am")
+            .lit("start")
+            .lit("-n")
+            .arg(&component(i, "ShellStartActivity"))?
+            .lit("--es")
+            .lit("token")
+            .arg(token.hex())?,
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(())
+}
+
+/// Opens Android's screen-capture consent (the user answers on the phone).
+pub fn ask_screen_consent(dev: &Device, i: &Installed) -> Result<(), SetupError> {
+    dev.run_ok(
+        &Cmd::new("am")
+            .lit("start")
+            .lit("-n")
+            .arg(&component(i, "ScreenCaptureActivity"))?,
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(())
+}
+
+/// Opens Settings → Accessibility for the user (never changes it).
+pub fn open_accessibility_settings(dev: &Device) -> Result<(), SetupError> {
+    dev.run_ok(
+        &Cmd::new("am")
+            .lit("start")
+            .lit("-a")
+            .lit("android.settings.ACCESSIBILITY_SETTINGS"),
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(())
+}
+
+/// A session: the service started with the token, then connected - while
+/// it does not listen yet, again every 200 ms for `wait`; an unknown token
+/// is given once more.
+pub fn connect(
+    dev: &Device,
+    i: &Installed,
+    token: &Token,
+    client_version: &str,
+    wait: Duration,
+) -> Result<Session, SetupError> {
+    let until = Instant::now() + wait;
+    let mut gave_again = false;
+    loop {
+        match Session::open(&dev.adb, &dev.t, token, client_version) {
+            Ok(s) => return Ok(s),
+            Err(Error::UnknownToken) if !gave_again => {
+                gave_again = true;
+                start(dev, i, token)?;
+            }
+            Err(Error::Adb(AdbError::Fail(_))) | Err(Error::Closed(_))
+                if Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}

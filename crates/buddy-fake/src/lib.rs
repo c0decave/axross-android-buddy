@@ -13,10 +13,12 @@
 //! fakes: two phones with one serial, replugs (a new transport id), state
 //! changes.
 
+pub mod companion;
 mod phone;
 mod shell;
 mod sync;
 
+pub use companion::{Consent, FakeCompanion};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
 
 use std::collections::BTreeMap;
@@ -392,11 +394,17 @@ fn device_service(mut peer: Peer, slot: &Slot, service: &[u8]) -> io::Result<()>
         return Ok(());
     }
     if let Some(name) = s.strip_prefix("localabstract:") {
-        let listening = slot.phone.lock().unwrap().abstract_sockets.contains(name);
+        let (listening, companion) = {
+            let p = slot.phone.lock().unwrap();
+            (p.abstract_sockets.contains(name), p.companion.is_some())
+        };
         if !listening {
             return peer.fail("connection refused");
         }
         peer.okay()?;
+        if companion && name == "axross-companion" {
+            return companion::serve(&mut peer, slot);
+        }
         // an echo service: what comes is sent back
         let mut b = [0u8; 4096];
         loop {

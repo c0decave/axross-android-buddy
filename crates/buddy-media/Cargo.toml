@@ -1,0 +1,10 @@
+[package]
+name = "buddy-media"
+version = "0.0.1"
+description = "The screen stream's pictures: decoders behind one trait (JPEG now, H.264 later) and an MJPEG AVI writer for recordings"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }

@@ -1,0 +1,55 @@
+[package]
+name = "axross-android-buddy"
+version = "0.0.1"
+description = "Full control of Android phones from the desktop: files, apps, Logcat, shell, device info - and, with the axross companion, the screen, input and messages"
+license = "Apache-2.0"
+repository = "https://github.com/c0decave/axross-android-buddy"
+readme = "README.md"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-fake"]
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+
+[dependencies]
+buddy-adb = { path = "crates/buddy-adb" }
+buddy-device = { path = "crates/buddy-device" }
+crossbeam-channel = "0.5.17"
+dirs = "7.0.0"
+eframe = "0.37.0"
+egui = "0.37"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+regex-lite = "0.1.9"
+
+[dev-dependencies]
+buddy-fake = { path = "crates/buddy-fake" }
+
+[target.'cfg(unix)'.dev-dependencies]
+# (already in the lock through the window crates: the GUI tests measure a
+# frame's CPU time on its thread - a busy machine's scheduling is not the
+# program's - beside its wall-clock time)
+libc = "0.2.191"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# (line tables only: a test binary with full debug information is hundreds
+# of MB - amp's review 15; panics keep their files and lines)
+[profile.dev]
+debug = "line-tables-only"
+
+# (the dependencies optimised, as in axross-amp: egui's text layout at
+# opt-level 0/1 takes tens of ms a frame, which the GUI's time-budget tests
+# would measure instead of this program)
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+debug = "line-tables-only"

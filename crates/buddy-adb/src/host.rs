@@ -1,0 +1,281 @@
+//! The adb server: where it is (loopback only), the host services, and
+//! opening a service on one device.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+
+use crate::conn::Conn;
+use crate::ctl::Ctl;
+use crate::devices::{self, DeviceEntry, Transport};
+use crate::error::{AdbError, Result};
+
+pub const DEFAULT_PORT: u16 = 5037;
+
+/// The adb server's address. Only loopback: an `ADB_SERVER_SOCKET` or a
+/// setting that names another host is refused, never followed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Server {
+    pub addr: SocketAddr,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Server {
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_PORT),
+        }
+    }
+}
+
+impl Server {
+    pub fn new(addr: SocketAddr) -> Result<Server> {
+        if !addr.ip().is_loopback() {
+            return Err(AdbError::Refused(
+                "the ADB server must be on this computer (loopback)".into(),
+            ));
+        }
+        Ok(Server { addr })
+    }
+
+    /// As the adb tool finds it: `ADB_SERVER_SOCKET=tcp:[host:]port`, else
+    /// `ANDROID_ADB_SERVER_PORT`, else 5037 - loopback only.
+    pub fn from_env() -> Result<Server> {
+        if let Ok(spec) = std::env::var("ADB_SERVER_SOCKET")
+            && !spec.is_empty()
+        {
+            return Server::new(parse_socket_spec(&spec)?);
+        }
+        if let Ok(port) = std::env::var("ANDROID_ADB_SERVER_PORT")
+            && !port.is_empty()
+        {
+            let port: u16 = port
+                .parse()
+                .map_err(|_| AdbError::Refused("ANDROID_ADB_SERVER_PORT is not a port".into()))?;
+            return Server::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+        }
+        Ok(Server::default())
+    }
+}
+
+/// `tcp:5037`, `tcp:localhost:5037`, `tcp:127.0.0.1:5037`, `tcp:[::1]:5037`.
+pub fn parse_socket_spec(spec: &str) -> Result<SocketAddr> {
+    let bad = || AdbError::Refused("ADB_SERVER_SOCKET is not tcp:[host:]port".into());
+    let rest = spec.strip_prefix("tcp:").ok_or_else(bad)?;
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) => (h, p),
+        None => ("127.0.0.1", rest),
+    };
+    let port: u16 = port.parse().map_err(|_| bad())?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = if host.eq_ignore_ascii_case("localhost") {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        host.parse().map_err(|_| bad())?
+    };
+    Ok(SocketAddr::new(ip, port))
+}
+
+/// What a device's adbd can do (`host-transport-id:<id>:features`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Features {
+    pub list: Vec<String>,
+    pub shell_v2: bool,
+    pub stat_v2: bool,
+    pub ls_v2: bool,
+    pub cmd: bool,
+    pub abb_exec: bool,
+}
+
+impl Features {
+    pub fn parse(text: &[u8]) -> Features {
+        let text = String::from_utf8_lossy(text);
+        let list: Vec<String> = text
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && s.len() <= 64)
+            .take(256)
+            .map(str::to_owned)
+            .collect();
+        let has = |n: &str| list.iter().any(|f| f == n);
+        Features {
+            shell_v2: has("shell_v2"),
+            stat_v2: has("stat_v2"),
+            ls_v2: has("ls_v2"),
+            cmd: has("cmd"),
+            abb_exec: has("abb_exec"),
+            list,
+        }
+    }
+}
+
+/// Where a reboot goes: a fixed set, never text from elsewhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebootTarget {
+    System,
+    Bootloader,
+    Recovery,
+    Fastboot,
+    Sideload,
+}
+
+impl RebootTarget {
+    pub const ALL: [RebootTarget; 5] = [
+        RebootTarget::System,
+        RebootTarget::Bootloader,
+        RebootTarget::Recovery,
+        RebootTarget::Fastboot,
+        RebootTarget::Sideload,
+    ];
+
+    pub fn service(self) -> &'static str {
+        match self {
+            RebootTarget::System => "reboot:",
+            RebootTarget::Bootloader => "reboot:bootloader",
+            RebootTarget::Recovery => "reboot:recovery",
+            RebootTarget::Fastboot => "reboot:fastboot",
+            RebootTarget::Sideload => "reboot:sideload",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RebootTarget::System => "Restart",
+            RebootTarget::Bootloader => "Bootloader (fastboot)",
+            RebootTarget::Recovery => "Recovery",
+            RebootTarget::Fastboot => "fastbootd (userspace fastboot)",
+            RebootTarget::Sideload => "Sideload",
+        }
+    }
+}
+
+/// A client of one adb server.
+#[derive(Clone, Debug, Default)]
+pub struct Adb {
+    pub server: Server,
+}
+
+impl Adb {
+    pub fn new(server: Server) -> Adb {
+        Adb { server }
+    }
+
+    /// A host request answered with OKAY: the connection, ready for the rest.
+    pub fn host(&self, req: &str, ctl: &Ctl) -> Result<Conn> {
+        let mut c = Conn::connect(self.server.addr, ctl)?;
+        c.send_request(req.as_bytes())?;
+        c.read_status()?;
+        Ok(c)
+    }
+
+    /// The server's protocol version (`host:version`).
+    pub fn version(&self, ctl: &Ctl) -> Result<u32> {
+        let mut c = self.host("host:version", ctl)?;
+        let b = c.read_hex_block(16, "the version")?;
+        let s = std::str::from_utf8(&b).map_err(|_| AdbError::Protocol("version".into()))?;
+        u32::from_str_radix(s, 16).map_err(|_| AdbError::Protocol("version".into()))
+    }
+
+    /// The devices the server knows now.
+    pub fn devices(&self, ctl: &Ctl) -> Result<Vec<DeviceEntry>> {
+        let mut c = self.host("host:devices-l", ctl)?;
+        let b = c.read_hex_block(devices::MAX_LINES * devices::MAX_LINE, "the device list")?;
+        Ok(devices::parse_devices_l(&b).0)
+    }
+
+    /// Follows the device list: `on_list` is called with every new list and
+    /// returns false to stop. Ends with Ok when the server closes the stream
+    /// (it was stopped) or `on_list` said stop; with Cancelled on cancel.
+    pub fn track_devices(
+        &self,
+        ctl: &Ctl,
+        mut on_list: impl FnMut(Vec<DeviceEntry>) -> bool,
+    ) -> Result<()> {
+        let mut c = self.host("host:track-devices-l", ctl)?;
+        // (from here on only the cancel flag ends it: the list may not
+        // change for hours)
+        c.set_ctl(Ctl::until_cancelled().with_cancel(&ctl.cancel));
+        while let Some(b) =
+            c.read_hex_block_or_end(devices::MAX_LINES * devices::MAX_LINE, "the device list")?
+        {
+            if !on_list(devices::parse_devices_l(&b).0) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// A connection switched to `t`, the service opened on it.
+    pub fn open(&self, t: &Transport, service: &[u8], ctl: &Ctl) -> Result<Conn> {
+        devices::check_serial(&t.serial)?;
+        let mut c = Conn::connect(self.server.addr, ctl)?;
+        c.send_request(t.switch_request().as_bytes())?;
+        c.read_status().map_err(|e| match e {
+            AdbError::Fail(m) => AdbError::NotFound(format!("device: {m}")),
+            e => e,
+        })?;
+        c.send_request(service)?;
+        c.read_status()?;
+        Ok(c)
+    }
+
+    pub fn features(&self, t: &Transport, ctl: &Ctl) -> Result<Features> {
+        devices::check_serial(&t.serial)?;
+        let mut c = self.host(&format!("{}:features", t.host_prefix()), ctl)?;
+        let b = c.read_hex_block(64 * 1024, "the feature list")?;
+        Ok(Features::parse(&b))
+    }
+
+    /// Reboots `t` into `target`. The device drops the connection as it goes
+    /// down: that counts as done.
+    pub fn reboot(&self, t: &Transport, target: RebootTarget, ctl: &Ctl) -> Result<()> {
+        let mut c = self.open(t, target.service().as_bytes(), ctl)?;
+        c.set_ctl(Ctl::timeout(Duration::from_secs(5)).with_cancel(&ctl.cancel));
+        let _ = c.read_to_end(64 * 1024, "the reboot answer");
+        Ok(())
+    }
+
+    /// A stream to an abstract Unix socket on the device (the companion's),
+    /// through the server - no `adb forward`, no port on this computer.
+    pub fn local_abstract(&self, t: &Transport, name: &str, ctl: &Ctl) -> Result<Conn> {
+        if name.is_empty()
+            || name.len() > 100
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        {
+            return Err(AdbError::Refused("not a socket name".into()));
+        }
+        self.open(t, format!("localabstract:{name}").as_bytes(), ctl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn socket_specs() {
+        assert_eq!(parse_socket_spec("tcp:5038").unwrap().port(), 5038);
+        assert!(
+            parse_socket_spec("tcp:localhost:5038")
+                .unwrap()
+                .ip()
+                .is_loopback()
+        );
+        assert!(
+            parse_socket_spec("tcp:[::1]:5038")
+                .unwrap()
+                .ip()
+                .is_loopback()
+        );
+        let far = parse_socket_spec("tcp:10.0.0.1:5037").unwrap();
+        assert!(Server::new(far).is_err());
+        assert!(parse_socket_spec("local:/tmp/x").is_err());
+    }
+
+    #[test]
+    fn features() {
+        let f = Features::parse(b"shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,apex,abb_exec");
+        assert!(f.shell_v2 && f.stat_v2 && f.ls_v2 && f.cmd && f.abb_exec);
+        assert!(!Features::parse(b"").shell_v2);
+    }
+}

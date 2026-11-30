@@ -1,0 +1,176 @@
+//! The job runtime: work runs on threads, results come back as [`Event`]s
+//! over one bounded channel, with a repaint asked for each. A worker whose
+//! event finds the channel full waits - in slices, watching its cancel flag -
+//! so a flood of output slows the worker, never the GUI and never memory.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use buddy_adb::{Cancel, DeviceEntry};
+use buddy_device::Device;
+use buddy_device::files::{Progress, RemoteEntry, Report};
+use buddy_device::identity::Identity;
+use buddy_device::info::Info;
+use buddy_device::packages::Package;
+use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
+
+use crate::ops::LocalEntry;
+
+/// A device as the program keys it: the serial and the transport id. Two
+/// phones with one serial are two keys; a replug makes a new key.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DeviceKey {
+    pub serial: String,
+    pub transport_id: Option<u64>,
+}
+
+impl DeviceKey {
+    pub fn of(e: &DeviceEntry) -> DeviceKey {
+        DeviceKey {
+            serial: e.serial.clone(),
+            transport_id: e.transport_id,
+        }
+    }
+}
+
+/// The capacity of the event channel.
+pub const CAPACITY: usize = 1024;
+
+pub type Outcome = Result<String, String>;
+
+#[derive(Debug)]
+pub enum Event {
+    /// The adb server's device list.
+    Devices(Vec<DeviceEntry>),
+    /// The adb server does not answer (the text says why).
+    ServerDown(String),
+    Opened {
+        key: DeviceKey,
+        result: Result<(Device, Identity), String>,
+    },
+    LocalList {
+        key: DeviceKey,
+        path: PathBuf,
+        result: Result<Vec<LocalEntry>, String>,
+    },
+    RemoteList {
+        key: DeviceKey,
+        path: Vec<u8>,
+        result: Result<Vec<RemoteEntry>, String>,
+    },
+    Transfer {
+        key: DeviceKey,
+        id: u64,
+        progress: Progress,
+    },
+    TransferDone {
+        key: DeviceKey,
+        id: u64,
+        result: Result<Report, String>,
+    },
+    Packages {
+        key: DeviceKey,
+        result: Result<Vec<Package>, String>,
+    },
+    /// An action of a pane ended (uninstall, rename, ...).
+    Done {
+        key: DeviceKey,
+        pane: Pane,
+        what: String,
+        result: Outcome,
+    },
+    LogEnded {
+        key: DeviceKey,
+        error: Option<String>,
+    },
+    LogFiltered {
+        key: DeviceKey,
+        generation: u64,
+        upto: u64,
+        seqs: Vec<u64>,
+    },
+    ShellOutput {
+        key: DeviceKey,
+        run: u64,
+        text: String,
+        stderr: bool,
+    },
+    ShellDone {
+        key: DeviceKey,
+        run: u64,
+        result: Result<i32, String>,
+    },
+    Info {
+        key: DeviceKey,
+        result: Result<Info, String>,
+    },
+    Screenshot {
+        key: DeviceKey,
+        result: Result<(Vec<u8>, egui::ColorImage), String>,
+    },
+}
+
+/// Which pane an action belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pane {
+    Files,
+    Apps,
+    Info,
+}
+
+/// Starts work and carries its results back.
+#[derive(Clone)]
+pub struct Jobs {
+    tx: Sender<Event>,
+    ctx: egui::Context,
+}
+
+impl Jobs {
+    pub fn new(ctx: &egui::Context) -> (Jobs, Receiver<Event>) {
+        let (tx, rx) = crossbeam_channel::bounded(CAPACITY);
+        (
+            Jobs {
+                tx,
+                ctx: ctx.clone(),
+            },
+            rx,
+        )
+    }
+
+    /// Runs `f` on a thread of its own.
+    pub fn spawn(&self, name: &str, f: impl FnOnce(&Jobs) + Send + 'static) {
+        let me = self.clone();
+        let started = std::thread::Builder::new()
+            .name(format!("buddy-{name}"))
+            .spawn(move || f(&me));
+        if let Err(e) = started {
+            // (no thread: said, never a hang)
+            self.ctx
+                .data_mut(|d| d.insert_temp(egui::Id::unique("buddy-spawn-error"), e.to_string()));
+        }
+    }
+
+    /// Sends an event; false when the window is gone or `cancel` was set
+    /// while the channel stayed full.
+    pub fn send(&self, mut ev: Event, cancel: Option<&Cancel>) -> bool {
+        loop {
+            match self.tx.send_timeout(ev, Duration::from_millis(100)) {
+                Ok(()) => {
+                    self.ctx.request_repaint();
+                    return true;
+                }
+                Err(SendTimeoutError::Timeout(e)) => {
+                    if cancel.is_some_and(|c| c.is_cancelled()) {
+                        return false;
+                    }
+                    ev = e;
+                }
+                Err(SendTimeoutError::Disconnected(_)) => return false,
+            }
+        }
+    }
+
+    pub fn repaint(&self) {
+        self.ctx.request_repaint();
+    }
+}

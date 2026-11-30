@@ -1,0 +1,113 @@
+//! The device list: every phone the adb server knows, by transport, with
+//! labels that tell look-alike serials apart.
+
+use egui::{Color32, RichText, Ui};
+
+use buddy_adb::devices::{duplicate_serials, placeholder_serial};
+
+use super::App;
+use crate::jobs::DeviceKey;
+
+/// The shortest prefix length (at least 6) that tells every serial apart.
+pub fn unique_prefix_len(serials: &[&str]) -> usize {
+    let longest = serials.iter().map(|s| s.chars().count()).max().unwrap_or(0);
+    let mut n = 6.min(longest);
+    while n < longest {
+        let mut seen = std::collections::HashSet::new();
+        let unique = serials
+            .iter()
+            .all(|s| seen.insert(s.chars().take(n).collect::<String>()));
+        if unique {
+            return n;
+        }
+        n += 1;
+    }
+    longest
+}
+
+/// A serial shortened to `n` characters ("…" when cut).
+pub fn short_serial(s: &str, n: usize) -> String {
+    if s.chars().count() <= n.max(8) {
+        s.to_owned()
+    } else {
+        format!("{}…", s.chars().take(n).collect::<String>())
+    }
+}
+
+pub fn list(app: &mut App, ui: &mut Ui) {
+    ui.heading("Phones");
+    ui.add_space(4.0);
+    if app.devices.is_empty() {
+        ui.label(RichText::new("none connected").weak());
+        return;
+    }
+    let dups = duplicate_serials(&app.devices);
+    let serials: Vec<&str> = app.devices.iter().map(|e| e.serial.as_str()).collect();
+    let n = unique_prefix_len(&serials);
+    let mut choose = None;
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for e in &app.devices {
+            let key = DeviceKey::of(e);
+            let selected = app.selected.as_ref() == Some(&key);
+            let title = if e.model.is_empty() {
+                short_serial(&e.serial, n)
+            } else {
+                format!(
+                    "{}  ·  {}",
+                    e.model.replace('_', " "),
+                    short_serial(&e.serial, n)
+                )
+            };
+            let r = ui.selectable_label(selected, title).on_hover_text(format!(
+                "Serial: {}\nTransport: {}\nProduct: {}\nUSB: {}",
+                e.serial,
+                e.transport_id.map(|t| t.to_string()).unwrap_or("-".into()),
+                e.product,
+                e.usb
+            ));
+            if r.clicked() {
+                choose = Some(key.clone());
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                let color = if e.state.usable() {
+                    Color32::from_rgb(0x40, 0xa0, 0x60)
+                } else {
+                    Color32::from_rgb(0xd0, 0x90, 0x30)
+                };
+                ui.label(RichText::new(e.state.label()).small().color(color));
+                if dups.contains(&e.serial) {
+                    ui.label(
+                        RichText::new("same serial twice")
+                            .small()
+                            .color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+                    )
+                    .on_hover_text(
+                        "Two phones report this serial. Both are kept apart by their transport; \
+                         actions that lose data check the phone again before they run.",
+                    );
+                } else if placeholder_serial(&e.serial) {
+                    ui.label(RichText::new("placeholder serial").small().weak())
+                        .on_hover_text("This serial is not unique to one phone.");
+                }
+            });
+            ui.add_space(2.0);
+        }
+    });
+    if let Some(k) = choose {
+        app.selected = Some(k);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_tell_apart() {
+        assert_eq!(unique_prefix_len(&["R58M1234567", "R58M1299999"]), 7);
+        assert_eq!(unique_prefix_len(&["emulator-5554"]), 6);
+        assert_eq!(short_serial("R58M1234567", 7), "R58M123…");
+        assert_eq!(short_serial("abc", 6), "abc");
+    }
+}

@@ -1,0 +1,875 @@
+# axross-android-buddy — specification
+
+Status: draft 2, 2026-11-30 (decisions D1-D9 taken, section 14). Repository (to be created): `c0decave/axross-android-buddy`.
+Licence: Apache-2.0, as axross-amp. Language: Rust (edition 2024), GUI egui 0.37 on wgpu
+through eframe, as axross-amp.
+
+axross-android-buddy is a desktop program for Linux, Windows and macOS that controls Android
+phones over ADB. It brings over the Android features of axross (the Device window, Boot & Unlock,
+Messages) and goes further. It adds screen mirroring and remote control, screen reading,
+clipboard sync, network and DNS insight, and a certificate store view. All of these run through
+axross-android-companion, extended. The tool is written fresh in Rust and borrows only ideas from
+axross (Python). Every lesson from the axross 0.15.186 Android and Messages reviews is a
+requirement here (section 12).
+
+---
+
+## 1. Goals and non-goals
+
+**Goals**
+- Several phones at once. Each is keyed by its ADB transport, never by "the phone".
+- The GUI never hangs and never flashes. This is a strict project rule (section 9).
+- Every phone feature has a path through ADB alone, without the companion, where Android allows
+  one. The companion adds speed and features that ADB cannot give: video, gestures through
+  accessibility, the UI tree with focus, clipboard, SMS and contacts, CA lists, and DNS.
+- Destructive actions go through one gate: a typed serial plus a fresh identity check.
+- Personal data (messages, numbers, clipboard, screen text, DNS names) never goes into a log.
+
+**Non-goals (v1)**
+- No transport of our own over the network. The phone is reached only through the ADB server,
+  or `adb connect` and wireless pairing run by that server. The companion never gets INTERNET
+  (but see section 4.5).
+- No shell-uid server in the scrcpy style (`app_process` with SurfaceControl and
+  InputManager). The user chose the companion with explicit opt-ins on the phone. Section 14
+  lists the shell-uid server as an alternative that was considered.
+- The tool never turns on phone-side opt-ins over ADB. The shell could run
+  `settings put secure enabled_accessibility_services …` or `appops set … PROJECT_MEDIA allow`.
+  The tool **must not**, because that would bypass the phone user's consent (section 8.4).
+- No root exploits. Root is used only where the phone already has `su` (section 4.6).
+
+---
+
+## 2. Architecture
+
+```
+┌──────────────────────── axross-android-buddy (one process) ─────────────────────────┐
+│ GUI thread (eframe/egui on wgpu)                                                      │
+│   reads immutable snapshots, sends Commands, never blocks (section 9)                 │
+│        ▲ Events (crossbeam channel) + ctx.request_repaint()        │ Commands         │
+│        │                                                           ▼                  │
+│ ┌─────────────── Hub ────────────────┐  ┌──────────── per device: DeviceWorker ─────┐ │
+│ │ track-devices thread (1 socket)    │  │ owns DeviceKey + generation               │ │
+│ │ Device list, generations,          │─▶│ job lanes: control (short cmds),          │ │
+│ │ duplicate-serial detection         │  │ transfer (N sync conns), stream threads   │ │
+│ └────────────────────────────────────┘  │ (logcat, shell, screen, companion r/w)    │ │
+│                                         └───────────────┬───────────────────────────┘ │
+│ buddy-adb (wire)  buddy-device (ops)  buddy-companion (protocol 2 + rev 3)  buddy-media │
+└─────────────────────────────────────────────────────────┼─────────────────────────────┘
+                                                          │ TCP 127.0.0.1:5037, one socket per service
+                                                 adb server (platform-tools)
+                                                          │ USB / adb-wifi
+                                         adbd on the phone (uid 2000, shell)
+                    ┌────────────────────┬────────────────┼──────────────┬─────────────┐
+                 sync:              shell,v2:/exec:   localabstract:axross-companion   reboot:
+              file manager          everything else    companion (peer uid 2000/0)
+```
+
+### 2.1 Workspace
+
+| crate | what | depends on |
+|---|---|---|
+| `buddy-adb` | The ADB server host protocol (smart sockets), shell v2, exec, sync v1/v2 (STAT/STA2/LIST/LIS2/RECV/SEND), forward-free `localabstract:` streams, reboot and track-devices. Deadlines and cancellation are built into every call. No policy. | std only (+ `log`) |
+| `buddy-device` | Typed operations on one device bound to `DeviceKey`: files, packages, permissions, logcat (binary format), props and device info, screenshot, input fallback, root detection, identity. Quoting lives here. | buddy-adb, regex-lite |
+| `buddy-companion` | Companion protocol client: frames, strict JSON envelope, mutual HMAC handshake, request/response multiplexing, events, APK pin check, start-with-token. In later phases also the outbox, screen and input. | buddy-adb, ring, serde_json, uuid |
+| `buddy-media` (P1) | Stream decode: H.264 (openh264, bundled source), JPEG (zune-jpeg through image), YUV→RGBA, MP4 writer for recordings. | openh264, image |
+| `buddy-fastboot` (P3) | Fastboot through the platform `fastboot` binary (argv only, process group, journal). | std |
+| `axross-android-buddy` | The program: egui shell, Hub, DeviceWorkers, job runtime, settings, all panes. | everything above, eframe |
+| `buddy-fake` (dev) | Fake adb server and fake phone: an in-process threaded TCP server that speaks the host protocol, with a virtual file system, packages, logcat, props and a fake companion. It has hostile modes. | buddy-adb types |
+
+There is no async runtime. Each long-lived stream gets a thread, and short commands run on a
+small pool. Blocking I/O always has deadlines (section 3.3). The reason is the same as in
+axross: deadlines and cancellation are easiest to prove with plain threads, and the thread
+count is small (about 10 threads per phone).
+
+### 2.2 Device identity
+
+- **DeviceKey** = `(serial, transport_id)` from `host:devices-l`, plus a `generation: u64` that
+  the Hub bumps on any change: the device appears or disappears, its transport_id or state
+  changes, or it goes between `device`, `recovery`, `sideload` and `bootloader`.
+- Every service is opened with **`host:transport-id:<id>`**, never `host:transport:<serial>`.
+  Two phones with the same serial therefore cannot be mixed up (A1:H1). Both rows are shown
+  with a "duplicate serial" badge, and destructive actions are disabled on both.
+- Placeholder serials (`0123456789ABCDEF`, `unknown`, an empty serial, …) are flagged and never
+  key stored data. Per-phone stores (outbox, settings) are keyed by the companion store id, or
+  by a SHA-256 of `android_id` plus the serial.
+- **Identity snapshot** for gated actions: `{serial, transport_id, generation, ro.serialno,
+  ro.product.device, ro.build.fingerprint, /proc/sys/kernel/random/boot_id}`. Fastboot uses
+  `{serial, usb path, generation, product, serialno, is-userspace, unlocked, current-slot}`.
+  The snapshot is taken **when the question opens**, and scanning pauses while it is open. It is
+  re-read on the worker right before execution, with the device-list check last. Any mismatch
+  means nothing runs (section 8.5).
+- Labels use the shortest serial prefix that is unique among the listed phones (or head…tail).
+  The full serial is in the tooltip and in every dialog.
+
+---
+
+## 3. The ADB layer (`buddy-adb`)
+
+### 3.1 Decision: our own wire implementation, through the adb server
+
+Crates considered (checked on crates.io, 2026-11-30):
+- `adb_client` 4.0.0 (updated 2026-11-16, pure Rust, server and USB paths) — maintained. Not
+  chosen for v1, for three reasons. Its dependency tree (RSA, USB, mDNS, …) would all have to
+  pass the supply-chain gate with reviewed baselines. Its timeout and cancellation model is not
+  the one our freeze rule needs. And the parts we need from the host protocol are small (about
+  1.5k lines).
+- `mozdevice` 0.5.5 / `forensic-adb` 0.8.1 — Firefox-oriented. `forensic-adb` is on tokio.
+  Neither binds by transport_id.
+
+So `buddy-adb` speaks the **adb server's host protocol** itself. That is what axross does on its
+preferred path. The direct-USB path (our own ADB-over-USB with RSA auth, through `nusb`) is a
+later option (P8 / open decision D3). Until then the user needs Android platform-tools: the
+adb server and `fastboot`.
+
+### 3.2 Protocol facts the implementation relies on
+
+- **Server address.** `127.0.0.1:5037`. `ANDROID_ADB_SERVER_PORT` and `ADB_SERVER_SOCKET=tcp:…`
+  are honoured **only for loopback**; anything else is refused with a clear error. HTTP proxies
+  are never used.
+- **Request:** 4 hex digits (exact `[0-9A-Fa-f]{4}`) of length, then the text. The text is at
+  most 1024 bytes for paths in sync and at most 64 KiB for host requests. **Answer:** `OKAY`,
+  or `FAIL` + 4 hex + message. The message is cut to 300 characters and cleaned of control and
+  bidi characters before it is shown.
+- **Host services:** `host:version`, `host:devices-l`, `host:track-devices-l` (one long-lived
+  socket, length-prefixed snapshots; axross only polled), `host-transport-id:<id>:features`,
+  `host:connect:<addr>`, `host:disconnect:<addr>`, `host:pair:<code>:<addr>` (P2).
+- **Device services** after `host:transport-id:<id>` + OKAY:
+  - `shell,v2,raw:<cmd>` — the shell protocol v2. Packets are `id:u8 | len:u32 LE | data`:
+    0 stdin, 1 stdout, 2 stderr, 3 exit (1 byte), 4 close-stdin, 5 window-size. We get a real
+    exit code and separate stderr with no echo marker. It is used when the device has the
+    `shell_v2` feature (Android 7+).
+  - `shell:<cmd>` (fallback for Android < 7): exit status through
+    `; echo __BUDDY_RC_<128-bit hex>__ $?`, found by searching from the end.
+  - `exec:<cmd>` — binary-clean stdout (for `screencap -p`, `logcat -B`, `tar`).
+  - `sync:` — see below.
+  - `localabstract:<name>` — the companion's socket, as a stream through the server.
+    **No `adb forward`**, so no TCP port is ever opened on the PC (section 8.1).
+  - `reboot:` / `reboot:bootloader|recovery|fastboot|sideload|sideload-auto-reboot` —
+    the target comes from an enum.
+- **Sync** (one `sync:` connection, sequential requests, pipelined where safe):
+  - `STAT` (v1 `<3I` mode/size/mtime; mode 0 = ENOENT). With the `stat_v2` feature, `STA2` and
+    `LST2` give `<IQQIIIIQqqq>` (error, dev, ino, mode, nlink, uid, gid, size64,
+    atime, mtime, ctime).
+  - `LIST`/`LIS2` (`DENT`/`DNT2` … `DONE`).
+  - `RECV` → `DATA`(≤64 KiB)… `DONE`, or `FAIL`.
+  - `SEND "<path>,<mode>"` → `DATA`… `DONE <mtime>` → `OKAY`/`FAIL`.
+  - `QUIT`.
+  - The 4-byte reply id is checked on **every** reply (A1:L4). Paths are at most 1024 bytes, and
+    adbd's FAIL answers to STA2 and LST2 are handled.
+  - `SND2`/`RCV2` with compression are P2 (we have no brotli, lz4 or zstd crate yet).
+- **Paths are bytes.** Remote paths are `Vec<u8>`. They are shown with lossy UTF-8 and the
+  control and bidi characters made visible. They are used as raw bytes. Names with newlines,
+  spaces or invalid UTF-8 round-trip exactly, because the file manager lists **only through
+  `LIS2`/`LIST`**. It never parses `ls` output (axross had to drop such names).
+
+### 3.3 Deadlines, cancellation, isolation
+
+- Every call takes a `Deadline` (wall-clock `Instant`) and a `Cancel` (an `Arc<AtomicBool>`).
+  Sockets get `set_read_timeout`/`set_write_timeout` slices of at most 250 ms. The deadline and
+  the cancel flag are checked **after every slice and every chunk**. A trickling peer (1 byte/s)
+  therefore cannot stretch a 3 s command (A4:R4-L6).
+- Defaults: connect to the server 2 s; host query 5 s; short command 15 s; `pm install`, `rm -r`
+  and `mv` 3600 s; transfers have no overall limit but a **progress deadline** (60 s without a
+  byte means failure); the companion handshake 10 s; companion requests 30 s.
+- **One TCP connection per service**, as the adb server is built. A timeout or cancel closes that
+  socket only. It can never take down another stream (A1:H4). Every parse error after the first
+  header byte closes that socket and never re-synchronises (A1:M2).
+- Bounded buffers everywhere. A shell answer is capped at 64 MiB, a FAIL text at 64 KiB, and
+  track-devices snapshots at 256 lines × 1 KiB. Readers never block on a consumer: output goes
+  through a bounded channel with drop-or-close policies chosen per stream (M1:H5).
+
+### 3.4 Shell quoting (the security core)
+
+- **Argv only.** `buddy-device` builds commands from `&[Arg]`. Each argument is single-quoted
+  (`'` → `'\''`). Arguments with NUL are refused. CR, LF and other C0 controls are refused in
+  commands, except where a byte path must pass through the shell. There a path goes in through
+  `"$(printf '%b' '<octal-escaped>')"`, or better, is avoided. Paths starting with `-` get `./`
+  or a preceding `--`.
+- Fixed command tables: reboot targets, package flags and permission verbs are enums. Packages,
+  permissions, property names and tags are checked against strict patterns (as axross
+  `adb_device.py:121-160`).
+- Output hygiene: every string from the phone goes through `clean_display()` before it is
+  drawn. That removes C0/C1, bidi overrides and isolates, tag characters and lone surrogates,
+  and caps the length. The raw bytes stay in the model.
+- Property tests (our own seeded random loop; no proptest offline): a fake shell parser
+  round-trips random byte strings through the quoting.
+
+### 3.5 Fast file transfer
+
+- **Pipelining**, as in axross: `stat_many`, `pull_many` and `push_many` send many sync requests
+  back-to-back on one `sync:` connection. A FAIL ends the service, so the rest goes on a new
+  connection.
+- **Parallel lanes:** a transfer job uses up to N (default 4) `sync:` connections. Large files
+  go one per lane; small files are batched per lane.
+- **Tar fast path (P2)** for trees of many small files: `exec:tar -cf - -C <dir> -- <names>`
+  streams to our own minimal ustar/pax reader (pull). Push uses `exec:tar -xf - -C <dir>`. It is
+  used only when toybox tar is present and the names round-trip.
+- **Sync mode** (P2): compare size + mtime (STA2), with an optional SHA-256 through the phone's
+  `sha256sum` for "verify".
+- **Atomic upload:** push to `.<name>.buddy-part-<hex>`, then `mv -f -- part final` behind a
+  guard that refuses a directory in the target's place.
+- Head reads for previews (`RECV`, stopped after N bytes).
+
+---
+
+## 4. Features and how each is built
+
+The **ADB** column works with no companion. The **Companion** column needs the extended
+companion (section 5).
+
+### 4.1 Screen and remote control
+
+| function | ADB only | Companion (rev 3) |
+|---|---|---|
+| Screenshot | `exec:screencap -p` (PNG checked: IHDR, ≤ 12 MiB) — **v1 skeleton** | a still from the stream |
+| Live view | "slow mirror": a screencap loop at 1–3 fps | `screen.start`: MediaProjection → MediaCodec H.264 (or a JPEG fallback) on a dedicated session |
+| Click / swipe / long press | `input tap/swipe` through a **kept shell** (one `shell,v2` reading lines; a random marker per command, as axross KeptShell) | `input.tap/swipe/long_press` → AccessibilityService `dispatchGesture` |
+| Keys | `input keyevent <code>` (kept shell) | `input.global` for back, home, recents, notifications, quick settings, power dialog, lock, screenshot; other keys use ADB (accessibility cannot inject key events) |
+| Typing / paste | `input text` (ASCII only, slow) | `input.text` (ACTION_SET_TEXT on the focused editable node, set or append); paste = `clipboard.set` + ACTION_PASTE |
+| Clipboard PC→phone | — | `clipboard.set` |
+| Clipboard phone→PC | — | `clipboard.changed` event: Android 10+ lets only the focused app or IME read the clipboard, so the phone user taps "Send clipboard to computer" (notification action or Quick Settings tile), or the companion's screen is in front |
+| Recording | `screenrecord` (≤ 180 s, to /sdcard, then pull and delete) | the stream written to MP4 by our own muxer (no re-encode) |
+| Read the screen | `exec:uiautomator dump /dev/tty` (XML, slow, fails on animations) | `ui.tree`: windows → nodes (class, text, description, hint, view id, bounds, flags); **password fields never give text** |
+
+Coordinates: the client keeps the stream's `(width, height, rotation)` from `screen.format`. It
+maps a click on the scaled texture to display pixels. Input is sent in display pixels of the
+current rotation.
+
+### 4.2 File manager
+
+- Two panes, PC | phone, each with its own path bar, list, history and bookmarks. Phone
+  bookmarks are `/sdcard`, `/sdcard/Download`, `/sdcard/DCIM` and `/data/local/tmp`.
+- **The PC pane lists on a worker too.** `read_dir` and `metadata` can hang on network mounts
+  (section 9).
+- Copy both ways with buttons, keys (F5 copy, F6 move, F7 mkdir, F8 delete, as in axross and
+  commanders) and **drag and drop**:
+  - between the panes inside the window, with egui's drag-and-drop payloads;
+  - from the OS into the window, with `RawInput::dropped_files`. That works on Linux X11 and
+    Wayland, Windows and macOS.
+  - Dragging out to the OS is not possible with winit 0.30. Document it and offer "Save to…"
+    instead (open decision D7).
+- A transfer queue: per-job progress, speed and ETA, cancel per job, a result report, and a
+  conflict question (overwrite, skip, rename, newer only; "for all").
+- Previews on a worker:
+  - images by sniffed magic only (jpeg, png, gif, webp, bmp; ≤ 12 MP, ≤ 32 MiB read);
+  - text up to 256 KiB, with long lines cut for layout;
+  - a hex view of the first 4 KiB;
+  - APK: package and version from `pm` once installed, otherwise from the file name only (P2).
+- Delete on the phone: a confirmation that names the phone, the count and the total size (gate
+  class B, section 8.5). Never `rm -rf /`-like targets: the paths `/`, `/sdcard`, `/data` and
+  `/system` are refused as delete roots.
+
+### 4.3 Apps and system
+
+- **Apps:** `pm list packages -U --show-versioncode -f [-3|-s|-d]`. The flags fall back on
+  "unknown option". The list is joined with `-d` and `-s` for disabled and system badges. Details
+  are parsed lazily from `dumpsys package <pkg>`, with a duplicate-section check because a
+  versionName can imitate dumpsys lines.
+  - Labels and icons come from the companion (`apps.list`, P3) because pm has no labels.
+  - **Install:** a regular file opened with O_NOFOLLOW, the `PK\x03\x04` magic, ≤ 4 GiB, and a
+    refusal if the file grows while sending. It is streamed with
+    `exec:cmd package install -S <size> [-r] [-d] [-g] [-t]` on stdin, with no temp file on the
+    phone. On older phones it is pushed to `/data/local/tmp/buddy-<hex>.apk`, then `pm install`,
+    then `rm -f`. Split APKs and XAPK/APKS go through `install-create/-write/-commit` sessions
+    (P3).
+  - **Uninstall** (gate B) and "uninstall for user 0" for system apps (gate B with an
+    explanation; it can be undone with `cmd package install-existing`). Clear data
+    (`pm clear`, gate B). Disable/enable (`pm disable-user`/`enable`). Force stop.
+  - **Backup:** `pm path` → pull every split into `<pkg>-<versionCode>/` with a `meta.json`
+    (versionCode, versionName, SHA-256 per file, installer). App data:
+    `adb backup` is a no-op on modern Android, so it is not offered. With root, a tar of
+    `/data/data/<pkg>` is offered with a warning (P3).
+  - **Permissions:** runtime permissions with granted state and flags from dumpsys;
+    `pm grant`/`pm revoke`, then read back. AppOps through `appops get/set` (P3).
+- **Logcat:**
+  - `exec:logcat -B [-T <n>] [-b main,system,crash,events]` gives the binary format
+    (`logger_entry` v4: len, hdr_size, pid, tid, sec, nsec, lid, uid; payload prio, tag\0,
+    msg\0). There is **no line parsing**, so embedded newlines cannot forge entries.
+  - The buffer is a ring of 200k entries. Filters: level, buffer, tag, pid or package (uid
+    through `pm list packages -U`), and text or **regex via `regex-lite`**, which runs in linear
+    time and so is immune to ReDoS (A1:H3).
+  - Search is debounced by 200 ms and runs on a worker over a snapshot. Results are indices.
+  - Display: virtualized rows (`show_rows`). Long lines are cut for layout at 2,000 chars, with
+    the full line in the detail pane. Text is cleaned of controls and bidi characters. Lines are
+    added in batches with a per-frame budget (section 9).
+  - Pause, clear, and save (from the model, never from the widget).
+- **Device info:**
+  - props from one `getprop` (parsed with an order check), or per key with random separators;
+  - Android version and SDK, security patch, fingerprint, ABI;
+  - battery from `dumpsys battery`;
+  - storage from `df -k /data /storage/emulated/0`;
+  - memory from `/proc/meminfo`;
+  - display from `wm size` and `wm density`;
+  - uptime;
+  - verified boot and lock state (`ro.boot.verifiedbootstate`, `ro.boot.flash.locked`,
+    `sys.oem_unlock_allowed`);
+  - root (section 4.6);
+  - the companion's version and state.
+  - The IMEI is not read by default. It is shown on request, as axross does (P3).
+- **Shell:**
+  - v1 is a line console. Each command is its own `shell,v2,raw:` with separate stdout and
+    stderr, an exit code, a cancel (closes the stream) and history. Output is cleaned of ANSI
+    and capped.
+  - P3 adds an interactive PTY (`shell,v2,pty:` with window-size packets) and a small VT
+    emulator.
+- **Reboots:** system, bootloader, recovery, fastbootd and sideload, through `reboot:` (gate C:
+  confirm, naming the phone). A dropped connection right after counts as success.
+- **Fastboot (P3):** the platform `fastboot`, found by an absolute path (setting, then PATH, then
+  SDK folders; on Windows never the current directory). Argv only, always `-s <serial>`, run in
+  its own process group with CREATE_NO_WINDOW on Windows. Output is capped and cleaned.
+  - Commands: getvar, reboot targets, set_active, flash (slot a, b or all), boot, erase, format,
+    `flashing (un)lock[_critical]`, `oem (un)lock`, and `adb sideload`.
+  - Image checks: a regular file of at least 512 B; not a ZIP; a valid sparse header; not larger
+    than the partition; boot and vbmeta magic as warnings. A stamp (size, mtime_ns, inode, dev)
+    is re-checked right before running.
+  - **Destructive runs** go through a watchdog wrapper with a journal (0600 files in a 0700
+    folder; an end mark with a random token). Quitting during a flash asks, and the default is
+    "Keep waiting". The journal is reported at the next start.
+  - **Typed serial** for erase and format, every lock or unlock, flashing outside the
+    allow-list, both slots, and image warnings (as axross).
+
+### 4.4 Messages and contacts (companion protocol 2)
+
+These are taken over from axross with its fixes built in from the start:
+- threads, messages (cursor paging), search, contacts and photos, MMS parts (images decoded on a
+  worker, sniffed formats only, pixel cap), mark read and delete (default SMS app), export and
+  restore (paced by `window`/`backup.ack`).
+- **Send:**
+  1. A `client_ref` (UUID v4, made once at Send).
+  2. The send is **written to the outbox first**: one file per send, atomic (temp, fsync,
+     rename, dir fsync), 0600 in a 0700 folder. **A send not on disk does not go.**
+  3. Then `sms.send`.
+  - Per-recipient states: pending, sent, delivered, failed, unknown, unsent.
+  - **"Not sent" only on proof:** an explicit error answer, zero bytes written, or `not_found`
+    by `client_ref` with the same `store` and `dropped_through < next_id` of the session's
+    `hello` (clock-free), seen twice at least 3 s apart. Everything else is "unknown", which
+    keeps its text and a lasting notice.
+  - Status events are matched by `client_ref`. Early events are buffered.
+  - Every send path (new, reply, send again) goes through **one confirmation chokepoint**. There
+    is no "send again" for MMS. Cancel is checked before the write, and closing the window
+    cancels queued sends.
+- One reconnect supervisor per phone. "Connected" is shown only while a reader runs.
+- A privacy mode (global, persisted) masks numbers, names and text in every view, notification,
+  tooltip and accessible name.
+
+### 4.5 Network and DNS
+
+Two sources, chosen for safety (decision D5 in section 14):
+
+**A. Passive through ADB (P5, no companion, no phone-side change)**
+- Connections: `/proc/net/{tcp,tcp6,udp,udp6}`, readable by the shell uid on current Android.
+  Where it is not readable, `ss -tunap` / `netstat` (toybox) are fallbacks. Each row is mapped
+  to a uid, then to packages (`pm list packages -U`). It is refreshed every 2 s while the pane is
+  visible.
+- Interfaces and routes (`ip addr`, `ip route`), active networks, VPN and Private DNS mode
+  (`dumpsys connectivity`, `settings get global private_dns_mode` / `private_dns_specifier`),
+  resolver statistics (`dumpsys dnsresolver`: servers and success counts, no names), and per-uid
+  traffic (`dumpsys netstats` / `/proc/net/xt_qtaguid` where present).
+- This shows **who talks to which IP:port**. It cannot show DNS names. Reverse DNS on the PC is
+  off by default: looking up the phone's peers from the PC would leak them to the PC's resolver.
+
+**B. DNS observer, opt-in on the phone (P5, separate APK recommended)**
+- A `VpnService` that routes **only DNS**:
+  - It sets a private virtual resolver address (for example `10.111.222.1`/32, and an IPv6 ULA)
+    as the VPN's DNS server and adds a route only for that address.
+  - All other traffic keeps the normal route. The VPN is **not** a default route, so it never
+    carries, sees or blocks other traffic.
+- Each query read from the TUN is parsed, logged into an in-memory ring (2,000 entries), and
+  forwarded **from the phone** to the network's own DNS server (from `LinkProperties` of the
+  underlying network) through a `protect()`ed UDP socket. The answer goes back into the TUN.
+  Nothing is routed off the phone in any other way, and nothing is sent to the PC except over
+  the authenticated ADB session.
+- Events to the client: `net.dns.query {time, uid, package, qname, qtype, rcode, answers}`. The
+  uid comes from `ConnectivityManager.getConnectionOwnerUid` (API 29+).
+- **Why a separate APK** (`axross-android-companion-dns`): forwarding needs the `INTERNET`
+  permission. The SMS companion's core guarantee is "no network permission", enforced by
+  `check_manifest.py` and in CI. A second app keeps that guarantee intact. The alternative is
+  one APK with INTERNET and the observer disabled until switched on (decision D5).
+- **Privacy implications (go into the README and the opt-in screen):**
+  - DNS names reveal browsing, apps and contacts' services. The log is in memory only (phone
+    and PC), never written to disk unless the user saves it, and cleared when observing stops.
+  - The phone user must accept Android's VPN consent dialog. Android then shows its key icon,
+    and we show a persistent notification "DNS observer on — Stop".
+  - Only one VPN can run, so starting the observer **replaces any VPN the user has** (corporate
+    or privacy VPN). We warn before that and refuse when Always-on VPN is set.
+  - Blind spots, stated in the UI: Private DNS (DoT) in strict mode, apps with their own DoH
+    (Chrome, Firefox), and hard-coded resolvers bypass the observer. In "automatic" mode
+    Android may use DoT to our virtual resolver, so we refuse port 853 and Android falls back.
+  - Root alternative: `tcpdump` (if present) through `su` (P5, warning shown).
+
+### 4.6 Certificate store
+
+- **List** (companion `certs.list`, no permission needed): `KeyStore.getInstance("AndroidCAStore")`
+  aliases `system:*` and `user:*`, as DER (blobs). Subject, issuer, validity and SHA-256 are
+  parsed on the PC with our own minimal DER reader (no x509 crate yet), or `x509-parser` after a
+  review. ADB-only fallback: `/system/etc/security/cacerts` and
+  `/apex/com.android.conscrypt/cacerts` are readable by the shell. User certificates
+  (`/data/misc/user/0/cacerts-added`) need root.
+- **Add a user CA:**
+  - Android 11+ refuses CA installs through `KeyChain.createInstallIntent`. So we push the PEM
+    or DER to `/sdcard/Download/<name>.crt` and open Settings
+    (`am start -a android.settings.SECURITY_SETTINGS`; the per-vendor deep link
+    `com.android.settings/.security.InstallCaCertificateWarning` where it exists).
+  - A guided panel tells the user the taps ("Encryption & credentials → Install a certificate
+    → CA certificate").
+  - On Android ≤ 10 the companion can fire `KeyChain.createInstallIntent()` with the bytes
+    (`certs.install`), and the user confirms on the phone.
+  - Afterwards the list is re-read and the result is shown.
+- **Remove a user CA:** only the user can do it, in Settings → Trusted credentials → User. We
+  open that screen (`com.android.settings.TRUSTED_CREDENTIALS_USER`) and highlight the
+  fingerprint to look for.
+- **System store (root only, offered only when root is detected):**
+  - Root detection: `su -c id -u` or `su 0 id -u` under `timeout 10`, plus `id -u` of the adb
+    shell (an `adbd` running as root on userdebug builds). It is shown in Device info.
+  - Mode 1, **until reboot (default)**: a tmpfs copy of the cacerts folder plus the new cert
+    (named `<subject_hash_old>.0`), bind-mounted over `/system/etc/security/cacerts`. On
+    Android 14+ it is bind-mounted over `/apex/com.android.conscrypt/cacerts` in every relevant
+    mount namespace (zygote's children through `nsenter`), the known technique, with SELinux
+    contexts copied.
+  - Mode 2, persistent: not done by the tool. It gives instructions for a Magisk/KernelSU
+    module.
+  - **Warnings:** a system CA can intercept all TLS on the phone, it is effective for every app,
+    and it disappears on reboot (mode 1). The phone's serial must be typed (gate A), and an
+    identity check runs.
+
+---
+
+## 5. Companion protocol extension: protocol 2, revision 3
+
+Everything below is an **addition old clients ignore**. The new frame kind is sent only on a
+session that asked for a stream, so the version stays 2 and `revision` becomes 3 (companion
+0.2.0). The handshake, token, peer check, limits and errors stay as in PROTOCOL.md sections 1–5.
+
+**What the companion branch implements (P0, `protocol-2-rev-3-screen-input`, 0.2.0):** the
+opt-ins `screen` and `control`, the screen stream (5.4, H.264 and JPEG) and input (5.5 without
+`ui.tree`). `ui.tree` (with its opt-in `read`), the clipboard (5.6) and certificates (5.7) are
+documented in its PROTOCOL.md as planned and come in revision 4; their capabilities are absent
+until then, so a client must check `capabilities` and `optins`, never the revision alone.
+
+### 5.1 Opt-ins (phone-side only)
+
+- MainActivity gets a section **"Computer control"** with separate switches, all **off** by
+  default:
+  - `screen`: share the screen;
+  - `control`: tap, swipe, type and global actions;
+  - `read`: read the screen's text and UI tree;
+  - `clipboard`: clipboard both ways.
+- They are stored in the app's private SharedPreferences. **No protocol method, intent or
+  extra can change them.** They can only be set by a tap in MainActivity, so only the phone's
+  user can set them (the shell cannot write another app's prefs without root).
+- Switching one off stops the feature at once: the projection stops, gestures are refused, and
+  the clipboard listener detaches.
+- On top of the app switches come the system's own consents:
+  - **MediaProjection's dialog**, every time a projection starts (Android 14 requires a new
+    consent for each projection).
+  - **The AccessibilityService enabled by the user in Settings** (`control` and `read` need
+    it). The client may open `android.settings.ACCESSIBILITY_SETTINGS` for the user but never
+    writes `enabled_accessibility_services`.
+- **A persistent notification while a feature is active:**
+  - ScreenService's own foreground notification "Screen shared with the computer" with a
+    **Stop** action;
+  - while a session uses `control`, `read` or `clipboard`: the main service notification shows
+    "Remote control on" / "Screen reading on" / "Clipboard sync on", with a **Turn off**
+    action that turns the switch off;
+  - the DNS observer's own notification (4.5 B).
+
+### 5.2 `hello` additions
+
+```json
+"revision": 3,
+"capabilities": [... , "screen", "screen.jpeg", "input", "ui.tree", "clipboard", "certs"],
+"optins": {"screen": false, "control": false, "read": false, "clipboard": false},
+"accessibility": {"enabled": false},
+"display": {"width": 1080, "height": 2400, "density": 420, "rotation": 0}
+```
+
+`status` returns `optins`, `accessibility` and `display` too, read at the time of the answer.
+
+### 5.3 New errors
+
+| code | when | `data` |
+|---|---|---|
+| `opt_in_required` | the phone's switch for this feature is off | `optin` |
+| `service_disabled` | the AccessibilityService is not enabled in Settings | `service` |
+| `consent_required` | no MediaProjection consent yet (start ScreenCaptureActivity) | |
+| `no_focus` | `input.text` with no focused editable node | |
+| `gesture_failed` | Android cancelled the gesture | |
+| `clipboard_unavailable` | Android refuses to read the clipboard now (10+ in the background) | |
+
+### 5.4 Screen stream
+
+- **Consent and start**, because a service cannot start an activity from the background:
+  1. The client calls `screen.prepare {}` → `{"consent": "granted"|"needed"}`. With `needed`,
+     the client runs
+     `adb shell am start -n <pkg>/io.github.c0decave.axross.companion.ScreenCaptureActivity`.
+     That activity is exported only to DUMP, as ShellStartActivity is. It refuses when the
+     `screen` switch is off, showing the explanation and the switch. Otherwise it asks for
+     `createScreenCaptureIntent()`. On OK it hands the result to `ScreenService` (a foreground
+     service of type `mediaProjection`, not exported).
+  2. The event `screen.state {"state": "ready"|"denied"|"stopped", "reason"}` goes to every
+     authenticated session.
+- **`screen.start`** `{codec: "h264"|"jpeg", max_size: 0|320..4096, bit_rate: 250000..32000000,
+  max_fps: 1..60, quality: 10..95 (jpeg)}` → `{"stream": <id>}`:
+  - The session that sends it **becomes the stream's session.** The client opens a dedicated
+    connection for it (hello and auth as always), so that media never sits in front of other
+    answers.
+  - At most one stream at a time; a second gets `busy`.
+  - The defaults are `h264`, `max_size` 1280, 4 Mbit/s and 30 fps.
+- **`screen.stop`** `{}` (on either session); **`screen.keyframe`** `{}` asks for a sync frame.
+  Closing the stream's session stops the projection too.
+- **Frames:** kind `0x03` **MEDIA**, sent only on the stream's session:
+
+```
+MEDIA payload: | stream: u32 BE | type: u8 | flags: u8 | pts_us: u64 BE | data |
+type 1 = codec config (H.264 SPS/PPS, Annex-B)    type 2 = H.264 access unit (Annex-B)
+type 3 = JPEG image                                flags bit 0 = KEY (sync frame)
+```
+
+- The event `screen.format {stream, codec, width, height, rotation}` precedes the first config
+  and every change. On rotation the encoder is restarted with the new size, and a new
+  config and key frame follow.
+- **Backpressure:** at most 6 media frames (or 8 MiB) queued per session. Beyond that, frames are
+  dropped up to the next key frame, and a sync frame is requested from MediaCodec.
+  `screen.stats {stream, sent, dropped, fps, kbps}` is sent every 2 s. The 60 s `slow_reader`
+  rule stays.
+- The client mirrors the same rule: the decoder thread keeps only the latest decoded frame for
+  the GUI, and the GUI never queues frames.
+
+### 5.5 Input and screen reading
+
+Input needs `control` and the service; reading needs `read` and the service.
+
+- `input.tap {x, y}`; `input.long_press {x, y, duration_ms: 400..10000}`;
+  `input.swipe {points: [[x,y], …] (2..64), duration_ms: 1..10000}` — display pixels of the
+  current rotation, each coordinate in `0 ≤ x < width`. Answered after the gesture completes, or
+  with `gesture_failed`.
+- `input.global {action: "back"|"home"|"recents"|"notifications"|"quick_settings"|"power_dialog"
+  |"lock_screen"|"screenshot"}` (lock and screenshot need API 28+).
+- `input.text {text (1..10000 UTF-16 units, no NUL), mode: "set"|"append"}` → the focused
+  editable node gets ACTION_SET_TEXT. A password node may be **written**, never read.
+- `ui.tree {max_nodes: 1..10000 (2000), max_depth: 1..64 (32)}` → `{windows: [{id, type,
+  layer, title, package, root}], truncated: bool}`. A node is `{cls, text?, desc?, hint?,
+  view_id?, bounds: [l,t,r,b], flags: [...], children: [...]}`, where the flags are among
+  clickable, long_clickable, focusable, focused, checkable, checked, editable, password,
+  scrollable, selected, enabled and visible. `text` and `hint` are **left out for password
+  nodes**.
+- Rate limit: 50 input requests per second per session. Beyond that, `rate_limited`.
+
+### 5.6 Clipboard
+
+- `clipboard.set {text (≤ 1 MiB UTF-8)}`. Labelled "axross" and marked sensitive
+  (`ClipDescription.EXTRA_IS_SENSITIVE`, API 33+) so the system preview does not show it.
+- `clipboard.get {}` → `{text}` or `clipboard_unavailable`.
+- The event `clipboard.changed {text}` goes to sessions that called `subscribe` with
+  `clipboard`. It fires when the user taps "Send clipboard to computer" (notification action or
+  Quick Settings tile), which opens a translucent activity that reads the clipboard while it
+  has focus, and when a change is seen while the companion's own screen is in front.
+
+### 5.7 Certificates (P6)
+
+- `certs.list {store: "user"|"system"|"all"}` → `{certs: [{alias, store, der: {blob…}}]}`
+  (blobs first, as section 2 of PROTOCOL.md).
+- `certs.install {der blob, name}` (Android ≤ 10 only) → `KeyChain.createInstallIntent()` shown
+  through a notification the user taps (background activity starts are refused). On 11+ it
+  answers `not_implemented` with `data.reason = "settings_only"`.
+
+### 5.8 Network observer (P5, separate APK if D5 = separate)
+
+The same framing and handshake on its own socket name `axross-companion-dns`.
+`net.dns.start {}`, `net.dns.stop {}`, `net.dns.recent {limit}`, and the `net.dns.query` event.
+
+---
+
+## 6. Screen decoding and the H.264 decision
+
+- `openh264` 0.9.10 (updated 2026-11-10) with its **`source` feature**, the default. It compiles
+  Cisco's OpenH264 C++ (BSD-2-Clause) through `cc`, with no system ffmpeg and no DLL to ship. It
+  builds on Linux, Windows (MSVC) and macOS (universal). nasm is optional; without it the build
+  is slower but still about 3 ms per 720p frame.
+- Pure-Rust H.264 **decoders** are not production-ready. `h264-reader` 0.9 only parses the
+  bitstream, which we use to split NAL units and read SPS dimensions. So openh264 it is (open
+  decision D2).
+- **Patents:** H.264 is patent-encumbered. Cisco's royalty coverage applies only to Cisco's
+  prebuilt binaries fetched at run time (the crate's `libloading` mode), not to builds from
+  source. Options:
+  - (a) build from source (what most OSS mirrors do);
+  - (b) download Cisco's binary at first use, checked by SHA-256 (covered, but a blob is fetched
+    at run time);
+  - (c) JPEG only.
+
+  The JPEG path (5.4, type 3) always exists, so the program works whichever way D2 goes.
+
+**Decided (2026-11-30):** v1 ships **JPEG frames only** (type 3). H.264 comes later as
+**Cisco's prebuilt OpenH264 binary, downloaded only on the user's explicit request** (pinned
+SHA-256 per platform, loaded with `libloading`; Cisco's licence covers the royalties for its
+binary). The decoder is behind a trait so it can be added without touching the view:
+
+```rust
+pub trait FrameDecoder: Send {
+    /// One MEDIA frame in, zero or one RGBA picture out; runs on the decoder thread.
+    fn decode(&mut self, frame: &MediaFrame) -> Result<Option<RgbaImage>, DecodeError>;
+    fn codec(&self) -> Codec;
+}
+```
+
+The companion already implements both codecs (`screen.start {codec}`); the client asks for
+`jpeg` until an H.264 decoder is present.
+
+- Colour conversion YUV420→RGBA happens on the decoder thread. The GUI only calls
+  `TextureHandle::set` with the latest frame, once per paint.
+- **Recording:** H.264 access units go into MP4 (avc1, our own small ISO-BMFF writer:
+  ftyp/moov/mdat with a fragmented-MP4 option so a crash keeps what was written). Files are 0600.
+
+---
+
+## 7. Phase plan
+
+| phase | content | exit criteria |
+|---|---|---|
+| **P0** (now) | the spec; workspace; `buddy-adb` (host protocol, devices-l, transport-id, shell v2 + v1 fallback, exec, sync STAT/STA2/LIST/LIS2/RECV/SEND, track-devices); `buddy-device` (files, packages, logcat binary, props, info, screenshot); app shell with device list, file manager MVP, apps, logcat, shell, info; fake ADB server tests; CI drafts; README, LICENSE, third-party list. Companion: rev 3 design + Java screen stream + input, on a branch | `cargo test` green on Linux; clippy clean; GUI time-budget test passes against a hostile fake |
+| P1 | Screen & control: buddy-companion handshake + APK pin + start-with-token; buddy-media (openh264, JPEG); live view, input mapping, keys through the kept shell, clipboard, ui tree as text, recording; ADB fallbacks (slow mirror, `input`, uiautomator, screenrecord) | live view ≥ 25 fps at 720p on an emulator; input round trip < 100 ms; freeze tests with a flooding fake stream |
+| P2 | File manager complete: D&D, previews, conflicts, parallel lanes, tar path, sync/verify, SND2/RCV2 if compression crates pass review, wireless pairing | 10k-file tree copy ≥ 3× faster than sequential |
+| P3 | Apps & system complete: splits/XAPK, backup, appops, labels/icons via companion, PTY shell; fastboot panel with gates, journal, image checks; root detection | gate tests with a twin-device fake (A1/A2 scenarios) |
+| P4 | Messages & contacts: the protocol 2 client, outbox, privacy mode | port of axross's send-safety test matrix incl. real SIGKILL tests |
+| P5 | Network: ADB passive pane; DNS observer (APK per D5) | the observer verified to route only the /32; privacy text reviewed |
+| P6 | Certificates: list, guided user install/remove, root system store (tmpfs mode) | tested on an emulator (API 30, 34, 35) and a rooted emulator |
+| P7 | Packaging and release: AppImage, DMG (universal), Windows zip; signed SHA256SUMS + updater as amp; the supply-chain gate with a cargo baseline; complete independent review before the first release | the gates green; review with no High findings |
+| P8 (opt.) | direct USB without an adb server (nusb + RSA auth), native fastboot over nusb | decision D3 |
+
+---
+
+## 8. Security model
+
+### 8.1 Transport: only ADB
+
+- The companion listens only on the abstract socket (unchanged). The buddy reaches it **only
+  through the adb server's `localabstract:` stream service**. **No `adb forward`**, so the PC
+  never has a listening TCP port that another local user could connect to.
+- What remains is the adb server's own port 5037 on loopback: any process of the same PC user
+  can drive an authorised phone through it. That is inherent to ADB and documented. The buddy
+  never starts the server on a non-loopback address.
+
+### 8.2 Peer check (companion side, unchanged)
+
+`LocalSocket.getPeerCredentials()` runs before a byte is read: only uid 2000 (shell/adbd) and 0.
+Media sessions are ordinary sessions, so the same check applies.
+
+### 8.3 Token and mutual proof (unchanged, plus an APK pin)
+
+- A 32-byte token from the buddy's CSPRNG, given at each service start through
+  `am start-foreground-service … --es token` (DUMP-guarded). `hello` and `auth` are HMAC-SHA256
+  over both nonces with direction labels, checked as 64-hex before a constant-time compare.
+  Nothing is sent before the companion's proof checks out, and a wrong proof is reported as
+  "something else answers on the companion's socket", with no reconnect loop.
+- **APK pin:** before the first grant, start or token, the buddy runs `pm path` → `base.apk` →
+  SHA-256 on the phone (or pulls and hashes it) and compares it with **pinned release APK
+  digests**. It does not verify signatures itself (M2:N-H1). The check is repeated before a token
+  when more than 30 s have passed or the path changed. The debug package is accepted only behind
+  an explicit setting.
+- The token lives in memory only (buddy and companion) and is never logged or shown.
+
+### 8.4 Opt-ins
+
+Section 5.1. The buddy's code has a **command allow-list** for `settings`, `appops`, `pm grant`
+and `cmd` calls. A unit test checks that no command touches
+`enabled_accessibility_services`, `accessibility_enabled`, `PROJECT_MEDIA`, the VPN appop, or
+the companion's own preferences.
+
+### 8.5 Gates for actions
+
+| class | examples | gate |
+|---|---|---|
+| A | fastboot erase, format, lock/unlock, flash outside the allow-list or both slots; system CA write (root); wipe data; sideload with warnings | dialog naming phone, item and consequence + **typed serial** (Enter never cancels; the field has focus) + identity re-check on the worker (2.2) |
+| B | uninstall, clear data, delete phone files, install with downgrade, root tar of app data | dialog naming phone and item (Cancel is the default) + identity re-check |
+| C | reboot, install, grant/revoke, companion start | a plain confirm, or none |
+
+A read-only mode (setting) disables A and B everywhere and is checked on every action, not once.
+
+### 8.6 Data on the PC
+
+- Config and outbox are in the platform's config and data dirs (`dirs`), 0700 folders with 0600
+  files, written atomically.
+- Logs hold method names, error codes, sizes and durations only, never content, numbers,
+  tokens, nonces, proofs or client_refs. A test runs every module with logging at TRACE and
+  searches the output for planted secrets.
+- Screenshots and recordings are saved only where the user says, 0600.
+
+### 8.7 Supply chain
+
+The same gate as amp: `security/supply-chain-cargo.toml`, a reviewed `cargo_baseline/` per
+crate, crates at least 14 days old, RustSec and OSV, YARA. Actions are pinned by commit.
+`Cargo.lock` is committed.
+
+---
+
+## 9. Freeze safety: a strict project rule
+
+**Rule:** the GUI thread renders, reads snapshots and sends commands. Nothing else.
+
+1. **Forbidden on the GUI thread:**
+   - any socket, ADB or companion call;
+   - `std::fs` (including `metadata`, `read_dir`, `canonicalize`, settings save and fsync);
+   - process spawn;
+   - DNS;
+   - image decode;
+   - regex or search over more than one screen's worth of data;
+   - locks that a worker can hold for more than O(1);
+   - blocking `recv`, and `join`.
+
+   It is enforced in three ways:
+   - (a) code review;
+   - (b) `scripts/check_gui_thread.py`, run in CI, greps the `ui/` modules for `std::fs::`,
+     `TcpStream`, `Command::new`, `.recv()`, `.join()`, `read_to_`, `File::`;
+   - (c) a debug-build guard: worker-only APIs call `assert_not_gui_thread()`.
+2. **Every worker call has a deadline and a cancel** (3.3). There are no unbounded waits
+   anywhere.
+3. **Results come in as events** over a crossbeam channel, with `ctx.request_repaint()`. The
+   GUI drains at most a frame budget's worth per frame (4 ms of event handling); the rest waits
+   for the next frame.
+4. **Per-frame budgets:**
+   - virtualized lists (`ScrollArea::show_rows`) for files, apps, logcat and messages;
+   - text layout only for visible rows;
+   - lines cut for layout (2,000 chars);
+   - CJK, emoji and bidi-heavy lines are tested;
+   - video: one texture upload per paint, the latest frame wins.
+5. **Nothing flashes:**
+   - no window before the first frame is ready (eframe's `visible` after the first paint);
+   - the theme is resolved before the first frame;
+   - rows are keyed, sorted stably and kept while a refresh runs; spinners show only after
+     300 ms;
+   - the live view keeps the last frame until a new key frame has decoded (no black frames);
+   - no console window on Windows (`windows_subsystem = "windows"`);
+   - child processes get CREATE_NO_WINDOW.
+6. **Tests that fail on the old code** (memory rule): time-budget tests drive `App::update`
+   (egui_kittest harness, no GPU) while the fake ADB server is hostile in each of these ways:
+   - it never answers;
+   - it trickles 1 byte/s;
+   - it floods 100 MB of logcat;
+   - it sends a 70 MB line;
+   - it answers garbage;
+   - 64 devices flap every 100 ms.
+
+   The assertion: every frame stays under 50 ms and the UI stays responsive.
+7. **Exit:** closing the window with a write job running asks first ("Keep waiting" is the
+   default). A worker that does not stop within 2 s is left to the process exit. The GUI never
+   waits for it.
+
+---
+
+## 10. Testing
+
+- **buddy-fake:**
+  - a threaded fake adb server with a fake phone model: a VFS with byte names, packages,
+    props, a logcat source, a shell interpreter for the commands we send (an argv parser, not a
+    real sh), and companion sessions from the companion repo's `protocol/fixtures`;
+  - per-stream timing, independent per connection;
+  - hostile modes as in 9.6, twin devices (the same serial), replug (a new transport_id) and a
+    mode change;
+  - the fakes must model what bit axross: duplicates, replugs, events before answers, and id
+    reuse across restarts.
+- Unit tests:
+  - the wire codecs, with a captured byte-exact transcript;
+  - quoting (random round trips);
+  - the `devices-l` parser, the logcat binary parser, the dumpsys and pm parsers with imitation
+    attacks;
+  - the DER reader;
+  - the H.264 NAL splitter.
+- GUI tests with `egui_kittest` (without wgpu; a snapshot feature only for docs pictures).
+- Two-process SIGKILL tests for the outbox (P4).
+- Linux CI runs everything. macOS and Windows run lib, bin and integration tests without a GPU
+  window.
+
+---
+
+## 11. Packaging and CI (as amp)
+
+- `ci.yml`: the supply-chain gate first (the same pinned axross gate checkout as amp); then a
+  matrix of ubuntu-24.04, macos-latest and windows-2022 running fmt, clippy `-D warnings`,
+  `scripts/check_gui_thread.py`, tests (with test-failure annotations) and a release build.
+  Windows checks the PE subsystem.
+- `release.yml` (P7): Linux built on an old glibc (AlmaLinux 9 container, glibc floor 2.34)
+  plus an AppImage; macOS universal plus a DMG; a Windows zip; `THIRD_PARTY_LICENSES*.md` per
+  target from `scripts/third_party_licenses.py --check`; SHA256SUMS signed with the release
+  key (Ed25519 through ring); an updater as in amp.
+- Runtime requirement: Android platform-tools (adb, fastboot). The program finds `adb` only to
+  offer "Start the ADB server" (asked, never silent), by absolute path.
+
+---
+
+## 12. Lessons from the axross reviews (all binding)
+
+These come from reviews android 1–5 and messages 1–6 (★ = rated High there).
+- **Devices:**
+  - ★ duplicate serials are two devices, keyed by transport_id;
+  - ★ a generation counter per device, with the snapshot taken before the question;
+  - reconnects bind to the same transport or fail;
+  - placeholder serials;
+  - unique-prefix labels.
+- **Destructive actions:**
+  - ★ quitting during a write asks;
+  - an allow-list for "no typed serial needed";
+  - stamps on images;
+  - the journal with a random end mark;
+  - TERM then KILL to the process group.
+- **Freezes:**
+  - ★ regex in linear time, debounced;
+  - ★ decoding off the GUI thread;
+  - ★ image bombs: sniffed formats and pixel caps;
+  - ★ event bursts coalesced, with hash indexes;
+  - no fsync or locks on the GUI thread;
+  - layout of long lines;
+  - "view == model".
+- **ADB wire:**
+  - ★ a stream timeout is not a link error;
+  - no resync after a partial packet;
+  - bounded stores;
+  - wall-clock deadlines per chunk;
+  - reply ids checked;
+  - the kept shell turned off at once on a refusal.
+- **Companion:**
+  - ★ the APK digest is pinned, with no own signature parsing;
+  - ★ mutual HMAC against socket squatting;
+  - ★ one reconnect supervisor;
+  - ★ the reader never blocks on the consumer;
+  - strict hello types.
+- **Sends:**
+  - ★ Stop cancels queued sends;
+  - ★ three outcomes, "not sent" only on proof;
+  - ★ one confirmation chokepoint;
+  - ★ match by client_ref;
+  - the clock-free not_found;
+  - ★ an uncertain send keeps its text;
+  - outbox state rules (persist before clearing, leases, tombstones).
+- **Persistence:** temp + fsync + rename + dir fsync, 0600/0700, `.corrupt`, a sweep of `.part`
+  files.
+- **Privacy:**
+  - ★ cache keys globally unique (message id, part);
+  - no content in logs at any level;
+  - a global privacy mode on every text path;
+  - bidi and controls stripped from reports.
+- **Tests:** hostile fakes; independent stream timing; SIGKILL tests; and re-finding rows after
+  pumping events.
+
+---
+
+## 13. Third-party code
+
+All crates are under MIT, Apache-2.0, BSD, Zlib or ISC; this is checked by the third-party
+script. openh264 (BSD-2) carries Cisco's licence text. egui's fonts (OFL, UFL) are listed as in
+amp. No GPL code is linked. platform-tools are not shipped; the user installs them.
+
+---
+
+## 14. Decisions (taken 2026-11-30 by the lead, until the user says otherwise)
+
+| # | decision |
+|---|---|
+| D1 | Revision 3 ships as companion **0.2.0** in the same APK; every new feature is off by default |
+| D2 | v1: **JPEG frames only**. H.264 later through Cisco's prebuilt OpenH264, downloaded only on the user's explicit request; the decoder interface allows it (section 6) |
+| D3 | Direct USB without an adb server: deferred to P8 |
+| D4 | No shell-uid helper |
+| D5 | The DNS observer is a **separate APK**; the companion keeps "no network" |
+| D6 | Reverse DNS on the PC: off by default |
+| D7 | Drag out to the OS: "Save to…" in v1 |
+| D8 | static.crates.io / index.crates.io: asked of the user; until then the build uses the local crate cache only |
+| D9 | The binary is `axross-android-buddy` |

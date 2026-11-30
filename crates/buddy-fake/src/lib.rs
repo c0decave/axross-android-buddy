@@ -1,0 +1,437 @@
+//! A fake adb server with fake phones, for the tests.
+//!
+//! It speaks the server's host protocol byte for byte (smart sockets,
+//! `host:devices-l`, `host:track-devices-l`, `host:transport-id:`, features)
+//! and the device services the buddy uses (`shell,v2`, `shell:`, `exec:`,
+//! `sync:`, `reboot:`), each connection on a thread of its own - so streams
+//! have independent timing, as on a real server. A small argv interpreter
+//! stands in for the phone's shell (it parses the quoting the buddy sends;
+//! it is not a real sh).
+//!
+//! Hostile modes ([`Mode`]) make it never answer, trickle, answer garbage or
+//! flood - what the freeze tests need. The phone model has what bit axross's
+//! fakes: two phones with one serial, replugs (a new transport id), state
+//! changes.
+
+mod phone;
+mod shell;
+mod sync;
+
+pub use phone::{FakeLog, FakePackage, Node, Phone};
+
+use std::collections::BTreeMap;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::Duration;
+
+/// How the server behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Normal,
+    /// Accepts connections, reads, never answers.
+    Mute,
+    /// Answers one byte at a time, this many ms apart.
+    Trickle(u64),
+    /// Answers bytes that are not the protocol.
+    Garbage,
+    /// Closes every connection at once.
+    Refuse,
+}
+
+/// One phone as the server lists it.
+#[derive(Clone)]
+pub struct Slot {
+    pub serial: String,
+    pub transport_id: u64,
+    pub state: String,
+    pub phone: Arc<Mutex<Phone>>,
+}
+
+struct State {
+    slots: Vec<Slot>,
+    next_transport: u64,
+    mode: Mode,
+    /// Bumped on every change of the list (track-devices waits on it).
+    generation: u64,
+    /// Requests seen (service names, for the tests' checks).
+    log: Vec<String>,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
+    stop: AtomicBool,
+}
+
+/// A running fake server. Dropping it stops it.
+pub struct FakeServer {
+    pub addr: SocketAddr,
+    shared: Arc<Shared>,
+}
+
+impl FakeServer {
+    pub fn start() -> FakeServer {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().unwrap();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                slots: Vec::new(),
+                next_transport: 1,
+                mode: Mode::Normal,
+                generation: 0,
+                log: Vec::new(),
+            }),
+            changed: Condvar::new(),
+            stop: AtomicBool::new(false),
+        });
+        let s = shared.clone();
+        thread::Builder::new()
+            .name("fake-adb-accept".into())
+            .spawn(move || {
+                for conn in listener.incoming() {
+                    if s.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(conn) = conn else { continue };
+                    let s = s.clone();
+                    let _ = thread::Builder::new()
+                        .name("fake-adb-conn".into())
+                        .spawn(move || {
+                            let _ = serve(conn, &s);
+                        });
+                }
+            })
+            .unwrap();
+        FakeServer { addr, shared }
+    }
+
+    /// Adds a phone (state "device"); returns its transport id.
+    pub fn add_phone(&self, serial: &str, phone: Phone) -> u64 {
+        self.add(serial, "device", Arc::new(Mutex::new(phone)))
+    }
+
+    pub fn add(&self, serial: &str, state: &str, phone: Arc<Mutex<Phone>>) -> u64 {
+        let mut st = self.shared.state.lock().unwrap();
+        let id = st.next_transport;
+        st.next_transport += 1;
+        st.slots.push(Slot {
+            serial: serial.to_owned(),
+            transport_id: id,
+            state: state.to_owned(),
+            phone,
+        });
+        st.generation += 1;
+        self.shared.changed.notify_all();
+        id
+    }
+
+    pub fn remove(&self, transport_id: u64) {
+        let mut st = self.shared.state.lock().unwrap();
+        st.slots.retain(|s| s.transport_id != transport_id);
+        st.generation += 1;
+        self.shared.changed.notify_all();
+    }
+
+    /// Unplugs and plugs a phone back in: same serial, a new transport id.
+    pub fn replug(&self, transport_id: u64) -> u64 {
+        let slot = {
+            let st = self.shared.state.lock().unwrap();
+            st.slots
+                .iter()
+                .find(|s| s.transport_id == transport_id)
+                .cloned()
+        };
+        let slot = slot.expect("no such transport");
+        self.remove(transport_id);
+        self.add(&slot.serial, &slot.state, slot.phone)
+    }
+
+    pub fn set_state(&self, transport_id: u64, state: &str) {
+        let mut st = self.shared.state.lock().unwrap();
+        for s in st.slots.iter_mut() {
+            if s.transport_id == transport_id {
+                s.state = state.to_owned();
+            }
+        }
+        st.generation += 1;
+        self.shared.changed.notify_all();
+    }
+
+    pub fn phone(&self, transport_id: u64) -> Arc<Mutex<Phone>> {
+        let st = self.shared.state.lock().unwrap();
+        st.slots
+            .iter()
+            .find(|s| s.transport_id == transport_id)
+            .map(|s| s.phone.clone())
+            .expect("no such transport")
+    }
+
+    pub fn set_mode(&self, mode: Mode) {
+        self.shared.state.lock().unwrap().mode = mode;
+    }
+
+    /// The requests seen so far (host requests and services).
+    pub fn requests(&self) -> Vec<String> {
+        self.shared.state.lock().unwrap().log.clone()
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.changed.notify_all();
+        // (wakes the accept loop)
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+    }
+}
+
+/// What the client's side looks like to the handlers: hostile modes applied
+/// on writes.
+pub(crate) struct Peer {
+    pub stream: TcpStream,
+    pub mode: Mode,
+}
+
+impl Peer {
+    pub fn send(&mut self, b: &[u8]) -> io::Result<()> {
+        match self.mode {
+            Mode::Trickle(ms) => {
+                for &c in b {
+                    self.stream.write_all(&[c])?;
+                    thread::sleep(Duration::from_millis(ms));
+                }
+                Ok(())
+            }
+            Mode::Garbage => self.stream.write_all(&vec![b'?'; b.len().max(4)]),
+            _ => self.stream.write_all(b),
+        }
+    }
+
+    pub fn okay(&mut self) -> io::Result<()> {
+        self.send(b"OKAY")
+    }
+
+    pub fn fail(&mut self, msg: &str) -> io::Result<()> {
+        let mut m = format!("FAIL{:04x}", msg.len()).into_bytes();
+        m.extend_from_slice(msg.as_bytes());
+        self.send(&m)
+    }
+
+    pub fn hex_block(&mut self, b: &[u8]) -> io::Result<()> {
+        let mut m = format!("{:04x}", b.len()).into_bytes();
+        m.extend_from_slice(b);
+        self.send(&m)
+    }
+
+    pub fn read_exact(&mut self, b: &mut [u8]) -> io::Result<()> {
+        self.stream.read_exact(b)
+    }
+
+    pub fn read_request(&mut self) -> io::Result<Vec<u8>> {
+        let mut hex = [0u8; 4];
+        self.stream.read_exact(&mut hex)?;
+        let s = std::str::from_utf8(&hex).map_err(|_| io::ErrorKind::InvalidData)?;
+        let len = usize::from_str_radix(s, 16).map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut b = vec![0u8; len];
+        self.stream.read_exact(&mut b)?;
+        Ok(b)
+    }
+}
+
+fn devices_text(slots: &[Slot]) -> String {
+    let mut s = String::new();
+    for d in slots {
+        let p = d.phone.lock().unwrap();
+        s.push_str(&format!(
+            "{:<22} {} product:{} model:{} device:{} transport_id:{}\n",
+            d.serial, d.state, p.product, p.model, p.device, d.transport_id
+        ));
+    }
+    s
+}
+
+fn serve(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
+    stream.set_nodelay(true).ok();
+    let mode = shared.state.lock().unwrap().mode;
+    let mut peer = Peer { stream, mode };
+    match mode {
+        Mode::Refuse => return Ok(()),
+        Mode::Mute => {
+            // read whatever comes, answer nothing, until the client gives up
+            let mut b = [0u8; 4096];
+            while peer.stream.read(&mut b)? > 0 {}
+            return Ok(());
+        }
+        _ => {}
+    }
+    let req = peer.read_request()?;
+    let req = String::from_utf8_lossy(&req).into_owned();
+    shared.state.lock().unwrap().log.push(req.clone());
+    match req.as_str() {
+        "host:version" => {
+            peer.okay()?;
+            peer.hex_block(b"0029")
+        }
+        "host:devices-l" | "host:devices" => {
+            let text = devices_text(&shared.state.lock().unwrap().slots);
+            peer.okay()?;
+            peer.hex_block(text.as_bytes())
+        }
+        "host:track-devices-l" | "host:track-devices" => track(peer, shared),
+        r if r.starts_with("host-transport-id:") || r.starts_with("host-serial:") => {
+            let Some(slot) = find_host_prefixed(r, shared) else {
+                return peer.fail("device not found");
+            };
+            if r.ends_with(":features") {
+                let f = slot.phone.lock().unwrap().features.clone();
+                peer.okay()?;
+                peer.hex_block(f.as_bytes())
+            } else {
+                peer.fail("unknown host service")
+            }
+        }
+        r if r.starts_with("host:transport-id:") || r.starts_with("host:transport:") => {
+            let slot = {
+                let st = shared.state.lock().unwrap();
+                if let Some(id) = r.strip_prefix("host:transport-id:") {
+                    let id: u64 = id.parse().unwrap_or(0);
+                    st.slots.iter().find(|s| s.transport_id == id).cloned()
+                } else {
+                    let serial = r.strip_prefix("host:transport:").unwrap();
+                    let hits: Vec<_> = st.slots.iter().filter(|s| s.serial == serial).collect();
+                    if hits.len() > 1 {
+                        drop(hits);
+                        drop(st);
+                        return peer.fail("more than one device");
+                    }
+                    hits.first().map(|s| (*s).clone())
+                }
+            };
+            let Some(slot) = slot else {
+                return peer.fail("device not found");
+            };
+            if slot.state != "device" && slot.state != "recovery" {
+                return peer.fail(&format!("device {}", slot.state));
+            }
+            peer.okay()?;
+            let service = peer.read_request()?;
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .log
+                .push(String::from_utf8_lossy(&service).into_owned());
+            device_service(peer, &slot, &service)
+        }
+        _ => peer.fail("unknown host service"),
+    }
+}
+
+fn find_host_prefixed(r: &str, shared: &Arc<Shared>) -> Option<Slot> {
+    let st = shared.state.lock().unwrap();
+    if let Some(rest) = r.strip_prefix("host-transport-id:") {
+        let id: u64 = rest.split(':').next()?.parse().ok()?;
+        st.slots.iter().find(|s| s.transport_id == id).cloned()
+    } else {
+        let rest = r.strip_prefix("host-serial:")?;
+        let serial = rest.rsplit_once(':')?.0;
+        st.slots.iter().find(|s| s.serial == serial).cloned()
+    }
+}
+
+fn track(mut peer: Peer, shared: &Arc<Shared>) -> io::Result<()> {
+    peer.okay()?;
+    let mut seen = u64::MAX;
+    loop {
+        let (text, generation) = {
+            let mut st = shared.state.lock().unwrap();
+            while st.generation == seen && !shared.stop.load(Ordering::SeqCst) {
+                st = shared
+                    .changed
+                    .wait_timeout(st, Duration::from_millis(200))
+                    .unwrap()
+                    .0;
+            }
+            if shared.stop.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            (devices_text(&st.slots), st.generation)
+        };
+        seen = generation;
+        peer.hex_block(text.as_bytes())?;
+    }
+}
+
+fn device_service(mut peer: Peer, slot: &Slot, service: &[u8]) -> io::Result<()> {
+    let s = String::from_utf8_lossy(service).into_owned();
+    if let Some(rest) = strip(service, b"shell,v2,raw:").or_else(|| shell_v2_args(service)) {
+        if !slot.phone.lock().unwrap().shell_v2 {
+            return peer.fail("unknown service");
+        }
+        peer.okay()?;
+        return shell::run_v2(&mut peer, slot, rest);
+    }
+    if let Some(cmd) = strip(service, b"shell:") {
+        peer.okay()?;
+        return shell::run_raw(&mut peer, slot, cmd, true);
+    }
+    if let Some(cmd) = strip(service, b"exec:") {
+        peer.okay()?;
+        return shell::run_raw(&mut peer, slot, cmd, false);
+    }
+    if service == b"sync:" {
+        peer.okay()?;
+        return sync::serve(&mut peer, slot);
+    }
+    if let Some(target) = s.strip_prefix("reboot:") {
+        peer.okay()?;
+        slot.phone.lock().unwrap().reboots.push(target.to_owned());
+        return Ok(());
+    }
+    if let Some(name) = s.strip_prefix("localabstract:") {
+        let listening = slot.phone.lock().unwrap().abstract_sockets.contains(name);
+        if !listening {
+            return peer.fail("connection refused");
+        }
+        peer.okay()?;
+        // an echo service: what comes is sent back
+        let mut b = [0u8; 4096];
+        loop {
+            let n = peer.stream.read(&mut b)?;
+            if n == 0 {
+                return Ok(());
+            }
+            peer.send(&b[..n])?;
+        }
+    }
+    peer.fail("unknown service")
+}
+
+fn strip<'a>(b: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+    b.strip_prefix(prefix)
+}
+
+/// `shell,v2,<opts>:cmd` with other options than `raw`.
+fn shell_v2_args(b: &[u8]) -> Option<&[u8]> {
+    let rest = b.strip_prefix(b"shell,v2,")?;
+    let colon = rest.iter().position(|&c| c == b':')?;
+    Some(&rest[colon + 1..])
+}
+
+/// Files for a phone, from (path, content) pairs; folders made as needed.
+pub fn tree(files: &[(&[u8], &[u8])]) -> BTreeMap<Vec<u8>, Node> {
+    let mut t = BTreeMap::new();
+    t.insert(b"/".to_vec(), Node::dir());
+    for (path, content) in files {
+        let mut at = 1;
+        while let Some(i) = path[at..].iter().position(|&c| c == b'/') {
+            t.entry(path[..at + i].to_vec()).or_insert_with(Node::dir);
+            at += i + 1;
+        }
+        t.insert(path.to_vec(), Node::file(content));
+    }
+    t
+}

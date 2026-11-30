@@ -1,0 +1,756 @@
+//! The file manager: this computer on the left, the phone on the right.
+//! Copy with the buttons, F5, or by dragging rows between the panes (or
+//! files from the desktop onto the window). Listings come from workers and
+//! replace the old one only when they are there (no blank flash).
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use buddy_adb::Cancel;
+use buddy_adb::text::show_bytes;
+use buddy_device::Device;
+use buddy_device::files::{self, Conflict, Progress, RemoteEntry, Report};
+use buddy_device::info::human_bytes;
+use egui::{Key, RichText, Ui};
+
+use super::{AskAction, AskOut, delayed_spinner, error_label};
+use crate::jobs::{DeviceKey, Jobs, Pane};
+use crate::ops::{self, Direction, LocalEntry};
+
+/// Rows dragged from the PC pane.
+struct DragLocal(Vec<PathBuf>);
+/// Rows dragged from the phone pane.
+struct DragRemote(Vec<Vec<u8>>);
+
+pub struct Listing<T> {
+    pub items: Vec<T>,
+    pub loading_since: Option<Instant>,
+    pub error: Option<String>,
+    pub selected: BTreeSet<usize>,
+    /// The row a shift-click extends from.
+    anchor: Option<usize>,
+}
+
+impl<T> Default for Listing<T> {
+    fn default() -> Self {
+        Listing {
+            items: Vec::new(),
+            loading_since: None,
+            error: None,
+            selected: BTreeSet::new(),
+            anchor: None,
+        }
+    }
+}
+
+pub struct TransferRow {
+    pub id: u64,
+    pub label: String,
+    pub progress: Progress,
+    pub cancel: Cancel,
+    pub result: Option<Result<Report, String>>,
+    /// Which side to list again when it ends.
+    pub into_phone: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Local,
+    Remote,
+}
+
+pub struct FilesPane {
+    pub local_path: PathBuf,
+    local_edit: String,
+    pub local: Listing<LocalEntry>,
+    pub remote_path: Vec<u8>,
+    remote_edit: String,
+    pub remote: Listing<RemoteEntry>,
+    pub transfers: Vec<TransferRow>,
+    next_id: u64,
+    conflict: Conflict,
+    new_folder: Option<(Side, String)>,
+    rename: Option<(Vec<u8>, String)>,
+    started: bool,
+    focus: Side,
+}
+
+impl FilesPane {
+    pub fn new(home: &Path) -> FilesPane {
+        FilesPane {
+            local_path: home.to_path_buf(),
+            local_edit: home.display().to_string(),
+            local: Listing::default(),
+            remote_path: b"/sdcard".to_vec(),
+            remote_edit: "/sdcard".into(),
+            remote: Listing::default(),
+            transfers: Vec::new(),
+            next_id: 1,
+            conflict: Conflict::Skip,
+            new_folder: None,
+            rename: None,
+            started: false,
+            focus: Side::Remote,
+        }
+    }
+
+    /// The first listings, once the phone is open.
+    pub fn start(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if !self.started {
+            self.started = true;
+            self.go_local(jobs, key, self.local_path.clone());
+            self.go_remote(jobs, key, dev, self.remote_path.clone());
+        }
+    }
+
+    fn go_local(&mut self, jobs: &Jobs, key: &DeviceKey, path: PathBuf) {
+        self.local_edit = path.display().to_string();
+        self.local_path = path.clone();
+        self.local.loading_since = Some(Instant::now());
+        ops::list_local(jobs, key.clone(), path);
+    }
+
+    fn go_remote(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
+        self.remote_edit = String::from_utf8_lossy(&path).into_owned();
+        self.remote_path = path.clone();
+        self.remote.loading_since = Some(Instant::now());
+        ops::list_remote(jobs, key.clone(), dev.clone(), path);
+    }
+
+    pub fn refresh_both(&mut self, jobs: &Jobs, key: &DeviceKey, dev: Option<&Device>) {
+        if !self.started {
+            return;
+        }
+        self.go_local(jobs, key, self.local_path.clone());
+        if let Some(d) = dev {
+            self.go_remote(jobs, key, d, self.remote_path.clone());
+        }
+    }
+
+    pub fn local_listed(&mut self, path: PathBuf, result: Result<Vec<LocalEntry>, String>) {
+        if path != self.local_path {
+            return; // an older request
+        }
+        self.local.loading_since = None;
+        match result {
+            Ok(items) => {
+                self.local.items = items;
+                self.local.error = None;
+                self.local.selected.clear();
+            }
+            Err(e) => self.local.error = Some(e),
+        }
+    }
+
+    pub fn remote_listed(&mut self, path: Vec<u8>, result: Result<Vec<RemoteEntry>, String>) {
+        if path != self.remote_path {
+            return;
+        }
+        self.remote.loading_since = None;
+        match result {
+            Ok(items) => {
+                self.remote.items = items;
+                self.remote.error = None;
+                self.remote.selected.clear();
+            }
+            Err(e) => self.remote.error = Some(e),
+        }
+    }
+
+    pub fn progress(&mut self, id: u64, p: Progress) {
+        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+            t.progress = p;
+        }
+    }
+
+    pub fn transfer_done(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: Option<&Device>,
+        id: u64,
+        result: Result<Report, String>,
+    ) {
+        let into_phone = match self.transfers.iter_mut().find(|t| t.id == id) {
+            Some(t) => {
+                t.result = Some(result);
+                t.into_phone
+            }
+            None => return,
+        };
+        if into_phone {
+            if let Some(d) = dev {
+                self.go_remote(jobs, key, d, self.remote_path.clone());
+            }
+        } else {
+            self.go_local(jobs, key, self.local_path.clone());
+        }
+    }
+
+    pub fn cancel_all(&mut self) {
+        for t in &self.transfers {
+            if t.result.is_none() {
+                t.cancel.cancel();
+            }
+        }
+    }
+
+    fn start_transfer(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        dir: Direction,
+        label: String,
+    ) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let cancel = Cancel::new();
+        let into_phone = matches!(dir, Direction::Push { .. });
+        self.transfers.push(TransferRow {
+            id,
+            label,
+            progress: Progress::default(),
+            cancel: cancel.clone(),
+            result: None,
+            into_phone,
+        });
+        ops::transfer(
+            jobs,
+            key.clone(),
+            dev.clone(),
+            id,
+            dir,
+            self.conflict,
+            cancel,
+        );
+    }
+
+    /// Files from the desktop (dropped on the window): to the phone's folder.
+    pub fn push_paths(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, paths: Vec<PathBuf>) {
+        let label = format!(
+            "{} item(s) → phone {}",
+            paths.len(),
+            show_bytes(&self.remote_path, 60)
+        );
+        let into = self.remote_path.clone();
+        self.start_transfer(
+            jobs,
+            key,
+            dev,
+            Direction::Push { local: paths, into },
+            label,
+        );
+    }
+
+    fn copy_to_phone(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let paths: Vec<PathBuf> = self
+            .local
+            .selected
+            .iter()
+            .filter_map(|&i| self.local.items.get(i))
+            .map(|e| e.path.clone())
+            .collect();
+        if !paths.is_empty() {
+            self.push_paths(jobs, key, dev, paths);
+        }
+    }
+
+    fn copy_to_pc(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let remote: Vec<Vec<u8>> = self.remote_selected();
+        if !remote.is_empty() {
+            self.pull_paths(jobs, key, dev, remote);
+        }
+    }
+
+    fn pull_paths(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, remote: Vec<Vec<u8>>) {
+        let label = format!("{} item(s) → {}", remote.len(), self.local_path.display());
+        let into = self.local_path.clone();
+        self.start_transfer(jobs, key, dev, Direction::Pull { remote, into }, label);
+    }
+
+    fn remote_selected(&self) -> Vec<Vec<u8>> {
+        self.remote
+            .selected
+            .iter()
+            .filter_map(|&i| self.remote.items.get(i))
+            .map(|e| files::join(&self.remote_path, &e.name))
+            .collect()
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        ask: &mut AskOut,
+    ) {
+        self.keys(ui, jobs, key, dev, ask);
+        ui.horizontal(|ui| {
+            if ui
+                .button("Copy to phone →")
+                .on_hover_text("F5 with the PC side focused")
+                .clicked()
+            {
+                self.copy_to_phone(jobs, key, dev);
+            }
+            if ui
+                .button("← Save to PC")
+                .on_hover_text("F5 with the phone side focused")
+                .clicked()
+            {
+                self.copy_to_pc(jobs, key, dev);
+            }
+            ui.separator();
+            if ui.button("New folder").clicked() {
+                self.new_folder = Some((self.focus, String::new()));
+            }
+            let one_remote = self.remote.selected.len() == 1;
+            if ui
+                .add_enabled(one_remote, egui::Button::new("Rename"))
+                .clicked()
+                && let Some(e) = self
+                    .remote
+                    .selected
+                    .first()
+                    .and_then(|&i| self.remote.items.get(i))
+            {
+                self.rename = Some((
+                    files::join(&self.remote_path, &e.name),
+                    String::from_utf8_lossy(&e.name).into_owned(),
+                ));
+            }
+            if ui
+                .add_enabled(
+                    !self.remote.selected.is_empty(),
+                    egui::Button::new("Delete on phone…"),
+                )
+                .clicked()
+            {
+                self.ask_delete(ask);
+            }
+            ui.separator();
+            ui.label("If it exists:");
+            ui.selectable_value(&mut self.conflict, Conflict::Skip, "skip");
+            ui.selectable_value(&mut self.conflict, Conflict::Overwrite, "overwrite");
+        });
+        self.small_dialogs(ui, jobs, key, dev);
+        let transfers_h = if self.transfers.is_empty() {
+            0.0
+        } else {
+            110.0
+        };
+        let h = (ui.available_height() - transfers_h).max(120.0);
+        ui.columns(2, |cols| {
+            cols[0].set_min_height(h);
+            cols[1].set_min_height(h);
+            self.local_side(&mut cols[0], jobs, key, dev, h);
+            self.remote_side(&mut cols[1], jobs, key, dev, h);
+        });
+        self.transfer_list(ui);
+    }
+
+    fn keys(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, ask: &mut AskOut) {
+        if ui.memory(|m| m.focused().is_some()) {
+            return; // typing in a field
+        }
+        let (f5, f7, f8, del) = ui.input(|i| {
+            (
+                i.key_pressed(Key::F5),
+                i.key_pressed(Key::F7),
+                i.key_pressed(Key::F8),
+                i.key_pressed(Key::Delete),
+            )
+        });
+        if f5 {
+            match self.focus {
+                Side::Local => self.copy_to_phone(jobs, key, dev),
+                Side::Remote => self.copy_to_pc(jobs, key, dev),
+            }
+        }
+        if f7 {
+            self.new_folder = Some((self.focus, String::new()));
+        }
+        if (f8 || del) && self.focus == Side::Remote && !self.remote.selected.is_empty() {
+            self.ask_delete(ask);
+        }
+    }
+
+    fn ask_delete(&self, ask: &mut AskOut) {
+        let paths = self.remote_selected();
+        let mut names: Vec<String> = paths.iter().take(5).map(|p| show_bytes(p, 80)).collect();
+        if paths.len() > 5 {
+            names.push(format!("… and {} more", paths.len() - 5));
+        }
+        let folders = self
+            .remote
+            .selected
+            .iter()
+            .filter_map(|&i| self.remote.items.get(i))
+            .filter(|e| e.is_dir())
+            .count();
+        let body = format!(
+            "Delete {} item(s){} on the phone? This cannot be undone.\n\n{}",
+            paths.len(),
+            if folders > 0 {
+                format!(", {folders} of them folders with everything in them")
+            } else {
+                String::new()
+            },
+            names.join("\n")
+        );
+        *ask = Some((
+            "Delete on the phone".into(),
+            body,
+            "Delete".into(),
+            AskAction::Delete(paths),
+        ));
+    }
+
+    fn small_dialogs(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if let Some((side, name)) = &mut self.new_folder {
+            let side = *side;
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label(if side == Side::Remote {
+                    "New folder on the phone:"
+                } else {
+                    "New folder here:"
+                });
+                let r = ui.text_edit_singleline(name);
+                r.request_focus();
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                    || ui.button("Make").clicked()
+                {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                    done = Some(false);
+                }
+            });
+            if let Some(ok) = done {
+                let name = std::mem::take(name);
+                self.new_folder = None;
+                let valid = !name.is_empty() && !name.contains('/') && name != "." && name != "..";
+                if ok && valid {
+                    match side {
+                        Side::Remote => ops::change(
+                            jobs,
+                            key.clone(),
+                            dev.clone(),
+                            Pane::Files,
+                            ops::Change::Mkdir(files::join(&self.remote_path, name.as_bytes())),
+                        ),
+                        Side::Local => ops::change(
+                            jobs,
+                            key.clone(),
+                            dev.clone(),
+                            Pane::Files,
+                            ops::Change::MkdirLocal(self.local_path.join(&name)),
+                        ),
+                    }
+                }
+            }
+        }
+        if let Some((from, name)) = &mut self.rename {
+            let mut done = None;
+            ui.horizontal(|ui| {
+                ui.label("New name:");
+                let r = ui.text_edit_singleline(name);
+                if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                    || ui.button("Rename").clicked()
+                {
+                    done = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    done = Some(false);
+                }
+            });
+            if let Some(ok) = done {
+                let (from, name) = (from.clone(), std::mem::take(name));
+                self.rename = None;
+                if ok && !name.is_empty() && !name.contains('/') && name != "." && name != ".." {
+                    let to = files::join(&files::parent(&from), name.as_bytes());
+                    ops::change(
+                        jobs,
+                        key.clone(),
+                        dev.clone(),
+                        Pane::Files,
+                        ops::Change::Rename { from, to },
+                    );
+                }
+            }
+        }
+    }
+
+    fn local_side(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, h: f32) {
+        ui.horizontal(|ui| {
+            ui.strong("This computer");
+            delayed_spinner(ui, self.local.loading_since);
+        });
+        ui.horizontal(|ui| {
+            if ui.button("⬆").on_hover_text("Up").clicked()
+                && let Some(p) = self.local_path.parent()
+            {
+                self.go_local(jobs, key, p.to_path_buf());
+            }
+            let r = ui
+                .add(egui::TextEdit::singleline(&mut self.local_edit).desired_width(f32::INFINITY));
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.go_local(jobs, key, PathBuf::from(self.local_edit.clone()));
+            }
+        });
+        if let Some(e) = &self.local.error {
+            error_label(ui, e);
+        }
+        let mut enter = None;
+        let frame = egui::Frame::default().inner_margin(2.0);
+        let (_, dropped) = ui.dnd_drop_zone::<DragRemote, ()>(frame, |ui| {
+            ui.set_min_height(h - 60.0);
+            ui.set_min_width(ui.available_width());
+            let rows = self.local.items.len();
+            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+            let selected_paths: Vec<PathBuf> = self
+                .local
+                .selected
+                .iter()
+                .filter_map(|&i| self.local.items.get(i))
+                .map(|e| e.path.clone())
+                .collect();
+            egui::ScrollArea::vertical()
+                .id_salt("local-rows")
+                .max_height(h - 60.0)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, rows, |ui, range| {
+                    for i in range {
+                        let e = &self.local.items[i];
+                        let sel = self.local.selected.contains(&i);
+                        let text = format!(
+                            "{} {}{}",
+                            if e.is_dir { "🗀" } else { "🗋" },
+                            e.name,
+                            if e.is_dir {
+                                String::new()
+                            } else {
+                                format!("   {}", human_bytes(e.size))
+                            }
+                        );
+                        let r = ui
+                            .add(egui::Button::selectable(sel, text).truncate())
+                            .interact(egui::Sense::drag());
+                        if r.drag_started() && !sel {
+                            self.local.selected = [i].into();
+                        }
+                        let payload = if sel {
+                            selected_paths.clone()
+                        } else {
+                            vec![e.path.clone()]
+                        };
+                        r.dnd_set_drag_payload(DragLocal(payload));
+                        if r.double_clicked() && e.is_dir {
+                            enter = Some(e.path.clone());
+                        } else if r.clicked() {
+                            self.focus = Side::Local;
+                            select(&mut self.local.selected, &mut self.local.anchor, i, ui);
+                        }
+                    }
+                });
+        });
+        if let Some(p) = enter {
+            self.go_local(jobs, key, p);
+        }
+        if let Some(d) = dropped {
+            let d: Arc<DragRemote> = d;
+            self.pull_paths(jobs, key, dev, d.0.clone());
+        }
+    }
+
+    fn remote_side(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, h: f32) {
+        ui.horizontal(|ui| {
+            ui.strong("Phone");
+            delayed_spinner(ui, self.remote.loading_since);
+        });
+        ui.horizontal(|ui| {
+            if ui.button("⬆").on_hover_text("Up").clicked() {
+                let up = files::parent(&self.remote_path);
+                self.go_remote(jobs, key, dev, up);
+            }
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.remote_edit).desired_width(f32::INFINITY),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let p = self.remote_edit.clone().into_bytes();
+                if p.starts_with(b"/") {
+                    self.go_remote(jobs, key, dev, p);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for (label, path) in [
+                ("Storage", &b"/sdcard"[..]),
+                ("Download", b"/sdcard/Download"),
+                ("Camera", b"/sdcard/DCIM"),
+                ("tmp", b"/data/local/tmp"),
+            ] {
+                if ui.small_button(label).clicked() {
+                    self.go_remote(jobs, key, dev, path.to_vec());
+                }
+            }
+        });
+        if let Some(e) = &self.remote.error {
+            error_label(ui, e);
+        }
+        let mut enter = None;
+        let frame = egui::Frame::default().inner_margin(2.0);
+        let (_, dropped) = ui.dnd_drop_zone::<DragLocal, ()>(frame, |ui| {
+            ui.set_min_height(h - 80.0);
+            ui.set_min_width(ui.available_width());
+            let rows = self.remote.items.len();
+            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+            let selected = self.remote_selected();
+            egui::ScrollArea::vertical()
+                .id_salt("remote-rows")
+                .max_height(h - 80.0)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_h, rows, |ui, range| {
+                    for i in range {
+                        let e = &self.remote.items[i];
+                        let sel = self.remote.selected.contains(&i);
+                        let icon = if e.stat.is_symlink() {
+                            "⮫"
+                        } else if e.is_dir() {
+                            "🗀"
+                        } else {
+                            "🗋"
+                        };
+                        let text = format!(
+                            "{icon} {}{}",
+                            show_bytes(&e.name, 300),
+                            if e.is_dir() {
+                                String::new()
+                            } else {
+                                format!("   {}", human_bytes(e.stat.size))
+                            }
+                        );
+                        let r = ui
+                            .add(egui::Button::selectable(sel, text).truncate())
+                            .interact(egui::Sense::drag());
+                        if r.drag_started() && !sel {
+                            self.remote.selected = [i].into();
+                        }
+                        let path = files::join(&self.remote_path, &e.name);
+                        let payload = if sel {
+                            selected.clone()
+                        } else {
+                            vec![path.clone()]
+                        };
+                        r.dnd_set_drag_payload(DragRemote(payload));
+                        if r.double_clicked() && e.is_dir() {
+                            enter = Some(path);
+                        } else if r.clicked() {
+                            self.focus = Side::Remote;
+                            select(&mut self.remote.selected, &mut self.remote.anchor, i, ui);
+                        }
+                    }
+                });
+        });
+        if let Some(p) = enter {
+            self.go_remote(jobs, key, dev, p);
+        }
+        if let Some(d) = dropped {
+            let d: Arc<DragLocal> = d;
+            self.push_paths(jobs, key, dev, d.0.clone());
+        }
+    }
+
+    fn transfer_list(&mut self, ui: &mut Ui) {
+        if self.transfers.is_empty() {
+            return;
+        }
+        ui.separator();
+        let mut dismiss = None;
+        egui::ScrollArea::vertical()
+            .id_salt("transfers")
+            .max_height(90.0)
+            .show(ui, |ui| {
+                for t in self.transfers.iter().rev() {
+                    ui.horizontal(|ui| {
+                        ui.label(&t.label);
+                        match &t.result {
+                            None => {
+                                let p = &t.progress;
+                                let frac = if p.bytes_total > 0 {
+                                    p.bytes_done as f32 / p.bytes_total as f32
+                                } else {
+                                    0.0
+                                };
+                                ui.add(egui::ProgressBar::new(frac).desired_width(160.0).text(
+                                    format!(
+                                        "{} / {} · {}/{} files",
+                                        human_bytes(p.bytes_done),
+                                        human_bytes(p.bytes_total),
+                                        p.files_done,
+                                        p.files_total
+                                    ),
+                                ));
+                                if ui.small_button("Cancel").clicked() {
+                                    t.cancel.cancel();
+                                }
+                            }
+                            Some(Ok(r)) => {
+                                ui.label(RichText::new(format!(
+                                    "done: {} file(s), {}{}{}",
+                                    r.files,
+                                    human_bytes(r.bytes),
+                                    if r.skipped > 0 {
+                                        format!(", {} skipped (exist)", r.skipped)
+                                    } else {
+                                        String::new()
+                                    },
+                                    if r.renamed > 0 {
+                                        format!(", {} renamed for this computer", r.renamed)
+                                    } else {
+                                        String::new()
+                                    },
+                                )));
+                                if ui.small_button("✕").clicked() {
+                                    dismiss = Some(t.id);
+                                }
+                            }
+                            Some(Err(e)) => {
+                                error_label(ui, e);
+                                if ui.small_button("✕").clicked() {
+                                    dismiss = Some(t.id);
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+        if let Some(id) = dismiss {
+            self.transfers.retain(|t| t.id != id);
+        }
+    }
+}
+
+/// Click: this row; Ctrl/Cmd-click: toggle; Shift-click: a range.
+fn select(sel: &mut BTreeSet<usize>, anchor: &mut Option<usize>, i: usize, ui: &Ui) {
+    let m = ui.input(|i| i.modifiers);
+    if m.shift
+        && let Some(a) = *anchor
+    {
+        let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
+        sel.extend(lo..=hi);
+    } else if m.command {
+        if !sel.remove(&i) {
+            sel.insert(i);
+        }
+        *anchor = Some(i);
+    } else {
+        *sel = [i].into();
+        *anchor = Some(i);
+    }
+}

@@ -1,0 +1,229 @@
+//! The fake phone: files (byte paths), properties, packages, a log, and
+//! switches for the hostile tests.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Node {
+    Dir {
+        mode: u32,
+        mtime: u32,
+    },
+    File {
+        data: Vec<u8>,
+        mode: u32,
+        mtime: u32,
+    },
+    Symlink {
+        target: Vec<u8>,
+    },
+}
+
+impl Node {
+    pub fn dir() -> Node {
+        Node::Dir {
+            mode: 0o771,
+            mtime: 1_700_000_000,
+        }
+    }
+    pub fn file(data: &[u8]) -> Node {
+        Node::File {
+            data: data.to_vec(),
+            mode: 0o660,
+            mtime: 1_700_000_000,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FakePackage {
+    pub name: String,
+    pub path: String,
+    pub version_code: u64,
+    pub uid: u32,
+    pub system: bool,
+    pub disabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct FakeLog {
+    pub prio: u8,
+    pub tag: String,
+    pub msg: String,
+    pub pid: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Phone {
+    pub product: String,
+    pub model: String,
+    pub device: String,
+    pub features: String,
+    pub shell_v2: bool,
+    pub files: BTreeMap<Vec<u8>, Node>,
+    pub props: BTreeMap<String, String>,
+    pub packages: Vec<FakePackage>,
+    pub log: Vec<FakeLog>,
+    /// Logcat never ends and writes as fast as it can.
+    pub log_flood: bool,
+    /// Every shell command waits this long first.
+    pub shell_delay_ms: u64,
+    pub boot_id: String,
+    pub screencap: Vec<u8>,
+    pub reboots: Vec<String>,
+    /// Commands run (as the fake parsed them, words joined by spaces).
+    pub commands: Vec<String>,
+    pub installed: Vec<Vec<u8>>,
+    pub abstract_sockets: BTreeSet<String>,
+}
+
+impl Default for Phone {
+    fn default() -> Self {
+        Phone::new("Pixel_Fake")
+    }
+}
+
+/// A 1x1 PNG (what `screencap -p` gives, small).
+pub const PNG_1X1: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0xCF, 0xC0, 0xF0,
+    0x1F, 0x00, 0x05, 0x00, 0x01, 0xFF, 0x89, 0x99, 0x3D, 0x1D, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+    0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+impl Phone {
+    pub fn new(model: &str) -> Phone {
+        let mut props = BTreeMap::new();
+        for (k, v) in [
+            ("ro.product.model", model),
+            ("ro.product.manufacturer", "FakeCorp"),
+            ("ro.product.device", "fake"),
+            ("ro.serialno", "FAKESERIAL"),
+            ("ro.build.version.release", "15"),
+            ("ro.build.version.sdk", "35"),
+            ("ro.build.version.security_patch", "2026-11-01"),
+            (
+                "ro.build.fingerprint",
+                "fake/fake/fake:15/AP4A.261105/1:user/release-keys",
+            ),
+            ("ro.product.cpu.abi", "arm64-v8a"),
+            ("ro.boot.verifiedbootstate", "green"),
+            ("ro.boot.flash.locked", "1"),
+        ] {
+            props.insert(k.to_owned(), v.to_owned());
+        }
+        let files = crate::tree(&[
+            (b"/sdcard/Download/hello.txt", b"hello from the phone\n"),
+            (
+                b"/sdcard/DCIM/Camera/IMG_0001.jpg",
+                &[0xff, 0xd8, 0xff, 0xe0],
+            ),
+            (b"/data/local/tmp/.keep", b""),
+        ]);
+        Phone {
+            product: "fake_product".into(),
+            model: model.into(),
+            device: "fake".into(),
+            features: "shell_v2,cmd,stat_v2,ls_v2,fixed_push_mkdir,abb_exec".into(),
+            shell_v2: true,
+            files,
+            props,
+            packages: vec![
+                FakePackage {
+                    name: "com.android.settings".into(),
+                    path: "/system/priv-app/Settings/Settings.apk".into(),
+                    version_code: 35,
+                    uid: 1000,
+                    system: true,
+                    disabled: false,
+                },
+                FakePackage {
+                    name: "org.example.notes".into(),
+                    path: "/data/app/~~a==/org.example.notes-b==/base.apk".into(),
+                    version_code: 42,
+                    uid: 10123,
+                    system: false,
+                    disabled: false,
+                },
+            ],
+            log: vec![
+                FakeLog {
+                    prio: 4,
+                    tag: "ActivityManager".into(),
+                    msg: "Start proc 1234:org.example.notes".into(),
+                    pid: 600,
+                },
+                FakeLog {
+                    prio: 6,
+                    tag: "Notes".into(),
+                    msg: "a crash\nwith a second line".into(),
+                    pid: 1234,
+                },
+            ],
+            log_flood: false,
+            shell_delay_ms: 0,
+            boot_id: "8b2c6a0e-0000-4000-8000-00000000b007".into(),
+            screencap: PNG_1X1.to_vec(),
+            reboots: Vec::new(),
+            commands: Vec::new(),
+            installed: Vec::new(),
+            abstract_sockets: BTreeSet::new(),
+        }
+    }
+
+    /// The node a path leads to, symlinks followed (one level is enough).
+    pub fn resolve(&self, path: &[u8]) -> Option<(Vec<u8>, &Node)> {
+        let p = normalize(path);
+        match self.files.get(&p)? {
+            Node::Symlink { target } => {
+                let t = normalize(target);
+                self.files.get(&t).map(|n| (t, n))
+            }
+            n => Some((p, n)),
+        }
+    }
+
+    pub fn children(&self, dir: &[u8]) -> Vec<(Vec<u8>, &Node)> {
+        let mut prefix = normalize(dir);
+        if prefix != b"/" {
+            prefix.push(b'/');
+        }
+        self.files
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| k.len() > prefix.len() && !k[prefix.len()..].contains(&b'/'))
+            .map(|(k, n)| (k[prefix.len()..].to_vec(), n))
+            .collect()
+    }
+
+    pub fn remove_tree(&mut self, path: &[u8]) {
+        let p = normalize(path);
+        let mut prefix = p.clone();
+        prefix.push(b'/');
+        self.files.retain(|k, _| *k != p && !k.starts_with(&prefix));
+    }
+}
+
+/// `/a//b/./c/` -> `/a/b/c`.
+pub fn normalize(path: &[u8]) -> Vec<u8> {
+    let mut parts: Vec<&[u8]> = Vec::new();
+    for part in path.split(|&c| c == b'/') {
+        match part {
+            b"" | b"." => {}
+            b".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = Vec::new();
+    for p in parts {
+        out.push(b'/');
+        out.extend_from_slice(p);
+    }
+    if out.is_empty() {
+        out.push(b'/');
+    }
+    out
+}

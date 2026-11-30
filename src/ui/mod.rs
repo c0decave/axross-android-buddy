@@ -1,0 +1,696 @@
+//! The window. Everything here runs on the GUI thread and only draws, reads
+//! state and starts work through `crate::ops` (SPEC section 9): no socket,
+//! no file, no process, no blocking wait - `scripts/check_gui_thread.py`
+//! checks this folder for them in CI, and buddy-adb's guard panics in debug
+//! builds if a frame reaches a blocking call.
+
+pub mod apps;
+pub mod devices;
+pub mod files;
+pub mod info;
+pub mod logcat;
+pub mod shell;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use buddy_adb::{Adb, Cancel, DeviceEntry, DeviceState, RebootTarget};
+use buddy_device::Device;
+use buddy_device::identity::Identity;
+use crossbeam_channel::Receiver;
+use egui::{Color32, RichText, Ui};
+
+use crate::jobs::{DeviceKey, Event, Jobs, Pane};
+use crate::{hub, ops};
+
+/// The Logcat ring's size (for the tests).
+pub fn logcat_ring() -> usize {
+    logcat::RING
+}
+
+/// How long the GUI handles events in one frame; the rest waits.
+pub const EVENT_BUDGET: Duration = Duration::from_millis(4);
+/// A spinner shows only after this long (no flicker on fast answers).
+pub const SPINNER_DELAY: Duration = Duration::from_millis(300);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Files,
+    Apps,
+    Logcat,
+    Shell,
+    Info,
+}
+
+impl Tab {
+    const ALL: [Tab; 5] = [Tab::Files, Tab::Apps, Tab::Logcat, Tab::Shell, Tab::Info];
+    fn label(self) -> &'static str {
+        match self {
+            Tab::Files => "Files",
+            Tab::Apps => "Apps",
+            Tab::Logcat => "Logcat",
+            Tab::Shell => "Shell",
+            Tab::Info => "Device info",
+        }
+    }
+}
+
+/// One phone's window state. Kept while the phone is listed (and shown as
+/// gone after), so switching between phones keeps each one's panes.
+pub struct Session {
+    pub key: DeviceKey,
+    pub entry: DeviceEntry,
+    pub generation: u64,
+    pub present: bool,
+    pub device: Option<Device>,
+    pub identity: Option<Identity>,
+    pub opening: bool,
+    pub open_error: Option<String>,
+    pub tab: Tab,
+    pub files: files::FilesPane,
+    pub apps: apps::AppsPane,
+    pub logcat: logcat::LogcatPane,
+    pub shell: shell::ShellPane,
+    pub info: info::InfoPane,
+    /// The last result, for the status line (text, is an error).
+    pub notice: Option<(String, bool)>,
+}
+
+impl Session {
+    fn new(entry: &DeviceEntry, generation: u64, home: &std::path::Path) -> Session {
+        Session {
+            key: DeviceKey::of(entry),
+            entry: entry.clone(),
+            generation,
+            present: true,
+            device: None,
+            identity: None,
+            opening: false,
+            open_error: None,
+            tab: Tab::Files,
+            files: files::FilesPane::new(home),
+            apps: apps::AppsPane::default(),
+            logcat: logcat::LogcatPane::default(),
+            shell: shell::ShellPane::default(),
+            info: info::InfoPane::default(),
+            notice: None,
+        }
+    }
+
+    /// The device, when it is open and still listed.
+    pub fn ready(&self) -> Option<&Device> {
+        if self.present && self.entry.state.usable() {
+            self.device.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn stop_streams(&mut self) {
+        self.logcat.stop();
+        self.shell.stop();
+        self.files.cancel_all();
+    }
+}
+
+/// A question before an action that loses data (gate B, SPEC section 8.5).
+pub struct Ask {
+    pub key: DeviceKey,
+    pub generation: u64,
+    pub title: String,
+    pub body: String,
+    pub confirm: String,
+    pub action: AskAction,
+}
+
+pub enum AskAction {
+    Delete(Vec<Vec<u8>>),
+    Uninstall(String),
+    ClearData(String),
+    Reboot(RebootTarget),
+}
+
+pub struct App {
+    pub jobs: Jobs,
+    rx: Receiver<Event>,
+    pub adb: Adb,
+    hub_cancel: Cancel,
+    pub server_down: Option<String>,
+    pub devices: Vec<DeviceEntry>,
+    pub have_list: bool,
+    gens: HashMap<DeviceKey, (u64, DeviceState)>,
+    next_gen: u64,
+    pub selected: Option<DeviceKey>,
+    pub sessions: BTreeMap<DeviceKey, Session>,
+    home: PathBuf,
+    pub ask: Option<Ask>,
+    marked: bool,
+}
+
+impl App {
+    /// The app; the Hub starts following the adb server's devices.
+    pub fn new(ctx: &egui::Context, adb: Adb, home: PathBuf) -> App {
+        let (jobs, rx) = Jobs::new(ctx);
+        let hub_cancel = Cancel::new();
+        hub::start(&jobs, adb.clone(), hub_cancel.clone());
+        App {
+            jobs,
+            rx,
+            adb,
+            hub_cancel,
+            server_down: None,
+            devices: Vec::new(),
+            have_list: false,
+            gens: HashMap::new(),
+            next_gen: 1,
+            selected: None,
+            sessions: BTreeMap::new(),
+            home,
+            ask: None,
+            marked: false,
+        }
+    }
+
+    /// Everything but drawing: events, streams, debounced work.
+    pub fn logic(&mut self, ctx: &egui::Context) {
+        if !self.marked {
+            buddy_adb::guard::mark_gui_thread();
+            self.marked = true;
+        }
+        let start = Instant::now();
+        while start.elapsed() < EVENT_BUDGET {
+            match self.rx.try_recv() {
+                Ok(ev) => self.handle(ev),
+                Err(_) => break,
+            }
+        }
+        if !self.rx.is_empty() {
+            ctx.request_repaint();
+        }
+        let budget_end = Instant::now() + EVENT_BUDGET;
+        for s in self.sessions.values_mut() {
+            let more = s.logcat.ingest(budget_end);
+            s.logcat.tick(&self.jobs, &s.key);
+            if more || s.logcat.waiting() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        self.dropped_files(ctx);
+        // the selected phone opened when it can be
+        if let Some(key) = self.selected.clone()
+            && let Some(s) = self.sessions.get_mut(&key)
+            && s.present
+            && s.entry.state.usable()
+            && s.device.is_none()
+            && !s.opening
+            && s.open_error.is_none()
+        {
+            s.opening = true;
+            ops::open_device(&self.jobs, self.adb.clone(), key);
+        }
+    }
+
+    fn handle(&mut self, ev: Event) {
+        match ev {
+            Event::Devices(list) => self.devices_changed(list),
+            Event::ServerDown(why) => {
+                self.server_down = Some(why);
+                self.devices_changed(Vec::new());
+            }
+            Event::Opened { key, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.opening = false;
+                    match result {
+                        Ok((d, i)) => {
+                            s.device = Some(d);
+                            s.identity = Some(i);
+                            s.open_error = None;
+                            s.files.start(&self.jobs, &key, s.device.as_ref().unwrap());
+                        }
+                        Err(e) => s.open_error = Some(e),
+                    }
+                }
+            }
+            Event::LocalList { key, path, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files.local_listed(path, result);
+                }
+            }
+            Event::RemoteList { key, path, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files.remote_listed(path, result);
+                }
+            }
+            Event::Transfer { key, id, progress } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files.progress(id, progress);
+                }
+            }
+            Event::TransferDone { key, id, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files
+                        .transfer_done(&self.jobs, &key, s.device.as_ref(), id, result);
+                }
+            }
+            Event::Packages { key, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.apps.listed(result);
+                }
+            }
+            Event::Done {
+                key,
+                pane,
+                what,
+                result,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    let text = match &result {
+                        Ok(r) => format!("{what}: {r}"),
+                        Err(e) => format!("{what}: {e}"),
+                    };
+                    s.notice = Some((text, result.is_err()));
+                    match pane {
+                        Pane::Files => s.files.refresh_both(&self.jobs, &key, s.device.as_ref()),
+                        Pane::Apps => s.apps.after_action(&self.jobs, &key, s.device.as_ref()),
+                        Pane::Info => {}
+                    }
+                }
+            }
+            Event::LogEnded { key, error } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.logcat.ended(error);
+                }
+            }
+            Event::LogFiltered {
+                key,
+                generation,
+                upto,
+                seqs,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.logcat.filtered(generation, upto, seqs);
+                }
+            }
+            Event::ShellOutput {
+                key,
+                run,
+                text,
+                stderr,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.shell.output(run, &text, stderr);
+                }
+            }
+            Event::ShellDone { key, run, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.shell.done(run, result);
+                }
+            }
+            Event::Info { key, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.info.loaded(result);
+                }
+            }
+            Event::Screenshot { key, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.info.shot(result);
+                }
+            }
+        }
+    }
+
+    /// A new device list: generations bumped on any change, sessions made
+    /// for new phones and marked gone for those that left.
+    fn devices_changed(&mut self, list: Vec<DeviceEntry>) {
+        if !list.is_empty() || self.server_down.is_none() {
+            self.have_list = true;
+        }
+        let mut seen = Vec::new();
+        for e in &list {
+            let key = DeviceKey::of(e);
+            let changed = match self.gens.get(&key) {
+                Some((_, st)) => *st != e.state,
+                None => true,
+            };
+            if changed {
+                let g = self.next_gen;
+                self.next_gen += 1;
+                self.gens.insert(key.clone(), (g, e.state.clone()));
+            }
+            let generation = self.gens[&key].0;
+            let s = self
+                .sessions
+                .entry(key.clone())
+                .or_insert_with(|| Session::new(e, generation, &self.home));
+            if s.generation != generation || !s.present {
+                // a change of state: what was open is open no more
+                s.generation = generation;
+                s.device = None;
+                s.opening = false;
+                s.open_error = None;
+                s.stop_streams();
+            }
+            s.entry = e.clone();
+            s.present = true;
+            seen.push(key);
+        }
+        for (key, s) in self.sessions.iter_mut() {
+            if !seen.contains(key) && s.present {
+                s.present = false;
+                s.stop_streams();
+                self.gens.remove(key);
+            }
+        }
+        // (gone phones are forgotten unless selected)
+        let selected = self.selected.clone();
+        self.sessions
+            .retain(|k, s| s.present || Some(k) == selected.as_ref());
+        if self.ask.as_ref().is_some_and(|a| {
+            self.sessions
+                .get(&a.key)
+                .is_none_or(|s| s.generation != a.generation || !s.present)
+        }) {
+            // the phone asked about changed: the question is void
+            if let Some(a) = self.ask.take()
+                && let Some(s) = self.sessions.get_mut(&a.key)
+            {
+                s.notice = Some((
+                    "The phone changed while asking: nothing was done.".into(),
+                    true,
+                ));
+            }
+        }
+        if !list.is_empty() {
+            self.server_down = None;
+        }
+        self.devices = list;
+        // one usable phone and nothing chosen: that one
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|k| !self.sessions.contains_key(k))
+        {
+            let usable: Vec<_> = self.devices.iter().filter(|e| e.state.usable()).collect();
+            self.selected = if usable.len() == 1 {
+                Some(DeviceKey::of(usable[0]))
+            } else {
+                None
+            };
+        }
+    }
+
+    fn dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
+        let Some(s) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        let Some(dev) = s.ready().cloned() else {
+            return;
+        };
+        match s.tab {
+            Tab::Apps => {
+                for p in dropped {
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
+                        s.apps.install(&self.jobs, &key, &dev, p);
+                    }
+                }
+            }
+            _ => s.files.push_paths(&self.jobs, &key, &dev, dropped),
+        }
+    }
+
+    /// The window's content.
+    pub fn ui(&mut self, ui: &mut Ui) {
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("axross-android-buddy");
+                ui.separator();
+                match &self.server_down {
+                    Some(why) => {
+                        ui.colored_label(
+                            Color32::from_rgb(0xd0, 0x60, 0x40),
+                            "ADB server not reachable",
+                        )
+                        .on_hover_text(why);
+                    }
+                    None if self.have_list => {
+                        ui.label(format!("{} device(s)", self.devices.len()));
+                    }
+                    None => {
+                        ui.label("Looking for the ADB server…");
+                    }
+                }
+            });
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            let notice = self
+                .selected
+                .as_ref()
+                .and_then(|k| self.sessions.get(k))
+                .and_then(|s| s.notice.clone());
+            match notice {
+                Some((t, true)) => ui.colored_label(Color32::from_rgb(0xd0, 0x50, 0x40), t),
+                Some((t, false)) => ui.label(t),
+                None => ui.label(" "),
+            };
+        });
+        egui::Panel::left("devices")
+            .resizable(true)
+            .default_size(250.0)
+            .show(ui, |ui| devices::list(self, ui));
+        egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+        self.ask_dialog(ui.ctx());
+    }
+
+    fn central(&mut self, ui: &mut Ui) {
+        let Some(key) = self.selected.clone() else {
+            ui.centered_and_justified(|ui| {
+                if self.server_down.is_some() {
+                    ui.label("Start the ADB server (adb start-server) and connect a phone with USB debugging on.");
+                } else if self.devices.is_empty() {
+                    ui.label("No phone yet. Connect one with USB debugging on.");
+                } else {
+                    ui.label("Choose a phone on the left.");
+                }
+            });
+            return;
+        };
+        let jobs = self.jobs.clone();
+        let mut ask = None;
+        let Some(s) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.strong(if s.entry.model.is_empty() {
+                s.entry.serial.clone()
+            } else {
+                s.entry.model.replace('_', " ")
+            });
+            ui.label(RichText::new(&s.entry.serial).monospace().weak());
+            if !s.present {
+                ui.colored_label(Color32::from_rgb(0xd0, 0x50, 0x40), "disconnected");
+            } else if !s.entry.state.usable() {
+                ui.colored_label(Color32::from_rgb(0xd0, 0x90, 0x30), s.entry.state.label());
+            }
+        });
+        if let Some(e) = &s.open_error {
+            ui.colored_label(
+                Color32::from_rgb(0xd0, 0x50, 0x40),
+                format!("Could not open the phone: {e}"),
+            );
+            if ui.button("Try again").clicked() {
+                s.open_error = None;
+            }
+            return;
+        }
+        let Some(dev) = s.ready().cloned() else {
+            if s.opening {
+                ui.label("Opening…");
+            } else if s.present {
+                ui.label(format!("The phone is {}.", s.entry.state.label()));
+            }
+            return;
+        };
+        ui.horizontal(|ui| {
+            for t in Tab::ALL {
+                ui.selectable_value(&mut s.tab, t, t.label());
+            }
+        });
+        ui.separator();
+        let identity = s.identity.clone();
+        match s.tab {
+            Tab::Files => s.files.ui(ui, &jobs, &key, &dev, &mut ask),
+            Tab::Apps => s
+                .apps
+                .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+            Tab::Logcat => s.logcat.ui(ui, &jobs, &key, &dev, &s.files.local_path),
+            Tab::Shell => s.shell.ui(ui, &jobs, &key, &dev),
+            Tab::Info => s
+                .info
+                .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+        }
+        if let Some((title, body, confirm, action)) = ask
+            && identity.is_some()
+        {
+            self.ask = Some(Ask {
+                key: key.clone(),
+                generation: s.generation,
+                title,
+                body,
+                confirm,
+                action,
+            });
+        }
+    }
+
+    /// The gate-B question: names the phone and the thing, Cancel first.
+    fn ask_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ask) = &self.ask else { return };
+        let Some(s) = self.sessions.get(&ask.key) else {
+            self.ask = None;
+            return;
+        };
+        let mut answer: Option<bool> = None;
+        let phone = format!(
+            "{} ({})",
+            if s.entry.model.is_empty() {
+                "phone"
+            } else {
+                &s.entry.model
+            },
+            s.entry.serial
+        );
+        let modal = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading(&ask.title);
+            ui.label(format!("Phone: {phone}"));
+            ui.add_space(4.0);
+            ui.label(&ask.body);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                // (Cancel has the focus: Enter never confirms by accident)
+                if !ui.memory(|m| m.has_focus(cancel.id)) && ui.memory(|m| m.focused().is_none()) {
+                    cancel.request_focus();
+                }
+                if cancel.clicked() {
+                    answer = Some(false);
+                }
+                if ui
+                    .button(RichText::new(&ask.confirm).color(Color32::from_rgb(0xd0, 0x50, 0x40)))
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+            });
+        });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                let ask = self.ask.take().unwrap();
+                self.run_ask(ask);
+            }
+            Some(false) => self.ask = None,
+            None => {}
+        }
+    }
+
+    fn run_ask(&mut self, ask: Ask) {
+        let Some(s) = self.sessions.get_mut(&ask.key) else {
+            return;
+        };
+        // the phone must be the one asked about: same generation, open,
+        // and its identity is checked again on the worker
+        let (Some(dev), Some(identity)) = (s.ready().cloned(), s.identity.clone()) else {
+            s.notice = Some(("The phone is gone: nothing was done.".into(), true));
+            return;
+        };
+        if s.generation != ask.generation {
+            s.notice = Some((
+                "The phone changed while asking: nothing was done.".into(),
+                true,
+            ));
+            return;
+        }
+        let (pane, change) = match ask.action {
+            AskAction::Delete(paths) => (Pane::Files, ops::Change::Delete { paths, identity }),
+            AskAction::Uninstall(package) => {
+                (Pane::Apps, ops::Change::Uninstall { package, identity })
+            }
+            AskAction::ClearData(package) => {
+                (Pane::Apps, ops::Change::ClearData { package, identity })
+            }
+            AskAction::Reboot(target) => (Pane::Info, ops::Change::Reboot { target }),
+        };
+        s.notice = Some(("Working…".into(), false));
+        ops::change(&self.jobs, ask.key, dev, pane, change);
+    }
+
+    /// Stops the Hub and every stream (the window closes).
+    pub fn shutdown(&mut self) {
+        self.hub_cancel.cancel();
+        for s in self.sessions.values_mut() {
+            s.stop_streams();
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// A spinner, but only once something has taken longer than
+/// [`SPINNER_DELAY`] (and a repaint asked for until then).
+pub fn delayed_spinner(ui: &mut Ui, since: Option<Instant>) {
+    if let Some(t) = since {
+        if t.elapsed() >= SPINNER_DELAY {
+            ui.spinner();
+        } else {
+            ui.ctx().request_repaint_after(SPINNER_DELAY);
+        }
+    }
+}
+
+pub fn error_label(ui: &mut Ui, text: &str) {
+    ui.colored_label(Color32::from_rgb(0xd0, 0x50, 0x40), text);
+}
+
+/// The type of a question's parts, as the panes hand them up.
+pub type AskOut = Option<(String, String, String, AskAction)>;
+
+/// eframe's side of the app.
+pub struct Window {
+    pub app: App,
+}
+
+impl eframe::App for Window {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.app.logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.app.ui(ui);
+    }
+
+    fn on_exit(&mut self) {
+        self.app.shutdown();
+    }
+}

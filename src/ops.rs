@@ -1,0 +1,509 @@
+//! Everything the panes ask for, run on worker threads. The GUI modules
+//! (`ui/`) call these and never touch a socket, a file or a process
+//! themselves (`scripts/check_gui_thread.py` checks that in CI).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use buddy_adb::{Adb, Cancel, Ctl, RebootTarget, Transport, shell};
+use buddy_device::files::{self, Conflict};
+use buddy_device::identity::{self, Identity};
+use buddy_device::logcat::{self, LogEntry};
+use buddy_device::{Device, info, packages};
+
+use crate::jobs::{DeviceKey, Event, Jobs, Pane};
+use crate::logfilter::Filter;
+
+/// An entry of a folder on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<std::time::SystemTime>,
+}
+
+pub const MAX_LOCAL: usize = 200_000;
+
+fn s<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+pub fn open_device(jobs: &Jobs, adb: Adb, key: DeviceKey) {
+    jobs.spawn("open", move |jobs| {
+        let t = Transport {
+            serial: key.serial.clone(),
+            transport_id: key.transport_id,
+        };
+        let result = Device::open(&adb, &t, &Ctl::timeout(Duration::from_secs(10)))
+            .and_then(|d| identity::read(&d).map(|i| (d, i)))
+            .map_err(s);
+        jobs.send(Event::Opened { key, result }, None);
+    });
+}
+
+/// Lists a folder of this computer (on a worker: a network mount can hang).
+pub fn list_local(jobs: &Jobs, key: DeviceKey, path: PathBuf) {
+    jobs.spawn("local-list", move |jobs| {
+        let result = read_local(&path);
+        jobs.send(Event::LocalList { key, path, result }, None);
+    });
+}
+
+pub fn read_local(path: &Path) -> Result<Vec<LocalEntry>, String> {
+    let mut out = Vec::new();
+    for e in fs::read_dir(path).map_err(s)? {
+        let Ok(e) = e else { continue };
+        if out.len() >= MAX_LOCAL {
+            break;
+        }
+        let p = e.path();
+        let meta = fs::metadata(&p).or_else(|_| fs::symlink_metadata(&p));
+        let (is_dir, size, modified) = match meta {
+            Ok(m) => (m.is_dir(), m.len(), m.modified().ok()),
+            Err(_) => (false, 0, None),
+        };
+        out.push(LocalEntry {
+            name: buddy_adb::text::clean_line(&e.file_name().to_string_lossy(), 500),
+            path: p,
+            is_dir,
+            size,
+            modified,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(out)
+}
+
+pub fn list_remote(jobs: &Jobs, key: DeviceKey, dev: Device, path: Vec<u8>) {
+    jobs.spawn("remote-list", move |jobs| {
+        let result = files::list(&dev, &path, &Ctl::timeout(Duration::from_secs(30))).map_err(s);
+        jobs.send(Event::RemoteList { key, path, result }, None);
+    });
+}
+
+/// Throttles progress events to about 10 a second.
+struct Throttle(Instant);
+
+impl Throttle {
+    fn ready(&mut self) -> bool {
+        if self.0.elapsed() >= Duration::from_millis(100) {
+            self.0 = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+pub enum Direction {
+    Pull { remote: Vec<Vec<u8>>, into: PathBuf },
+    Push { local: Vec<PathBuf>, into: Vec<u8> },
+}
+
+pub fn transfer(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    id: u64,
+    dir: Direction,
+    conflict: Conflict,
+    cancel: Cancel,
+) {
+    jobs.spawn("transfer", move |jobs| {
+        let mut total = files::Report::default();
+        let mut throttle = Throttle(Instant::now() - Duration::from_secs(1));
+        let mut progress = |p: &files::Progress| {
+            if throttle.ready() || p.files_done == p.files_total {
+                jobs.send(
+                    Event::Transfer {
+                        key: key.clone(),
+                        id,
+                        progress: p.clone(),
+                    },
+                    Some(&cancel),
+                );
+            }
+        };
+        let mut add = |r: files::Report| {
+            total.files += r.files;
+            total.folders += r.folders;
+            total.bytes += r.bytes;
+            total.skipped += r.skipped;
+            total.renamed += r.renamed;
+        };
+        let result = match dir {
+            Direction::Pull { remote, into } => remote.iter().try_for_each(|r| {
+                files::pull(&dev, r, &into, conflict, &cancel, &mut progress).map(&mut add)
+            }),
+            Direction::Push { local, into } => local.iter().try_for_each(|l| {
+                files::push(&dev, l, &into, conflict, &cancel, &mut progress).map(&mut add)
+            }),
+        };
+        jobs.send(
+            Event::TransferDone {
+                key,
+                id,
+                result: result.map(|()| total).map_err(s),
+            },
+            None,
+        );
+    });
+}
+
+fn done(jobs: &Jobs, key: DeviceKey, pane: Pane, what: String, result: Result<String, String>) {
+    jobs.send(
+        Event::Done {
+            key,
+            pane,
+            what,
+            result,
+        },
+        None,
+    );
+}
+
+/// What the Files and Apps panes change on the phone.
+pub enum Change {
+    Mkdir(Vec<u8>),
+    Rename {
+        from: Vec<u8>,
+        to: Vec<u8>,
+    },
+    /// Gate B: checked against the identity first.
+    Delete {
+        paths: Vec<Vec<u8>>,
+        identity: Identity,
+    },
+    Uninstall {
+        package: String,
+        identity: Identity,
+    },
+    ClearData {
+        package: String,
+        identity: Identity,
+    },
+    ForceStop(String),
+    Reboot {
+        target: RebootTarget,
+    },
+    MkdirLocal(PathBuf),
+}
+
+pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Change) {
+    jobs.spawn("change", move |jobs| {
+        let cancel = Cancel::new();
+        let (what, result) = match change {
+            Change::Mkdir(p) => (
+                "New folder".to_owned(),
+                files::mkdir(&dev, &p).map(|_| "made".to_owned()),
+            ),
+            Change::Rename { from, to } => (
+                "Rename".to_owned(),
+                files::rename(&dev, &from, &to).map(|_| "renamed".to_owned()),
+            ),
+            Change::Delete { paths, identity } => (
+                "Delete".to_owned(),
+                identity::verify(&dev, &identity)
+                    .and_then(|_| files::delete(&dev, &paths, &cancel))
+                    .map(|_| format!("{} deleted", paths.len())),
+            ),
+            Change::Uninstall { package, identity } => (
+                format!("Uninstall {package}"),
+                identity::verify(&dev, &identity)
+                    .and_then(|_| packages::uninstall(&dev, &package))
+                    .map(|_| "uninstalled".to_owned()),
+            ),
+            Change::ClearData { package, identity } => (
+                format!("Clear data of {package}"),
+                identity::verify(&dev, &identity)
+                    .and_then(|_| packages::clear_data(&dev, &package))
+                    .map(|_| "data cleared".to_owned()),
+            ),
+            Change::ForceStop(package) => (
+                format!("Force stop {package}"),
+                packages::force_stop(&dev, &package).map(|_| "stopped".to_owned()),
+            ),
+            Change::Reboot { target } => (
+                target.label().to_owned(),
+                dev.adb
+                    .reboot(&dev.t, target, &Ctl::timeout(Duration::from_secs(10)))
+                    .map(|_| "the phone restarts".to_owned()),
+            ),
+            Change::MkdirLocal(p) => (
+                "New folder".to_owned(),
+                fs::create_dir(&p)
+                    .map(|_| "made".to_owned())
+                    .map_err(|e| buddy_adb::AdbError::Io(e.to_string())),
+            ),
+        };
+        done(&jobs.clone(), key, pane, what, result.map_err(s));
+    });
+}
+
+pub fn packages(jobs: &Jobs, key: DeviceKey, dev: Device) {
+    jobs.spawn("packages", move |jobs| {
+        let result = packages::list(&dev, &Cancel::new()).map_err(s);
+        jobs.send(Event::Packages { key, result }, None);
+    });
+}
+
+pub fn install(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    apk: PathBuf,
+    opts: packages::InstallOptions,
+) {
+    jobs.spawn("install", move |jobs| {
+        let name = apk
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let r = packages::install(&dev, &apk, opts, &Cancel::new(), &mut |_, _| {})
+            .map(|_| "installed".to_owned())
+            .map_err(s);
+        done(jobs, key, Pane::Apps, format!("Install {name}"), r);
+    });
+}
+
+pub fn export_apk(jobs: &Jobs, key: DeviceKey, dev: Device, package: String, into: PathBuf) {
+    jobs.spawn("export", move |jobs| {
+        let r = packages::export(&dev, &package, &into, &Cancel::new(), &mut |_| {})
+            .map(|d| format!("saved to {}", d.display()))
+            .map_err(s);
+        done(jobs, key, Pane::Apps, format!("Export {package}"), r);
+    });
+}
+
+/// Follows the log; batches go to `batches` (bounded: a flood slows the
+/// reader on its thread, never the GUI).
+pub fn logcat(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    cancel: Cancel,
+    batches: crossbeam_channel::Sender<Vec<LogEntry>>,
+) {
+    jobs.spawn("logcat", move |jobs| {
+        let r = logcat::follow(&dev, 2000, &cancel, &mut |mut batch| {
+            loop {
+                match batches.send_timeout(batch, Duration::from_millis(100)) {
+                    Ok(()) => {
+                        jobs.repaint();
+                        return true;
+                    }
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(b)) => {
+                        if cancel.is_cancelled() {
+                            return false;
+                        }
+                        batch = b;
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+        let error = match r {
+            Ok(()) | Err(buddy_adb::AdbError::Cancelled) => None,
+            Err(e) => Some(e.to_string()),
+        };
+        jobs.send(Event::LogEnded { key, error }, None);
+    });
+}
+
+/// Filters a snapshot of the log on a worker.
+pub fn log_filter(
+    jobs: &Jobs,
+    key: DeviceKey,
+    generation: u64,
+    snapshot: Vec<(u64, Arc<LogEntry>)>,
+    filter: Filter,
+) {
+    jobs.spawn("log-filter", move |jobs| {
+        let upto = snapshot.last().map(|(s, _)| *s).unwrap_or(0);
+        let seqs = snapshot
+            .iter()
+            .filter(|(_, e)| filter.matches(e))
+            .map(|(s, _)| *s)
+            .collect();
+        jobs.send(
+            Event::LogFiltered {
+                key,
+                generation,
+                upto,
+                seqs,
+            },
+            None,
+        );
+    });
+}
+
+/// Runs a command typed by the user (their shell: sent as it is).
+pub fn shell_run(jobs: &Jobs, key: DeviceKey, dev: Device, run: u64, cmd: String, cancel: Cancel) {
+    jobs.spawn("shell", move |jobs| {
+        let mut pending: Vec<u8> = Vec::new();
+        let mut pending_err: Vec<u8> = Vec::new();
+        let ctl = Ctl::until_cancelled().with_cancel(&cancel);
+        let r = shell::run_streaming(
+            &dev.adb,
+            &dev.t,
+            &dev.features,
+            cmd.as_bytes(),
+            &ctl,
+            &mut |kind, data| {
+                let stderr = kind == shell::StreamKind::Stderr;
+                let buf = if stderr {
+                    &mut pending_err
+                } else {
+                    &mut pending
+                };
+                buf.extend_from_slice(data);
+                let text = take_utf8(buf);
+                if text.is_empty() {
+                    return true;
+                }
+                jobs.send(
+                    Event::ShellOutput {
+                        key: key.clone(),
+                        run,
+                        text: buddy_adb::text::clean_text(&text, 1 << 20),
+                        stderr,
+                    },
+                    Some(&cancel),
+                )
+            },
+        );
+        for (buf, stderr) in [(pending, false), (pending_err, true)] {
+            if !buf.is_empty() {
+                jobs.send(
+                    Event::ShellOutput {
+                        key: key.clone(),
+                        run,
+                        text: buddy_adb::text::clean_text(&String::from_utf8_lossy(&buf), 1 << 20),
+                        stderr,
+                    },
+                    None,
+                );
+            }
+        }
+        jobs.send(
+            Event::ShellDone {
+                key,
+                run,
+                result: r.map_err(s),
+            },
+            None,
+        );
+    });
+}
+
+/// The complete UTF-8 at the start of `buf` (an incomplete sequence at its
+/// end stays for the next piece; invalid bytes become U+FFFD).
+fn take_utf8(buf: &mut Vec<u8>) -> String {
+    let cut = match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        Err(_) => buf.len(),
+    };
+    let text = String::from_utf8_lossy(&buf[..cut]).into_owned();
+    buf.drain(..cut);
+    text
+}
+
+pub fn info(jobs: &Jobs, key: DeviceKey, dev: Device) {
+    jobs.spawn("info", move |jobs| {
+        let result = info::read(&dev).map_err(s);
+        jobs.send(Event::Info { key, result }, None);
+    });
+}
+
+/// A screenshot, decoded here (never on the GUI thread).
+pub fn screenshot(jobs: &Jobs, key: DeviceKey, dev: Device) {
+    jobs.spawn("screenshot", move |jobs| {
+        let result = info::screenshot(&dev).map_err(s).and_then(|png| {
+            let img = decode_png(&png)?;
+            Ok((png, img))
+        });
+        jobs.send(Event::Screenshot { key, result }, None);
+    });
+}
+
+/// The largest picture decoded (pixels).
+pub const MAX_PIXELS: u64 = 40_000_000;
+
+pub fn decode_png(png: &[u8]) -> Result<egui::ColorImage, String> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_PIXELS * 4 + (1 << 20));
+    reader.limits(limits);
+    let img = reader.decode().map_err(s)?.to_rgba8();
+    let (w, h) = img.dimensions();
+    if (w as u64) * (h as u64) > MAX_PIXELS {
+        return Err("the picture is too large".into());
+    }
+    Ok(egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        img.as_raw(),
+    ))
+}
+
+/// Saves bytes to a new file in `dir` (a screenshot), never over another.
+pub fn save_new(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dir: PathBuf,
+    stem: String,
+    ext: &'static str,
+    bytes: Vec<u8>,
+) {
+    jobs.spawn("save", move |jobs| {
+        let mut r = Err("no free name".to_owned());
+        for n in 0..1000 {
+            let name = if n == 0 {
+                format!("{stem}.{ext}")
+            } else {
+                format!("{stem}-{n}.{ext}")
+            };
+            let p = dir.join(name);
+            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    r = f
+                        .write_all(&bytes)
+                        .map(|_| format!("saved to {}", p.display()))
+                        .map_err(s);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    r = Err(s(e));
+                    break;
+                }
+            }
+        }
+        done(jobs, key, Pane::Info, "Save screenshot".into(), r);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_split_across_pieces() {
+        let mut b = "aä".as_bytes()[..2].to_vec();
+        assert_eq!(take_utf8(&mut b), "a");
+        b.push("ä".as_bytes()[1]);
+        assert_eq!(take_utf8(&mut b), "ä");
+        let mut bad = vec![b'x', 0xff, b'y'];
+        assert_eq!(take_utf8(&mut bad), "x\u{fffd}y");
+    }
+}

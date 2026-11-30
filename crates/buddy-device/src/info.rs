@@ -1,0 +1,220 @@
+//! Device info: properties (read with random separators, so a value cannot
+//! imitate the next one), battery, storage, memory, display, uptime - and
+//! the screenshot.
+
+use std::time::Duration;
+
+use buddy_adb::text::clean_line;
+use buddy_adb::{AdbError, Ctl, Result};
+
+use crate::{Cmd, Device, SHORT, cmd};
+
+/// The properties the Info pane shows.
+pub const INFO_PROPS: &[&str] = &[
+    "ro.product.manufacturer",
+    "ro.product.model",
+    "ro.product.device",
+    "ro.serialno",
+    "ro.build.version.release",
+    "ro.build.version.sdk",
+    "ro.build.version.security_patch",
+    "ro.build.fingerprint",
+    "ro.product.cpu.abi",
+    "ro.boot.verifiedbootstate",
+    "ro.boot.flash.locked",
+    "ro.crypto.state",
+    "persist.sys.timezone",
+];
+
+/// The values of `keys`, one `getprop` each, separated by a random marker.
+pub fn props(dev: &Device, keys: &[&str]) -> Result<Vec<(String, String)>> {
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mark = format!("BUDDY{}", buddy_adb::shell::marker());
+    let mut c: Option<Cmd> = None;
+    for k in keys {
+        if !cmd::is_property(k) {
+            return Err(AdbError::Refused("not a property name".into()));
+        }
+        let one = Cmd::new("getprop")
+            .arg(k)?
+            .then(Cmd::new("echo").arg(&mark)?);
+        c = Some(match c {
+            None => one,
+            Some(c) => c.then(one),
+        });
+    }
+    let out = dev.run_ok(&c.unwrap(), &Ctl::timeout(SHORT))?.stdout_text();
+    let parts: Vec<&str> = out.split(&format!("{mark}\n")).collect();
+    // exactly one part per key, and nothing after the last marker
+    if parts.len() != keys.len() + 1 || !parts[keys.len()].is_empty() {
+        return Err(AdbError::Protocol(
+            "the properties did not come back in order".into(),
+        ));
+    }
+    Ok(keys
+        .iter()
+        .zip(parts)
+        .map(|(k, v)| ((*k).to_owned(), clean_line(v.trim_end_matches('\n'), 500)))
+        .collect())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Info {
+    pub props: Vec<(String, String)>,
+    /// Lines of (label, value), already cleaned.
+    pub facts: Vec<(String, String)>,
+}
+
+fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(':').map(str::trim))
+}
+
+/// Everything the Info pane shows. Each fact is optional: one that fails is
+/// shown as such, the rest still come.
+pub fn read(dev: &Device) -> Result<Info> {
+    let props = props(dev, INFO_PROPS)?;
+    let mut facts = Vec::new();
+    let mut fact = |label: &str, v: Result<String>| {
+        facts.push((
+            label.to_owned(),
+            match v {
+                Ok(v) => clean_line(&v, 300),
+                Err(e) => format!("({e})"),
+            },
+        ));
+    };
+    fact(
+        "Shell user",
+        dev.text(&Cmd::new("id").lit("-u")).map(|u| match u.trim() {
+            "0" => "root (uid 0)".to_owned(),
+            "2000" => "shell (uid 2000)".to_owned(),
+            u => format!("uid {u}"),
+        }),
+    );
+    match dev.text(&Cmd::new("dumpsys").lit("battery")) {
+        Ok(b) => {
+            let level = field(&b, "level").unwrap_or("?");
+            let temp = field(&b, "temperature")
+                .and_then(|t| t.parse::<f32>().ok())
+                .map(|t| format!(", {:.1} °C", t / 10.0))
+                .unwrap_or_default();
+            let status = match field(&b, "status") {
+                Some("2") => ", charging",
+                Some("3") => ", discharging",
+                Some("4") => ", not charging",
+                Some("5") => ", full",
+                _ => "",
+            };
+            fact("Battery", Ok(format!("{level} %{status}{temp}")));
+        }
+        Err(e) => fact("Battery", Err(e)),
+    }
+    fact(
+        "Storage (/data)",
+        dev.text(&Cmd::new("df").lit("-k").lit("/data")).map(|t| {
+            t.lines()
+                .nth(1)
+                .map(|l| {
+                    let w: Vec<&str> = l.split_whitespace().collect();
+                    match (w.get(1), w.get(3)) {
+                        (Some(total), Some(free)) => format!(
+                            "{} free of {}",
+                            human_kib(free.parse().unwrap_or(0)),
+                            human_kib(total.parse().unwrap_or(0))
+                        ),
+                        _ => l.to_owned(),
+                    }
+                })
+                .unwrap_or_default()
+        }),
+    );
+    fact(
+        "Memory",
+        dev.text(&Cmd::new("cat").lit("/proc/meminfo")).map(|m| {
+            let kib = |k: &str| {
+                field(&m, k)
+                    .and_then(|v| v.trim_end_matches("kB").trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            format!(
+                "{} available of {}",
+                human_kib(kib("MemAvailable")),
+                human_kib(kib("MemTotal"))
+            )
+        }),
+    );
+    fact(
+        "Display",
+        dev.text(&Cmd::new("wm").lit("size")).and_then(|s| {
+            let d = dev.text(&Cmd::new("wm").lit("density"))?;
+            Ok(format!(
+                "{} px, {} dpi",
+                s.rsplit(':').next().unwrap_or("").trim(),
+                d.rsplit(':').next().unwrap_or("").trim()
+            ))
+        }),
+    );
+    fact(
+        "Up for",
+        dev.text(&Cmd::new("cat").lit("/proc/uptime")).map(|u| {
+            let secs = u
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<f64>().ok())
+                .unwrap_or(0.0) as u64;
+            format!("{} h {} min", secs / 3600, secs / 60 % 60)
+        }),
+    );
+    Ok(Info { props, facts })
+}
+
+pub fn human_kib(kib: u64) -> String {
+    human_bytes(kib.saturating_mul(1024))
+}
+
+pub fn human_bytes(b: u64) -> String {
+    const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = b as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < U.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", U[u])
+    }
+}
+
+/// The largest screenshot taken.
+pub const MAX_SCREENSHOT: usize = 32 * 1024 * 1024;
+
+/// A screenshot as PNG (`screencap -p` through exec:, binary-clean), its
+/// signature and IHDR checked.
+pub fn screenshot(dev: &Device) -> Result<Vec<u8>> {
+    let png = dev.exec(
+        &Cmd::new("screencap").lit("-p"),
+        &Ctl::timeout(Duration::from_secs(20)),
+        MAX_SCREENSHOT,
+    )?;
+    if png.len() < 33 || !png.starts_with(b"\x89PNG\r\n\x1a\n") || &png[12..16] != b"IHDR" {
+        return Err(AdbError::Protocol("screencap did not give a PNG".into()));
+    }
+    Ok(png)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_kib(1024 * 1024), "1.0 GiB");
+    }
+}

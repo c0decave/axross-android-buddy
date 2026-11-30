@@ -1,0 +1,588 @@
+//! The phone's "shell": splits the command line the buddy sends (single and
+//! double quotes, backslashes, `;` and `&&`), then runs a handful of
+//! commands against the fake phone.
+
+use std::io::{self, Read};
+use std::thread;
+use std::time::Duration;
+
+use crate::phone::{FakeLog, Node, normalize};
+use crate::{Peer, Slot};
+
+/// Where a command's output goes.
+pub(crate) trait Sink {
+    fn out(&mut self, b: &[u8]) -> io::Result<()>;
+    fn err(&mut self, b: &[u8]) -> io::Result<()>;
+    /// `n` bytes of input (exec only).
+    fn input(&mut self, n: usize) -> io::Result<Vec<u8>>;
+    /// Blocks until the client closes the stream.
+    fn wait_closed(&mut self);
+}
+
+struct V2<'a>(&'a mut Peer);
+
+impl Sink for V2<'_> {
+    fn out(&mut self, b: &[u8]) -> io::Result<()> {
+        packet(self.0, 1, b)
+    }
+    fn err(&mut self, b: &[u8]) -> io::Result<()> {
+        packet(self.0, 2, b)
+    }
+    fn input(&mut self, _n: usize) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn wait_closed(&mut self) {
+        let mut b = [0u8; 256];
+        while matches!(self.0.stream.read(&mut b), Ok(n) if n > 0) {}
+    }
+}
+
+fn packet(p: &mut Peer, id: u8, b: &[u8]) -> io::Result<()> {
+    for chunk in b.chunks(64 * 1024) {
+        let mut m = vec![id];
+        m.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+        m.extend_from_slice(chunk);
+        p.send(&m)?;
+    }
+    Ok(())
+}
+
+/// Raw output (exec:, or shell: without v2 where stderr is merged).
+struct Raw<'a> {
+    peer: &'a mut Peer,
+    merge_err: bool,
+}
+
+impl Sink for Raw<'_> {
+    fn out(&mut self, b: &[u8]) -> io::Result<()> {
+        self.peer.send(b)
+    }
+    fn err(&mut self, b: &[u8]) -> io::Result<()> {
+        if self.merge_err {
+            self.peer.send(b)
+        } else {
+            Ok(())
+        }
+    }
+    fn input(&mut self, n: usize) -> io::Result<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        self.peer.read_exact(&mut b)?;
+        Ok(b)
+    }
+    fn wait_closed(&mut self) {
+        let mut b = [0u8; 256];
+        while matches!(self.peer.stream.read(&mut b), Ok(n) if n > 0) {}
+    }
+}
+
+pub(crate) fn run_v2(peer: &mut Peer, slot: &Slot, cmd: &[u8]) -> io::Result<()> {
+    // the client's close-stdin comes first: read it (unread input at close
+    // would reset the connection and lose the output)
+    let mut head = [0u8; 5];
+    peer.read_exact(&mut head)?;
+    let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
+    let mut skip = vec![0u8; len];
+    peer.read_exact(&mut skip)?;
+    let status = {
+        let mut sink = V2(peer);
+        run_script(slot, cmd, &mut sink)?
+    };
+    packet(peer, 3, &[status as u8])?;
+    Ok(())
+}
+
+pub(crate) fn run_raw(peer: &mut Peer, slot: &Slot, cmd: &[u8], merge_err: bool) -> io::Result<()> {
+    let mut sink = Raw { peer, merge_err };
+    run_script(slot, cmd, &mut sink)?;
+    Ok(())
+}
+
+/// Runs a command line; the last status.
+pub(crate) fn run_script(slot: &Slot, script: &[u8], sink: &mut dyn Sink) -> io::Result<i32> {
+    let delay = slot.phone.lock().unwrap().shell_delay_ms;
+    if delay > 0 {
+        thread::sleep(Duration::from_millis(delay));
+    }
+    let mut status = 0;
+    for (cmd, and) in split_commands(script) {
+        if and && status != 0 {
+            continue;
+        }
+        let words = words(&cmd, status);
+        if words.is_empty() {
+            continue;
+        }
+        status = run_one(slot, &words, sink)?;
+    }
+    Ok(status)
+}
+
+/// Commands and whether each follows `&&` (else `;`).
+fn split_commands(s: &[u8]) -> Vec<(Vec<u8>, bool)> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let mut and = false;
+    let (mut sq, mut dq, mut esc) = (false, false, false);
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if esc {
+            cur.push(c);
+            esc = false;
+        } else if sq {
+            if c == b'\'' {
+                sq = false;
+            }
+            cur.push(c);
+        } else if dq {
+            if c == b'\\' {
+                esc = true;
+            } else if c == b'"' {
+                dq = false;
+            }
+            cur.push(c);
+        } else {
+            match c {
+                b'\\' => {
+                    esc = true;
+                    cur.push(c);
+                }
+                b'\'' => {
+                    sq = true;
+                    cur.push(c);
+                }
+                b'"' => {
+                    dq = true;
+                    cur.push(c);
+                }
+                b';' | b'\n' => {
+                    out.push((std::mem::take(&mut cur), and));
+                    and = false;
+                }
+                b'&' if s.get(i + 1) == Some(&b'&') => {
+                    out.push((std::mem::take(&mut cur), and));
+                    and = true;
+                    i += 1;
+                }
+                _ => cur.push(c),
+            }
+        }
+        i += 1;
+    }
+    out.push((cur, and));
+    out
+}
+
+/// The words of one command: quotes removed, `$?` expanded outside single
+/// quotes, redirections like `2>/dev/null` dropped.
+fn words(s: &[u8], status: i32) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut cur: Option<Vec<u8>> = None;
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        match c {
+            b' ' | b'\t' => {
+                if let Some(w) = cur.take() {
+                    out.push(w);
+                }
+            }
+            b'\'' => {
+                let w = cur.get_or_insert_with(Vec::new);
+                i += 1;
+                while i < s.len() && s[i] != b'\'' {
+                    w.push(s[i]);
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let w = cur.get_or_insert_with(Vec::new);
+                i += 1;
+                while i < s.len() && s[i] != b'"' {
+                    if s[i] == b'\\' && i + 1 < s.len() && b"\"\\$".contains(&s[i + 1]) {
+                        i += 1;
+                    }
+                    w.push(s[i]);
+                    i += 1;
+                }
+            }
+            b'\\' if i + 1 < s.len() => {
+                i += 1;
+                cur.get_or_insert_with(Vec::new).push(s[i]);
+            }
+            b'$' if s.get(i + 1) == Some(&b'?') => {
+                cur.get_or_insert_with(Vec::new)
+                    .extend_from_slice(status.to_string().as_bytes());
+                i += 1;
+            }
+            _ => cur.get_or_insert_with(Vec::new).push(c),
+        }
+        i += 1;
+    }
+    if let Some(w) = cur {
+        out.push(w);
+    }
+    out.retain(|w| !(w.starts_with(b"2>") || w.starts_with(b">") || w == b"</dev/null"));
+    out
+}
+
+fn s(w: &[u8]) -> String {
+    String::from_utf8_lossy(w).into_owned()
+}
+
+/// Paths after `--` (or every non-option word).
+fn operands(args: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    if let Some(i) = args.iter().position(|a| a == b"--") {
+        args[i + 1..].to_vec()
+    } else {
+        args.iter()
+            .filter(|a| !a.starts_with(b"-"))
+            .cloned()
+            .collect()
+    }
+}
+
+fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
+    let name = s(&words[0]);
+    let args = &words[1..];
+    slot.phone
+        .lock()
+        .unwrap()
+        .commands
+        .push(words.iter().map(|w| s(w)).collect::<Vec<_>>().join(" "));
+    let ph = &slot.phone;
+    match name.as_str() {
+        "sh" if args.first().map(|a| a.as_slice()) == Some(b"-c") && args.len() >= 2 => {
+            run_script(slot, &args[1], sink)
+        }
+        "true" => Ok(0),
+        "false" => Ok(1),
+        "echo" => {
+            let mut line = args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ");
+            line.push('\n');
+            sink.out(line.as_bytes())?;
+            Ok(0)
+        }
+        "sleep" => {
+            let secs: f64 = args
+                .first()
+                .map(|a| s(a))
+                .and_then(|a| a.parse().ok())
+                .unwrap_or(1.0);
+            thread::sleep(Duration::from_secs_f64(secs.min(600.0)));
+            Ok(0)
+        }
+        "yes" => {
+            let chunk = b"y\n".repeat(32 * 1024);
+            loop {
+                if sink.out(&chunk).is_err() {
+                    return Ok(0);
+                }
+            }
+        }
+        "id" => {
+            sink.out(b"2000\n")?;
+            Ok(0)
+        }
+        "getprop" => {
+            let p = ph.lock().unwrap();
+            match args.first() {
+                Some(k) => {
+                    let v = p.props.get(&s(k)).cloned().unwrap_or_default();
+                    drop(p);
+                    sink.out(format!("{v}\n").as_bytes())?;
+                }
+                None => {
+                    let all: String = p
+                        .props
+                        .iter()
+                        .map(|(k, v)| format!("[{k}]: [{v}]\n"))
+                        .collect();
+                    drop(p);
+                    sink.out(all.as_bytes())?;
+                }
+            }
+            Ok(0)
+        }
+        "cat" => {
+            let mut status = 0;
+            for a in operands(args) {
+                let special: Option<Vec<u8>> = match a.as_slice() {
+                    b"/proc/meminfo" => Some(
+                        b"MemTotal:        7864320 kB\nMemFree:          524288 kB\nMemAvailable:    3145728 kB\n"
+                            .to_vec(),
+                    ),
+                    b"/proc/uptime" => Some(b"12345.67 23456.78\n".to_vec()),
+                    b"/proc/sys/kernel/random/boot_id" => {
+                        Some(format!("{}\n", ph.lock().unwrap().boot_id).into_bytes())
+                    }
+                    _ => None,
+                };
+                let data = special.or_else(|| match ph.lock().unwrap().resolve(&a) {
+                    Some((_, Node::File { data, .. })) => Some(data.clone()),
+                    _ => None,
+                });
+                match data {
+                    Some(d) => sink.out(&d)?,
+                    None => {
+                        sink.err(
+                            format!("cat: {}: No such file or directory\n", s(&a)).as_bytes(),
+                        )?;
+                        status = 1;
+                    }
+                }
+            }
+            Ok(status)
+        }
+        "pm" => pm(slot, args, sink),
+        "cmd" if args.first().map(|a| a.as_slice()) == Some(b"package") => {
+            pm(slot, &args[1..], sink)
+        }
+        "am" => Ok(0),
+        "mkdir" => {
+            let mut p = ph.lock().unwrap();
+            for d in operands(args) {
+                let d = normalize(&d);
+                let mut at = 1;
+                loop {
+                    let end = d[at..].iter().position(|&c| c == b'/').map(|i| at + i);
+                    let part = &d[..end.unwrap_or(d.len())];
+                    p.files.entry(part.to_vec()).or_insert_with(Node::dir);
+                    match end {
+                        Some(e) => at = e + 1,
+                        None => break,
+                    }
+                }
+            }
+            Ok(0)
+        }
+        "rm" => {
+            let mut p = ph.lock().unwrap();
+            for t in operands(args) {
+                p.remove_tree(&t);
+            }
+            Ok(0)
+        }
+        "mv" => {
+            let ops = operands(args);
+            let no_clobber = args.iter().any(|a| a == b"-n");
+            if ops.len() != 2 {
+                sink.err(b"mv: needs 2 arguments\n")?;
+                return Ok(1);
+            }
+            let mut p = ph.lock().unwrap();
+            let from = normalize(&ops[0]);
+            let mut to = normalize(&ops[1]);
+            if !p.files.contains_key(&from) {
+                drop(p);
+                sink.err(b"mv: no such file\n")?;
+                return Ok(1);
+            }
+            if let Some(Node::Dir { .. }) = p.files.get(&to) {
+                let base = from.rsplit(|&c| c == b'/').next().unwrap().to_vec();
+                to.push(b'/');
+                to.extend_from_slice(&base);
+            }
+            if no_clobber && p.files.contains_key(&to) {
+                return Ok(0);
+            }
+            let mut prefix = from.clone();
+            prefix.push(b'/');
+            let moved: Vec<(Vec<u8>, Node)> = p
+                .files
+                .iter()
+                .filter(|(k, _)| **k == from || k.starts_with(&prefix))
+                .map(|(k, n)| (k.clone(), n.clone()))
+                .collect();
+            p.remove_tree(&to);
+            for (k, n) in moved {
+                p.files.remove(&k);
+                let mut nk = to.clone();
+                nk.extend_from_slice(&k[from.len()..]);
+                p.files.insert(nk, n);
+            }
+            Ok(0)
+        }
+        "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"battery") => {
+            sink.out(b"Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  status: 2\n  health: 2\n  present: true\n  level: 87\n  scale: 100\n  voltage: 4123\n  temperature: 291\n  technology: Li-ion\n")?;
+            Ok(0)
+        }
+        "df" => {
+            sink.out(b"Filesystem     1K-blocks     Used Available Use% Mounted on\n/dev/block/dm-48 115282340 61234560 53916980  54% /data\n/dev/fuse      115282340 61234560 53916980  54% /storage/emulated\n")?;
+            Ok(0)
+        }
+        "wm" => {
+            match args.first().map(|a| a.as_slice()) {
+                Some(b"size") => sink.out(b"Physical size: 1080x2400\n")?,
+                Some(b"density") => sink.out(b"Physical density: 420\n")?,
+                _ => {}
+            }
+            Ok(0)
+        }
+        "screencap" => {
+            let png = ph.lock().unwrap().screencap.clone();
+            sink.out(&png)?;
+            Ok(0)
+        }
+        "logcat" => logcat(slot, args, sink),
+        _ => {
+            sink.err(format!("/system/bin/sh: {name}: inaccessible or not found\n").as_bytes())?;
+            Ok(127)
+        }
+    }
+}
+
+fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
+    let ph = &slot.phone;
+    let sub = args.first().map(|a| s(a)).unwrap_or_default();
+    let has = |f: &[u8]| args.iter().any(|a| a == f);
+    match sub.as_str() {
+        "list" => {
+            let p = ph.lock().unwrap();
+            let mut out = String::new();
+            for pkg in &p.packages {
+                if (has(b"-3") && pkg.system)
+                    || (has(b"-s") && !pkg.system)
+                    || (has(b"-d") && !pkg.disabled)
+                {
+                    continue;
+                }
+                out.push_str("package:");
+                if has(b"-f") {
+                    out.push_str(&pkg.path);
+                    out.push('=');
+                }
+                out.push_str(&pkg.name);
+                if has(b"--show-versioncode") {
+                    out.push_str(&format!(" versionCode:{}", pkg.version_code));
+                }
+                if has(b"-U") {
+                    out.push_str(&format!(" uid:{}", pkg.uid));
+                }
+                out.push('\n');
+            }
+            drop(p);
+            sink.out(out.as_bytes())?;
+            Ok(0)
+        }
+        "path" => {
+            let name = args.get(1).map(|a| s(a)).unwrap_or_default();
+            let path = ph
+                .lock()
+                .unwrap()
+                .packages
+                .iter()
+                .find(|p| p.name == name)
+                .map(|p| p.path.clone());
+            match path {
+                Some(path) => {
+                    sink.out(format!("package:{path}\n").as_bytes())?;
+                    Ok(0)
+                }
+                None => Ok(1),
+            }
+        }
+        "uninstall" | "clear" => {
+            let name = args.last().map(|a| s(a)).unwrap_or_default();
+            let mut p = ph.lock().unwrap();
+            let found = p.packages.iter().any(|x| x.name == name);
+            if sub == "uninstall" {
+                p.packages.retain(|x| x.name != name);
+            }
+            drop(p);
+            if found {
+                sink.out(b"Success\n")?;
+                Ok(0)
+            } else {
+                sink.out(b"Failure [DELETE_FAILED_INTERNAL_ERROR]\n")?;
+                Ok(1)
+            }
+        }
+        "install" => {
+            let size = args
+                .iter()
+                .position(|a| a == b"-S")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|a| s(a).parse::<usize>().ok());
+            let Some(size) = size else {
+                sink.out(b"Failure [no size]\n")?;
+                return Ok(1);
+            };
+            let data = sink.input(size)?;
+            if !data.starts_with(b"PK\x03\x04") {
+                sink.out(b"Failure [INSTALL_PARSE_FAILED_NOT_APK]\n")?;
+                return Ok(1);
+            }
+            ph.lock().unwrap().installed.push(data);
+            sink.out(b"Success\n")?;
+            Ok(0)
+        }
+        _ => {
+            sink.err(b"pm: unknown command\n")?;
+            Ok(1)
+        }
+    }
+}
+
+/// `logcat -B`: logger_entry v4 records (len u16, hdr_size u16 = 28, pid
+/// i32, tid u32, sec u32, nsec u32, lid u32, uid u32; payload prio, tag\0,
+/// msg\0).
+pub fn log_record(l: &FakeLog, sec: u32, nsec: u32) -> Vec<u8> {
+    let mut payload = vec![l.prio];
+    payload.extend_from_slice(l.tag.as_bytes());
+    payload.push(0);
+    payload.extend_from_slice(l.msg.as_bytes());
+    payload.push(0);
+    let mut r = Vec::with_capacity(28 + payload.len());
+    r.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    r.extend_from_slice(&28u16.to_le_bytes());
+    r.extend_from_slice(&l.pid.to_le_bytes());
+    r.extend_from_slice(&(l.pid as u32).to_le_bytes());
+    r.extend_from_slice(&sec.to_le_bytes());
+    r.extend_from_slice(&nsec.to_le_bytes());
+    r.extend_from_slice(&0u32.to_le_bytes());
+    r.extend_from_slice(&10123u32.to_le_bytes());
+    r.extend_from_slice(&payload);
+    r
+}
+
+fn logcat(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
+    let (log, flood): (Vec<FakeLog>, bool) = {
+        let p = slot.phone.lock().unwrap();
+        (p.log.clone(), p.log_flood)
+    };
+    let dump = args.iter().any(|a| a == b"-d");
+    let mut sec = 1_764_500_000u32;
+    for l in &log {
+        sink.out(&log_record(l, sec, 0))?;
+        sec += 1;
+    }
+    if dump {
+        return Ok(0);
+    }
+    if flood {
+        let mut n = 0u64;
+        let mut batch = Vec::new();
+        loop {
+            batch.clear();
+            for _ in 0..256 {
+                n += 1;
+                let l = FakeLog {
+                    prio: (n % 6 + 2) as u8,
+                    tag: format!("Flood{}", n % 17),
+                    msg: format!(
+                        "line {n} \u{202e}reversed\u{202c} {}",
+                        "x".repeat((n % 300) as usize)
+                    ),
+                    pid: 4000 + (n % 50) as i32,
+                };
+                batch.extend_from_slice(&log_record(&l, sec, (n % 1_000_000_000) as u32));
+            }
+            if sink.out(&batch).is_err() {
+                return Ok(0);
+            }
+        }
+    }
+    sink.wait_closed();
+    Ok(0)
+}

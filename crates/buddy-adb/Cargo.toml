@@ -1,0 +1,12 @@
+[package]
+name = "buddy-adb"
+version = "0.0.1"
+description = "The ADB server's host protocol (smart sockets, shell v2, exec, sync), with deadlines and cancellation on every call"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+buddy-fake = { path = "../buddy-fake" }

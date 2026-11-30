@@ -1,0 +1,13 @@
+[package]
+name = "buddy-device"
+version = "0.0.1"
+description = "Typed operations on one Android device bound to its ADB transport: files, packages, logcat, properties, device info"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+buddy-adb = { path = "../buddy-adb" }
+
+[dev-dependencies]
+buddy-fake = { path = "../buddy-fake" }

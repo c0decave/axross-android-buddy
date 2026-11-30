@@ -1,0 +1,13 @@
+# axross's supply-chain gate for Cargo (security/supply_chain_cargo.py in
+# github.com/c0decave/axross) on this project's Cargo.lock:
+#   python -I .axross/security/supply_chain_cargo.py --config security/supply-chain-cargo.toml check
+# Every crate needs a reviewed entry in cargo_baseline/ (one JSON per crate):
+# `review NAME==VERSION`, then `accept ... --by WHO --note "what was checked"`.
+# DRAFT (P0): the baseline is still empty - most crates are the ones
+# axross-amp reviewed already (egui/eframe/wgpu 0.37/30, image, crossbeam,
+# regex-lite); their entries can be taken over from axross-amp's baseline.
+lock = "../Cargo.lock"
+own = ["axross-android-buddy", "buddy-adb", "buddy-device", "buddy-fake"]
+baseline_dir = "cargo_baseline"
+cache_dir = "../target/supply-chain-cache"
+min_age_days = 14

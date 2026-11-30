@@ -435,6 +435,30 @@ pub fn screenshot(jobs: &Jobs, key: DeviceKey, dev: Device) {
     });
 }
 
+/// A screenshot (screencap) saved as PNG into `dir`.
+pub fn screenshot_to(jobs: &Jobs, key: DeviceKey, dev: Device, dir: PathBuf) {
+    jobs.spawn("screenshot-save", move |jobs| {
+        match info::screenshot(&dev) {
+            Ok(png) => save_new_for(
+                jobs,
+                key.clone(),
+                Pane::Screen,
+                dir,
+                format!("screen-{}", key.serial),
+                "png",
+                png,
+            ),
+            Err(e) => done(
+                jobs,
+                key,
+                Pane::Screen,
+                "Screenshot".into(),
+                Err(e.to_string()),
+            ),
+        }
+    });
+}
+
 /// The largest picture decoded (pixels).
 pub const MAX_PIXELS: u64 = 40_000_000;
 
@@ -459,6 +483,19 @@ pub fn decode_png(png: &[u8]) -> Result<egui::ColorImage, String> {
 pub fn save_new(
     jobs: &Jobs,
     key: DeviceKey,
+    dir: PathBuf,
+    stem: String,
+    ext: &'static str,
+    bytes: Vec<u8>,
+) {
+    save_new_for(jobs, key, Pane::Info, dir, stem, ext, bytes)
+}
+
+/// As [`save_new`], the result told to `pane`.
+pub fn save_new_for(
+    jobs: &Jobs,
+    key: DeviceKey,
+    pane: Pane,
     dir: PathBuf,
     stem: String,
     ext: &'static str,
@@ -489,7 +526,7 @@ pub fn save_new(
                 }
             }
         }
-        done(jobs, key, Pane::Info, "Save screenshot".into(), r);
+        done(jobs, key, pane, "Save picture".into(), r);
     });
 }
 

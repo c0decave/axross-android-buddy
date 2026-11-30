@@ -6,9 +6,9 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: P0 (skeleton).** The ADB layer, the device list, the file
-> manager, apps, Logcat, the shell and device info work. Screen and remote
-> control, messages, network and certificates follow in phases P1-P6
+> **Status: P1.** The ADB layer, the device list, the screen and remote
+> control, the file manager, apps, Logcat, the shell and device info work.
+> Messages, network and certificates follow in later phases
 > ([SPEC](docs/SPEC.md#7-phase-plan)). Nothing is released yet.
 
 ## What it does now
@@ -17,6 +17,21 @@ written fresh, and goes further.
   not by its serial alone, so two phones that report the same serial stay
   two phones. Labels are shortened to the shortest prefix that tells the
   serials apart.
+- **Screen.** The phone's screen live, through the axross companion
+  (revision 3, 0.2.0):
+  - JPEG pictures from the companion's screen stream, each one a whole
+    picture, decoded off the GUI thread. The newest wins, and the last one
+    stays until a new one has decoded, so reconnects never blank the view.
+  - Click for a tap, hold for a long press, drag for a swipe, the wheel to
+    scroll. Typing and keys go into the phone. Back, Home, Apps,
+    Notifications, Power and volume are buttons.
+  - Paste puts the text into the phone's clipboard and pastes it.
+  - Save a picture. Record the view as an MJPEG AVI, or record on the phone
+    with `screenrecord`.
+  - Each part needs its switch in the companion app on the phone, plus
+    Android's consent for the screen. Taps and typing fall back to
+    `adb shell input` when a switch is off.
+  - Without the companion, the screen is mirrored slowly with `screencap`.
 - **Files.** Two panes, this computer and the phone:
   - copy both ways with the buttons, F5, or by dragging rows between the
     panes; files dropped from the desktop go to the phone's folder;
@@ -80,7 +95,9 @@ The workspace:
 |---|---|
 | `crates/buddy-adb` | The adb server's host protocol: devices, transports by id, shell v2, exec, sync, `localabstract:` streams. Deadlines and cancel on every call. |
 | `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
-| `crates/buddy-fake` | A fake adb server with fake phones, threaded, with hostile modes, for the tests. |
+| `crates/buddy-companion` | The companion's protocol 2 (revision 3) client: the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen and input. |
+| `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |
+| `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
 | `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |
 
 ## Documentation

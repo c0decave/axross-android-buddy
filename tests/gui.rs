@@ -44,6 +44,8 @@ struct Gui {
     worst: Duration,
     frames: u32,
     times: Vec<Duration>,
+    /// Input for the next frame.
+    events: Vec<egui::Event>,
 }
 
 impl Drop for Gui {
@@ -73,6 +75,7 @@ impl Gui {
             worst: Duration::ZERO,
             frames: 0,
             times: Vec::new(),
+            events: Vec::new(),
         };
         // (the first frames build the font atlas: not counted)
         for _ in 0..3 {
@@ -83,7 +86,9 @@ impl Gui {
 
     /// One frame: (wall time, CPU time of this thread).
     fn frame_uncounted(&mut self) -> (Duration, Duration) {
+        let events = std::mem::take(&mut self.events);
         let raw = egui::RawInput {
+            events,
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1200.0, 800.0),
@@ -257,4 +262,339 @@ fn flapping_devices_and_twins() {
     });
     assert!(g.app.devices.iter().any(|e| e.transport_id == Some(b)));
     eprintln!("flap: {} frames, worst {:?}", g.frames, g.worst);
+}
+
+// --- the live view (P1) ---
+
+use axross_android_buddy::link::LinkState;
+use buddy_fake::FakeCompanion;
+
+fn press(pos: egui::Pos2, pressed: bool) -> egui::Event {
+    egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    }
+}
+
+/// A phone with the companion, opened, the Screen tab shown and started.
+fn live(f: &FakeServer, c: FakeCompanion) -> (Gui, axross_android_buddy::jobs::DeviceKey, u64) {
+    let id = f.add_phone("LIVE1", Phone::new("Pixel_9").with_companion(c));
+    let mut g = Gui::new(f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&g.app.jobs, &key, &dev);
+    }
+    (g, key, id)
+}
+
+fn inputs(f: &FakeServer, id: u64) -> Vec<(String, serde_json::Value)> {
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_ref()
+        .unwrap()
+        .inputs
+        .clone()
+}
+
+#[test]
+fn the_live_view_shows_pictures_and_input_reaches_the_phone() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live(&f, FakeCompanion::new());
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    assert_eq!(g.app.sessions[&key].screen.state, LinkState::Streaming);
+    g.for_time(Duration::from_millis(300));
+    let rect = g.app.sessions[&key].screen.view_rect.unwrap();
+    // a click in the middle: a tap in the middle of the 1080 x 1920 display
+    let c = rect.center();
+    g.events = vec![egui::Event::PointerMoved(c), press(c, true)];
+    g.frame();
+    g.events = vec![press(c, false)];
+    g.frame();
+    g.until(Duration::from_secs(5), "the tap", |_| {
+        !inputs(&f, id).is_empty()
+    });
+    let (m, p) = &inputs(&f, id)[0];
+    assert_eq!(m, "input.tap");
+    let pt = p["point"].as_array().unwrap();
+    assert!((pt[0].as_u64().unwrap() as i64 - 540).abs() <= 12, "{p}");
+    assert!((pt[1].as_u64().unwrap() as i64 - 960).abs() <= 12, "{p}");
+    // the view has the focus: typing goes to the phone, Enter as a key
+    g.events = vec![egui::Event::Text("hi".into())];
+    g.frame();
+    g.events = vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    g.frame();
+    g.until(Duration::from_secs(5), "the text and the key", |_| {
+        inputs(&f, id)
+            .iter()
+            .any(|(m, p)| m == "input.text" && p["text"] == "hi")
+            && f.phone(id)
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c == "input keyevent 66")
+    });
+    // a drag: a swipe from the bottom to the top
+    let (a, b) = (
+        rect.center_bottom() - egui::vec2(0.0, 10.0),
+        rect.center_top() + egui::vec2(0.0, 10.0),
+    );
+    g.events = vec![egui::Event::PointerMoved(a), press(a, true)];
+    g.frame();
+    for i in 1..=5 {
+        g.events = vec![egui::Event::PointerMoved(a + (b - a) * (i as f32 / 5.0))];
+        g.frame();
+    }
+    g.events = vec![press(b, false)];
+    g.frame();
+    g.until(Duration::from_secs(5), "the swipe", |_| {
+        inputs(&f, id).iter().any(|(m, _)| m == "input.swipe")
+    });
+    let (_, p) = inputs(&f, id)
+        .into_iter()
+        .find(|(m, _)| m == "input.swipe")
+        .unwrap();
+    let pts = p["points"].as_array().unwrap();
+    assert!(pts.len() >= 2);
+    assert!(
+        pts[0][1].as_u64().unwrap() > 1500 && pts[pts.len() - 1][1].as_u64().unwrap() < 400,
+        "{p}"
+    );
+    // the phone's clipboard, then paste
+    g.app.sessions[&key]
+        .screen
+        .send(axross_android_buddy::link::Cmd2::Paste(
+            "from the PC".into(),
+        ));
+    g.until(Duration::from_secs(5), "the paste", |_| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .clipboard
+            .as_deref()
+            == Some("from the PC")
+            && f.phone(id)
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c == "input keyevent 279")
+    });
+}
+
+#[test]
+fn a_reconnect_never_blanks_the_view() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        close_after_frames: Some(15),
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live(&f, c);
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    let mut last_seq = 0;
+    let mut saw_reconnect = false;
+    let t = Instant::now();
+    loop {
+        g.frame();
+        let s = &g.app.sessions[&key].screen;
+        // the picture never goes, the sequence never goes back
+        assert!(s.has_picture(), "the view lost its picture");
+        assert!(s.shown_seq >= last_seq);
+        last_seq = s.shown_seq;
+        saw_reconnect |= s.state == LinkState::Reconnecting;
+        let started = f
+            .phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .streams_started;
+        if started >= 2 && saw_reconnect && s.state == LinkState::Streaming && s.frames_shown > 20 {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "no reconnect (state {:?})",
+            s.state
+        );
+    }
+}
+
+#[test]
+fn a_fast_stream_costs_little_per_frame() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        fps: 60,
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live(&f, c);
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    let sent = || {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        p.companion
+            .as_ref()
+            .unwrap()
+            .sent
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
+    let (shown0, sent0) = (g.app.sessions[&key].screen.frames_shown, sent());
+    g.for_time(Duration::from_secs(3));
+    let shown = g.app.sessions[&key].screen.frames_shown - shown0;
+    let sent = sent() - sent0;
+    // (the window is faster than the stream: nearly every picture shown;
+    // every frame's CPU is checked by frame())
+    assert!(sent > 10, "the fake sent only {sent}");
+    assert!(shown * 10 >= sent * 7, "{shown} of {sent} pictures shown");
+    eprintln!(
+        "live: {} frames, worst {:?}, {shown} of {sent} pictures",
+        g.frames, g.worst
+    );
+}
+
+#[test]
+fn without_the_companion_it_mirrors_and_taps_through_adb() {
+    let f = FakeServer::start();
+    let id = f.add_phone("PLAIN", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Screen;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&g.app.jobs, &key, &dev);
+    }
+    g.until(Duration::from_secs(10), "a mirrored picture", |a| {
+        let s = &a.sessions[&key].screen;
+        s.has_picture() && s.state == LinkState::Mirroring
+    });
+    g.app.sessions[&key]
+        .screen
+        .send(axross_android_buddy::link::Cmd2::Tap(0.5, 0.5));
+    g.until(Duration::from_secs(5), "input tap over ADB", |_| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c.starts_with("input tap "))
+    });
+}
+
+#[test]
+fn switches_off_on_the_phone_fall_back_to_adb() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        control: false,
+        clipboard_optin: false,
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live(&f, c);
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    let s = &g.app.sessions[&key].screen;
+    let info = s.info.clone().unwrap();
+    assert!(!info.control && !info.clipboard);
+    s.send(axross_android_buddy::link::Cmd2::Tap(0.1, 0.1));
+    s.send(axross_android_buddy::link::Cmd2::Paste("abc".into()));
+    g.until(Duration::from_secs(5), "tap and typing over ADB", |_| {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        p.commands.iter().any(|c| c.starts_with("input tap "))
+            && p.commands.iter().any(|c| c == "input text abc")
+    });
+    assert!(inputs(&f, id).is_empty());
+}
+
+#[test]
+fn recordings_of_the_view_and_on_the_phone() {
+    let f = FakeServer::start();
+    let (mut g, key, _id) = live(&f, FakeCompanion::new());
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    let dir = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("buddy-rec-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    use axross_android_buddy::link::Cmd2;
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::StartRecording(dir.clone(), "rec".into()));
+    g.until(Duration::from_secs(5), "recording", |a| {
+        a.sessions[&key].screen.recording.is_some()
+    });
+    g.for_time(Duration::from_millis(800));
+    g.app.sessions[&key].screen.send(Cmd2::StopRecording);
+    g.until(Duration::from_secs(5), "the recording saved", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("pictures saved"))
+    });
+    let avi = std::fs::read(dir.join("rec.avi")).unwrap();
+    assert_eq!(&avi[..4], b"RIFF");
+    assert_eq!(&avi[8..12], b"AVI ");
+    // screenrecord on the phone, then copied here
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::PhoneRecording(true, dir.clone()));
+    g.until(Duration::from_secs(5), "phone recording", |a| {
+        a.sessions[&key].screen.phone_recording
+    });
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::PhoneRecording(false, dir.clone()));
+    g.until(
+        Duration::from_secs(10),
+        "the phone's recording copied",
+        |a| !a.sessions[&key].screen.phone_recording,
+    );
+    let mp4: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".mp4"))
+        .collect();
+    assert_eq!(mp4.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -117,9 +117,7 @@ impl Hello {
     }
 
     fn parse(r: &Value) -> Result<Hello, Error> {
-        if r.get("protocol").and_then(Value::as_u64) != Some(2)
-            || r.get("protocol").is_some_and(|p| !p.is_u64())
-        {
+        if r.get("protocol").and_then(Value::as_u64) != Some(2) {
             return Err(Error::Protocol("hello: not protocol 2".into()));
         }
         let s = |k: &str| r.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
@@ -282,7 +280,7 @@ impl Session {
         if v.get("ok") != Some(&Value::Bool(true)) {
             return Err(remote_error(&v));
         }
-        Ok(Session::run(conn, hello)?)
+        Session::run(conn, hello)
     }
 
     fn run(conn: Conn, hello: Hello) -> Result<Session, Error> {

@@ -17,7 +17,9 @@ license = "Apache-2.0"
 
 [dependencies]
 buddy-adb = { path = "crates/buddy-adb" }
+buddy-companion = { path = "crates/buddy-companion" }
 buddy-device = { path = "crates/buddy-device" }
+buddy-media = { path = "crates/buddy-media" }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = "0.37.0"
@@ -27,6 +29,7 @@ regex-lite = "0.1.9"
 
 [dev-dependencies]
 buddy-fake = { path = "crates/buddy-fake" }
+serde_json = "1.0.154"
 
 [target.'cfg(unix)'.dev-dependencies]
 # (already in the lock through the window crates: the GUI tests measure a

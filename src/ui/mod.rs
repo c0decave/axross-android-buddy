@@ -9,6 +9,7 @@ pub mod devices;
 pub mod files;
 pub mod info;
 pub mod logcat;
+pub mod screen;
 pub mod shell;
 
 use std::collections::{BTreeMap, HashMap};
@@ -36,6 +37,7 @@ pub const SPINNER_DELAY: Duration = Duration::from_millis(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+    Screen,
     Files,
     Apps,
     Logcat,
@@ -44,9 +46,17 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 5] = [Tab::Files, Tab::Apps, Tab::Logcat, Tab::Shell, Tab::Info];
+    const ALL: [Tab; 6] = [
+        Tab::Screen,
+        Tab::Files,
+        Tab::Apps,
+        Tab::Logcat,
+        Tab::Shell,
+        Tab::Info,
+    ];
     fn label(self) -> &'static str {
         match self {
+            Tab::Screen => "Screen",
             Tab::Files => "Files",
             Tab::Apps => "Apps",
             Tab::Logcat => "Logcat",
@@ -73,6 +83,7 @@ pub struct Session {
     pub logcat: logcat::LogcatPane,
     pub shell: shell::ShellPane,
     pub info: info::InfoPane,
+    pub screen: screen::ScreenPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -94,6 +105,7 @@ impl Session {
             logcat: logcat::LogcatPane::default(),
             shell: shell::ShellPane::default(),
             info: info::InfoPane::default(),
+            screen: screen::ScreenPane::default(),
             notice: None,
         }
     }
@@ -110,6 +122,7 @@ impl Session {
     fn stop_streams(&mut self) {
         self.logcat.stop();
         self.shell.stop();
+        self.screen.stop();
         self.files.cancel_all();
     }
 }
@@ -273,7 +286,7 @@ impl App {
                     match pane {
                         Pane::Files => s.files.refresh_both(&self.jobs, &key, s.device.as_ref()),
                         Pane::Apps => s.apps.after_action(&self.jobs, &key, s.device.as_ref()),
-                        Pane::Info => {}
+                        Pane::Info | Pane::Screen => {}
                     }
                 }
             }
@@ -310,6 +323,11 @@ impl App {
             Event::Info { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.info.loaded(result);
+                }
+            }
+            Event::Link { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.screen.event(ev);
                 }
             }
             Event::Screenshot { key, result } => {
@@ -533,6 +551,7 @@ impl App {
         ui.separator();
         let identity = s.identity.clone();
         match s.tab {
+            Tab::Screen => s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Files => s.files.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Apps => s
                 .apps

@@ -353,6 +353,20 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
+        // (the phone's input: recorded in `commands`, nothing more)
+        "input" => Ok(0),
+        "pkill" => Ok(0),
+        "screenrecord" => {
+            let path = operands(args).into_iter().last();
+            std::thread::sleep(Duration::from_millis(300));
+            if let Some(p) = path {
+                ph.lock()
+                    .unwrap()
+                    .files
+                    .insert(normalize(&p), Node::file(b"\x00\x00\x00\x18ftypmp42"));
+            }
+            Ok(0)
+        }
         "sha256sum" => {
             let mut status = 0;
             for a in operands(args) {

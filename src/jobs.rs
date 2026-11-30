@@ -104,6 +104,11 @@ pub enum Event {
         key: DeviceKey,
         result: Result<Info, String>,
     },
+    /// The live view's worker (crate::link).
+    Link {
+        key: DeviceKey,
+        ev: crate::link::LinkEvent,
+    },
     Screenshot {
         key: DeviceKey,
         result: Result<(Vec<u8>, egui::ColorImage), String>,
@@ -116,6 +121,7 @@ pub enum Pane {
     Files,
     Apps,
     Info,
+    Screen,
 }
 
 /// Starts work and carries its results back.

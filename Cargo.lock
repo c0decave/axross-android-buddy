@@ -418,8 +418,10 @@ name = "axross-android-buddy"
 version = "0.0.1"
 dependencies = [
  "buddy-adb",
+ "buddy-companion",
  "buddy-device",
  "buddy-fake",
+ "buddy-media",
  "crossbeam-channel",
  "dirs",
  "eframe",
@@ -427,6 +429,7 @@ dependencies = [
  "image",
  "libc",
  "regex-lite",
+ "serde_json",
 ]
 
 [[package]]

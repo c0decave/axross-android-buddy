@@ -4,6 +4,7 @@
 
 pub mod hub;
 pub mod jobs;
+pub mod link;
 pub mod logfilter;
 pub mod ops;
 pub mod ui;

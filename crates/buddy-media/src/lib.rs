@@ -87,7 +87,9 @@ pub fn decode_image(data: &[u8], format: ImageFormat) -> Result<Rgba, String> {
 pub fn encode_jpeg(rgba: &Rgba, quality: u8) -> Result<Vec<u8>, String> {
     let rgb: Vec<u8> = rgba
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|p| [p[0], p[1], p[2]])
         .collect();
     let mut out = Vec::new();

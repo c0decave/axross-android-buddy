@@ -42,6 +42,27 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
+/// Calls that put egui's own look in place of the theme's.
+const STYLE_WRITES: &[&str] = &[
+    "set_visuals",
+    "set_visuals_of",
+    "set_style",
+    "set_style_of",
+    "set_theme",
+    "ThemePreference",
+    "Shadow",
+];
+
+/// A name a default value would be a colour or a look for.
+fn colourish(w: &str) -> bool {
+    let w = w.to_ascii_lowercase();
+    [
+        "color", "colour", "fill", "stroke", "visuals", "shadow", "style",
+    ]
+    .iter()
+    .any(|x| w.contains(x))
+}
+
 /// The code's tokens that matter here: identifiers and `::`, each with its
 /// line; comments, strings (also raw ones) and character literals left out.
 fn tokens(text: &str) -> Vec<(usize, String)> {
@@ -162,6 +183,22 @@ fn literals(text: &str) -> Vec<(usize, String)> {
             hits.push((*line, format!("Visuals::{}", next(2))));
         } else if tok == "Colour" && (next(1) == "::" || next(1) == "as") {
             hits.push((*line, format!("Colour {}", next(1))));
+        } else if STYLE_WRITES.contains(&tok.as_str()) {
+            // (review 4, N4-L6) egui's own visuals, style or theme put in
+            // place of the theme's
+            hits.push((*line, tok.clone()));
+        } else if tok == "Style" && next(1) == "::" {
+            hits.push((*line, format!("Style::{}", next(2))));
+        } else if tok == "Default" && next(1) == "::" && next(2) == "default" {
+            // a default colour (transparent black) or default visuals:
+            // anywhere a colour, a shadow, visuals or a style is meant
+            let around: Vec<&str> = (1..=8)
+                .filter_map(|n| k.checked_sub(n))
+                .map(|j| t[j].1.as_str())
+                .collect();
+            if let Some(w) = around.into_iter().find(|w| colourish(w)) {
+                hits.push((*line, format!("Default::default() for {w}")));
+            }
         }
     }
     hits
@@ -208,12 +245,22 @@ fn the_scan_finds_what_it_must() {
         "ui.colored_label(egui::ecolor::Hsva::from_srgb([255, 0, 0]), \"x\");",
         "let c = crate::theme::Colour::RED;",
         "use crate::theme::Colour as X;",
+        // review 4's six
+        "ui.ctx().set_visuals(Default::default());",
+        "ui.visuals_mut().override_text_color = Some(Default::default());",
+        "ui.ctx().set_style(egui::Style::default());",
+        "let c = egui::epaint::Shadow { offset: [0, 0], blur: 0, spread: 0, color: Default::default() };",
+        "let v = egui::Style::default().visuals.error_fg_color;",
+        "ui.ctx().set_theme(egui::ThemePreference::Light);",
     ] {
         assert!(n(bypass) >= 1, "missed: {bypass}");
     }
     // allowed: the program's colour type as a type, a picture's Rgba
     assert_eq!(n("fn f(p: &Palette) -> crate::theme::Colour { p.text }"), 0);
     assert_eq!(n("let rgba = buddy_media::Rgba { width: 1 };"), 0);
+    // a default that is no colour stays allowed
+    assert_eq!(n("let s: Settings = Default::default();"), 0);
+    assert_eq!(n("let raw = egui::RawInput { ..Default::default() };"), 0);
     assert_eq!(
         n("egui::ColorImage::from_rgba_unmultiplied([1, 1], &px)"),
         0

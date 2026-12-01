@@ -28,6 +28,14 @@ pub enum Consent {
     Never,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeSend {
+    pub client_ref: Option<String>,
+    pub send_id: u64,
+    pub recipients: Vec<String>,
+    pub state: String,
+}
+
 /// What the tests set and read.
 #[derive(Clone, Debug)]
 pub struct FakeCompanion {
@@ -53,6 +61,27 @@ pub struct FakeCompanion {
     pub streams_started: u32,
     pub dropped: Arc<AtomicU64>,
     pub sent: Arc<AtomicU64>,
+    // --- messages (protocol 2) ---
+    pub store: String,
+    pub next_id: u64,
+    pub dropped_through: u64,
+    pub sends: Vec<FakeSend>,
+    /// client_refs handed to the radio, once per actual send (a duplicate
+    /// send shows as the same ref twice).
+    pub transmitted: Vec<String>,
+    /// client_refs being checked (sms.status: pending).
+    pub checking: Vec<String>,
+    /// sms.send waits this long before it accepts.
+    pub send_delay_ms: u64,
+    /// sms.send is accepted, then the connection dies before the answer.
+    pub drop_send_answer: bool,
+    /// No "pending" while checking (a not_found instead).
+    pub no_pending: bool,
+    /// sms.send is refused with this code.
+    pub refuse_send: Option<String>,
+    pub contacts: Vec<Value>,
+    pub threads: Vec<Value>,
+    pub messages: std::collections::BTreeMap<u64, Vec<Value>>,
     /// The writers of authenticated sessions (for screen.state).
     pub hub: Arc<Mutex<Vec<Sender<Vec<u8>>>>>,
 }
@@ -93,7 +122,55 @@ impl FakeCompanion {
             dropped: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
             hub: Arc::new(Mutex::new(Vec::new())),
+            store: "6feebacd6df89e21d7171200838883d5".into(),
+            next_id: 1_530_497_217,
+            dropped_through: 1_530_496_950,
+            sends: Vec::new(),
+            transmitted: Vec::new(),
+            checking: Vec::new(),
+            send_delay_ms: 0,
+            drop_send_answer: false,
+            no_pending: false,
+            refuse_send: None,
+            contacts: vec![json!({"id": 42, "lookup_key": "k42", "name": "Ada Lovelace", "starred": true,
+                "has_photo": false, "numbers": [{"number": "+1 555-521-5554", "normalized": "+15555215554", "type": "mobile", "label": null}]})],
+            threads: vec![
+                json!({"id": 5, "date": 1_764_150_000_000u64, "message_count": 2, "unread_count": 1, "snippet": "See you",
+                    "read": false, "has_attachment": false, "error": false, "archived": false,
+                    "recipients": [{"address": "+15555215554", "contact_id": 42, "name": "Ada Lovelace"}]}),
+                json!({"id": 6, "date": 1_764_000_000_000u64, "message_count": 1, "unread_count": 0, "snippet": "\u{202e}reversed",
+                    "read": true, "has_attachment": false, "error": false, "archived": false,
+                    "recipients": [{"address": "+15555550000", "contact_id": null, "name": null}]}),
+            ],
+            messages: [(5u64, vec![
+                json!({"kind": "sms", "id": 2, "thread_id": 5, "address": "+15555215554", "date": 1_764_150_000_000u64,
+                    "date_sent": 0, "box": "inbox", "read": false, "seen": true, "status": "none", "body": "See you",
+                    "sub_id": 1, "locked": false, "error_code": 0}),
+                json!({"kind": "sms", "id": 1, "thread_id": 5, "address": "+15555215554", "date": 1_764_140_000_000u64,
+                    "date_sent": 0, "box": "sent", "read": true, "seen": true, "status": "complete", "body": "Hello Ada",
+                    "sub_id": 1, "locked": false, "error_code": 0}),
+            ]), (6u64, vec![
+                json!({"kind": "sms", "id": 3, "thread_id": 6, "address": "+15555550000", "date": 1_764_000_000_000u64,
+                    "date_sent": 0, "box": "inbox", "read": true, "seen": true, "status": "none", "body": "\u{202e}reversed",
+                    "sub_id": 1, "locked": false, "error_code": 0}),
+            ])].into_iter().collect(),
         }
+    }
+
+    /// The send store lost (app data cleared): a new id, nothing kept.
+    pub fn lose_store(&mut self) {
+        self.store = "0123456789abcdef0123456789abcdef".into();
+        self.sends.clear();
+        self.dropped_through = 0;
+        self.next_id = 7_000_000;
+    }
+
+    /// The store drops everything up to its newest send (by age, by cap).
+    pub fn drop_all_sends(&mut self) {
+        if let Some(m) = self.sends.iter().map(|s| s.send_id).max() {
+            self.dropped_through = self.dropped_through.max(m);
+        }
+        self.sends.clear();
     }
 }
 
@@ -285,7 +362,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "protocol": 2, "revision": c.revision, "app": "axross-android-companion",
                         "app_version": "0.2.0", "app_version_code": 200, "package": PACKAGE,
                         "android": {"sdk_int": 35, "release": "15"},
-                        "capabilities": ["screen", "screen.jpeg", "screen.h264", "input", "clipboard.set"],
+                        "capabilities": ["contacts", "threads", "messages", "sms.send", "sms.status", "subscribe",
+                            "sms.refs", "sms.dropped", "screen", "screen.jpeg", "screen.h264", "input", "clipboard.set"],
+                        "sends": {"store": c.store, "keep_ms": 86_400_000u64, "next_id": c.next_id, "dropped_through": c.dropped_through},
                         "limits": {}, "default_sms_app": false, "permissions": {},
                         "optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin},
                         "accessibility": {"enabled": c.accessibility},
@@ -312,6 +391,121 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     return Ok(());
                 }
                 "ping" => ok(&id, json!({"time": 1})),
+                "subscribe" => ok(
+                    &id,
+                    json!({"events": params.get("events").cloned().unwrap_or(json!([]))}),
+                ),
+                "threads.list" => ok(&id, json!({"threads": c.threads, "next_offset": null})),
+                "contacts.list" => ok(
+                    &id,
+                    json!({"contacts": c.contacts, "total": c.contacts.len(), "next_offset": null}),
+                ),
+                "messages.list" => {
+                    let t = params.get("thread_id").and_then(Value::as_u64).unwrap_or(0);
+                    ok(
+                        &id,
+                        json!({"messages": c.messages.get(&t).cloned().unwrap_or_default(), "next": null}),
+                    )
+                }
+                "sms.status" => {
+                    let r = params
+                        .get("client_ref")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if c.checking.iter().any(|x| x == r) && !c.no_pending {
+                        ok(
+                            &id,
+                            json!({"client_ref": r, "send_id": null, "recipients": [], "pending": true, "store": c.store}),
+                        )
+                    } else if let Some(s) =
+                        c.sends.iter().find(|s| s.client_ref.as_deref() == Some(r))
+                    {
+                        ok(
+                            &id,
+                            json!({"send_id": s.send_id, "client_ref": r, "store": c.store, "accepted": 1,
+                            "recipients": s.recipients.iter().enumerate().map(|(i, a)| json!({"index": i, "address": a, "state": s.state, "reason": null})).collect::<Vec<_>>()}),
+                        )
+                    } else {
+                        err(
+                            &id,
+                            "not_found",
+                            json!({"store": c.store, "dropped_through": c.dropped_through}),
+                        )
+                    }
+                }
+                "sms.send" => {
+                    let recipients: Vec<String> = params
+                        .get("recipients")
+                        .and_then(Value::as_array)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let text_ok = params
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| !t.is_empty());
+                    let cref = params
+                        .get("client_ref")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    if recipients.is_empty() || !text_ok {
+                        err(&id, "bad_request", json!({"field": "recipients"}))
+                    } else if let Some(s) = cref
+                        .as_ref()
+                        .and_then(|r| c.sends.iter().find(|s| s.client_ref.as_ref() == Some(r)))
+                    {
+                        ok(
+                            &id,
+                            json!({"send_id": s.send_id, "client_ref": cref, "duplicate": true,
+                            "recipients": s.recipients.iter().enumerate().map(|(i, a)| json!({"index": i, "address": a, "parts": 1})).collect::<Vec<_>>()}),
+                        )
+                    } else if let Some(code) = &c.refuse_send {
+                        err(&id, code, json!({"retry_after_ms": 1000}))
+                    } else {
+                        if let Some(r) = &cref {
+                            slot.phone
+                                .lock()
+                                .unwrap()
+                                .companion
+                                .as_mut()
+                                .unwrap()
+                                .checking
+                                .push(r.clone());
+                        }
+                        if c.send_delay_ms > 0 {
+                            thread::sleep(Duration::from_millis(c.send_delay_ms));
+                        }
+                        let sid = {
+                            let mut p = slot.phone.lock().unwrap();
+                            let cc = p.companion.as_mut().unwrap();
+                            let sid = cc.next_id;
+                            cc.next_id += 1;
+                            cc.sends.push(FakeSend {
+                                client_ref: cref.clone(),
+                                send_id: sid,
+                                recipients: recipients.clone(),
+                                state: "sent".into(),
+                            });
+                            cc.transmitted.push(cref.clone().unwrap_or_default());
+                            cc.checking.retain(|x| Some(x) != cref.as_ref());
+                            sid
+                        };
+                        if c.drop_send_answer {
+                            let _ = peer.stream.shutdown(Shutdown::Both);
+                            return Ok(());
+                        }
+                        let _ = ctrl_tx.send(ok(&id, json!({"send_id": sid, "client_ref": cref, "duplicate": false,
+                            "recipients": recipients.iter().enumerate().map(|(i, a)| json!({"index": i, "address": a, "parts": 1})).collect::<Vec<_>>()})));
+                        for (i, a) in recipients.iter().enumerate() {
+                            let _ = ctrl_tx.send(json_frame(&json!({"event": "sms.sent", "data": {"send_id": sid, "index": i, "address": a, "client_ref": cref}})));
+                        }
+                        continue;
+                    }
+                }
                 m if m.starts_with("screen.") && !c.screen => {
                     err(&id, "opt_in_required", json!({"optin": "screen"}))
                 }

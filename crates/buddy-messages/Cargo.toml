@@ -1,0 +1,18 @@
+[package]
+name = "buddy-messages"
+version = "0.0.1"
+description = "Messages and contacts through the axross companion: the durable outbox (written before a send, leased per send), client_ref dedupe, \"?\" for uncertain sends, \"not sent\" only on proof"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+buddy-adb = { path = "../buddy-adb" }
+buddy-companion = { path = "../buddy-companion" }
+ring = "0.17.14"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+buddy-device = { path = "../buddy-device" }
+buddy-fake = { path = "../buddy-fake" }

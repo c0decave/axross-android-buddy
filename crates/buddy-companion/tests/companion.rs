@@ -261,7 +261,7 @@ fn a_dying_companion_ends_the_session() {
     let e = screen
         .call("ping", serde_json::json!({}), Duration::from_secs(2))
         .unwrap_err();
-    assert!(matches!(e, Error::Closed(_)), "{e:?}");
+    assert!(matches!(e, Error::NotWritten(_)), "{e:?}");
 }
 
 #[test]

@@ -41,6 +41,8 @@ pub enum Error {
     Closed(String),
     Timeout,
     Protocol(String),
+    /// Nothing of the request was written: it certainly did not arrive.
+    NotWritten(String),
 }
 
 impl fmt::Display for Error {
@@ -55,6 +57,7 @@ impl fmt::Display for Error {
             Error::Closed(r) => write!(f, "the connection to the companion ended ({r})"),
             Error::Timeout => f.write_str("the companion did not answer in time"),
             Error::Protocol(m) => write!(f, "the companion broke the protocol: {m}"),
+            Error::NotWritten(m) => write!(f, "nothing was sent ({m})"),
         }
     }
 }
@@ -90,6 +93,16 @@ pub struct OptIns {
     pub clipboard: bool,
 }
 
+/// The companion's send store (revision 1, 2): what proves "never accepted".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sends {
+    pub store: String,
+    pub keep_ms: u64,
+    /// The id the next accepted send gets (revision 2; 0 without).
+    pub next_id: u64,
+    pub dropped_through: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Display {
     pub width: u32,
@@ -109,6 +122,7 @@ pub struct Hello {
     pub optins: OptIns,
     pub accessibility: bool,
     pub display: Option<Display>,
+    pub sends: Option<Sends>,
 }
 
 impl Hello {
@@ -140,7 +154,23 @@ impl Hello {
                 rotation: n("rotation").unwrap_or(0),
             })
         });
+        let sends = r.get("sends").and_then(|s| {
+            let store = s.get("store").and_then(Value::as_str)?;
+            if !crate::auth::is_hex(store, 32) {
+                return None;
+            }
+            Some(Sends {
+                store: store.to_owned(),
+                keep_ms: s.get("keep_ms").and_then(Value::as_u64).unwrap_or(0),
+                next_id: s.get("next_id").and_then(Value::as_u64).unwrap_or(0),
+                dropped_through: s
+                    .get("dropped_through")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            })
+        });
         Ok(Hello {
+            sends,
             revision: r.get("revision").and_then(Value::as_u64).unwrap_or(0),
             app_version: buddy_adb::text::clean_line(&s("app_version"), 40),
             package: buddy_adb::text::clean_line(&s("package"), 100),
@@ -345,12 +375,13 @@ impl Session {
     /// A request and its answer's `result`.
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
         if self.closed.load(Ordering::SeqCst) {
-            return Err(Error::Closed(self.reason()));
+            return Err(Error::NotWritten(self.reason()));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let bytes = frame::json(&json!({"id": id, "method": method, "params": params}))
+            .map_err(|e| Error::NotWritten(e.to_string()))?;
         let (tx, rx) = bounded(1);
         self.pending.lock().unwrap().insert(id, tx);
-        let bytes = frame::json(&json!({"id": id, "method": method, "params": params}))?;
         let written = {
             let mut w = self.writer.lock().unwrap();
             w.set_ctl(Ctl::timeout(Duration::from_secs(10)).with_cancel(&self.cancel));

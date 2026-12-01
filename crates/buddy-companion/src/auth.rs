@@ -72,6 +72,12 @@ impl Token {
     }
 }
 
+/// A send's client_ref: 16 random bytes as 32 hex characters (made once at
+/// Send, kept by every retry).
+pub fn client_ref() -> String {
+    random_hex()[..32].to_owned()
+}
+
 /// A fresh nonce: 32 random bytes as 64 hex characters.
 pub fn nonce() -> String {
     random_hex()

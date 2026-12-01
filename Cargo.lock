@@ -546,6 +546,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "buddy-messages"
+version = "0.0.1"
+dependencies = [
+ "buddy-adb",
+ "buddy-companion",
+ "buddy-device",
+ "buddy-fake",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

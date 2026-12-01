@@ -7,6 +7,7 @@ pub mod hub;
 pub mod jobs;
 pub mod link;
 pub mod logfilter;
+pub mod messages;
 pub mod ops;
 pub mod ui;
 

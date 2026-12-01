@@ -10,6 +10,7 @@ pub mod fastboot;
 pub mod files;
 pub mod info;
 pub mod logcat;
+pub mod messages;
 pub mod screen;
 pub mod shell;
 
@@ -39,6 +40,7 @@ pub const SPINNER_DELAY: Duration = Duration::from_millis(300);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Screen,
+    Messages,
     Files,
     Apps,
     Logcat,
@@ -47,8 +49,9 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 6] = [
+    const ALL: [Tab; 7] = [
         Tab::Screen,
+        Tab::Messages,
         Tab::Files,
         Tab::Apps,
         Tab::Logcat,
@@ -58,6 +61,7 @@ impl Tab {
     fn label(self) -> &'static str {
         match self {
             Tab::Screen => "Screen",
+            Tab::Messages => "Messages",
             Tab::Files => "Files",
             Tab::Apps => "Apps",
             Tab::Logcat => "Logcat",
@@ -85,6 +89,7 @@ pub struct Session {
     pub shell: shell::ShellPane,
     pub info: info::InfoPane,
     pub screen: screen::ScreenPane,
+    pub messages: messages::MessagesPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -107,6 +112,7 @@ impl Session {
             shell: shell::ShellPane::default(),
             info: info::InfoPane::default(),
             screen: screen::ScreenPane::default(),
+            messages: messages::MessagesPane::default(),
             notice: None,
         }
     }
@@ -124,6 +130,7 @@ impl Session {
         self.logcat.stop();
         self.shell.stop();
         self.screen.stop();
+        self.messages.stop();
         self.files.cancel_all();
     }
 }
@@ -361,6 +368,11 @@ impl App {
                 }
             }
             Event::Fastboot(ev) => self.fastboot_event(ev),
+            Event::Messages { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.messages.event(ev);
+                }
+            }
             Event::AppDetails {
                 key,
                 package,
@@ -694,6 +706,7 @@ impl App {
         let identity = s.identity.clone();
         match s.tab {
             Tab::Screen => s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path),
+            Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Files => s.files.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Apps => s
                 .apps

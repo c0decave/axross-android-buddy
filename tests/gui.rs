@@ -757,3 +757,166 @@ fn app_details_and_a_permission_switch() {
             .any(|c| c == "pm grant org.example.notes android.permission.CAMERA")
     );
 }
+
+// --- P4: messages ---
+
+fn state_dir_for_tests() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let d = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("buddy-gui-state-{}", std::process::id()));
+        // SAFETY: once, before this test's workers read it (no other test
+        // of this binary reads it)
+        unsafe { std::env::set_var("BUDDY_STATE_DIR", d) };
+    });
+}
+
+#[test]
+fn messages_send_through_one_question_and_never_twice() {
+    state_dir_for_tests();
+    use axross_android_buddy::ui::messages::parse_recipients;
+    use buddy_messages::Summary;
+    let f = FakeServer::start();
+    let id = f.add_phone(
+        "MSG1",
+        Phone::default().with_companion(FakeCompanion::new()),
+    );
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Messages;
+        s.messages.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.messages.start(&g.app.jobs, &key, &dev);
+    }
+    g.until(Duration::from_secs(10), "threads", |a| {
+        let m = &a.sessions[&key].messages;
+        m.connected && m.threads.len() == 2
+    });
+    let transmitted = |f: &FakeServer| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .transmitted
+            .len()
+    };
+    // a send: asked first, the box cleared once it is on disk
+    {
+        let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+        m.to = "+15555215554".into();
+        m.text = "Hi Ada".into();
+        m.ask_send(parse_recipients(&m.to.clone()), m.text.clone(), None);
+        assert!(m.confirm.is_some());
+    }
+    g.frame();
+    assert_eq!(transmitted(&f), 0, "nothing goes before the yes");
+    g.app.sessions.get_mut(&key).unwrap().messages.confirm_yes();
+    g.until(Duration::from_secs(10), "sent", |a| {
+        let m = &a.sessions[&key].messages;
+        m.text.is_empty() && m.outbox.iter().any(|e| e.summary() == Summary::Sent)
+    });
+    assert_eq!(transmitted(&f), 1);
+    // the answer lost: "?", then the phone is asked again: sent, once
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .drop_send_answer = true;
+    {
+        let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+        m.text = "Second".into();
+        m.ask_send(vec!["+15555215554".into()], "Second".into(), None);
+        m.confirm_yes();
+    }
+    g.until(Duration::from_secs(10), "a ?", |a| {
+        a.sessions[&key]
+            .messages
+            .outbox
+            .iter()
+            .any(|e| e.summary() == Summary::Uncertain)
+    });
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .drop_send_answer = false;
+    g.until(Duration::from_secs(20), "resolved as sent", |a| {
+        let m = &a.sessions[&key].messages;
+        m.connected
+            && m.outbox
+                .iter()
+                .filter(|e| e.summary() == Summary::Sent)
+                .count()
+                == 2
+    });
+    assert_eq!(transmitted(&f), 2);
+    // refused: not sent (proof); Send again asks, then goes with its ref
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .refuse_send = Some("rate_limited".into());
+    {
+        let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+        m.ask_send(vec!["+15555215554".into()], "Third".into(), None);
+        m.confirm_yes();
+    }
+    g.until(Duration::from_secs(10), "not sent", |a| {
+        a.sessions[&key]
+            .messages
+            .outbox
+            .iter()
+            .any(|e| e.summary() == Summary::NotSent)
+    });
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .refuse_send = None;
+    {
+        let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+        let e = m
+            .outbox
+            .iter()
+            .find(|e| e.summary() == Summary::NotSent)
+            .unwrap()
+            .clone();
+        m.ask_send(
+            e.recipients.clone(),
+            e.text.clone(),
+            Some(e.client_ref.clone()),
+        );
+        assert!(m.confirm.as_ref().unwrap().again.is_some());
+        m.confirm_yes();
+    }
+    g.until(Duration::from_secs(10), "sent again", |a| {
+        a.sessions[&key]
+            .messages
+            .outbox
+            .iter()
+            .filter(|e| e.summary() == Summary::Sent)
+            .count()
+            == 3
+    });
+    assert_eq!(transmitted(&f), 3);
+}

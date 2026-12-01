@@ -21,16 +21,18 @@ buddy-companion = { path = "crates/buddy-companion" }
 buddy-device = { path = "crates/buddy-device" }
 buddy-fastboot = { path = "crates/buddy-fastboot" }
 buddy-media = { path = "crates/buddy-media" }
+buddy-messages = { path = "crates/buddy-messages" }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = "0.37.0"
 egui = "0.37"
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 regex-lite = "0.1.9"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 buddy-fake = { path = "crates/buddy-fake" }
-serde_json = "1.0.154"
 
 [target.'cfg(unix)'.dev-dependencies]
 # (already in the lock through the window crates: the GUI tests measure a

@@ -423,6 +423,7 @@ dependencies = [
  "buddy-fake",
  "buddy-fastboot",
  "buddy-media",
+ "buddy-messages",
  "crossbeam-channel",
  "dirs",
  "eframe",
@@ -430,6 +431,7 @@ dependencies = [
  "image",
  "libc",
  "regex-lite",
+ "serde",
  "serde_json",
 ]
 

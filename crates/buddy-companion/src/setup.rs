@@ -16,8 +16,8 @@ pub const DEBUG_PACKAGE: &str = "io.github.c0decave.axross.companion.debug";
 /// The classes keep the release's names in the debug build too.
 pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 
-/// Released companion APKs (their SHA256SUMS), newest first. Revision 3
-/// (0.2.0) is not released yet: its digest goes here when it is (a release
+/// Released companion APKs (their SHA256SUMS), newest first. 0.2.0
+/// (revisions 3 and 4) is not released yet: its digest goes here when it is (a release
 /// step: docs/SPEC.md, "APK pin"); until then a phone with a development build is
 /// trusted only by the user's explicit, per-phone, per-run acceptance of
 /// that one digest ([`Trust::accept`]).
@@ -36,7 +36,8 @@ pub const PINNED: &[(&str, &str)] = &[
     ),
 ];
 
-/// The companion release the live view needs (protocol 2, revision 3). A
+/// The companion release the live view needs (protocol 2, revisions 3 and
+/// 4: the screen, input and the messenger apps). A
 /// release of the buddy is refused while it is not in [`PINNED`] (review 2,
 /// N-M4): `cargo build --release --features release` fails then, and so
 /// does CI's release gate.

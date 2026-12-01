@@ -1,0 +1,63 @@
+//! The documents say what the program does (review 4, N4-L7): claims that
+//! were once true, or never were, are kept out.
+
+fn file(rel: &str) -> String {
+    std::fs::read_to_string(format!("{}/{rel}", env!("CARGO_MANIFEST_DIR")))
+        .unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// Lines joined: a claim broken across lines is still found.
+fn flat(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_readme_makes_no_stale_or_false_claims() {
+    let readme = flat(&file("README.md"));
+    for wrong in [
+        // since review 2 (N-M1) input never falls back to ADB by itself
+        "fall back to `adb shell input` when a switch is off",
+        "fall back to adb shell input when a switch is off",
+        // they work now
+        "Messages, network and certificates follow in later phases",
+        "`fastboot` later",
+        "Nothing is released yet",
+        "protocol 2 (revision 3) client",
+        // N4-M1: a chat reusing its view can't be told apart
+        "never lands in another chat",
+        "it never goes into another chat",
+    ] {
+        assert!(!readme.contains(wrong), "README: {wrong:?}");
+    }
+    assert!(readme.contains("never fall back to `adb shell input` by themselves"));
+}
+
+/// Every crate of the workspace is in the README's table and the SPEC's.
+#[test]
+fn every_crate_is_in_the_workspace_tables() {
+    let readme = file("README.md");
+    let spec = file("docs/SPEC.md");
+    for c in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/crates")).unwrap() {
+        let name = c.unwrap().file_name().into_string().unwrap();
+        assert!(
+            readme.contains(&format!("| `crates/{name}` |")),
+            "README lacks {name}"
+        );
+        assert!(spec.contains(&format!("| `{name}`")), "SPEC lacks {name}");
+    }
+}
+
+/// SPEC 5.6 says how the clipboard is read as built: the PC user asks,
+/// sensitive clips are never sent; no "Send clipboard to computer".
+#[test]
+fn the_spec_describes_the_clipboard_as_built() {
+    let spec = file("docs/SPEC.md");
+    let s = &spec[spec.find("### 5.6 Clipboard").unwrap()..spec.find("### 5.7").unwrap()];
+    let s = flat(s);
+    assert!(s.contains("clipboard.get"));
+    assert!(s.contains("sensitive"));
+    assert!(s.contains("clipboard_read"));
+    assert!(!s.contains("fires when the user taps"));
+    let table = flat(&spec);
+    assert!(!table.contains("the phone user taps \"Send clipboard to computer\""));
+}

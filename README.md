@@ -6,11 +6,12 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: P6.** The ADB layer, the device list, the screen and remote
-> control, messages and contacts, the file manager, the network view,
-> certificates, apps, fastboot, Logcat, the shell and device info work.
-> Messages, network and certificates follow in later phases
-> ([SPEC](docs/SPEC.md#7-phase-plan)). Nothing is released yet.
+> **Status: 0.1.0, about to be released** ([CHANGELOG](CHANGELOG.md),
+> [RELEASING](docs/RELEASING.md)). The ADB layer, the device list, the
+> screen and remote control, messenger apps, messages and contacts, the
+> file manager, the network view, certificates, apps, fastboot, Logcat,
+> the shell and device info work. Still to come: the DNS observer app, H.264
+> pictures and the rest of the [phase plan](docs/SPEC.md#7-phase-plan).
 
 ## What it does now
 
@@ -19,20 +20,26 @@ written fresh, and goes further.
   two phones. Labels are shortened to the shortest prefix that tells the
   serials apart.
 - **Screen.** The phone's screen live, through the axross companion
-  (revision 3, 0.2.0):
+  (0.2.0: protocol 2, revisions 3 and 4):
   - JPEG pictures from the companion's screen stream, each one a whole
     picture, decoded off the GUI thread. The newest wins, and the last one
     stays until a new one has decoded, so reconnects never blank the view.
   - Click for a tap, hold for a long press, drag for a swipe, the wheel to
     scroll. Typing and keys go into the phone. Back, Home, Apps,
     Notifications, Power and volume are buttons.
-  - Paste puts the text into the phone's clipboard and pastes it.
+  - Paste types the text into the focused field through the companion,
+    with the same field check as typing; without the companion's text
+    path it goes through the phone's clipboard and the paste key.
   - Save a picture. Record the view as an MJPEG AVI, or record on the phone
     with `screenrecord`.
   - Each part needs its switch in the companion app on the phone, plus
-    Android's consent for the screen. Taps and typing fall back to
-    `adb shell input` when a switch is off.
-  - Without the companion, the screen is mirrored slowly with `screencap`.
+    Android's consent for the screen. With the companion's "control"
+    switch off, taps, keys and typing are refused - they never fall back
+    to `adb shell input` by themselves. Only **Control over ADB…**, your
+    own choice in the view (said in red while it is on), steers the phone
+    through `adb shell input` with the switch off.
+  - Without the companion, the screen is mirrored slowly with `screencap`,
+    and taps and typing go through `adb shell input`.
 - **Messenger apps on the phone** (WhatsApp, Signal, Telegram, Threema,
   Element, the SMS app), used from the live view (companion revision 4;
   an older companion falls back where it can and says what needs it):
@@ -249,13 +256,17 @@ See [SPEC section 9](docs/SPEC.md#9-freeze-safety-a-strict-project-rule).
 
 ## Requirements
 
-- Android **platform-tools** (the `adb` server; `fastboot` later). The
+- Android **platform-tools** (the `adb` server, and `fastboot` for phones
+  in bootloader mode, found at an absolute path only). The
   program talks to the adb server on `127.0.0.1:5037`. It honours
   `ADB_SERVER_SOCKET` / `ANDROID_ADB_SERVER_PORT`, but only on loopback.
 - USB debugging on the phone, and this computer allowed on it.
 - A GPU with Vulkan, Metal or DirectX 12 (egui on wgpu).
 
 ## Building
+
+Released binaries (Linux x86_64, macOS, Windows x64) come with a signed
+`SHA256SUMS`: [RELEASING](docs/RELEASING.md#checking-a-release-anyone).
 
 ```sh
 cargo build --release          # target/release/axross-android-buddy
@@ -269,11 +280,12 @@ The workspace:
 |---|---|
 | `crates/buddy-adb` | The adb server's host protocol: devices, transports by id, shell v2, exec, sync, `localabstract:` streams. Deadlines and cancel on every call. |
 | `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
-| `crates/buddy-companion` | The companion's protocol 2 (revision 3) client: the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen and input. |
+| `crates/buddy-companion` | The companion's protocol 2 client (revisions 3 and 4): the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen, input, the field token, the clipboard, the notification mirror. |
 | `crates/buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. |
 | `crates/buddy-cert` | A minimal, fuzzed DER/X.509 reader for display, PEM, Android's CA file names; the phone's CA stores. |
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
 | `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |
+| `crates/buddy-rt` | The job runtime on std threads: hierarchical cancel, deadlines, the scheduler (classes, per-phone limits, an Interactive reserve) and its worker pool. |
 | `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
 | `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |
 

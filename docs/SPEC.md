@@ -70,9 +70,12 @@ requirement here (section 12).
 |---|---|---|
 | `buddy-adb` | The ADB server host protocol (smart sockets), shell v2, exec, sync v1/v2 (STAT/STA2/LIST/LIS2/RECV/SEND), forward-free `localabstract:` streams, reboot and track-devices. Deadlines and cancellation are built into every call. No policy. | std only (+ `log`) |
 | `buddy-device` | Typed operations on one device bound to `DeviceKey`: files, packages, permissions, logcat (binary format), props and device info, screenshot, input fallback, root detection, identity. Quoting lives here. | buddy-adb, regex-lite |
-| `buddy-companion` | Companion protocol client: frames, strict JSON envelope, mutual HMAC handshake, request/response multiplexing, events, APK pin check, start-with-token. In later phases also the outbox, screen and input. | buddy-adb, ring, serde_json, uuid |
+| `buddy-companion` | Companion protocol client: frames, strict JSON envelope, mutual HMAC handshake, request/response multiplexing, events, APK pin check, start-with-token, screen, input with the field token, clipboard, the notification mirror. (The outbox is `buddy-messages`.) | buddy-adb, ring, serde_json, uuid |
 | `buddy-media` (P1) | Stream decode: H.264 (openh264, bundled source), JPEG (zune-jpeg through image), YUV→RGBA, MP4 writer for recordings. | openh264, image |
 | `buddy-fastboot` (P3) | Fastboot through the platform `fastboot` binary (argv only, process group, journal). | std |
+| `buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. | buddy-adb, buddy-companion, ring, serde_json |
+| `buddy-cert` | A minimal DER/X.509 reader for display, PEM, Android's CA file names, the phone's CA stores. | buddy-adb, buddy-device, ring |
+| `buddy-rt` | The job runtime on std threads: hierarchical cancel and scopes (from buddy-adb), deadlines, the scheduler (classes, per-phone limits, an Interactive reserve, idempotency keys) and its worker pool. | buddy-adb, crossbeam-channel |
 | `axross-android-buddy` | The program: egui shell, Hub, DeviceWorkers, job runtime, settings, all panes. | everything above, eframe |
 | `buddy-fake` (dev) | Fake adb server and fake phone: an in-process threaded TCP server that speaks the host protocol, with a virtual file system, packages, logcat, props and a fake companion. It has hostile modes. | buddy-adb types |
 
@@ -235,9 +238,9 @@ companion (section 5).
 | Live view | "slow mirror": a screencap loop at 1–3 fps | `screen.start`: MediaProjection → MediaCodec H.264 (or a JPEG fallback) on a dedicated session |
 | Click / swipe / long press | `input tap/swipe` through a **kept shell** (one `shell,v2` reading lines; a random marker per command, as axross KeptShell) | `input.tap/swipe/long_press` → AccessibilityService `dispatchGesture` |
 | Keys | `input keyevent <code>` (kept shell) | `input.global` for back, home, recents, notifications, quick settings, power dialog, lock, screenshot; other keys use ADB (accessibility cannot inject key events) |
-| Typing / paste | `input text` (ASCII only, slow) | `input.text` (ACTION_SET_TEXT on the focused editable node, set or append); paste = `clipboard.set` + ACTION_PASTE |
+| Typing / paste | `input text` (ASCII only, slow) | `input.focus` (a token bound to the field's node, app and conversation), then `input.text` with that token (ACTION_SET_TEXT, set or append) and `input.enter`; refused (`focus_changed`) once another field, app or chat is in front. Paste goes the same way; `clipboard.set` + the paste key only without the text path |
 | Clipboard PC→phone | — | `clipboard.set` |
-| Clipboard phone→PC | — | `clipboard.changed` event: Android 10+ lets only the focused app or IME read the clipboard, so the phone user taps "Send clipboard to computer" (notification action or Quick Settings tile), or the companion's screen is in front |
+| Clipboard phone→PC | — | `clipboard.get` (revision 4, `clipboard_read` switch): the PC user asks; the buddy starts the companion's `ClipboardReadActivity` from the shell (only the app in front may read the clipboard); sensitive clips answer `sensitive`, never their content (5.6) |
 | Recording | `screenrecord` (≤ 180 s, to /sdcard, then pull and delete) | the stream written to MP4 by our own muxer (no re-encode) |
 | Read the screen | `exec:uiautomator dump /dev/tty` (XML, slow, fails on animations) | `ui.tree`: windows → nodes (class, text, description, hint, view id, bounds, flags); **password fields never give text** |
 
@@ -604,14 +607,28 @@ Input needs `control` and the service; reading needs `read` and the service.
 
 ### 5.6 Clipboard
 
-- `clipboard.set {text (1..100000 UTF-16 units)}`, at most 2 a second per session. Labelled
-  "axross" and marked sensitive
-  (`ClipDescription.EXTRA_IS_SENSITIVE`, API 33+) so the system preview does not show it.
-- `clipboard.get {}` → `{text}` or `clipboard_unavailable`.
-- The event `clipboard.changed {text}` goes to sessions that called `subscribe` with
-  `clipboard`. It fires when the user taps "Send clipboard to computer" (notification action or
-  Quick Settings tile), which opens a translucent activity that reads the clipboard while it
-  has focus, and when a change is seen while the companion's own screen is in front.
+As built (companion revisions 3 and 4; the companion's PROTOCOL.md,
+sections 11 and 12, is the reference):
+
+- `clipboard.set {text (1..100000 UTF-16 units)}`, at most 2 a second per session, behind the
+  `clipboard` switch. Labelled "axross" and marked sensitive
+  (`ClipDescription.EXTRA_IS_SENSITIVE`, API 33+) so the system preview does not show it. The
+  buddy uses it only where the companion's text path is missing (an older companion): typing
+  through the companion (`input.text` with the field token) never touches the clipboard, and a
+  password field is only ever set by the companion.
+- `clipboard.clear {}` (revision 4, `clipboard` switch): the buddy empties the clipboard after
+  a paste that went through it.
+- `clipboard.get {}` (revision 4, its own `clipboard_read` switch, off by default) →
+  `{kind: "none"}`, `{kind: "sensitive"}` (a password manager's clip: its content is never
+  sent), `{kind: "text", text}` or `{kind: "image", image: {blob, size, mime}}`. The **PC
+  user** asks (**Phone clipboard → here** in the live view): Android 10+ lets only the app in
+  front read the clipboard, so the buddy starts `ClipboardReadActivity` from the shell, which
+  reads the clip once it has the focus and finishes. Pictures only from an app's `content://`
+  provider (not the companion's own, SMS, MMS, contacts, call log), within 3 s and at most
+  8 MiB, read off the main thread; never a URI as text. Each read is said on the phone by a
+  notification with Turn off.
+- No `clipboard.changed` event and no "Send clipboard to computer" action on the phone: not
+  built.
 
 ### 5.7 Certificates (P6)
 
@@ -745,7 +762,7 @@ Media sessions are ordinary sessions, so the same check applies.
   (its SHA-256 shown in full, with a warning) **for that phone, until the program ends**: never
   saved, never for another phone or another digest. Release step: a new companion release's
   digest goes into `PINNED` (`crates/buddy-companion/src/setup.rs`) before the buddy's release
-  (0.2.0, revision 3, is not pinned yet). **Release gate (review 2, N-M4):**
+  (0.2.0, revisions 3 and 4, is not pinned yet). **Release gate (review 2, N-M4):**
   `setup::NEEDED_RELEASE` names the release the live view needs; a build with
   `--features release` does not compile while it has no pin, `tests/release_gate.rs` fails with
   `BUDDY_RELEASE_GATE=1`, and CI's `release-gate` job blocks a tag. The tests' "any companion"

@@ -421,6 +421,7 @@ dependencies = [
  "buddy-companion",
  "buddy-device",
  "buddy-fake",
+ "buddy-fastboot",
  "buddy-media",
  "crossbeam-channel",
  "dirs",

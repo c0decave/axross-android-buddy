@@ -105,7 +105,10 @@ pub fn list(dev: &Device, cancel: &Cancel) -> Result<Vec<Package>> {
 /// pm's answer: "Success", or the failure as an error.
 fn success(out: &[u8]) -> Result<()> {
     let text = String::from_utf8_lossy(out);
-    if text.lines().any(|l| l.trim() == "Success") {
+    if text
+        .lines()
+        .any(|l| l.trim() == "Success" || l.trim().starts_with("Success:"))
+    {
         Ok(())
     } else {
         Err(AdbError::Fail(buddy_adb::text::clean_line(
@@ -242,9 +245,425 @@ pub fn export(
     Ok(dir)
 }
 
+/// What `dumpsys package` says about one app.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Details {
+    pub version_name: String,
+    pub version_code: Option<u64>,
+    /// Runtime permissions of user 0: (name, granted).
+    pub runtime: Vec<(String, bool)>,
+    /// Permissions the app asks for.
+    pub requested: Vec<String>,
+}
+
+fn indent(l: &str) -> usize {
+    l.len() - l.trim_start().len()
+}
+
+/// `dumpsys package <pkg>`, parsed. A section must be there exactly once,
+/// and in it `User 0:` exactly once: a version name can carry lines that
+/// imitate dumpsys's (axross `adb_device.py`), which then show as a second
+/// one - refused, not guessed.
+pub fn parse_details(text: &str, package: &str) -> Result<Details> {
+    let header = format!("Package [{package}]");
+    let starts: Vec<usize> = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with(&header))
+        .map(|(i, _)| i)
+        .collect();
+    let [start] = starts.as_slice() else {
+        return Err(AdbError::Protocol(format!(
+            "dumpsys has the package {} times",
+            starts.len()
+        )));
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let base = indent(lines[*start]);
+    let section: Vec<&str> = lines[start + 1..]
+        .iter()
+        .take_while(|l| l.trim().is_empty() || indent(l) > base)
+        .copied()
+        .collect();
+    let users: Vec<usize> = section
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with("User 0:"))
+        .map(|(i, _)| i)
+        .collect();
+    if users.len() > 1 {
+        return Err(AdbError::Protocol(
+            "dumpsys has user 0 twice for the package".into(),
+        ));
+    }
+    let mut d = Details::default();
+    for l in &section {
+        let t = l.trim();
+        if let Some(v) = t.strip_prefix("versionName=")
+            && d.version_name.is_empty()
+        {
+            d.version_name = buddy_adb::text::clean_line(v, 100);
+        }
+        if let Some(v) = t.strip_prefix("versionCode=")
+            && d.version_code.is_none()
+        {
+            d.version_code = v.split_whitespace().next().and_then(|n| n.parse().ok());
+        }
+    }
+    // requested permissions: the lines below the header, deeper indented
+    if let Some(r) = section
+        .iter()
+        .position(|l| l.trim() == "requested permissions:")
+    {
+        let ind = indent(section[r]);
+        for l in &section[r + 1..] {
+            if indent(l) <= ind {
+                break;
+            }
+            let name = l.trim().split(':').next().unwrap_or("");
+            if cmd::is_permission(name) {
+                d.requested.push(name.to_owned());
+            }
+        }
+    }
+    // runtime permissions: only in user 0's block
+    if let Some(&u) = users.first() {
+        let uind = indent(section[u]);
+        let block: Vec<&str> = section[u + 1..]
+            .iter()
+            .take_while(|l| indent(l) > uind)
+            .copied()
+            .collect();
+        if let Some(r) = block
+            .iter()
+            .position(|l| l.trim() == "runtime permissions:")
+        {
+            let ind = indent(block[r]);
+            for l in &block[r + 1..] {
+                if indent(l) <= ind {
+                    break;
+                }
+                let t = l.trim();
+                let Some((name, rest)) = t.split_once(": granted=") else {
+                    continue;
+                };
+                if cmd::is_permission(name) {
+                    d.runtime.push((name.to_owned(), rest.starts_with("true")));
+                }
+            }
+        }
+    }
+    Ok(d)
+}
+
+pub fn details(dev: &Device, package: &str) -> Result<Details> {
+    let out = dev.run_ok(
+        &Cmd::new("dumpsys")
+            .lit("package")
+            .arg(cmd::package(package)?)?,
+        &Ctl::timeout(Duration::from_secs(30)),
+    )?;
+    parse_details(&out.stdout_text(), package)
+}
+
+/// Grants or revokes a runtime permission, then reads it back.
+pub fn set_permission(dev: &Device, package: &str, permission: &str, grant: bool) -> Result<bool> {
+    if !cmd::is_permission(permission) {
+        return Err(AdbError::Refused("not a permission name".into()));
+    }
+    dev.run_ok(
+        &Cmd::new("pm")
+            .lit(if grant { "grant" } else { "revoke" })
+            .arg(cmd::package(package)?)?
+            .arg(permission)?,
+        &Ctl::timeout(SHORT),
+    )?;
+    let now = details(dev, package)?
+        .runtime
+        .into_iter()
+        .find(|(n, _)| n == permission)
+        .map(|(_, g)| g)
+        .ok_or_else(|| {
+            AdbError::NotFound("the permission is not a runtime permission of the app".into())
+        })?;
+    if now != grant {
+        return Err(AdbError::Fail(
+            "Android did not change the permission".into(),
+        ));
+    }
+    Ok(now)
+}
+
+/// Disables (for user 0) or enables an app.
+pub fn set_enabled(dev: &Device, package: &str, enabled: bool) -> Result<()> {
+    let c = if enabled {
+        Cmd::new("pm").lit("enable").arg(cmd::package(package)?)?
+    } else {
+        Cmd::new("pm")
+            .lit("disable-user")
+            .lit("--user")
+            .lit("0")
+            .arg(cmd::package(package)?)?
+    };
+    dev.run_ok(&c, &Ctl::timeout(SHORT))?;
+    Ok(())
+}
+
+/// Installs several APKs of one app (a base and its splits) in one
+/// session: install-create, install-write each (streamed), install-commit.
+pub fn install_split(
+    dev: &Device,
+    apks: &[std::path::PathBuf],
+    opts: InstallOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    if apks.is_empty() {
+        return Err(AdbError::Refused("no APK".into()));
+    }
+    let mut sizes = Vec::new();
+    for apk in apks {
+        let meta = fs::symlink_metadata(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+        if !meta.is_file() || meta.len() < 4 || meta.len() > MAX_APK {
+            return Err(AdbError::Refused(format!(
+                "{} is not an APK",
+                apk.display()
+            )));
+        }
+        let mut magic = [0u8; 4];
+        std::io::Read::read_exact(
+            &mut fs::File::open(apk).map_err(|e| AdbError::Io(e.to_string()))?,
+            &mut magic,
+        )
+        .map_err(|e| AdbError::Io(e.to_string()))?;
+        if &magic != b"PK\x03\x04" {
+            return Err(AdbError::Refused(format!(
+                "{} is not an APK (no ZIP header)",
+                apk.display()
+            )));
+        }
+        sizes.push(meta.len());
+    }
+    let total: u64 = sizes.iter().sum();
+    let mut create = Cmd::new("pm")
+        .lit("install-create")
+        .lit("-S")
+        .arg(&total.to_string())?;
+    if opts.replace {
+        create = create.lit("-r");
+    }
+    if opts.downgrade {
+        create = create.lit("-d");
+    }
+    if opts.grant {
+        create = create.lit("-g");
+    }
+    let out = dev.run(&create, &Ctl::timeout(SHORT))?.stdout_text();
+    let session: u64 = out
+        .split('[')
+        .nth(1)
+        .and_then(|r| r.split(']').next())
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or_else(|| AdbError::Fail(buddy_adb::text::clean_line(out.trim(), 200)))?;
+    let ctl = Ctl::stall(files::STALL).with_cancel(cancel);
+    let mut done = 0u64;
+    for (i, (apk, size)) in apks.iter().zip(&sizes).enumerate() {
+        let mut f = fs::File::open(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+        let c = Cmd::new("pm")
+            .lit("install-write")
+            .lit("-S")
+            .arg(&size.to_string())?
+            .arg(&session.to_string())?
+            .arg(&format!("{i}.apk"))?
+            .lit("-");
+        let r =
+            shell::exec_with_input(&dev.adb, &dev.t, c.bytes(), &ctl, &mut f, *size, &mut |n| {
+                progress(done + n, total)
+            })
+            .and_then(|out| success(&out));
+        if let Err(e) = r {
+            let _ = dev.run(
+                &Cmd::new("pm")
+                    .lit("install-abandon")
+                    .arg(&session.to_string())?,
+                &Ctl::timeout(SHORT),
+            );
+            return Err(e);
+        }
+        done += size;
+    }
+    let out = dev.run(
+        &Cmd::new("pm")
+            .lit("install-commit")
+            .arg(&session.to_string())?,
+        &Ctl::timeout(Duration::from_secs(300)),
+    )?;
+    success(&out.stdout)
+}
+
+/// An app's backup: its APKs and a `meta.json` (version, SHA-256 of each
+/// APK as the phone computed it).
+pub fn backup(
+    dev: &Device,
+    package: &str,
+    into: &Path,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&files::Progress),
+) -> Result<PathBuf> {
+    let d = details(dev, package).unwrap_or_default();
+    let paths = apk_paths(dev, package)?;
+    let dir = into.join(format!(
+        "{}-{}",
+        cmd::package(package)?,
+        d.version_code
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    ));
+    fs::create_dir_all(&dir).map_err(|e| AdbError::Io(e.to_string()))?;
+    let mut sums = Vec::new();
+    for p in &paths {
+        files::pull(
+            dev,
+            p,
+            &dir,
+            files::Conflict::Overwrite,
+            cancel,
+            on_progress,
+        )?;
+        let sum = dev
+            .run_ok(
+                &Cmd::new("sha256sum").lit("--").path(p)?,
+                &Ctl::timeout(Duration::from_secs(60)),
+            )?
+            .stdout_text()
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        sums.push((
+            String::from_utf8_lossy(files::base_name(p)).into_owned(),
+            sum,
+        ));
+    }
+    let json = format!(
+        "{{\n  \"package\": \"{}\",\n  \"version_name\": {},\n  \"version_code\": {},\n  \"apks\": [\n{}\n  ]\n}}\n",
+        package,
+        json_string(&d.version_name),
+        d.version_code
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "null".into()),
+        sums.iter()
+            .map(|(n, s)| format!(
+                "    {{\"file\": {}, \"sha256\": {}}}",
+                json_string(n),
+                json_string(s)
+            ))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    );
+    fs::write(dir.join("meta.json"), json).map_err(|e| AdbError::Io(e.to_string()))?;
+    Ok(dir)
+}
+
+fn json_string(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// Whether the phone gives root: `su` asked (it may ask on the phone).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Root {
+    /// adbd itself runs as root (userdebug builds).
+    Adbd,
+    Su,
+    No,
+}
+
+pub fn detect_root(dev: &Device) -> Result<Root> {
+    let uid = dev.text(&Cmd::new("id").lit("-u"))?;
+    if uid.trim() == "0" {
+        return Ok(Root::Adbd);
+    }
+    let ctl = Ctl::timeout(Duration::from_secs(10));
+    for c in [
+        Cmd::new("su").lit("-c").lit("id -u"),
+        Cmd::new("su").lit("0").lit("id").lit("-u"),
+    ] {
+        if let Ok(o) = dev.run(&c, &ctl)
+            && o.status == 0
+            && o.stdout_text().trim() == "0"
+        {
+            return Ok(Root::Su);
+        }
+    }
+    Ok(Root::No)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_and_an_imitation() {
+        let real = "Packages:
+  Package [org.x.y] (abc):
+    userId=10123
+    versionCode=42 minSdk=24 targetSdk=34
+    versionName=1.2
+    requested permissions:
+      android.permission.CAMERA
+      android.permission.INTERNET
+    install permissions:
+      android.permission.INTERNET: granted=true
+    User 0: ceDataInode=1 installed=true
+      gids=[3003]
+      runtime permissions:
+        android.permission.CAMERA: granted=false, flags=[ USER_SENSITIVE ]
+        android.permission.READ_CONTACTS: granted=true
+  Package [org.other] (def):
+    versionName=9
+";
+        let d = parse_details(real, "org.x.y").unwrap();
+        assert_eq!(d.version_name, "1.2");
+        assert_eq!(d.version_code, Some(42));
+        assert_eq!(
+            d.requested,
+            vec!["android.permission.CAMERA", "android.permission.INTERNET"]
+        );
+        assert_eq!(
+            d.runtime,
+            vec![
+                ("android.permission.CAMERA".into(), false),
+                ("android.permission.READ_CONTACTS".into(), true)
+            ]
+        );
+        // a version name that imitates a user block: refused
+        let fake = real.replace(
+            "versionName=1.2",
+            "versionName=1.2
+    User 0: x
+      runtime permissions:
+        android.permission.CAMERA: granted=true",
+        );
+        assert!(parse_details(&fake, "org.x.y").is_err());
+        // a second section of the same package: refused
+        let twice = format!(
+            "{real}  Package [org.x.y] (zzz):
+    versionName=evil
+"
+        );
+        assert!(parse_details(&twice, "org.x.y").is_err());
+        assert!(parse_details(real, "org.absent").is_err());
+    }
 
     #[test]
     fn lines() {

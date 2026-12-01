@@ -6,6 +6,7 @@
 
 pub mod apps;
 pub mod devices;
+pub mod fastboot;
 pub mod files;
 pub mod info;
 pub mod logcat;
@@ -160,6 +161,15 @@ pub struct App {
     home: PathBuf,
     pub ask: Option<Ask>,
     marked: bool,
+    // fastboot
+    pub fastboot: Option<buddy_fastboot::Fastboot>,
+    pub fb_devices: Vec<buddy_fastboot::FbDevice>,
+    pub fb_panes: BTreeMap<crate::fb::FbKey, fastboot::FbPane>,
+    pub selected_fb: Option<crate::fb::FbKey>,
+    fb_next_gen: u64,
+    /// The window's close waits while a change is written.
+    pub quit_ask: bool,
+    allow_quit: bool,
 }
 
 impl App {
@@ -168,6 +178,7 @@ impl App {
         let (jobs, rx) = Jobs::new(ctx);
         let hub_cancel = Cancel::new();
         hub::start(&jobs, adb.clone(), hub_cancel.clone());
+        crate::fb::start(&jobs, hub_cancel.clone());
         App {
             jobs,
             ctx: ctx.clone(),
@@ -184,6 +195,13 @@ impl App {
             home,
             ask: None,
             marked: false,
+            fastboot: None,
+            fb_devices: Vec::new(),
+            fb_panes: BTreeMap::new(),
+            selected_fb: None,
+            fb_next_gen: 1,
+            quit_ask: false,
+            allow_quit: false,
         }
     }
 
@@ -212,6 +230,11 @@ impl App {
             }
         }
         self.dropped_files(ctx);
+        // closing while a fastboot change is written: asked first
+        if ctx.input(|i| i.viewport().close_requested()) && self.busy() && !self.allow_quit {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.quit_ask = true;
+        }
         // the selected phone opened when it can be
         if let Some(key) = self.selected.clone()
             && let Some(s) = self.sessions.get_mut(&key)
@@ -337,6 +360,16 @@ impl App {
                     s.files.sync_planned(result);
                 }
             }
+            Event::Fastboot(ev) => self.fastboot_event(ev),
+            Event::AppDetails {
+                key,
+                package,
+                result,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.apps.details_loaded(package, result);
+                }
+            }
             Event::Link { key, ev } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.screen.event(ev);
@@ -453,10 +486,17 @@ impl App {
         };
         match s.tab {
             Tab::Apps => {
-                for p in dropped {
-                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")) {
-                        s.apps.install(&self.jobs, &key, &dev, p);
-                    }
+                let apks: Vec<PathBuf> = dropped
+                    .into_iter()
+                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")))
+                    .collect();
+                // several at once: one app's base and splits, one session
+                match apks.len() {
+                    0 => {}
+                    1 => s
+                        .apps
+                        .install(&self.jobs, &key, &dev, apks.into_iter().next().unwrap()),
+                    _ => s.apps.install_split(&self.jobs, &key, &dev, apks),
                 }
             }
             _ => s.files.push_paths(&self.jobs, &key, &dev, dropped),
@@ -504,9 +544,99 @@ impl App {
             .show(ui, |ui| devices::list(self, ui));
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
         self.ask_dialog(ui.ctx());
+        self.quit_dialog(&ui.ctx().clone());
+    }
+
+    fn fastboot_event(&mut self, ev: crate::fb::FbEvent) {
+        use crate::fb::{FbEvent, FbKey};
+        match ev {
+            FbEvent::Found(f) => self.fastboot = f,
+            FbEvent::Devices(list) => {
+                let keys: Vec<FbKey> = list.iter().map(FbKey::of).collect();
+                for d in &list {
+                    let k = FbKey::of(d);
+                    let gen_next = &mut self.fb_next_gen;
+                    let p = self.fb_panes.entry(k).or_insert_with(|| {
+                        *gen_next += 1;
+                        fastboot::FbPane::new(d, *gen_next)
+                    });
+                    if !p.present {
+                        // back after it was gone: another generation
+                        self.fb_next_gen += 1;
+                        p.generation = self.fb_next_gen;
+                        p.present = true;
+                        p.vars = None;
+                    }
+                }
+                for (k, p) in self.fb_panes.iter_mut() {
+                    if !keys.contains(k) && p.present {
+                        p.present = false;
+                        p.ask = None;
+                        self.fb_next_gen += 1;
+                        p.generation = self.fb_next_gen;
+                    }
+                }
+                let sel = self.selected_fb.clone();
+                self.fb_panes
+                    .retain(|k, p| p.present || p.busy() || Some(k) == sel.as_ref());
+                self.fb_devices = list;
+            }
+            FbEvent::Vars { ref key, .. }
+            | FbEvent::Checked { ref key, .. }
+            | FbEvent::Done { ref key, .. } => {
+                let key = key.clone();
+                if let Some(p) = self.fb_panes.get_mut(&key) {
+                    p.event(ev);
+                }
+            }
+        }
+    }
+
+    /// Whether a change is being written (closing asks first).
+    pub fn busy(&self) -> bool {
+        self.fb_panes.values().any(|p| p.busy())
+    }
+
+    fn quit_dialog(&mut self, ctx: &egui::Context) {
+        if !self.quit_ask {
+            return;
+        }
+        let mut answer = None;
+        egui::Modal::new(egui::Id::unique("quit-busy")).show(ctx, |ui| {
+            ui.heading("A change is being written");
+            ui.label("A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended.");
+            ui.horizontal(|ui| {
+                let keep = ui.button("Keep waiting");
+                if ui.memory(|m| m.focused().is_none()) {
+                    keep.request_focus();
+                }
+                if keep.clicked() {
+                    answer = Some(false);
+                }
+                if ui.button("Quit, let it finish").clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+        match answer {
+            Some(true) => {
+                self.quit_ask = false;
+                self.allow_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(false) => self.quit_ask = false,
+            None => {}
+        }
     }
 
     fn central(&mut self, ui: &mut Ui) {
+        if let Some(k) = self.selected_fb.clone() {
+            if let (Some(p), Some(fbt)) = (self.fb_panes.get_mut(&k), self.fastboot.clone()) {
+                p.ui(ui, &self.jobs, &fbt);
+                return;
+            }
+            self.selected_fb = None;
+        }
         let Some(key) = self.selected.clone() else {
             ui.centered_and_justified(|ui| {
                 if self.server_down.is_some() {

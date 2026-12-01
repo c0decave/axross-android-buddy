@@ -450,6 +450,37 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
+        "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"package") && args.len() == 2 => {
+            let name = s(&args[1]);
+            let p = ph.lock().unwrap();
+            let Some(pkg) = p.packages.iter().find(|x| x.name == name).cloned() else {
+                drop(p);
+                sink.out(b"Unable to find package\n")?;
+                return Ok(0);
+            };
+            drop(p);
+            let mut t = format!(
+                "Packages:\n  Package [{}] (fake):\n    userId={}\n    versionCode={} minSdk=26 targetSdk=35\n    versionName={}\n    requested permissions:\n",
+                pkg.name, pkg.uid, pkg.version_code, pkg.version_name
+            );
+            for (n, _) in &pkg.runtime {
+                t.push_str(&format!("      {n}\n"));
+            }
+            t.push_str("    User 0: ceDataInode=1 installed=true\n      runtime permissions:\n");
+            for (n, g) in &pkg.runtime {
+                t.push_str(&format!("        {n}: granted={g}, flags=[ ]\n"));
+            }
+            sink.out(t.as_bytes())?;
+            Ok(0)
+        }
+        "su" => {
+            if !ph.lock().unwrap().su {
+                sink.err(b"su: not found\n")?;
+                return Ok(127);
+            }
+            sink.out(b"0\n")?;
+            Ok(0)
+        }
         "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"battery") => {
             sink.out(b"Current Battery Service state:\n  AC powered: false\n  USB powered: true\n  status: 2\n  health: 2\n  present: true\n  level: 87\n  scale: 100\n  voltage: 4123\n  temperature: 291\n  technology: Li-ion\n")?;
             Ok(0)
@@ -528,6 +559,91 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 }
                 None => Ok(1),
             }
+        }
+        "grant" | "revoke" => {
+            let (pkg, perm) = (
+                args.get(1).map(|a| s(a)).unwrap_or_default(),
+                args.get(2).map(|a| s(a)).unwrap_or_default(),
+            );
+            let mut p = ph.lock().unwrap();
+            let Some(x) = p.packages.iter_mut().find(|x| x.name == pkg) else {
+                drop(p);
+                sink.err(b"Exception occurred: unknown package\n")?;
+                return Ok(255);
+            };
+            match x.runtime.iter_mut().find(|(n, _)| *n == perm) {
+                Some(e) => {
+                    e.1 = sub == "grant";
+                    Ok(0)
+                }
+                None => {
+                    drop(p);
+                    sink.err(b"Exception occurred: not a changeable permission type\n")?;
+                    Ok(255)
+                }
+            }
+        }
+        "disable-user" | "enable" => {
+            let name = args.last().map(|a| s(a)).unwrap_or_default();
+            let mut p = ph.lock().unwrap();
+            if let Some(x) = p.packages.iter_mut().find(|x| x.name == name) {
+                x.disabled = sub == "disable-user";
+            }
+            drop(p);
+            sink.out(
+                format!(
+                    "Package {name} new state: {}\n",
+                    if sub == "enable" {
+                        "enabled"
+                    } else {
+                        "disabled-user"
+                    }
+                )
+                .as_bytes(),
+            )?;
+            Ok(0)
+        }
+        "install-create" => {
+            let mut p = ph.lock().unwrap();
+            let id = 77 + p.sessions.len() as u64;
+            p.sessions.insert(id, Vec::new());
+            drop(p);
+            sink.out(format!("Success: created install session [{id}]\n").as_bytes())?;
+            Ok(0)
+        }
+        "install-write" => {
+            // install-write -S <size> <session> <name> -
+            let size = args
+                .iter()
+                .position(|a| a == b"-S")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|a| s(a).parse::<usize>().ok())
+                .unwrap_or(0);
+            let sid: u64 = args.get(3).and_then(|a| s(a).parse().ok()).unwrap_or(0);
+            let data = sink.input(size)?;
+            let mut p = ph.lock().unwrap();
+            match p.sessions.get_mut(&sid) {
+                Some(v) => {
+                    v.push(data);
+                    drop(p);
+                    sink.out(format!("Success: streamed {size} bytes\n").as_bytes())?;
+                    Ok(0)
+                }
+                None => Ok(1),
+            }
+        }
+        "install-commit" | "install-abandon" => {
+            let sid: u64 = args.get(1).and_then(|a| s(a).parse().ok()).unwrap_or(0);
+            let mut p = ph.lock().unwrap();
+            let Some(apks) = p.sessions.remove(&sid) else {
+                return Ok(1);
+            };
+            if sub == "install-commit" {
+                p.installed.extend(apks);
+                drop(p);
+                sink.out(b"Success\n")?;
+            }
+            Ok(0)
         }
         "uninstall" | "clear" => {
             let name = args.last().map(|a| s(a)).unwrap_or_default();

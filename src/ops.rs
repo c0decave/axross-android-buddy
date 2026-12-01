@@ -195,6 +195,15 @@ pub enum Change {
         target: RebootTarget,
     },
     MkdirLocal(PathBuf),
+    Permission {
+        package: String,
+        permission: String,
+        grant: bool,
+    },
+    Enabled {
+        package: String,
+        enabled: bool,
+    },
 }
 
 pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Change) {
@@ -236,6 +245,30 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                 dev.adb
                     .reboot(&dev.t, target, &Ctl::timeout(Duration::from_secs(10)))
                     .map(|_| "the phone restarts".to_owned()),
+            ),
+            Change::Permission {
+                package,
+                permission,
+                grant,
+            } => (
+                format!("{} {permission}", if grant { "Grant" } else { "Revoke" }),
+                packages::set_permission(&dev, &package, &permission, grant).map(|g| {
+                    if g {
+                        "granted".to_owned()
+                    } else {
+                        "revoked".to_owned()
+                    }
+                }),
+            ),
+            Change::Enabled { package, enabled } => (
+                format!("{} {package}", if enabled { "Enable" } else { "Disable" }),
+                packages::set_enabled(&dev, &package, enabled).map(|_| {
+                    if enabled {
+                        "enabled".to_owned()
+                    } else {
+                        "disabled".to_owned()
+                    }
+                }),
             ),
             Change::MkdirLocal(p) => (
                 "New folder".to_owned(),
@@ -666,5 +699,61 @@ pub fn sync_run(
         })
         .map_err(s);
         jobs.send(Event::TransferDone { key, id, result }, None);
+    });
+}
+
+// --- P3: apps and system ---
+
+pub fn app_details(jobs: &Jobs, key: DeviceKey, dev: Device, package: String) {
+    jobs.spawn("app-details", move |jobs| {
+        let result = packages::details(&dev, &package).map_err(s);
+        jobs.send(
+            Event::AppDetails {
+                key,
+                package,
+                result,
+            },
+            None,
+        );
+    });
+}
+
+pub fn backup_app(jobs: &Jobs, key: DeviceKey, dev: Device, package: String, into: PathBuf) {
+    jobs.spawn("backup", move |jobs| {
+        let r = packages::backup(&dev, &package, &into, &Cancel::new(), &mut |_| {})
+            .map(|d| format!("saved to {}", d.display()))
+            .map_err(s);
+        done(jobs, key, Pane::Apps, format!("Back up {package}"), r);
+    });
+}
+
+/// Several APKs of one app (a base and splits) in one session.
+pub fn install_split(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    apks: Vec<PathBuf>,
+    opts: packages::InstallOptions,
+) {
+    jobs.spawn("install-split", move |jobs| {
+        let n = apks.len();
+        let r = packages::install_split(&dev, &apks, opts, &Cancel::new(), &mut |_, _| {})
+            .map(|_| "installed".to_owned())
+            .map_err(s);
+        done(jobs, key, Pane::Apps, format!("Install {n} APKs"), r);
+    });
+}
+
+/// Whether the phone gives root (su may ask on the phone).
+pub fn detect_root(jobs: &Jobs, key: DeviceKey, dev: Device) {
+    jobs.spawn("root", move |jobs| {
+        let r = packages::detect_root(&dev)
+            .map(|r| match r {
+                packages::Root::Adbd => "adbd runs as root (a userdebug build)".to_owned(),
+                packages::Root::Su => "su gives root".to_owned(),
+                packages::Root::No => "no root".to_owned(),
+            })
+            .map_err(s);
+        done(jobs, key, Pane::Info, "Root".into(), r);
     });
 }

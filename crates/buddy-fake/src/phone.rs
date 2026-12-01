@@ -43,6 +43,9 @@ pub struct FakePackage {
     pub uid: u32,
     pub system: bool,
     pub disabled: bool,
+    pub version_name: String,
+    /// Runtime permissions: (name, granted).
+    pub runtime: Vec<(String, bool)>,
 }
 
 #[derive(Clone, Debug)]
@@ -78,6 +81,10 @@ pub struct Phone {
     pub commands: Vec<String>,
     pub installed: Vec<Vec<u8>>,
     pub abstract_sockets: BTreeSet<String>,
+    /// Whether `su` gives root.
+    pub su: bool,
+    /// Install sessions: id -> the APKs written.
+    pub sessions: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
     /// The axross companion, installed (revision 3).
     pub companion: Option<crate::FakeCompanion>,
 }
@@ -142,6 +149,8 @@ impl Phone {
                     uid: 1000,
                     system: true,
                     disabled: false,
+                    version_name: "15".into(),
+                    runtime: Vec::new(),
                 },
                 FakePackage {
                     name: "org.example.notes".into(),
@@ -150,6 +159,11 @@ impl Phone {
                     uid: 10123,
                     system: false,
                     disabled: false,
+                    version_name: "4.2".into(),
+                    runtime: vec![
+                        ("android.permission.CAMERA".into(), false),
+                        ("android.permission.READ_CONTACTS".into(), true),
+                    ],
                 },
             ],
             log: vec![
@@ -175,6 +189,8 @@ impl Phone {
             commands: Vec::new(),
             installed: Vec::new(),
             abstract_sockets: BTreeSet::new(),
+            su: false,
+            sessions: Default::default(),
             companion: None,
         }
     }
@@ -202,6 +218,8 @@ impl Phone {
             uid: 10200,
             system: false,
             disabled: false,
+            version_name: "0.2.0".into(),
+            runtime: Vec::new(),
         });
         self.companion = Some(c);
         self

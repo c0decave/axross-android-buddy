@@ -697,3 +697,63 @@ fn a_folder_of_twenty_thousand_entries_stays_fast() {
     }
     eprintln!("many: {} frames, worst {:?}", g.frames, g.worst);
 }
+
+// --- P3: app details ---
+
+#[test]
+fn app_details_and_a_permission_switch() {
+    let f = FakeServer::start();
+    let id = f.add_phone("APP1", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Apps;
+        s.apps.select("org.example.notes");
+    }
+    g.until(Duration::from_secs(10), "the details", |a| {
+        a.sessions[&key]
+            .apps
+            .details
+            .as_ref()
+            .is_some_and(|(_, r)| r.as_ref().is_ok_and(|d| d.runtime.len() == 2))
+    });
+    let dev = g.app.sessions[&key].device.clone().unwrap();
+    axross_android_buddy::ops::change(
+        &g.app.jobs,
+        key.clone(),
+        dev,
+        axross_android_buddy::jobs::Pane::Apps,
+        axross_android_buddy::ops::Change::Permission {
+            package: "org.example.notes".into(),
+            permission: "android.permission.CAMERA".into(),
+            grant: true,
+        },
+    );
+    g.until(Duration::from_secs(10), "granted, read again", |a| {
+        a.sessions[&key]
+            .apps
+            .details
+            .as_ref()
+            .is_some_and(|(_, r)| {
+                r.as_ref().is_ok_and(|d| {
+                    d.runtime
+                        .contains(&("android.permission.CAMERA".into(), true))
+                })
+            })
+    });
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c == "pm grant org.example.notes android.permission.CAMERA")
+    );
+}

@@ -605,3 +605,92 @@ fn previews_by_their_bytes() {
         "not a JPEG, whatever its name"
     );
 }
+
+// --- P3: apps and system ---
+
+#[test]
+fn permissions_enable_split_install_backup_root() {
+    let f = FakeServer::start();
+    let id = f.add_phone("APPS", Phone::default());
+    let d = device(&f, "APPS", id);
+    let det = packages::details(&d, "org.example.notes").unwrap();
+    assert_eq!(det.version_name, "4.2");
+    assert_eq!(det.version_code, Some(42));
+    assert_eq!(det.runtime.len(), 2);
+    assert!(
+        packages::set_permission(&d, "org.example.notes", "android.permission.CAMERA", true)
+            .unwrap()
+    );
+    assert!(
+        packages::details(&d, "org.example.notes")
+            .unwrap()
+            .runtime
+            .contains(&("android.permission.CAMERA".into(), true))
+    );
+    assert!(
+        packages::set_permission(
+            &d,
+            "org.example.notes",
+            "android.permission.NOT_THERE",
+            true
+        )
+        .is_err()
+    );
+    assert!(packages::set_permission(&d, "org.example.notes", "x; reboot", true).is_err());
+    packages::set_enabled(&d, "org.example.notes", false).unwrap();
+    let l = packages::list(&d, &Cancel::new()).unwrap();
+    assert!(
+        l.iter()
+            .find(|p| p.name == "org.example.notes")
+            .unwrap()
+            .disabled
+    );
+    packages::set_enabled(&d, "org.example.notes", true).unwrap();
+    // a base APK and a split, one session
+    let dir = tmpdir("split");
+    let (base, split) = (dir.join("base.apk"), dir.join("split_config.arm64.apk"));
+    std::fs::write(&base, b"PK\x03\x04base").unwrap();
+    std::fs::write(&split, b"PK\x03\x04split").unwrap();
+    packages::install_split(
+        &d,
+        &[base.clone(), split],
+        Default::default(),
+        &Cancel::new(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(
+        f.phone(id).lock().unwrap().installed,
+        vec![b"PK\x03\x04base".to_vec(), b"PK\x03\x04split".to_vec()]
+    );
+    let txt = dir.join("x.apk");
+    std::fs::write(&txt, b"nope").unwrap();
+    assert!(
+        packages::install_split(
+            &d,
+            &[base, txt],
+            Default::default(),
+            &Cancel::new(),
+            &mut |_, _| {}
+        )
+        .is_err()
+    );
+    // a backup with its meta.json
+    f.phone(id).lock().unwrap().files.insert(
+        b"/data/app/~~a==/org.example.notes-b==/base.apk".to_vec(),
+        buddy_fake::Node::file(b"PK\x03\x04apk"),
+    );
+    let out = packages::backup(&d, "org.example.notes", &dir, &Cancel::new(), &mut |_| {}).unwrap();
+    assert!(out.ends_with("org.example.notes-42"));
+    let meta = std::fs::read_to_string(out.join("meta.json")).unwrap();
+    assert!(meta.contains("\"version_name\": \"4.2\""), "{meta}");
+    assert!(
+        meta.contains(&buddy_fake::companion::sha256_hex(b"PK\x03\x04apk")),
+        "{meta}"
+    );
+    // root: none, then su
+    assert_eq!(packages::detect_root(&d).unwrap(), packages::Root::No);
+    f.phone(id).lock().unwrap().su = true;
+    assert_eq!(packages::detect_root(&d).unwrap(), packages::Root::Su);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -6,8 +6,9 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: P1.** The ADB layer, the device list, the screen and remote
-> control, the file manager, apps, Logcat, the shell and device info work.
+> **Status: P3.** The ADB layer, the device list, the screen and remote
+> control, the file manager, apps, fastboot, Logcat, the shell and device
+> info work.
 > Messages, network and certificates follow in later phases
 > ([SPEC](docs/SPEC.md#7-phase-plan)). Nothing is released yet.
 
@@ -52,6 +53,13 @@ written fresh, and goes further.
     their bytes, never by their name), text (its start, cleaned), or a hex
     view. The last preview stays until the next is ready.
 - **Apps.**
+  - Details of the selected app: its version, and its runtime permissions,
+    each one a switch (granted or revoked, then read back). The dumpsys
+    output is refused when a section shows up twice, because a version
+    name can imitate dumpsys lines.
+  - Disable or enable. Back up: the APKs with a `meta.json` (version,
+    SHA-256 of each APK). Several APKs dropped together (a base and its
+    splits) are installed in one session.
   - The list with versions, uids, and system and disabled flags.
   - Install: drop an `.apk` on the window. It is streamed to
     `cmd package install`, with no copy left on the phone.
@@ -63,9 +71,24 @@ written fresh, and goes further.
   - Keeps 200,000 lines.
   - Filters by level, tag, text, or a regular expression in linear time, so
     no pattern can freeze the window.
+- **Fastboot.** Phones in bootloader mode appear in the list, through the
+  platform's `fastboot`, which is taken from an absolute path only (never
+  the current folder).
+  - Restart, active slot, flash (image checked: not a ZIP, a valid sparse
+    header, not larger than the partition, boot/vbmeta headers), boot an
+    image once, erase, format, lock and unlock.
+  - Every change is asked first. Erase, format, lock/unlock, flashing
+    outside the safe list, both slots, or an image with warnings need the
+    phone's **serial typed**. Right before the run the phone is read again:
+    the same product, serial, lock state and slot, the only phone with its
+    serial, on the same USB port, the image file unchanged. Otherwise
+    nothing runs.
+  - Each change is journaled (its last line says how it ended, with a
+    random token). Closing the window during a write asks first, "Keep
+    waiting" being the default; a flash left running keeps its journal.
 - **Shell.** Commands with stdout and stderr apart, the exit status, cancel
   and history.
-- **Device info.**
+- **Device info** (and **Root?**: whether `su` gives root).
   - Model, Android version, patch level, fingerprint, boot state, battery,
     storage, memory, display and uptime.
   - A screenshot, which can be saved.
@@ -107,6 +130,7 @@ The workspace:
 | `crates/buddy-adb` | The adb server's host protocol: devices, transports by id, shell v2, exec, sync, `localabstract:` streams. Deadlines and cancel on every call. |
 | `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
 | `crates/buddy-companion` | The companion's protocol 2 (revision 3) client: the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen and input. |
+| `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
 | `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |
 | `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
 | `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |

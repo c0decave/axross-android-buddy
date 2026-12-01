@@ -2,6 +2,7 @@
 //! See SPEC.md for the architecture; the freeze rule (section 9) is the one
 //! every change is measured against.
 
+pub mod fb;
 pub mod hub;
 pub mod jobs;
 pub mod link;

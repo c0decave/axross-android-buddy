@@ -102,6 +102,13 @@ impl InfoPane {
                     png.clone(),
                 );
             }
+            if ui
+                .button("Root?")
+                .on_hover_text("Asks su (it may ask on the phone)")
+                .clicked()
+            {
+                ops::detect_root(jobs, key.clone(), dev.clone());
+            }
             ui.separator();
             ui.menu_button("Restart into…", |ui| {
                 for t in RebootTarget::ALL {

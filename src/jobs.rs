@@ -113,6 +113,12 @@ pub enum Event {
         key: DeviceKey,
         result: Result<buddy_device::foldersync::SyncPlan, String>,
     },
+    Fastboot(crate::fb::FbEvent),
+    AppDetails {
+        key: DeviceKey,
+        package: String,
+        result: Result<buddy_device::packages::Details, String>,
+    },
     /// The live view's worker (crate::link).
     Link {
         key: DeviceKey,

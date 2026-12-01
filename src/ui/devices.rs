@@ -37,6 +37,7 @@ pub fn short_serial(s: &str, n: usize) -> String {
 pub fn list(app: &mut App, ui: &mut Ui) {
     ui.heading("Phones");
     ui.add_space(4.0);
+    fastboot_list(app, ui);
     if app.devices.is_empty() {
         ui.label(RichText::new("none connected").weak());
         return;
@@ -96,7 +97,60 @@ pub fn list(app: &mut App, ui: &mut Ui) {
     });
     if let Some(k) = choose {
         app.selected = Some(k);
+        app.selected_fb = None;
     }
+}
+
+/// Phones in fastboot mode (when the program is there).
+fn fastboot_list(app: &mut App, ui: &mut Ui) {
+    if app.fb_devices.is_empty() {
+        return;
+    }
+    ui.label(RichText::new("In fastboot mode").small().strong());
+    let serials: Vec<&str> = app.fb_devices.iter().map(|d| d.serial.as_str()).collect();
+    let dup: Vec<String> = {
+        let mut seen = std::collections::HashMap::<&str, usize>::new();
+        for s in &serials {
+            *seen.entry(s).or_default() += 1;
+        }
+        seen.into_iter()
+            .filter(|(_, n)| *n > 1)
+            .map(|(s, _)| s.to_owned())
+            .collect()
+    };
+    let n = unique_prefix_len(&serials);
+    let mut choose = None;
+    for d in &app.fb_devices {
+        let key = crate::fb::FbKey::of(d);
+        let sel = app.selected_fb.as_ref() == Some(&key);
+        let label = format!(
+            "⚙ {}{}",
+            short_serial(&d.serial, n),
+            if d.usb.is_empty() {
+                String::new()
+            } else {
+                format!("  ·  usb {}", d.usb)
+            }
+        );
+        if ui
+            .selectable_label(sel, label)
+            .on_hover_text(format!("Serial: {}", d.serial))
+            .clicked()
+        {
+            choose = Some(key);
+        }
+        if dup.contains(&d.serial) {
+            ui.label(
+                RichText::new("same serial twice: changes are refused")
+                    .small()
+                    .color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+            );
+        }
+    }
+    if let Some(k) = choose {
+        app.selected_fb = Some(k);
+    }
+    ui.separator();
 }
 
 #[cfg(test)]

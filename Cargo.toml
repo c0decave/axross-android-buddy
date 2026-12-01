@@ -19,6 +19,7 @@ license = "Apache-2.0"
 buddy-adb = { path = "crates/buddy-adb" }
 buddy-companion = { path = "crates/buddy-companion" }
 buddy-device = { path = "crates/buddy-device" }
+buddy-fastboot = { path = "crates/buddy-fastboot" }
 buddy-media = { path = "crates/buddy-media" }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"

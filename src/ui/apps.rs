@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use buddy_device::Device;
-use buddy_device::packages::{InstallOptions, Package};
+use buddy_device::packages::{Details, InstallOptions, Package};
 use egui::{RichText, Ui};
 
 use super::{AskAction, AskOut, delayed_spinner, error_label};
@@ -25,6 +25,9 @@ pub struct AppsPane {
     install_path: String,
     replace: bool,
     downgrade: bool,
+    /// The selected app's details (package, what dumpsys said).
+    pub details: Option<(String, Result<Details, String>)>,
+    details_for: Option<String>,
 }
 
 impl AppsPane {
@@ -50,6 +53,34 @@ impl AppsPane {
         if let Some(d) = dev {
             self.load(jobs, key, d);
         }
+        // (the details read again)
+        self.details_for = None;
+    }
+
+    pub fn details_loaded(&mut self, package: String, result: Result<Details, String>) {
+        if self.selected.as_deref() == Some(package.as_str()) {
+            self.details = Some((package, result));
+        }
+    }
+
+    /// Selects an app (as a click) and asks for its details.
+    pub fn select(&mut self, name: &str) {
+        self.selected = Some(name.to_owned());
+    }
+
+    pub fn install_split(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        apks: Vec<PathBuf>,
+    ) {
+        let opts = InstallOptions {
+            replace: self.replace,
+            downgrade: self.downgrade,
+            grant: false,
+        };
+        ops::install_split(jobs, key.clone(), dev.clone(), apks, opts);
     }
 
     pub fn install(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, apk: PathBuf) {
@@ -194,5 +225,103 @@ impl AppsPane {
                 ));
             }
         });
+        self.details_ui(ui, jobs, key, dev, &name, pkg.as_ref(), pc_folder);
+    }
+
+    /// The selected app's details: version, runtime permissions (each a
+    /// switch), disable/enable, backup.
+    #[allow(clippy::too_many_arguments)]
+    fn details_ui(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        name: &str,
+        pkg: Option<&Package>,
+        pc: &Path,
+    ) {
+        if self.details_for.as_deref() != Some(name) {
+            self.details_for = Some(name.to_owned());
+            ops::app_details(jobs, key.clone(), dev.clone(), name.to_owned());
+        }
+        ui.horizontal(|ui| {
+            let disabled = pkg.is_some_and(|p| p.disabled);
+            if ui
+                .button(if disabled { "Enable" } else { "Disable" })
+                .clicked()
+            {
+                ops::change(
+                    jobs,
+                    key.clone(),
+                    dev.clone(),
+                    crate::jobs::Pane::Apps,
+                    ops::Change::Enabled {
+                        package: name.to_owned(),
+                        enabled: disabled,
+                    },
+                );
+            }
+            if ui
+                .button("Back up")
+                .on_hover_text(format!("The APKs and meta.json into {}", pc.display()))
+                .clicked()
+            {
+                ops::backup_app(
+                    jobs,
+                    key.clone(),
+                    dev.clone(),
+                    name.to_owned(),
+                    pc.to_path_buf(),
+                );
+            }
+        });
+        let Some((pkgname, r)) = &self.details else {
+            return;
+        };
+        if pkgname != name {
+            return;
+        }
+        match r {
+            Err(e) => error_label(ui, e),
+            Ok(d) => {
+                ui.label(format!(
+                    "Version {}{}",
+                    d.version_name,
+                    d.version_code
+                        .map(|c| format!(" ({c})"))
+                        .unwrap_or_default()
+                ));
+                if d.runtime.is_empty() {
+                    ui.label(RichText::new("No runtime permissions.").weak());
+                }
+                let mut flip = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("perms")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        for (perm, granted) in &d.runtime {
+                            let mut g = *granted;
+                            let short = perm.rsplit('.').next().unwrap_or(perm);
+                            if ui.checkbox(&mut g, short).on_hover_text(perm).changed() {
+                                flip = Some((perm.clone(), g));
+                            }
+                        }
+                    });
+                if let Some((permission, grant)) = flip {
+                    ops::change(
+                        jobs,
+                        key.clone(),
+                        dev.clone(),
+                        crate::jobs::Pane::Apps,
+                        ops::Change::Permission {
+                            package: name.to_owned(),
+                            permission,
+                            grant,
+                        },
+                    );
+                }
+            }
+        }
     }
 }

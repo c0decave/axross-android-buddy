@@ -51,12 +51,15 @@ jobs:
           for c in crates/*/Cargo.toml; do
             grep -q '^version.workspace = true' "$c" || { echo "::error::$c has a version of its own"; exit 1; }
           done
-          grep -q "^## $VERSION " CHANGELOG.md || { echo "::error::no '## $VERSION' in CHANGELOG.md"; exit 1; }
+          # (the version's dots as dots, not "any character")
+          V_RE=$(printf '%s' "$VERSION" | sed 's/\./\\./g')
+          grep -q "^## $V_RE " CHANGELOG.md || { echo "::error::no '## $VERSION' in CHANGELOG.md"; exit 1; }
           # (a dated section: not "unreleased" - review 5, N5-L12)
-          if grep "^## $VERSION " CHANGELOG.md | grep -qi "unreleased"; then
+          if grep "^## $V_RE " CHANGELOG.md | grep -qi "unreleased"; then
             echo "::error::CHANGELOG.md still calls $VERSION unreleased"; exit 1
           fi
-          grep -Eq "^## $VERSION - [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md || { echo "::error::'## $VERSION - YYYY-MM-DD' in CHANGELOG.md"; exit 1; }
+          # (a real date: month 01-12, day 01-31 - review 6)
+          grep -Eq "^## $V_RE - [0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])\$" CHANGELOG.md || { echo "::error::'## $VERSION - YYYY-MM-DD' in CHANGELOG.md"; exit 1; }
           # (a key the users can check the signed sums against)
           grep -Eq '^[A-Za-z0-9+/]{43}=( |$)' security/release-keys.txt || { echo "::error::no signing key pinned in security/release-keys.txt"; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -174,8 +177,13 @@ jobs:
           $vs = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
           if (-not $vs) { Write-Error "no dumpbin found to check the exe's DLLs"; exit 1 }
           $deps = & $vs.FullName /dependents target/release/axross-android-buddy.exe
+          $code = $LASTEXITCODE
           $deps
-          if ($deps -match 'VCRUNTIME140') { Write-Error "linked against VCRUNTIME140.dll"; exit 1 }
+          # (dumpbin must have read the file - an error message lists no
+          # DLL either: review 6, N6-L6)
+          if ($code -ne 0) { Write-Error "dumpbin failed ($code)"; exit 1 }
+          if (-not ($deps -match '(?i)KERNEL32\.dll')) { Write-Error "dumpbin listed no KERNEL32.dll: it did not read the program"; exit 1 }
+          if ($deps -match '(?i)VCRUNTIME140') { Write-Error "linked against VCRUNTIME140.dll"; exit 1 }
       - name: The third-party licences as checked in are Cargo.lock's
         run: python scripts/third_party_licenses.py --target x86_64-pc-windows-msvc --check THIRD_PARTY_LICENSES-windows.md
       - name: Zipped (the program, LICENSE, the third-party licences, the README)

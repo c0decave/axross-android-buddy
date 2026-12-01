@@ -148,8 +148,15 @@ def verify(sums: bytes, signature: bytes, trusted: list[bytes]) -> bytes:
 
 
 def gh(*args: str, capture: bool = False) -> str:
-    out = subprocess.run(["gh", *args], check=True, text=True,
-                         stdout=subprocess.PIPE if capture else None)
+    """The GitHub CLI; a failure is said in one line, never a traceback
+    (buddy review 6, N6-L6)."""
+    try:
+        out = subprocess.run(["gh", *args], check=True, text=True,
+                             stdout=subprocess.PIPE if capture else None)
+    except FileNotFoundError:
+        sys.exit("the GitHub CLI (gh) is not installed")
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"gh {args[0]} {args[1] if len(args) > 1 else ''} failed (exit {e.returncode}): nothing was signed or uploaded after it")
     return out.stdout if capture else ""
 
 
@@ -157,6 +164,12 @@ def release(tag: str, key, trusted: list[bytes], repo: str, publish: bool,
             verify_files: bool) -> None:
     if not re.fullmatch(r"v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", tag):
         sys.exit(f"{tag!r} is no vX.Y.Z tag")
+    # (the key before any network call: an unpinned key is refused at once
+    # - buddy review 6, N6-L6)
+    raw = public_raw(key)
+    if raw not in trusted:
+        sys.exit("this key's public half is not pinned in security/release-keys.txt: "
+                 f"{base64.b64encode(raw).decode()} (docs/RELEASING.md, 'The key')")
     with tempfile.TemporaryDirectory(prefix="buddy-sign-") as tmp:
         folder = Path(tmp)
         gh("release", "download", tag, "--repo", repo, "--pattern", SUMS, "--dir", tmp)
@@ -210,6 +223,29 @@ def self_test() -> int:
     assert refused(lambda: verify(sums, signature, [public_raw(other)])), "another key passed"
     assert refused(lambda: sign(b"not a sums line\n", good, trusted)), "a bad line signed"
     assert refused(lambda: check_sums(b"")), "an empty SUMS passed"
+    # an unpinned key is refused before any network call (gh is never run)
+    calls = []
+    real_gh = globals()["gh"]
+    globals()["gh"] = lambda *a, **k: calls.append(a) or ""
+    try:
+        assert refused(lambda: release("v0.1.0", other, trusted, "x/y", False, True))
+        assert calls == [], f"gh ran before the key was checked: {calls}"
+    finally:
+        globals()["gh"] = real_gh
+    # a failing gh is one line, not a traceback
+    with tempfile.TemporaryDirectory() as tmp:
+        if os.name != "posix":
+            print("self-test: ok (the gh failure part runs on POSIX only)")
+            return 0
+        fake = Path(tmp) / "gh"
+        fake.write_text("#!/bin/sh\nexit 3\n")
+        fake.chmod(0o755)
+        path = os.environ.get("PATH", "")
+        os.environ["PATH"] = f"{tmp}{os.pathsep}{path}"
+        try:
+            assert refused(lambda: gh("release", "view", "v0.1.0")), "a failing gh passed"
+        finally:
+            os.environ["PATH"] = path
     twice = sums + b"%s  axross-android-buddy-0.1.0-linux-x86_64.tar.gz\n" % (b"c" * 64)
     assert refused(lambda: sign(twice, good, trusted)), "a name listed twice was signed"
     import contextlib

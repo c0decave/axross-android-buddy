@@ -262,7 +262,7 @@ fn a_tag_needs_a_dated_changelog_and_a_pinned_key() {
     let wf = file(".github/workflows/release.yml");
     let check = job(&wf, "check");
     assert!(check.contains("unreleased"), "{check}");
-    assert!(check.contains("[0-9]{4}-[0-9]{2}-[0-9]{2}"), "{check}");
+    assert!(check.contains("[0-9]{4}-(0[1-9]|1[0-2])-"), "{check}");
     assert!(check.contains("security/release-keys.txt"), "{check}");
     // the pin check's pattern finds the key the repository pins
     let keys = file("security/release-keys.txt");
@@ -313,4 +313,34 @@ fn signing_takes_the_repositorys_pins_only() {
     assert!(!parser.contains("--pinned-from"), "{parser}");
     assert!(sign.contains("pinned_keys(args.pinned_from)") == sign.contains("\"verify\""));
     assert!(sign.contains("is listed twice"));
+}
+
+/// Review 6, N6-L6: dumpbin must have read the program (its exit code, a
+/// KERNEL32.dll line) before "no VCRUNTIME140" means anything; the
+/// version's dots are matched as dots and the date is a real one;
+/// `release` checks the key's pin before any call to GitHub.
+#[test]
+fn the_release_checks_mean_what_they_say() {
+    let wf = file(".github/workflows/release.yml");
+    let win = job(&wf, "windows");
+    assert!(
+        win.contains("$LASTEXITCODE") && win.contains("KERNEL32"),
+        "{win}"
+    );
+    let check = job(&wf, "check");
+    assert!(
+        check.contains("V_RE=") && check.contains("(0[1-9]|1[0-2])"),
+        "{check}"
+    );
+    let sign = file("scripts/sign_release.py");
+    let release = &sign[sign.find("def release(").unwrap()..];
+    let pin = release
+        .find("public_raw(key)")
+        .expect("the pin checked in release()");
+    let net = release.find("gh(").expect("gh");
+    assert!(
+        pin < net,
+        "release() calls GitHub before it checks the key's pin"
+    );
+    assert!(sign.contains("except subprocess.CalledProcessError"));
 }

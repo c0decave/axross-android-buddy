@@ -212,7 +212,6 @@ fn a_trickling_handshake_ends_at_its_deadline() {
 /// way (ADB over a bad Wi-Fi) it can never finish; the supervisors retry
 /// for ever, each time with a new token and an `am start`.
 #[test]
-#[ignore = "BUG-07: the 10 s handshake deadline cannot be met at ~1.3 s one-way latency"]
 fn a_handshake_succeeds_over_a_slow_link() {
     chaos(Duration::from_secs(40), || {
         let r = Rig::new(FakeCompanion::new());

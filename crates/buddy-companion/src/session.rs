@@ -18,6 +18,9 @@ use crate::frame::{self, Frame, MediaFrame};
 
 pub const SOCKET: &str = "axross-companion";
 pub const HANDSHAKE: Duration = Duration::from_secs(10);
+/// The longest a handshake may take over a very slow link (its pace is
+/// measured on the way: chaos BUG-07).
+pub const HANDSHAKE_CAP: Duration = Duration::from_secs(40);
 /// Events kept for a slow consumer; more are dropped (and counted).
 pub const EVENT_QUEUE: usize = 1024;
 /// The largest event taken (its JSON frame); larger ones are dropped and
@@ -465,8 +468,16 @@ impl Session {
         token: &Token,
         client_version: &str,
     ) -> Result<Session, Error> {
+        let t0 = Instant::now();
         let ctl = Ctl::timeout(HANDSHAKE);
         let mut conn = adb.local_abstract(t, SOCKET, &ctl)?;
+        // (chaos BUG-07) the open took two round trips (the transport
+        // switch, the service): hello and auth take two more - the rest
+        // gets time for them at the measured pace, at least HANDSHAKE in
+        // all, at most HANDSHAKE_CAP
+        let opened = t0.elapsed();
+        let total = (opened * 3 + Duration::from_secs(2)).clamp(HANDSHAKE, HANDSHAKE_CAP);
+        conn.set_ctl(Ctl::timeout(total.saturating_sub(opened)));
         let client_nonce = nonce();
         let hello_at = Instant::now();
         send(

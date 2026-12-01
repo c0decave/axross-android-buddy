@@ -1,0 +1,699 @@
+//! The whole program (its supervisors and the window's state, frame by
+//! frame) over flaky connections: the cable pulled during the live view
+//! and during an SMS send, a server restart, a hung server, a silent
+//! companion (half-open: a phone in Doze, a frozen app, Wi-Fi gone), and a
+//! link that flaps every few hundred ms. Every frame within the freeze
+//! budget; every test within a time budget; threads checked after.
+#![cfg(unix)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axross_android_buddy::App;
+use axross_android_buddy::jobs::DeviceKey;
+use axross_android_buddy::link::LinkState;
+use axross_android_buddy::ui::Tab;
+use buddy_adb::{Adb, Server};
+use buddy_fake::chaos::{ChaosProxy, Cut, Faults, Probe, serial, threads_named, within};
+use buddy_fake::{FakeCompanion, FakeServer, Phone};
+
+const FRAME_WALL: Duration = Duration::from_millis(250);
+const FRAME_CPU: Duration = Duration::from_millis(50);
+
+fn thread_cpu() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to write into, a clock id libc defines
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(r, 0);
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+struct Gui {
+    ctx: egui::Context,
+    app: App,
+    frames: u32,
+}
+
+impl Gui {
+    fn new(addr: std::net::SocketAddr) -> Gui {
+        let ctx = egui::Context::default();
+        let app = App::new(
+            &ctx,
+            Adb::new(Server::new(addr).unwrap()),
+            std::env::temp_dir(),
+        );
+        let mut g = Gui {
+            ctx,
+            app,
+            frames: 0,
+        };
+        for _ in 0..3 {
+            g.raw_frame();
+        }
+        g
+    }
+
+    fn raw_frame(&mut self) -> (Duration, Duration) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let cpu = thread_cpu();
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        (t.elapsed(), thread_cpu().saturating_sub(cpu))
+    }
+
+    /// One frame within the freeze budget.
+    fn frame(&mut self) {
+        let (wall, cpu) = self.raw_frame();
+        self.frames += 1;
+        assert!(
+            wall < FRAME_WALL,
+            "FREEZE: frame {} took {wall:?}",
+            self.frames
+        );
+        assert!(cpu < FRAME_CPU, "frame {} used {cpu:?} of CPU", self.frames);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    fn until(&mut self, limit: Duration, what: &str, mut done: impl FnMut(&App) -> bool) {
+        let t = Instant::now();
+        while !done(&self.app) {
+            assert!(t.elapsed() < limit, "not within {limit:?}: {what}");
+            self.frame();
+        }
+    }
+
+    /// Frames for `d`; true as soon as `done` holds.
+    fn watch(&mut self, d: Duration, mut done: impl FnMut(&App) -> bool) -> bool {
+        let t = Instant::now();
+        while t.elapsed() < d {
+            if done(&self.app) {
+                return true;
+            }
+            self.frame();
+        }
+        done(&self.app)
+    }
+
+    fn for_time(&mut self, d: Duration) {
+        let t = Instant::now();
+        while t.elapsed() < d {
+            self.frame();
+        }
+    }
+
+    fn opened(&mut self) -> DeviceKey {
+        self.until(Duration::from_secs(10), "opened", |a| {
+            a.selected
+                .as_ref()
+                .and_then(|k| a.sessions.get(k))
+                .is_some_and(|s| s.device.is_some())
+        });
+        self.app.selected.clone().unwrap()
+    }
+
+    fn start_live(&mut self, key: &DeviceKey) {
+        let s = self.app.sessions.get_mut(key).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&self.app.jobs, key, &dev);
+    }
+
+    fn start_messages(&mut self, key: &DeviceKey) {
+        let s = self.app.sessions.get_mut(key).unwrap();
+        s.tab = Tab::Messages;
+        s.messages.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.messages.start(&self.app.jobs, key, &dev);
+    }
+}
+
+fn state_dir() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let d = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("buddy-chaos-app-{}", std::process::id()));
+        // SAFETY: once, before any worker of this binary reads them
+        unsafe {
+            std::env::set_var("BUDDY_STATE_DIR", d.join("state"));
+            std::env::set_var("BUDDY_CONFIG_DIR", d.join("config"));
+        }
+    });
+}
+
+/// The worker threads of a phone's tabs (names are cut to 15 bytes).
+fn phone_threads() -> usize {
+    [
+        "buddy-link",
+        "buddy-messages",
+        "buddy-decode",
+        "buddy-companion",
+    ]
+    .iter()
+    .map(|p| threads_named(p))
+    .sum()
+}
+
+fn chaos(budget: Duration, f: impl FnOnce() + Send + 'static) {
+    let _g = serial();
+    state_dir();
+    let before = Probe::now();
+    within(budget, f);
+    // (the window's own threads end with it; a few are egui's)
+    before.settles(2, Duration::from_secs(8)).unwrap();
+}
+
+fn transmitted(phone: &std::sync::Mutex<Phone>) -> usize {
+    phone
+        .lock()
+        .unwrap()
+        .companion
+        .as_ref()
+        .unwrap()
+        .transmitted
+        .len()
+}
+
+/// The cable is pulled while the live view streams: the frames stay within
+/// budget, the phone shows as gone, its workers end (no thread left);
+/// plugged in again it is a new phone entry that streams again.
+#[test]
+fn an_unplug_during_the_live_view_ends_its_workers() {
+    chaos(Duration::from_secs(60), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone(
+            "LIVE1",
+            Phone::new("Pixel").with_companion(FakeCompanion::new()),
+        );
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        g.start_live(&key);
+        g.until(Duration::from_secs(10), "a picture", |a| {
+            a.sessions[&key].screen.has_picture()
+                && a.sessions[&key].screen.state == LinkState::Streaming
+        });
+        let phone = f.phone(id);
+        f.unplug(id);
+        g.until(Duration::from_secs(5), "shown as gone", |a| {
+            a.sessions.get(&key).is_none_or(|s| !s.present)
+        });
+        assert!(
+            g.watch(Duration::from_secs(5), |_| phone_threads() == 0),
+            "workers left after the unplug: {:?}",
+            buddy_fake::chaos::thread_names()
+        );
+        // back: a new transport id, a new entry
+        let id2 = f.add("LIVE1", "device", phone);
+        g.until(Duration::from_secs(5), "listed again", |a| {
+            a.devices.iter().any(|e| e.transport_id == Some(id2))
+        });
+        let key2 = DeviceKey {
+            serial: "LIVE1".into(),
+            transport_id: Some(id2),
+        };
+        g.app.selected = Some(key2.clone());
+        let key2 = g.opened();
+        g.start_live(&key2);
+        g.until(Duration::from_secs(10), "streaming again", |a| {
+            a.sessions[&key2].screen.state == LinkState::Streaming
+                && a.sessions[&key2].screen.has_picture()
+        });
+        drop(g);
+        f.close_streams(None);
+    });
+}
+
+/// BUG-10: after a replug the window stays on the gone entry ("disconnected")
+/// while the same phone is listed again under its new transport id; the
+/// user has to find and click it, and every pane starts from scratch.
+#[test]
+#[ignore = "BUG-10: after a replug the selection stays on the gone entry, the phone is not followed"]
+fn after_a_replug_the_same_phone_is_selected_again() {
+    chaos(Duration::from_secs(40), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone("REPLUG1", Phone::new("Pixel"));
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        let phone = f.phone(id);
+        f.unplug(id);
+        g.until(Duration::from_secs(5), "gone", |a| {
+            a.sessions.get(&key).is_none_or(|s| !s.present)
+        });
+        let id2 = f.add("REPLUG1", "device", phone);
+        let followed = g.watch(Duration::from_secs(5), |a| {
+            a.selected
+                .as_ref()
+                .is_some_and(|k| k.transport_id == Some(id2))
+        });
+        drop(g);
+        f.close_streams(None);
+        assert!(followed, "the selection stayed on the gone entry");
+    });
+}
+
+/// BUG-06 in the window: the companion goes silent (half-open) while the
+/// view streams. The state stays "Streaming" over a frozen picture and the
+/// supervisor never reconnects.
+#[test]
+#[ignore = "BUG-06: a silent companion leaves the live view 'Streaming' over a frozen picture"]
+fn a_silent_companion_is_shown_and_reconnected() {
+    chaos(Duration::from_secs(60), || {
+        let f = FakeServer::start();
+        f.add_phone(
+            "SIL1",
+            Phone::new("Pixel").with_companion(FakeCompanion::new()),
+        );
+        let px = ChaosProxy::start(f.addr);
+        let mut g = Gui::new(px.addr);
+        let key = g.opened();
+        g.start_live(&key);
+        g.until(Duration::from_secs(10), "streaming", |a| {
+            a.sessions[&key].screen.state == LinkState::Streaming
+                && a.sessions[&key].screen.frames_shown > 5
+        });
+        for l in px.links() {
+            if l.head_contains(b"localabstract:axross-companion") {
+                l.cut(Cut::HalfOpen);
+            }
+        }
+        let frozen_at = g.app.sessions[&key].screen.frames_shown;
+        let noticed = g.watch(Duration::from_secs(30), |a| {
+            a.sessions[&key].screen.state != LinkState::Streaming
+        });
+        let shown = g.app.sessions[&key].screen.frames_shown;
+        drop(g);
+        drop(px);
+        f.close_streams(None);
+        assert!(
+            noticed,
+            "still 'Streaming' 30 s after the companion went silent (frames {frozen_at} -> {shown})"
+        );
+    });
+}
+
+/// BUG-06 in the Messages tab: "connected" while the companion is silent.
+#[test]
+#[ignore = "BUG-06: a silent companion leaves the Messages tab 'connected'"]
+fn a_silent_companion_is_not_shown_connected() {
+    chaos(Duration::from_secs(60), || {
+        let f = FakeServer::start();
+        f.add_phone(
+            "SIL2",
+            Phone::default().with_companion(FakeCompanion::new()),
+        );
+        let px = ChaosProxy::start(f.addr);
+        let mut g = Gui::new(px.addr);
+        let key = g.opened();
+        g.start_messages(&key);
+        g.until(Duration::from_secs(10), "connected", |a| {
+            a.sessions[&key].messages.connected
+        });
+        for l in px.links() {
+            if l.head_contains(b"localabstract:axross-companion") {
+                l.cut(Cut::HalfOpen);
+            }
+        }
+        let noticed = g.watch(Duration::from_secs(30), |a| {
+            !a.sessions[&key].messages.connected
+        });
+        drop(g);
+        drop(px);
+        f.close_streams(None);
+        assert!(
+            noticed,
+            "still 'connected' 30 s after the companion went silent"
+        );
+    });
+}
+
+/// The cable is pulled while an SMS send waits for its answer: "?" (never
+/// "not sent"); plugged in again, the new entry's Messages tab asks the
+/// phone and shows it sent - transmitted once.
+#[test]
+fn an_unplug_during_an_sms_send_is_uncertain_then_sent_once() {
+    chaos(Duration::from_secs(60), || {
+        use axross_android_buddy::ui::messages::parse_recipients;
+        use buddy_messages::Summary;
+        let f = Arc::new(FakeServer::start());
+        let c = FakeCompanion {
+            send_delay_ms: 1500,
+            ..FakeCompanion::new()
+        };
+        let id = f.add_phone("SMSU1", Phone::default().with_companion(c));
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        g.start_messages(&key);
+        g.until(Duration::from_secs(10), "connected", |a| {
+            a.sessions[&key].messages.connected
+        });
+        {
+            let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+            m.to = "+15555215554".into();
+            m.text = "Unplugged".into();
+            m.ask_send(parse_recipients(&m.to.clone()), m.text.clone(), None);
+            m.confirm_yes();
+        }
+        // the request reached the phone (it is sending): then the cable goes
+        g.until(Duration::from_secs(5), "the request on the phone", |_| {
+            !f.phone(id)
+                .lock()
+                .unwrap()
+                .companion
+                .as_ref()
+                .unwrap()
+                .checking
+                .is_empty()
+        });
+        g.for_time(Duration::from_millis(300));
+        let phone = f.phone(id);
+        f.unplug(id);
+        g.until(Duration::from_secs(5), "gone", |a| {
+            a.sessions.get(&key).is_none_or(|s| !s.present)
+        });
+        // the companion finishes the send it took (the request had arrived)
+        assert!(buddy_fake::chaos::eventually(
+            Duration::from_secs(4),
+            || transmitted(&phone) == 1
+        ));
+        let id2 = f.add("SMSU1", "device", phone.clone());
+        let key2 = DeviceKey {
+            serial: "SMSU1".into(),
+            transport_id: Some(id2),
+        };
+        g.until(Duration::from_secs(5), "listed again", |a| {
+            a.sessions.contains_key(&key2)
+        });
+        g.app.selected = Some(key2.clone());
+        let key2 = g.opened();
+        g.start_messages(&key2);
+        g.until(Duration::from_secs(15), "found sent", |a| {
+            let m = &a.sessions[&key2].messages;
+            m.outbox.len() == 1 && m.outbox[0].summary() == Summary::Sent
+        });
+        // never "not sent" on the way, never a second transmission
+        assert_eq!(transmitted(&phone), 1);
+        drop(g);
+        f.close_streams(None);
+    });
+}
+
+/// A server restart: "the ADB server…" is said, the list comes back within
+/// a few seconds under new transport ids, the old entry is gone (never
+/// reused for the phone that has its old id now).
+#[test]
+fn a_server_restart_is_said_and_recovered_from() {
+    chaos(Duration::from_secs(40), || {
+        let f = FakeServer::start();
+        let a = f.add_phone("RS_A", Phone::new("A"));
+        let b = f.add_phone("RS_B", Phone::new("B"));
+        f.remove(a);
+        f.add_phone("RS_A", Phone::new("A"));
+        let mut g = Gui::new(f.addr);
+        g.until(Duration::from_secs(5), "two phones", |a| {
+            a.devices.len() == 2
+        });
+        let before: Vec<DeviceKey> = g.app.sessions.keys().cloned().collect();
+        let ids = f.restart();
+        assert_eq!(ids, vec![1, 2]);
+        g.until(Duration::from_secs(8), "listed again, renumbered", |app| {
+            app.devices.len() == 2 && app.devices.iter().all(|e| e.transport_id <= Some(2))
+        });
+        // RS_B was 2 and is 1 now: no old entry stays listed (an old key
+        // with a stale id is never used for the phone that has the id now)
+        for k in &before {
+            assert!(
+                g.app.sessions.get(k).is_none_or(|s| !s.present),
+                "an old entry is still listed: {k:?}"
+            );
+        }
+        let _ = b;
+        assert!(g.app.server_down.is_none());
+        drop(g);
+        f.close_streams(None);
+    });
+}
+
+/// BUG-02 in the window: the server hangs (its socket stays, nothing
+/// answers). The device list stays as it was - the phone shown ready -
+/// and nothing says that the server does not answer.
+#[test]
+#[ignore = "BUG-02: a hung adb server is never said: the list stays, phones shown ready"]
+fn a_hung_server_is_said() {
+    chaos(Duration::from_secs(40), || {
+        let f = FakeServer::start();
+        f.add_phone("HANG1", Phone::new("Pixel"));
+        let px = ChaosProxy::start(f.addr);
+        let mut g = Gui::new(px.addr);
+        let _key = g.opened();
+        px.set(Faults {
+            blackhole: true,
+            ..Faults::default()
+        });
+        px.cut_all(Cut::HalfOpen);
+        let said = g.watch(Duration::from_secs(20), |a| a.server_down.is_some());
+        drop(g);
+        drop(px);
+        f.close_streams(None);
+        assert!(
+            said,
+            "20 s of a hung server and the window shows the phone ready"
+        );
+    });
+}
+
+/// A link that flaps: every companion connection is reset 300 ms after it
+/// opens, for 10 s. The window stays within its frame budget; the number
+/// of reconnects (`am start` of the companion with a new token, each one)
+/// stays bounded by the backoff; no worker thread is left after.
+#[test]
+fn a_flapping_companion_link_is_retried_with_backoff() {
+    chaos(Duration::from_secs(60), || {
+        let f = FakeServer::start();
+        let id = f.add_phone(
+            "FLAP1",
+            Phone::default().with_companion(FakeCompanion::new()),
+        );
+        let px = ChaosProxy::start(f.addr);
+        let mut g = Gui::new(px.addr);
+        let key = g.opened();
+        g.start_live(&key);
+        g.until(Duration::from_secs(10), "streaming", |a| {
+            a.sessions[&key].screen.state == LinkState::Streaming
+        });
+        let starts = |f: &FakeServer| {
+            f.phone(id)
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .filter(|c| c.contains("start-foreground-service"))
+                .count()
+        };
+        let s0 = starts(&f);
+        let t0 = Instant::now();
+        let mut seen = std::collections::HashSet::new();
+        while t0.elapsed() < Duration::from_secs(10) {
+            for l in px.links() {
+                if l.head_contains(b"localabstract:axross-companion") && seen.insert(l.id) {
+                    let l = l.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        l.cut(Cut::Rst);
+                    });
+                }
+            }
+            g.frame();
+            assert!(
+                phone_threads() < 12,
+                "threads pile up: {:?}",
+                buddy_fake::chaos::thread_names()
+            );
+        }
+        let n = starts(&f) - s0;
+        // 0.5 + 1 + 2 + 4 + 5 s of backoff: at most about 6 in 10 s
+        assert!(n <= 7, "{n} reconnects in 10 s");
+        assert!(n >= 2, "no reconnect at all ({n})");
+        g.app.sessions.get_mut(&key).unwrap().screen.stop();
+        assert!(g.watch(Duration::from_secs(5), |_| phone_threads() == 0));
+        drop(g);
+        drop(px);
+        f.close_streams(None);
+    });
+}
+
+/// BUG-09: the Messages worker's backoff starts again at 500 ms after every
+/// connect that succeeded - a link that dies right after each handshake
+/// reconnects about twice a second for ever (each time `pm path`,
+/// `sha256sum` of the APK, `am start-foreground-service` with a new token,
+/// a handshake).
+#[test]
+#[ignore = "BUG-09: the Messages worker reconnects ~2/s for ever on a flapping link (backoff reset on connect)"]
+fn a_flapping_link_does_not_make_the_messages_worker_storm() {
+    chaos(Duration::from_secs(60), || {
+        let f = FakeServer::start();
+        let id = f.add_phone(
+            "FLAP2",
+            Phone::default().with_companion(FakeCompanion::new()),
+        );
+        let px = ChaosProxy::start(f.addr);
+        let mut g = Gui::new(px.addr);
+        let key = g.opened();
+        g.start_messages(&key);
+        g.until(Duration::from_secs(10), "connected", |a| {
+            a.sessions[&key].messages.connected
+        });
+        let starts = |f: &FakeServer| {
+            f.phone(id)
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .filter(|c| c.contains("start-foreground-service"))
+                .count()
+        };
+        let s0 = starts(&f);
+        let t0 = Instant::now();
+        let mut seen = std::collections::HashSet::new();
+        while t0.elapsed() < Duration::from_secs(12) {
+            for l in px.links() {
+                if l.head_contains(b"localabstract:axross-companion") && seen.insert(l.id) {
+                    let l = l.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(300));
+                        l.cut(Cut::Rst);
+                    });
+                }
+            }
+            g.frame();
+        }
+        let n = starts(&f) - s0;
+        drop(g);
+        drop(px);
+        f.close_streams(None);
+        // exponential backoff from 0.5 s to 15 s: about 5 in 12 s
+        assert!(n <= 7, "{n} reconnects (am start with a new token) in 12 s");
+    });
+}
+
+/// BUG-13: the outbox is keyed by the adb serial (with the android_id).
+/// Over Wi-Fi the serial is the phone's address: after a roam (a new DHCP
+/// lease, another access point, NAT) `adb connect` gives a new serial and
+/// the phone gets an empty outbox - its "?" sends (the text kept "until the
+/// phone says") vanish from view, are never asked about again, and the user
+/// may write the message anew. The same holds for USB vs Wi-Fi.
+#[test]
+#[ignore = "BUG-13: after a Wi-Fi roam (new ip:port serial) the phone's '?' sends vanish (outbox keyed by the adb serial)"]
+fn a_wifi_roam_keeps_the_phones_open_sends() {
+    chaos(Duration::from_secs(60), || {
+        use axross_android_buddy::ui::messages::parse_recipients;
+        let f = Arc::new(FakeServer::start());
+        let c = FakeCompanion {
+            send_delay_ms: 2000,
+            ..FakeCompanion::new()
+        };
+        let id = f.add_phone("192.168.1.5:5555", Phone::default().with_companion(c));
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        g.start_messages(&key);
+        g.until(Duration::from_secs(10), "connected", |a| {
+            a.sessions[&key].messages.connected
+        });
+        {
+            let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+            m.to = "+15555215554".into();
+            m.text = "Roaming".into();
+            m.ask_send(parse_recipients(&m.to.clone()), m.text.clone(), None);
+            m.confirm_yes();
+        }
+        g.until(Duration::from_secs(5), "on disk", |a| {
+            !a.sessions[&key].messages.outbox.is_empty()
+        });
+        g.for_time(Duration::from_millis(400));
+        // the Wi-Fi roams: the old address is gone, the phone comes back
+        // under its new one
+        let phone = f.phone(id);
+        f.unplug(id);
+        g.until(Duration::from_secs(5), "gone", |a| {
+            a.sessions.get(&key).is_none_or(|s| !s.present)
+        });
+        let id2 = f.add("192.168.1.7:5555", "device", phone);
+        let key2 = DeviceKey {
+            serial: "192.168.1.7:5555".into(),
+            transport_id: Some(id2),
+        };
+        g.until(Duration::from_secs(5), "listed", |a| {
+            a.sessions.contains_key(&key2)
+        });
+        g.app.selected = Some(key2.clone());
+        let key2 = g.opened();
+        g.start_messages(&key2);
+        g.until(Duration::from_secs(10), "connected again", |a| {
+            a.sessions[&key2].messages.connected
+        });
+        let shown = g.watch(Duration::from_secs(5), |a| {
+            !a.sessions[&key2].messages.outbox.is_empty()
+        });
+        drop(g);
+        f.close_streams(None);
+        assert!(
+            shown,
+            "the send made before the roam is not shown for the same phone"
+        );
+    });
+}
+
+/// The phone goes offline, unauthorized, recovery and back (as after a
+/// re-enumeration or a revoked key): what ran stops at each change, the
+/// state is shown, nothing runs on a phone that can't be used, and it is
+/// opened again once it is ready - every frame within budget.
+#[test]
+fn state_changes_stop_the_work_and_reopen_when_ready() {
+    chaos(Duration::from_secs(60), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone(
+            "ST1",
+            Phone::new("Pixel").with_companion(FakeCompanion::new()),
+        );
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        g.start_live(&key);
+        g.until(Duration::from_secs(10), "streaming", |a| {
+            a.sessions[&key].screen.state == LinkState::Streaming
+        });
+        for st in ["offline", "unauthorized", "recovery", "offline", "device"] {
+            f.set_state(id, st);
+            if st != "device" && st != "recovery" {
+                g.until(Duration::from_secs(5), st, |a| {
+                    a.sessions[&key].device.is_none() && a.sessions[&key].ready().is_none()
+                });
+                assert!(
+                    g.watch(Duration::from_secs(5), |_| phone_threads() == 0),
+                    "{st}: workers left: {:?}",
+                    buddy_fake::chaos::thread_names()
+                );
+            }
+            g.for_time(Duration::from_millis(200));
+        }
+        g.until(Duration::from_secs(10), "opened again", |a| {
+            a.sessions[&key].device.is_some() && a.sessions[&key].open_error.is_none()
+        });
+        drop(g);
+        f.close_streams(None);
+    });
+}

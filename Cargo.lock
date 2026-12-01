@@ -547,6 +547,7 @@ version = "0.0.1"
 dependencies = [
  "buddy-media",
  "crossbeam-channel",
+ "libc",
  "ring",
  "serde_json",
 ]

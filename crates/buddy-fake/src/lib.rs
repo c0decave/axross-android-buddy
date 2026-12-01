@@ -13,6 +13,7 @@
 //! fakes: two phones with one serial, replugs (a new transport id), state
 //! changes.
 
+pub mod chaos;
 pub mod companion;
 mod phone;
 mod shell;
@@ -71,6 +72,11 @@ struct Shared {
     state: Mutex<State>,
     changed: Condvar,
     stop: AtomicBool,
+    /// Open connections: (connection, the transport it was switched to,
+    /// a handle to close it) - an unplug or a restart closes them, as the
+    /// real server does.
+    live: Mutex<Vec<(u64, Option<u64>, TcpStream)>>,
+    next_conn: std::sync::atomic::AtomicU64,
 }
 
 /// A running fake server. Dropping it stops it.
@@ -93,6 +99,8 @@ impl FakeServer {
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
+            live: Mutex::new(Vec::new()),
+            next_conn: std::sync::atomic::AtomicU64::new(1),
         });
         let s = shared.clone();
         thread::Builder::new()
@@ -104,10 +112,15 @@ impl FakeServer {
                     }
                     let Ok(conn) = conn else { continue };
                     let s = s.clone();
+                    let cid = s.next_conn.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(h) = conn.try_clone() {
+                        s.live.lock().unwrap().push((cid, None, h));
+                    }
                     let _ = thread::Builder::new()
                         .name("fake-adb-conn".into())
                         .spawn(move || {
-                            let _ = serve(conn, &s);
+                            let _ = serve(conn, &s, cid);
+                            s.live.lock().unwrap().retain(|(c, _, _)| *c != cid);
                         });
                 }
             })
@@ -154,6 +167,50 @@ impl FakeServer {
         let slot = slot.expect("no such transport");
         self.remove(transport_id);
         self.add(&slot.serial, &slot.state, slot.phone)
+    }
+
+    /// Pulls the cable: the phone leaves the list and every stream to it
+    /// closes at once (as the real server does when a transport goes).
+    pub fn unplug(&self, transport_id: u64) {
+        self.remove(transport_id);
+        self.close_streams(Some(transport_id));
+    }
+
+    /// Closes the open streams to one transport (Some) or every
+    /// connection, the device list's included (None).
+    pub fn close_streams(&self, transport_id: Option<u64>) {
+        for (_, t, h) in self.shared.live.lock().unwrap().iter() {
+            if transport_id.is_none() || *t == transport_id {
+                let _ = h.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+
+    /// Open streams to a transport now.
+    pub fn open_streams(&self, transport_id: u64) -> usize {
+        self.shared
+            .live
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, t, _)| *t == Some(transport_id))
+            .count()
+    }
+
+    /// As an adb server restart: every connection closed, the transports
+    /// numbered anew from 1 (in list order). Returns the new ids.
+    pub fn restart(&self) -> Vec<u64> {
+        self.close_streams(None);
+        let mut st = self.shared.state.lock().unwrap();
+        let mut ids = Vec::new();
+        for (i, s) in st.slots.iter_mut().enumerate() {
+            s.transport_id = i as u64 + 1;
+            ids.push(s.transport_id);
+        }
+        st.next_transport = st.slots.len() as u64 + 1;
+        st.generation += 1;
+        self.shared.changed.notify_all();
+        ids
     }
 
     /// The device services opened so far (as requested, in order).
@@ -281,7 +338,7 @@ fn devices_text(slots: &[Slot]) -> String {
     s
 }
 
-fn serve(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
+fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
     stream.set_nodelay(true).ok();
     let mode = shared.state.lock().unwrap().mode;
     let mut peer = Peer { stream, mode };
@@ -346,6 +403,11 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
             };
             if slot.state != "device" && slot.state != "recovery" {
                 return peer.fail(&format!("device {}", slot.state));
+            }
+            for (c, t, _) in shared.live.lock().unwrap().iter_mut() {
+                if *c == cid {
+                    *t = Some(slot.transport_id);
+                }
             }
             peer.okay()?;
             let service = peer.read_request()?;

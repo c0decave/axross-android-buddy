@@ -11,3 +11,7 @@ buddy-media = { path = "../buddy-media" }
 crossbeam-channel = "0.5.17"
 ring = "0.17.14"
 serde_json = "1.0.154"
+
+[target.'cfg(unix)'.dependencies]
+# (the chaos proxy's RST: SO_LINGER 0; already in the lock)
+libc = "0.2.191"

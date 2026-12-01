@@ -16,20 +16,48 @@ use crate::{Cmd, Device, SHORT};
 pub const MAX_ENTRIES: usize = 200_000;
 /// A transfer fails after this long without a byte moving.
 pub const STALL: Duration = Duration::from_secs(60);
-/// Paths a delete must never start at.
+/// Paths a delete must never start at (checked on the path as given and
+/// on the phone's own `readlink -f` of it).
 const NEVER_DELETE: &[&[u8]] = &[
     b"/",
     b"/sdcard",
     b"/storage",
     b"/storage/emulated",
     b"/storage/emulated/0",
+    b"/storage/self",
+    b"/storage/self/primary",
     b"/data",
+    b"/data/media",
+    b"/data/media/0",
     b"/system",
     b"/vendor",
     b"/product",
     b"/apex",
     b"/mnt",
+    b"/mnt/sdcard",
+    b"/mnt/user",
+    b"/mnt/media_rw",
+    b"/mnt/runtime",
+    b"/mnt/pass_through",
 ];
+
+/// A storage root under one of these (a user's storage, an SD card):
+/// `/storage/<x>`, `/storage/emulated/<n>`, `/mnt/media_rw/<x>`,
+/// `/mnt/user/<n>`, `/mnt/user/<n>/<x>`, `/data/media/<n>`.
+fn storage_root(n: &[u8]) -> bool {
+    let parts: Vec<&[u8]> = n.split(|&c| c == b'/').filter(|p| !p.is_empty()).collect();
+    matches!(
+        parts.as_slice(),
+        [b"storage", _]
+            | [b"storage", b"emulated", _]
+            | [b"mnt", b"media_rw", _]
+            | [b"mnt", b"user", _]
+            | [b"mnt", b"user", _, _]
+            | [b"mnt", b"runtime", _, _]
+            | [b"mnt", b"pass_through", _, _]
+            | [b"data", b"media", _]
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RemoteEntry {
@@ -142,25 +170,79 @@ pub fn mkdir(dev: &Device, path: &[u8]) -> Result<()> {
 /// the storage).
 pub fn may_delete(path: &[u8]) -> bool {
     let n = normalize(path);
-    n.len() > 1 && !NEVER_DELETE.contains(&n.as_slice())
+    n.len() > 1 && !NEVER_DELETE.contains(&n.as_slice()) && !storage_root(&n)
 }
 
-/// Deletes files and folders (recursively). The caller has asked (gate B).
-pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
+/// What each path is on the phone (`readlink -f`: aliases such as
+/// `/storage/self/primary` or `/mnt/sdcard` resolved), in order.
+fn resolve_all(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<Vec<u8>>> {
+    let mark = buddy_adb::shell::marker();
+    let mut parts = Vec::with_capacity(paths.len());
     for p in paths {
-        if !may_delete(p) {
-            return Err(AdbError::Refused(format!(
-                "{} is never deleted",
-                buddy_adb::text::show_bytes(p, 200)
-            )));
-        }
+        parts.push(
+            Cmd::new("readlink")
+                .lit("-f")
+                .lit("--")
+                .path(p)?
+                .then(Cmd::new("echo").arg(&mark)?),
+        );
     }
-    for p in paths {
+    let mut out = Vec::with_capacity(paths.len());
+    for c in crate::cmd::joined(parts, dev.batch_bytes()) {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
+        let o = dev.run(
+            &c,
+            &Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel),
+        )?;
+        let sep = format!("{mark}\n").into_bytes();
+        let mut rest: &[u8] = &o.stdout;
+        while let Some(i) = rest.windows(sep.len()).position(|w| w == sep.as_slice()) {
+            let one = &rest[..i];
+            out.push(one.strip_suffix(b"\n").unwrap_or(one).to_vec());
+            rest = &rest[i + sep.len()..];
+        }
+    }
+    if out.len() != paths.len() {
+        return Err(AdbError::Fail(
+            "the paths could not be resolved on the phone".into(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Deletes files and folders (recursively). The caller has asked (gate B).
+/// Each path is checked as given and as the phone resolves it; the
+/// deletes go in as few commands as fit, and before each one the phone's
+/// transport is checked to still be this phone (M6).
+pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
+    let refuse = |p: &[u8]| {
+        AdbError::Refused(format!(
+            "{} is never deleted",
+            buddy_adb::text::show_bytes(p, 200)
+        ))
+    };
+    for p in paths {
+        if !may_delete(p) {
+            return Err(refuse(p));
+        }
+    }
+    dev.still_same()?;
+    for (p, real) in paths.iter().zip(resolve_all(dev, paths, cancel)?) {
+        // (an empty answer: a path that is not there - nothing to resolve)
+        if !real.is_empty() && !may_delete(&real) {
+            return Err(refuse(p));
+        }
+    }
+    let head = Cmd::new("rm").lit("-rf").lit("--");
+    for c in crate::cmd::with_paths(&head, paths, dev.batch_bytes())? {
+        if cancel.is_cancelled() {
+            return Err(AdbError::Cancelled);
+        }
+        dev.still_same()?;
         dev.run_ok(
-            &Cmd::new("rm").lit("-rf").lit("--").path(p)?,
+            &c,
             &Ctl::timeout(Duration::from_secs(3600)).with_cancel(cancel),
         )?;
     }
@@ -241,29 +323,57 @@ pub fn local_name(n: &[u8]) -> (std::ffi::OsString, bool) {
     }
     #[cfg(not(unix))]
     {
-        let s = String::from_utf8_lossy(n);
-        let mut changed = matches!(s, std::borrow::Cow::Owned(_));
-        let mut out: String = s
-            .chars()
-            .map(|c| {
-                if c.is_control() || "<>:\"/\\|?*".contains(c) {
-                    changed = true;
-                    '_'
-                } else {
-                    c
-                }
-            })
-            .collect();
-        while out.ends_with('.') || out.ends_with(' ') {
-            out.pop();
-            changed = true;
-        }
-        if out.is_empty() {
-            out.push('_');
-            changed = true;
-        }
-        (out.into(), changed)
+        let (s, changed) = windows_name(n);
+        (s.into(), changed)
     }
+}
+
+/// A phone name as a Windows file name: characters Windows refuses and
+/// trailing dots and spaces replaced, and the device names (`CON`, `NUL`,
+/// `COM1`, `aux.txt`, ...) given a `_` in front; true when it changed.
+pub fn windows_name(n: &[u8]) -> (String, bool) {
+    let s = String::from_utf8_lossy(n);
+    let mut changed = matches!(s, std::borrow::Cow::Owned(_));
+    let mut out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_control() || "<>:\"/\\|?*".contains(c) {
+                changed = true;
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while out.ends_with('.') || out.ends_with(' ') {
+        out.pop();
+        changed = true;
+    }
+    if out.is_empty() {
+        out.push('_');
+        changed = true;
+    }
+    // the part before the first dot, trailing spaces ignored (as Windows)
+    let stem = out
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem.chars().count() == 4
+        && stem
+            .chars()
+            .nth(3)
+            .is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)));
+    if reserved {
+        out.insert(0, '_');
+        changed = true;
+    }
+    (out, changed)
 }
 
 #[cfg(test)]

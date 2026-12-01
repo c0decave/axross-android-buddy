@@ -208,6 +208,15 @@ adb server and `fastboot`.
   `sha256sum` for "verify".
 - **Atomic upload:** push to `.<name>.buddy-part-<hex>`, then `mv -f -- part final` behind a
   guard that refuses a directory in the target's place.
+- **Commands with many paths** (renames, `mkdir -p`, `rm -rf`, `readlink -f`) are cut by
+  bytes: 12 KiB per command, 3 KiB for an adbd before Android 7 (no `shell_v2`), which takes
+  service names of 4096 bytes at most; a single longer command is refused before it is sent
+  (review 1, H4/L11). Work that spans connections asks the server for the transport's serial
+  before each one (`host-transport-id:N:get-serialno`): after a server restart an id may lead to
+  another phone (M6). A transfer takes at most a million entries; a listing at most 32 MiB.
+- **Local names:** Windows device names (`CON`, `aux.txt`, `COM1`, ...) get a `_`; names that
+  are one name on this computer (mapped, or differing in case on Windows and macOS) get
+  ` (2)`, ` (3)`; folder sync refuses such pairs (L5).
 - Head reads for previews (`RECV`, stopped after N bytes).
 
 ---
@@ -257,7 +266,11 @@ current rotation.
   - APK: package and version from `pm` once installed, otherwise from the file name only (P2).
 - Delete on the phone: a confirmation that names the phone, the count and the total size (gate
   class B, section 8.5). Never `rm -rf /`-like targets: the paths `/`, `/sdcard`, `/data` and
-  `/system` are refused as delete roots.
+  `/system`, every storage root and its aliases (`/storage/self/primary`, `/mnt/sdcard`,
+  `/storage/<sd card>`, `/data/media/0`, ...) are refused as delete roots - checked on the path
+  as given and on the phone's own `readlink -f` of it (L6).
+- A phone listed without a usable serial (`(no serial number)`, a serial with spaces) is shown
+  as such and never opened (L7).
 
 ### 4.3 Apps and system
 

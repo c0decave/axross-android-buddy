@@ -85,6 +85,8 @@ pub struct Phone {
     pub su: bool,
     /// `settings get secure android_id` (each phone made has its own).
     pub android_id: String,
+    /// Symlinks for `readlink -f` (a path, what it leads to).
+    pub links: Vec<(Vec<u8>, Vec<u8>)>,
     /// Install sessions: id -> the APKs written.
     pub sessions: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
     /// The axross companion, installed (revision 3).
@@ -149,6 +151,14 @@ impl Phone {
         ]);
         Phone {
             android_id,
+            links: vec![
+                (b"/sdcard".to_vec(), b"/storage/emulated/0".to_vec()),
+                (
+                    b"/storage/self/primary".to_vec(),
+                    b"/storage/emulated/0".to_vec(),
+                ),
+                (b"/mnt/sdcard".to_vec(), b"/storage/emulated/0".to_vec()),
+            ],
             product: "fake_product".into(),
             model: model.into(),
             device: "fake".into(),

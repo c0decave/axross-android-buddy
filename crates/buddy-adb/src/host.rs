@@ -224,6 +224,32 @@ impl Adb {
         Ok(Features::parse(&b))
     }
 
+    /// The serial the server gives `t`'s transport now. After a server
+    /// restart transport ids start again at 1 and may name another device:
+    /// work that spans several connections asks this before each one
+    /// (buddy review 1, M6).
+    pub fn serial_of(&self, t: &Transport, ctl: &Ctl) -> Result<String> {
+        devices::check_serial(&t.serial)?;
+        let mut c = self.host(&format!("{}:get-serialno", t.host_prefix()), ctl)?;
+        let b = c.read_hex_block(1024, "the serial")?;
+        Ok(String::from_utf8_lossy(&b).trim().to_owned())
+    }
+
+    /// Ok when `t`'s transport is still the device with `t`'s serial.
+    pub fn still_same(&self, t: &Transport, ctl: &Ctl) -> Result<()> {
+        if t.transport_id.is_none() {
+            return Ok(());
+        }
+        match self.serial_of(t, ctl) {
+            Ok(s) if s == t.serial => Ok(()),
+            Ok(_) | Err(AdbError::Fail(_)) => Err(AdbError::Refused(
+                "the phone's connection changed (the adb server restarted, or it was replugged): stopped"
+                    .into(),
+            )),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Reboots `t` into `target`. The device drops the connection as it goes
     /// down: that counts as done.
     pub fn reboot(&self, t: &Transport, target: RebootTarget, ctl: &Ctl) -> Result<()> {

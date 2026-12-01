@@ -222,6 +222,29 @@ pub fn plan(
             _ => {}
         }
     }
+    // two phone names that are one name here (mapped, or differing only
+    // in case where that is one name): refused, never one over the other
+    // (buddy review 1, L5)
+    let mut seen = std::collections::HashMap::new();
+    for i in &plan.items {
+        if let FileItem::Pull { src, dst, .. } = i {
+            let key = dst.to_string_lossy().to_string();
+            let key = if cfg!(any(windows, target_os = "macos")) {
+                key.to_lowercase()
+            } else {
+                key
+            };
+            if let Some(other) = seen.insert(key, src.clone())
+                && other != *src
+            {
+                return Err(AdbError::Refused(format!(
+                    "{} and {} are one name on this computer: rename one on the phone first",
+                    buddy_adb::text::show_bytes(&other, 200),
+                    buddy_adb::text::show_bytes(src, 200)
+                )));
+            }
+        }
+    }
     plan.sample = plan
         .items
         .iter()

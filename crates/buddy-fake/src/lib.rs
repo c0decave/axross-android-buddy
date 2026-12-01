@@ -156,6 +156,27 @@ impl FakeServer {
         self.add(&slot.serial, &slot.state, slot.phone)
     }
 
+    /// The device services opened so far (as requested, in order).
+    pub fn services(&self) -> Vec<String> {
+        self.shared.state.lock().unwrap().log.clone()
+    }
+
+    /// As after an adb server restart that numbered the transports anew:
+    /// the two transports swap their ids (each id now leads to the other
+    /// phone).
+    pub fn swap_ids(&self, a: u64, b: u64) {
+        let mut st = self.shared.state.lock().unwrap();
+        for s in st.slots.iter_mut() {
+            if s.transport_id == a {
+                s.transport_id = b;
+            } else if s.transport_id == b {
+                s.transport_id = a;
+            }
+        }
+        st.generation += 1;
+        self.shared.changed.notify_all();
+    }
+
     pub fn set_state(&self, transport_id: u64, state: &str) {
         let mut st = self.shared.state.lock().unwrap();
         for s in st.slots.iter_mut() {
@@ -296,6 +317,9 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>) -> io::Result<()> {
                 let f = slot.phone.lock().unwrap().features.clone();
                 peer.okay()?;
                 peer.hex_block(f.as_bytes())
+            } else if r.ends_with(":get-serialno") {
+                peer.okay()?;
+                peer.hex_block(slot.serial.as_bytes())
             } else {
                 peer.fail("unknown host service")
             }

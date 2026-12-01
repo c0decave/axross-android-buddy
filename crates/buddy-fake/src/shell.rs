@@ -416,6 +416,29 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
+        "readlink" if args.first().map(|a| a.as_slice()) == Some(b"-f") => {
+            let p = ph.lock().unwrap();
+            let mut out = Vec::new();
+            for t in operands(args) {
+                let mut n = normalize(&t);
+                // (the longest link first, as the kernel walks the path)
+                let mut links: Vec<&(Vec<u8>, Vec<u8>)> = p.links.iter().collect();
+                links.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+                for (from, to) in links {
+                    if n == *from || (n.starts_with(from) && n.get(from.len()) == Some(&b'/')) {
+                        let mut r = to.clone();
+                        r.extend_from_slice(&n[from.len()..]);
+                        n = r;
+                        break;
+                    }
+                }
+                out.extend_from_slice(&n);
+                out.push(b'\n');
+            }
+            drop(p);
+            sink.out(&out)?;
+            Ok(0)
+        }
         "rm" => {
             let mut p = ph.lock().unwrap();
             for t in operands(args) {

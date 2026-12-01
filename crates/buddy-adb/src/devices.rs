@@ -42,6 +42,9 @@ pub enum DeviceState {
     Offline,
     NoPermissions,
     Host,
+    /// Listed, but its serial can't be passed on safely (none, or with
+    /// characters a serial never has): shown, never used.
+    UnusableSerial(String),
     Other(String),
 }
 
@@ -80,6 +83,7 @@ impl DeviceState {
             Self::Offline => "offline",
             Self::NoPermissions => "no USB permission (udev rules?)",
             Self::Host => "host",
+            Self::UnusableSerial(s) => s,
             Self::Other(s) => s,
         }
     }
@@ -161,12 +165,47 @@ pub fn parse_devices_l(text: &[u8]) -> (Vec<DeviceEntry>, usize) {
     (out, bad)
 }
 
+const STATES: &[&str] = &[
+    "device",
+    "recovery",
+    "sideload",
+    "bootloader",
+    "rescue",
+    "unauthorized",
+    "authorizing",
+    "connecting",
+    "offline",
+    "host",
+    "unknown",
+];
+
 fn parse_line(line: &str) -> Option<DeviceEntry> {
-    let mut words = line.split_whitespace().peekable();
-    let serial = words.next()?;
-    if !valid_serial(serial) {
-        return None;
-    }
+    // The serial is everything before the state; it may be adb's
+    // "(no serial number)" or hold spaces: such a phone is listed as
+    // unusable (never hidden, never addressed by that serial).
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let at = (1..tokens.len()).find(|&i| {
+        STATES.contains(&tokens[i])
+            || (tokens[i] == "no" && tokens.get(i + 1) == Some(&"permissions"))
+    })?;
+    let raw_serial = tokens[..at].join(" ");
+    let unusable = if valid_serial(&raw_serial) {
+        None
+    } else if raw_serial == "(no serial number)" {
+        Some("no serial number: the program can't address it safely".to_owned())
+    } else {
+        Some(format!(
+            "unusable serial \"{}\": the program can't address it safely",
+            crate::text::clean_line(&raw_serial, 40)
+        ))
+    };
+    let serial = if unusable.is_some() {
+        crate::text::clean_line(&raw_serial, 40)
+    } else {
+        raw_serial
+    };
+    let serial = serial.as_str();
+    let mut words = tokens[at..].iter().copied().peekable();
     let first = words.next()?;
     let state = if first == "no" && words.peek() == Some(&"permissions") {
         // "no permissions (missing udev rules? ...); see [http://...]": the
@@ -180,6 +219,10 @@ fn parse_line(line: &str) -> Option<DeviceEntry> {
         DeviceState::NoPermissions
     } else {
         DeviceState::parse(first)
+    };
+    let state = match unusable {
+        Some(why) => DeviceState::UnusableSerial(why),
+        None => state,
     };
     let mut e = DeviceEntry {
         serial: serial.to_owned(),
@@ -262,13 +305,35 @@ ZY223     no permissions (missing udev rules? user is in the plugdev group); see
 
     #[test]
     fn hostile_lines_are_dropped() {
-        let text = b"-s evil device\nok\xff device\nfine device model:a\x1bb transport_id:2\n";
+        let text = b"ok\xff device\nfine device model:a\x1bb transport_id:2\n";
         let (list, bad) = parse_devices_l(text);
-        assert_eq!(bad, 2);
+        assert_eq!(bad, 1);
         assert_eq!(list.len(), 1);
         // a field with a control character is left empty, the line kept
         assert_eq!(list[0].model, "");
         assert_eq!(list[0].transport_id, Some(2));
+    }
+
+    /// Review 1, L7: a phone without a serial, or with one adb prints but
+    /// no serial has, is listed as unusable - never hidden, never usable.
+    #[test]
+    fn unusable_serials_are_shown_not_hidden() {
+        let text = b"(no serial number)     device usb:1-4 product:p model:M transport_id:3\n\
+ab?cd  device transport_id:4\n\
+two words  offline transport_id:5\n\
+-s evil device transport_id:6\n";
+        let (list, bad) = parse_devices_l(text);
+        assert_eq!(bad, 0);
+        assert_eq!(list.len(), 4);
+        for e in &list {
+            assert!(!e.state.usable(), "{e:?}");
+            assert!(matches!(e.state, DeviceState::UnusableSerial(_)), "{e:?}");
+        }
+        assert_eq!(list[0].serial, "(no serial number)");
+        assert_eq!(list[0].transport_id, Some(3));
+        assert_eq!(list[0].model, "M");
+        assert!(list[0].state.label().contains("no serial number"));
+        assert_eq!(list[2].serial, "two words");
     }
 
     #[test]

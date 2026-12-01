@@ -264,6 +264,27 @@ fn flapping_devices_and_twins() {
     eprintln!("flap: {} frames, worst {:?}", g.frames, g.worst);
 }
 
+/// Review 1, L7: a phone without a serial is listed (as unusable), never
+/// hidden and never opened.
+#[test]
+fn a_phone_without_a_serial_is_shown_not_used() {
+    let f = FakeServer::start();
+    let id = f.add_phone("(no serial number)", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "listed", |a| a.devices.len() == 1);
+    let e = g.app.devices[0].clone();
+    assert!(
+        matches!(e.state, buddy_adb::devices::DeviceState::UnusableSerial(_)),
+        "{e:?}"
+    );
+    assert_eq!(e.transport_id, Some(id));
+    let key = g.app.sessions.keys().next().cloned().unwrap();
+    g.app.selected = Some(key.clone());
+    g.for_time(Duration::from_millis(500));
+    assert!(g.app.sessions[&key].device.is_none(), "opened");
+    assert!(f.phone(id).lock().unwrap().commands.is_empty());
+}
+
 // --- the live view (P1) ---
 
 use axross_android_buddy::link::LinkState;

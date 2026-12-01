@@ -14,6 +14,11 @@ use crate::host::{Adb, Features};
 pub const MAX_PATH: usize = 1024;
 /// The largest DATA block (adbd's SYNC_DATA_MAX).
 pub const MAX_DATA: usize = 64 * 1024;
+/// The most bytes one listing may take in memory (names and their
+/// entries): 200 000 names of 1 KiB were 215 MB (buddy review 1, L3).
+pub const MAX_LIST_BYTES: usize = 32 * 1024 * 1024;
+/// What one entry costs besides its name.
+const ENTRY_COST: usize = std::mem::size_of::<DirEntry>();
 
 pub const S_IFMT: u32 = 0o170000;
 pub const S_IFDIR: u32 = 0o040000;
@@ -60,6 +65,8 @@ pub struct Sync {
     conn: Conn,
     v2: bool,
     broken: bool,
+    /// The last error came in a whole answer: the stream is still in step.
+    clean_error: bool,
 }
 
 pub fn check_path(path: &[u8]) -> Result<()> {
@@ -82,6 +89,7 @@ impl Sync {
             conn,
             v2: features.stat_v2 && features.ls_v2,
             broken: false,
+            clean_error: false,
         })
     }
 
@@ -110,6 +118,9 @@ impl Sync {
     }
 
     fn guard<T>(&mut self, r: Result<T>) -> Result<T> {
+        if std::mem::take(&mut self.clean_error) {
+            return r;
+        }
         if let Err(e) = &r
             && !matches!(e, AdbError::NotFound(_))
         {
@@ -162,16 +173,29 @@ impl Sync {
 
     fn stat_v2(&mut self, id: &[u8; 4], path: &[u8]) -> Result<Option<FileStat>> {
         self.request(id, path)?;
+        // the id and the first word: a FAIL answer (an adbd that does not
+        // know STA2/LST2, or refuses) carries its length there, then text
         let mut b = [0u8; 4 + STAT2_LEN];
-        self.conn.read_exact(&mut b)?;
+        self.conn.read_exact(&mut b[..8])?;
+        if &b[..4] == b"FAIL" {
+            let len = u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize;
+            return Err(self.fail_text(len));
+        }
         if &b[..4] != id {
             return Err(AdbError::Protocol("not a STA2/LST2 reply".into()));
         }
+        self.conn.read_exact(&mut b[8..])?;
         let (error, st) = parse_stat2(&b[4..]);
-        if error != 0 {
-            return Ok(None);
+        match error {
+            0 => Ok(Some(st)),
+            // no such file, or a path through a file: not there
+            2 | 20 => Ok(None),
+            e => {
+                // the answer was whole: the connection stays usable
+                self.clean_error = true;
+                Err(AdbError::Fail(errno_text(e)))
+            }
         }
-        Ok(Some(st))
     }
 
     /// The entries of a directory (without `.` and `..`), at most `max`.
@@ -189,6 +213,14 @@ impl Sync {
 
     fn list_raw(&mut self, path: &[u8], max: usize) -> Result<Vec<DirEntry>> {
         let mut out = Vec::new();
+        let mut bytes = 0usize;
+        let mut budget = |name: &[u8]| -> Result<()> {
+            bytes += name.len() + ENTRY_COST;
+            if bytes > MAX_LIST_BYTES {
+                return Err(AdbError::TooLarge("the folder's listing"));
+            }
+            Ok(())
+        };
         if self.v2 {
             self.request(b"LIS2", path)?;
             let mut b = [0u8; 4 + STAT2_LEN + 4];
@@ -206,6 +238,7 @@ impl Sync {
                     return Err(AdbError::TooLarge("the folder"));
                 }
                 if error == 0 && name != b"." && name != b".." {
+                    budget(&name)?;
                     out.push(DirEntry { name, stat });
                 }
             }
@@ -230,6 +263,7 @@ impl Sync {
                     return Err(AdbError::TooLarge("the folder"));
                 }
                 if name != b"." && name != b".." {
+                    budget(&name)?;
                     out.push(DirEntry { name, stat });
                 }
             }
@@ -278,6 +312,11 @@ impl Sync {
                     if len > MAX_DATA {
                         return Err(AdbError::Protocol("a DATA block above 64 KiB".into()));
                     }
+                    // (adbd never sends an empty one; a stream of them would
+                    // look like progress forever: buddy review 1, L1)
+                    if len == 0 {
+                        return Err(AdbError::Protocol("an empty DATA block".into()));
+                    }
                     self.conn.read_exact(&mut buf[..len])?;
                     out.write_all(&buf[..len])
                         .map_err(|e| AdbError::Io(format!("writing on this computer: {e}")))?;
@@ -312,6 +351,9 @@ impl Sync {
                 b"DATA" => {
                     if len > MAX_DATA {
                         return Err(AdbError::Protocol("a DATA block above 64 KiB".into()));
+                    }
+                    if len == 0 {
+                        return Err(AdbError::Protocol("an empty DATA block".into()));
                     }
                     self.conn.read_exact(&mut buf[..len])?;
                     let take = len.min(max - out.len());
@@ -410,6 +452,18 @@ impl Sync {
 /// STA2/LST2/DNT2 body: error u32, dev u64, ino u64, mode u32, nlink u32,
 /// uid u32, gid u32, size u64, atime i64, mtime i64, ctime i64.
 pub const STAT2_LEN: usize = 4 + 8 + 8 + 4 + 4 + 4 + 4 + 8 + 8 + 8 + 8;
+
+/// An errno from adbd's STA2/LST2 in words.
+fn errno_text(e: u32) -> String {
+    match e {
+        1 => "operation not permitted".into(),
+        5 => "I/O error".into(),
+        13 => "permission denied".into(),
+        36 => "the name is too long".into(),
+        40 => "too many symbolic links".into(),
+        e => format!("error {e} from the phone"),
+    }
+}
 
 fn parse_stat2(b: &[u8]) -> (u32, FileStat) {
     let u32le = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());

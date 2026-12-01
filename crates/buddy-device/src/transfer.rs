@@ -65,10 +65,12 @@ impl Report {
 
 /// The lanes a transfer uses by default.
 pub const LANES: usize = 4;
-/// Renames done in one shell command.
+/// Part files uploaded before they are put in place (the commands that
+/// do it are cut by bytes: [`Device::batch_bytes`]).
 const RENAME_BATCH: usize = 64;
-/// Folders made in one shell command (by bytes of the command).
-const MKDIR_BYTES: usize = 12 * 1024;
+/// The most files and folders one transfer takes (a hostile or huge tree
+/// is refused before it fills the memory: buddy review 1, L3).
+pub const MAX_ITEMS: usize = 1_000_000;
 /// Times within this are the same (FAT keeps two seconds).
 pub const SAME_TIME: i64 = 2;
 
@@ -105,18 +107,12 @@ enum Msg {
 
 /// Makes folders on the phone, many in one `mkdir -p`.
 pub fn mkdir_many(dev: &Device, dirs: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
-    let mut i = 0;
-    while i < dirs.len() {
+    let head = Cmd::new("mkdir").lit("-p").lit("--");
+    for c in crate::cmd::with_paths(&head, dirs, dev.batch_bytes())? {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
-        let mut c = Cmd::new("mkdir").lit("-p").lit("--");
-        let mut len = 0;
-        while i < dirs.len() && (len == 0 || len + dirs[i].len() < MKDIR_BYTES) {
-            len += dirs[i].len() + 3;
-            c = c.path(&dirs[i])?;
-            i += 1;
-        }
+        dev.still_same()?;
         dev.run_ok(
             &c,
             &Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel),
@@ -230,6 +226,8 @@ fn lane(
     cancel: &Cancel,
 ) -> Result<()> {
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
+    // (each new connection of a transfer: still this phone? M6)
+    dev.still_same()?;
     let mut sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let mut renames: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
     let r = (|| -> Result<()> {
@@ -238,6 +236,7 @@ fn lane(
                 return Err(AdbError::Cancelled);
             }
             if !sync.usable() {
+                dev.still_same()?;
                 sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
             }
             match item {
@@ -334,15 +333,14 @@ fn lane(
         }
         finish_renames(dev, &mut sync, &mut renames, m, cancel, &ctl)
     })();
-    if r.is_err() && !renames.is_empty() {
+    if r.is_err() && !renames.is_empty() && dev.still_same().is_ok() {
         // (part files of this lane are removed again)
-        let c = renames
-            .iter()
-            .try_fold(Cmd::new("rm").lit("-f").lit("--"), |c, (part, _, _)| {
-                c.path(part)
-            });
-        if let Ok(c) = c {
-            let _ = dev.run(&c, &Ctl::timeout(SHORT));
+        let parts: Vec<Vec<u8>> = renames.iter().map(|(p, _, _)| p.clone()).collect();
+        let head = Cmd::new("rm").lit("-f").lit("--");
+        if let Ok(cmds) = crate::cmd::with_paths(&head, &parts, dev.batch_bytes()) {
+            for c in cmds {
+                let _ = dev.run(&c, &Ctl::timeout(SHORT));
+            }
         }
     }
     if sync.usable() {
@@ -363,19 +361,24 @@ fn finish_renames(
     if renames.is_empty() {
         return Ok(());
     }
-    let mut cmd: Option<Cmd> = None;
+    // one `mv` per file, as many per command as fit (counted in bytes:
+    // long names made the old 64-at-once command longer than adb takes)
+    let mut parts = Vec::with_capacity(renames.len());
     for (part, dst, _) in renames.iter() {
-        let one = Cmd::new("mv").lit("-f").lit("--").path(part)?.path(dst)?;
-        cmd = Some(match cmd {
-            None => one,
-            Some(c) => c.then(one),
-        });
+        parts.push(Cmd::new("mv").lit("-f").lit("--").path(part)?.path(dst)?);
     }
-    dev.run(
-        &cmd.unwrap(),
-        &Ctl::timeout(Duration::from_secs(120)).with_cancel(cancel),
-    )?;
+    for c in crate::cmd::joined(parts, dev.batch_bytes()) {
+        if cancel.is_cancelled() {
+            return Err(AdbError::Cancelled);
+        }
+        dev.still_same()?;
+        dev.run(
+            &c,
+            &Ctl::timeout(Duration::from_secs(120)).with_cancel(cancel),
+        )?;
+    }
     if !sync.usable() {
+        dev.still_same()?;
         *sync = Sync::open(&dev.adb, &dev.t, &dev.features, ctl)?;
     }
     for (part, dst, size) in renames.drain(..) {
@@ -434,9 +437,19 @@ pub fn pull_lanes(
                 return Err(AdbError::Cancelled);
             }
             dirs.push(ldir.clone());
+            // names that end up the same here (mapped, or only differing in
+            // case where that is one name) get a number: never two files
+            // into one (buddy review 1, L5)
+            let mut taken = std::collections::HashSet::new();
             for e in s.list(&rdir, MAX_ENTRIES)? {
+                if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
+                    return Err(AdbError::TooLarge(
+                        "the folder tree (over a million entries)",
+                    ));
+                }
                 let (n, renamed) = local_name(&e.name);
-                report.renamed += renamed as u64;
+                let (n, renumbered) = unique_local(&mut taken, n);
+                report.renamed += (renamed || renumbered) as u64;
                 let src = join(&rdir, &e.name);
                 if e.stat.is_dir() {
                     stack.push((src, ldir.join(n)));
@@ -480,6 +493,51 @@ pub fn pull_lanes(
     Ok(report)
 }
 
+/// Whether names differing only in case are one name on this computer.
+pub const CASE_BLIND: bool = cfg!(any(windows, target_os = "macos"));
+
+/// How a local name compares with others in its folder.
+fn fold(n: &std::ffi::OsStr, case_blind: bool) -> String {
+    let s = n.to_string_lossy();
+    if case_blind {
+        s.to_lowercase()
+    } else {
+        s.into_owned()
+    }
+}
+
+fn unique_local(
+    taken: &mut std::collections::HashSet<String>,
+    n: std::ffi::OsString,
+) -> (std::ffi::OsString, bool) {
+    unique_name(taken, n, CASE_BLIND)
+}
+
+/// `n`, or `n (2)`, `n (3)`, ... when the name is taken in this folder
+/// (`taken`: the folder's names so far, as [`fold`] keeps them).
+pub fn unique_name(
+    taken: &mut std::collections::HashSet<String>,
+    n: std::ffi::OsString,
+    case_blind: bool,
+) -> (std::ffi::OsString, bool) {
+    let fold = |n: &std::ffi::OsStr| fold(n, case_blind);
+    if taken.insert(fold(&n)) {
+        return (n, false);
+    }
+    let s = n.to_string_lossy().into_owned();
+    let (stem, ext) = match s.rfind('.') {
+        Some(i) if i > 0 => (&s[..i], &s[i..]),
+        _ => (s.as_str(), ""),
+    };
+    for k in 2.. {
+        let c = std::ffi::OsString::from(format!("{stem} ({k}){ext}"));
+        if taken.insert(fold(&c)) {
+            return (c, true);
+        }
+    }
+    unreachable!()
+}
+
 /// A file or folder from this computer into the phone's folder `remote_dir`.
 pub fn push(
     dev: &Device,
@@ -514,6 +572,11 @@ pub fn push_lanes(
             }
             dirs.push(rdir.clone());
             for e in fs::read_dir(&ldir).map_err(|e| local_err(&ldir, e))? {
+                if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
+                    return Err(AdbError::TooLarge(
+                        "the folder tree (over a million entries)",
+                    ));
+                }
                 let e = e.map_err(|e| local_err(&ldir, e))?;
                 let path = e.path();
                 // (not followed: a link out of the folder is not copied)

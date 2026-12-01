@@ -74,6 +74,30 @@ pub fn text_runs(t: &str) -> Vec<TextRun> {
     out
 }
 
+/// Plain ASCII as the arguments of `input text` calls that type exactly it
+/// (review 7, N7-L1). Android's `input text` turns `%s` into a space and
+/// unescapes nothing else (a backslash would be typed): a space goes as
+/// `%s`, a `%` as it is - and where a typed `%` is followed by a typed `s`
+/// the text is cut between them, so no call holds that `%s`.
+pub fn input_text_args(a: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut prev_pct = false;
+    for c in a.chars() {
+        if c == 's' && prev_pct {
+            out.push(String::new());
+        }
+        let cur = out.last_mut().expect("one");
+        if c == ' ' {
+            cur.push_str("%s");
+        } else {
+            cur.push(c);
+        }
+        prev_pct = c == '%';
+    }
+    out.retain(|x| !x.is_empty());
+    out
+}
+
 /// A file into the media store's Download and shared with `package`.
 // gui-worker: the link's worker and its share job
 fn share_one(
@@ -1108,8 +1132,12 @@ impl Supervisor {
     fn no_control(&self) -> String {
         if !self.info.control {
             "remote control is off in the companion app on the phone".into()
-        } else {
+        } else if !self.info.accessibility {
             "remote control needs the companion's accessibility service on the phone".into()
+        } else {
+            // (both on: the switch could not be read again in time - review
+            // 7, N7-L2: never "the service is off" when it isn't)
+            "the phone's remote-control switch could not be read again just now: not sent".into()
         }
     }
 
@@ -1150,7 +1178,10 @@ impl Supervisor {
         let typing = c.is_typing();
         // (keys and the global actions may go through ADB: the phone's
         // switch is read first)
-        if matches!(c, Cmd2::Key(_) | Cmd2::Global(_) | Cmd2::Paste(_)) {
+        if matches!(
+            c,
+            Cmd2::Key(_) | Cmd2::Keys(..) | Cmd2::Global(_) | Cmd2::Paste(_)
+        ) {
             self.refresh_switches();
         }
         // the user chooses a field or a screen (a tap, a swipe, an app,
@@ -1464,6 +1495,7 @@ impl Supervisor {
             // (no way to check it: the key goes, the run is held - nothing
             // more is typed and Enter waits for a click)
             self.hold_run();
+            self.refresh_switches();
             let sent = if self.keys_allowed() {
                 adb_input(&self.dev, &argv)
             } else {
@@ -1486,6 +1518,9 @@ impl Supervisor {
                 return Err(e.to_string());
             }
         }
+        // (read again right before the key: the check may have taken until
+        // the last read is stale - review 7, N7-L2)
+        self.refresh_switches();
         if !self.keys_allowed() {
             return Err(self.no_control());
         }
@@ -1555,9 +1590,10 @@ impl Supervisor {
         self.type_by_keys(t)
     }
 
-    /// Text as keys (`adb shell input`): plain ASCII as `input text`, a
-    /// line break as Enter, every other character through the phone's
-    /// clipboard and paste (with its switch) - else refused, never mangled.
+    /// Text as keys (`adb shell input`): plain ASCII as `input text` (see
+    /// [`input_text_args`]), a line break as Enter, every other character
+    /// through the phone's clipboard and paste (with its switch) - else the
+    /// whole piece is refused.
     fn type_by_keys(&mut self, t: &str) -> Result<String, String> {
         self.refresh_switches();
         if !self.keys_allowed() {
@@ -1576,10 +1612,9 @@ impl Supervisor {
         for run in runs {
             match run {
                 TextRun::Ascii(a) => {
-                    adb_input(
-                        &self.dev,
-                        &["text", &a.replace('%', "\\%").replace(' ', "%s")],
-                    )?;
+                    for arg in input_text_args(&a) {
+                        adb_input(&self.dev, &["text", &arg])?;
+                    }
                 }
                 TextRun::NewLine => {
                     adb_input(&self.dev, &["keyevent", "66"])?;

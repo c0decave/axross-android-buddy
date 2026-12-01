@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use buddy_adb::{Adb, AdbError, Cancel, Conn, Ctl, Transport};
 use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
 use crate::auth::{Token, nonce};
@@ -707,29 +708,52 @@ fn read_loop(
         wire.heard();
         match f {
             Frame::Json(b) => {
-                // (review 2, N-L8) with no call waiting for an answer, a
-                // frame can only be an event: one above the event cap is
-                // dropped before it is parsed (a hostile 16 MiB array would
-                // otherwise cost half a GiB to parse first)
+                // (review 2, N-L8; review 3, N3-L11) the frame's top level
+                // only, its values left as raw text: what it is - an answer
+                // someone waits for, an event - is known before any value
+                // is built. An event above the cap, an answer nobody waits
+                // for, are let go unparsed: a hostile 16 MiB array costs a
+                // scan, never half a GiB of tree, also while a call waits.
+                // With no call waiting, an oversized frame can only be an
+                // event: dropped without even the scan.
                 if b.len() > MAX_EVENT_JSON && pending.lock().unwrap().is_empty() {
                     dropped_events.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                let Ok(v) = serde_json::from_slice::<Value>(&b) else {
+                let Ok(head) = serde_json::from_slice::<
+                    std::collections::BTreeMap<std::borrow::Cow<'_, str>, &RawValue>,
+                >(&b) else {
                     return Some("a frame that is not JSON".into());
                 };
-                if let Some(id) = v.get("id").and_then(Value::as_u64) {
-                    let r = if v.get("ok") == Some(&Value::Bool(true)) {
-                        Ok(v.get("result").cloned().unwrap_or(Value::Null))
-                    } else {
-                        Err(remote_error(&v))
-                    };
+                let field = |k: &str| head.get(k).map(|r| r.get());
+                let value = |k: &str| {
+                    field(k)
+                        .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                        .unwrap_or(Value::Null)
+                };
+                if let Some(id) = field("id").and_then(|t| t.parse::<u64>().ok()) {
                     // (the first answer to an id wins; one nobody waits for is let go)
-                    if let Some(tx) = pending.lock().unwrap().remove(&id) {
-                        let _ = tx.try_send(r);
+                    let Some(tx) = pending.lock().unwrap().remove(&id) else {
+                        continue;
+                    };
+                    let r = if field("ok") == Some("true") {
+                        Ok(value("result"))
+                    } else {
+                        Err(remote_error(&json!({ "error": value("error") })))
+                    };
+                    let _ = tx.try_send(r);
+                } else if let Some(name) =
+                    field("event").and_then(|t| serde_json::from_str::<String>(t).ok())
+                {
+                    // within the byte budget, or dropped (and counted) - before
+                    // its data is parsed
+                    let size = b.len();
+                    let room = size <= MAX_EVENT_JSON && take_share(event_bytes, size);
+                    if !room {
+                        dropped_events.fetch_add(1, Ordering::Relaxed);
+                        continue;
                     }
-                } else if let Some(name) = v.get("event").and_then(Value::as_str) {
-                    let data = v.get("data").cloned().unwrap_or(Value::Null);
+                    let data = value("data");
                     if name == "session.closing" {
                         let why = data
                             .get("reason")
@@ -738,15 +762,8 @@ fn read_loop(
                             .unwrap_or_else(|| "closing".into());
                         *reason.lock().unwrap() = Some(why);
                     }
-                    // within the byte budget, or dropped (and counted)
-                    let size = b.len();
-                    let room = size <= MAX_EVENT_JSON && take_share(event_bytes, size);
-                    if !room {
-                        dropped_events.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
                     let ev = Event {
-                        name: buddy_adb::text::clean_line(name, 64),
+                        name: buddy_adb::text::clean_line(&name, 64),
                         data,
                         held: Held {
                             size,

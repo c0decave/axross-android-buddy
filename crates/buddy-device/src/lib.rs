@@ -172,14 +172,30 @@ impl Device {
     pub fn still_same(&self, cancel: &buddy_adb::Cancel) -> Result<()> {
         let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
         self.adb.still_same(&self.t, &ctl)?;
-        if let Some(id) = &self.android_id
-            && self.read_android_id_ctl(&ctl)?.as_ref() != Some(id)
-        {
-            return Err(buddy_adb::AdbError::Refused(
-                "the phone's connection now leads to another phone (the adb server restarted): stopped".into(),
-            ));
+        let Some(id) = &self.android_id else {
+            return Ok(());
+        };
+        // (review 3, N3-L10) a read that fails or says nothing (the phone
+        // busy, system_server restarting) is asked once more, and is never
+        // called "another phone": only a different id is
+        let mut read = self.read_android_id_ctl(&ctl);
+        if !matches!(read, Ok(Some(_))) && !cancel.is_cancelled() {
+            read = self.read_android_id_ctl(&Ctl::timeout(SHORT).with_cancel(cancel));
         }
-        Ok(())
+        match read {
+            Ok(Some(now)) if &now == id => Ok(()),
+            Ok(Some(_)) => Err(buddy_adb::AdbError::Refused(
+                "the phone's identity changed - another phone on this connection (the adb server restarted) or another user on it: stopped".into(),
+            )),
+            Ok(None) => Err(buddy_adb::AdbError::Refused(
+                "the phone did not say its identity (android_id) just now: stopped to be safe, try again".into(),
+            )),
+            Err(buddy_adb::AdbError::Cancelled) => Err(buddy_adb::AdbError::Cancelled),
+            Err(e) if e.is_connection() || e == buddy_adb::AdbError::Timeout => Err(e),
+            Err(e) => Err(buddy_adb::AdbError::Refused(format!(
+                "the phone's identity could not be checked ({e}): stopped to be safe, try again"
+            ))),
+        }
     }
 
     /// Runs a command; its output whatever the status.

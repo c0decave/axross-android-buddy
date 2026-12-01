@@ -12,7 +12,7 @@ buddy-device = { path = "../buddy-device" }
 crossbeam-channel = "0.5.17"
 # (already in axross-amp's reviewed tree: HMAC-SHA256, SHA-256, the OS's randomness)
 ring = "0.17.14"
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["raw_value"] }
 
 [dev-dependencies]
 buddy-fake = { path = "../buddy-fake" }

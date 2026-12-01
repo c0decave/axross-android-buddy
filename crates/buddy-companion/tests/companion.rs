@@ -423,3 +423,52 @@ fn an_oversized_frame_without_a_call_is_dropped_unparsed() {
     }
     assert!(s.is_open(), "{}", s.reason());
 }
+
+/// Review 3, N3-L11: an oversized event while a call waits is dropped too
+/// (its data never built into a tree), and the call still gets its answer.
+#[test]
+fn an_oversized_event_while_a_call_waits_is_dropped_and_the_call_answered() {
+    use buddy_companion::session::MAX_EVENT_JSON;
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        send_delay_ms: 1500,
+        ..FakeCompanion::new()
+    };
+    let hub = c.hub.clone();
+    let (_d, _id, _i, _t, s) = connected(&f, c);
+    let s = std::sync::Arc::new(s);
+    let s2 = s.clone();
+    // a call that waits (the send takes 1.5 s)
+    let call = std::thread::spawn(move || {
+        s2.call(
+            "sms.send",
+            serde_json::json!({"recipients": ["+15555215554"], "text": "hi", "client_ref": "r-n3l11-1"}),
+            Duration::from_secs(10),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    // 4 MiB of nested arrays as an event's data: a tree of millions of
+    // values if it were parsed
+    let mut data = "[".repeat(2 * 1024 * 1024);
+    data.push_str(&"]".repeat(2 * 1024 * 1024));
+    let mut body = b"{\"event\":\"messages.changed\",\"data\":".to_vec();
+    body.extend_from_slice(data.as_bytes());
+    body.push(b'}');
+    assert!(body.len() > MAX_EVENT_JSON);
+    let mut frame = ((body.len() + 1) as u32).to_be_bytes().to_vec();
+    frame.push(1); // JSON
+    frame.extend_from_slice(&body);
+    for tx in hub.lock().unwrap().iter() {
+        tx.send(frame.clone()).unwrap();
+    }
+    let t = Instant::now();
+    while s.dropped().0 < 1 {
+        assert!(t.elapsed() < Duration::from_secs(10), "not dropped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let v = call.join().unwrap().unwrap();
+    assert_eq!(v["client_ref"], "r-n3l11-1");
+    assert!(s.is_open(), "{}", s.reason());
+    // (the send's own sms.* events may be there; the big one is not)
+    assert!(s.events().try_iter().all(|e| e.name != "messages.changed"));
+}

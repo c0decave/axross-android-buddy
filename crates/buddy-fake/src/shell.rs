@@ -582,7 +582,15 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             let v = match k.as_str() {
                 "private_dns_mode" => "hostname".to_owned(),
                 "private_dns_specifier" => "dns.example".to_owned(),
-                "android_id" => ph.lock().unwrap().android_id.clone(),
+                "android_id" => {
+                    let mut p = ph.lock().unwrap();
+                    if p.android_id_glitches > 0 {
+                        p.android_id_glitches -= 1;
+                        "null".to_owned()
+                    } else {
+                        p.android_id.clone()
+                    }
+                }
                 _ => "null".to_owned(),
             };
             sink.out(format!("{v}\n").as_bytes())?;

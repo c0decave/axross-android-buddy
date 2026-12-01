@@ -431,6 +431,7 @@ dependencies = [
  "buddy-fastboot",
  "buddy-media",
  "buddy-messages",
+ "buddy-rt",
  "crossbeam-channel",
  "dirs",
  "eframe",
@@ -578,6 +579,14 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "buddy-rt"
+version = "0.0.1"
+dependencies = [
+ "buddy-adb",
+ "crossbeam-channel",
 ]
 
 [[package]]

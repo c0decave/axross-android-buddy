@@ -17,6 +17,7 @@ own = [
     "buddy-fastboot",
     "buddy-media",
     "buddy-messages",
+    "buddy-rt",
 ]
 baseline_dir = "cargo_baseline"
 cache_dir = "../target/supply-chain-cache"

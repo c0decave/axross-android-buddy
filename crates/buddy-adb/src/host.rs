@@ -221,15 +221,21 @@ impl Adb {
     ) -> Result<()> {
         let mut c = self.host("host:track-devices-l", ctl)?;
         // (from here on only the cancel flag and the watchdog end it: the
-        // list may not change for hours)
-        c.set_ctl(Ctl::until_cancelled().with_cancel(&ctl.cancel));
-        let killer = c.try_clone(Ctl::until_cancelled())?;
+        // list may not change for hours). The watchdog cancels a scope of
+        // the caller's own: the connection shuts down with it (S1).
+        let scope = ctl.cancel.child();
+        c.set_ctl(Ctl::until_cancelled().with_cancel(&scope));
         let last: Arc<Mutex<Option<Vec<DeviceEntry>>>> = Arc::new(Mutex::new(None));
         let down: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let dog = {
-            let (me, last, down, cancel) =
-                (self.clone(), last.clone(), down.clone(), ctl.cancel.clone());
+            let (me, last, down, cancel, scope) = (
+                self.clone(),
+                last.clone(),
+                down.clone(),
+                ctl.cancel.clone(),
+                scope.clone(),
+            );
             std::thread::Builder::new()
                 .name("buddy-adb-watchdog".into())
                 .spawn(move || {
@@ -271,7 +277,7 @@ impl Adb {
                         };
                         if let Some(why) = why {
                             *down.lock().unwrap() = Some(why);
-                            killer.shutdown();
+                            scope.cancel();
                             return;
                         }
                     }

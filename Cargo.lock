@@ -530,6 +530,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "buddy-fastboot"
+version = "0.0.1"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "buddy-media"
 version = "0.0.1"
 dependencies = [

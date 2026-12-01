@@ -1,0 +1,20 @@
+[package]
+name = "buddy-fastboot"
+version = "0.0.1"
+description = "Fastboot through the platform's fastboot program: argv only, a process group, a journal; image checks, the typed-serial rules and identity checks before a change"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json = "1.0.154"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+# (the tests' fastboot: a phone in bootloader mode, its state in a JSON
+# file - built with the tests, never shipped)
+[[bin]]
+name = "fake-fastboot"
+path = "src/bin/fake-fastboot.rs"
+test = false

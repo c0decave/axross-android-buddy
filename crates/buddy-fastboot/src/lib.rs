@@ -64,6 +64,10 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The slowest link a flash is planned for: 256 KiB/s (USB full speed
+/// through a hub, with retries).
+pub const SLOW_LINK: u64 = 256 * 1024;
+
 /// A serial as fastboot prints it (the same rule as ADB's), and never one
 /// `fastboot -s` takes for a USB path or a network target (`usb:1-4`,
 /// `tcp:host`, `udp:host`: buddy review 1, L13).
@@ -317,12 +321,21 @@ impl Change {
         })
     }
 
-    /// How long it may take.
+    /// How long it should take at the slowest link we plan for: a flash at
+    /// [`SLOW_LINK`] bytes a second, once per slot it writes (chaos BUG-12:
+    /// was 1 MiB/s, one slot, capped at 2 h). Past it a change is stopped
+    /// only once its output has been quiet for [`run::QUIET_PAST_DEADLINE`]
+    /// - never while it makes progress (see [`run::wait_progress`]).
     pub fn timeout(&self) -> Duration {
         match self {
-            Change::Flash { image, .. } | Change::Boot(image) => {
-                let mib = std::fs::metadata(image).map(|m| m.len() >> 20).unwrap_or(0);
-                Duration::from_secs((120 + mib).min(7200))
+            Change::Flash { image, slot, .. } => {
+                let bytes = std::fs::metadata(image).map(|m| m.len()).unwrap_or(0);
+                let slots = if *slot == Some(Slot::All) { 2 } else { 1 };
+                Duration::from_secs((120 + bytes / SLOW_LINK) * slots)
+            }
+            Change::Boot(image) => {
+                let bytes = std::fs::metadata(image).map(|m| m.len()).unwrap_or(0);
+                Duration::from_secs(120 + bytes / SLOW_LINK)
             }
             Change::Erase(_) | Change::Format(_) => Duration::from_secs(600),
             Change::Flashing(_) => Duration::from_secs(300),

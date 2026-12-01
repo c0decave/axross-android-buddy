@@ -235,7 +235,10 @@ pub fn change(
             let (out, journal) = fb
                 .change(&key.serial, &change, &journal_dir(), &stop)
                 .map_err(|e| e.to_string())?;
-            Ok((buddy_fastboot::run::tail(&out.text), journal))
+            Ok((
+                buddy_fastboot::run::tail(&buddy_fastboot::run::without_marks(&out.text)),
+                journal,
+            ))
         };
         let (result, journal) = match run() {
             Ok((t, j)) => (Ok(t), Some(j)),

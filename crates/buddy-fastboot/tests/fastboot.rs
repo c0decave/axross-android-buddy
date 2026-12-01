@@ -27,9 +27,7 @@ fn fake(name: &str, devices: serde_json::Value, flash_ms: u64) -> Fake {
     // (the variable is per process: each test its own file, set before each run)
     unsafe { std::env::set_var("FAKE_FASTBOOT_STATE", &state) };
     Fake {
-        fb: Fastboot {
-            path: PathBuf::from(env!("CARGO_BIN_EXE_fake-fastboot")),
-        },
+        fb: Fastboot::at(PathBuf::from(env!("CARGO_BIN_EXE_fake-fastboot"))),
         state,
         dir,
     }

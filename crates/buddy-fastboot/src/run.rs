@@ -26,6 +26,20 @@ pub struct Output {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fastboot {
     pub path: PathBuf,
+    /// A change past its deadline is stopped after this much quiet ...
+    pub quiet: Duration,
+    /// ... and any after this much (a hang).
+    pub hang: Duration,
+}
+
+impl Fastboot {
+    pub fn at(path: PathBuf) -> Fastboot {
+        Fastboot {
+            path,
+            quiet: QUIET_PAST_DEADLINE,
+            hang: HANG,
+        }
+    }
 }
 
 fn exe(name: &str) -> String {
@@ -122,6 +136,51 @@ fn capped<R: Read + Send + 'static>(r: R) -> std::thread::JoinHandle<Vec<u8>> {
     })
 }
 
+/// Past its deadline, a change is stopped once its output has been quiet
+/// this long (chaos BUG-12) ...
+pub const QUIET_PAST_DEADLINE: Duration = Duration::from_secs(5 * 60);
+/// ... and before it, only after this long without a line (a real hang:
+/// one sparse chunk of 256 MiB at 256 KiB/s takes 17 minutes).
+pub const HANG: Duration = Duration::from_secs(30 * 60);
+
+/// Waits for `child`, whose output grows `progress`: never stopped while it
+/// makes progress. Stopped (Timeout) when, past `deadline`, nothing came
+/// for `quiet`, or nothing came for `hang` at all; or on `cancel`.
+pub fn wait_progress(
+    child: &mut Child,
+    progress: &Path,
+    deadline: Duration,
+    quiet: Duration,
+    hang: Duration,
+    cancel: &AtomicBool,
+) -> Result<Option<i32>> {
+    let start = Instant::now();
+    let mut size = fs::metadata(progress).map(|m| m.len()).unwrap_or(0);
+    let mut last = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return Ok(s.code()),
+            Ok(None) => {}
+            Err(e) => return Err(Error::Io(e.to_string())),
+        }
+        if cancel.load(Ordering::SeqCst) {
+            stop(child);
+            return Err(Error::Cancelled);
+        }
+        let now = fs::metadata(progress).map(|m| m.len()).unwrap_or(size);
+        if now != size {
+            size = now;
+            last = Instant::now();
+        }
+        let silent = last.elapsed();
+        if silent >= hang || (start.elapsed() >= deadline && silent >= quiet) {
+            stop(child);
+            return Err(Error::Timeout);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Waits for `child` until `timeout` or `cancel`.
 pub(crate) fn wait(
     child: &mut Child,
@@ -153,7 +212,7 @@ impl Fastboot {
         candidates(setting)
             .into_iter()
             .find(|p| p.is_file())
-            .map(|path| Fastboot { path })
+            .map(Fastboot::at)
     }
 
     /// Runs with `args` (already checked), to its end.
@@ -220,16 +279,36 @@ impl Fastboot {
         let (path, token) = journal::create(journal_dir, serial, &args)?;
         let status = self.run_journaled(&args, &path, &token, change.timeout(), cancel);
         let text = journal::read(&path);
-        let status = status?;
+        // (chaos BUG-11) a failure says what may be left on the phone and
+        // where the journal is; the journal's own marks are not shown
+        let failed = |status: Option<i32>, why: &str| {
+            let shown = without_marks(&text);
+            let mut output = String::new();
+            if let Some(w) = partly_done(&shown) {
+                output.push_str(&w);
+                output.push_str(" - ");
+            }
+            output.push_str(why);
+            output.push_str(&tail(&shown));
+            output.push_str(&format!(" (journal: {})", path.display()));
+            Error::Failed { status, output }
+        };
+        let status = match status {
+            Ok(s) => s,
+            Err(Error::Timeout) => {
+                return Err(failed(
+                    None,
+                    "stopped: no progress for a long time past the expected time: ",
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         let out = Output {
             status,
             text: text.clone(),
         };
         if status != Some(0) {
-            return Err(Error::Failed {
-                status,
-                output: tail(&text),
-            });
+            return Err(failed(status, ""));
         }
         Ok((out, path))
     }
@@ -259,7 +338,7 @@ impl Fastboot {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| Error::Io(e.to_string()))?;
-        wait(&mut child, timeout, cancel)
+        wait_progress(&mut child, journal, timeout, self.quiet, self.hang, cancel)
     }
 
     #[cfg(not(unix))]
@@ -282,7 +361,7 @@ impl Fastboot {
             .stderr(Stdio::from(f2))
             .spawn()
             .map_err(|e| Error::Io(e.to_string()))?;
-        let r = wait(&mut child, timeout, cancel);
+        let r = wait_progress(&mut child, journal, timeout, self.quiet, self.hang, cancel);
         if let Ok(rc) = &r {
             let mut f = fs::OpenOptions::new()
                 .append(true)
@@ -292,6 +371,37 @@ impl Fastboot {
         }
         r
     }
+}
+
+/// The journal's text without its own BUDDY-JOURNAL / BUDDY-EXIT lines.
+pub fn without_marks(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.starts_with("BUDDY-JOURNAL ") && !l.starts_with("BUDDY-EXIT "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// What a failed change may have left (chaos BUG-11): a write or erase
+/// begun and not answered OKAY.
+pub fn partly_done(text: &str) -> Option<String> {
+    for l in text.lines().rev() {
+        let begun = |verb: &str| {
+            l.split_once(&format!("{verb} '"))
+                .and_then(|(_, r)| r.split_once('\''))
+                .map(|(p, _)| p.to_owned())
+        };
+        if let Some(p) = begun("Writing").filter(|_| !l.contains("OKAY")) {
+            return Some(format!(
+                "the partition {p} may be partly written: flash it again before restarting the phone"
+            ));
+        }
+        if let Some(p) = begun("Erasing").filter(|_| !l.contains("OKAY")) {
+            return Some(format!(
+                "the partition {p} may be partly erased: erase or flash it again before restarting the phone"
+            ));
+        }
+    }
+    None
 }
 
 /// The end of an output, for an error message.

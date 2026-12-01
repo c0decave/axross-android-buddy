@@ -27,7 +27,7 @@ fn script(d: &Path, body: &str) -> Fastboot {
     let p = d.join("fastboot");
     std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-    Fastboot { path: p }
+    Fastboot::at(p)
 }
 
 fn image(d: &Path, len: u64) -> PathBuf {
@@ -76,7 +76,6 @@ fn an_unplug_mid_flash_is_journaled_with_its_failure() {
 /// user needs before rebooting - is never said, and the error carries no
 /// journal path (only a success names it).
 #[test]
-#[ignore = "BUG-11: a flash that failed mid-write does not say the partition may be half written"]
 fn a_failed_write_says_the_partition_may_be_broken() {
     let d = dir("say");
     let fb = script(
@@ -133,7 +132,6 @@ fn the_deadline_kills_fastboot_in_the_middle() {
 /// deadline then kills fastboot in the middle of the write
 /// ([`the_deadline_kills_fastboot_in_the_middle`]).
 #[test]
-#[ignore = "BUG-12: the flash deadline ignores --slot=all and assumes >= 1 MiB/s; it then kills fastboot mid-write"]
 fn the_flash_deadline_allows_both_slots_and_a_slow_link() {
     let d = dir("deadline");
     let img = image(&d, 4 << 30);
@@ -153,4 +151,66 @@ fn the_flash_deadline_allows_both_slots_and_a_slow_link() {
     assert!(both >= one * 2, "both slots: {both:?}, one: {one:?}");
     // 4 GiB at USB full speed (about 0.8 MiB/s): over 85 minutes
     assert!(one >= Duration::from_secs(85 * 60), "{one:?}");
+}
+
+/// BUG-12, the kill: a change past its deadline that still makes progress
+/// (a line now and then) is never stopped; one that goes quiet is - and
+/// then says the partition may be partly written, with its journal.
+#[test]
+fn a_flash_past_its_deadline_runs_on_while_it_progresses() {
+    let d = dir("progress");
+    let mut fb = script(
+        &d,
+        "echo \"Sending 'boot_a' (1024 KB)   OKAY\" >&2\necho \"Writing 'boot_a'\" >&2\n\
+         for i in 1 2 3 4 5 6 7 8; do sleep 0.3; echo \"  progress $i\" >&2; done\necho \"Writing 'boot_a' OKAY\" >&2",
+    );
+    fb.quiet = Duration::from_millis(1500);
+    fb.hang = Duration::from_secs(60);
+    // (a tiny image: its deadline is 120 s; the run below forces a short one)
+    let jd = d.join("journal");
+    let args: Vec<String> = ["-s", "FB1", "flash", "boot"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (path, token) = journal::create(&jd, "FB1", &args).unwrap();
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "'{}' >>'{}' 2>&1",
+            fb.path.display(),
+            path.display()
+        ))
+        .spawn()
+        .unwrap();
+    let r = buddy_fastboot::run::wait_progress(
+        &mut child,
+        &path,
+        Duration::from_millis(200),
+        fb.quiet,
+        fb.hang,
+        &AtomicBool::new(false),
+    );
+    let _ = token;
+    assert_eq!(r.unwrap(), Some(0), "stopped while it made progress");
+    // quiet past the deadline: stopped, and said
+    let quiet = script(&d, "echo \"Writing 'boot_a'\" >&2\nsleep 30");
+    let mut quiet = quiet;
+    quiet.quiet = Duration::from_millis(800);
+    let t0 = Instant::now();
+    let change = Change::Flash {
+        partition: "boot".into(),
+        image: image(&d, 1 << 20),
+        slot: Some(Slot::A),
+    };
+    // (deadline 120 s: the hang limit makes it short here)
+    quiet.hang = Duration::from_millis(1500);
+    let e = quiet
+        .change("FB1", &change, &jd, &AtomicBool::new(false))
+        .unwrap_err()
+        .to_string();
+    assert!(t0.elapsed() < Duration::from_secs(10), "{:?}", t0.elapsed());
+    assert!(e.contains("may be partly written"), "{e}");
+    assert!(e.contains("journal: "), "{e}");
+    assert!(!e.contains("BUDDY-"), "{e}");
+    let _ = std::fs::remove_dir_all(&d);
 }

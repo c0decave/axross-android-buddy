@@ -5,6 +5,7 @@
 //! builds if a frame reaches a blocking call.
 
 pub mod apps;
+pub mod certs;
 pub mod devices;
 pub mod fastboot;
 pub mod files;
@@ -44,6 +45,7 @@ pub enum Tab {
     Messages,
     Files,
     Network,
+    Certs,
     Apps,
     Logcat,
     Shell,
@@ -51,11 +53,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 8] = [
+    const ALL: [Tab; 9] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Files,
         Tab::Network,
+        Tab::Certs,
         Tab::Apps,
         Tab::Logcat,
         Tab::Shell,
@@ -66,6 +69,7 @@ impl Tab {
             Tab::Screen => "Screen",
             Tab::Messages => "Messages",
             Tab::Network => "Network",
+            Tab::Certs => "Certificates",
             Tab::Files => "Files",
             Tab::Apps => "Apps",
             Tab::Logcat => "Logcat",
@@ -95,6 +99,7 @@ pub struct Session {
     pub screen: screen::ScreenPane,
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
+    pub certs: certs::CertsPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -119,6 +124,7 @@ impl Session {
             screen: screen::ScreenPane::default(),
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
+            certs: certs::CertsPane::default(),
             notice: None,
         }
     }
@@ -149,6 +155,9 @@ pub struct Ask {
     pub body: String,
     pub confirm: String,
     pub action: AskAction,
+    /// Gate A: the phone's serial must be typed.
+    pub typed_needed: bool,
+    pub typed: String,
 }
 
 pub enum AskAction {
@@ -156,6 +165,8 @@ pub enum AskAction {
     Uninstall(String),
     ClearData(String),
     Reboot(RebootTarget),
+    /// Gate A: a CA into the system store until the next restart (root).
+    SystemCa(Vec<u8>),
 }
 
 pub struct App {
@@ -324,7 +335,7 @@ impl App {
                     match pane {
                         Pane::Files => s.files.refresh_both(&self.jobs, &key, s.device.as_ref()),
                         Pane::Apps => s.apps.after_action(&self.jobs, &key, s.device.as_ref()),
-                        Pane::Info | Pane::Screen => {}
+                        Pane::Info | Pane::Screen | Pane::Certs => {}
                     }
                 }
             }
@@ -374,6 +385,11 @@ impl App {
                 }
             }
             Event::Fastboot(ev) => self.fastboot_event(ev),
+            Event::Certs { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.certs.event(ev);
+                }
+            }
             Event::Network { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.network.loaded(result);
@@ -719,6 +735,7 @@ impl App {
             Tab::Screen => s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
+            Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Files => s.files.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Apps => s
                 .apps
@@ -732,6 +749,7 @@ impl App {
         if let Some((title, body, confirm, action)) = ask
             && identity.is_some()
         {
+            let typed_needed = matches!(action, AskAction::SystemCa(_));
             self.ask = Some(Ask {
                 key: key.clone(),
                 generation: s.generation,
@@ -739,13 +757,15 @@ impl App {
                 body,
                 confirm,
                 action,
+                typed_needed,
+                typed: String::new(),
             });
         }
     }
 
     /// The gate-B question: names the phone and the thing, Cancel first.
     fn ask_dialog(&mut self, ctx: &egui::Context) {
-        let Some(ask) = &self.ask else { return };
+        let Some(ask) = &mut self.ask else { return };
         let Some(s) = self.sessions.get(&ask.key) else {
             self.ask = None;
             return;
@@ -766,18 +786,36 @@ impl App {
             ui.label(format!("Phone: {phone}"));
             ui.add_space(4.0);
             ui.label(&ask.body);
+            if ask.typed_needed {
+                ui.add_space(6.0);
+                ui.label("Type the phone's serial to go ahead:");
+                let r =
+                    ui.add(egui::TextEdit::singleline(&mut ask.typed).hint_text(&s.entry.serial));
+                if ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+            }
             ui.add_space(8.0);
+            let typed_ok = !ask.typed_needed || ask.typed == s.entry.serial;
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
                 // (Cancel has the focus: Enter never confirms by accident)
-                if !ui.memory(|m| m.has_focus(cancel.id)) && ui.memory(|m| m.focused().is_none()) {
+                if !ask.typed_needed
+                    && !ui.memory(|m| m.has_focus(cancel.id))
+                    && ui.memory(|m| m.focused().is_none())
+                {
                     cancel.request_focus();
                 }
                 if cancel.clicked() {
                     answer = Some(false);
                 }
                 if ui
-                    .button(RichText::new(&ask.confirm).color(Color32::from_rgb(0xd0, 0x50, 0x40)))
+                    .add_enabled(
+                        typed_ok,
+                        egui::Button::new(
+                            RichText::new(&ask.confirm).color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+                        ),
+                    )
                     .clicked()
                 {
                     answer = Some(true);
@@ -794,6 +832,13 @@ impl App {
             }
             Some(false) => self.ask = None,
             None => {}
+        }
+    }
+
+    /// The open question answered yes (as its button; for the tests).
+    pub fn ask_yes(&mut self) {
+        if let Some(ask) = self.ask.take() {
+            self.run_ask(ask);
         }
     }
 
@@ -823,6 +868,16 @@ impl App {
                 (Pane::Apps, ops::Change::ClearData { package, identity })
             }
             AskAction::Reboot(target) => (Pane::Info, ops::Change::Reboot { target }),
+            AskAction::SystemCa(der) => {
+                if ask.typed_needed && ask.typed != s.entry.serial {
+                    s.notice = Some((
+                        "The serial typed is not this phone's: nothing was done.".into(),
+                        true,
+                    ));
+                    return;
+                }
+                (Pane::Certs, ops::Change::SystemCa { der, identity })
+            }
         };
         s.notice = Some(("Working…".into(), false));
         ops::change(&self.jobs, ask.key, dev, pane, change);

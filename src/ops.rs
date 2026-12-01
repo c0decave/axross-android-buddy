@@ -195,6 +195,11 @@ pub enum Change {
         target: RebootTarget,
     },
     MkdirLocal(PathBuf),
+    /// Gate A: checked against the identity first.
+    SystemCa {
+        der: Vec<u8>,
+        identity: Identity,
+    },
     Permission {
         package: String,
         permission: String,
@@ -245,6 +250,18 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                 dev.adb
                     .reboot(&dev.t, target, &Ctl::timeout(Duration::from_secs(10)))
                     .map(|_| "the phone restarts".to_owned()),
+            ),
+            Change::SystemCa { der, identity } => (
+                "System CA".to_owned(),
+                identity::verify(&dev, &identity).and_then(|_| {
+                    let c = buddy_cert::parse(&der).map_err(buddy_adb::AdbError::Refused)?;
+                    buddy_cert::android::system_overlay(&dev, &der, &c).map(|_| {
+                        format!(
+                            "{} is in the system store until the next restart",
+                            c.title()
+                        )
+                    })
+                }),
             ),
             Change::Permission {
                 package,
@@ -791,5 +808,71 @@ pub fn network(jobs: &Jobs, key: DeviceKey, dev: Device, with_names: bool) {
                     .flatten(),
             });
         jobs.send(Event::Network { key, result }, None);
+    });
+}
+
+// --- P6: certificates ---
+
+#[derive(Debug)]
+pub enum CertsEvent {
+    System(Result<(String, Vec<buddy_cert::android::Entry>), String>),
+    User(Result<Vec<buddy_cert::android::Entry>, String>),
+    File(Result<(Vec<u8>, buddy_cert::Cert), String>),
+}
+
+fn certs_send(jobs: &Jobs, key: DeviceKey, ev: CertsEvent) {
+    jobs.send(Event::Certs { key, ev }, None);
+}
+
+pub fn certs_system(jobs: &Jobs, key: DeviceKey, dev: Device) {
+    jobs.spawn("certs", move |jobs| {
+        let r = buddy_cert::android::system(&dev, &Cancel::new()).map_err(s);
+        certs_send(jobs, key, CertsEvent::System(r));
+    });
+}
+
+/// The user store (asks su: it may ask on the phone).
+pub fn certs_user(jobs: &Jobs, key: DeviceKey, dev: Device) {
+    jobs.spawn("certs-user", move |jobs| {
+        let r = buddy_cert::android::user(&dev).map_err(s);
+        certs_send(jobs, key, CertsEvent::User(r));
+    });
+}
+
+/// A certificate file of this computer, read and parsed here.
+pub fn cert_file(jobs: &Jobs, key: DeviceKey, path: PathBuf) {
+    jobs.spawn("cert-file", move |jobs| {
+        let r = (|| {
+            let meta = fs::metadata(&path).map_err(s)?;
+            if meta.len() > 1 << 20 {
+                return Err("not a certificate file (too large)".to_owned());
+            }
+            let data = fs::read(&path).map_err(s)?;
+            let der = buddy_cert::pem::certificates(&data)
+                .into_iter()
+                .next()
+                .ok_or("no certificate in the file")?;
+            let c = buddy_cert::parse(&der)?;
+            Ok((der, c))
+        })();
+        certs_send(jobs, key, CertsEvent::File(r));
+    });
+}
+
+pub fn cert_offer_install(jobs: &Jobs, key: DeviceKey, dev: Device, der: Vec<u8>, name: String) {
+    jobs.spawn("cert-install", move |jobs| {
+        let r = buddy_cert::android::offer_user_install(&dev, &der, &name)
+            .map(|p| format!("copied to {p}; Settings is open on the phone: Encryption & credentials → Install a certificate → CA certificate → pick the file"))
+            .map_err(s);
+        done(jobs, key, Pane::Certs, "Add a user CA".into(), r);
+    });
+}
+
+pub fn cert_open_trusted(jobs: &Jobs, key: DeviceKey, dev: Device) {
+    jobs.spawn("cert-remove", move |jobs| {
+        let r = buddy_cert::android::open_trusted_credentials(&dev)
+            .map(|_| "Settings → Trusted credentials is open on the phone: the User tab, the certificate, Remove".to_owned())
+            .map_err(s);
+        done(jobs, key, Pane::Certs, "Remove a user CA".into(), r);
     });
 }

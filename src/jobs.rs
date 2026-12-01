@@ -114,6 +114,10 @@ pub enum Event {
         result: Result<buddy_device::foldersync::SyncPlan, String>,
     },
     Fastboot(crate::fb::FbEvent),
+    Certs {
+        key: DeviceKey,
+        ev: crate::ops::CertsEvent,
+    },
     Network {
         key: DeviceKey,
         result: Result<crate::ops::NetworkRead, String>,
@@ -145,6 +149,7 @@ pub enum Pane {
     Apps,
     Info,
     Screen,
+    Certs,
 }
 
 /// Starts work and carries its results back.

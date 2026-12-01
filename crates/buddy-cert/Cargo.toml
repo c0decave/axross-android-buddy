@@ -1,0 +1,15 @@
+[package]
+name = "buddy-cert"
+version = "0.0.1"
+description = "CA certificates for display: a minimal, bounded DER/X.509 reader (subject, issuer, validity, SHA-256, key), PEM, Android's subject-hash names; the phone's stores read over ADB"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+buddy-adb = { path = "../buddy-adb" }
+buddy-device = { path = "../buddy-device" }
+ring = "0.17.14"
+
+[dev-dependencies]
+buddy-fake = { path = "../buddy-fake" }

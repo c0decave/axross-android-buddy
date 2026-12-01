@@ -418,6 +418,7 @@ name = "axross-android-buddy"
 version = "0.0.1"
 dependencies = [
  "buddy-adb",
+ "buddy-cert",
  "buddy-companion",
  "buddy-device",
  "buddy-fake",
@@ -498,6 +499,16 @@ name = "buddy-adb"
 version = "0.0.1"
 dependencies = [
  "buddy-fake",
+]
+
+[[package]]
+name = "buddy-cert"
+version = "0.0.1"
+dependencies = [
+ "buddy-adb",
+ "buddy-device",
+ "buddy-fake",
+ "ring",
 ]
 
 [[package]]

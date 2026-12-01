@@ -9,7 +9,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-fake"]
+members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake"]
 
 [workspace.package]
 edition = "2024"
@@ -17,6 +17,7 @@ license = "Apache-2.0"
 
 [dependencies]
 buddy-adb = { path = "crates/buddy-adb" }
+buddy-cert = { path = "crates/buddy-cert" }
 buddy-companion = { path = "crates/buddy-companion" }
 buddy-device = { path = "crates/buddy-device" }
 buddy-fastboot = { path = "crates/buddy-fastboot" }

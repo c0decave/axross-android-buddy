@@ -946,3 +946,108 @@ fn the_network_tab_maps_sockets_to_apps() {
     // read again while shown
     g.for_time(Duration::from_millis(2500));
 }
+
+// --- P6: certificates ---
+
+#[test]
+fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
+    let fixture = |n: &str| {
+        std::fs::read(format!(
+            "{}/crates/buddy-cert/tests/fixtures/{n}",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let f = FakeServer::start();
+    let mut p = Phone {
+        su: true,
+        ..Phone::default()
+    };
+    p.files.insert(
+        b"/system/etc/security/cacerts".to_vec(),
+        buddy_fake::Node::dir(),
+    );
+    p.files.insert(
+        b"/system/etc/security/cacerts/6187b673.0".to_vec(),
+        buddy_fake::Node::file(&fixture("isrg.pem")),
+    );
+    let id = f.add_phone("CERT1", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&key).unwrap().tab = Tab::Certs;
+    g.until(Duration::from_secs(10), "the system store", |a| {
+        a.sessions[&key].certs.system.len() == 1
+    });
+    assert_eq!(
+        g.app.sessions[&key].certs.system[0]
+            .cert
+            .as_ref()
+            .unwrap()
+            .title(),
+        "ISRG Root X1"
+    );
+    // a CA file of this computer
+    let dir = std::env::temp_dir().join(format!("buddy-certgui-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pemfile = dir.join("ca.pem");
+    std::fs::write(&pemfile, fixture("utc.pem")).unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        axross_android_buddy::ops::cert_file(&g.app.jobs, key.clone(), pemfile.clone());
+        axross_android_buddy::ops::certs_user(&g.app.jobs, key.clone(), dev);
+    }
+    g.until(Duration::from_secs(10), "the file and root", |a| {
+        let c = &a.sessions[&key].certs;
+        matches!(c.file, Some(Ok(_))) && c.has_root()
+    });
+    // the system store: asked with the serial typed; a wrong one does nothing
+    let der = fixture("utc.der");
+    let generation = g.app.sessions[&key].generation;
+    let ask = |typed: &str| axross_android_buddy::ui::Ask {
+        key: key.clone(),
+        generation,
+        title: "t".into(),
+        body: "b".into(),
+        confirm: "c".into(),
+        action: axross_android_buddy::ui::AskAction::SystemCa(der.clone()),
+        typed_needed: true,
+        typed: typed.into(),
+    };
+    g.app.ask = Some(ask("CERT2"));
+    g.app.ask_yes();
+    let n = g.app.sessions[&key].notice.clone().unwrap();
+    assert!(n.1 && n.0.contains("not this phone's"), "{n:?}");
+    assert!(
+        !f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c.starts_with("su -c sh "))
+    );
+    g.app.ask = Some(ask("CERT1"));
+    g.app.ask_yes();
+    // (the fake's su does not run the script: the change is refused after it ran)
+    g.until(Duration::from_secs(10), "the overlay tried", |a| {
+        a.sessions[&key]
+            .notice
+            .as_ref()
+            .is_some_and(|(t, err)| *err && t.contains("not changed"))
+    });
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c.starts_with("su -c sh /data/local/tmp/buddy-ca-"))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

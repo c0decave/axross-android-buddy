@@ -146,6 +146,9 @@ pub const TEXT_PAIRS: &[(&str, &str)] = &[
     ("danger", "bg"),
     ("danger", "window"),
     ("danger", "widget"),
+    // (a gate's button hovered and pressed: review 3, N3-L5)
+    ("danger", "widget_hover"),
+    ("danger", "widget_active"),
     ("danger_text", "danger_bg"),
     ("warn", "bg"),
     ("warn", "window"),
@@ -176,6 +179,10 @@ pub const TEXT_PAIRS: &[(&str, &str)] = &[
     ("log_error", "bg"),
 ];
 
+/// The program's colour type: written as a type elsewhere, never made
+/// there (tests/theme_tokens.rs).
+pub type Colour = Color32;
+
 /// The tint a picture is drawn with: as it is.
 pub const IMAGE_TINT: Color32 = Color32::WHITE;
 
@@ -205,10 +212,10 @@ pub fn dark() -> Palette {
     palette!("dark", "Dark", true, {
         bg: 0x1b1d21, window: 0x202328, extreme: 0x121417, faint: 0x24272c, code: 0x2a2e34,
         text: 0xe6e8eb, text_weak: 0xaab0b8, text_strong: 0xffffff,
-        widget: 0x2c3036, widget_hover: 0x383d45, widget_active: 0x454b55, widget_stroke: 0x4a505a,
+        widget: 0x2c3036, widget_hover: 0x343940, widget_active: 0x3b4048, widget_stroke: 0x4a505a,
         accent: 0x2b5a8a, accent_text: 0xffffff, hyperlink: 0x7ab8ff,
         ok: 0x6fd08f, warn: 0xf0b44c, error: 0xff8070, info: 0x7ab8ff, muted: 0x9aa0a8,
-        danger: 0xff6e60, danger_bg: 0x5a1a16, danger_text: 0xffe2de,
+        danger: 0xff9285, danger_bg: 0x5a1a16, danger_text: 0xffe2de,
         view_frame: 0x4a505a, overlay_bg: 0x101214, overlay_text: 0xffd166,
         bubble_in: 0x2a2e34, bubble_out: 0x1f3d5c, bubble_text: 0xeef0f2,
         row_dir: 0x8cc4ff, row_file: 0xe6e8eb, row_stripe: 0x22252a,
@@ -223,10 +230,10 @@ pub fn light() -> Palette {
     palette!("light", "Light", false, {
         bg: 0xf4f5f7, window: 0xfbfbfc, extreme: 0xffffff, faint: 0xeceef1, code: 0xe8eaee,
         text: 0x1d2024, text_weak: 0x545a63, text_strong: 0x000000,
-        widget: 0xe2e5e9, widget_hover: 0xd4d8de, widget_active: 0xc3c8cf, widget_stroke: 0xb3b9c1,
+        widget: 0xe2e5e9, widget_hover: 0xd4d8de, widget_active: 0xcdd1d7, widget_stroke: 0xb3b9c1,
         accent: 0x1d5fa8, accent_text: 0xffffff, hyperlink: 0x0b57b0,
         ok: 0x1c7a3c, warn: 0x8a5a00, error: 0xb3261e, info: 0x0b57b0, muted: 0x5f656e,
-        danger: 0xb3261e, danger_bg: 0xfbe0dd, danger_text: 0x7a120c,
+        danger: 0x9c0f12, danger_bg: 0xfbe0dd, danger_text: 0x7a120c,
         view_frame: 0xb3b9c1, overlay_bg: 0x1d2024, overlay_text: 0xffd166,
         bubble_in: 0xe2e5e9, bubble_out: 0xd6e6fa, bubble_text: 0x1d2024,
         row_dir: 0x0b57b0, row_file: 0x1d2024, row_stripe: 0xeceef1,
@@ -242,10 +249,10 @@ pub fn high_contrast() -> Palette {
     palette!("high-contrast", "High contrast", true, {
         bg: 0x000000, window: 0x000000, extreme: 0x000000, faint: 0x141414, code: 0x141414,
         text: 0xffffff, text_weak: 0xe0e0e0, text_strong: 0xffffff,
-        widget: 0x1a1a1a, widget_hover: 0x2a2a2a, widget_active: 0x3a3a3a, widget_stroke: 0xffffff,
+        widget: 0x1a1a1a, widget_hover: 0x202020, widget_active: 0x262626, widget_stroke: 0xffffff,
         accent: 0xffff00, accent_text: 0x000000, hyperlink: 0x8fd3ff,
         ok: 0x7dff9a, warn: 0xffd000, error: 0xff9a8f, info: 0x8fd3ff, muted: 0xd0d0d0,
-        danger: 0xff8a80, danger_bg: 0x5c0000, danger_text: 0xffffff,
+        danger: 0xffa49c, danger_bg: 0x5c0000, danger_text: 0xffffff,
         view_frame: 0xffffff, overlay_bg: 0x000000, overlay_text: 0xffff00,
         bubble_in: 0x1a1a1a, bubble_out: 0x002a4d, bubble_text: 0xffffff,
         row_dir: 0x8fd3ff, row_file: 0xffffff, row_stripe: 0x141414,
@@ -261,10 +268,10 @@ pub fn neon_dusk() -> Palette {
     palette!("neon-dusk", "Neon Dusk", true, {
         bg: 0x1a1030, window: 0x21143a, extreme: 0x120a22, faint: 0x241640, code: 0x2a1a4a,
         text: 0xf3e9ff, text_weak: 0xc4b2e0, text_strong: 0xffffff,
-        widget: 0x2e1d52, widget_hover: 0x3d2668, widget_active: 0x4e317f, widget_stroke: 0x6a43a8,
+        widget: 0x2e1d52, widget_hover: 0x3d2668, widget_active: 0x43296e, widget_stroke: 0x6a43a8,
         accent: 0xc2349b, accent_text: 0xffffff, hyperlink: 0x5ee7ff,
         ok: 0x5df2b0, warn: 0xffb347, error: 0xff7a85, info: 0x5ee7ff, muted: 0xad9ccc,
-        danger: 0xff6b6b, danger_bg: 0x5a1030, danger_text: 0xffe3ea,
+        danger: 0xff8080, danger_bg: 0x5e1018, danger_text: 0xffe3ea,
         view_frame: 0xff7eb6, overlay_bg: 0x0e0819, overlay_text: 0xffb347,
         bubble_in: 0x2e1d52, bubble_out: 0x4a1f5e, bubble_text: 0xf8f0ff,
         row_dir: 0xffb347, row_file: 0xf3e9ff, row_stripe: 0x21143a,
@@ -280,10 +287,10 @@ pub fn slate() -> Palette {
     palette!("slate", "Slate", true, {
         bg: 0x263038, window: 0x2b3640, extreme: 0x1c242b, faint: 0x2d3943, code: 0x314049,
         text: 0xe4eaef, text_weak: 0xa9b6c1, text_strong: 0xffffff,
-        widget: 0x34424d, widget_hover: 0x3f4f5c, widget_active: 0x4b5d6b, widget_stroke: 0x566a79,
+        widget: 0x34424d, widget_hover: 0x394753, widget_active: 0x3f4e5a, widget_stroke: 0x566a79,
         accent: 0x3d6f99, accent_text: 0xffffff, hyperlink: 0x8ec5f0,
         ok: 0x7fd1a2, warn: 0xe9bd6c, error: 0xff9488, info: 0x8ec5f0, muted: 0xa2afba,
-        danger: 0xff8a7d, danger_bg: 0x5c2420, danger_text: 0xffe4e0,
+        danger: 0xffa99d, danger_bg: 0x5c2420, danger_text: 0xffe4e0,
         view_frame: 0x566a79, overlay_bg: 0x151b20, overlay_text: 0xe9bd6c,
         bubble_in: 0x34424d, bubble_out: 0x2f5270, bubble_text: 0xf0f4f7,
         row_dir: 0x8ec5f0, row_file: 0xe4eaef, row_stripe: 0x2b3640,
@@ -302,7 +309,7 @@ pub fn paper() -> Palette {
         widget: 0xe8dfcd, widget_hover: 0xddd2bc, widget_active: 0xd0c3a9, widget_stroke: 0xb9aa8c,
         accent: 0x2f6b5e, accent_text: 0xffffff, hyperlink: 0x1f5e8c,
         ok: 0x2f6b2f, warn: 0x7a5000, error: 0xa8231b, info: 0x1f5e8c, muted: 0x665c4f,
-        danger: 0xa8231b, danger_bg: 0xf6dcd5, danger_text: 0x6e140e,
+        danger: 0x8f1410, danger_bg: 0xf6dcd5, danger_text: 0x6e140e,
         view_frame: 0xb9aa8c, overlay_bg: 0x2b2620, overlay_text: 0xffd98a,
         bubble_in: 0xe8dfcd, bubble_out: 0xdbe8e2, bubble_text: 0x2b2620,
         row_dir: 0x1f5e8c, row_file: 0x2b2620, row_stripe: 0xefe8da,
@@ -600,8 +607,42 @@ pub fn custom_path() -> std::path::PathBuf {
 pub const MAX_CUSTOM: usize = 32;
 pub const MAX_FILE: usize = 256 * 1024;
 
-/// `#rrggbb`.
-pub fn parse_hex(s: &str) -> Option<Color32> {
+/// A format character that changes how text shows without showing itself
+/// (bidi overrides and isolates, zero widths): never in a theme's name
+/// (review 3, N3-L4).
+fn invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061c}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
+}
+
+/// A colour that reads as red (hue 345..25°, saturated).
+fn red(c: Color32) -> bool {
+    let (h, s) = hue_saturation(c);
+    !(25.0..345.0).contains(&h) && s >= 0.3
+}
+
+/// The danger colour unmistakable and readable on the surfaces it is drawn
+/// on (3:1 at least), and the gate banner red with its text readable
+/// (4.5:1) - what a custom theme must keep (review 3, N3-L4).
+pub fn gates_ok(p: &Palette) -> bool {
+    danger_ok(p)
+        && [p.bg, p.window, p.widget]
+            .iter()
+            .all(|s| contrast(p.danger, *s) >= 3.0)
+        && red(p.danger_bg)
+        && contrast(p.danger_text, p.danger_bg) >= 4.5
+}
+
+/// `#rrggbb` (the custom themes' colours: only this module makes colours).
+pub(crate) fn parse_hex(s: &str) -> Option<Color32> {
     let h = s.strip_prefix('#')?;
     if h.len() != 6 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -698,7 +739,7 @@ pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
             Some(n)
                 if !n.trim().is_empty()
                     && n.chars().count() <= 40
-                    && !n.chars().any(char::is_control) =>
+                    && !n.chars().any(|c| c.is_control() || invisible(c)) =>
             {
                 n.trim().to_owned()
             }
@@ -753,9 +794,12 @@ pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
             ));
             continue;
         }
-        if !danger_ok(&p) || contrast(p.danger, p.bg) < 3.0 || contrast(p.danger, p.widget) < 3.0 {
+        // the danger colour and the gate banner: a clear red that reads, or
+        // the base's - checked again after it is put back; still not, the
+        // theme is left out (review 3, N3-L4)
+        if !gates_ok(&p) {
             notes.push(format!(
-                "theme \"{shown}\": the danger colour must be a clear red that reads on the background: the base's is used"
+                "theme \"{shown}\": the danger colour and the gate banner must be a clear red that reads on the background: the base's are used"
             ));
             p.danger = base.danger;
             p.danger_bg = base.danger_bg;
@@ -764,6 +808,19 @@ pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
                 p.accent = base.accent;
                 p.accent_text = base.accent_text;
             }
+            if !gates_ok(&p) {
+                notes.push(format!(
+                    "theme \"{shown}\": the danger colour can't be made to read on its background: left out"
+                ));
+                continue;
+            }
+        }
+        if contrast(p.alert_text, p.alert_bg) < 4.5 {
+            notes.push(format!(
+                "theme \"{shown}\": the alert bar's text must read on it (4.5:1): the base's is used"
+            ));
+            p.alert_bg = base.alert_bg;
+            p.alert_text = base.alert_text;
         }
         let weak = weak_pairs(&p, 4.5);
         if !weak.is_empty() {
@@ -786,29 +843,19 @@ pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
 // gui-worker: main() before the window, and the "Reload" worker
 pub fn load_custom() -> (Vec<Palette>, Vec<String>) {
     let p = custom_path();
-    match std::fs::metadata(&p) {
-        Err(_) => (Vec::new(), Vec::new()),
-        Ok(m) if m.len() as usize > MAX_FILE => (
-            Vec::new(),
-            vec![format!(
-                "{} is larger than {} KiB: not read",
-                p.display(),
-                MAX_FILE / 1024
-            )],
-        ),
-        Ok(_) => match std::fs::read(&p) {
-            Ok(b) => match String::from_utf8(b) {
-                Ok(t) => parse_custom(&t),
-                Err(_) => (
-                    Vec::new(),
-                    vec!["themes.toml is not UTF-8: not read".into()],
-                ),
-            },
-            Err(e) => (
+    match crate::settings::read_regular(&p, MAX_FILE) {
+        Ok(None) => (Vec::new(), Vec::new()),
+        Ok(Some(b)) => match String::from_utf8(b) {
+            Ok(t) => parse_custom(&t),
+            Err(_) => (
                 Vec::new(),
-                vec![format!("themes.toml could not be read: {e}")],
+                vec!["themes.toml is not UTF-8: not read".into()],
             ),
         },
+        Err(e) => (
+            Vec::new(),
+            vec![format!("{} could not be read: {e}", p.display())],
+        ),
     }
 }
 

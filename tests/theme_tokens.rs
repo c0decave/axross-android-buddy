@@ -1,36 +1,34 @@
 //! Colours are theme tokens (src/theme.rs): a colour written anywhere else
 //! in the program fails here. Add a token to `Palette` instead.
+//!
+//! The scan reads the code as tokens - comments and string and character
+//! literals left out first (review 3, N3-L3: a textual scan missed an
+//! alias, `Rgba::RED`, `Visuals::light()`, `Hsva::from_srgb`, the theme's
+//! own hex parser, and a colour after a "https://" in a string). Outside
+//! the theme module these names are not written at all: egui's colour
+//! types (`Color32`, `Rgba`, `Hsva`, `HsvaGamma`, the `ecolor` crate),
+//! egui's stock `Visuals::…`, the hex parsers and macros; the program's
+//! own colour type is `theme::Colour`, as a type only (never `Colour::…`
+//! or renamed with `as`).
 
 use std::path::Path;
 
-/// What writes a colour: egui's constructors and constants, and the
-/// colour types' own.
-const PATTERNS: &[&str] = &[
-    "Color32::from_",
-    "Color32::WHITE",
-    "Color32::BLACK",
-    "Color32::GRAY",
-    "Color32::LIGHT",
-    "Color32::DARK",
-    "Color32::RED",
-    "Color32::GREEN",
-    "Color32::BLUE",
-    "Color32::YELLOW",
-    "Color32::GOLD",
-    "Color32::BROWN",
-    "Color32::KHAKI",
-    "Color32::ORANGE",
-    "Color32::MAGENTA",
-    "Color32::PURPLE",
-    "Color32::TRANSPARENT",
-    "Color32::PLACEHOLDER",
-    "Color32::DEBUG",
-    "Color32([",
-    "Rgba::from_",
-    "Hsva::new",
+/// Names that are never written outside the theme module.
+const FORBIDDEN: &[&str] = &[
+    "Color32",
+    "Rgba",
+    "Hsva",
     "HsvaGamma",
-    "hex_color!",
-    "from_hex(",
+    "ecolor",
+    "hex_color",
+    "parse_hex",
+    "from_hex",
+    "from_rgb",
+    "from_rgba_premultiplied",
+    "from_rgba_unmultiplied",
+    "from_gray",
+    "from_black_alpha",
+    "from_white_alpha",
 ];
 
 fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
@@ -44,15 +42,126 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// The hits in a source text: (line, pattern). Comments are skipped.
-fn literals(text: &str) -> Vec<(usize, &'static str)> {
-    let mut hits = Vec::new();
-    for (n, line) in text.lines().enumerate() {
-        let code = line.split("//").next().unwrap_or("");
-        for p in PATTERNS {
-            if code.contains(p) {
-                hits.push((n + 1, *p));
+/// The code's tokens that matter here: identifiers and `::`, each with its
+/// line; comments, strings (also raw ones) and character literals left out.
+fn tokens(text: &str) -> Vec<(usize, String)> {
+    let b: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let (mut i, mut line) = (0usize, 1usize);
+    let at = |i: usize| b.get(i).copied().unwrap_or('\0');
+    while i < b.len() {
+        let c = b[i];
+        if c == '\n' {
+            line += 1;
+            i += 1;
+        } else if c == '/' && at(i + 1) == '/' {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
             }
+        } else if c == '/' && at(i + 1) == '*' {
+            let mut depth = 0;
+            while i < b.len() {
+                if b[i] == '/' && at(i + 1) == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == '*' && at(i + 1) == '/' {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if b[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+        } else if c == 'r'
+            && (at(i + 1) == '"' || (at(i + 1) == '#' && matches!(at(i + 2), '"' | '#')))
+        {
+            // r"..." / r#"..."#
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while at(j) == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            j += 1; // the quote
+            loop {
+                if j >= b.len() {
+                    break;
+                }
+                if b[j] == '\n' {
+                    line += 1;
+                }
+                if b[j] == '"' && (1..=hashes).all(|k| at(j + k) == '#') {
+                    j += 1 + hashes;
+                    break;
+                }
+                j += 1;
+            }
+            i = j;
+        } else if c == '"' {
+            i += 1;
+            while i < b.len() && b[i] != '"' {
+                if b[i] == '\\' {
+                    i += 1;
+                }
+                if at(i) == '\n' {
+                    line += 1;
+                }
+                i += 1;
+            }
+            i += 1;
+        } else if c == '\'' {
+            // a character literal ('x', '\n', '\u{..}'), else a lifetime
+            if at(i + 1) == '\\' {
+                i += 2;
+                while i < b.len() && b[i] != '\'' {
+                    i += 1;
+                }
+                i += 1;
+            } else if at(i + 2) == '\'' {
+                i += 3;
+            } else {
+                i += 1;
+            }
+        } else if c.is_alphabetic() || c == '_' {
+            let s = i;
+            while i < b.len() && (b[i].is_alphanumeric() || b[i] == '_') {
+                i += 1;
+            }
+            out.push((line, b[s..i].iter().collect()));
+        } else if c == ':' && at(i + 1) == ':' {
+            out.push((line, "::".into()));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// The colours a source writes: (line, what).
+fn literals(text: &str) -> Vec<(usize, String)> {
+    let t = tokens(text);
+    let mut hits = Vec::new();
+    for (k, (line, tok)) in t.iter().enumerate() {
+        let prev = |n: usize| k.checked_sub(n).map(|j| t[j].1.as_str()).unwrap_or("");
+        let next = |n: usize| t.get(k + n).map(|x| x.1.as_str()).unwrap_or("");
+        // (buddy_media::Rgba and egui's ColorImage are pictures, not colours)
+        if (tok == "Rgba" && prev(1) == "::" && prev(2) == "buddy_media")
+            || (prev(1) == "::" && prev(2) == "ColorImage")
+        {
+            continue;
+        }
+        if FORBIDDEN.contains(&tok.as_str()) {
+            hits.push((*line, tok.clone()));
+        } else if tok == "Visuals" && next(1) == "::" {
+            hits.push((*line, format!("Visuals::{}", next(2))));
+        } else if tok == "Colour" && (next(1) == "::" || next(1) == "as") {
+            hits.push((*line, format!("Colour {}", next(1))));
         }
     }
     hits
@@ -81,8 +190,32 @@ fn no_colour_is_written_outside_the_theme() {
 
 #[test]
 fn the_scan_finds_what_it_must() {
-    assert_eq!(literals("let c = Color32::from_rgb(1, 2, 3);").len(), 1);
-    assert_eq!(literals("    .color(egui::Color32::RED)").len(), 1);
-    assert!(literals("// Color32::from_rgb(1, 2, 3) in a comment").is_empty());
-    assert!(literals("fn f(c: Color32) -> Color32 { c }").is_empty());
+    let n = |s: &str| literals(s).len();
+    assert_eq!(n("let c = Color32::from_rgb(1, 2, 3);"), 2);
+    assert_eq!(n("    .color(egui::Color32::RED)"), 1);
+    assert_eq!(n("// Color32::from_rgb(1, 2, 3) in a comment"), 0);
+    assert_eq!(n("/* Color32::RED */ let x = 1;"), 0);
+    assert_eq!(n("let s = \"Color32::RED in a string\";"), 0);
+    assert_eq!(n("let s = r#\"Color32 \"# ;"), 0);
+    assert_eq!(n("fn f<'a>(c: &'a str) -> char { 'x' }"), 0);
+    // review 3's bypasses, each one found
+    for bypass in [
+        "use egui::Color32 as C; fn f() { C::RED; }",
+        "ui.colored_label(crate::theme::parse_hex(\"#ff0000\").unwrap(), \"x\");",
+        "ui.visuals_mut().override_text_color = Some(egui::Rgba::RED.into());",
+        "let v = egui::Visuals::light(); ui.ctx().set_visuals(v);",
+        "ui.hyperlink_to(\"docs\", \"https://example.org\"); ui.colored_label(egui::Color32::RED, \"x\");",
+        "ui.colored_label(egui::ecolor::Hsva::from_srgb([255, 0, 0]), \"x\");",
+        "let c = crate::theme::Colour::RED;",
+        "use crate::theme::Colour as X;",
+    ] {
+        assert!(n(bypass) >= 1, "missed: {bypass}");
+    }
+    // allowed: the program's colour type as a type, a picture's Rgba
+    assert_eq!(n("fn f(p: &Palette) -> crate::theme::Colour { p.text }"), 0);
+    assert_eq!(n("let rgba = buddy_media::Rgba { width: 1 };"), 0);
+    assert_eq!(
+        n("egui::ColorImage::from_rgba_unmultiplied([1, 1], &px)"),
+        0
+    );
 }

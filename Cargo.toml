@@ -44,6 +44,11 @@ buddy-fake = { path = "crates/buddy-fake" }
 # (the themes' pictures: the main screens rendered in each theme)
 egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot"] }
 
+[target.'cfg(unix)'.dependencies]
+# (in the lock already: buddy-fastboot's; O_NONBLOCK for reading the
+# settings and themes files - review 3, N3-L6)
+libc = "0.2.191"
+
 [target.'cfg(unix)'.dev-dependencies]
 # (already in the lock through the window crates: the GUI tests measure a
 # frame's CPU time on its thread - a busy machine's scheduling is not the

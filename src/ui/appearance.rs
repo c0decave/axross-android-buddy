@@ -55,9 +55,14 @@ impl Appearance {
             return;
         }
         let (choice, note) = theme::resolve(&st.theme, &self.custom);
-        if let Some(n) = note {
+        // (shown as Follow system, said - but the user's choice is kept in
+        // the settings: fixed in themes.toml and reloaded, it is back.
+        // review 3, N3-L8. While the custom themes are still being read
+        // at the start, nothing is said yet.)
+        if let Some(n) = note
+            && !self.reloading
+        {
             self.add_notice(n);
-            st.theme = "system".into();
         }
         let (design, notes) = theme::design_of(st.ui_scale, &st.density, st.rounding);
         if !notes.is_empty() {
@@ -112,18 +117,30 @@ impl Appearance {
 
 /// The design controls (shared by the View menu and Settings).
 fn design_controls(ui: &mut Ui, st: &mut crate::settings::Settings) {
-    let mut pct = (st.ui_scale * 100.0).round();
+    // (the scale is applied when the slider is let go, or set by a click
+    // or a key: while it is dragged, every new scale would move the
+    // pointer's place on it - review 3, N3-L9)
+    let held = ui.scope_id().with("scale-held");
+    let mut pct = ui
+        .data(|d| d.get_temp::<f32>(held))
+        .unwrap_or((st.ui_scale * 100.0).round());
     ui.horizontal(|ui| {
-        ui.label("Scale");
-        if ui
+        let l = ui.label("Scale");
+        let r = ui
             .add(
                 egui::Slider::new(&mut pct, 90.0..=150.0)
                     .step_by(10.0)
-                    .suffix(" %"),
+                    .show_value(false),
             )
-            .changed()
-        {
-            st.ui_scale = pct / 100.0;
+            .labelled_by(l.id);
+        ui.label(format!("{pct:.0} %"));
+        if r.dragged() {
+            ui.data_mut(|d| d.insert_temp(held, pct));
+        } else {
+            if r.changed() || r.drag_stopped() {
+                st.ui_scale = pct / 100.0;
+            }
+            ui.data_mut(|d| d.remove::<f32>(held));
         }
     });
     ui.horizontal(|ui| {
@@ -134,14 +151,16 @@ fn design_controls(ui: &mut Ui, st: &mut crate::settings::Settings) {
         st.density = if compact { "compact" } else { "comfortable" }.into();
     });
     ui.horizontal(|ui| {
-        ui.label("Corners");
+        let l = ui.label("Corners");
         let mut r = st.rounding.min(theme::ROUNDING_MAX);
         if ui
-            .add(egui::Slider::new(&mut r, 0..=theme::ROUNDING_MAX).suffix(" pt"))
+            .add(egui::Slider::new(&mut r, 0..=theme::ROUNDING_MAX).show_value(false))
+            .labelled_by(l.id)
             .changed()
         {
             st.rounding = r;
         }
+        ui.label(format!("{r} pt"));
     });
 }
 
@@ -250,6 +269,8 @@ pub fn reload(app: &mut super::App) {
 fn preview(ui: &mut Ui, p: &Palette, name: &str, chosen: bool) -> egui::Response {
     let size = egui::vec2(180.0, 96.0);
     let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    // (painted, so named for a screen reader: review 3, N3-L7)
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, chosen, name));
     let painter = ui.painter_at(rect);
     let f = |s: f32| egui::FontId::proportional(s);
     painter.rect_filled(rect, 6.0, p.bg);

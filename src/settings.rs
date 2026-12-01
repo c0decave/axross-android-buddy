@@ -91,11 +91,51 @@ pub fn path() -> PathBuf {
         .join("settings.json")
 }
 
+/// The most bytes of the settings file read.
+pub const MAX_SETTINGS: usize = 1024 * 1024;
+
+/// A small file read safely: opened without waiting (O_NONBLOCK: a FIFO
+/// does not block the open), taken only when the opened handle is a
+/// regular file (no FIFO, device, `/dev/zero`), at most `max` bytes
+/// (review 3, N3-L6: a special themes file hung the start). Ok(None) when
+/// there is no such file.
+// gui-worker: main() before the window, and the themes' reload worker
+pub fn read_regular(p: &std::path::Path, max: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut o = fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = match o.open(p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut b = Vec::new();
+    f.take(max as u64 + 1).read_to_end(&mut b)?;
+    if b.len() > max {
+        return Err(std::io::Error::other(format!(
+            "larger than {} KiB",
+            max / 1024
+        )));
+    }
+    Ok(Some(b))
+}
+
 // gui-worker: read once in main(), before the window opens - never in a frame
 pub fn load() -> Settings {
     let p = path();
-    let Ok(bytes) = fs::read(&p) else {
-        return Settings::default();
+    let bytes = match read_regular(&p, MAX_SETTINGS) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Settings::default(),
+        // (a special file, or too large: the defaults, the file left alone)
+        Err(_) => return Settings::default(),
     };
     match serde_json::from_slice(&bytes) {
         Ok(s) => s,

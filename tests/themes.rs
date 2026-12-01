@@ -6,6 +6,11 @@
 
 use std::time::{Duration, Instant};
 
+/// `#rrggbb` (the theme module's own parser is private to it).
+fn hex(s: &str) -> egui::Color32 {
+    egui::Color32::from_hex(s).unwrap()
+}
+
 use axross_android_buddy::App;
 use axross_android_buddy::theme::{self, Palette, TEXT_PAIRS};
 use buddy_adb::{Adb, Server};
@@ -37,14 +42,11 @@ fn every_built_in_theme_reads_well() {
 
 #[test]
 fn the_wcag_formula() {
-    let (black, white) = (
-        theme::parse_hex("#000000").unwrap(),
-        theme::parse_hex("#ffffff").unwrap(),
-    );
+    let (black, white) = (hex("#000000"), hex("#ffffff"));
     assert!((theme::contrast(black, white) - 21.0).abs() < 1e-9);
     assert!((theme::contrast(white, white) - 1.0).abs() < 1e-9);
     // #777777 on white is the textbook 4.48:1
-    let grey = theme::parse_hex("#777777").unwrap();
+    let grey = hex("#777777");
     assert!((theme::contrast(grey, white) - 4.48).abs() < 0.01);
 }
 
@@ -95,7 +97,7 @@ sparkle = 1
     assert_eq!(list.len(), 2, "{notes:?}");
     let h = &list[0];
     assert_eq!(h.name, "Harbour");
-    assert_eq!(h.bg, theme::parse_hex("#10202a").unwrap());
+    assert_eq!(h.bg, hex("#10202a"));
     assert_eq!(
         h.hyperlink,
         theme::dark().hyperlink,
@@ -265,7 +267,9 @@ fn unknown_values_fall_back_with_a_notice() {
     };
     let (ctx, mut app) = app_with(&f, settings);
     frame(&ctx, &mut app, Some(egui::Theme::Dark));
-    assert_eq!(app.settings.theme, "system");
+    // shown as Follow system, said - the user's choice kept (review 3,
+    // N3-L8: fixed in themes.toml and reloaded, it is back)
+    assert_eq!(app.settings.theme, "custom:gone");
     assert!((app.settings.ui_scale - 1.0).abs() < 1e-6);
     assert_eq!(app.settings.density, "comfortable");
     assert_eq!(app.settings.rounding, 4);
@@ -278,12 +282,8 @@ fn unknown_values_fall_back_with_a_notice() {
     let (list, notes) = theme::parse_custom("[themes.gone.colors]\nbg = \"#101820\"\n");
     assert!(notes.is_empty(), "{notes:?}");
     app.appearance.set_custom(list, notes);
-    app.settings.theme = "custom:gone".into();
     frame(&ctx, &mut app, Some(egui::Theme::Dark));
-    assert_eq!(
-        ctx.style_of(ctx.theme()).visuals.panel_fill,
-        theme::parse_hex("#101820").unwrap()
-    );
+    assert_eq!(ctx.style_of(ctx.theme()).visuals.panel_fill, hex("#101820"));
 }
 
 /// Freeze rule: switching themes - every one, scale and density - never
@@ -310,4 +310,152 @@ fn switching_themes_is_cheap() {
         worst = worst.max(frame(&ctx, &mut app, Some(egui::Theme::Dark)));
     }
     assert!(worst < Duration::from_millis(250), "{worst:?}");
+}
+
+// --- review 3 ---
+
+/// N3-L4 (a): a danger colour put back from the base is checked again; one
+/// that still can't be read (the background is the base's red) leaves the
+/// theme out.
+#[test]
+fn a_danger_put_back_is_checked_again() {
+    let (list, notes) = theme::parse_custom(
+        r##"
+[themes.redroom]
+base = "dark"
+[themes.redroom.colors]
+bg = "#ff6e60"
+window = "#ff6e60"
+widget = "#ff7a6e"
+text = "#000000"
+"##,
+    );
+    for p in &list {
+        assert!(
+            theme::gates_ok(p),
+            "{} kept with a danger colour that can't be seen",
+            p.id
+        );
+    }
+    assert!(list.iter().all(|p| p.id != "redroom"), "{notes:?}");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("redroom") && n.contains("left out")),
+        "{notes:?}"
+    );
+}
+
+/// N3-L4 (b): the gate banner (danger_bg / danger_text) and the alert bar
+/// are checked: hidden text or a green banner are not kept.
+#[test]
+fn the_gate_banner_and_the_alert_bar_are_checked() {
+    let (list, notes) = theme::parse_custom(
+        r##"
+[themes.hide.colors]
+danger_bg = "#5a1a16"
+danger_text = "#5a1a16"
+alert_bg = "#4a1714"
+alert_text = "#4a1714"
+[themes.go.colors]
+danger_bg = "#1c7a3c"
+danger_text = "#ffffff"
+"##,
+    );
+    for id in ["hide", "go"] {
+        let p = list
+            .iter()
+            .find(|p| p.id == id)
+            .expect("kept, with the base's banner");
+        assert!(theme::gates_ok(p), "{id}");
+        assert!(theme::contrast(p.danger_text, p.danger_bg) >= 4.5, "{id}");
+        let (h, _) = theme::hue_saturation(p.danger_bg);
+        assert!(
+            !(25.0..345.0).contains(&h),
+            "{id}: the gate banner is not red ({h})"
+        );
+    }
+    let hide = list.iter().find(|p| p.id == "hide").unwrap();
+    assert!(theme::contrast(hide.alert_text, hide.alert_bg) >= 4.5);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("\"go\"") && n.contains("gate banner")),
+        "{notes:?}"
+    );
+}
+
+/// N3-L4 (c): a theme's name never carries bidi controls or zero widths.
+#[test]
+fn a_name_with_invisible_controls_is_not_taken() {
+    let (list, notes) = theme::parse_custom("[themes.bidi]\nname = \"abc\u{202e}cba\"\n");
+    let p = list.iter().find(|p| p.id == "bidi").unwrap();
+    assert_eq!(p.name, "bidi", "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("name")));
+}
+
+/// N3-L5: in every built-in theme the danger colour is not the error
+/// colour (in Light and Paper clearly apart), the gate banner is red, and
+/// danger reads on a hovered and a pressed button (in TEXT_PAIRS now).
+#[test]
+fn built_in_gate_colours_stand_apart() {
+    for p in theme::all_built_in() {
+        assert_ne!(p.danger, p.error, "{}", p.id);
+        if p.id == "light" || p.id == "paper" {
+            assert!(
+                theme::contrast(p.danger, p.error) >= 1.2,
+                "{}: danger and error look alike",
+                p.id
+            );
+        }
+        assert!(theme::gates_ok(&p), "{}", p.id);
+        let need = if p.id == "high-contrast" { 7.0 } else { 4.5 };
+        for s in ["widget_hover", "widget_active"] {
+            let c = theme::contrast(p.danger, p.get(s).unwrap());
+            assert!(c >= need, "{}: danger on {s} {c:.2}", p.id);
+        }
+    }
+}
+
+/// N3-L6: a themes file that is a FIFO (or another special file) never
+/// blocks: it is refused at once, said.
+#[cfg(unix)]
+#[test]
+fn a_special_themes_file_never_blocks() {
+    let dir = std::env::temp_dir().join(format!("buddy-fifo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("themes.toml");
+    let _ = std::fs::remove_file(&fifo);
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a path we own, a plain mkfifo
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let f2 = fifo.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(axross_android_buddy::settings::read_regular(
+            &f2,
+            theme::MAX_FILE,
+        ));
+    });
+    let r = rx
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("still blocked on a FIFO after 3 s");
+    assert!(r.is_err(), "{r:?}");
+    // /dev/zero: not a regular file either (never read without end)
+    assert!(
+        axross_android_buddy::settings::read_regular(std::path::Path::new("/dev/zero"), 1024)
+            .is_err()
+    );
+    // a regular file: read, capped
+    let plain = dir.join("plain.toml");
+    std::fs::write(&plain, vec![b'#'; 2048]).unwrap();
+    assert!(axross_android_buddy::settings::read_regular(&plain, 1024).is_err());
+    assert_eq!(
+        axross_android_buddy::settings::read_regular(&plain, 4096)
+            .unwrap()
+            .unwrap()
+            .len(),
+        2048
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

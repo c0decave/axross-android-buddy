@@ -47,24 +47,29 @@ written fresh, and goes further.
     right-to-left, line breaks - through accessibility, so no keyboard or
     autocorrect changes it. A typing run is bound to the field it began
     in (with companion revision 4): the companion checks every piece, its
-    Enter, a paste and - right before it goes - every editing key
-    (Backspace, Delete, the arrows, Home/End) against that field's node,
-    app and conversation (the chat title above the field, without its
-    "online"/"typing…" subtitle; the window's title). If the phone shows
-    another field, dialog, app or chat, nothing more is typed, no key
-    goes, Enter is held, and the program says so - until you click, swipe,
-    open an app or press Back/Home/Recents or Tab; an editing key never
-    lets a held Enter go. A piece of text dropped on the way (the phone
-    did not answer within a second) holds the run the same way: the
-    message is never sent with a hole in it. Limits: two chats with the
-    same title (two contacts named "Mama") shown in the same reused view
-    can't be told apart, nor chats in an app that shows no title the
-    companion can read - there the view says so when the typing begins.
-    Typed text is sent in short batches; no key repeat, nothing doubled. Without the companion's text path (no companion, or
-    "control over ADB" chosen), plain ASCII goes as `adb shell input text`
-    and every other character through the clipboard (cleared after the
-    paste) - or it is refused, never mangled; there is no field check
-    then. Password fields are only ever set by the companion, never typed
+    Enter, a paste and every editing key (Backspace, Delete, the arrows,
+    Home/End - made by the companion itself, right after its check)
+    against that field's node, app and conversation (the chat title above
+    the field, without its "online"/"typing…" subtitle; the window's
+    title). Text goes in at the cursor. A held-down key is one command
+    with a count. If the phone shows another field, dialog, app or chat,
+    nothing more is typed, no key goes, Enter is held, and the program
+    says so - until you act on the view (a click, a swipe or a scroll, an
+    app, Back/Home/Recents or Tab); an editing key never lets a held Enter
+    go. A piece of text that fails - refused, an error, or dropped because
+    the phone did not answer within a second - holds the run the same way,
+    with or without the companion: the rest and its Enter don't go. Limits:
+    two chats with the same title (two contacts named "Mama") shown in the
+    same reused view can't be told apart, nor chats in an app that shows
+    no title the companion can read - there the view says so when the
+    typing begins; the title is found by its place on the screen, so a bar
+    the companion doesn't recognise may be taken for it. Typed text is
+    sent in short batches; no key repeat, nothing doubled. Without the
+    companion's text path (no companion, or "control over ADB" chosen),
+    plain ASCII goes as `adb shell input text` and every other character
+    through the clipboard (cleared after the paste); a piece that can't go
+    whole this way is refused whole - none of it is typed - and holds the
+    run; there is no field check then. Password fields are only ever set by the companion, never typed
     as keys or pasted; Backspace there takes the last character off and
     sets the field again.
   - Enter sends and Shift+Enter is a new line where the app sends on

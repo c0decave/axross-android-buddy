@@ -130,6 +130,14 @@ pub struct FakeCompanion {
     pub can_enter: bool,
     /// Revision 4 from buddy review 5: input.check.
     pub can_check: bool,
+    /// From buddy review 6: input.key (the companion edits the field).
+    pub can_key: bool,
+    /// The cursor per field name (characters from the start; none: at
+    /// the end), as input.key moves it and input.text inserts there.
+    pub cursor: std::collections::BTreeMap<String, usize>,
+    /// The next this many input.text calls answer gesture_failed (the
+    /// field did not take the text).
+    pub fail_text: u32,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -253,6 +261,9 @@ impl FakeCompanion {
             phone_clip_sensitive: false,
             can_enter: true,
             can_check: true,
+            can_key: true,
+            cursor: std::collections::BTreeMap::new(),
+            fail_text: 0,
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -528,6 +539,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         ]);
                         if c.can_check {
                             caps.push("input.check");
+                        }
+                        if c.can_key {
+                            caps.push("input.key");
                         }
                     }
                     let name = {
@@ -894,7 +908,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     }
                 }
                 // the field and chat the token was given for, or refused
-                "input.text" | "input.enter" | "input.check"
+                "input.text" | "input.enter" | "input.check" | "input.key"
                     if params
                         .get("field")
                         .and_then(Value::as_str)
@@ -905,6 +919,47 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         }) =>
                 {
                     err(&id, "focus_changed", Value::Null)
+                }
+                "input.text" if c.fail_text > 0 => {
+                    slot.phone
+                        .lock()
+                        .unwrap()
+                        .companion
+                        .as_mut()
+                        .unwrap()
+                        .fail_text -= 1;
+                    err(&id, "gesture_failed", Value::Null)
+                }
+                "input.key" if !c.control => {
+                    err(&id, "opt_in_required", json!({"optin": "control"}))
+                }
+                "input.key" => {
+                    let mut p = slot.phone.lock().unwrap();
+                    let cc = p.companion.as_mut().unwrap();
+                    if let Some(f) = cc.focus.clone() {
+                        let n = params.get("count").and_then(Value::as_u64).unwrap_or(1) as usize;
+                        let key = params.get("key").and_then(Value::as_str).unwrap_or("");
+                        let text: Vec<char> = cc
+                            .typed
+                            .get(&f.name)
+                            .map(|t| t.chars().collect())
+                            .unwrap_or_default();
+                        let at = cc
+                            .cursor
+                            .get(&f.name)
+                            .copied()
+                            .unwrap_or(text.len())
+                            .min(text.len());
+                        let (text, at) = fake_key(text, at, key, n);
+                        cc.typed.insert(f.name.clone(), text.iter().collect());
+                        if at == text.len() {
+                            cc.cursor.remove(&f.name);
+                        } else {
+                            cc.cursor.insert(f.name.clone(), at);
+                        }
+                    }
+                    cc.inputs.push(("input.key".into(), params.clone()));
+                    ok(&id, json!({}))
                 }
                 "input.check" if !c.control => {
                     err(&id, "opt_in_required", json!({"optin": "control"}))
@@ -953,9 +1008,20 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         && let (Some(f), Some(t)) =
                             (cc.focus.clone(), params.get("text").and_then(Value::as_str))
                     {
-                        let now = cc.typed.entry(f.name).or_default();
+                        let at = cc.cursor.remove(&f.name);
+                        let now = cc.typed.entry(f.name.clone()).or_default();
                         if params.get("mode").and_then(Value::as_str) == Some("append") {
-                            now.push_str(t);
+                            // (at the cursor, as the companion inserts)
+                            let mut chars: Vec<char> = now.chars().collect();
+                            let i = at.unwrap_or(chars.len()).min(chars.len());
+                            let add: Vec<char> = t.chars().collect();
+                            let after = i + add.len();
+                            chars.splice(i..i, add);
+                            let len = chars.len();
+                            *now = chars.into_iter().collect();
+                            if at.is_some() && after < len {
+                                cc.cursor.insert(f.name, after);
+                            }
                         } else {
                             *now = t.to_owned();
                         }
@@ -1014,4 +1080,25 @@ fn write_loop(mut peer: Peer, ctrl: Receiver<Vec<u8>>, media: Receiver<Vec<u8>>)
         }
         let _ = peer.stream.flush();
     }
+}
+
+/// input.key on a field's text: the text and cursor after `n` presses.
+fn fake_key(mut text: Vec<char>, mut at: usize, key: &str, n: usize) -> (Vec<char>, usize) {
+    for _ in 0..n {
+        match key {
+            "backspace" if at > 0 => {
+                text.remove(at - 1);
+                at -= 1;
+            }
+            "delete" if at < text.len() => {
+                text.remove(at);
+            }
+            "left" => at = at.saturating_sub(1),
+            "right" => at = (at + 1).min(text.len()),
+            "home" => at = 0,
+            "end" => at = text.len(),
+            _ => {}
+        }
+    }
+    (text, at)
 }

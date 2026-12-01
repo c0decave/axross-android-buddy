@@ -80,3 +80,20 @@ fn the_claims_say_their_limits() {
     let changelog = flat(&file("CHANGELOG.md"));
     assert!(!changelog.contains("password-manager clips are never read"));
 }
+
+/// Review 6: no "never mangled" / "no hole" / "a few milliseconds" claims;
+/// the gap is said per path; a failed piece holds the run.
+#[test]
+fn the_typing_claims_hold_for_failures_too() {
+    let readme = flat(&file("README.md"));
+    let security = flat(&file("SECURITY.md"));
+    for d in [&readme, &security] {
+        assert!(!d.contains("never mangled"));
+        assert!(!d.contains("hole in"));
+        assert!(!d.contains("a few milliseconds"));
+    }
+    assert!(readme.contains("refused whole"));
+    assert!(readme.contains("at the cursor"));
+    assert!(security.contains("Companion with `input.key`"));
+    assert!(security.contains("one `adb shell input` call"));
+}

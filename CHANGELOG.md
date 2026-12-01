@@ -18,7 +18,9 @@ The first release: the Android part of axross, written fresh in Rust.
 - **Messenger apps** (WhatsApp, Signal, Telegram, Threema, Element, SMS)
   from the live view: typing bound to the field and chat it began in
   (nothing is typed, no editing key goes, and Enter is held, once the
-  phone shows another; a dropped piece holds it too; two chats with the
+  phone shows another; a failed or dropped piece holds it too, and a
+  piece goes whole or not at all; editing keys made by the companion
+  after its check; text at the cursor; two chats with the
   same title in one reused view are a stated limit); files into a chat
   through the app's share screen; the clipboard both ways (clips marked
   sensitive are never read); the notification mirror

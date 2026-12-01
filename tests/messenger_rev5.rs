@@ -491,7 +491,13 @@ fn a_reply_goes_with_control_on_and_adb_control_chosen() {
 #[test]
 fn a_correction_in_the_same_chat_goes_and_the_run_goes_on() {
     let f = FakeServer::start();
-    let (mut g, _key, id) = live_focused(&f, FakeCompanion::new());
+    // (a companion with input.check but not input.key: checked, then the
+    // key by ADB)
+    let c = FakeCompanion {
+        can_key: false,
+        ..FakeCompanion::new()
+    };
+    let (mut g, _key, id) = live_focused(&f, c);
     let anna = FakeField::chat("com.whatsapp", 1);
     g.events = vec![egui::Event::Text("Hallo Anna,x".into())];
     g.frame();
@@ -546,6 +552,7 @@ fn without_input_check_a_key_holds_the_run() {
     let f = FakeServer::start();
     let c = FakeCompanion {
         can_check: false,
+        can_key: false,
         ..FakeCompanion::new()
     };
     let (mut g, key, id) = live_focused(&f, c);

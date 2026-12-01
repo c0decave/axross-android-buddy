@@ -220,6 +220,19 @@ pub fn check_in(s: &Session, field: &str) -> Result<(), Error> {
         .map(|_| ())
 }
 
+/// `input.key`: an editing key (`backspace`, `delete`, `left`, `right`,
+/// `up`, `down`, `home`, `end`) `count` times in the run's field, done by
+/// the companion right after its check, in one call (buddy review 6,
+/// N6-L2). `focus_changed` when the field (or chat) is not the run's.
+pub fn key_in(s: &Session, field: &str, key: &str, count: u32) -> Result<(), Error> {
+    s.call(
+        "input.key",
+        json!({"field": field, "key": key, "count": count.clamp(1, 64)}),
+        QUICK,
+    )
+    .map(|_| ())
+}
+
 /// `clipboard.clear`: what was put there for a paste is gone again.
 pub fn clipboard_clear(s: &Session) -> Result<(), Error> {
     s.call("clipboard.clear", json!({}), QUICK).map(|_| ())

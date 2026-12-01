@@ -277,6 +277,9 @@ pub struct LinkInfo {
     /// Review 5: input.check - an editing key is checked against the
     /// typing run's field before it goes.
     pub check: bool,
+    /// Review 6: input.key - the companion makes an editing key's edit in
+    /// the run's field itself, after its check, in one call.
+    pub key: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -314,6 +317,9 @@ pub enum Cmd2 {
     LongPress(f32, f32, u64),
     Swipe(Vec<(f32, f32)>, u64),
     Key(u32),
+    /// One editing key `n` times: held-down repeats coalesced into one
+    /// checked command (review 6, N6-L1). Made by the link, not the view.
+    Keys(u32, u32),
     Global(&'static str),
     Text(String),
     Paste(String),
@@ -364,6 +370,7 @@ impl Cmd2 {
             | Cmd2::Launch(_)
             | Cmd2::NoteOpen(_) => true,
             Cmd2::Key(code) => !editing_key(*code) && !matches!(code, 24 | 25 | 26 | 164),
+            Cmd2::Keys(code, _) => !editing_key(*code),
             _ => false,
         }
     }
@@ -372,7 +379,7 @@ impl Cmd2 {
     pub fn is_typing(&self) -> bool {
         match self {
             Cmd2::Text(_) | Cmd2::Paste(_) | Cmd2::Enter { .. } => true,
-            Cmd2::Key(code) => editing_key(*code),
+            Cmd2::Key(code) | Cmd2::Keys(code, _) => editing_key(*code),
             _ => false,
         }
     }
@@ -382,7 +389,7 @@ impl Cmd2 {
             Cmd2::Tap(..) => "Tap",
             Cmd2::LongPress(..) => "Long press",
             Cmd2::Swipe(..) => "Swipe",
-            Cmd2::Key(_) => "Key",
+            Cmd2::Key(_) | Cmd2::Keys(..) => "Key",
             Cmd2::Global(a) => a,
             Cmd2::Text(_) => "Typing",
             Cmd2::Paste(_) => "Paste",
@@ -756,6 +763,7 @@ impl Supervisor {
             keep_awake_cap: h.has("keep_awake"),
             keep_awake: h.optins.keep_awake,
             check: h.has("input.check"),
+            key: h.has("input.key"),
         };
         self.display = h.display.map(|d| (d.width, d.height));
         self.emit(LinkEvent::Info(self.info.clone()));
@@ -984,10 +992,13 @@ impl Supervisor {
     }
 
     fn take_cmds(&mut self, wait: Duration) {
-        if let Ok((at, c)) = self.cmds.recv_timeout(wait) {
-            self.cmd_at(at, c);
+        if let Ok(first) = self.cmds.recv_timeout(wait) {
             // the rest that is waiting, without waiting again
-            while let Ok((at, c)) = self.cmds.try_recv() {
+            let mut all = vec![first];
+            while let Ok(c) = self.cmds.try_recv() {
+                all.push(c);
+            }
+            for (at, c) in coalesce_keys(all) {
                 self.cmd_at(at, c);
             }
         }
@@ -1136,6 +1147,7 @@ impl Supervisor {
     }
 
     fn cmd(&mut self, c: Cmd2) {
+        let typing = c.is_typing();
         // (keys and the global actions may go through ADB: the phone's
         // switch is read first)
         if matches!(c, Cmd2::Key(_) | Cmd2::Global(_) | Cmd2::Paste(_)) {
@@ -1164,8 +1176,24 @@ impl Supervisor {
                 ("Swipe".into(), self.gesture_swipe(&pts, ms))
             }
             Cmd2::Key(code) if editing_key(code) && self.checked_run() => {
-                ("Key".into(), self.edit_key(code))
+                ("Key".into(), self.edit_key(code, 1))
             }
+            Cmd2::Keys(code, n) if editing_key(code) && self.checked_run() => {
+                ("Key".into(), self.edit_key(code, n))
+            }
+            Cmd2::Keys(code, n) => (
+                "Key".into(),
+                if self.keys_allowed() {
+                    let codes: Vec<String> = (0..n.clamp(1, MAX_REPEAT))
+                        .map(|_| code.to_string())
+                        .collect();
+                    let mut argv = vec!["keyevent"];
+                    argv.extend(codes.iter().map(String::as_str));
+                    adb_input(&self.dev, &argv)
+                } else {
+                    Err(self.no_control())
+                },
+            ),
             Cmd2::Key(code) => (
                 "Key".into(),
                 // (keys steer the phone as taps do: only with its consent -
@@ -1243,6 +1271,21 @@ impl Supervisor {
                     .map(|_| "opened on the phone".into())
                     .map_err(|e| e.to_string()),
             ),
+        };
+        // a piece of typing (or its Enter, or an editing key) that failed
+        // - refused, an error, nothing done - is a hole in the message:
+        // the rest is not typed and Enter is held, as for a dropped one
+        // (review 6, N6-M1)
+        let r = match r {
+            Err(e) if typing => {
+                self.hold_run();
+                if e.contains("Enter is held") {
+                    Err(e)
+                } else {
+                    Err(format!("{e}: {HELD}"))
+                }
+            }
+            r => r,
         };
         // (quiet when it worked: a tap needs no message)
         if r.is_err() || r.as_ref().is_ok_and(|s| !s.is_empty()) {
@@ -1365,7 +1408,8 @@ impl Supervisor {
     /// checked by the companion right before the key - and never after a
     /// refusal. In a password field (set whole from here) Backspace takes
     /// the last character off and sets the field again (N5-L1).
-    fn edit_key(&mut self, code: u32) -> Result<String, String> {
+    fn edit_key(&mut self, code: u32, n: u32) -> Result<String, String> {
+        let n = n.clamp(1, MAX_REPEAT);
         if self.run_broken {
             return Err(format!("the key was not sent: {HELD}"));
         }
@@ -1373,14 +1417,37 @@ impl Supervisor {
             return Err("no typing run".into());
         };
         let c = self.control.as_ref().unwrap();
-        if f.password && code == KEY_BACKSPACE && self.run_password.chars().count() > 1 {
-            let mut whole = self.run_password.clone();
-            whole.pop();
-            return match remote::text_set_in(c, &whole, &f.name) {
-                Ok(()) => {
-                    self.run_password = whole;
-                    Ok(String::new())
-                }
+        if f.password {
+            if code != KEY_BACKSPACE {
+                return Err(
+                    "in a password field only Backspace goes from the computer (the field is set whole from here)"
+                        .into(),
+                );
+            }
+            let kept = self.run_password.chars().count();
+            if kept > n as usize {
+                let whole: String = self.run_password.chars().take(kept - n as usize).collect();
+                return match remote::text_set_in(c, &whole, &f.name) {
+                    Ok(()) => {
+                        self.run_password = whole;
+                        Ok(String::new())
+                    }
+                    Err(CError::Remote { code, .. }) if code == "focus_changed" => {
+                        Err(self.break_run())
+                    }
+                    Err(e) => {
+                        self.note_refusal(&e);
+                        Err(e.to_string())
+                    }
+                };
+            }
+            // (the field emptied: below, as a key, checked)
+        }
+        // the companion makes the edit itself, after its check, in one
+        // call: no gap between the check and the key (review 6, N6-L2)
+        if let Some(name) = key_name(code).filter(|_| self.info.key && !f.password) {
+            return match remote::key_in(c, &f.name, name, n) {
+                Ok(()) => Ok(String::new()),
                 Err(CError::Remote { code, .. }) if code == "focus_changed" => {
                     Err(self.break_run())
                 }
@@ -1390,18 +1457,15 @@ impl Supervisor {
                 }
             };
         }
-        if f.password && code != KEY_BACKSPACE {
-            return Err(
-                "in a password field only Backspace goes from the computer (the field is set whole from here)"
-                    .into(),
-            );
-        }
+        let codes: Vec<String> = (0..n).map(|_| code.to_string()).collect();
+        let mut argv = vec!["keyevent"];
+        argv.extend(codes.iter().map(String::as_str));
         if !self.info.check {
             // (no way to check it: the key goes, the run is held - nothing
             // more is typed and Enter waits for a click)
             self.hold_run();
             let sent = if self.keys_allowed() {
-                adb_input(&self.dev, &["keyevent", &code.to_string()])
+                adb_input(&self.dev, &argv)
             } else {
                 Err(self.no_control())
             };
@@ -1410,6 +1474,8 @@ impl Supervisor {
                 "this companion can't check a key against the typing's field: {HELD}"
             ));
         }
+        // (an older companion: checked, then the key by ADB - the gap is one
+        // `adb shell input` call)
         match remote::check_in(c, &f.name) {
             Ok(()) => {}
             Err(CError::Remote { code, .. }) if code == "focus_changed" => {
@@ -1423,9 +1489,8 @@ impl Supervisor {
         if !self.keys_allowed() {
             return Err(self.no_control());
         }
-        adb_input(&self.dev, &["keyevent", &code.to_string()])?;
+        adb_input(&self.dev, &argv)?;
         if f.password {
-            // (the one character left is gone)
             self.run_password.clear();
         }
         Ok(String::new())
@@ -1498,7 +1563,17 @@ impl Supervisor {
         if !self.keys_allowed() {
             return Err(self.no_control());
         }
-        for run in text_runs(t) {
+        let runs = text_runs(t);
+        // the whole piece can go this way, or none of it goes (review 6,
+        // N6-M1: never "sch" of "schöne" and then Enter)
+        let clip = self
+            .control
+            .as_ref()
+            .is_some_and(|s| s.is_open() && self.info.clipboard);
+        if !clip && runs.iter().any(|r| matches!(r, TextRun::Other(_))) {
+            return Err("this text has characters beyond plain ASCII, which need the companion (its remote control, or its clipboard switch): none of it was typed".into());
+        }
+        for run in runs {
             match run {
                 TextRun::Ascii(a) => {
                     adb_input(
@@ -2177,6 +2252,53 @@ const HELD: &str =
     "the rest of this typing was not typed and Enter is held - click into the view to type again";
 
 const KEY_BACKSPACE: u32 = 67;
+
+/// The most repeats of one key sent as one command.
+const MAX_REPEAT: u32 = 64;
+
+/// An editing key's name for the companion's input.key (review 6).
+fn key_name(code: u32) -> Option<&'static str> {
+    Some(match code {
+        67 => "backspace",
+        112 => "delete",
+        21 => "left",
+        22 => "right",
+        19 => "up",
+        20 => "down",
+        122 => "home",
+        123 => "end",
+        _ => return None,
+    })
+}
+
+/// Queued commands with runs of one editing key (a held-down key's
+/// repeats) made one [`Cmd2::Keys`] each, timed by its newest press: one
+/// checked command instead of one per repeat, none of them late (review
+/// 6, N6-L1). Everything else keeps its place and order.
+pub fn coalesce_keys(cmds: Vec<(Instant, Cmd2)>) -> Vec<(Instant, Cmd2)> {
+    let mut out: Vec<(Instant, Cmd2)> = Vec::with_capacity(cmds.len());
+    for (at, c) in cmds {
+        let key = match c {
+            Cmd2::Key(k) if editing_key(k) => Some((k, 1)),
+            Cmd2::Keys(k, n) if editing_key(k) => Some((k, n)),
+            _ => None,
+        };
+        if let (Some((k, n)), Some((last_at, last))) = (key, out.last_mut()) {
+            let merged = match last {
+                Cmd2::Key(j) if *j == k => Some(1 + n),
+                Cmd2::Keys(j, m) if *j == k => Some(*m + n),
+                _ => None,
+            };
+            if let Some(m) = merged.filter(|m| *m <= MAX_REPEAT) {
+                *last = Cmd2::Keys(k, m);
+                *last_at = at;
+                continue;
+            }
+        }
+        out.push((at, c));
+    }
+    out
+}
 
 /// Said when a typing run binds to a field whose chat the companion can't
 /// name (review 5, N5-L4).

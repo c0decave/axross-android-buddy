@@ -53,20 +53,35 @@ sent). Every piece of the run, its Enter (the field's own IME action) and
 a paste (sent as typing) go with that token; the companion refuses them
 unless the focused field is that same node in the same app and
 conversation. An editing key (Backspace, Delete, the arrows, Home/End)
-goes by ADB, which the companion can't see: it goes only after the
-companion confirmed the same check right before it (`input.check`); it
-never ends the run. After a refusal - or a piece of text dropped because
-the phone did not answer in time - the rest of the run is dropped and
-Enter is held until the user chooses a field again (a click, a swipe, an
-app, Back/Home/Recents, Tab), and the program says so; no key lets it go.
-What is guaranteed is exactly this check, and between `input.check` and
-its key a few milliseconds remain. Two chats with the same title shown in
-the same reused view can't be told apart, nor chats whose app shows no
-title the companion can read (the view says so when such a run begins).
-Text is never typed late either (input carries an expiry: the chaos
-review's BUG-15), and a late piece never leaves a hole in a sent message. Without the
-companion's field check (an older companion, or "control over ADB"
-chosen) there is no such guarantee. Password fields are never read, never
+never ends the run, and is checked the same way. The gap between the
+check and the key, per path:
+
+- **Companion with `input.key`** (0.2.0): the companion makes the edit
+  itself right after its check, in one call - no ADB call lies between
+  them; what remains is the companion's own step from its check to its
+  edit on the phone.
+- **Companion with only `input.check`:** checked, then the key goes as
+  `adb shell input keyevent` - the gap is one `adb shell input` call,
+  tens of milliseconds (Android 12+) to several hundred (Android 8-11);
+  a key in that gap lands in whatever field has the focus then (an edit
+  in another chat's draft; the next piece is refused).
+- **Companion without `input.check`:** the key goes unchecked by ADB and
+  the run is held at once.
+
+After a refusal - or a piece that failed in any way (an error, nothing
+done) or was dropped because the phone did not answer in time - the rest
+of the run is dropped and Enter is held until the user acts on the view
+again (a click, a swipe or scroll, an app, Back/Home/Recents, Tab), and
+the program says so; no key lets it go. Without the companion a piece
+that can't go whole by `adb shell input` is refused whole and holds the
+run the same way. What is guaranteed is exactly this check. Two chats
+with the same title shown in the same reused view can't be told apart,
+nor chats whose app shows no title the companion can read (the view says
+so when such a run begins); the title is found by its place, and a bar
+or header the companion doesn't recognise as no title may be taken for
+it. Text is never typed late either (input carries an expiry: the chaos
+review's BUG-15). Without the companion's field check (an older
+companion, or "control over ADB" chosen) there is no such guarantee. Password fields are never read, never
 typed as keys and never pasted: the companion sets them whole.
 
 ## Protected screens (FLAG_SECURE)

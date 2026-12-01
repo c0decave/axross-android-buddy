@@ -1,6 +1,6 @@
 [package]
 name = "buddy-rt"
-version = "0.0.1"
+version.workspace = true
 description = "The program's small runtime on std threads: hierarchical cancel, an injectable clock, latest-value cells, bounded pipes, ordered locks, registered threads, the job scheduler and its worker pool"
 edition.workspace = true
 license.workspace = true

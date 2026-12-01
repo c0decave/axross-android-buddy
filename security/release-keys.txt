@@ -1,0 +1,7 @@
+# The public halves of the keys that sign axross-android-buddy's releases
+# (SHA256SUMS.sig, Ed25519): one base64 key per line, a comment after it.
+# scripts/sign_release.py refuses to sign with a key not listed here, and
+# `scripts/sign_release.py verify SHA256SUMS` checks a release against them.
+# None is pinned yet: the maintainer makes the key and adds its line
+# (`scripts/sign_release.py pubkey --key KEY`) before the first release -
+# docs/RELEASING.md, "The key".

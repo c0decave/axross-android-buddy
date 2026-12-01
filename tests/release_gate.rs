@@ -94,3 +94,161 @@ fn ci_tag_builds_are_release_builds_after_the_gate() {
         "{build}"
     );
 }
+
+// --- the release pipeline (review 4, N4-M3) ------------------------------
+
+fn file(rel: &str) -> String {
+    std::fs::read_to_string(format!("{}/{rel}", env!("CARGO_MANIFEST_DIR")))
+        .unwrap_or_else(|e| panic!("{rel}: {e}"))
+}
+
+/// The lines of one job of a workflow (from its "  name:" to the next job).
+fn job(workflow: &str, name: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for l in workflow.lines() {
+        let job_header =
+            l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':');
+        if job_header {
+            inside = l.trim() == format!("{name}:");
+        }
+        if inside {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    assert!(!out.is_empty(), "no job {name} in release.yml");
+    out
+}
+
+/// The lines that run (comments left out).
+fn code(s: &str) -> Vec<&str> {
+    s.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect()
+}
+
+/// A tag builds every platform as a release build, after the gates and
+/// tests, and makes a draft release with SHA256SUMS.
+#[test]
+fn a_tag_builds_linux_macos_and_windows_after_the_gates() {
+    let wf = file(".github/workflows/release.yml");
+    assert!(wf.contains("tags: [\"v*.*.*\"]"), "a tag starts it");
+    assert!(
+        job(&wf, "ci").contains("uses: ./.github/workflows/ci.yml"),
+        "the gates and tests run first"
+    );
+    for platform in ["linux", "macos", "windows"] {
+        let j = job(&wf, platform);
+        assert!(j.contains("needs: [check, ci]"), "{platform}: {j}");
+        let builds: Vec<&str> = code(&j)
+            .into_iter()
+            .filter(|l| l.contains("cargo build"))
+            .collect();
+        assert!(!builds.is_empty(), "{platform} builds nothing");
+        for b in builds {
+            assert!(
+                b.contains("--release --locked --features release"),
+                "{platform}: not a release build: {b}"
+            );
+        }
+        // its licences, checked against Cargo.lock, go with it
+        assert!(
+            j.contains("third_party_licenses.py") && j.contains("--check THIRD_PARTY_LICENSES"),
+            "{platform}: {j}"
+        );
+    }
+    let linux = job(&wf, "linux");
+    assert!(linux.contains("container: almalinux:9"));
+    assert!(linux.contains("scripts/glibc_floor.py target/release/axross-android-buddy 2.34"));
+    assert!(linux.contains("scripts/pack_release.sh") && linux.contains("linux-x86_64"));
+    let mac = job(&wf, "macos");
+    assert!(mac.contains("aarch64-apple-darwin") && mac.contains("x86_64-apple-darwin"));
+    assert!(mac.contains("lipo -create"));
+    assert!(mac.contains("macos-universal") && mac.contains("build_macos_app.sh"));
+    assert!(mac.contains("dist/*.dmg"));
+    let win = job(&wf, "windows");
+    assert!(win.contains("pe_subsystem.py target/release/axross-android-buddy.exe gui"));
+    assert!(
+        win.contains("windows-x64") && win.contains("dist/*.zip") && win.contains("dist/*.exe")
+    );
+    for f in ["LICENSE", "THIRD_PARTY_LICENSES.md"] {
+        assert!(win.contains(f), "the zip without {f}");
+    }
+    // (a step's name with ": " in it is no YAML: the workflow would not
+    // even load)
+    for l in code(&wf) {
+        if let Some(name) = l.trim_start().strip_prefix("- name: ") {
+            assert!(!name.contains(": "), "not YAML: {l}");
+        }
+    }
+    let rel = job(&wf, "release");
+    assert!(rel.contains("needs: [check, linux, macos, windows]"));
+    assert!(rel.contains("sha256sum -- * > SHA256SUMS"));
+    assert!(rel.contains("attest-build-provenance"));
+    assert!(
+        rel.contains("--draft"),
+        "published only by hand, after signing"
+    );
+}
+
+/// No key in CI: no secret is used, nothing is signed there (the
+/// maintainer signs SHA256SUMS with scripts/sign_release.py).
+#[test]
+fn the_release_workflow_never_signs_or_reads_a_secret() {
+    let wf = file(".github/workflows/release.yml");
+    for l in code(&wf) {
+        assert!(!l.contains("secrets."), "a secret in the release: {l}");
+        for step in [
+            "sign_release.py sign",
+            "sign_release.py release",
+            "sign_release.py pubkey",
+        ] {
+            assert!(!l.contains(step), "signing in CI: {l}");
+        }
+        assert!(!l.contains("--key"), "a key in CI: {l}");
+    }
+    let sign = file("scripts/sign_release.py");
+    assert!(sign.contains("security\" / \"release-keys.txt"));
+    assert!(sign.contains("is not pinned"));
+    file("security/release-keys.txt");
+    file("docs/RELEASING.md");
+}
+
+/// One version: every crate takes the workspace's, the CHANGELOG has its
+/// section (the release workflow checks the tag against both).
+#[test]
+fn one_version_and_its_changelog_section() {
+    let v = env!("CARGO_PKG_VERSION");
+    let root = file("Cargo.toml");
+    assert!(root.contains("[workspace.package]"));
+    assert!(root.contains(&format!("\nversion = \"{v}\"\n")), "{v}");
+    assert!(root.contains("version.workspace = true"));
+    let crates = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/crates")).unwrap();
+    for c in crates {
+        let p = c.unwrap().path().join("Cargo.toml");
+        let t = std::fs::read_to_string(&p).unwrap();
+        assert!(t.contains("\nversion.workspace = true\n"), "{p:?}");
+    }
+    assert!(!v.starts_with("0.0."), "still {v}");
+    let changelog = file("CHANGELOG.md");
+    assert!(
+        changelog
+            .lines()
+            .any(|l| l.starts_with(&format!("## {v} "))),
+        "no '## {v} ' section in CHANGELOG.md"
+    );
+}
+
+/// The packing scripts put LICENSE and the platform's licences in.
+#[test]
+fn the_archives_carry_the_licences() {
+    let pack = file("scripts/pack_release.sh");
+    for f in ["LICENSE", "THIRD_PARTY_LICENSES.md"] {
+        assert!(pack.contains(&format!("\"$DIR/{f}\"")), "{f}");
+    }
+    let app = file("scripts/build_macos_app.sh");
+    assert!(app.contains("Resources/LICENSE") && app.contains("Resources/THIRD_PARTY_LICENSES.md"));
+    file("packaging/macos/Info.plist");
+    file("scripts/glibc_floor.py");
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=axross-android-buddy
+GenericName=Android Phone Manager
+Comment=Full control of Android phones from the desktop: files, apps, Logcat, shell, device info
+Exec=axross-android-buddy
+Terminal=false
+Categories=Utility;Development;
+Keywords=android;adb;phone;files;apps;logcat;
+StartupWMClass=axross-android-buddy
+SingleMainWindow=true

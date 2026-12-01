@@ -1,6 +1,6 @@
 [package]
 name = "buddy-companion"
-version = "0.0.1"
+version.workspace = true
 description = "The axross companion's protocol 2 (revision 3) on the computer's side: frames, the mutual HMAC handshake, sessions, the screen stream and input"
 edition.workspace = true
 license.workspace = true

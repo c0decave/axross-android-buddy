@@ -1,6 +1,6 @@
 [package]
 name = "axross-android-buddy"
-version = "0.0.1"
+version.workspace = true
 description = "Full control of Android phones from the desktop: files, apps, Logcat, shell, device info - and, with the axross companion, the screen, input and messages"
 license = "Apache-2.0"
 repository = "https://github.com/c0decave/axross-android-buddy"
@@ -12,6 +12,9 @@ publish = false
 members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake", "crates/buddy-rt"]
 
 [workspace.package]
+# (one version for the program and its crates: the release workflow checks
+# the tag, this and CHANGELOG.md name the same one)
+version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
 

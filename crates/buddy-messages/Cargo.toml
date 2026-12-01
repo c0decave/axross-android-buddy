@@ -1,6 +1,6 @@
 [package]
 name = "buddy-messages"
-version = "0.0.1"
+version.workspace = true
 description = "Messages and contacts through the axross companion: the durable outbox (written before a send, leased per send), client_ref dedupe, \"?\" for uncertain sends, \"not sent\" only on proof"
 edition.workspace = true
 license.workspace = true

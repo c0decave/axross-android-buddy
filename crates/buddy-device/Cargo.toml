@@ -1,6 +1,6 @@
 [package]
 name = "buddy-device"
-version = "0.0.1"
+version.workspace = true
 description = "Typed operations on one Android device bound to its ADB transport: files, packages, logcat, properties, device info"
 edition.workspace = true
 license.workspace = true

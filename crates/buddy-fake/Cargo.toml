@@ -1,6 +1,6 @@
 [package]
 name = "buddy-fake"
-version = "0.0.1"
+version.workspace = true
 description = "A fake ADB server and fake phones for the tests: threaded, byte-exact, with hostile modes"
 edition.workspace = true
 license.workspace = true

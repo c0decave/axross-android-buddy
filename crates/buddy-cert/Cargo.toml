@@ -1,6 +1,6 @@
 [package]
 name = "buddy-cert"
-version = "0.0.1"
+version.workspace = true
 description = "CA certificates for display: a minimal, bounded DER/X.509 reader (subject, issuer, validity, SHA-256, key), PEM, Android's subject-hash names; the phone's stores read over ADB"
 edition.workspace = true
 license.workspace = true

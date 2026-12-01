@@ -421,7 +421,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "axross-android-buddy"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-adb",
  "buddy-cert",
@@ -505,14 +505,14 @@ dependencies = [
 
 [[package]]
 name = "buddy-adb"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-fake",
 ]
 
 [[package]]
 name = "buddy-cert"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-adb",
  "buddy-device",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-companion"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-adb",
  "buddy-device",
@@ -535,7 +535,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-device"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-adb",
  "buddy-fake",
@@ -544,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-fake"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-media",
  "crossbeam-channel",
@@ -555,7 +555,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-fastboot"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -563,14 +563,14 @@ dependencies = [
 
 [[package]]
 name = "buddy-media"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "image",
 ]
 
 [[package]]
 name = "buddy-messages"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-adb",
  "buddy-companion",
@@ -583,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-rt"
-version = "0.0.1"
+version = "0.1.0"
 dependencies = [
  "buddy-adb",
  "crossbeam-channel",

@@ -1,6 +1,6 @@
 [package]
 name = "buddy-fastboot"
-version = "0.0.1"
+version.workspace = true
 description = "Fastboot through the platform's fastboot program: argv only, a process group, a journal; image checks, the typed-serial rules and identity checks before a change"
 edition.workspace = true
 license.workspace = true

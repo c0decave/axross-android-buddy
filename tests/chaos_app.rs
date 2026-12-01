@@ -243,13 +243,14 @@ fn an_unplug_during_the_live_view_ends_its_workers() {
 /// while the same phone is listed again under its new transport id; the
 /// user has to find and click it, and every pane starts from scratch.
 #[test]
-#[ignore = "BUG-10: after a replug the selection stays on the gone entry, the phone is not followed"]
 fn after_a_replug_the_same_phone_is_selected_again() {
     chaos(Duration::from_secs(40), || {
         let f = Arc::new(FakeServer::start());
         let id = f.add_phone("REPLUG1", Phone::new("Pixel"));
         let mut g = Gui::new(f.addr);
         let key = g.opened();
+        // the view as the user left it
+        g.app.sessions.get_mut(&key).unwrap().tab = Tab::Logcat;
         let phone = f.phone(id);
         f.unplug(id);
         g.until(Duration::from_secs(5), "gone", |a| {
@@ -261,9 +262,15 @@ fn after_a_replug_the_same_phone_is_selected_again() {
                 .as_ref()
                 .is_some_and(|k| k.transport_id == Some(id2))
         });
+        // the same phone (its identity checked once opened): its view kept
+        let key2 = g.opened();
+        let tab = g.app.sessions[&key2].tab;
+        let old_left = !g.app.sessions.contains_key(&key);
         drop(g);
         f.close_streams(None);
         assert!(followed, "the selection stayed on the gone entry");
+        assert_eq!(tab, Tab::Logcat, "the view state was not carried");
+        assert!(old_left, "the gone entry is still kept");
     });
 }
 
@@ -884,5 +891,45 @@ fn an_outbox_under_the_old_key_is_taken_over() {
         let _ = id;
         drop(g);
         f.close_streams(None);
+    });
+}
+
+/// Chaos BUG-10, the other side: another phone with the same serial is
+/// selected too, but gets nothing of the old view and is said to be
+/// another phone.
+#[test]
+fn another_phone_under_the_same_serial_is_said_and_starts_fresh() {
+    chaos(Duration::from_secs(40), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone("REPLUG2", Phone::new("Pixel"));
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        g.app.sessions.get_mut(&key).unwrap().tab = Tab::Logcat;
+        f.unplug(id);
+        g.until(Duration::from_secs(5), "gone", |a| {
+            a.sessions.get(&key).is_none_or(|s| !s.present)
+        });
+        let mut other = Phone::new("Pixel");
+        other
+            .props
+            .insert("ro.build.fingerprint".into(), "other/build:15".into());
+        let id2 = f.add("REPLUG2", "device", Arc::new(std::sync::Mutex::new(other)));
+        g.until(Duration::from_secs(5), "followed", |a| {
+            a.selected
+                .as_ref()
+                .is_some_and(|k| k.transport_id == Some(id2))
+        });
+        let key2 = g.opened();
+        g.for_time(Duration::from_millis(100));
+        let s = &g.app.sessions[&key2];
+        let (tab, notice) = (s.tab, s.notice.clone());
+        drop(g);
+        f.close_streams(None);
+        assert_eq!(key2.transport_id, Some(id2));
+        assert_ne!(tab, Tab::Logcat, "another phone got the old view");
+        assert!(
+            notice.is_some_and(|(t, e)| e && t.contains("Another phone")),
+            "not said"
+        );
     });
 }

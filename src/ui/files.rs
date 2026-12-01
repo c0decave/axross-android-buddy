@@ -138,6 +138,15 @@ impl FilesPane {
     }
 
     /// The first listings, once the phone is open.
+    /// Where the view of a phone that came back stood (chaos BUG-10): the
+    /// folders and choices, never its transfers or a preview in flight.
+    pub fn carry_view(&mut self, old: &FilesPane) {
+        self.local_path = old.local_path.clone();
+        self.remote_path = old.remote_path.clone();
+        self.conflict = old.conflict;
+        self.preview_on = old.preview_on;
+    }
+
     pub fn start(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         if !self.started {
             self.started = true;

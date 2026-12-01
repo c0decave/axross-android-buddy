@@ -69,6 +69,15 @@ pub fn shown(t: &str) -> (std::borrow::Cow<'_, str>, bool) {
 }
 
 impl ShellPane {
+    /// The history and the lines of a phone that came back (chaos BUG-10);
+    /// nothing runs.
+    pub fn carry_view(&mut self, old: &ShellPane) {
+        self.input = old.input.clone();
+        self.history = old.history.clone();
+        self.lines = old.lines.clone();
+        self.bytes = old.bytes;
+    }
+
     pub fn stop(&mut self) {
         if let Some(c) = self.running.take() {
             c.cancel();

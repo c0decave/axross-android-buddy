@@ -223,6 +223,10 @@ pub struct App {
         buddy_device::identity::Identity,
         buddy_cert::android::Pending,
     )>,
+    /// The selected phone left and an entry with its serial came: it was
+    /// selected (chaos BUG-10); once opened, its identity decides whether
+    /// the old view state carries over. (old key)
+    following: Option<DeviceKey>,
 }
 
 impl App {
@@ -278,6 +282,7 @@ impl App {
             save_due: None,
             journals: Vec::new(),
             overlay_pending: Vec::new(),
+            following: None,
         }
     }
 
@@ -381,6 +386,8 @@ impl App {
                             s.device = Some(d);
                             s.identity = Some(i);
                             s.open_error = None;
+                            self.follow_up(&key);
+                            let s = self.sessions.get_mut(&key).unwrap();
                             s.files.start(&self.jobs, &key, s.device.as_ref().unwrap());
                         }
                         Err(e) => s.open_error = Some(e),
@@ -555,6 +562,48 @@ impl App {
 
     /// A new device list: generations bumped on any change, sessions made
     /// for new phones and marked gone for those that left.
+    /// `key` was opened: if it is the phone followed after a replug (chaos
+    /// BUG-10), the same phone (hardware serial, build, android_id) gets
+    /// the old entry's view state - never its running work; another one is
+    /// said.
+    fn follow_up(&mut self, key: &DeviceKey) {
+        let Some(old_key) = self.following.clone() else {
+            return;
+        };
+        if old_key.serial != key.serial || self.selected.as_ref() != Some(key) {
+            return;
+        }
+        self.following = None;
+        let Some(old) = self.sessions.remove(&old_key) else {
+            return;
+        };
+        let Some(s) = self.sessions.get_mut(key) else {
+            return;
+        };
+        let same = match (&old.identity, &s.identity, &old.device, &s.device) {
+            (Some(a), Some(b), Some(da), Some(db)) => {
+                a.serialno == b.serialno
+                    && a.fingerprint == b.fingerprint
+                    && da.android_id == db.android_id
+            }
+            (Some(a), Some(b), _, _) => a.serialno == b.serialno && a.fingerprint == b.fingerprint,
+            _ => false,
+        };
+        if same {
+            s.tab = old.tab;
+            s.files.carry_view(&old.files);
+            s.shell.carry_view(&old.shell);
+            s.logcat.carry_view(&old.logcat);
+            s.notice = Some(("The phone is back (connected again).".into(), false));
+        } else if old.identity.is_some() {
+            s.notice = Some((
+                "Another phone came with this serial: it is not the one that was here before."
+                    .into(),
+                true,
+            ));
+        }
+    }
+
     fn devices_changed(&mut self, list: Vec<DeviceEntry>) {
         if !list.is_empty() || self.server_down.is_none() {
             self.have_list = true;
@@ -597,10 +646,24 @@ impl App {
                 self.gens.remove(key);
             }
         }
-        // (gone phones are forgotten unless selected)
+        // (chaos BUG-10) the selected phone left and its serial is back
+        // under a new transport: follow it (its identity is checked once
+        // it is opened)
+        if let Some(sel) = self.selected.clone()
+            && self.sessions.get(&sel).is_some_and(|s| !s.present)
+            && let Some(e) = list
+                .iter()
+                .find(|e| e.serial == sel.serial && DeviceKey::of(e) != sel && e.state.usable())
+        {
+            self.following = Some(sel);
+            self.selected = Some(DeviceKey::of(e));
+        }
+        // (gone phones are forgotten unless selected or followed)
         let selected = self.selected.clone();
-        self.sessions
-            .retain(|k, s| s.present || Some(k) == selected.as_ref());
+        let followed = self.following.clone();
+        self.sessions.retain(|k, s| {
+            s.present || Some(k) == selected.as_ref() || Some(k) == followed.as_ref()
+        });
         if self.ask.as_ref().is_some_and(|a| {
             self.sessions
                 .get(&a.key)

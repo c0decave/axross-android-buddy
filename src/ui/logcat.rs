@@ -70,6 +70,16 @@ impl Default for LogcatPane {
 }
 
 impl LogcatPane {
+    /// The filter of a phone that came back (chaos BUG-10); the log is
+    /// read anew.
+    pub fn carry_view(&mut self, old: &LogcatPane) {
+        self.level = old.level;
+        self.tag = old.tag.clone();
+        self.text = old.text.clone();
+        self.regex = old.regex;
+        self.filter = old.filter.clone();
+    }
+
     pub fn start(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         if self.running.is_some() {
             return;

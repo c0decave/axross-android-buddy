@@ -61,6 +61,13 @@ const STYLE_WRITES: &[&str] = &[
     "global_style_mut",
     "all_styles_mut",
     "options_mut",
+    // (review 6, N6-L5: egui's memory holds the style options)
+    "options",
+    "dark_style",
+    "light_style",
+    "theme_preference",
+    "memory_mut",
+    "reset_style",
     "default_visuals",
     "default_style",
     "fallback_theme",
@@ -230,7 +237,13 @@ fn no_colour_is_written_outside_the_theme() {
     let theme = root.join("theme.rs");
     let mut hits = Vec::new();
     for f in files.iter().filter(|f| **f != theme) {
+        // (src/ui/keys_lock.rs writes egui's memory for the focus lock -
+        // nothing else of it)
+        let keys_lock = *f == root.join("ui").join("keys_lock.rs");
         for (n, p) in literals(&std::fs::read_to_string(f).unwrap()) {
+            if keys_lock && p == "memory_mut" {
+                continue;
+            }
             hits.push(format!("{}:{n}: {p}", f.display()));
         }
     }
@@ -281,6 +294,10 @@ fn the_scan_finds_what_it_must() {
         "use egui::style::Widgets as W; let w = W::dark();",
         "use egui::Visuals as V; let v = V::light();",
         "if ctx.system_theme() == Some(egui::Theme::Dark) {}",
+        // review 6's three
+        "ctx.memory_mut(|m| m.options.dark_style = m.options.light_style.clone());",
+        "let light = ui.ctx().memory(|m| m.options.light_style.clone()); ui.set_style(light);",
+        "ctx.memory(|m| { let mut d = (*m.options.dark_style).clone(); });",
     ] {
         assert!(n(bypass) >= 1, "missed: {bypass}");
     }
@@ -310,6 +327,9 @@ fn clippy_disallows_the_look_outside_the_theme() {
         "egui::Context::options_mut",
         "egui::Ui::visuals_mut",
         "egui::Ui::style_mut",
+        "egui::Ui::set_style",
+        "egui::Ui::reset_style",
+        "egui::Context::memory_mut",
         "egui::Theme::default_visuals",
         "egui::style::Widgets::light",
         "egui::Color32",
@@ -323,8 +343,16 @@ fn clippy_disallows_the_look_outside_the_theme() {
     sources(&src, &mut files);
     for f in files {
         let t = std::fs::read_to_string(&f).unwrap();
-        let allows =
-            t.contains("clippy::disallowed_methods") || t.contains("clippy::disallowed_types");
-        assert_eq!(allows, f == src.join("theme.rs"), "{}", f.display());
+        let methods = t.contains("clippy::disallowed_methods");
+        let types = t.contains("clippy::disallowed_types");
+        // (the theme module; the focus lock, for egui's memory only)
+        let keys_lock = f == src.join("ui").join("keys_lock.rs");
+        assert_eq!(
+            methods,
+            f == src.join("theme.rs") || keys_lock,
+            "{}",
+            f.display()
+        );
+        assert_eq!(types, f == src.join("theme.rs"), "{}", f.display());
     }
 }

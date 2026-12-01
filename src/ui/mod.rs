@@ -11,6 +11,7 @@ pub mod devices;
 pub mod fastboot;
 pub mod files;
 pub mod info;
+pub mod keys_lock;
 pub mod logcat;
 pub mod messages;
 pub mod network;

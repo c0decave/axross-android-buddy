@@ -671,17 +671,7 @@ impl ScreenPane {
         if !response.has_focus() {
             return;
         }
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                response.id,
-                egui::EventFilter {
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                    escape: true,
-                },
-            )
-        });
+        super::keys_lock::keep_keys(ui, response.id);
         let events = ui.input(|i| i.events.clone());
         for e in events {
             match e {

@@ -37,7 +37,7 @@ fn main() -> eframe::Result<()> {
     };
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
     let settings = axross_android_buddy::settings::load();
-    let options = eframe::NativeOptions {
+    let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("axross-android-buddy")
             .with_app_id("axross-android-buddy")
@@ -48,7 +48,7 @@ fn main() -> eframe::Result<()> {
     };
     let result = eframe::run_native(
         "axross-android-buddy",
-        options,
+        native,
         Box::new(move |cc| {
             let mut app = App::with_settings(&cc.egui_ctx, Adb::new(server), home, settings);
             // the custom themes are read by a worker (review 3, N3-L6)

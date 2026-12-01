@@ -183,9 +183,12 @@ impl Worker {
         });
     }
 
-    /// The outbox key: the serial and the phone's android_id (hashed into
-    /// the folder's name by [`Outbox::open`]; never on disk as such).
-    fn outbox_key(&self) -> Result<String, String> {
+    /// The outbox key: the phone's hardware serial and android_id (hashed
+    /// into the folder's name by [`Outbox::open`]; never on disk as such),
+    /// never the adb serial, which over Wi-Fi is an address (chaos BUG-13).
+    /// Second, the older key (adb serial and android_id), to take an
+    /// outbox kept under it over.
+    fn outbox_key(&self) -> Result<(String, String), String> {
         let id = self
             .dev
             .text(
@@ -199,7 +202,20 @@ impl Worker {
         if id.is_empty() || id == "null" || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
             return Err("the phone's identity (android_id) can't be read".into());
         }
-        Ok(format!("phone:{}:android_id:{id}", self.key.serial))
+        let serialno = self
+            .dev
+            .text(&buddy_device::Cmd::new("getprop").lit("ro.serialno"))
+            .map_err(|e| format!("the phone's identity can't be read: {e}"))?;
+        let serialno: String = serialno
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_graphic())
+            .take(64)
+            .collect();
+        Ok((
+            buddy_messages::outbox::phone_key(&serialno, id),
+            format!("phone:{}:android_id:{id}", self.key.serial),
+        ))
     }
 
     /// Why this phone must not send now, if it must not: a placeholder
@@ -231,10 +247,17 @@ impl Worker {
                     .into(),
             );
         }
-        let ob = match self
-            .outbox_key()
-            .and_then(|k| Outbox::open(&outbox_root(), &k).map_err(|e| e.to_string()))
-        {
+        let root = outbox_root();
+        let ob = match self.outbox_key().and_then(|(k, legacy)| {
+            let ob = Outbox::open(&root, &k).map_err(|e| e.to_string())?;
+            // the outbox under the older key (this adb serial): taken over
+            if let Some(old) = Outbox::existing(&root, &legacy)
+                && let Ok(Some(_c)) = old.claim()
+            {
+                let _ = ob.adopt(&old, &|_| true);
+            }
+            Ok(ob)
+        }) {
             Ok(ob) => ob,
             Err(e) => {
                 self.emit(MsgEvent::State {
@@ -300,6 +323,7 @@ impl Worker {
                             .unwrap_or_default(),
                     });
                     self.load_threads();
+                    self.adopt_by_store();
                     self.recheck_not_sent();
                     self.serve();
                     let why = self.session.take().map(|s| s.reason()).unwrap_or_default();
@@ -603,6 +627,31 @@ impl Worker {
         {
             *x = e;
             self.snapshot(Vec::new());
+        }
+    }
+
+    /// Sends of this phone's companion send store kept in another outbox
+    /// (made under an earlier adb serial before the key was the phone's
+    /// own: chaos BUG-13) are taken over - from outboxes no other worker
+    /// serves.
+    fn adopt_by_store(&mut self) {
+        let (Some(ob), Some(s), Some(_)) = (&self.outbox, &self.session, &self.claim) else {
+            return;
+        };
+        let Some(store) = s.hello.sends.as_ref().map(|x| x.store.clone()) else {
+            return;
+        };
+        let mut moved = 0;
+        for other in Outbox::all(&outbox_root()) {
+            if other.dir == ob.dir {
+                continue;
+            }
+            if let Ok(Some(_c)) = other.claim() {
+                moved += ob.adopt(&other, &|e| e.store == store).unwrap_or(0);
+            }
+        }
+        if moved > 0 {
+            self.reload();
         }
     }
 

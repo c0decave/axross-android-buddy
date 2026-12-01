@@ -607,7 +607,6 @@ fn a_flapping_link_does_not_make_the_messages_worker_storm() {
 /// phone says") vanish from view, are never asked about again, and the user
 /// may write the message anew. The same holds for USB vs Wi-Fi.
 #[test]
-#[ignore = "BUG-13: after a Wi-Fi roam (new ip:port serial) the phone's '?' sends vanish (outbox keyed by the adb serial)"]
 fn a_wifi_roam_keeps_the_phones_open_sends() {
     chaos(Duration::from_secs(60), || {
         use axross_android_buddy::ui::messages::parse_recipients;
@@ -839,5 +838,52 @@ fn taps_during_a_stall_are_dropped_and_said() {
         f.close_streams(None);
         assert!(said, "the user was not told the taps were dropped");
         assert_eq!(done, 0, "a tap given during the stall was done later");
+    });
+}
+
+/// Chaos BUG-13, the move: an outbox kept under the older key (the adb
+/// serial and android_id) is taken over by the phone's own key when its
+/// Messages tab opens - its "?" send is shown, asked about, found sent.
+#[test]
+fn an_outbox_under_the_old_key_is_taken_over() {
+    chaos(Duration::from_secs(40), || {
+        use buddy_messages::{Entry, Outbox, Phase, State, Summary};
+        let f = FakeServer::start();
+        let p = Phone::default().with_companion(FakeCompanion::new());
+        let android_id = p.android_id.clone();
+        let store = p.companion.as_ref().unwrap().store.clone();
+        let id = f.add_phone("OLDKEY1", p);
+        // a "?" send of this phone, in the outbox under the old key
+        let root = axross_android_buddy::messages::outbox_root();
+        let old = Outbox::open(&root, &format!("phone:OLDKEY1:android_id:{android_id}")).unwrap();
+        let mut e = Entry::new(vec!["+15555215554".into()], "old key".into(), -1, store, 1);
+        e.phase = Phase::Handed;
+        e.set_all(State::Unknown);
+        old.put(&e).unwrap();
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        g.start_messages(&key);
+        g.until(Duration::from_secs(10), "the old send shown", |a| {
+            a.sessions[&key]
+                .messages
+                .outbox
+                .iter()
+                .any(|x| x.client_ref == e.client_ref)
+        });
+        assert!(
+            old.get(&e.client_ref).unwrap().is_none(),
+            "left in the old outbox"
+        );
+        let shown = g.app.sessions[&key]
+            .messages
+            .outbox
+            .iter()
+            .find(|x| x.client_ref == e.client_ref)
+            .unwrap()
+            .summary();
+        assert_ne!(shown, Summary::NotSent);
+        let _ = id;
+        drop(g);
+        f.close_streams(None);
     });
 }

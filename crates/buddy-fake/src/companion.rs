@@ -135,7 +135,9 @@ impl FakeCompanion {
             open_sessions: Vec::new(),
             next_session: 1,
             says_sessions: true,
-            store: "6feebacd6df89e21d7171200838883d5".into(),
+            // (each companion made has a store of its own, as each install
+            // on a phone has)
+            store: nonce()[..32].to_owned(),
             next_id: 1_530_497_217,
             dropped_through: 1_530_496_950,
             sends: Vec::new(),

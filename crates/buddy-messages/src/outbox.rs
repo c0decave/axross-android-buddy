@@ -209,6 +209,28 @@ pub const KEEP_DONE: Duration = Duration::from_secs(30 * 86_400);
 /// Tombstones are kept this long (an older write comes within a session).
 pub const KEEP_ENDED: Duration = Duration::from_secs(7 * 86_400);
 
+/// A key's folder name: 12 bytes of its SHA-256 (the key never on disk).
+fn folder_name(key: &str) -> String {
+    let h = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
+    h.as_ref()[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// A phone's outbox key that survives a new adb serial (a Wi-Fi roam, USB
+/// against Wi-Fi: chaos BUG-13): its hardware serial (`ro.serialno`) and
+/// 16 bytes of the SHA-256 of its android_id - as the concurrency design's
+/// PhoneId.
+pub fn phone_key(serialno: &str, android_id: &str) -> String {
+    let h = ring::digest::digest(&ring::digest::SHA256, android_id.as_bytes());
+    let id: String = h.as_ref()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("phone-id:{serialno}:{id}")
+}
+
 fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -264,14 +286,62 @@ fn lock_at(p: &Path, f: fs::File) -> io::Result<Locked> {
 impl Outbox {
     /// The outbox of one phone (`key`: what names it, hashed for the folder).
     pub fn open(root: &Path, key: &str) -> io::Result<Outbox> {
-        let h = ring::digest::digest(&ring::digest::SHA256, key.as_bytes());
-        let name: String = h.as_ref()[..12]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        let dir = root.join(name);
+        let dir = root.join(folder_name(key));
         private_dir(&dir)?;
         Ok(Outbox { dir })
+    }
+
+    /// The outbox of `key` if it is there (nothing made).
+    pub fn existing(root: &Path, key: &str) -> Option<Outbox> {
+        let dir = root.join(folder_name(key));
+        dir.is_dir().then_some(Outbox { dir })
+    }
+
+    /// Every outbox under `root`.
+    pub fn all(root: &Path) -> Vec<Outbox> {
+        let Ok(rd) = fs::read_dir(root) else {
+            return Vec::new();
+        };
+        rd.filter_map(|d| d.ok())
+            .filter(|d| {
+                let n = d.file_name();
+                let n = n.to_string_lossy();
+                n.len() == 24 && n.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+            .filter(|d| d.path().is_dir())
+            .map(|d| Outbox { dir: d.path() })
+            .collect()
+    }
+
+    /// Moves the sends of `from` that `take` accepts into this outbox (an
+    /// outbox kept under an older key: chaos BUG-13). Each under its lease
+    /// in `from`: written here first, then forgotten there - never lost,
+    /// at worst (a crash between) in both, where this one's copy is the
+    /// one read. One already here is left where it is. The count moved.
+    pub fn adopt(&self, from: &Outbox, take: &dyn Fn(&Entry) -> bool) -> io::Result<usize> {
+        if from.dir == self.dir {
+            return Ok(0);
+        }
+        let (entries, _) = from.load()?;
+        let mut n = 0;
+        for e in entries {
+            if !take(&e) {
+                continue;
+            }
+            let Ok(Some(lease)) = from.lease(&e.client_ref) else {
+                continue;
+            };
+            let Ok(Some(e)) = from.get(&e.client_ref) else {
+                continue;
+            };
+            if self.get(&e.client_ref)?.is_some() || self.path(&e.client_ref, "ended")?.exists() {
+                continue;
+            }
+            self.put(&e)?;
+            from.forget_held(&e.client_ref, &lease)?;
+            n += 1;
+        }
+        Ok(n)
     }
 
     fn path(&self, r: &str, ext: &str) -> io::Result<PathBuf> {
@@ -482,6 +552,34 @@ mod tests {
         let d = std::env::temp_dir().join(format!("buddy-ob-{n}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         d
+    }
+
+    /// Chaos BUG-13: an outbox under an older key is taken over - each send
+    /// moved under its lease, one held elsewhere or already here left alone.
+    #[test]
+    fn adopt_moves_what_is_free_and_new() {
+        let root = tmp("adopt");
+        let old = Outbox::open(&root, "phone:10.0.0.5:5555:android_id:abc").unwrap();
+        let new = Outbox::open(&root, &phone_key("SER1", "abc")).unwrap();
+        assert_ne!(old.dir, new.dir);
+        let a = Entry::new(vec!["+1".into()], "a".into(), -1, "s1".into(), 5);
+        let b = Entry::new(vec!["+1".into()], "b".into(), -1, "s1".into(), 5);
+        let c = Entry::new(vec!["+1".into()], "c".into(), -1, "other".into(), 5);
+        for e in [&a, &b, &c] {
+            old.put(e).unwrap();
+        }
+        let held = old.lease(&b.client_ref).unwrap().unwrap();
+        let n = new.adopt(&old, &|e| e.store == "s1").unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(new.get(&a.client_ref).unwrap(), Some(a.clone()));
+        assert_eq!(old.get(&a.client_ref).unwrap(), None);
+        // held elsewhere: stays; another store: stays
+        assert!(old.get(&b.client_ref).unwrap().is_some());
+        assert!(old.get(&c.client_ref).unwrap().is_some());
+        drop(held);
+        assert_eq!(new.adopt(&old, &|e| e.store == "s1").unwrap(), 1);
+        assert_eq!(Outbox::all(&root).len(), 2);
+        assert!(Outbox::existing(&root, "phone:nothing").is_none());
     }
 
     #[test]

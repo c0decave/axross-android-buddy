@@ -280,11 +280,12 @@ impl Worker {
 
     fn run(&mut self) {
         self.open_outbox();
-        let mut backoff = Duration::from_millis(500);
+        // (reset only after a healthy stretch: chaos BUG-09)
+        let mut backoff = crate::backoff::Backoff::new();
         while !self.cancel.is_cancelled() {
             match self.connect() {
                 Ok(s) => {
-                    backoff = Duration::from_millis(500);
+                    backoff.up();
                     let _ = s.call(
                         "subscribe",
                         json!({"events": ["message.received", "messages.changed"]}),
@@ -331,11 +332,10 @@ impl Worker {
                     detail: e.to_string(),
                 }),
             }
-            let until = Instant::now() + backoff;
+            let until = Instant::now() + backoff.down();
             while Instant::now() < until && !self.cancel.is_cancelled() {
                 self.offline_cmds();
             }
-            backoff = (backoff * 2).min(Duration::from_secs(15));
         }
     }
 

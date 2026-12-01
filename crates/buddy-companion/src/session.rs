@@ -27,6 +27,13 @@ pub const MAX_EVENT_JSON: usize = 1024 * 1024;
 pub const EVENT_BYTES: usize = 8 * 1024 * 1024;
 /// MEDIA frames kept; a new one pushes the oldest out.
 pub const MEDIA_QUEUE: usize = 4;
+/// Liveness (chaos BUG-06): after this much read silence a `ping` goes...
+pub const PING_AFTER: Duration = Duration::from_secs(5);
+/// ... and must be answered within this ...
+pub const PING_TIMEOUT: Duration = Duration::from_secs(3);
+/// ... or after this many misses in a row the session is closed (a peer
+/// gone without FIN or RST: Wi-Fi lost, Doze, a frozen companion).
+pub const PING_MISSES: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
@@ -247,18 +254,130 @@ impl Hello {
 
 type Pending = Arc<Mutex<HashMap<u64, Sender<Result<Value, Error>>>>>;
 
-pub struct Session {
+/// What the session's caller, its reader and its heartbeat share.
+struct Wire {
     writer: Mutex<Conn>,
     pending: Pending,
     next_id: AtomicU64,
+    closed: AtomicBool,
+    reason: Mutex<Option<String>>,
+    cancel: Cancel,
+    /// When the last frame came (ms since `origin`).
+    last_rx: AtomicU64,
+    origin: Instant,
+    /// The last `ping` answer (the companion may put its state there).
+    last_ping: Mutex<Option<Value>>,
+}
+
+impl Wire {
+    fn since_origin(&self) -> u64 {
+        self.origin.elapsed().as_millis() as u64
+    }
+
+    fn heard(&self) {
+        self.last_rx.store(self.since_origin(), Ordering::SeqCst);
+    }
+
+    fn silent_for(&self) -> Duration {
+        Duration::from_millis(
+            self.since_origin()
+                .saturating_sub(self.last_rx.load(Ordering::SeqCst)),
+        )
+    }
+
+    fn reason(&self) -> String {
+        self.reason
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "closed".into())
+    }
+
+    fn close(&self) {
+        self.cancel.cancel();
+        if let Ok(w) = self.writer.lock() {
+            w.shutdown();
+        }
+    }
+
+    fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(Error::NotWritten(self.reason()));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let bytes = frame::json(&json!({"id": id, "method": method, "params": params}))
+            .map_err(|e| Error::NotWritten(e.to_string()))?;
+        let (tx, rx) = bounded(1);
+        self.pending.lock().unwrap().insert(id, tx);
+        let written = {
+            let mut w = self.writer.lock().unwrap();
+            w.set_ctl(Ctl::timeout(Duration::from_secs(10)).with_cancel(&self.cancel));
+            w.write_all(&bytes)
+        };
+        if let Err(e) = written {
+            self.pending.lock().unwrap().remove(&id);
+            return Err(e.into());
+        }
+        let deadline = Instant::now() + timeout;
+        let r = rx.recv_deadline(deadline);
+        self.pending.lock().unwrap().remove(&id);
+        match r {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(e),
+            Err(_) if self.closed.load(Ordering::SeqCst) => Err(Error::Closed(self.reason())),
+            Err(_) => Err(Error::Timeout),
+        }
+    }
+}
+
+/// The heartbeat (chaos BUG-06): a `ping` after [`PING_AFTER`] of read
+/// silence; [`PING_MISSES`] unanswered in a row close the session, so its
+/// reader ends and the supervisors reconnect. Ends with the session.
+fn heartbeat(wire: &Wire, stop: &Receiver<()>, after: Duration, timeout: Duration, misses: u32) {
+    let mut missed = 0;
+    loop {
+        match stop.recv_timeout(Duration::from_millis(200)) {
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            _ => return,
+        }
+        if wire.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        if wire.silent_for() < after {
+            missed = 0;
+            continue;
+        }
+        match wire.call("ping", json!({}), timeout) {
+            Ok(v) => {
+                missed = 0;
+                *wire.last_ping.lock().unwrap() = Some(v);
+            }
+            Err(Error::Timeout) => {
+                missed += 1;
+                if missed >= misses {
+                    let why = format!(
+                        "no answer from the phone for {} s",
+                        wire.silent_for().as_secs()
+                    );
+                    wire.reason.lock().unwrap().get_or_insert(why);
+                    wire.close();
+                    return;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+pub struct Session {
+    wire: Arc<Wire>,
     events: Receiver<Event>,
     media: Receiver<MediaFrame>,
-    closed: Arc<AtomicBool>,
-    reason: Arc<Mutex<Option<String>>>,
     dropped_events: Arc<AtomicU64>,
     dropped_media: Arc<AtomicU64>,
     event_bytes: Arc<AtomicUsize>,
-    cancel: Cancel,
+    /// Dropped with the session: the heartbeat ends.
+    _stop: Sender<()>,
     pub hello: Hello,
 }
 
@@ -359,21 +478,37 @@ impl Session {
     }
 
     fn run(conn: Conn, hello: Hello) -> Result<Session, Error> {
+        Session::run_with(conn, hello, PING_AFTER, PING_TIMEOUT, PING_MISSES)
+    }
+
+    fn run_with(
+        conn: Conn,
+        hello: Hello,
+        ping_after: Duration,
+        ping_timeout: Duration,
+        ping_misses: u32,
+    ) -> Result<Session, Error> {
         let cancel = Cancel::new();
         let mut reader = conn.try_clone(Ctl::until_cancelled().with_cancel(&cancel))?;
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let wire = Arc::new(Wire {
+            writer: Mutex::new(conn),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: AtomicU64::new(3),
+            closed: AtomicBool::new(false),
+            reason: Mutex::new(None),
+            cancel,
+            last_rx: AtomicU64::new(0),
+            origin: Instant::now(),
+            last_ping: Mutex::new(None),
+        });
         let (ev_tx, ev_rx) = bounded(EVENT_QUEUE);
         let (media_tx, media_rx) = bounded(MEDIA_QUEUE);
-        let closed = Arc::new(AtomicBool::new(false));
-        let reason = Arc::new(Mutex::new(None));
         let dropped_events = Arc::new(AtomicU64::new(0));
         let dropped_media = Arc::new(AtomicU64::new(0));
         let event_bytes = Arc::new(AtomicUsize::new(0));
         {
-            let (pending, closed, reason, de, dm, media_rx, eb) = (
-                pending.clone(),
-                closed.clone(),
-                reason.clone(),
+            let (wire, de, dm, media_rx, eb) = (
+                wire.clone(),
                 dropped_events.clone(),
                 dropped_media.clone(),
                 media_rx.clone(),
@@ -384,71 +519,64 @@ impl Session {
                 .spawn(move || {
                     let end = read_loop(
                         &mut reader,
-                        &pending,
+                        &wire,
                         &ev_tx,
                         &media_tx,
                         &media_rx,
                         &de,
                         &dm,
                         &eb,
-                        &reason,
                     );
-                    closed.store(true, Ordering::SeqCst);
-                    let why = reason
+                    wire.closed.store(true, Ordering::SeqCst);
+                    let why = wire
+                        .reason
                         .lock()
                         .unwrap()
                         .clone()
                         .unwrap_or_else(|| end.unwrap_or_else(|| "closed".into()));
-                    for (_, tx) in pending.lock().unwrap().drain() {
+                    for (_, tx) in wire.pending.lock().unwrap().drain() {
                         let _ = tx.try_send(Err(Error::Closed(why.clone())));
                     }
                 })
                 .map_err(|e| Error::Adb(AdbError::Io(e.to_string())))?;
         }
+        let (stop_tx, stop_rx) = bounded::<()>(0);
+        {
+            let w = wire.clone();
+            let spawned = std::thread::Builder::new()
+                .name("buddy-companion-ping".into())
+                .spawn(move || heartbeat(&w, &stop_rx, ping_after, ping_timeout, ping_misses));
+            if let Err(e) = spawned {
+                wire.close();
+                return Err(Error::Adb(AdbError::Io(e.to_string())));
+            }
+        }
         Ok(Session {
-            writer: Mutex::new(conn),
-            pending,
-            next_id: AtomicU64::new(3),
+            wire,
             events: ev_rx,
             media: media_rx,
-            closed,
-            reason,
             dropped_events,
             dropped_media,
             event_bytes,
-            cancel,
+            _stop: stop_tx,
             hello,
         })
     }
 
     /// A request and its answer's `result`.
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(Error::NotWritten(self.reason()));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let bytes = frame::json(&json!({"id": id, "method": method, "params": params}))
-            .map_err(|e| Error::NotWritten(e.to_string()))?;
-        let (tx, rx) = bounded(1);
-        self.pending.lock().unwrap().insert(id, tx);
-        let written = {
-            let mut w = self.writer.lock().unwrap();
-            w.set_ctl(Ctl::timeout(Duration::from_secs(10)).with_cancel(&self.cancel));
-            w.write_all(&bytes)
-        };
-        if let Err(e) = written {
-            self.pending.lock().unwrap().remove(&id);
-            return Err(e.into());
-        }
-        let deadline = Instant::now() + timeout;
-        let r = rx.recv_deadline(deadline);
-        self.pending.lock().unwrap().remove(&id);
-        match r {
-            Ok(Ok(v)) => Ok(v),
-            Ok(Err(e)) => Err(e),
-            Err(_) if self.closed.load(Ordering::SeqCst) => Err(Error::Closed(self.reason())),
-            Err(_) => Err(Error::Timeout),
-        }
+        self.wire.call(method, params, timeout)
+    }
+
+    /// How long nothing has come from the companion (frames, answers,
+    /// events): above [`PING_AFTER`] the heartbeat is asking.
+    pub fn silent_for(&self) -> Duration {
+        self.wire.silent_for()
+    }
+
+    /// The last heartbeat's answer, if one was needed yet.
+    pub fn last_ping(&self) -> Option<Value> {
+        self.wire.last_ping.lock().unwrap().clone()
     }
 
     pub fn events(&self) -> &Receiver<Event> {
@@ -460,16 +588,12 @@ impl Session {
     }
 
     pub fn is_open(&self) -> bool {
-        !self.closed.load(Ordering::SeqCst)
+        !self.wire.closed.load(Ordering::SeqCst)
     }
 
     /// Why it ended ("closed" when nobody said).
     pub fn reason(&self) -> String {
-        self.reason
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| "closed".into())
+        self.wire.reason()
     }
 
     /// Bytes of events (their JSON frames) waiting now.
@@ -487,10 +611,7 @@ impl Session {
     }
 
     pub fn close(&self) {
-        self.cancel.cancel();
-        if let Ok(w) = self.writer.lock() {
-            w.shutdown();
-        }
+        self.wire.close();
     }
 }
 
@@ -526,15 +647,16 @@ fn take_share(pool: &AtomicUsize, size: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn read_loop(
     conn: &mut Conn,
-    pending: &Pending,
+    wire: &Wire,
     events: &Sender<Event>,
     media: &Sender<MediaFrame>,
     media_rx: &Receiver<MediaFrame>,
     dropped_events: &AtomicU64,
     dropped_media: &AtomicU64,
     event_bytes: &Arc<AtomicUsize>,
-    reason: &Mutex<Option<String>>,
 ) -> Option<String> {
+    let pending = &wire.pending;
+    let reason = &wire.reason;
     loop {
         let f = match frame::read(conn) {
             Ok(Some(f)) => f,
@@ -542,6 +664,7 @@ fn read_loop(
             Err(AdbError::Cancelled) => return Some("closed here".into()),
             Err(e) => return Some(e.to_string()),
         };
+        wire.heard();
         match f {
             Frame::Json(b) => {
                 // (review 2, N-L8) with no call waiting for an answer, a

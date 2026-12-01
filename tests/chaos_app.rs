@@ -271,7 +271,6 @@ fn after_a_replug_the_same_phone_is_selected_again() {
 /// view streams. The state stays "Streaming" over a frozen picture and the
 /// supervisor never reconnects.
 #[test]
-#[ignore = "BUG-06: a silent companion leaves the live view 'Streaming' over a frozen picture"]
 fn a_silent_companion_is_shown_and_reconnected() {
     chaos(Duration::from_secs(60), || {
         let f = FakeServer::start();
@@ -297,6 +296,15 @@ fn a_silent_companion_is_shown_and_reconnected() {
             a.sessions[&key].screen.state != LinkState::Streaming
         });
         let shown = g.app.sessions[&key].screen.frames_shown;
+        // said as "Reconnecting", the last picture kept under it
+        let state = g.app.sessions[&key].screen.state;
+        let kept = g.app.sessions[&key].screen.has_picture();
+        // ... and the supervisor connects again: streaming anew
+        let back = noticed
+            && g.watch(Duration::from_secs(25), |a| {
+                a.sessions[&key].screen.state == LinkState::Streaming
+                    && a.sessions[&key].screen.frames_shown > shown + 3
+            });
         drop(g);
         drop(px);
         f.close_streams(None);
@@ -304,12 +312,14 @@ fn a_silent_companion_is_shown_and_reconnected() {
             noticed,
             "still 'Streaming' 30 s after the companion went silent (frames {frozen_at} -> {shown})"
         );
+        assert_eq!(state, LinkState::Reconnecting);
+        assert!(kept, "the last picture is gone");
+        assert!(back, "not streaming again after the reconnect");
     });
 }
 
 /// BUG-06 in the Messages tab: "connected" while the companion is silent.
 #[test]
-#[ignore = "BUG-06: a silent companion leaves the Messages tab 'connected'"]
 fn a_silent_companion_is_not_shown_connected() {
     chaos(Duration::from_secs(60), || {
         let f = FakeServer::start();
@@ -543,7 +553,6 @@ fn a_flapping_companion_link_is_retried_with_backoff() {
 /// `sha256sum` of the APK, `am start-foreground-service` with a new token,
 /// a handshake).
 #[test]
-#[ignore = "BUG-09: the Messages worker reconnects ~2/s for ever on a flapping link (backoff reset on connect)"]
 fn a_flapping_link_does_not_make_the_messages_worker_storm() {
     chaos(Duration::from_secs(60), || {
         let f = FakeServer::start();

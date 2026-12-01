@@ -104,7 +104,6 @@ fn ping(s: &Session, t: Duration) -> Result<serde_json::Value, Error> {
 /// "connected", and the supervisors never reconnect. Calls time out one by
 /// one, but none of them closes the session.
 #[test]
-#[ignore = "BUG-06: a half-open companion session stays is_open() for ever (no heartbeat / liveness)"]
 fn a_silent_companion_is_noticed_and_the_session_closes() {
     chaos(Duration::from_secs(60), || {
         let r = Rig::new(FakeCompanion::new());
@@ -118,36 +117,30 @@ fn a_silent_companion_is_noticed_and_the_session_closes() {
         ));
         // ... but the session should close within a liveness bound
         let closed = eventually(Duration::from_secs(30), || !s.is_open());
+        let why = s.reason();
         drop(s);
         r.end();
         assert!(
             closed,
             "the session still says open 30 s after the peer went silent"
         );
+        assert!(why.contains("no answer from the phone"), "{why}");
     });
 }
 
-/// What BUG-06 looks like today: open for as long as one waits.
+/// BUG-06, the other side: a quiet but live companion (nothing to say for
+/// longer than the heartbeat's silence limit) is pinged, answers, and the
+/// session stays open - the heartbeat never closes a live peer.
 #[test]
-fn today_a_half_open_session_stays_open() {
+fn a_quiet_live_session_stays_open() {
     chaos(Duration::from_secs(30), || {
         let r = Rig::new(FakeCompanion::new());
         let s = r.session();
         ping(&s, Duration::from_secs(5)).unwrap();
-        r.link().cut(Cut::HalfOpen);
-        let t0 = Instant::now();
-        assert!(matches!(
-            ping(&s, Duration::from_secs(2)),
-            Err(Error::Timeout)
-        ));
-        assert!(matches!(
-            ping(&s, Duration::from_secs(2)),
-            Err(Error::Timeout)
-        ));
-        assert!(t0.elapsed() < Duration::from_secs(5));
-        std::thread::sleep(Duration::from_secs(2));
-        assert!(s.is_open(), "(fixed? then un-ignore the BUG-06 test)");
-        // closing it here ends its reader
+        std::thread::sleep(Duration::from_secs(13));
+        assert!(s.is_open(), "closed: {}", s.reason());
+        assert!(s.last_ping().is_some(), "the heartbeat never asked");
+        assert!(s.silent_for() < Duration::from_secs(6));
         drop(s);
         r.end();
     });

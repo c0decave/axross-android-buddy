@@ -39,6 +39,11 @@ pub struct ViewFrame {
     pub size: [u32; 2],
 }
 
+/// Read silence on the screen session after which the picture counts as
+/// stale: the heartbeat's ping went and was not answered at once.
+pub const STALE_AFTER: Duration =
+    Duration::from_millis(buddy_companion::session::PING_AFTER.as_millis() as u64 + 2000);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkState {
     Starting,
@@ -219,6 +224,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             phone_rec: None,
             adb_input: false,
             adb_chosen: false,
+            backoff: crate::backoff::Backoff::new(),
+            stale: false,
         };
         sup.run();
         sup.emit(LinkEvent::State(LinkState::Stopped, String::new()));
@@ -258,6 +265,10 @@ struct Supervisor {
     adb_input: bool,
     /// The user chose "control over ADB" (review 2, N-M1).
     adb_chosen: bool,
+    backoff: crate::backoff::Backoff,
+    /// The stream is silent past the heartbeat's limit: the picture is
+    /// stale, input is paused (chaos BUG-06, BUG-15).
+    stale: bool,
 }
 
 enum Outcome {
@@ -289,7 +300,6 @@ impl Supervisor {
     }
 
     fn run(&mut self) {
-        let mut backoff = Duration::from_millis(500);
         let mut use_companion = self.opts.use_companion;
         while !self.cancel.is_cancelled() {
             let outcome = if use_companion {
@@ -321,14 +331,15 @@ impl Supervisor {
                 }
                 Outcome::Again(why) => {
                     self.state(LinkState::Reconnecting, why);
-                    if !self.wait(backoff) {
+                    // (reset only after a healthy stretch, with jitter:
+                    // chaos BUG-09)
+                    let pause = self.backoff.down();
+                    if !self.wait(pause) {
                         return;
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(5));
                     continue;
                 }
             }
-            backoff = Duration::from_millis(500);
         }
     }
 
@@ -437,25 +448,48 @@ impl Supervisor {
             return Outcome::Again(e.to_string());
         }
         self.state(LinkState::Streaming, "");
+        self.backoff.up();
+        self.stale = false;
         let screen = Arc::new(screen);
         let decoding = self.decoder(screen.clone());
+        let mut said_silent = 0;
         // commands while the stream lives
         loop {
             if self.cancel.is_cancelled() {
                 let _ = remote::screen_stop(self.control.as_ref().unwrap());
                 decoding.store(false, Ordering::SeqCst);
+                self.stale = false;
                 return Outcome::End(None);
             }
             self.take_cmds(Duration::from_millis(100));
             let control_open = self.control.as_ref().is_some_and(Session::is_open);
             if !screen.is_open() || !control_open {
                 decoding.store(false, Ordering::SeqCst);
+                self.stale = false;
                 let why = if screen.is_open() {
                     "the control connection ended".into()
                 } else {
                     screen.reason()
                 };
                 return Outcome::Again(why);
+            }
+            // (chaos BUG-06) the heartbeat asks after PING_AFTER of
+            // silence; unanswered a moment later, the picture is stale:
+            // never "Streaming" over it (it stays, marked), input paused
+            let silent = screen.silent_for();
+            if silent >= STALE_AFTER {
+                let secs = silent.as_secs();
+                if !self.stale || secs != said_silent {
+                    self.stale = true;
+                    said_silent = secs;
+                    self.state(
+                        LinkState::Reconnecting,
+                        format!("no answer from the phone for {secs} s"),
+                    );
+                }
+            } else if self.stale {
+                self.stale = false;
+                self.state(LinkState::Streaming, "");
             }
         }
     }

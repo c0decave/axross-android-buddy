@@ -468,7 +468,6 @@ fn a_slow_lossy_link_moves_a_tree_exactly() {
 /// Cancel is not heard for up to 15 s per check (a delete: the first check
 /// comes before anything else).
 #[test]
-#[ignore = "BUG-14: still_same() ignores the job's cancel: Cancel waits up to 15 s on a hung server"]
 fn cancel_is_heard_at_once_on_a_hung_server() {
     chaos(Duration::from_secs(40), || {
         let f = Arc::new(FakeServer::start());

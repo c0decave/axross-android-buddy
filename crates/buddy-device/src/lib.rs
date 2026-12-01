@@ -62,20 +62,28 @@ impl Device {
 
     /// `settings get secure android_id`, when the phone says one.
     fn read_android_id(&self) -> Option<String> {
+        self.read_android_id_ctl(&Ctl::timeout(SHORT))
+            .ok()
+            .flatten()
+    }
+
+    /// As [`Device::read_android_id`], under `ctl`; Err when it can't ask.
+    fn read_android_id_ctl(&self, ctl: &Ctl) -> Result<Option<String>> {
         let t = self
-            .text(
+            .run_ok(
                 &Cmd::new("settings")
                     .lit("get")
                     .lit("secure")
                     .lit("android_id"),
-            )
-            .ok()?;
+                ctl,
+            )?
+            .stdout_text();
         let id = t.trim();
-        (!id.is_empty()
+        Ok((!id.is_empty()
             && id != "null"
             && id.len() <= 64
             && id.bytes().all(|c| c.is_ascii_alphanumeric()))
-        .then(|| id.to_owned())
+        .then(|| id.to_owned()))
     }
 
     /// The longest command this phone's adbd takes.
@@ -158,10 +166,14 @@ impl Device {
     /// Twins share a serial: the phone's android_id is asked too, over the
     /// transport, so a server restart that swapped two twins' ids stops
     /// the work (review 2, N-L2).
-    pub fn still_same(&self) -> Result<()> {
-        self.adb.still_same(&self.t, &Ctl::timeout(SHORT))?;
+    ///
+    /// The job's `cancel` is heard at once (chaos BUG-14: it waited out
+    /// its own 15 s deadline on a hung server).
+    pub fn still_same(&self, cancel: &buddy_adb::Cancel) -> Result<()> {
+        let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+        self.adb.still_same(&self.t, &ctl)?;
         if let Some(id) = &self.android_id
-            && self.read_android_id().as_ref() != Some(id)
+            && self.read_android_id_ctl(&ctl)?.as_ref() != Some(id)
         {
             return Err(buddy_adb::AdbError::Refused(
                 "the phone's connection now leads to another phone (the adb server restarted): stopped".into(),

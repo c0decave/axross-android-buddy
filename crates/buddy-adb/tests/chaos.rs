@@ -344,7 +344,6 @@ fn a_dead_or_hung_server_is_said_in_time() {
 /// half-open - is never noticed: the list stays as it was, phones are
 /// shown ready, and every action times out one by one.
 #[test]
-#[ignore = "BUG-02: track-devices on a hung server never ends: the stale list is shown as live"]
 fn a_hung_server_ends_the_device_list_in_bounded_time() {
     chaos(Duration::from_secs(30), || {
         let f = FakeServer::start();
@@ -361,14 +360,24 @@ fn a_hung_server_ends_the_device_list_in_bounded_time() {
             )
         });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
-        // the server hangs: its socket stays, nothing comes any more
+        // the server hangs: its sockets stay, nothing comes any more - and a
+        // new connection is taken but never answered (as a stopped server's
+        // listen backlog does)
+        px.set(Faults {
+            blackhole: true,
+            ..Faults::default()
+        });
         px.cut_all(Cut::HalfOpen);
+        let t0 = std::time::Instant::now();
         let ended = eventually(Duration::from_secs(15), || h.is_finished());
         cancel.cancel();
-        let _ = h.join();
+        let r = h.join().unwrap();
         drop(px);
         close(f);
         assert!(ended, "the device list never noticed the hung server");
+        // said as the server not answering, within the watchdog's bound
+        assert!(matches!(r, Err(AdbError::NoServer(_))), "{r:?}");
+        assert!(t0.elapsed() < Duration::from_secs(13), "{:?}", t0.elapsed());
     });
 }
 

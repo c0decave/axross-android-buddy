@@ -112,7 +112,7 @@ pub fn mkdir_many(dev: &Device, dirs: &[Vec<u8>], cancel: &Cancel) -> Result<()>
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
-        dev.still_same()?;
+        dev.still_same(cancel)?;
         dev.run_ok(
             &c,
             &Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel),
@@ -227,7 +227,7 @@ fn lane(
 ) -> Result<()> {
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     // (each new connection of a transfer: still this phone? M6)
-    dev.still_same()?;
+    dev.still_same(cancel)?;
     let mut sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let mut renames: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
     let r = (|| -> Result<()> {
@@ -236,7 +236,7 @@ fn lane(
                 return Err(AdbError::Cancelled);
             }
             if !sync.usable() {
-                dev.still_same()?;
+                dev.still_same(cancel)?;
                 sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
             }
             match item {
@@ -333,7 +333,7 @@ fn lane(
         }
         finish_renames(dev, &mut sync, &mut renames, m, cancel, &ctl)
     })();
-    if r.is_err() && !renames.is_empty() && dev.still_same().is_ok() {
+    if r.is_err() && !renames.is_empty() && dev.still_same(&Cancel::new()).is_ok() {
         // (part files of this lane are removed again)
         let parts: Vec<Vec<u8>> = renames.iter().map(|(p, _, _)| p.clone()).collect();
         let head = Cmd::new("rm").lit("-f").lit("--");
@@ -371,14 +371,14 @@ fn finish_renames(
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
-        dev.still_same()?;
+        dev.still_same(cancel)?;
         dev.run(
             &c,
             &Ctl::timeout(Duration::from_secs(120)).with_cancel(cancel),
         )?;
     }
     if !sync.usable() {
-        dev.still_same()?;
+        dev.still_same(cancel)?;
         *sync = Sync::open(&dev.adb, &dev.t, &dev.features, ctl)?;
     }
     for (part, dst, size) in renames.drain(..) {

@@ -2,6 +2,7 @@
 //! opening a service on one device.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use crate::conn::Conn;
@@ -147,6 +148,27 @@ impl RebootTarget {
     }
 }
 
+/// The device list's watchdog (chaos BUG-02, design §7): a probe this
+/// often ...
+pub const PROBE_EVERY: Duration = Duration::from_secs(5);
+/// ... answered within this ...
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(2);
+/// ... or after this many misses in a row the server is down.
+pub const PROBE_MISSES: u32 = 2;
+
+/// Two lists that name the same devices in the same states.
+fn same_list(a: &[DeviceEntry], b: &[DeviceEntry]) -> bool {
+    let key = |l: &[DeviceEntry]| {
+        let mut v: Vec<(String, String, Option<u64>)> = l
+            .iter()
+            .map(|e| (e.serial.clone(), format!("{:?}", e.state), e.transport_id))
+            .collect();
+        v.sort();
+        v
+    };
+    key(a) == key(b)
+}
+
 /// A client of one adb server.
 #[derive(Clone, Debug, Default)]
 pub struct Adb {
@@ -184,23 +206,96 @@ impl Adb {
     /// Follows the device list: `on_list` is called with every new list and
     /// returns false to stop. Ends with Ok when the server closes the stream
     /// (it was stopped) or `on_list` said stop; with Cancelled on cancel.
+    ///
+    /// A watchdog (chaos BUG-02; the design's ServerSupervisor) asks
+    /// `host:version` every [`PROBE_EVERY`] on a connection of its own
+    /// with a [`PROBE_DEADLINE`]: [`PROBE_MISSES`] misses in a row end the
+    /// list with [`AdbError::NoServer`] ("does not answer") - a hung server
+    /// is said instead of its old list shown as live. So does a list the
+    /// server, asked directly, contradicts on two probes in a row (the
+    /// stream stopped following it).
     pub fn track_devices(
         &self,
         ctl: &Ctl,
         mut on_list: impl FnMut(Vec<DeviceEntry>) -> bool,
     ) -> Result<()> {
         let mut c = self.host("host:track-devices-l", ctl)?;
-        // (from here on only the cancel flag ends it: the list may not
-        // change for hours)
+        // (from here on only the cancel flag and the watchdog end it: the
+        // list may not change for hours)
         c.set_ctl(Ctl::until_cancelled().with_cancel(&ctl.cancel));
-        while let Some(b) =
-            c.read_hex_block_or_end(devices::MAX_LINES * devices::MAX_LINE, "the device list")?
-        {
-            if !on_list(devices::parse_devices_l(&b).0) {
-                break;
+        let killer = c.try_clone(Ctl::until_cancelled())?;
+        let last: Arc<Mutex<Option<Vec<DeviceEntry>>>> = Arc::new(Mutex::new(None));
+        let down: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let dog = {
+            let (me, last, down, cancel) =
+                (self.clone(), last.clone(), down.clone(), ctl.cancel.clone());
+            std::thread::Builder::new()
+                .name("buddy-adb-watchdog".into())
+                .spawn(move || {
+                    let mut misses = 0;
+                    let mut contradicted = 0;
+                    loop {
+                        // (after a miss the next probe comes soon: a hung
+                        // server is said within about 10 s)
+                        let pause = if misses > 0 {
+                            Duration::from_secs(1)
+                        } else {
+                            PROBE_EVERY
+                        };
+                        match stop_rx.recv_timeout(pause) {
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            _ => return,
+                        }
+                        let probe = Ctl::timeout(PROBE_DEADLINE).with_cancel(&cancel);
+                        let why = match me.version(&probe) {
+                            Err(AdbError::Cancelled) => return,
+                            Err(_) => {
+                                misses += 1;
+                                (misses >= PROBE_MISSES)
+                                    .then(|| "no answer to its probes".to_owned())
+                            }
+                            Ok(_) => {
+                                misses = 0;
+                                let now = me.devices(&probe).ok();
+                                let seen = last.lock().unwrap().clone();
+                                match (now, seen) {
+                                    (Some(now), Some(seen)) if !same_list(&now, &seen) => {
+                                        contradicted += 1;
+                                    }
+                                    _ => contradicted = 0,
+                                }
+                                (contradicted >= 2)
+                                    .then(|| "its device list stopped following it".to_owned())
+                            }
+                        };
+                        if let Some(why) = why {
+                            *down.lock().unwrap() = Some(why);
+                            killer.shutdown();
+                            return;
+                        }
+                    }
+                })
+                .map_err(|e| AdbError::Io(e.to_string()))?
+        };
+        let r = (|| {
+            while let Some(b) =
+                c.read_hex_block_or_end(devices::MAX_LINES * devices::MAX_LINE, "the device list")?
+            {
+                let list = devices::parse_devices_l(&b).0;
+                *last.lock().unwrap() = Some(list.clone());
+                if !on_list(list) {
+                    break;
+                }
             }
+            Ok(())
+        })();
+        drop(stop_tx);
+        let _ = dog.join();
+        if let Some(why) = down.lock().unwrap().take() {
+            return Err(AdbError::NoServer(why));
         }
-        Ok(())
+        r
     }
 
     /// A connection switched to `t`, the service opened on it.

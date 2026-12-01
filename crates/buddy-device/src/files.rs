@@ -228,7 +228,7 @@ pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
             return Err(refuse(p));
         }
     }
-    dev.still_same()?;
+    dev.still_same(cancel)?;
     for (p, real) in paths.iter().zip(resolve_all(dev, paths, cancel)?) {
         // (an empty answer: a path that is not there - nothing to resolve)
         if !real.is_empty() && !may_delete(&real) {
@@ -240,7 +240,7 @@ pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
-        dev.still_same()?;
+        dev.still_same(cancel)?;
         dev.run_ok(
             &c,
             &Ctl::timeout(Duration::from_secs(3600)).with_cancel(cancel),

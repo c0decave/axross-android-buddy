@@ -463,7 +463,6 @@ fn a_server_restart_is_said_and_recovered_from() {
 /// answers). The device list stays as it was - the phone shown ready -
 /// and nothing says that the server does not answer.
 #[test]
-#[ignore = "BUG-02: a hung adb server is never said: the list stays, phones shown ready"]
 fn a_hung_server_is_said() {
     chaos(Duration::from_secs(40), || {
         let f = FakeServer::start();

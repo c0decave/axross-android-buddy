@@ -9,7 +9,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake"]
+members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake", "crates/buddy-rt"]
 
 [workspace.package]
 edition = "2024"
@@ -46,6 +46,9 @@ egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot"] }
 libc = "0.2.191"
 
 [profile.release]
+# (kept explicit: the job runtime catches a worker's panic and reports it -
+# with "abort" one panic would end the program; crates/buddy-rt/tests/profile.rs)
+panic = "unwind"
 lto = "thin"
 codegen-units = 1
 strip = true

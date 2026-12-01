@@ -2,12 +2,17 @@
 //! the deadline, the stall limit and the cancel flag are looked at at least
 //! every [`SLICE`] - a peer that sends one byte a second cannot hold a call
 //! past its deadline (axross review A4:R4-L6).
+//!
+//! A cancel does not wait for the next slice: the connection registers a
+//! hook on its [`Ctl`]'s tokens (its own and the ambient scope's) that shuts
+//! the socket down, so a blocked read or write ends at once.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::ctl::Ctl;
+use crate::ctl::{Ctl, HookGuard};
 use crate::error::{AdbError, Result};
 use crate::guard;
 use crate::text;
@@ -20,15 +25,30 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const MAX_REQUEST: usize = 16 * 1024;
 
 pub struct Conn {
-    stream: TcpStream,
+    /// Shared with the cancel hooks (no second descriptor).
+    stream: Arc<TcpStream>,
     ctl: Ctl,
     last: Instant,
+    /// The socket's shutdown, registered on the tokens of `ctl`.
+    _hooks: Vec<HookGuard>,
+}
+
+/// Shuts `stream` down when any token of `ctl` is cancelled.
+fn shutdown_on_cancel(stream: &Arc<TcpStream>, ctl: &Ctl) -> Vec<HookGuard> {
+    ctl.tokens()
+        .map(|t| {
+            let s = stream.clone();
+            t.on_cancel(move || {
+                let _ = s.shutdown(Shutdown::Both);
+            })
+        })
+        .collect()
 }
 
 impl Conn {
     pub fn connect(addr: SocketAddr, ctl: &Ctl) -> Result<Conn> {
         guard::assert_worker();
-        if ctl.cancel.is_cancelled() {
+        if ctl.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
         let limit = match ctl.remaining() {
@@ -47,11 +67,17 @@ impl Conn {
             .set_read_timeout(Some(SLICE))
             .and_then(|_| stream.set_write_timeout(Some(SLICE)))
             .map_err(|e| AdbError::Io(e.to_string()))?;
-        Ok(Conn {
+        Ok(Conn::new(stream, ctl.clone()))
+    }
+
+    fn new(stream: TcpStream, ctl: Ctl) -> Conn {
+        let stream = Arc::new(stream);
+        Conn {
+            _hooks: shutdown_on_cancel(&stream, &ctl),
             stream,
-            ctl: ctl.clone(),
+            ctl,
             last: Instant::now(),
-        })
+        }
     }
 
     /// A second handle on the same connection (one thread reads, another
@@ -61,11 +87,7 @@ impl Conn {
             .stream
             .try_clone()
             .map_err(|e| AdbError::Io(e.to_string()))?;
-        Ok(Conn {
-            stream,
-            ctl,
-            last: Instant::now(),
-        })
+        Ok(Conn::new(stream, ctl))
     }
 
     /// Closes both directions (the other handle's reads end).
@@ -80,12 +102,25 @@ impl Conn {
     /// New limits for what follows (a stream opened with a short deadline
     /// that then carries a transfer).
     pub fn set_ctl(&mut self, ctl: Ctl) {
+        // (the new hooks first: no moment without one)
+        let hooks = shutdown_on_cancel(&self.stream, &ctl);
+        self._hooks = hooks;
         self.ctl = ctl;
         self.last = Instant::now();
     }
 
+    /// An I/O error that a cancel caused (its hook shut the socket down)
+    /// is the cancel.
+    fn failed(&self, e: AdbError) -> AdbError {
+        if self.ctl.is_cancelled() {
+            AdbError::Cancelled
+        } else {
+            e
+        }
+    }
+
     fn check(&self) -> Result<()> {
-        if self.ctl.cancel.is_cancelled() {
+        if self.ctl.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
         if self.ctl.expired() {
@@ -103,19 +138,24 @@ impl Conn {
     pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize> {
         loop {
             self.check()?;
-            match self.stream.read(buf) {
+            match (&*self.stream).read(buf) {
                 Ok(n) => {
                     if n > 0 {
                         self.last = Instant::now();
+                        return Ok(n);
                     }
-                    return Ok(n);
+                    // (a socket shut down by a cancel reads as its end)
+                    if self.ctl.is_cancelled() {
+                        return Err(AdbError::Cancelled);
+                    }
+                    return Ok(0);
                 }
                 Err(e)
                     if matches!(
                         e.kind(),
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                     ) => {}
-                Err(e) => return Err(AdbError::Io(e.to_string())),
+                Err(e) => return Err(self.failed(AdbError::Io(e.to_string()))),
             }
         }
     }
@@ -157,8 +197,10 @@ impl Conn {
     pub fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
         while !buf.is_empty() {
             self.check()?;
-            match self.stream.write(buf) {
-                Ok(0) => return Err(AdbError::Io("the connection was closed".into())),
+            match (&*self.stream).write(buf) {
+                Ok(0) => {
+                    return Err(self.failed(AdbError::Io("the connection was closed".into())));
+                }
                 Ok(n) => {
                     buf = &buf[n..];
                     self.last = Instant::now();
@@ -168,7 +210,7 @@ impl Conn {
                         e.kind(),
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
                     ) => {}
-                Err(e) => return Err(AdbError::Io(e.to_string())),
+                Err(e) => return Err(self.failed(AdbError::Io(e.to_string()))),
             }
         }
         Ok(())
@@ -259,6 +301,95 @@ pub fn parse_hex4(b: &[u8; 4]) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ctl::{Cancel, Scope, with_scope};
+    use std::net::TcpListener;
+
+    /// A server that accepts one connection and says nothing; the test gets
+    /// the server's side to watch.
+    fn silent() -> (SocketAddr, std::thread::JoinHandle<TcpStream>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        (addr, std::thread::spawn(move || l.accept().unwrap().0))
+    }
+
+    /// A cancel ends a blocked read at once (the socket is shut down: the
+    /// peer sees the end at once), and it reads as the cancel, not an end.
+    #[test]
+    fn a_cancel_shuts_the_socket_down() {
+        let (addr, server) = silent();
+        let cancel = Cancel::new();
+        let mut c = Conn::connect(addr, &Ctl::until_cancelled().with_cancel(&cancel)).unwrap();
+        let mut peer = server.join().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            c.read_some(&mut b)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        cancel.cancel();
+        let t = Instant::now();
+        assert!(matches!(reader.join().unwrap(), Err(AdbError::Cancelled)));
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(peer.read(&mut b).unwrap(), 0, "the peer sees the end");
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    /// The job's scope reaches a connection made inside it; a connection
+    /// dropped before the cancel leaves no hook behind.
+    #[test]
+    fn the_scope_cancel_reaches_the_connection() {
+        let job = Cancel::new();
+        let (addr, server) = silent();
+        let scope = Scope {
+            cancel: job.clone(),
+            deadline: None,
+        };
+        let mut c = with_scope(scope.clone(), || {
+            Conn::connect(addr, &Ctl::timeout(Duration::from_secs(30))).unwrap()
+        });
+        let _peer = server.join().unwrap();
+        assert_eq!(job.pending_hooks(), 1);
+        let (addr2, server2) = silent();
+        let other = with_scope(scope, || {
+            Conn::connect(addr2, &Ctl::until_cancelled()).unwrap()
+        });
+        let _peer2 = server2.join().unwrap();
+        assert_eq!(job.pending_hooks(), 2);
+        drop(other);
+        assert_eq!(job.pending_hooks(), 1);
+        // a new Ctl moves the hook
+        let mine = Cancel::new();
+        c.set_ctl(Ctl::until_cancelled().with_cancel(&mine));
+        assert_eq!(job.pending_hooks(), 0);
+        assert_eq!(mine.pending_hooks(), 1);
+        let t = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            c.read_some(&mut b)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        mine.cancel();
+        assert!(matches!(t.join().unwrap(), Err(AdbError::Cancelled)));
+    }
+
+    /// Cancelled before the connect: nothing is opened.
+    #[test]
+    fn cancelled_scope_refuses_to_connect() {
+        let job = Cancel::new();
+        job.cancel();
+        let r = with_scope(
+            Scope {
+                cancel: job,
+                deadline: None,
+            },
+            || {
+                Conn::connect(
+                    "127.0.0.1:9".parse().unwrap(),
+                    &Ctl::timeout(Duration::from_secs(1)),
+                )
+            },
+        );
+        assert!(matches!(r, Err(AdbError::Cancelled)));
+    }
 
     #[test]
     fn hex4() {

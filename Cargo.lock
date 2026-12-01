@@ -580,6 +580,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "buddy-rt"
+version = "0.0.1"
+dependencies = [
+ "buddy-adb",
+ "crossbeam-channel",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

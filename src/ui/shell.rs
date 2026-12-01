@@ -113,7 +113,6 @@ impl ShellPane {
         self.open_line = false;
         let text = match result {
             Ok(0) => return,
-            Ok(-1) => "(ended without a status)".to_owned(),
             Ok(s) => format!("(exit status {s})"),
             Err(e) => format!("({e})"),
         };

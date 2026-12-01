@@ -53,7 +53,6 @@ fn close(f: FakeServer) {
 /// the command's whole answer; the CA overlay takes "no BUDDY-CA-START
 /// seen" as "su did not run the script" (BUG-04).
 #[test]
-#[ignore = "BUG-01: shell v2 EOF before the exit packet is Ok(status -1), not a connection error"]
 fn a_shell_cut_before_its_exit_is_a_connection_error() {
     chaos(Duration::from_secs(20), || {
         let f = FakeServer::start();
@@ -92,9 +91,10 @@ fn a_shell_cut_before_its_exit_is_a_connection_error() {
     });
 }
 
-/// What BUG-01 looks like today (kept passing, so a fix shows here too).
+/// BUG-01, fixed: the cut shell is AdbError::Lost ("unknown"), never a
+/// status - and what came before the cut was still handed on.
 #[test]
-fn today_a_cut_shell_reads_as_status_minus_one() {
+fn a_cut_shell_is_lost_and_keeps_what_came_before() {
     chaos(Duration::from_secs(20), || {
         let f = FakeServer::start();
         let id = f.add_phone("CUT2", Phone::new("Pixel"));
@@ -107,20 +107,23 @@ fn today_a_cut_shell_reads_as_status_minus_one() {
             std::thread::sleep(Duration::from_millis(500));
             f3.unplug(id);
         });
-        let r = shell::run(
+        let mut seen = Vec::new();
+        let r = shell::run_streaming(
             &a,
             &tr,
             &feat,
             b"echo first; sleep 3; echo second",
             &Ctl::timeout(Duration::from_secs(10)),
-            1 << 20,
+            &mut |_, d| {
+                seen.extend_from_slice(d);
+                true
+            },
         );
         unplug.join().unwrap();
         close(std::sync::Arc::try_unwrap(f2).ok().unwrap());
-        if let Ok(o) = &r {
-            assert_eq!(o.status, -1);
-            assert_eq!(o.stdout_text(), "first\n");
-        }
+        assert!(matches!(r, Err(AdbError::Lost(_))), "{r:?}");
+        assert!(r.unwrap_err().is_connection());
+        assert_eq!(seen, b"first\n");
     });
 }
 
@@ -443,8 +446,7 @@ fn an_unplug_ends_every_stream_to_the_phone() {
             "a stream to an unplugged phone still runs"
         );
         let r = h.join().unwrap();
-        // (today Ok(-1): BUG-01)
-        assert!(r.is_err() || r == Ok(-1), "{r:?}");
+        assert!(r.is_err(), "{r:?}");
         assert!(t0.elapsed() < Duration::from_secs(5));
         let r = a.open(&tr, b"sync:", &Ctl::timeout(Duration::from_secs(2)));
         assert!(matches!(r, Err(AdbError::NotFound(_))), "{:?}", r.err());

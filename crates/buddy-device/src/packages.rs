@@ -102,20 +102,80 @@ pub fn list(dev: &Device, cancel: &Cancel) -> Result<Vec<Package>> {
     Ok(list)
 }
 
-/// pm's answer: "Success", or the failure as an error.
-fn success(out: &[u8]) -> Result<()> {
+/// pm's answer: "Success", or the failure as an error. `whole`: the
+/// answer is known to be complete (a shell's exit status came); an `exec:`
+/// answer is whole only up to a line's end. A cut answer ("Succ", nothing
+/// at all) is [`AdbError::Lost`] - not known, never a refusal (chaos
+/// BUG-03).
+fn success(out: &[u8], whole: bool) -> Result<()> {
     let text = String::from_utf8_lossy(out);
     if text
         .lines()
         .any(|l| l.trim() == "Success" || l.trim().starts_with("Success:"))
     {
         Ok(())
+    } else if !whole && !out.ends_with(b"\n") {
+        Err(AdbError::Lost(
+            "the phone's answer was cut off - whether it took effect is not known".into(),
+        ))
     } else {
         Err(AdbError::Fail(buddy_adb::text::clean_line(
             text.trim(),
             300,
         )))
     }
+}
+
+/// The phone's packages as `pm list packages -f` has them (path=name: an
+/// install - new or replaced - changes its line). None when it can't say.
+fn snapshot(dev: &Device) -> Option<HashSet<String>> {
+    let out = dev
+        .run_ok(
+            &Cmd::new("pm").lit("list").lit("packages").lit("-f"),
+            &Ctl::timeout(SHORT),
+        )
+        .ok()?;
+    Some(
+        out.stdout_text()
+            .lines()
+            .filter(|l| l.starts_with("package:"))
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// An install whose answer was lost: what the phone's package list says
+/// now. A new or changed entry: it is installed. Otherwise still not known
+/// (pm may be finishing it) - said so, never "failed".
+fn settle_install(dev: &Device, before: Option<HashSet<String>>, e: AdbError) -> Result<()> {
+    let AdbError::Lost(_) = e else {
+        return Err(e);
+    };
+    let (Some(before), Some(now)) = (before, snapshot(dev)) else {
+        return Err(AdbError::Lost(
+            "the answer was cut off and the app list can't be read - is it installed? Look at the app list".into(),
+        ));
+    };
+    if now.iter().any(|l| !before.contains(l)) {
+        return Ok(());
+    }
+    Err(AdbError::Lost(
+        "the answer was cut off and the app list shows no change yet - look at it again".into(),
+    ))
+}
+
+/// Whether `package` is installed for `user` (`pm list packages --user`).
+fn installed_for(dev: &Device, package: &str, user: u32) -> Result<bool> {
+    let out = dev.run_ok(
+        &Cmd::new("pm")
+            .lit("list")
+            .lit("packages")
+            .lit("--user")
+            .arg(&user.to_string())?,
+        &Ctl::timeout(SHORT),
+    )?;
+    let want = format!("package:{package}");
+    Ok(out.stdout_text().lines().any(|l| l.trim() == want))
 }
 
 /// The phone's current user (`am get-current-user`). An error when it
@@ -139,16 +199,41 @@ pub fn uninstall(dev: &Device, package: &str, user: u32) -> Result<()> {
             .arg(&user.to_string())?
             .arg(cmd::package(package)?)?,
         &Ctl::timeout(Duration::from_secs(120)),
-    )?;
-    success(&out.stdout)
+    );
+    match out.and_then(|o| success(&o.stdout, true)) {
+        // the answer lost (chaos BUG-01): the phone says what happened
+        Err(AdbError::Lost(_)) => match installed_for(dev, package, user) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(AdbError::Lost(format!(
+                "the answer was cut off - the app is still installed for user {user}"
+            ))),
+            Err(_) => Err(AdbError::Lost(
+                "the answer was cut off and the app list can't be read - is it still installed? Look again".into(),
+            )),
+        },
+        r => r,
+    }
 }
 
+/// `pm clear`: its answer lost, asked once more (clearing twice is the
+/// same as once) - that answer is the truth, or it is still not known.
 pub fn clear_data(dev: &Device, package: &str) -> Result<()> {
-    let out = dev.run(
-        &Cmd::new("pm").lit("clear").arg(cmd::package(package)?)?,
-        &Ctl::timeout(Duration::from_secs(120)),
-    )?;
-    success(&out.stdout)
+    let once = || {
+        dev.run(
+            &Cmd::new("pm").lit("clear").arg(cmd::package(package)?)?,
+            &Ctl::timeout(Duration::from_secs(120)),
+        )
+        .and_then(|o| success(&o.stdout, true))
+    };
+    match once() {
+        Err(AdbError::Lost(_)) => once().map_err(|e| match e {
+            AdbError::Lost(_) => AdbError::Lost(
+                "the answer was cut off twice - whether the data was cleared is not known".into(),
+            ),
+            e => e,
+        }),
+        r => r,
+    }
 }
 
 pub fn force_stop(dev: &Device, package: &str) -> Result<()> {
@@ -210,11 +295,13 @@ pub fn install(
     if opts.grant {
         c = c.lit("-g");
     }
+    let before = snapshot(dev);
     let ctl = Ctl::stall(files::STALL).with_cancel(cancel);
-    let out = shell::exec_with_input(&dev.adb, &dev.t, c.bytes(), &ctl, &mut f, size, &mut |n| {
+    shell::exec_with_input(&dev.adb, &dev.t, c.bytes(), &ctl, &mut f, size, &mut |n| {
         progress(n, size)
-    })?;
-    success(&out)
+    })
+    .and_then(|out| success(&out, false))
+    .or_else(|e| settle_install(dev, before, e))
 }
 
 /// The APK files of a package (base and splits), from `pm path`.
@@ -511,7 +598,7 @@ pub fn install_split(
             shell::exec_with_input(&dev.adb, &dev.t, c.bytes(), &ctl, &mut f, *size, &mut |n| {
                 progress(done + n, total)
             })
-            .and_then(|out| success(&out));
+            .and_then(|out| success(&out, false));
         if let Err(e) = r {
             let _ = dev.run(
                 &Cmd::new("pm")
@@ -523,13 +610,15 @@ pub fn install_split(
         }
         done += size;
     }
-    let out = dev.run(
+    let before = snapshot(dev);
+    dev.run(
         &Cmd::new("pm")
             .lit("install-commit")
             .arg(&session.to_string())?,
         &Ctl::timeout(Duration::from_secs(300)),
-    )?;
-    success(&out.stdout)
+    )
+    .and_then(|out| success(&out.stdout, true))
+    .or_else(|e| settle_install(dev, before, e))
 }
 
 /// An app's backup: its APKs and a `meta.json` (version, SHA-256 of each
@@ -642,6 +731,19 @@ pub fn detect_root(dev: &Device) -> Result<Root> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_answer_is_lost_not_refused() {
+        assert_eq!(success(b"Success\n", false), Ok(()));
+        assert_eq!(success(b"Success", true), Ok(()));
+        assert!(matches!(success(b"S", false), Err(AdbError::Lost(_))));
+        assert!(matches!(success(b"", false), Err(AdbError::Lost(_))));
+        assert!(matches!(
+            success(b"Failure [INSTALL_FAILED_X]\n", false),
+            Err(AdbError::Fail(_))
+        ));
+        assert!(matches!(success(b"Failed", true), Err(AdbError::Fail(_))));
+    }
 
     #[test]
     fn details_and_an_imitation() {

@@ -372,7 +372,6 @@ fn a_server_restart_mid_delete_never_reaches_the_other_phone() {
 /// phone ("refused: S") - the app is installed. The user is told the
 /// install failed; the truth is "unknown, look at the app list".
 #[test]
-#[ignore = "BUG-03: a lost install answer reads as a refusal (AdbError::Fail), the app is installed"]
 fn an_install_whose_answer_is_lost_is_not_reported_as_refused() {
     chaos(Duration::from_secs(30), || {
         let f = Arc::new(FakeServer::start());

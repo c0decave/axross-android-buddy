@@ -25,6 +25,10 @@ pub enum AdbError {
     NotFound(String),
     /// A command ran and ended with a non-zero status.
     Exit { status: i32, stderr: String },
+    /// The connection ended before the answer's end (a shell without its
+    /// exit status, a cut reply): whether the command took effect is
+    /// unknown - never read as a status or a refusal (chaos BUG-01).
+    Lost(String),
 }
 
 pub type Result<T> = std::result::Result<T, AdbError>;
@@ -41,6 +45,7 @@ impl fmt::Display for AdbError {
             AdbError::TooLarge(what) => write!(f, "{what} is too large"),
             AdbError::Refused(m) => write!(f, "not sent: {m}"),
             AdbError::NotFound(m) => write!(f, "not found: {m}"),
+            AdbError::Lost(m) => write!(f, "unknown - the answer was lost: {m}"),
             AdbError::Exit { status, stderr } if stderr.is_empty() => {
                 write!(f, "the command ended with status {status}")
             }
@@ -57,6 +62,9 @@ impl AdbError {
     /// Whether the connection to the server is gone (as opposed to one
     /// command's answer).
     pub fn is_connection(&self) -> bool {
-        matches!(self, AdbError::NoServer(_) | AdbError::Io(_))
+        matches!(
+            self,
+            AdbError::NoServer(_) | AdbError::Io(_) | AdbError::Lost(_)
+        )
     }
 }

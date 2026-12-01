@@ -96,7 +96,8 @@ pub fn run(
 
 /// Runs `cmd`, handing its output to `on_data` as it comes (return false to
 /// stop: the stream is closed, the command left to its SIGHUP). The exit
-/// status, or -1 when the stream ended without one.
+/// status; [`AdbError::Lost`] when the stream ended without one (chaos
+/// BUG-01: never a made-up -1).
 pub fn run_streaming(
     adb: &Adb,
     t: &Transport,
@@ -133,15 +134,15 @@ pub fn read_v2(c: &mut Conn, on_data: &mut dyn FnMut(StreamKind, &[u8]) -> bool)
     loop {
         let n = c.read_some(&mut head[..1])?;
         if n == 0 {
-            return Ok(-1);
+            return Err(lost());
         }
-        c.read_exact(&mut head[1..])?;
+        c.read_exact(&mut head[1..]).map_err(cut)?;
         let len = u32::from_le_bytes([head[1], head[2], head[3], head[4]]) as usize;
         if len > MAX_PACKET {
             return Err(AdbError::Protocol("a shell packet above 1 MiB".into()));
         }
         let mut data = vec![0u8; len];
-        c.read_exact(&mut data)?;
+        c.read_exact(&mut data).map_err(cut)?;
         match head[0] {
             id::STDOUT => {
                 if !on_data(StreamKind::Stdout, &data) {
@@ -161,6 +162,18 @@ pub fn read_v2(c: &mut Conn, on_data: &mut dyn FnMut(StreamKind, &[u8]) -> bool)
             }
             _ => return Err(AdbError::Protocol("an unknown shell packet".into())),
         }
+    }
+}
+
+fn lost() -> AdbError {
+    AdbError::Lost("the command's end was not seen, whether it finished is not known".into())
+}
+
+/// A packet cut in its middle is the same loss as one never begun.
+fn cut(e: AdbError) -> AdbError {
+    match e {
+        AdbError::Protocol(m) if m == "the connection ended early" => lost(),
+        e => e,
     }
 }
 
@@ -235,7 +248,7 @@ fn run_v1(
         if !text.is_empty() {
             on_data(StreamKind::Stdout, &text);
         }
-        return Ok(-1);
+        return Err(lost());
     };
     let before = &text[..at];
     if !before.is_empty() {

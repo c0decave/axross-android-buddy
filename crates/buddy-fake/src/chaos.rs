@@ -647,7 +647,16 @@ pub struct Probe {
 
 impl Probe {
     pub fn now() -> Probe {
-        let names = thread_names();
+        // (libtest's own threads - one per test, most waiting in serial() -
+        // come and go while a test runs: they are not the code's)
+        let tests = TEST_THREADS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let names: Vec<String> = thread_names()
+            .into_iter()
+            .filter(|n| !tests.contains(n))
+            .collect();
         Probe {
             threads: names.len(),
             fds: fd_count(),
@@ -681,9 +690,24 @@ impl Probe {
     }
 }
 
-/// One leak-checked test at a time (the counts are per process).
+/// The (15-byte) names of libtest's test threads seen in [`serial`].
+static TEST_THREADS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// One leak-checked test at a time (the counts are per process). The
+/// calling thread - libtest's, named after its test - is left out of every
+/// [`Probe`] from now on: a test started while another runs is not a leak.
 pub fn serial() -> MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
+    if let Some(name) = thread::current().name() {
+        let mut cut = name.len().min(15);
+        while !name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let mut t = TEST_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        if !t.iter().any(|x| x == &name[..cut]) {
+            t.push(name[..cut].to_owned());
+        }
+    }
     LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 

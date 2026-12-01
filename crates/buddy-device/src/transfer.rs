@@ -68,6 +68,8 @@ pub const LANES: usize = 4;
 /// Part files uploaded before they are put in place (the commands that
 /// do it are cut by bytes: [`Device::batch_bytes`]).
 const RENAME_BATCH: usize = 64;
+/// ... and at most this many bytes of them wait (chaos BUG-05).
+const RENAME_BYTES: u64 = 32 * 1024 * 1024;
 /// The most files and folders one transfer takes (a hostile or huge tree
 /// is refused before it fills the memory: buddy review 1, L3).
 pub const MAX_ITEMS: usize = 1_000_000;
@@ -310,22 +312,30 @@ fn lane(
                         });
                         continue;
                     }
-                    let file = fs::File::open(&src).map_err(|e| local_err(&src, e))?;
-                    let mut r = BufReader::new(file);
-                    let part = remote_part(&dst);
-                    let mut last = 0;
-                    let sent = sync.send(
-                        &part,
-                        0o644,
-                        mtime.clamp(0, u32::MAX as i64) as u32,
-                        &mut r,
-                        &mut |n| {
+                    let stamp = mtime.clamp(0, u32::MAX as i64);
+                    let part = remote_part(&dst, size, stamp);
+                    // a part of this very file uploaded whole by an earlier
+                    // run (the cable went before its rename): put in place,
+                    // not uploaded again (chaos BUG-05)
+                    let whole = sync
+                        .stat(&part)?
+                        .is_some_and(|st| !st.is_dir() && st.size == size && st.mtime == stamp);
+                    let sent = if whole {
+                        let _ = m.send(Msg::Bytes(size));
+                        size
+                    } else {
+                        let file = fs::File::open(&src).map_err(|e| local_err(&src, e))?;
+                        let mut r = BufReader::new(file);
+                        let mut last = 0;
+                        sync.send(&part, 0o644, stamp as u32, &mut r, &mut |n| {
                             let _ = m.send(Msg::Bytes(n - last));
                             last = n;
-                        },
-                    )?;
+                        })?
+                    };
                     renames.push((part, dst, sent));
-                    if renames.len() >= RENAME_BATCH {
+                    // (put in place soon: by count, and by bytes)
+                    let pending: u64 = renames.iter().map(|(_, _, n)| *n).sum();
+                    if renames.len() >= RENAME_BATCH || pending >= RENAME_BYTES {
                         finish_renames(dev, &mut sync, &mut renames, m, cancel, &ctl)?;
                     }
                 }

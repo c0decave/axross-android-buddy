@@ -287,11 +287,27 @@ pub(crate) fn part_path(dst: &Path) -> PathBuf {
     ))
 }
 
-pub(crate) fn remote_part(dst: &[u8]) -> Vec<u8> {
+/// `.name.buddy-part-<hex>` beside the target on the phone, the same for
+/// the same file (target, size, time) in every run (chaos BUG-05): a rerun
+/// after an unplug finds a part uploaded whole and puts it in place instead
+/// of leaving it behind and uploading it again; a partial one it writes
+/// over.
+pub(crate) fn remote_part(dst: &[u8], size: u64, mtime: i64) -> Vec<u8> {
+    // FNV-1a 64: stable across runs and versions (no secret involved)
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in dst
+        .iter()
+        .copied()
+        .chain(size.to_le_bytes())
+        .chain(mtime.to_le_bytes())
+    {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
     let dir = parent(dst);
     let mut name = b".".to_vec();
     name.extend_from_slice(base_name(dst));
-    name.extend_from_slice(format!(".buddy-part-{}", &buddy_adb::shell::marker()[..12]).as_bytes());
+    name.extend_from_slice(format!(".buddy-part-{:012x}", h & 0xffff_ffff_ffff).as_bytes());
     join(&dir, &name)
 }
 
@@ -379,6 +395,19 @@ pub fn windows_name(n: &[u8]) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Chaos BUG-05: a part's name is the same for the same file in every
+    /// run, and another for another size or time.
+    #[test]
+    fn part_names_are_stable_per_file() {
+        let a = remote_part(b"/sdcard/Music/a.mp3", 10, 1_700_000_000);
+        assert_eq!(a, remote_part(b"/sdcard/Music/a.mp3", 10, 1_700_000_000));
+        assert!(a.starts_with(b"/sdcard/Music/.a.mp3.buddy-part-"), "{a:?}");
+        assert_eq!(a.len(), b"/sdcard/Music/.a.mp3.buddy-part-".len() + 12);
+        assert_ne!(a, remote_part(b"/sdcard/Music/a.mp3", 11, 1_700_000_000));
+        assert_ne!(a, remote_part(b"/sdcard/Music/a.mp3", 10, 1_700_000_001));
+        assert_ne!(a, remote_part(b"/sdcard/Music/b.mp3", 10, 1_700_000_000));
+    }
 
     #[test]
     fn paths() {

@@ -251,7 +251,6 @@ fn an_unplug_mid_push_never_puts_a_partial_file_in_place() {
 /// still there, and every run names its parts anew (a random marker), so a
 /// rerun never finds them. Hidden dot-files pile up (a big video: GBs).
 #[test]
-#[ignore = "BUG-05: uploaded part files are left on the phone after an unplug and never cleaned"]
 fn an_unplug_mid_push_leaves_no_part_files_after_the_rerun() {
     chaos(Duration::from_secs(60), || {
         let f = Arc::new(FakeServer::start());

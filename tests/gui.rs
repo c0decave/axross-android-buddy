@@ -1706,3 +1706,92 @@ fn settings_go_to_new_phones_and_are_saved() {
     }
     assert_eq!(axross_android_buddy::settings::load().conflict, "newer");
 }
+
+/// Review 3, N3-M1 (the reviewer's repro): the phone's user turns "control"
+/// off while a session runs; a refused global action and the keys after it
+/// never reach the phone.
+#[test]
+fn rev3_control_switched_off_mid_session_keys_still_go() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live(&f, FakeCompanion::new());
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    assert!(g.app.sessions[&key].screen.info.clone().unwrap().control);
+    // the phone's user: control off, now
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .control = false;
+    {
+        let s = &g.app.sessions[&key].screen;
+        s.send(axross_android_buddy::link::Cmd2::Global("home")); // companion: opt_in_required
+        s.send(axross_android_buddy::link::Cmd2::Key(61)); // Tab
+        s.send(axross_android_buddy::link::Cmd2::Key(66)); // Enter
+    }
+    g.for_time(Duration::from_millis(1500));
+    let sent: Vec<String> = f
+        .phone(id)
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|c| c.starts_with("input "))
+        .cloned()
+        .collect();
+    assert!(
+        sent.is_empty(),
+        "keys reached the phone after its user said no: {sent:?}"
+    );
+    // ... and the view knows the switch is off now
+    assert!(!g.app.sessions[&key].screen.info.clone().unwrap().control);
+}
+
+/// N3-M1 without a refusal first: keys alone, the switch turned off a
+/// moment ago - read again before they go, so none goes; with it on they
+/// do.
+#[test]
+fn keys_read_the_phones_switch_before_they_go() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live(&f, FakeCompanion::new());
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    let inputs = |f: &FakeServer| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("input keyevent"))
+            .count()
+    };
+    g.app.sessions[&key]
+        .screen
+        .send(axross_android_buddy::link::Cmd2::Key(61));
+    g.until(Duration::from_secs(5), "the key with control on", |_| {
+        inputs(&f) == 1
+    });
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .control = false;
+    // (past the moment a read counts as fresh)
+    g.for_time(axross_android_buddy::link::SWITCH_FRESH + Duration::from_millis(200));
+    g.app.sessions[&key]
+        .screen
+        .send(axross_android_buddy::link::Cmd2::Key(66));
+    g.for_time(Duration::from_millis(1200));
+    assert_eq!(inputs(&f), 1, "a key went after the switch was turned off");
+    let notice = g.app.sessions[&key].screen.notice.clone();
+    assert!(
+        notice.is_some_and(|(t, e)| e && t.contains("remote control is off")),
+        "not said"
+    );
+}

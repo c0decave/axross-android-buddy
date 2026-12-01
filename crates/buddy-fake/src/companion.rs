@@ -419,7 +419,16 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     let _ = ctrl_tx.send(err(&id, "handshake_required", Value::Null));
                     return Ok(());
                 }
-                "ping" => ok(&id, json!({"time": 1})),
+                // (the switches ride along: review 3, N3-M1)
+                "ping" => ok(
+                    &id,
+                    json!({"time": 1, "optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin}}),
+                ),
+                "status" => ok(
+                    &id,
+                    json!({"optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin},
+                           "accessibility": {"enabled": c.accessibility}}),
+                ),
                 "subscribe" => ok(
                     &id,
                     json!({"events": params.get("events").cloned().unwrap_or(json!([]))}),

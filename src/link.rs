@@ -39,6 +39,10 @@ pub struct ViewFrame {
     pub size: [u32; 2],
 }
 
+/// Keys go through ADB only on the phone's control switch read this
+/// recently (review 3, N3-M1).
+pub const SWITCH_FRESH: Duration = Duration::from_secs(1);
+
 /// Input that waited this long here for its turn (behind a slow call) is
 /// dropped (chaos BUG-15); on the way, the companion refuses it past
 /// `session::INPUT_EXPIRY`. (A second: an `adb shell input` of the slow
@@ -249,6 +253,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             adb_input: false,
             adb_chosen: false,
             backoff: crate::backoff::Backoff::new(),
+            switches_at: None,
+            ping_seen: None,
             stale: false,
         };
         sup.run();
@@ -290,6 +296,10 @@ struct Supervisor {
     /// The user chose "control over ADB" (review 2, N-M1).
     adb_chosen: bool,
     backoff: crate::backoff::Backoff,
+    /// When the phone's switches were last read (keys need a fresh read).
+    switches_at: Option<Instant>,
+    /// The heartbeat's last answer, once applied.
+    ping_seen: Option<serde_json::Value>,
     /// The stream is silent past the heartbeat's limit: the picture is
     /// stale, input is paused (chaos BUG-06, BUG-15).
     stale: bool,
@@ -497,6 +507,34 @@ impl Supervisor {
                 };
                 return Outcome::Again(why);
             }
+            // (review 3, N3-M1) the phone's switches as the companion says
+            // them on its own: its event, or the heartbeat's answer
+            let said: Vec<serde_json::Value> = self
+                .control
+                .as_ref()
+                .map(|c| {
+                    let mut v: Vec<serde_json::Value> = c
+                        .events()
+                        .try_iter()
+                        .filter(|e| e.name == "optins.changed")
+                        .map(|e| e.data)
+                        .collect();
+                    // (a ping answer once, when a new one came: an older one
+                    // never undoes a later read)
+                    if let Some(p) = c.last_ping()
+                        && Some(&p) != self.ping_seen.as_ref()
+                    {
+                        if let Some(o) = p.get("optins") {
+                            v.insert(0, o.clone());
+                        }
+                        self.ping_seen = Some(p);
+                    }
+                    v
+                })
+                .unwrap_or_default();
+            for o in said {
+                self.apply_optins(Some(&o));
+            }
             // (chaos BUG-06) the heartbeat asks after PING_AFTER of
             // silence; unanswered a moment later, the picture is stale:
             // never "Streaming" over it (it stays, marked), input paused
@@ -643,9 +681,57 @@ impl Supervisor {
     }
 
     /// Whether keys may go (they go through ADB: the companion has none).
+    /// With the companion, only on its switch read within the last
+    /// [`SWITCH_FRESH`] (review 3, N3-M1: the phone's user may have turned
+    /// control off mid-session; [`Supervisor::refresh_switches`] reads it).
     fn keys_allowed(&self) -> bool {
         self.input_by_adb()
-            || (self.control.as_ref().is_some_and(Session::is_open) && self.info.control)
+            || (self.control.as_ref().is_some_and(Session::is_open)
+                && self.info.control
+                && self.switches_at.is_some_and(|t| t.elapsed() < SWITCH_FRESH))
+    }
+
+    /// The phone's switches, read again (`status`) unless read within
+    /// [`SWITCH_FRESH`]: before keys, which go through ADB and which the
+    /// companion therefore never sees. A failed read leaves keys off.
+    fn refresh_switches(&mut self) {
+        if self.input_by_adb() || self.switches_at.is_some_and(|t| t.elapsed() < SWITCH_FRESH) {
+            return;
+        }
+        let Some(c) = self.control.as_ref().filter(|c| c.is_open()) else {
+            return;
+        };
+        match c.call("status", serde_json::json!({}), Duration::from_secs(2)) {
+            Ok(v) => {
+                self.apply_optins(v.get("optins"));
+                self.switches_at = Some(Instant::now());
+            }
+            Err(_) => self.switches_at = None,
+        }
+    }
+
+    /// The switches as the companion said them (status, an event, a
+    /// refusal): the view is told when they changed.
+    fn apply_optins(&mut self, optins: Option<&serde_json::Value>) {
+        let Some(o) = optins else { return };
+        let b = |k: &str, was: bool| o.get(k).and_then(|v| v.as_bool()).unwrap_or(was);
+        let before = self.info.clone();
+        self.info.screen = b("screen", self.info.screen);
+        self.info.control = b("control", self.info.control);
+        self.info.clipboard = b("clipboard", self.info.clipboard);
+        if self.info != before {
+            self.emit(LinkEvent::Info(self.info.clone()));
+        }
+    }
+
+    /// A refusal for a switch that is off: noted at once (N3-M1).
+    fn note_refusal(&mut self, e: &CError) {
+        if let CError::Remote { code, data, .. } = e
+            && code == "opt_in_required"
+            && let Some(name) = data.get("optin").and_then(|v| v.as_str())
+        {
+            self.apply_optins(Some(&serde_json::json!({ name: false })));
+        }
     }
 
     /// Why a tap can't go: the companion is there, its control is not.
@@ -682,6 +768,11 @@ impl Supervisor {
     }
 
     fn cmd(&mut self, c: Cmd2) {
+        // (keys and the global actions may go through ADB: the phone's
+        // switch is read first)
+        if matches!(c, Cmd2::Key(_) | Cmd2::Global(_) | Cmd2::Paste(_)) {
+            self.refresh_switches();
+        }
         let (what, r): (String, Result<String, String>) = match c {
             Cmd2::Tap(x, y) => {
                 let (x, y) = self.to_display(x, y);
@@ -714,8 +805,11 @@ impl Supervisor {
             }
             Cmd2::Global(action) => {
                 let r = if self.can_control() {
-                    remote::global(self.control.as_ref().unwrap(), action)
-                        .map_err(|e| e.to_string())
+                    let r = remote::global(self.control.as_ref().unwrap(), action);
+                    if let Err(e) = &r {
+                        self.note_refusal(e);
+                    }
+                    r.map_err(|e| e.to_string())
                 } else {
                     // (a key, as the hardware buttons: never the power key
                     // for the power dialog - that turns the screen off -
@@ -755,9 +849,18 @@ impl Supervisor {
         }
     }
 
-    fn gesture_tap(&self, x: u32, y: u32) -> Result<String, String> {
+    /// A companion call's result; a refusal for a switch is noted.
+    fn via_companion(&mut self, r: Result<(), CError>) -> Result<(), String> {
+        if let Err(e) = &r {
+            self.note_refusal(e);
+        }
+        r.map_err(|e| e.to_string())
+    }
+
+    fn gesture_tap(&mut self, x: u32, y: u32) -> Result<String, String> {
         if self.can_control() {
-            remote::tap(self.control.as_ref().unwrap(), x, y).map_err(|e| e.to_string())?;
+            let r = remote::tap(self.control.as_ref().unwrap(), x, y);
+            self.via_companion(r)?;
         } else if self.input_by_adb() {
             adb_input(&self.dev, &["tap", &x.to_string(), &y.to_string()])?;
         } else {
@@ -766,10 +869,10 @@ impl Supervisor {
         Ok(String::new())
     }
 
-    fn gesture_long(&self, x: u32, y: u32, ms: u64) -> Result<String, String> {
+    fn gesture_long(&mut self, x: u32, y: u32, ms: u64) -> Result<String, String> {
         if self.can_control() {
-            remote::long_press(self.control.as_ref().unwrap(), x, y, ms)
-                .map_err(|e| e.to_string())?;
+            let r = remote::long_press(self.control.as_ref().unwrap(), x, y, ms);
+            self.via_companion(r)?;
         } else if !self.input_by_adb() {
             return Err(self.no_control());
         } else {
@@ -783,12 +886,13 @@ impl Supervisor {
         Ok(String::new())
     }
 
-    fn gesture_swipe(&self, pts: &[(u32, u32)], ms: u64) -> Result<String, String> {
+    fn gesture_swipe(&mut self, pts: &[(u32, u32)], ms: u64) -> Result<String, String> {
         if pts.len() < 2 {
             return Ok(String::new());
         }
         if self.can_control() {
-            remote::swipe(self.control.as_ref().unwrap(), pts, ms).map_err(|e| e.to_string())?;
+            let r = remote::swipe(self.control.as_ref().unwrap(), pts, ms);
+            self.via_companion(r)?;
         } else if !self.input_by_adb() {
             return Err(self.no_control());
         } else {

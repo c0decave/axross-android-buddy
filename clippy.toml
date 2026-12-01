@@ -15,6 +15,7 @@ disallowed-methods = [
     { path = "egui::Ui::style_mut", reason = "the look is the theme's: src/theme.rs" },
     { path = "egui::Ui::set_style", reason = "the look is the theme's: src/theme.rs" },
     { path = "egui::Ui::reset_style", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::UiBuilder::style", reason = "the look is the theme's: src/theme.rs" },
     { path = "egui::Context::memory_mut", reason = "egui's memory holds its style options: src/theme.rs and src/ui/keys_lock.rs only" },
     { path = "egui::Theme::default_visuals", reason = "egui's stock look: src/theme.rs only" },
     { path = "egui::Theme::default_style", reason = "egui's stock look: src/theme.rs only" },
@@ -32,4 +33,5 @@ disallowed-types = [
     { path = "egui::style::Widgets", reason = "the look is the theme's: src/theme.rs" },
     { path = "egui::style::WidgetVisuals", reason = "the look is the theme's: src/theme.rs" },
     { path = "egui::Shadow", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::UiBuilder", reason = "a child Ui's style is the theme's: src/theme.rs" },
 ]

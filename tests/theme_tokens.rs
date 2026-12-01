@@ -68,6 +68,9 @@ const STYLE_WRITES: &[&str] = &[
     "theme_preference",
     "memory_mut",
     "reset_style",
+    // (review 7, N7-L4: a child Ui's style, through UiBuilder's field)
+    "UiBuilder",
+    "scope_builder",
     "default_visuals",
     "default_style",
     "fallback_theme",
@@ -298,6 +301,8 @@ fn the_scan_finds_what_it_must() {
         "ctx.memory_mut(|m| m.options.dark_style = m.options.light_style.clone());",
         "let light = ui.ctx().memory(|m| m.options.light_style.clone()); ui.set_style(light);",
         "ctx.memory(|m| { let mut d = (*m.options.dark_style).clone(); });",
+        // review 7's
+        "let st = Some(Default::default()); let mut b = egui::UiBuilder::new(); b.style = st; ui.scope_builder(b, |ui| ui.label(\"x\"));",
     ] {
         assert!(n(bypass) >= 1, "missed: {bypass}");
     }
@@ -329,6 +334,7 @@ fn clippy_disallows_the_look_outside_the_theme() {
         "egui::Ui::style_mut",
         "egui::Ui::set_style",
         "egui::Ui::reset_style",
+        "egui::UiBuilder::style",
         "egui::Context::memory_mut",
         "egui::Theme::default_visuals",
         "egui::style::Widgets::light",
@@ -355,4 +361,52 @@ fn clippy_disallows_the_look_outside_the_theme() {
         );
         assert_eq!(types, f == src.join("theme.rs"), "{}", f.display());
     }
+}
+
+/// Review 7, N7-L4: src/ui/keys_lock.rs writes egui's memory for the focus
+/// lock and nothing else: the lint is allowed on that one call, not the
+/// module, and every name in the file is one of the focus lock's own (no
+/// `*m = Default::default()`, no options).
+#[test]
+fn the_focus_lock_writes_nothing_else() {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui/keys_lock.rs");
+    let text = std::fs::read_to_string(p).unwrap();
+    assert!(!text.contains("#![allow"), "a module-wide allow");
+    assert_eq!(
+        text.matches("#[allow(clippy::disallowed_methods)]").count(),
+        1
+    );
+    const ALLOWED: &[&str] = &[
+        "pub",
+        "fn",
+        "keep_keys",
+        "ui",
+        "egui",
+        "::",
+        "Ui",
+        "id",
+        "Id",
+        "allow",
+        "clippy",
+        "disallowed_methods",
+        "memory_mut",
+        "m",
+        "set_focus_lock_filter",
+        "EventFilter",
+        "tab",
+        "horizontal_arrows",
+        "vertical_arrows",
+        "escape",
+        "true",
+    ];
+    for (line, t) in tokens(&text) {
+        assert!(ALLOWED.contains(&t.as_str()), "keys_lock.rs:{line}: {t}");
+    }
+    // (and the check sees what it must)
+    let bad = "ui.memory_mut(|m| *m = Default::default());";
+    assert!(
+        tokens(bad)
+            .iter()
+            .any(|(_, t)| !ALLOWED.contains(&t.as_str()))
+    );
 }

@@ -4,11 +4,11 @@
 //! that may write egui's memory (clippy.toml; review 6, N6-L5), and only
 //! the focus lock.
 
-// (memory_mut is disallowed everywhere but here and the theme module)
-#![allow(clippy::disallowed_methods)]
-
 /// While `id` has the focus, Tab, the arrows and Esc go to it.
 pub fn keep_keys(ui: &egui::Ui, id: egui::Id) {
+    // (memory_mut is disallowed everywhere but the theme module and this
+    // one call - allowed on it alone: review 7, N7-L4)
+    #[allow(clippy::disallowed_methods)]
     ui.memory_mut(|m| {
         m.set_focus_lock_filter(
             id,

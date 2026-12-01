@@ -33,6 +33,44 @@ written fresh, and goes further.
     Android's consent for the screen. Taps and typing fall back to
     `adb shell input` when a switch is off.
   - Without the companion, the screen is mirrored slowly with `screencap`.
+- **Messenger apps on the phone** (WhatsApp, Signal, Telegram, Threema,
+  Element, the SMS app), used from the live view (companion revision 4;
+  an older companion falls back where it can and says what needs it):
+  - Typing goes into the focused field as it is - umlauts, emoji, CJK,
+    right-to-left, line breaks - through accessibility, so no keyboard or
+    autocorrect changes it. The field is checked before every piece: text
+    meant for one chat never lands in another (the focus moved: dropped
+    and said, never typed late). Typed text is sent in short batches; no
+    key repeat, nothing doubled. Without the companion's text path, plain
+    ASCII goes as `adb shell input text` and every other character
+    through the clipboard and paste - or it is refused, never mangled.
+  - Enter sends and Shift+Enter is a new line where the app sends on
+    Enter (WhatsApp, Telegram); the other way round elsewhere - a
+    checkbox per app, kept in the settings. Esc is Back, Ctrl+Shift+H
+    Home, Ctrl+Shift+R Recents.
+  - **Files and media into a chat:** drop files on the live view (or use
+    **Send to app…**) and pick the app; the file goes into the phone's
+    Download and the app's own share screen opens, where you pick the
+    chat. Shared files are removed again after an hour or when the view
+    stops.
+  - **Clipboard both ways:** Paste sends text to the phone; **Phone
+    clipboard → here** brings the phone's text into this computer's
+    clipboard, or saves an image into the folder on the left.
+  - **Protected screens:** Signal's screen security, Telegram's secret
+    chats and WhatsApp's view-once media are black to every screen
+    capture. The view says which app and how to turn it off there if the
+    app allows it. It never works around it. Taps and typing still work.
+  - **Notification mirror** (off by default): the notifications of the
+    apps ticked in the companion app - title and text only - shown while
+    the view runs; click to open the chat, quick reply where the app
+    offers one. Kept in memory only.
+  - A row of the installed messengers to open; the wheel scrolls; a held
+    click is a long press (reactions, menus), a right click too if
+    chosen; the screen stays on while the view runs (when plugged in)
+    and is put back afterwards. Calls are answered or hung up with a
+    tap; their audio stays on the phone.
+  - Every part has its switch in the companion app on the phone. See
+    [SECURITY](SECURITY.md).
 - **Messages and contacts**, through the companion:
   - Conversations, contacts (a number starts a message) and a privacy
     mode that hides numbers and texts.
@@ -232,6 +270,8 @@ The workspace:
 
 - [SPEC](docs/SPEC.md): the architecture, the ADB layer, the companion
   protocol extension, the security model, freeze safety and the phase plan.
+- [SECURITY](SECURITY.md): what goes where - messenger apps, the
+  clipboard, notifications, protected screens.
 
 ## Licence
 

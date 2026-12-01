@@ -726,6 +726,9 @@ impl App {
             return;
         };
         match s.tab {
+            // the live view: files to share into a messenger (its app is
+            // picked in the pane)
+            Tab::Screen if s.screen.link.is_some() => s.screen.pending_share = dropped,
             Tab::Apps => {
                 let apks: Vec<PathBuf> = dropped
                     .into_iter()
@@ -899,6 +902,10 @@ impl App {
                 s.screen.accept = s.messages.accept;
             }
             st.use_companion = s.screen.use_companion;
+            // (package names and flags only: nothing typed or read)
+            st.enter_sends = s.screen.enter_sends.clone();
+            st.right_click_long_press = s.screen.right_click_long_press;
+            st.keep_awake = s.screen.keep_awake;
             st.privacy = s.messages.privacy;
             st.preview = s.files.preview_on;
             st.conflict = match s.files.conflict {
@@ -1282,6 +1289,9 @@ pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
 /// The settings into a new phone's panes.
 fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.screen.use_companion = st.use_companion;
+    s.screen.enter_sends = st.enter_sends.clone();
+    s.screen.right_click_long_press = st.right_click_long_press;
+    s.screen.keep_awake = st.keep_awake;
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.conflict = match st.conflict.as_str() {

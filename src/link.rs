@@ -39,6 +39,183 @@ pub struct ViewFrame {
     pub size: [u32; 2],
 }
 
+/// Where the screen's stay-on setting as it was is kept while the view
+/// runs (restored at its end, or at the next start after a crash).
+pub const AWAKE_MARKER: &str = "/data/local/tmp/axross-buddy-stayon";
+
+/// Black this long: the notice that the app protects its screen.
+pub const SECURE_AFTER: Duration = Duration::from_millis(1500);
+
+/// One piece of text for `adb shell input`: what each can type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextRun {
+    /// Printable ASCII and spaces (`input text`).
+    Ascii(String),
+    /// A line break (Enter).
+    NewLine,
+    /// Anything else (the clipboard and paste).
+    Other(String),
+}
+
+/// Text cut into what `adb shell input` can type and what it can't.
+pub fn text_runs(t: &str) -> Vec<TextRun> {
+    let mut out: Vec<TextRun> = Vec::new();
+    for c in t.chars() {
+        if c == '\n' {
+            out.push(TextRun::NewLine);
+            continue;
+        }
+        let ascii = c.is_ascii_graphic() || c == ' ';
+        match (out.last_mut(), ascii) {
+            (Some(TextRun::Ascii(s)), true) | (Some(TextRun::Other(s)), false) => s.push(c),
+            (_, true) => out.push(TextRun::Ascii(c.to_string())),
+            (_, false) => out.push(TextRun::Other(c.to_string())),
+        }
+    }
+    out
+}
+
+/// A file into the media store's Download and shared with `package`.
+// gui-worker: the link's worker and its share job
+fn share_one(
+    dev: &Device,
+    f: &std::path::Path,
+    package: &str,
+    cancel: &Cancel,
+) -> Result<(), String> {
+    let pc_name = f
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let meta = std::fs::metadata(f).map_err(|e| format!("{}: {e}", f.display()))?;
+    if !meta.is_file() {
+        return Err("only files can be shared".into());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = crate::messenger::share_name(&pc_name, stamp);
+    let dir = crate::messenger::SHARE_DIR;
+    let target = format!("{dir}/{name}");
+    let ctl = Ctl::stall(Duration::from_secs(30)).with_cancel(cancel);
+    dev.run_ok(&Cmd::new("mkdir").lit("-p").lit(dir), &Ctl::timeout(SHORT))
+        .map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::open(f).map_err(|e| format!("{}: {e}", f.display()))?;
+    let mut s = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)
+        .map_err(|e| e.to_string())?;
+    s.send(
+        target.as_bytes(),
+        0o644,
+        buddy_adb::sync::now_mtime(),
+        &mut file,
+        &mut |_| {},
+    )
+    .map_err(|e| e.to_string())?;
+    s.quit();
+    // its content URI from the media store (indexed when written; else a
+    // scan is asked for, and asked again for a moment)
+    let mut uri = None;
+    for i in 0..12 {
+        if cancel.is_cancelled() {
+            return Err("stopped".into());
+        }
+        let out = dev
+            .run_ok(
+                &Cmd::new("content")
+                    .lit("query")
+                    .lit("--uri")
+                    .lit("content://media/external/file")
+                    .lit("--projection")
+                    .lit("_id")
+                    .lit("--where")
+                    .arg(&format!(
+                        "_data='/storage/emulated/0/Download/axross-share/{name}'"
+                    ))
+                    .map_err(|e| e.to_string())?,
+                &Ctl::timeout(SHORT),
+            )
+            .map(|o| o.stdout_text())
+            .unwrap_or_default();
+        uri = crate::messenger::media_uri(&out);
+        if uri.is_some() {
+            break;
+        }
+        if i == 0 {
+            let _ = dev.run(
+                &Cmd::new("am")
+                    .lit("broadcast")
+                    .lit("-a")
+                    .lit("android.intent.action.MEDIA_SCANNER_SCAN_FILE")
+                    .lit("-d")
+                    .arg(&format!("file://{target}"))
+                    .map_err(|e| e.to_string())?,
+                &Ctl::timeout(SHORT),
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let uri = uri.ok_or("the phone's media store did not take the file in time: try again")?;
+    let mime = crate::messenger::mime_of(&pc_name);
+    let mut c = Cmd::new("am");
+    for a in crate::messenger::share_args(package, mime, &uri) {
+        c = c.arg(&a).map_err(|e| e.to_string())?;
+    }
+    dev.run_ok(&c, &Ctl::timeout(SHORT))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Shared files the apps have had long enough (or all of them) removed
+/// from the phone's share folder.
+// gui-worker: the link's worker and its share job
+fn clean_shares(dev: &Device, all: bool) {
+    let dir = crate::messenger::SHARE_DIR.as_bytes();
+    let Ok(list) = buddy_device::files::list(dev, dir, &Ctl::timeout(SHORT)) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let old: Vec<Vec<u8>> = list
+        .iter()
+        .filter(|e| !e.is_dir())
+        .filter(|e| all || now - e.stat.mtime > crate::messenger::SHARE_KEEP_SECS as i64)
+        .map(|e| {
+            let mut p = dir.to_vec();
+            p.push(b'/');
+            p.extend_from_slice(&e.name);
+            p
+        })
+        .collect();
+    if old.is_empty() {
+        return;
+    }
+    let head = Cmd::new("rm").lit("-f").lit("--");
+    if let Ok(cmds) = dev.with_paths(&head, &old) {
+        for c in cmds {
+            let _ = dev.run(&c, &Ctl::timeout(SHORT));
+        }
+    }
+}
+
+/// A new file `<stem>-<n>.<ext>` in `dir` (never over one there).
+// gui-worker: the link's worker and its share job
+fn new_file(dir: &std::path::Path, stem: &str, ext: &str) -> std::io::Result<PathBuf> {
+    for n in 0..1000 {
+        let p = dir.join(if n == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{n}.{ext}")
+        });
+        if !p.exists() {
+            return Ok(p);
+        }
+    }
+    Err(std::io::Error::other("no free name"))
+}
+
 /// Keys go through ADB only on the phone's control switch read this
 /// recently (review 3, N3-M1).
 pub const SWITCH_FRESH: Duration = Duration::from_secs(1);
@@ -77,6 +254,15 @@ pub struct LinkInfo {
     pub clipboard: bool,
     pub accessibility: bool,
     pub companion: bool,
+    // revision 4 (messenger apps): the switches, and what the companion has
+    pub clipboard_read: bool,
+    pub share: bool,
+    pub notifications: bool,
+    /// input.focus: typing is checked against the focused field.
+    pub focus: bool,
+    pub clipboard_get: bool,
+    pub foreground: bool,
+    pub mirror: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +277,19 @@ pub enum LinkEvent {
     /// The installed companion is not a release: its SHA-256 (the user may
     /// accept it for this phone and run).
     Untrusted(String),
+    // --- messenger apps ---
+    /// The known messengers installed on the phone (packages).
+    Messengers(Vec<String>),
+    /// The app in front (as the focused field or window.foreground said).
+    Foreground(String),
+    /// The picture is black because the app in front protects it: why and
+    /// what the user can do (None: not any more).
+    Secure(Option<String>),
+    /// The phone's clipboard text, for the computer's clipboard (never
+    /// logged or kept).
+    PhoneClipboard(String),
+    /// The mirrored notifications now (memory only).
+    Notes(Vec<buddy_companion::remote::Note>),
 }
 
 /// Points are fractions (0..1) of the picture; the worker maps them to
@@ -114,6 +313,24 @@ pub enum Cmd2 {
     /// `adb shell input` though the companion's control is off (review 2,
     /// N-M1). Off again with false.
     AdbControl(bool),
+    // --- messenger apps ---
+    /// Enter (or Shift+Enter): send or a new line, as the app in front
+    /// takes it (EnterMap).
+    Enter {
+        shift: bool,
+    },
+    /// Whether Enter sends, per app (the user's choices).
+    EnterMap(std::collections::BTreeMap<String, bool>),
+    /// Files shared into an app (ACTION_SEND, the app's share screen).
+    Share(Vec<PathBuf>, String),
+    /// The phone's clipboard to the computer (an image into the folder).
+    ClipboardGet(PathBuf),
+    /// The notification mirror on or off (off by default; memory only).
+    Mirror(bool),
+    NoteOpen(String),
+    NoteReply(String, String),
+    /// An app started from the launcher row.
+    Launch(String),
 }
 
 impl Cmd2 {
@@ -127,6 +344,8 @@ impl Cmd2 {
             Cmd2::Global(a) => a,
             Cmd2::Text(_) => "Typing",
             Cmd2::Paste(_) => "Paste",
+            Cmd2::Enter { .. } => "Enter",
+            Cmd2::NoteReply(..) => "Reply",
             _ => return None,
         })
     }
@@ -141,6 +360,8 @@ pub struct LinkOptions {
     pub mirror_every: Duration,
     /// How long the user has to allow the capture on the phone.
     pub consent_wait: Duration,
+    /// The phone's screen stays on while the view runs (restored after).
+    pub keep_awake: bool,
 }
 
 impl Default for LinkOptions {
@@ -151,6 +372,7 @@ impl Default for LinkOptions {
             params: StreamParams::default(),
             mirror_every: Duration::from_millis(400),
             consent_wait: Duration::from_secs(90),
+            keep_awake: true,
         }
     }
 }
@@ -255,6 +477,14 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             backoff: crate::backoff::Backoff::new(),
             switches_at: None,
             ping_seen: None,
+            enter_map: std::collections::BTreeMap::new(),
+            foreground: String::new(),
+            black_since: Arc::new(Mutex::new(None)),
+            secure_said: false,
+            mirror_on: false,
+            notes: Vec::new(),
+            awake_set: false,
+            inst: None,
             stale: false,
         };
         sup.run();
@@ -300,6 +530,22 @@ struct Supervisor {
     switches_at: Option<Instant>,
     /// The heartbeat's last answer, once applied.
     ping_seen: Option<serde_json::Value>,
+    // --- messenger apps ---
+    /// Whether Enter sends, per app (the user's choices over the defaults).
+    enter_map: std::collections::BTreeMap<String, bool>,
+    /// The app in front, as last seen.
+    foreground: String,
+    /// Since when the pictures have been black (the decoder sets it).
+    black_since: Arc<Mutex<Option<Instant>>>,
+    /// The protected-screen notice is shown.
+    secure_said: bool,
+    /// The notification mirror (memory only, off by default).
+    mirror_on: bool,
+    notes: Vec<remote::Note>,
+    /// The screen's stay-on setting was changed (restored at the end).
+    awake_set: bool,
+    /// The companion as found (for its shell-started activities).
+    inst: Option<setup::Installed>,
     /// The stream is silent past the heartbeat's limit: the picture is
     /// stale, input is paused (chaos BUG-06, BUG-15).
     stale: bool,
@@ -334,6 +580,18 @@ impl Supervisor {
     }
 
     fn run(&mut self) {
+        self.list_messengers();
+        if self.opts.keep_awake {
+            self.keep_awake(true);
+        }
+        self.run_link();
+        if self.awake_set {
+            self.keep_awake(false);
+        }
+        clean_shares(&self.dev, true);
+    }
+
+    fn run_link(&mut self) {
         let mut use_companion = self.opts.use_companion;
         while !self.cancel.is_cancelled() {
             let outcome = if use_companion {
@@ -409,6 +667,7 @@ impl Supervisor {
             }
             Err(e) => return Outcome::Again(e.to_string()),
         };
+        self.inst = Some(inst.clone());
         let token = Token::generate();
         if let Err(e) = setup::start(&self.dev, &inst, &token) {
             return Outcome::Again(e.to_string());
@@ -435,6 +694,13 @@ impl Supervisor {
             clipboard: h.optins.clipboard,
             accessibility: h.accessibility,
             companion: true,
+            clipboard_read: h.optins.clipboard_read,
+            share: h.optins.share,
+            notifications: h.optins.notifications,
+            focus: h.has("input.focus"),
+            clipboard_get: h.has("clipboard.get"),
+            foreground: h.has("window.foreground"),
+            mirror: h.has("notifications"),
         };
         self.display = h.display.map(|d| (d.width, d.height));
         self.emit(LinkEvent::Info(self.info.clone()));
@@ -509,35 +775,39 @@ impl Supervisor {
             }
             // (review 3, N3-M1) the phone's switches as the companion says
             // them on its own: its event, or the heartbeat's answer
-            let said: Vec<serde_json::Value> = self
-                .control
-                .as_ref()
-                .map(|c| {
-                    let mut v: Vec<serde_json::Value> = c
-                        .events()
-                        .try_iter()
-                        .filter(|e| e.name == "optins.changed")
-                        .map(|e| e.data)
-                        .collect();
-                    // (a ping answer once, when a new one came: an older one
-                    // never undoes a later read)
-                    if let Some(p) = c.last_ping()
-                        && Some(&p) != self.ping_seen.as_ref()
-                    {
-                        if let Some(o) = p.get("optins") {
-                            v.insert(0, o.clone());
+            let mut said: Vec<serde_json::Value> = Vec::new();
+            let mut notes_said: Vec<(String, serde_json::Value)> = Vec::new();
+            if let Some(c) = self.control.as_ref() {
+                for e in c.events().try_iter() {
+                    match e.name.as_str() {
+                        "optins.changed" => said.push(e.data.clone()),
+                        "notification.posted" | "notification.removed" => {
+                            notes_said.push((e.name.clone(), e.data.clone()))
                         }
-                        self.ping_seen = Some(p);
+                        _ => {}
                     }
-                    v
-                })
-                .unwrap_or_default();
+                }
+                // (a ping answer once, when a new one came: an older one
+                // never undoes a later read)
+                if let Some(p) = c.last_ping()
+                    && Some(&p) != self.ping_seen.as_ref()
+                {
+                    if let Some(o) = p.get("optins") {
+                        said.insert(0, o.clone());
+                    }
+                    self.ping_seen = Some(p);
+                }
+            }
+            for (name, data) in notes_said {
+                self.note_event(&name, &data);
+            }
             for o in said {
                 self.apply_optins(Some(&o));
             }
             // (chaos BUG-06) the heartbeat asks after PING_AFTER of
             // silence; unanswered a moment later, the picture is stale:
             // never "Streaming" over it (it stays, marked), input paused
+            self.check_secure();
             let silent = screen.silent_for();
             if silent >= STALE_AFTER {
                 let secs = silent.as_secs();
@@ -589,6 +859,7 @@ impl Supervisor {
     fn decoder(&self, screen: Arc<Session>) -> Arc<AtomicBool> {
         let on = Arc::new(AtomicBool::new(true));
         let (on2, slot) = (on.clone(), self.slot.clone());
+        let black = self.black_since.clone();
         let _ = thread::Builder::new()
             .name("buddy-decode".into())
             .spawn(move || {
@@ -600,10 +871,25 @@ impl Supervisor {
                     if m.kind != buddy_companion::MediaType::Jpeg {
                         continue;
                     }
-                    if let Ok(pic) = dec.decode_frame(&m.data)
-                        && let Ok(img) = crate::texture::color_image(pic)
-                    {
-                        slot.put(img, Some(Arc::new(m.data)));
+                    if let Ok(pic) = dec.decode_frame(&m.data) {
+                        // (a black picture: a protected screen, FLAG_SECURE -
+                        // said, never worked around)
+                        let is = crate::messenger::is_black(
+                            &pic.pixels,
+                            pic.width as usize,
+                            pic.height as usize,
+                        );
+                        {
+                            let mut b = black.lock().unwrap();
+                            match (is, b.is_some()) {
+                                (true, false) => *b = Some(Instant::now()),
+                                (false, true) => *b = None,
+                                _ => {}
+                            }
+                        }
+                        if let Ok(img) = crate::texture::color_image(pic) {
+                            slot.put(img, Some(Arc::new(m.data)));
+                        }
                     }
                 }
             });
@@ -719,6 +1005,9 @@ impl Supervisor {
         self.info.screen = b("screen", self.info.screen);
         self.info.control = b("control", self.info.control);
         self.info.clipboard = b("clipboard", self.info.clipboard);
+        self.info.clipboard_read = b("clipboard_read", self.info.clipboard_read);
+        self.info.share = b("share", self.info.share);
+        self.info.notifications = b("notifications", self.info.notifications);
         if self.info != before {
             self.emit(LinkEvent::Info(self.info.clone()));
         }
@@ -836,6 +1125,17 @@ impl Supervisor {
             Cmd2::PhoneRecording(on, into) => {
                 ("Phone recording".into(), self.phone_recording(on, into))
             }
+            Cmd2::Enter { shift } => ("Enter".into(), self.enter(shift)),
+            Cmd2::EnterMap(m) => {
+                self.enter_map = m;
+                return;
+            }
+            Cmd2::Share(files, package) => ("Share".into(), self.share(files, package)),
+            Cmd2::ClipboardGet(into) => ("Phone clipboard".into(), self.clipboard_get(into)),
+            Cmd2::Mirror(on) => ("Notifications".into(), self.mirror_notes(on)),
+            Cmd2::NoteOpen(key) => ("Open".into(), self.note_open(&key)),
+            Cmd2::NoteReply(key, text) => ("Reply".into(), self.note_reply(&key, &text)),
+            Cmd2::Launch(package) => ("Open app".into(), self.launch(&package)),
             Cmd2::OpenAccessibility => (
                 "Accessibility settings".into(),
                 setup::open_accessibility_settings(&self.dev)
@@ -912,31 +1212,475 @@ impl Supervisor {
         Ok(String::new())
     }
 
-    fn type_text(&self, t: &str) -> Result<String, String> {
+    fn type_text(&mut self, t: &str) -> Result<String, String> {
         if self.can_control() {
-            match remote::text(self.control.as_ref().unwrap(), t, true) {
-                Ok(()) => return Ok(String::new()),
-                // a password field takes no "append" (its text is never
-                // read back): typed as keys instead, where they can be
-                Err(CError::Remote { code, data, .. })
-                    if code == "bad_request"
-                        && data.get("field").and_then(|f| f.as_str()) == Some("mode") => {}
-                Err(e) => return Err(e.to_string()),
+            if self.info.focus {
+                // (revision 4) into the field focused now, and only that
+                // one: never into another chat, dialog or app
+                let f = remote::focus(self.control.as_ref().unwrap()).map_err(|e| e.to_string())?;
+                let Some(f) = f else {
+                    return Err(
+                        "no text field has the focus on the phone: tap into one first".into(),
+                    );
+                };
+                self.seen_foreground(&f.package);
+                if !f.password {
+                    let r = remote::text_into(self.control.as_ref().unwrap(), t, &f.name);
+                    return match r {
+                        Ok(()) => Ok(String::new()),
+                        Err(CError::Remote { code, .. }) if code == "focus_changed" => Err(
+                            "the focus moved to another field before the text went in: not typed (it never goes into another chat)"
+                                .into(),
+                        ),
+                        Err(e) => {
+                            self.note_refusal(&e);
+                            Err(e.to_string())
+                        }
+                    };
+                }
+                // a password field: as keys, below
+            } else {
+                match remote::text(self.control.as_ref().unwrap(), t, true) {
+                    Ok(()) => return Ok(String::new()),
+                    // a password field takes no "append" (its text is never
+                    // read back): typed as keys instead, where they can be
+                    Err(CError::Remote { code, data, .. })
+                        if code == "bad_request"
+                            && data.get("field").and_then(|f| f.as_str()) == Some("mode") => {}
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         } else if !self.input_by_adb() {
             return Err(self.no_control());
         }
-        // `input text`: ASCII only, a space as %s
-        if !t.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
+        self.type_by_keys(t)
+    }
+
+    /// Text as keys (`adb shell input`): plain ASCII as `input text`, a
+    /// line break as Enter, every other character through the phone's
+    /// clipboard and paste (with its switch) - else refused, never mangled.
+    fn type_by_keys(&mut self, t: &str) -> Result<String, String> {
+        self.refresh_switches();
+        if !self.keys_allowed() {
+            return Err(self.no_control());
+        }
+        for run in text_runs(t) {
+            match run {
+                TextRun::Ascii(a) => {
+                    adb_input(
+                        &self.dev,
+                        &["text", &a.replace('%', "\\%").replace(' ', "%s")],
+                    )?;
+                }
+                TextRun::NewLine => {
+                    adb_input(&self.dev, &["keyevent", "66"])?;
+                }
+                TextRun::Other(o) => {
+                    let s = self
+                        .control
+                        .as_ref()
+                        .filter(|s| s.is_open() && self.info.clipboard)
+                        .ok_or("typing other than plain ASCII needs the companion's remote control (or its clipboard switch)")?;
+                    remote::clipboard_set(s, &o).map_err(|e| e.to_string())?;
+                    adb_input(&self.dev, &["keyevent", "279"])?;
+                }
+            }
+        }
+        Ok(String::new())
+    }
+
+    /// The app in front, said to the view when it changed.
+    fn seen_foreground(&mut self, package: &str) {
+        if !package.is_empty() && package != self.foreground {
+            self.foreground = package.to_owned();
+            self.emit(LinkEvent::Foreground(package.to_owned()));
+        }
+    }
+
+    /// The app in front now: the focused field's, else the active window's.
+    fn front_app(&mut self) -> String {
+        let Some(c) = self.control.as_ref().filter(|c| c.is_open()) else {
+            return self.foreground.clone();
+        };
+        let p = if self.info.focus && self.info.control {
+            remote::focus(c).ok().flatten().map(|f| f.package)
+        } else {
+            None
+        };
+        let p = match p {
+            Some(p) if !p.is_empty() => Some(p),
+            _ if self.info.foreground && self.info.screen => remote::foreground(c).ok(),
+            _ => None,
+        };
+        if let Some(p) = p {
+            self.seen_foreground(&p);
+        }
+        self.foreground.clone()
+    }
+
+    /// Enter in the live view: send or a new line, as the app in front
+    /// takes Enter (the user's choice per app, else the app's default).
+    fn enter(&mut self, shift: bool) -> Result<String, String> {
+        let app = self.front_app();
+        let sends = self
+            .enter_map
+            .get(&app)
+            .copied()
+            .or_else(|| crate::messenger::known(&app).map(|m| m.enter_sends))
+            .unwrap_or(true);
+        match crate::messenger::enter(sends, shift) {
+            crate::messenger::EnterIs::NewLine => self.type_text("\n"),
+            crate::messenger::EnterIs::Send => {
+                self.refresh_switches();
+                if !self.keys_allowed() {
+                    return Err(self.no_control());
+                }
+                adb_input(&self.dev, &["keyevent", "66"])
+            }
+        }
+    }
+
+    /// Files into an app's share screen (the user picks the chat there):
+    /// pushed into Download (the media store indexes it), then ACTION_SEND
+    /// with its content URI, one file after another, on a worker. Needs the
+    /// companion's "share" switch.
+    fn share(&mut self, files: Vec<PathBuf>, package: String) -> Result<String, String> {
+        if !crate::messenger::valid_package(&package) {
+            return Err("not an app".into());
+        }
+        if !self.info.companion {
             return Err(
-                "typing other than plain ASCII needs the companion's remote control".into(),
+                "sharing needs the companion app on the phone (its switch \"share\")".into(),
             );
         }
-        adb_input(
-            &self.dev,
-            &["text", &t.replace('%', "\\%").replace(' ', "%s")],
-        )?;
+        if !self.info.share {
+            return Err("sharing is off on the phone: turn on \"Let the computer share files into apps\" in the companion app".into());
+        }
+        if files.is_empty() {
+            return Ok(String::new());
+        }
+        let (dev, jobs, key, id, cancel) = (
+            self.dev.clone(),
+            self.jobs.clone(),
+            self.key.clone(),
+            self.id,
+            self.cancel.clone(),
+        );
+        let n = files.len();
+        self.jobs.spawn("share", move |_| {
+            let emit = |ev: LinkEvent| {
+                jobs.send(
+                    Event::Link {
+                        key: key.clone(),
+                        link: id,
+                        ev,
+                    },
+                    Some(&cancel),
+                );
+            };
+            clean_shares(&dev, false);
+            for f in files {
+                let name = f
+                    .file_name()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let r = share_one(&dev, &f, &package, &cancel);
+                emit(LinkEvent::Done(
+                    format!("Share {name}"),
+                    r.map(|_| {
+                        "the app's share screen is open on the phone: pick the chat there".into()
+                    }),
+                ));
+                if cancel.is_cancelled() {
+                    break;
+                }
+            }
+        });
+        Ok(format!("sending {n} file(s) to the phone…"))
+    }
+
+    /// The phone's clipboard to this computer: text into its clipboard, an
+    /// image into the folder. Never logged or kept.
+    fn clipboard_get(&mut self, into: PathBuf) -> Result<String, String> {
+        let (Some(c), Some(inst)) = (
+            self.control.as_ref().filter(|c| c.is_open()),
+            self.inst.clone(),
+        ) else {
+            return Err("reading the phone's clipboard needs the companion".into());
+        };
+        if !self.info.clipboard_get {
+            return Err("this companion can't read the clipboard (revision 4 needed)".into());
+        }
+        if !self.info.clipboard_read {
+            return Err("reading the clipboard is off on the phone: turn on \"Let the computer read the clipboard\" in the companion app".into());
+        }
+        // (only the app in front may read it: the shell puts the
+        // companion's reader there while the call waits)
+        let dev = self.dev.clone();
+        let _ = thread::Builder::new()
+            .name("buddy-clip".into())
+            .spawn(move || {
+                thread::sleep(Duration::from_millis(150));
+                let _ = setup::ask_clipboard_read(&dev, &inst);
+            });
+        let r = remote::clipboard_get(c, Duration::from_secs(8));
+        match r {
+            Ok(remote::Clip::None) => Ok("the phone's clipboard is empty".into()),
+            Ok(remote::Clip::Text(t)) => {
+                let n = t.chars().count();
+                self.emit(LinkEvent::PhoneClipboard(t));
+                Ok(format!("copied to this computer ({n} characters)"))
+            }
+            Ok(remote::Clip::Image(mime, bytes)) => {
+                let ext = match mime.as_str() {
+                    "image/jpeg" => "jpg",
+                    "image/gif" => "gif",
+                    "image/webp" => "webp",
+                    _ => "png",
+                };
+                let p = new_file(&into, "phone-clipboard", ext).map_err(|e| e.to_string())?;
+                std::fs::write(&p, &bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+                Ok(format!("an image: saved as {}", p.display()))
+            }
+            Err(CError::Remote { code, .. }) if code == "unavailable" => Err(
+                "the phone's clipboard could not be read: unlock the phone and try again".into(),
+            ),
+            Err(e) => {
+                self.note_refusal(&e);
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// The notification mirror on or off (memory only).
+    fn mirror_notes(&mut self, on: bool) -> Result<String, String> {
+        if !on {
+            self.mirror_on = false;
+            self.notes.clear();
+            if let Some(c) = self.control.as_ref().filter(|c| c.is_open()) {
+                let _ = c.call(
+                    "unsubscribe",
+                    serde_json::json!({"events": ["notification.posted", "notification.removed"]}),
+                    Duration::from_secs(5),
+                );
+            }
+            self.emit(LinkEvent::Notes(Vec::new()));
+            return Ok(String::new());
+        }
+        let Some(c) = self.control.as_ref().filter(|c| c.is_open()) else {
+            return Err("the notification mirror needs the companion".into());
+        };
+        if !self.info.mirror {
+            return Err("this companion has no notification mirror (revision 4 needed)".into());
+        }
+        if !self.info.notifications {
+            return Err("the notification mirror is off on the phone: turn on \"Show these apps' notifications on the computer\" in the companion app (and tick the apps)".into());
+        }
+        c.call(
+            "subscribe",
+            serde_json::json!({"events": ["notification.posted", "notification.removed"]}),
+            Duration::from_secs(5),
+        )
+        .map_err(|e| e.to_string())?;
+        let notes = remote::notifications(c).map_err(|e| e.to_string())?;
+        self.mirror_on = true;
+        self.notes = notes;
+        self.emit(LinkEvent::Notes(self.notes.clone()));
         Ok(String::new())
+    }
+
+    fn note_event(&mut self, name: &str, data: &serde_json::Value) {
+        if !self.mirror_on {
+            return;
+        }
+        match name {
+            "notification.posted" => {
+                if let Some(n) = remote::Note::from_value(data) {
+                    self.notes.retain(|x| x.key != n.key);
+                    self.notes.push(n);
+                    if self.notes.len() > 200 {
+                        self.notes.remove(0);
+                    }
+                }
+            }
+            _ => {
+                let key = data.get("key").and_then(|k| k.as_str()).unwrap_or("");
+                self.notes.retain(|x| x.key != key);
+            }
+        }
+        self.emit(LinkEvent::Notes(self.notes.clone()));
+    }
+
+    fn note_open(&mut self, key: &str) -> Result<String, String> {
+        let c = self
+            .control
+            .as_ref()
+            .filter(|c| c.is_open())
+            .ok_or("the companion is not connected")?;
+        remote::notification_open(c, key).map_err(|e| e.to_string())?;
+        Ok(String::new())
+    }
+
+    fn note_reply(&mut self, key: &str, text: &str) -> Result<String, String> {
+        let c = self
+            .control
+            .as_ref()
+            .filter(|c| c.is_open())
+            .ok_or("the companion is not connected")?;
+        remote::notification_reply(c, key, text).map_err(|e| e.to_string())?;
+        Ok("sent as the notification's reply".into())
+    }
+
+    /// An app started from the launcher row (it steers the phone: only
+    /// where keys may go).
+    fn launch(&mut self, package: &str) -> Result<String, String> {
+        if !crate::messenger::valid_package(package) {
+            return Err("not an app".into());
+        }
+        self.refresh_switches();
+        if !self.keys_allowed() {
+            return Err(self.no_control());
+        }
+        self.dev
+            .run_ok(
+                &Cmd::new("monkey")
+                    .lit("-p")
+                    .arg(package)
+                    .map_err(|e| e.to_string())?
+                    .lit("-c")
+                    .lit("android.intent.category.LAUNCHER")
+                    .lit("1"),
+                &Ctl::timeout(Duration::from_secs(10)),
+            )
+            .map(|_| String::new())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The known messengers installed on the phone, for the launcher row.
+    fn list_messengers(&mut self) {
+        let Ok(o) = self.dev.run_ok(
+            &Cmd::new("pm").lit("list").lit("packages"),
+            &Ctl::timeout(Duration::from_secs(15)).with_cancel(&self.cancel),
+        ) else {
+            return;
+        };
+        let text = o.stdout_text();
+        let have: Vec<String> = crate::messenger::KNOWN
+            .iter()
+            .filter(|m| {
+                text.lines()
+                    .any(|l| l.trim().strip_prefix("package:") == Some(m.package))
+            })
+            .map(|m| m.package.to_owned())
+            .collect();
+        self.emit(LinkEvent::Messengers(have));
+    }
+
+    /// The screen stays on while the view runs (`svc power stayon`, which
+    /// works while the phone is plugged in); the setting as it was is kept
+    /// in a file on the phone first, so that even a program that ended
+    /// without restoring it is put right at the next start.
+    fn keep_awake(&mut self, on: bool) {
+        let ctl = Ctl::timeout(SHORT);
+        let marker = AWAKE_MARKER;
+        let saved = self
+            .dev
+            .run(&Cmd::new("cat").lit(marker), &ctl)
+            .ok()
+            .filter(|o| o.status == 0)
+            .map(|o| o.stdout_text().trim().to_owned())
+            .filter(|v| !v.is_empty() && v.len() <= 3 && v.bytes().all(|c| c.is_ascii_digit()));
+        if on {
+            if saved.is_none() {
+                let now = self
+                    .dev
+                    .text(
+                        &Cmd::new("settings")
+                            .lit("get")
+                            .lit("global")
+                            .lit("stay_on_while_plugged_in"),
+                    )
+                    .unwrap_or_default();
+                let now = now.trim();
+                let now = if now.bytes().all(|c| c.is_ascii_digit()) && !now.is_empty() {
+                    now.to_owned()
+                } else {
+                    "0".to_owned()
+                };
+                let wrote = buddy_adb::sync::Sync::open(
+                    &self.dev.adb,
+                    &self.dev.t,
+                    &self.dev.features,
+                    &ctl,
+                )
+                .and_then(|mut s| {
+                    s.send(
+                        marker.as_bytes(),
+                        0o600,
+                        buddy_adb::sync::now_mtime(),
+                        &mut now.as_bytes(),
+                        &mut |_| {},
+                    )?;
+                    s.quit();
+                    Ok(())
+                });
+                if wrote.is_err() {
+                    return;
+                }
+            }
+            if self
+                .dev
+                .run_ok(
+                    &Cmd::new("svc").lit("power").lit("stayon").lit("true"),
+                    &ctl,
+                )
+                .is_ok()
+            {
+                self.awake_set = true;
+            }
+        } else if let Some(v) = saved {
+            let Ok(c) = Cmd::new("settings")
+                .lit("put")
+                .lit("global")
+                .lit("stay_on_while_plugged_in")
+                .arg(&v)
+            else {
+                return;
+            };
+            let put = self.dev.run_ok(&c, &ctl);
+            if put.is_ok() {
+                let _ = self.dev.run(&Cmd::new("rm").lit("-f").lit(marker), &ctl);
+            }
+            self.awake_set = false;
+        }
+    }
+
+    /// A black picture for a moment: the app in front protects its screen
+    /// (FLAG_SECURE). Said with what the user can do - never worked around.
+    fn check_secure(&mut self) {
+        let since = *self.black_since.lock().unwrap();
+        match since {
+            Some(t) if t.elapsed() >= SECURE_AFTER && !self.secure_said => {
+                let app = if self.info.foreground && self.info.screen {
+                    self.control
+                        .as_ref()
+                        .and_then(|c| remote::foreground(c).ok())
+                        .unwrap_or_default()
+                } else {
+                    self.foreground.clone()
+                };
+                self.seen_foreground(&app);
+                self.secure_said = true;
+                self.emit(LinkEvent::Secure(Some(crate::messenger::secure_notice(
+                    &app,
+                ))));
+            }
+            None if self.secure_said => {
+                self.secure_said = false;
+                self.emit(LinkEvent::Secure(None));
+            }
+            _ => {}
+        }
     }
 
     fn clipboard(&self, t: &str) -> Result<String, String> {
@@ -951,7 +1695,7 @@ impl Supervisor {
 
     /// The text into the phone's clipboard, then KEYCODE_PASTE; without
     /// the clipboard switch it is typed.
-    fn paste(&self, t: &str) -> Result<String, String> {
+    fn paste(&mut self, t: &str) -> Result<String, String> {
         if self.control.as_ref().is_some_and(Session::is_open) && self.info.clipboard {
             self.clipboard(t)?;
             // (the paste key steers the phone: only where keys may go)

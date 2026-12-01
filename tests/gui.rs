@@ -1795,3 +1795,368 @@ fn keys_read_the_phones_switch_before_they_go() {
         "not said"
     );
 }
+
+// --- messenger apps (WhatsApp, Signal, Telegram, ...) ---
+
+use axross_android_buddy::link::Cmd2;
+use buddy_fake::FakeField;
+
+fn key_ev(key: egui::Key, shift: bool) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: if shift {
+            egui::Modifiers::SHIFT
+        } else {
+            egui::Modifiers::NONE
+        },
+    }
+}
+
+/// A live view with a picture, its view clicked (it has the focus).
+fn live_focused(
+    f: &FakeServer,
+    c: FakeCompanion,
+) -> (Gui, axross_android_buddy::jobs::DeviceKey, u64) {
+    let (mut g, key, id) = live(f, c);
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    g.for_time(Duration::from_millis(200));
+    let c = g.app.sessions[&key].screen.view_rect.unwrap().center();
+    g.events = vec![egui::Event::PointerMoved(c), press(c, true)];
+    g.frame();
+    g.events = vec![press(c, false)];
+    g.frame();
+    (g, key, id)
+}
+
+fn typed(f: &FakeServer, id: u64, field: &str) -> String {
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_ref()
+        .unwrap()
+        .typed
+        .get(field)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Full Unicode, line breaks: what is typed on the computer arrives in the
+/// focused field as it was - umlauts, emoji, CJK, right-to-left - with
+/// Shift+Enter a new line in WhatsApp (where Enter sends) and Enter sent as
+/// the key the app takes.
+#[test]
+fn unicode_and_line_breaks_reach_the_focused_field_whole() {
+    let f = FakeServer::start();
+    let (mut g, _key, id) = live_focused(&f, FakeCompanion::new());
+    let field = FakeField::chat("com.whatsapp", 1).name;
+    g.events = vec![egui::Event::Text("Grüße 😀 你好 ".into())];
+    g.frame();
+    g.events = vec![egui::Event::Text("שלום".into())];
+    g.frame();
+    g.events = vec![key_ev(egui::Key::Enter, true)];
+    g.frame();
+    g.events = vec![egui::Event::Text("zweite Zeile".into())];
+    g.frame();
+    g.for_time(Duration::from_millis(200));
+    g.events = vec![key_ev(egui::Key::Enter, false)];
+    g.frame();
+    g.until(Duration::from_secs(5), "the text and the send", |_| {
+        typed(&f, id, &field) == "Grüße 😀 你好 שלום\nzweite Zeile"
+            && f.phone(id)
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c == "input keyevent 66")
+    });
+    // never typed through `adb shell input text` (no Unicode there)
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .all(|c| !c.starts_with("input text"))
+    );
+}
+
+/// The focus moves between the check and the typing (a dialog, another
+/// chat): the text is dropped and said - never typed into the other field,
+/// never typed late into it either.
+#[test]
+fn text_is_never_typed_into_a_field_that_took_the_focus_meanwhile() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        focus_moves_to: Some(Some(FakeField::chat("org.thoughtcrime.securesms", 2))),
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live_focused(&f, c);
+    let (old, new) = (
+        FakeField::chat("com.whatsapp", 1).name,
+        FakeField::chat("org.thoughtcrime.securesms", 2).name,
+    );
+    g.events = vec![egui::Event::Text("geheim".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "said", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, e)| *e && t.contains("another field"))
+    });
+    assert_eq!(typed(&f, id, &old), "");
+    assert_eq!(typed(&f, id, &new), "");
+    // what is typed next goes where the focus is now - alone
+    g.events = vec![egui::Event::Text("neu".into())];
+    g.frame();
+    let t0 = Instant::now();
+    while typed(&f, id, &new) != "neu" && t0.elapsed() < Duration::from_secs(5) {
+        g.frame();
+    }
+    let ok = typed(&f, id, &new) == "neu";
+    assert!(
+        ok,
+        "the new text: notice {:?}, inputs {:?}",
+        g.app.sessions[&key].screen.notice,
+        inputs(&f, id)
+    );
+    g.for_time(Duration::from_millis(300));
+    assert_eq!(typed(&f, id, &new), "neu", "the dropped text came late");
+}
+
+/// Typing without the companion's text path: ASCII as `input text`, a line
+/// break as Enter, everything else through the clipboard - never mangled.
+#[test]
+fn text_runs_split_what_adb_can_type() {
+    use axross_android_buddy::link::{TextRun, text_runs};
+    let r = text_runs("ab ü😀c\n");
+    assert_eq!(
+        r,
+        vec![
+            TextRun::Ascii("ab ".into()),
+            TextRun::Other("ü😀".into()),
+            TextRun::Ascii("c".into()),
+            TextRun::NewLine,
+        ]
+    );
+}
+
+/// The phone's clipboard to this computer: read through the companion's
+/// reader activity (Android 10+: only the app in front may), said - and
+/// refused while its switch is off.
+#[test]
+fn the_phones_clipboard_comes_to_the_computer() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        phone_clip: Some("Treffpunkt: Café Zürich ☕".into()),
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live_focused(&f, c);
+    let pc = std::env::temp_dir();
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::ClipboardGet(pc.clone()));
+    g.until(Duration::from_secs(10), "copied", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, e)| !*e && t.contains("copied to this computer (25 characters)"))
+    });
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c.contains("ClipboardReadActivity"))
+    );
+    // the switch off on the phone: refused, said, nothing read
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .clipboard_read = false;
+    g.app.sessions.get_mut(&key).unwrap().screen.notice = None;
+    // (the view learns the switch from its next read: the status ping)
+    g.app.sessions[&key].screen.send(Cmd2::ClipboardGet(pc));
+    g.until(Duration::from_secs(10), "refused", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, e)| {
+                *e && (t.contains("off on the phone") || t.contains("opt_in_required"))
+            })
+    });
+}
+
+/// The notification mirror: off until asked; then the ticked apps'
+/// notifications are shown, one opens its chat, one is answered through
+/// its own quick reply. Gone when the view stops (memory only).
+#[test]
+fn the_notification_mirror_shows_opens_and_replies() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
+    let k1 = "a".repeat(32);
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        p.companion.as_mut().unwrap().post_note(
+            &k1,
+            "com.whatsapp",
+            "Anna",
+            "Bist du schon da? 🙂",
+            true,
+        );
+    }
+    g.for_time(Duration::from_millis(300));
+    assert!(
+        g.app.sessions[&key].screen.notes.is_empty(),
+        "shown before it was asked for"
+    );
+    g.app.sessions.get_mut(&key).unwrap().screen.mirror = true;
+    g.app.sessions[&key].screen.send(Cmd2::Mirror(true));
+    g.until(Duration::from_secs(5), "listed", |a| {
+        a.sessions[&key]
+            .screen
+            .notes
+            .iter()
+            .any(|n| n.title == "Anna" && n.can_reply)
+    });
+    // a new one comes as an event
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        p.companion.as_mut().unwrap().post_note(
+            &"b".repeat(32),
+            "org.thoughtcrime.securesms",
+            "Ben",
+            "Ok!",
+            false,
+        );
+    }
+    g.until(Duration::from_secs(5), "the event", |a| {
+        a.sessions[&key].screen.notes.len() == 2
+    });
+    g.app.sessions[&key].screen.send(Cmd2::NoteOpen(k1.clone()));
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::NoteReply(k1.clone(), "Gleich! 🏃".into()));
+    g.until(Duration::from_secs(5), "opened and answered", |_| {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        let c = p.companion.as_ref().unwrap();
+        c.opened == vec![k1.clone()] && c.replies == vec![(k1.clone(), "Gleich! 🏃".into())]
+    });
+    g.app.sessions.get_mut(&key).unwrap().screen.stop();
+    assert!(g.app.sessions[&key].screen.notes.is_empty());
+}
+
+/// The screen stays on while the view runs and is put back after; the
+/// setting as it was is kept on the phone first (a crash is put right at
+/// the next start).
+#[test]
+fn the_screen_stays_on_while_controlled_and_is_put_back() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
+    let marker = axross_android_buddy::link::AWAKE_MARKER.as_bytes().to_vec();
+    g.until(Duration::from_secs(5), "on", |_| {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        p.stay_on == "7" && p.files.contains_key(&marker)
+    });
+    g.app.sessions.get_mut(&key).unwrap().screen.stop();
+    g.until(Duration::from_secs(10), "put back", |_| {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        p.stay_on == "0" && !p.files.contains_key(&marker)
+    });
+}
+
+/// The launcher row: the installed messengers, each opened on the phone.
+#[test]
+fn the_installed_messengers_can_be_opened() {
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9").with_companion(FakeCompanion::new());
+    p.packages.push(buddy_fake::FakePackage {
+        name: "org.thoughtcrime.securesms".into(),
+        path: "/data/app/signal/base.apk".into(),
+        version_code: 1,
+        uid: 10200,
+        system: false,
+        disabled: false,
+        version_name: "7.0".into(),
+        runtime: Vec::new(),
+    });
+    let id = f.add_phone("MSG1", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&g.app.jobs, &key, &dev);
+    }
+    g.until(Duration::from_secs(10), "listed", |a| {
+        a.sessions[&key].screen.messengers == vec!["org.thoughtcrime.securesms".to_owned()]
+    });
+    g.until(Duration::from_secs(10), "streaming", |a| {
+        a.sessions[&key].screen.state == LinkState::Streaming
+    });
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::Launch("org.thoughtcrime.securesms".into()));
+    g.until(Duration::from_secs(5), "started", |_| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c.starts_with("monkey -p org.thoughtcrime.securesms"))
+    });
+}
+
+/// A companion of revision 3 (no input.focus): typing still works through
+/// its plain append, and the messenger extras say they need revision 4.
+#[test]
+fn a_revision_3_companion_degrades_gracefully() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        revision: 3,
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live_focused(&f, c);
+    g.events = vec![egui::Event::Text("Grüße".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "typed", |_| {
+        inputs(&f, id)
+            .iter()
+            .any(|(m, p)| m == "input.text" && p["text"] == "Grüße" && p.get("field").is_none())
+    });
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::ClipboardGet(std::env::temp_dir()));
+    g.until(Duration::from_secs(5), "said", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, e)| *e && t.contains("revision 4"))
+    });
+}

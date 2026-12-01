@@ -56,6 +56,33 @@ pub struct ScreenPane {
     pub recording: Option<String>,
     pub phone_recording: bool,
     pub notice: Option<(String, bool)>,
+    // --- messenger apps ---
+    /// The known messengers installed on the phone (packages).
+    pub messengers: Vec<String>,
+    /// The app in front (as the companion said).
+    pub foreground: String,
+    /// Why the picture is black (a protected screen), while it is.
+    pub secure: Option<String>,
+    /// The phone's clipboard text, to go into this computer's (once).
+    copy_out: Option<String>,
+    /// The notification mirror (memory only; off by default).
+    pub mirror: bool,
+    pub notes: Vec<buddy_companion::remote::Note>,
+    reply_to: Option<String>,
+    reply_text: String,
+    /// Files dropped on the view, waiting for the app to share them into.
+    pub pending_share: Vec<std::path::PathBuf>,
+    /// A path typed for "Send to app…".
+    share_path: String,
+    /// Typed text gathered for a moment and sent as one piece.
+    batch: crate::messenger::TextBatch,
+    /// Whether Enter sends, per app (settings).
+    pub enter_sends: std::collections::BTreeMap<String, bool>,
+    enter_sent: Option<std::collections::BTreeMap<String, bool>>,
+    /// A right click is a long press (settings).
+    pub right_click_long_press: bool,
+    /// The phone's screen stays on while the view runs (settings).
+    pub keep_awake: bool,
 }
 
 impl Default for ScreenPane {
@@ -82,6 +109,21 @@ impl Default for ScreenPane {
             recording: None,
             phone_recording: false,
             notice: None,
+            messengers: Vec::new(),
+            foreground: String::new(),
+            secure: None,
+            copy_out: None,
+            mirror: false,
+            notes: Vec::new(),
+            reply_to: None,
+            reply_text: String::new(),
+            pending_share: Vec::new(),
+            share_path: String::new(),
+            batch: crate::messenger::TextBatch::default(),
+            enter_sends: std::collections::BTreeMap::new(),
+            enter_sent: None,
+            right_click_long_press: false,
+            keep_awake: true,
         }
     }
 }
@@ -106,10 +148,12 @@ impl ScreenPane {
             return;
         }
         opts.use_companion = self.use_companion;
+        opts.keep_awake = self.keep_awake;
         opts.trust.allow_unpinned |= self.allow_unpinned;
         opts.trust.accept = self.accept;
         self.state = LinkState::Starting;
         self.link = Some(link::start(jobs, key.clone(), dev.clone(), opts));
+        self.enter_sent = None;
     }
 
     pub fn stop(&mut self) {
@@ -118,6 +162,10 @@ impl ScreenPane {
         }
         self.adb_control = false;
         self.state = LinkState::Stopped;
+        // (the mirror's notifications are memory only: gone with the view)
+        self.mirror = false;
+        self.notes.clear();
+        self.secure = None;
     }
 
     pub fn event(&mut self, ev: LinkEvent) {
@@ -137,6 +185,20 @@ impl ScreenPane {
             LinkEvent::PhoneRecording(on) => self.phone_recording = on,
             LinkEvent::Untrusted(d) => self.untrusted = Some(d),
             LinkEvent::AdbControl(on) => self.adb_control = on,
+            LinkEvent::Messengers(m) => self.messengers = m,
+            LinkEvent::Foreground(p) => self.foreground = p,
+            LinkEvent::Secure(n) => self.secure = n,
+            LinkEvent::PhoneClipboard(t) => self.copy_out = Some(t),
+            LinkEvent::Notes(n) => {
+                if self
+                    .reply_to
+                    .as_ref()
+                    .is_some_and(|k| !n.iter().any(|x| &x.key == k))
+                {
+                    self.reply_to = None;
+                }
+                self.notes = n;
+            }
         }
     }
 
@@ -186,7 +248,29 @@ impl ScreenPane {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(33));
         }
+        if let Some(t) = self.copy_out.take() {
+            // (this computer's clipboard; never logged or kept)
+            ui.ctx().copy_text(t);
+        }
+        if self.link.is_some() && self.enter_sent.as_ref() != Some(&self.enter_sends) {
+            self.send(Cmd2::EnterMap(self.enter_sends.clone()));
+            self.enter_sent = Some(self.enter_sends.clone());
+        }
+        self.flush_text(false);
+        if !self.batch.is_empty() {
+            ui.ctx().request_repaint_after(crate::messenger::BATCH);
+        }
         self.toolbar(ui, jobs, key, dev, pc);
+        self.messenger_bar(ui, pc);
+        if let Some(t) = &self.secure {
+            let pal = crate::theme::palette(ui.ctx());
+            egui::Frame::new()
+                .fill(pal.notice_bg)
+                .inner_margin(egui::Margin::symmetric(6, 4))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(t).color(pal.notice_text));
+                });
+        }
         if let Some((t, err)) = &self.notice {
             if *err {
                 error_label(ui, t);
@@ -459,7 +543,14 @@ impl ScreenPane {
         let size = tex.size_vec2();
         let scale = (avail.x / size.x).min(avail.y / size.y).max(0.05);
         let shown = size * scale;
-        let (rect, response) = ui.allocate_exact_size(shown, Sense::click_and_drag());
+        // (a fixed id: the focus stays on the view when a notice or a row
+        // appears above it - typed text never goes nowhere)
+        let (rect, _) = ui.allocate_exact_size(shown, Sense::hover());
+        let response = ui.interact(
+            rect,
+            ui.scope_id().with("live-view"),
+            Sense::click_and_drag(),
+        );
         ui.painter().image(
             tex.id(),
             rect,
@@ -551,6 +642,14 @@ impl ScreenPane {
             };
             self.send(cmd);
         }
+        // a right click as a long press (an option: reactions, menus)
+        if self.right_click_long_press
+            && response.secondary_clicked()
+            && let Some(p) = pos
+        {
+            let (x, y) = Self::frac(rect, p);
+            self.send(Cmd2::LongPress(x, y, 700));
+        }
         // the wheel: a short swipe once it has moved enough
         if response.hovered() {
             self.scroll_acc += ui.input(|i| i.smooth_scroll_delta.y);
@@ -584,14 +683,11 @@ impl ScreenPane {
             )
         });
         let events = ui.input(|i| i.events.clone());
-        let mut text = String::new();
         for e in events {
             match e {
-                egui::Event::Text(t) => text.push_str(&t),
+                egui::Event::Text(t) => self.batch.push(&t),
                 egui::Event::Paste(t) => {
-                    if !text.is_empty() {
-                        self.send(Cmd2::Text(std::mem::take(&mut text)));
-                    }
+                    self.flush_text(true);
                     self.send(Cmd2::Paste(t));
                 }
                 egui::Event::Key {
@@ -599,19 +695,219 @@ impl ScreenPane {
                     pressed: true,
                     modifiers,
                     ..
-                } if !modifiers.command => {
-                    if let Some(code) = link::keycode(key) {
-                        if !text.is_empty() {
-                            self.send(Cmd2::Text(std::mem::take(&mut text)));
-                        }
-                        self.send(Cmd2::Key(code));
+                } => {
+                    // the phone's own keys: Esc is Back, Ctrl+Shift+H Home,
+                    // Ctrl+Shift+R Recents; Enter as the app takes it
+                    let cmd = if key == egui::Key::Escape {
+                        Some(Cmd2::Global("back"))
+                    } else if modifiers.command && modifiers.shift && key == egui::Key::H {
+                        Some(Cmd2::Global("home"))
+                    } else if modifiers.command && modifiers.shift && key == egui::Key::R {
+                        Some(Cmd2::Global("recents"))
+                    } else if key == egui::Key::Enter && !modifiers.command {
+                        Some(Cmd2::Enter {
+                            shift: modifiers.shift,
+                        })
+                    } else if !modifiers.command {
+                        link::keycode(key).map(Cmd2::Key)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = cmd {
+                        // (what was typed before the key goes first)
+                        self.flush_text(true);
+                        self.send(c);
                     }
                 }
                 _ => {}
             }
         }
-        if !text.is_empty() {
-            self.send(Cmd2::Text(text));
+    }
+
+    /// Typed text that is due (or all of it, `now`) as one piece.
+    fn flush_text(&mut self, now: bool) {
+        if let Some(t) = self.batch.take(now) {
+            self.send(Cmd2::Text(t));
+        }
+    }
+
+    /// Messenger apps: the launcher row, sharing files into one, the
+    /// phone's clipboard, Enter per app, the notification mirror.
+    fn messenger_bar(&mut self, ui: &mut Ui, pc: &Path) {
+        if self.link.is_none() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if !self.messengers.is_empty() {
+                ui.label("Open:");
+                for p in self.messengers.clone() {
+                    let name = crate::messenger::known(&p).map(|m| m.name).unwrap_or("app");
+                    if ui.small_button(name).on_hover_text(&p).clicked() {
+                        self.send(Cmd2::Launch(p));
+                    }
+                }
+                ui.separator();
+            }
+            ui.menu_button("Send to app…", |ui| {
+                if self.pending_share.is_empty() {
+                    let l = ui.label("A file on this computer (or drop files on the view):");
+                    ui.add(egui::TextEdit::singleline(&mut self.share_path).desired_width(320.0))
+                        .labelled_by(l.id);
+                } else {
+                    ui.label(format!("{} file(s) dropped", self.pending_share.len()));
+                }
+                ui.label("Share into:");
+                let apps: Vec<String> = if self.messengers.is_empty() {
+                    crate::messenger::KNOWN.iter().map(|m| m.package.to_owned()).collect()
+                } else {
+                    self.messengers.clone()
+                };
+                for p in apps {
+                    let name = crate::messenger::known(&p).map(|m| m.name).unwrap_or("app");
+                    if ui.button(name).clicked() {
+                        let files = if self.pending_share.is_empty() {
+                            let t = self.share_path.trim();
+                            if t.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![std::path::PathBuf::from(t)]
+                            }
+                        } else {
+                            std::mem::take(&mut self.pending_share)
+                        };
+                        if !files.is_empty() {
+                            self.send(Cmd2::Share(files, p));
+                        }
+                        ui.close();
+                    }
+                }
+            });
+            if ui
+                .button("Phone clipboard → here")
+                .on_hover_text("Text into this computer's clipboard; an image into the folder on the left")
+                .clicked()
+            {
+                self.send(Cmd2::ClipboardGet(pc.to_path_buf()));
+            }
+            if !self.foreground.is_empty() {
+                let def = crate::messenger::known(&self.foreground)
+                    .map(|m| m.enter_sends)
+                    .unwrap_or(true);
+                let mut sends = self
+                    .enter_sends
+                    .get(&self.foreground)
+                    .copied()
+                    .unwrap_or(def);
+                let name = crate::messenger::known(&self.foreground)
+                    .map(|m| m.name.to_owned())
+                    .unwrap_or_else(|| self.foreground.clone());
+                if ui
+                    .checkbox(&mut sends, format!("Enter sends in {name}"))
+                    .on_hover_text("Off: Enter is a new line and Shift+Enter sends")
+                    .changed()
+                {
+                    self.enter_sends.insert(self.foreground.clone(), sends);
+                }
+            }
+            ui.checkbox(&mut self.right_click_long_press, "Right click = long press");
+            if ui
+                .checkbox(&mut self.keep_awake, "Keep the screen on")
+                .on_hover_text("While the view runs and the phone is plugged in; put back afterwards (from the next start)")
+                .changed()
+            {
+                // (takes effect with the next start of the view)
+            }
+            let mut m = self.mirror;
+            if ui
+                .checkbox(&mut m, "Mirror messenger notifications")
+                .on_hover_text("Off by default. Only the apps ticked in the companion app, title and text only, kept in memory while shown here, stored nowhere")
+                .changed()
+            {
+                self.mirror = m;
+                if !m {
+                    self.notes.clear();
+                    self.reply_to = None;
+                }
+                self.send(Cmd2::Mirror(m));
+            }
+        });
+        if !self.pending_share.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "{} file(s) to share - pick the app:",
+                    self.pending_share.len()
+                ));
+                let apps: Vec<String> = if self.messengers.is_empty() {
+                    crate::messenger::KNOWN
+                        .iter()
+                        .map(|m| m.package.to_owned())
+                        .collect()
+                } else {
+                    self.messengers.clone()
+                };
+                for p in apps {
+                    let name = crate::messenger::known(&p).map(|m| m.name).unwrap_or("app");
+                    if ui.button(format!("Share into {name}")).clicked() {
+                        let files = std::mem::take(&mut self.pending_share);
+                        self.send(Cmd2::Share(files, p));
+                    }
+                }
+                if ui.button("Cancel").clicked() {
+                    self.pending_share.clear();
+                }
+            });
+        }
+        if self.mirror && !self.notes.is_empty() {
+            egui::CollapsingHeader::new(format!("Notifications ({})", self.notes.len()))
+                .default_open(true)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("notes")
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            for n in self.notes.clone().iter().rev() {
+                                ui.horizontal_wrapped(|ui| {
+                                    let app = crate::messenger::known(&n.package)
+                                        .map(|m| m.name.to_owned())
+                                        .unwrap_or_else(|| n.package.clone());
+                                    ui.label(RichText::new(app).weak());
+                                    ui.strong(&n.title);
+                                    ui.label(&n.text);
+                                    if ui.small_button("Open").clicked() {
+                                        self.send(Cmd2::NoteOpen(n.key.clone()));
+                                    }
+                                    if n.can_reply && ui.small_button("Reply").clicked() {
+                                        self.reply_to = Some(n.key.clone());
+                                        self.reply_text.clear();
+                                    }
+                                });
+                            }
+                        });
+                    if let Some(k) = self.reply_to.clone() {
+                        ui.horizontal(|ui| {
+                            let l = ui.label("Reply:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.reply_text)
+                                    .desired_width(320.0),
+                            )
+                            .labelled_by(l.id);
+                            if ui
+                                .add_enabled(
+                                    !self.reply_text.trim().is_empty(),
+                                    egui::Button::new("Send reply"),
+                                )
+                                .clicked()
+                            {
+                                let t = std::mem::take(&mut self.reply_text);
+                                self.send(Cmd2::NoteReply(k, t));
+                                self.reply_to = None;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.reply_to = None;
+                            }
+                        });
+                    }
+                });
         }
     }
 }

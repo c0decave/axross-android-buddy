@@ -39,6 +39,13 @@ pub struct Settings {
     /// Corner rounding in points, 0 ..= 12.
     #[serde(deserialize_with = "lenient_u8")]
     pub rounding: u8,
+    /// Messenger apps in the live view: whether Enter sends, per app
+    /// (package names only - never anything typed or read).
+    pub enter_sends: std::collections::BTreeMap<String, bool>,
+    /// A right click on the live view is a long press.
+    pub right_click_long_press: bool,
+    /// The phone's screen stays on while the live view runs (restored after).
+    pub keep_awake: bool,
 }
 
 /// A value read whatever it is: a string as it is, anything else as an
@@ -78,6 +85,9 @@ impl Default for Settings {
             ui_scale: 1.0,
             density: "comfortable".into(),
             rounding: 4,
+            enter_sends: std::collections::BTreeMap::new(),
+            right_click_long_press: false,
+            keep_awake: true,
         }
     }
 }

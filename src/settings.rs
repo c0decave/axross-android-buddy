@@ -87,7 +87,7 @@ impl Default for Settings {
             rounding: 4,
             enter_sends: std::collections::BTreeMap::new(),
             right_click_long_press: false,
-            keep_awake: true,
+            keep_awake: false,
         }
     }
 }

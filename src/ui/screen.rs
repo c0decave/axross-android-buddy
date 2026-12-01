@@ -123,7 +123,7 @@ impl Default for ScreenPane {
             enter_sends: std::collections::BTreeMap::new(),
             enter_sent: None,
             right_click_long_press: false,
-            keep_awake: true,
+            keep_awake: false,
         }
     }
 }
@@ -812,7 +812,7 @@ impl ScreenPane {
             ui.checkbox(&mut self.right_click_long_press, "Right click = long press");
             if ui
                 .checkbox(&mut self.keep_awake, "Keep the screen on")
-                .on_hover_text("While the view runs and the phone is plugged in; put back afterwards (from the next start)")
+                .on_hover_text("While the view runs - only if allowed on the phone too (the companion's \"Keep the screen on\" switch); it ends with the connection")
                 .changed()
             {
                 // (takes effect with the next start of the view)

@@ -119,7 +119,7 @@ fn a_dropped_file_is_shared_into_the_chosen_app() {
             .unwrap()
             .commands
             .iter()
-            .find(|c| c.starts_with("am start -a android.intent.action.SEND"))
+            .find(|c| c.starts_with("am start") && c.contains("-a android.intent.action.SEND"))
             .cloned()
     };
     until(&mut h, Duration::from_secs(10), "the share intent", |_| {

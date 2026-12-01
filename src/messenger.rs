@@ -177,12 +177,16 @@ pub fn share_name(pc_name: &str, stamp: u64) -> String {
 }
 
 /// `am start` arguments that share `uri` (a content URI of the media
-/// store) with `package`: ACTION_SEND with the MIME type, the URI as
-/// EXTRA_STREAM and a read grant; the app's own share screen opens (the
-/// user picks the chat there).
-pub fn share_args(package: &str, mime: &str, uri: &str) -> Vec<String> {
+/// store) with `package` of `user` (the one in front: the same user the
+/// file was looked up for - review 4, N4-L4): ACTION_SEND with the MIME
+/// type, the URI as EXTRA_STREAM and a read grant; the app's own share
+/// screen opens (the user picks the chat there).
+pub fn share_args(package: &str, mime: &str, uri: &str, user: u32) -> Vec<String> {
+    let user = user.to_string();
     [
         "start",
+        "--user",
+        &user,
         "-a",
         "android.intent.action.SEND",
         "-t",
@@ -289,7 +293,8 @@ mod tests {
             ("im.vector.app", "data.bin", "application/octet-stream"),
         ] {
             assert_eq!(mime_of(file), mime);
-            let a = share_args(pkg, mime_of(file), "content://media/external/file/42");
+            let a = share_args(pkg, mime_of(file), "content://media/external/file/42", 10);
+            assert_eq!(a[1..3], ["--user".to_owned(), "10".to_owned()]);
             let at = |k: &str| &a[a.iter().position(|x| x == k).unwrap() + 1];
             assert_eq!(at("-a"), "android.intent.action.SEND");
             assert_eq!(at("-t"), mime);

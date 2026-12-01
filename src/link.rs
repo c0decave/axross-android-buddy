@@ -39,9 +39,8 @@ pub struct ViewFrame {
     pub size: [u32; 2],
 }
 
-/// Where the screen's stay-on setting as it was is kept while the view
-/// runs (restored at its end, or at the next start after a crash).
-pub const AWAKE_MARKER: &str = "/data/local/tmp/axross-buddy-stayon";
+/// The companion's wake lock (it lasts 10 minutes) is renewed this often.
+pub const AWAKE_RENEW: Duration = Duration::from_secs(4 * 60);
 
 /// Black this long: the notice that the app protects its screen.
 pub const SECURE_AFTER: Duration = Duration::from_millis(1500);
@@ -96,6 +95,9 @@ fn share_one(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let name = crate::messenger::share_name(&pc_name, stamp);
+    // the user in front: the media store is asked and the share sent for
+    // that same one (review 4, N4-L4)
+    let user = buddy_device::packages::current_user(dev).map_err(|e| e.to_string())?;
     let dir = crate::messenger::SHARE_DIR;
     let target = format!("{dir}/{name}");
     let ctl = Ctl::stall(Duration::from_secs(30)).with_cancel(cancel);
@@ -124,6 +126,9 @@ fn share_one(
             .run_ok(
                 &Cmd::new("content")
                     .lit("query")
+                    .lit("--user")
+                    .arg(&user.to_string())
+                    .map_err(|e| e.to_string())?
                     .lit("--uri")
                     .lit("content://media/external/file")
                     .lit("--projection")
@@ -158,7 +163,7 @@ fn share_one(
     let uri = uri.ok_or("the phone's media store did not take the file in time: try again")?;
     let mime = crate::messenger::mime_of(&pc_name);
     let mut c = Cmd::new("am");
-    for a in crate::messenger::share_args(package, mime, &uri) {
+    for a in crate::messenger::share_args(package, mime, &uri, user) {
         c = c.arg(&a).map_err(|e| e.to_string())?;
     }
     dev.run_ok(&c, &Ctl::timeout(SHORT))
@@ -263,6 +268,12 @@ pub struct LinkInfo {
     pub clipboard_get: bool,
     pub foreground: bool,
     pub mirror: bool,
+    /// Review 4: Enter in the bound field, clearing the clipboard, keeping
+    /// the screen on (and its switch).
+    pub enter: bool,
+    pub clipboard_clear: bool,
+    pub keep_awake_cap: bool,
+    pub keep_awake: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -372,7 +383,7 @@ impl Default for LinkOptions {
             params: StreamParams::default(),
             mirror_every: Duration::from_millis(400),
             consent_wait: Duration::from_secs(90),
-            keep_awake: true,
+            keep_awake: false,
         }
     }
 }
@@ -483,7 +494,10 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             secure_said: false,
             mirror_on: false,
             notes: Vec::new(),
-            awake_set: false,
+            awake_at: None,
+            run_field: None,
+            run_broken: false,
+            run_password: String::new(),
             inst: None,
             stale: false,
         };
@@ -542,8 +556,16 @@ struct Supervisor {
     /// The notification mirror (memory only, off by default).
     mirror_on: bool,
     notes: Vec<remote::Note>,
-    /// The screen's stay-on setting was changed (restored at the end).
-    awake_set: bool,
+    /// The screen is kept on for this session (the companion's wake lock),
+    /// and when it was last renewed.
+    awake_at: Option<Instant>,
+    /// Review 4, N4-M1: the typing run - the field it began in (the
+    /// companion's token), whether it was broken by a refusal (then the rest
+    /// of it and its Enter are dropped until the user acts on the view
+    /// again), and a password field's text so far (only ever set whole).
+    run_field: Option<remote::Field>,
+    run_broken: bool,
+    run_password: String,
     /// The companion as found (for its shell-started activities).
     inst: Option<setup::Installed>,
     /// The stream is silent past the heartbeat's limit: the picture is
@@ -581,13 +603,10 @@ impl Supervisor {
 
     fn run(&mut self) {
         self.list_messengers();
-        if self.opts.keep_awake {
-            self.keep_awake(true);
-        }
+        // (shares a view that ended by an unplug or a crash left behind:
+        // removed at the next connect - review 4, N4-L4)
+        clean_shares(&self.dev, true);
         self.run_link();
-        if self.awake_set {
-            self.keep_awake(false);
-        }
         clean_shares(&self.dev, true);
     }
 
@@ -701,6 +720,10 @@ impl Supervisor {
             clipboard_get: h.has("clipboard.get"),
             foreground: h.has("window.foreground"),
             mirror: h.has("notifications"),
+            enter: h.has("input.enter"),
+            clipboard_clear: h.has("clipboard.clear"),
+            keep_awake_cap: h.has("keep_awake"),
+            keep_awake: h.optins.keep_awake,
         };
         self.display = h.display.map(|d| (d.width, d.height));
         self.emit(LinkEvent::Info(self.info.clone()));
@@ -808,6 +831,7 @@ impl Supervisor {
             // silence; unanswered a moment later, the picture is stale:
             // never "Streaming" over it (it stays, marked), input paused
             self.check_secure();
+            self.keep_awake_tick();
             let silent = screen.silent_for();
             if silent >= STALE_AFTER {
                 let secs = silent.as_secs();
@@ -1008,6 +1032,7 @@ impl Supervisor {
         self.info.clipboard_read = b("clipboard_read", self.info.clipboard_read);
         self.info.share = b("share", self.info.share);
         self.info.notifications = b("notifications", self.info.notifications);
+        self.info.keep_awake = b("keep_awake", self.info.keep_awake);
         if self.info != before {
             self.emit(LinkEvent::Info(self.info.clone()));
         }
@@ -1061,6 +1086,20 @@ impl Supervisor {
         // switch is read first)
         if matches!(c, Cmd2::Key(_) | Cmd2::Global(_) | Cmd2::Paste(_)) {
             self.refresh_switches();
+        }
+        // the user acts on the phone (a tap, a key, an app): a new typing
+        // run begins with the next text - bound to the field then
+        if matches!(
+            c,
+            Cmd2::Tap(..)
+                | Cmd2::LongPress(..)
+                | Cmd2::Swipe(..)
+                | Cmd2::Key(_)
+                | Cmd2::Global(_)
+                | Cmd2::Launch(_)
+                | Cmd2::NoteOpen(_)
+        ) {
+            self.end_run();
         }
         let (what, r): (String, Result<String, String>) = match c {
             Cmd2::Tap(x, y) => {
@@ -1212,43 +1251,82 @@ impl Supervisor {
         Ok(String::new())
     }
 
+    /// A typing run ends: the next text binds to the field focused then.
+    fn end_run(&mut self) {
+        self.run_field = None;
+        self.run_broken = false;
+        self.run_password.clear();
+    }
+
+    /// The field this typing run is bound to (taken at its first piece).
+    fn run_target(&mut self) -> Result<remote::Field, String> {
+        if let Some(f) = &self.run_field {
+            return Ok(f.clone());
+        }
+        let f = remote::focus(self.control.as_ref().unwrap()).map_err(|e| e.to_string())?;
+        let Some(f) = f else {
+            return Err("no text field has the focus on the phone: tap into one first".into());
+        };
+        self.seen_foreground(&f.package);
+        self.run_field = Some(f.clone());
+        Ok(f)
+    }
+
+    /// A refusal for this run: the rest of it (and its Enter) is dropped
+    /// until the user acts on the view again, and that is said once.
+    fn break_run(&mut self) -> String {
+        self.run_broken = true;
+        self.run_password.clear();
+        "the phone's focus moved to another field or chat: the rest of this typing was not typed and Enter is held - click into the view to type again".into()
+    }
+
     fn type_text(&mut self, t: &str) -> Result<String, String> {
         if self.can_control() {
             if self.info.focus {
-                // (revision 4) into the field focused now, and only that
-                // one: never into another chat, dialog or app
-                let f = remote::focus(self.control.as_ref().unwrap()).map_err(|e| e.to_string())?;
-                let Some(f) = f else {
-                    return Err(
-                        "no text field has the focus on the phone: tap into one first".into(),
-                    );
+                // (review 4, N4-M1) bound to the field the typing began in:
+                // never continued in another field or chat
+                if self.run_broken {
+                    return Ok(String::new());
+                }
+                let f = self.run_target()?;
+                let r = if f.password {
+                    // a password field: only ever set whole, through the
+                    // companion - never `adb input`, never the clipboard
+                    // (N4-L1)
+                    let mut whole = self.run_password.clone();
+                    whole.push_str(t);
+                    let r = remote::text_set_in(self.control.as_ref().unwrap(), &whole, &f.name);
+                    if r.is_ok() {
+                        self.run_password = whole;
+                    }
+                    r
+                } else {
+                    remote::text_into(self.control.as_ref().unwrap(), t, &f.name)
                 };
-                self.seen_foreground(&f.package);
-                if !f.password {
-                    let r = remote::text_into(self.control.as_ref().unwrap(), t, &f.name);
-                    return match r {
-                        Ok(()) => Ok(String::new()),
-                        Err(CError::Remote { code, .. }) if code == "focus_changed" => Err(
-                            "the focus moved to another field before the text went in: not typed (it never goes into another chat)"
-                                .into(),
-                        ),
-                        Err(e) => {
-                            self.note_refusal(&e);
-                            Err(e.to_string())
-                        }
-                    };
+                return match r {
+                    Ok(()) => Ok(String::new()),
+                    Err(CError::Remote { code, .. }) if code == "focus_changed" => {
+                        Err(self.break_run())
+                    }
+                    Err(e) => {
+                        self.note_refusal(&e);
+                        Err(e.to_string())
+                    }
+                };
+            }
+            match remote::text(self.control.as_ref().unwrap(), t, true) {
+                Ok(()) => return Ok(String::new()),
+                // a password field takes no "append": never typed as keys
+                // or through the clipboard (N4-L1)
+                Err(CError::Remote { code, data, .. })
+                    if code == "bad_request"
+                        && data.get("field").and_then(|f| f.as_str()) == Some("mode") =>
+                {
+                    return Err(
+                        "this is a password field: it is not typed from the computer with this companion - type it on the phone".into(),
+                    );
                 }
-                // a password field: as keys, below
-            } else {
-                match remote::text(self.control.as_ref().unwrap(), t, true) {
-                    Ok(()) => return Ok(String::new()),
-                    // a password field takes no "append" (its text is never
-                    // read back): typed as keys instead, where they can be
-                    Err(CError::Remote { code, data, .. })
-                        if code == "bad_request"
-                            && data.get("field").and_then(|f| f.as_str()) == Some("mode") => {}
-                    Err(e) => return Err(e.to_string()),
-                }
+                Err(e) => return Err(e.to_string()),
             }
         } else if !self.input_by_adb() {
             return Err(self.no_control());
@@ -1282,7 +1360,12 @@ impl Supervisor {
                         .filter(|s| s.is_open() && self.info.clipboard)
                         .ok_or("typing other than plain ASCII needs the companion's remote control (or its clipboard switch)")?;
                     remote::clipboard_set(s, &o).map_err(|e| e.to_string())?;
-                    adb_input(&self.dev, &["keyevent", "279"])?;
+                    let pasted = adb_input(&self.dev, &["keyevent", "279"]);
+                    // (what went through the clipboard does not stay there)
+                    if self.info.clipboard_clear {
+                        let _ = remote::clipboard_clear(s);
+                    }
+                    pasted?;
                 }
             }
         }
@@ -1320,8 +1403,18 @@ impl Supervisor {
 
     /// Enter in the live view: send or a new line, as the app in front
     /// takes Enter (the user's choice per app, else the app's default).
+    /// With the companion's field check, Enter goes to the typing run's
+    /// field only - never after a refusal, never by raw ADB (review 4).
     fn enter(&mut self, shift: bool) -> Result<String, String> {
-        let app = self.front_app();
+        let checked = self.can_control() && self.info.focus;
+        if checked && self.run_broken {
+            return Ok(String::new());
+        }
+        let app = if checked {
+            self.run_target()?.package
+        } else {
+            self.front_app()
+        };
         let sends = self
             .enter_map
             .get(&app)
@@ -1330,6 +1423,31 @@ impl Supervisor {
             .unwrap_or(true);
         match crate::messenger::enter(sends, shift) {
             crate::messenger::EnterIs::NewLine => self.type_text("\n"),
+            crate::messenger::EnterIs::Send if checked => {
+                let f = self.run_target()?;
+                if !self.info.enter {
+                    return Err("this companion can't press Enter in the checked field: press send on the phone's picture".into());
+                }
+                match remote::enter_in(self.control.as_ref().unwrap(), &f.name) {
+                    Ok(()) => {
+                        // (sent: the next text is a new message, the same
+                        // field)
+                        self.run_password.clear();
+                        Ok(String::new())
+                    }
+                    Err(CError::Remote { code, .. }) if code == "focus_changed" => {
+                        Err(self.break_run())
+                    }
+                    Err(CError::Remote { code, .. }) if code == "not_implemented" => Err(
+                        "Enter can't be checked on this phone (Android 11 needed): press send on the phone's picture"
+                            .into(),
+                    ),
+                    Err(e) => {
+                        self.note_refusal(&e);
+                        Err(e.to_string())
+                    }
+                }
+            }
             crate::messenger::EnterIs::Send => {
                 self.refresh_switches();
                 if !self.keys_allowed() {
@@ -1426,6 +1544,9 @@ impl Supervisor {
         let r = remote::clipboard_get(c, Duration::from_secs(8));
         match r {
             Ok(remote::Clip::None) => Ok("the phone's clipboard is empty".into()),
+            Ok(remote::Clip::Sensitive) => {
+                Ok("the phone marks its clipboard sensitive (a password?): not copied".into())
+            }
             Ok(remote::Clip::Text(t)) => {
                 let n = t.chars().count();
                 self.emit(LinkEvent::PhoneClipboard(t));
@@ -1511,7 +1632,19 @@ impl Supervisor {
         self.emit(LinkEvent::Notes(self.notes.clone()));
     }
 
+    /// Opening or answering a notification acts as the phone's user: it
+    /// needs the control switch, read fresh (review 4, N4-M2).
+    fn note_act_allowed(&mut self) -> Result<(), String> {
+        self.switches_at = None;
+        self.refresh_switches();
+        if !self.info.control || self.switches_at.is_none() {
+            return Err("answering or opening a notification is remote control: turn on \"Let the computer tap, swipe and type\" in the companion app (the mirror only shows otherwise)".into());
+        }
+        Ok(())
+    }
+
     fn note_open(&mut self, key: &str) -> Result<String, String> {
+        self.note_act_allowed()?;
         let c = self
             .control
             .as_ref()
@@ -1522,6 +1655,7 @@ impl Supervisor {
     }
 
     fn note_reply(&mut self, key: &str, text: &str) -> Result<String, String> {
+        self.note_act_allowed()?;
         let c = self
             .control
             .as_ref()
@@ -1576,82 +1710,21 @@ impl Supervisor {
         self.emit(LinkEvent::Messengers(have));
     }
 
-    /// The screen stays on while the view runs (`svc power stayon`, which
-    /// works while the phone is plugged in); the setting as it was is kept
-    /// in a file on the phone first, so that even a program that ended
-    /// without restoring it is put right at the next start.
-    fn keep_awake(&mut self, on: bool) {
-        let ctl = Ctl::timeout(SHORT);
-        let marker = AWAKE_MARKER;
-        let saved = self
-            .dev
-            .run(&Cmd::new("cat").lit(marker), &ctl)
-            .ok()
-            .filter(|o| o.status == 0)
-            .map(|o| o.stdout_text().trim().to_owned())
-            .filter(|v| !v.is_empty() && v.len() <= 3 && v.bytes().all(|c| c.is_ascii_digit()));
-        if on {
-            if saved.is_none() {
-                let now = self
-                    .dev
-                    .text(
-                        &Cmd::new("settings")
-                            .lit("get")
-                            .lit("global")
-                            .lit("stay_on_while_plugged_in"),
-                    )
-                    .unwrap_or_default();
-                let now = now.trim();
-                let now = if now.bytes().all(|c| c.is_ascii_digit()) && !now.is_empty() {
-                    now.to_owned()
-                } else {
-                    "0".to_owned()
-                };
-                let wrote = buddy_adb::sync::Sync::open(
-                    &self.dev.adb,
-                    &self.dev.t,
-                    &self.dev.features,
-                    &ctl,
-                )
-                .and_then(|mut s| {
-                    s.send(
-                        marker.as_bytes(),
-                        0o600,
-                        buddy_adb::sync::now_mtime(),
-                        &mut now.as_bytes(),
-                        &mut |_| {},
-                    )?;
-                    s.quit();
-                    Ok(())
-                });
-                if wrote.is_err() {
-                    return;
-                }
-            }
-            if self
-                .dev
-                .run_ok(
-                    &Cmd::new("svc").lit("power").lit("stayon").lit("true"),
-                    &ctl,
-                )
-                .is_ok()
-            {
-                self.awake_set = true;
-            }
-        } else if let Some(v) = saved {
-            let Ok(c) = Cmd::new("settings")
-                .lit("put")
-                .lit("global")
-                .lit("stay_on_while_plugged_in")
-                .arg(&v)
-            else {
-                return;
-            };
-            let put = self.dev.run_ok(&c, &ctl);
-            if put.is_ok() {
-                let _ = self.dev.run(&Cmd::new("rm").lit("-f").lit(marker), &ctl);
-            }
-            self.awake_set = false;
+    /// The screen kept on while the view runs: the companion's wake lock
+    /// for this session (its "keep_awake" switch, off by default), renewed
+    /// every few minutes, gone with the session - an unplug or a crash
+    /// here included (review 4, N4-L5). No system setting is changed.
+    fn keep_awake_tick(&mut self) {
+        if !self.opts.keep_awake || !self.info.keep_awake_cap || !self.info.keep_awake {
+            return;
+        }
+        if self.awake_at.is_some_and(|t| t.elapsed() < AWAKE_RENEW) {
+            return;
+        }
+        if let Some(c) = self.control.as_ref().filter(|c| c.is_open())
+            && remote::keep_awake(c, true).is_ok()
+        {
+            self.awake_at = Some(Instant::now());
         }
     }
 
@@ -1696,6 +1769,11 @@ impl Supervisor {
     /// The text into the phone's clipboard, then KEYCODE_PASTE; without
     /// the clipboard switch it is typed.
     fn paste(&mut self, t: &str) -> Result<String, String> {
+        // with the field check: the text goes as typing, into the run's
+        // field only - never the clipboard and a raw paste key (review 4)
+        if self.can_control() && self.info.focus {
+            return self.type_text(t);
+        }
         if self.control.as_ref().is_some_and(Session::is_open) && self.info.clipboard {
             self.clipboard(t)?;
             // (the paste key steers the phone: only where keys may go)

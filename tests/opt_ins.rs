@@ -1,8 +1,7 @@
 //! SPEC 8.4 (buddy review 1, L16): no command of the buddy touches what
 //! guards the phone user's consent - the accessibility setting, the media
 //! projection appop, the VPN appops, the companion's own preferences - and
-//! `settings` is only ever read (but for putting the screen's stay-on
-//! back after the live view). A text scan of every source file: a new
+//! `settings` is only ever read. A text scan of every source file: a new
 //! command that needs one of these has to change this test, in review.
 
 use std::path::Path;
@@ -53,14 +52,9 @@ fn no_command_touches_the_opt_ins() {
             if code.contains("Cmd::new(\"appops\")") {
                 hits.push(format!("{}:{}: appops", f.display(), n + 1));
             }
-            // (one write allowed, reviewed: the screen's stay-on while the
-            // live view runs, put back to the value saved before - it
-            // guards no consent)
             if code.contains("Cmd::new(\"settings\")") {
-                let rest: String = text.lines().skip(n).take(4).collect();
-                let stay_on = rest.contains(".lit(\"put\")")
-                    && rest.contains(".lit(\"stay_on_while_plugged_in\")");
-                if !rest.contains(".lit(\"get\")") && !stay_on {
+                let rest: String = text.lines().skip(n).take(3).collect();
+                if !rest.contains(".lit(\"get\")") {
                     hits.push(format!("{}:{}: settings without get", f.display(), n + 1));
                 }
             }

@@ -127,10 +127,12 @@ pub fn text(s: &Session, text: &str, append: bool) -> Result<(), Error> {
 
 // --- revision 4: messenger apps (PROTOCOL.md section 12) ---
 
-/// The focused input field, by the companion's name for it.
+/// The focused input field, by the companion's token for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
-    /// 32 hex: a hash of its window, app, view id, class, input type.
+    /// 32 hex: the companion's token for this field - its node, app and
+    /// conversation (review 4, N4-M1); text and Enter with it go there
+    /// only.
     pub name: String,
     pub package: String,
     pub password: bool,
@@ -169,6 +171,34 @@ pub fn text_into(s: &Session, text: &str, field: &str) -> Result<(), Error> {
     .map(|_| ())
 }
 
+/// `input.text` with `mode: set` into `field` only: a password field's
+/// whole text (never appended, never read: review 4, N4-L1).
+pub fn text_set_in(s: &Session, text: &str, field: &str) -> Result<(), Error> {
+    s.call(
+        "input.text",
+        json!({"text": text, "mode": "set", "field": field}),
+        QUICK,
+    )
+    .map(|_| ())
+}
+
+/// `input.enter`: the IME's action (send) in `field` only (review 4).
+pub fn enter_in(s: &Session, field: &str) -> Result<(), Error> {
+    s.call("input.enter", json!({"field": field}), QUICK)
+        .map(|_| ())
+}
+
+/// `clipboard.clear`: what was put there for a paste is gone again.
+pub fn clipboard_clear(s: &Session) -> Result<(), Error> {
+    s.call("clipboard.clear", json!({}), QUICK).map(|_| ())
+}
+
+/// `screen.keep_awake`: the screen on while this session lives (or off).
+pub fn keep_awake(s: &Session, on: bool) -> Result<(), Error> {
+    s.call("screen.keep_awake", json!({"on": on}), QUICK)
+        .map(|_| ())
+}
+
 /// `window.foreground`: the app whose window is active ("" when unknown).
 pub fn foreground(s: &Session) -> Result<String, Error> {
     let v = s.call("window.foreground", json!({}), QUICK)?;
@@ -182,6 +212,8 @@ pub fn foreground(s: &Session) -> Result<String, Error> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Clip {
     None,
+    /// Marked sensitive on the phone: its content not sent (review 4).
+    Sensitive,
     Text(String),
     /// An image: its type and bytes.
     Image(String, Vec<u8>),
@@ -192,6 +224,7 @@ pub enum Clip {
 pub fn clipboard_get(s: &Session, wait: Duration) -> Result<Clip, Error> {
     let v = s.call("clipboard.get", json!({}), wait)?;
     Ok(match v.get("kind").and_then(Value::as_str) {
+        Some("sensitive") => Clip::Sensitive,
         Some("text") => Clip::Text(
             v.get("text")
                 .and_then(Value::as_str)

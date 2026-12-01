@@ -159,6 +159,8 @@ pub struct OptIns {
     pub clipboard_read: bool,
     pub share: bool,
     pub notifications: bool,
+    /// Review 4: the screen kept on while the computer controls it.
+    pub keep_awake: bool,
 }
 
 /// The companion's send store (revision 1, 2): what proves "never accepted".
@@ -281,6 +283,7 @@ impl Hello {
                 clipboard_read: b(optins, "clipboard_read"),
                 share: b(optins, "share"),
                 notifications: b(optins, "notifications"),
+                keep_awake: b(optins, "keep_awake"),
             },
             accessibility: b(r.get("accessibility"), "enabled"),
             display,

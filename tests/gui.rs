@@ -464,16 +464,13 @@ fn the_live_view_shows_pictures_and_input_reaches_the_phone() {
         modifiers: egui::Modifiers::NONE,
     }];
     g.frame();
+    // (Enter goes through the companion into the typing run's field:
+    // review 4)
     g.until(Duration::from_secs(5), "the text and the key", |_| {
         inputs(&f, id)
             .iter()
             .any(|(m, p)| m == "input.text" && p["text"] == "hi")
-            && f.phone(id)
-                .lock()
-                .unwrap()
-                .commands
-                .iter()
-                .any(|c| c == "input keyevent 66")
+            && inputs(&f, id).iter().any(|(m, _)| m == "input.enter")
     });
     // a drag: a swipe from the bottom to the top
     let (a, b) = (
@@ -501,12 +498,14 @@ fn the_live_view_shows_pictures_and_input_reaches_the_phone() {
         pts[0][1].as_u64().unwrap() > 1500 && pts[pts.len() - 1][1].as_u64().unwrap() < 400,
         "{p}"
     );
-    // the phone's clipboard, then paste
+    // a paste goes as checked typing into the focused field (review 4:
+    // never the clipboard and a raw paste key)
     g.app.sessions[&key]
         .screen
         .send(axross_android_buddy::link::Cmd2::Paste(
             "from the PC".into(),
         ));
+    let field = buddy_fake::FakeField::chat("com.whatsapp", 1).name;
     g.until(Duration::from_secs(5), "the paste", |_| {
         f.phone(id)
             .lock()
@@ -514,16 +513,18 @@ fn the_live_view_shows_pictures_and_input_reaches_the_phone() {
             .companion
             .as_ref()
             .unwrap()
-            .clipboard
-            .as_deref()
-            == Some("from the PC")
-            && f.phone(id)
-                .lock()
-                .unwrap()
-                .commands
-                .iter()
-                .any(|c| c == "input keyevent 279")
+            .typed
+            .get(&field)
+            .is_some_and(|t| t.ends_with("from the PC"))
     });
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .all(|c| c != "input keyevent 279")
+    );
 }
 
 #[test]
@@ -1871,9 +1872,11 @@ fn unicode_and_line_breaks_reach_the_focused_field_whole() {
             && f.phone(id)
                 .lock()
                 .unwrap()
-                .commands
-                .iter()
-                .any(|c| c == "input keyevent 66")
+                .companion
+                .as_ref()
+                .unwrap()
+                .enters
+                == vec![field.clone()]
     });
     // never typed through `adb shell input text` (no Unicode there)
     assert!(
@@ -1912,7 +1915,19 @@ fn text_is_never_typed_into_a_field_that_took_the_focus_meanwhile() {
     });
     assert_eq!(typed(&f, id, &old), "");
     assert_eq!(typed(&f, id, &new), "");
-    // what is typed next goes where the focus is now - alone
+    // what is typed next is held (the run was broken) ...
+    g.events = vec![egui::Event::Text("verloren".into())];
+    g.frame();
+    g.for_time(Duration::from_millis(400));
+    assert_eq!(typed(&f, id, &new), "", "typed on after the refusal");
+    // ... until the user clicks into the view: then it goes where the
+    // focus is now - alone
+    let c = g.app.sessions[&key].screen.view_rect.unwrap().center();
+    g.events = vec![egui::Event::PointerMoved(c), press(c, true)];
+    g.frame();
+    g.events = vec![press(c, false)];
+    g.frame();
+    g.for_time(Duration::from_millis(300));
     g.events = vec![egui::Event::Text("neu".into())];
     g.frame();
     let t0 = Instant::now();
@@ -2061,24 +2076,64 @@ fn the_notification_mirror_shows_opens_and_replies() {
     assert!(g.app.sessions[&key].screen.notes.is_empty());
 }
 
-/// The screen stays on while the view runs and is put back after; the
-/// setting as it was is kept on the phone first (a crash is put right at
-/// the next start).
+/// Review 4, N4-L5: the screen is kept on only when asked here AND
+/// allowed on the phone (its own switch, off by default) - by the
+/// companion's wake lock for the session, gone with it (an unplug or a
+/// crash here included); no system setting is changed.
 #[test]
-fn the_screen_stays_on_while_controlled_and_is_put_back() {
+fn the_screen_stays_on_only_with_both_switches_and_ends_with_the_session() {
     let f = FakeServer::start();
+    // the phone's switch off (its default): never
     let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
-    let marker = axross_android_buddy::link::AWAKE_MARKER.as_bytes().to_vec();
-    g.until(Duration::from_secs(5), "on", |_| {
-        let p = f.phone(id);
-        let p = p.lock().unwrap();
-        p.stay_on == "7" && p.files.contains_key(&marker)
-    });
+    g.for_time(Duration::from_millis(600));
+    let awake = |f: &FakeServer, id: u64| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .awake
+    };
+    assert!(!awake(&f, id));
     g.app.sessions.get_mut(&key).unwrap().screen.stop();
-    g.until(Duration::from_secs(10), "put back", |_| {
-        let p = f.phone(id);
-        let p = p.lock().unwrap();
-        p.stay_on == "0" && !p.files.contains_key(&marker)
+    drop(g);
+    // both on: kept on, then gone with the session
+    let c = FakeCompanion {
+        keep_awake_optin: true,
+        ..FakeCompanion::new()
+    };
+    let id2 = f.add_phone("AWAKE2", Phone::new("Pixel_8").with_companion(c));
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "listed", |a| a.sessions.len() == 2);
+    let key2 = g
+        .app
+        .sessions
+        .keys()
+        .find(|k| k.serial == "AWAKE2")
+        .cloned()
+        .unwrap();
+    g.app.selected = Some(key2.clone());
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions[&key2].device.is_some()
+    });
+    {
+        let s = g.app.sessions.get_mut(&key2).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.allow_unpinned = true;
+        s.screen.keep_awake = true;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&g.app.jobs, &key2, &dev);
+    }
+    g.until(Duration::from_secs(10), "kept on", |_| awake(&f, id2));
+    assert_eq!(
+        f.phone(id2).lock().unwrap().stay_on,
+        "0",
+        "a system setting was changed"
+    );
+    g.app.sessions.get_mut(&key2).unwrap().screen.stop();
+    g.until(Duration::from_secs(10), "released with the session", |_| {
+        !awake(&f, id2)
     });
 }
 
@@ -2158,5 +2213,266 @@ fn a_revision_3_companion_degrades_gracefully() {
             .notice
             .as_ref()
             .is_some_and(|(t, e)| *e && t.contains("revision 4"))
+    });
+}
+
+// --- review 4 ---
+
+fn enters(f: &FakeServer, id: u64) -> Vec<String> {
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_ref()
+        .unwrap()
+        .enters
+        .clone()
+}
+
+fn raw_enter_sent(f: &FakeServer, id: u64) -> bool {
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .any(|c| c == "input keyevent 66" || c == "input keyevent 279")
+}
+
+/// N4-M1 (the reviewer's repro): a sentence begun in Anna's chat; Ben's
+/// chat opens on the phone mid-sentence. The rest is not typed into Ben's,
+/// the Enter is held, the user is told - and after a click into the view
+/// a new typing run goes to the field focused then.
+#[test]
+fn rev4_m1_a_sentence_is_never_split_across_two_chats() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
+    let (anna, ben) = (
+        FakeField::chat("com.whatsapp", 1),
+        FakeField::chat("com.whatsapp", 2),
+    );
+    g.events = vec![egui::Event::Text("Ich kann heute nicht, ".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "first piece", |_| {
+        !typed(&f, id, &anna.name).is_empty()
+    });
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .focus = Some(ben.clone());
+    g.for_time(Duration::from_millis(150));
+    g.events = vec![egui::Event::Text("ich liebe dich.".into())];
+    g.frame();
+    g.events = vec![key_ev(egui::Key::Enter, false)];
+    g.frame();
+    g.for_time(Duration::from_millis(1500));
+    assert_eq!(typed(&f, id, &ben.name), "", "typed into Ben's chat");
+    assert!(
+        enters(&f, id).is_empty() && !raw_enter_sent(&f, id),
+        "Enter went"
+    );
+    let notice = g.app.sessions[&key].screen.notice.clone();
+    assert!(
+        notice
+            .as_ref()
+            .is_some_and(|(t, e)| *e && t.contains("Enter is held")),
+        "{notice:?}"
+    );
+    // the user clicks into the view again: a new run, bound to Ben's field
+    let c = g.app.sessions[&key].screen.view_rect.unwrap().center();
+    g.events = vec![egui::Event::PointerMoved(c), press(c, true)];
+    g.frame();
+    g.events = vec![press(c, false)];
+    g.frame();
+    g.for_time(Duration::from_millis(300));
+    g.events = vec![egui::Event::Text("Hallo Ben".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "the new run", |_| {
+        typed(&f, id, &ben.name) == "Hallo Ben"
+    });
+}
+
+/// N4-M1, the same view reused for another chat (WhatsApp, Signal): the
+/// field's node is the same, its conversation is not - refused too.
+#[test]
+fn rev4_m1_the_same_compose_box_in_another_chat_is_refused() {
+    let f = FakeServer::start();
+    let (mut g, _key, id) = live_focused(&f, FakeCompanion::new());
+    let anna = FakeField::chat("com.whatsapp", 1);
+    g.events = vec![egui::Event::Text("Für Anna ".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "first piece", |_| {
+        typed(&f, id, &anna.name) == "Für Anna "
+    });
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .focus = Some(anna.in_chat("Ben"));
+    g.events = vec![egui::Event::Text("geheim".into())];
+    g.frame();
+    g.events = vec![key_ev(egui::Key::Enter, false)];
+    g.frame();
+    g.for_time(Duration::from_millis(1200));
+    assert_eq!(
+        typed(&f, id, &anna.name),
+        "Für Anna ",
+        "typed on in the other chat"
+    );
+    assert!(enters(&f, id).is_empty() && !raw_enter_sent(&f, id));
+}
+
+/// N4-M1b: a refused piece, and the Enter right behind it: held.
+#[test]
+fn rev4_m1b_enter_is_held_after_a_refusal() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        focus_moves_to: Some(Some(FakeField::chat("org.thoughtcrime.securesms", 2))),
+        ..FakeCompanion::new()
+    };
+    let (mut g, _key, id) = live_focused(&f, c);
+    g.events = vec![egui::Event::Text("x".into())];
+    g.frame();
+    g.events = vec![key_ev(egui::Key::Enter, false)];
+    g.frame();
+    g.for_time(Duration::from_millis(1200));
+    assert!(
+        enters(&f, id).is_empty() && !raw_enter_sent(&f, id),
+        "Enter went after the refusal"
+    );
+}
+
+/// Enter in a checked run goes through the companion into the run's
+/// field (never raw ADB); Ctrl+V's paste goes as checked typing.
+#[test]
+fn rev4_enter_and_paste_go_through_the_checked_path() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
+    let anna = FakeField::chat("com.whatsapp", 1);
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::Paste("Grüße ".into()));
+    g.events = vec![egui::Event::Text("Anna".into())];
+    g.frame();
+    g.events = vec![key_ev(egui::Key::Enter, false)];
+    g.frame();
+    g.until(Duration::from_secs(5), "typed and sent", |_| {
+        typed(&f, id, &anna.name) == "Grüße Anna" && enters(&f, id) == vec![anna.name.clone()]
+    });
+    assert!(!raw_enter_sent(&f, id), "raw ADB keys were used");
+    assert_eq!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .clipboard,
+        None,
+        "the paste went through the clipboard"
+    );
+}
+
+/// N4-M2: with remote control off, the mirror only shows - no reply, no
+/// open - and says why.
+#[test]
+fn rev4_m2_the_mirror_is_read_only_without_control() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        control: false,
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live_focused(&f, c);
+    let k = "c".repeat(32);
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .post_note(&k, "com.whatsapp", "Anna", "Kommst du?", true);
+    g.app.sessions.get_mut(&key).unwrap().screen.mirror = true;
+    g.app.sessions[&key].screen.send(Cmd2::Mirror(true));
+    g.until(Duration::from_secs(5), "listed", |a| {
+        !a.sessions[&key].screen.notes.is_empty()
+    });
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::NoteReply(k.clone(), "Ja, bin gleich da".into()));
+    g.app.sessions[&key].screen.send(Cmd2::NoteOpen(k.clone()));
+    g.until(Duration::from_secs(5), "said", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, e)| *e && t.contains("remote control"))
+    });
+    g.for_time(Duration::from_millis(500));
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    let c = p.companion.as_ref().unwrap();
+    assert!(
+        c.replies.is_empty() && c.opened.is_empty(),
+        "{:?} {:?}",
+        c.replies,
+        c.opened
+    );
+}
+
+/// N4-L1: a password field is only ever set whole by the companion -
+/// never `adb shell input`, never the clipboard.
+#[test]
+fn rev4_l1_a_password_field_is_set_never_keyed_or_pasted() {
+    let f = FakeServer::start();
+    let pw = FakeField {
+        password: true,
+        ..FakeField::chat("com.example.bank", 9)
+    };
+    let c = FakeCompanion {
+        focus: Some(pw.clone()),
+        ..FakeCompanion::new()
+    };
+    let (mut g, _key, id) = live_focused(&f, c);
+    g.events = vec![egui::Event::Text("pw".into())];
+    g.frame();
+    g.for_time(Duration::from_millis(200));
+    g.events = vec![egui::Event::Text("ä1".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "set", |_| {
+        typed(&f, id, &pw.name) == "pwä1"
+    });
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert!(
+        p.commands
+            .iter()
+            .all(|c| !c.starts_with("input text") && !c.contains("keyevent 279"))
+    );
+    assert_eq!(p.companion.as_ref().unwrap().clipboard, None);
+}
+
+/// N4-L2: a clip the phone marks sensitive is not copied.
+#[test]
+fn rev4_l2_a_sensitive_clip_is_not_copied() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        phone_clip: Some("hunter2".into()),
+        phone_clip_sensitive: true,
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, _id) = live_focused(&f, c);
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::ClipboardGet(std::env::temp_dir()));
+    g.until(Duration::from_secs(10), "said", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("sensitive"))
     });
 }

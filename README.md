@@ -38,12 +38,20 @@ written fresh, and goes further.
   an older companion falls back where it can and says what needs it):
   - Typing goes into the focused field as it is - umlauts, emoji, CJK,
     right-to-left, line breaks - through accessibility, so no keyboard or
-    autocorrect changes it. The field is checked before every piece: text
-    meant for one chat never lands in another (the focus moved: dropped
-    and said, never typed late). Typed text is sent in short batches; no
-    key repeat, nothing doubled. Without the companion's text path, plain
-    ASCII goes as `adb shell input text` and every other character
-    through the clipboard and paste - or it is refused, never mangled.
+    autocorrect changes it. A typing run is bound to the field it began
+    in (with companion revision 4): the companion checks every piece, its
+    Enter and a paste against that field's node, app and conversation (the
+    window title and toolbar texts). If the phone shows another field,
+    dialog, app or chat, nothing more is typed, Enter is held, and the
+    program says so until you click into the view again. Limit: a chat
+    whose app reuses the same view and shows no title of its own can't be
+    told apart. Typed text is sent in short batches; no key repeat,
+    nothing doubled. Without the companion's text path (no companion, or
+    "control over ADB" chosen), plain ASCII goes as `adb shell input text`
+    and every other character through the clipboard (cleared after the
+    paste) - or it is refused, never mangled; there is no field check
+    then. Password fields are only ever set by the companion, never typed
+    as keys or pasted.
   - Enter sends and Shift+Enter is a new line where the app sends on
     Enter (WhatsApp, Telegram); the other way round elsewhere - a
     checkbox per app, kept in the settings. Esc is Back, Ctrl+Shift+H
@@ -62,12 +70,15 @@ written fresh, and goes further.
     app allows it. It never works around it. Taps and typing still work.
   - **Notification mirror** (off by default): the notifications of the
     apps ticked in the companion app - title and text only - shown while
-    the view runs; click to open the chat, quick reply where the app
-    offers one. Kept in memory only.
+    the view runs. Opening a chat or a quick reply acts as you on the
+    phone, so it also needs the companion's remote-control switch; with it
+    off the mirror only shows. Kept in memory only.
   - A row of the installed messengers to open; the wheel scrolls; a held
     click is a long press (reactions, menus), a right click too if
-    chosen; the screen stays on while the view runs (when plugged in)
-    and is put back afterwards. Calls are answered or hung up with a
+    chosen; the screen can be kept on while the view runs - only with the
+    companion's "Keep the screen on" switch (off by default) and the
+    checkbox here; it ends with the connection, also after an unplug or a
+    crash. Calls are answered or hung up with a
     tap; their audio stays on the phone.
   - Every part has its switch in the companion app on the phone. See
     [SECURITY](SECURITY.md).

@@ -14,11 +14,12 @@ until the user turns it on there - the program never taps a switch:
 
 | Switch | Gates |
 |---|---|
-| control | taps, typing, keys (also through `adb shell input`: the switch is read again before keys), opening apps |
+| control | taps, typing, keys (also through `adb shell input`: the switch is read again before keys), opening apps, opening and answering mirrored notifications |
 | clipboard | setting the phone's clipboard (paste) |
 | clipboard_read | reading the phone's clipboard |
 | share | sharing files into apps |
-| notifications | the notification mirror, and only for the apps ticked there, with notification access given in Settings |
+| notifications | seeing the notification mirror, only for the apps ticked there, with notification access given in Settings (acting on one needs control too) |
+| keep_awake | keeping the screen on while the computer controls the phone (a wake lock for the session) |
 
 A switch is the user's consent, shown on the phone; it is not a boundary
 against a computer the user allowed ADB to (ADB itself is that).
@@ -34,17 +35,29 @@ against a computer the user allowed ADB to (ADB itself is that).
 - The notification mirror is off by default, held in memory while the
   live view runs, cleared when it is turned off or the view stops.
 - The phone's clipboard is read only when the user clicks **Phone
-  clipboard → here**: text goes into this computer's clipboard, an image
-  into the folder the user chose.
+  clipboard → here** (the phone shows a notification for each read): text
+  goes into this computer's clipboard, an image into the folder the user
+  chose. A clip the phone marks sensitive (a password manager's copy) is
+  never sent. This computer's clipboard history or cloud sync may keep
+  what is copied there.
 
-## Text goes only where it was meant to
+## Text goes only where the typing began
 
-Before each piece of typed text the program asks which field has the
-focus (by an opaque name - never its text) and sends the text for that
-field only. If the focus moved meanwhile (another chat, a dialog), the
-companion refuses it and the program says so: text is never typed into
-another field, and never typed late (input carries an expiry: see the
-chaos review's BUG-15). Password fields are never read.
+With companion revision 4, a typing run is bound to the field focused
+when it begins: the companion gives a token for that field and keeps its
+node (window and source node), its app and a hash of the conversation
+around it (window title, toolbar and heading texts - never sent). Every
+piece of the run, its Enter (the field's own IME action) and a paste
+(sent as typing) go with that token; the companion refuses them unless the
+focused field is that same node in the same app and conversation. After a
+refusal the rest of the run is dropped and Enter is held until the user
+clicks into the view again, and the program says so. What is guaranteed is
+exactly this check: a chat that reuses the same view and exposes no title
+or heading of its own can't be told apart. Text is never typed late either
+(input carries an expiry: the chaos review's BUG-15). Without the
+companion's field check (an older companion, or "control over ADB"
+chosen) there is no such guarantee. Password fields are never read, never
+typed as keys and never pasted: the companion sets them whole.
 
 ## Protected screens (FLAG_SECURE)
 
@@ -59,15 +72,18 @@ through accessibility. Taps and typing still work.
 ## Files shared into apps
 
 A file goes into the phone's `Download/axross-share` folder (the media
-store indexes it), then the app's own share screen is opened with
-ACTION_SEND, the file's content URI and a read grant; the user picks the
-chat there. Shared files are removed after an hour or when the live view
-stops. Names are reduced to letters, digits, `.`, `-` and `_`.
+store indexes it, so it is readable there by apps with media access while
+it is there), then the app's own share screen is opened with ACTION_SEND
+for the user in front, the file's content URI and a read grant; the user
+picks the chat there. Shared files are removed after an hour, when the
+live view stops, and at the next connect (after an unplug or a crash).
+Names are reduced to letters, digits, `.`, `-` and `_`.
 
 ## The screen stays on
 
-While the live view runs, `svc power stayon true` keeps the screen on
-(when the phone is plugged in). The setting as it was is saved on the
-phone first (`/data/local/tmp/axross-buddy-stayon`) and put back when the
-view stops; after a crash the saved value is kept and put back when the
-next live view stops.
+Only when both the checkbox in the live view and the companion's "Keep
+the screen on while the computer controls it" switch (off by default) are
+on: the companion holds a wake lock for that connection, renewed while the
+view runs and released when the connection ends - an unplug or a crash of
+the program included - or after 10 minutes without renewal. No system
+setting is changed.

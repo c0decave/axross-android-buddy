@@ -116,15 +116,30 @@ pub struct FakeCompanion {
     pub notes: Vec<Value>,
     pub opened: Vec<String>,
     pub replies: Vec<(String, String)>,
+    // --- review 4 ---
+    /// The tokens input.focus gave, and for which field.
+    pub issued: std::collections::BTreeMap<String, FakeField>,
+    /// input.enter done, per field name.
+    pub enters: Vec<String>,
+    pub keep_awake_optin: bool,
+    /// The screen kept on for a session (screen.keep_awake).
+    pub awake: bool,
+    /// The phone's clip is marked sensitive.
+    pub phone_clip_sensitive: bool,
+    /// Whether Android lets the companion press Enter (11+).
+    pub can_enter: bool,
 }
 
 /// A focused field as revision 4's input.focus names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FakeField {
+    /// The node (as the companion tells nodes apart).
     pub name: String,
     pub package: String,
     pub password: bool,
     pub multiline: bool,
+    /// The conversation around it (the window's title, the toolbar).
+    pub context: String,
 }
 
 impl FakeField {
@@ -135,6 +150,15 @@ impl FakeField {
             package: package.into(),
             password: false,
             multiline: true,
+            context: format!("chat {n}"),
+        }
+    }
+
+    /// The same compose box (the same view, reused) in another chat.
+    pub fn in_chat(&self, context: &str) -> FakeField {
+        FakeField {
+            context: context.into(),
+            ..self.clone()
         }
     }
 }
@@ -144,7 +168,7 @@ impl FakeCompanion {
     pub fn optins(&self) -> Value {
         json!({"screen": self.screen, "control": self.control, "clipboard": self.clipboard_optin,
                "clipboard_read": self.clipboard_read, "share": self.share,
-               "notifications": self.notifications_optin})
+               "notifications": self.notifications_optin, "keep_awake": self.keep_awake_optin})
     }
 
     /// A notification of `package` mirrored now (and pushed to the sessions).
@@ -220,6 +244,12 @@ impl FakeCompanion {
             notes: Vec::new(),
             opened: Vec::new(),
             replies: Vec::new(),
+            issued: std::collections::BTreeMap::new(),
+            enters: Vec::new(),
+            keep_awake_optin: false,
+            awake: false,
+            phone_clip_sensitive: false,
+            can_enter: true,
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -489,6 +519,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             "window.foreground",
                             "share",
                             "notifications",
+                            "input.enter",
+                            "clipboard.clear",
+                            "keep_awake",
                         ]);
                     }
                     let name = {
@@ -765,10 +798,15 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 "input.focus" => {
                     let mut p = slot.phone.lock().unwrap();
                     let cc = p.companion.as_mut().unwrap();
-                    let r = match &cc.focus {
+                    let r = match cc.focus.clone() {
                         None => json!({"field": null}),
-                        Some(f) => json!({"field": f.name, "package": f.package,
-                                          "password": f.password, "multiline": f.multiline}),
+                        Some(f) => {
+                            // (a token for this very field and chat)
+                            let token = nonce()[..32].to_owned();
+                            cc.issued.insert(token.clone(), f.clone());
+                            json!({"field": token, "package": f.package,
+                                   "password": f.password, "multiline": f.multiline})
+                        }
                     };
                     if let Some(next) = cc.focus_moves_to.take() {
                         cc.focus = next;
@@ -798,6 +836,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     let c = companion();
                     if !read {
                         err(&id, "unavailable", Value::Null)
+                    } else if c.phone_clip_sensitive {
+                        ok(&id, json!({"kind": "sensitive"}))
                     } else if let Some((mime, bytes)) = &c.phone_clip_image {
                         let mut b = ((bytes.len() + 6) as u32).to_be_bytes().to_vec();
                         b.push(2);
@@ -817,6 +857,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 }
                 m if m.starts_with("notification") && !c.notifications_optin => {
                     err(&id, "opt_in_required", json!({"optin": "notifications"}))
+                }
+                // acting as the user needs control too (review 4, N4-M2)
+                "notification.open" | "notification.reply" if !c.control => {
+                    err(&id, "opt_in_required", json!({"optin": "control"}))
                 }
                 "notifications.list" => ok(&id, json!({"notifications": c.notes})),
                 "notification.open" | "notification.reply" => {
@@ -842,13 +886,49 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         ok(&id, json!({}))
                     }
                 }
-                "input.text"
+                // the field and chat the token was given for, or refused
+                "input.text" | "input.enter"
                     if params
                         .get("field")
                         .and_then(Value::as_str)
-                        .is_some_and(|f| c.focus.as_ref().is_none_or(|x| x.name != f)) =>
+                        .is_some_and(|f| {
+                            c.issued
+                                .get(f)
+                                .is_none_or(|was| c.focus.as_ref() != Some(was))
+                        }) =>
                 {
                     err(&id, "focus_changed", Value::Null)
+                }
+                "input.enter" if !c.can_enter => err(&id, "not_implemented", Value::Null),
+                "input.enter" => {
+                    let mut p = slot.phone.lock().unwrap();
+                    let cc = p.companion.as_mut().unwrap();
+                    if let Some(f) = cc.focus.clone() {
+                        cc.enters.push(f.name);
+                    }
+                    cc.inputs.push(("input.enter".into(), params.clone()));
+                    ok(&id, json!({}))
+                }
+                "clipboard.clear" if !c.clipboard_optin => {
+                    err(&id, "opt_in_required", json!({"optin": "clipboard"}))
+                }
+                "clipboard.clear" => {
+                    slot.phone
+                        .lock()
+                        .unwrap()
+                        .companion
+                        .as_mut()
+                        .unwrap()
+                        .clipboard = None;
+                    ok(&id, json!({}))
+                }
+                "screen.keep_awake" if !c.keep_awake_optin => {
+                    err(&id, "opt_in_required", json!({"optin": "keep_awake"}))
+                }
+                "screen.keep_awake" => {
+                    let on = params.get("on").and_then(Value::as_bool).unwrap_or(true);
+                    slot.phone.lock().unwrap().companion.as_mut().unwrap().awake = on;
+                    ok(&id, json!({}))
                 }
                 m if m.starts_with("input.") || m == "clipboard.set" => {
                     let mut p = slot.phone.lock().unwrap();
@@ -880,6 +960,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
             }
         }
     })();
+    // (a session's wake lock goes with it, as the companion's does)
+    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+        cc.awake = false;
+    }
     // its last request read and done: closed (and drained)
     if let Some(n) = &session_name
         && let Some(cc) = slot.phone.lock().unwrap().companion.as_mut()

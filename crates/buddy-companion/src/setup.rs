@@ -254,6 +254,20 @@ pub fn ask_screen_consent(dev: &Device, i: &Installed) -> Result<(), SetupError>
     Ok(())
 }
 
+/// Revision 4: puts the companion's clipboard reader in front for a
+/// waiting `clipboard.get` (Android 10+ lets only the app in front read
+/// the clipboard; the activity is the shell's only, DUMP).
+pub fn ask_clipboard_read(dev: &Device, i: &Installed) -> Result<(), SetupError> {
+    dev.run_ok(
+        &Cmd::new("am")
+            .lit("start")
+            .lit("-n")
+            .arg(&component(i, "ClipboardReadActivity"))?,
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(())
+}
+
 /// Opens Settings → Accessibility for the user (never changes it).
 pub fn open_accessibility_settings(dev: &Device) -> Result<(), SetupError> {
     dev.run_ok(

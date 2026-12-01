@@ -88,6 +88,8 @@ pub struct Phone {
     /// `settings get secure android_id` answers "null" this many times
     /// first (a busy phone, system_server restarting).
     pub android_id_glitches: u32,
+    /// `settings ... global stay_on_while_plugged_in` (svc power stayon).
+    pub stay_on: String,
     /// `am get-current-user` fails (an old or odd phone).
     pub no_current_user: bool,
     /// Symlinks for `readlink -f` (a path, what it leads to).
@@ -157,6 +159,7 @@ impl Phone {
         Phone {
             android_id,
             android_id_glitches: 0,
+            stay_on: "0".into(),
             no_current_user: false,
             links: vec![
                 (b"/sdcard".to_vec(), b"/storage/emulated/0".to_vec()),

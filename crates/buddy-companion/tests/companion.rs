@@ -67,7 +67,7 @@ fn an_unknown_build_is_refused_unless_allowed() {
 fn handshake_and_hello() {
     let f = FakeServer::start();
     let (_d, id, _i, token, s) = connected(&f, FakeCompanion::new());
-    assert_eq!(s.hello.revision, 3);
+    assert_eq!(s.hello.revision, 4);
     assert!(s.hello.has("screen.jpeg") && s.hello.has("input") && s.hello.has("clipboard.set"));
     assert!(s.hello.optins.screen && s.hello.optins.control && s.hello.optins.clipboard);
     assert!(s.hello.accessibility);
@@ -471,4 +471,76 @@ fn an_oversized_event_while_a_call_waits_is_dropped_and_the_call_answered() {
     assert!(s.is_open(), "{}", s.reason());
     // (the send's own sms.* events may be there; the big one is not)
     assert!(s.events().try_iter().all(|e| e.name != "messages.changed"));
+}
+
+/// Revision 4: the clipboard is read only once the companion's reader is
+/// in front (Android 10+ lets only the app in front read it): asked
+/// without it, "unavailable"; with its switch off, opt_in_required; and
+/// the focused field is a name, never its text.
+#[test]
+fn the_clipboard_and_focus_rules_of_revision_4() {
+    use buddy_companion::remote;
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        phone_clip: Some("x".into()),
+        ..FakeCompanion::new()
+    };
+    let (d, id, inst, _t, s) = connected(&f, c);
+    assert!(s.hello.has("clipboard.get") && s.hello.has("input.focus"));
+    assert!(s.hello.optins.clipboard_read);
+    // nobody put the reader in front: not read
+    let e = remote::clipboard_get(&s, Duration::from_secs(8)).unwrap_err();
+    assert_eq!(e.code(), Some("unavailable"), "{e:?}");
+    // with it: read
+    let d2 = d.clone();
+    let inst2 = inst.clone();
+    let starter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        buddy_companion::setup::ask_clipboard_read(&d2, &inst2).unwrap();
+    });
+    assert_eq!(
+        remote::clipboard_get(&s, Duration::from_secs(8)).unwrap(),
+        remote::Clip::Text("x".into())
+    );
+    starter.join().unwrap();
+    // an image comes as its bytes
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .phone_clip_image = Some(("image/png".into(), b"\x89PNG....".to_vec()));
+    let (d3, i3) = (d.clone(), inst.clone());
+    let starter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(200));
+        buddy_companion::setup::ask_clipboard_read(&d3, &i3).unwrap();
+    });
+    assert_eq!(
+        remote::clipboard_get(&s, Duration::from_secs(8)).unwrap(),
+        remote::Clip::Image("image/png".into(), b"\x89PNG....".to_vec())
+    );
+    starter.join().unwrap();
+    // the switch off: refused
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .clipboard_read = false;
+    let e = remote::clipboard_get(&s, Duration::from_secs(8)).unwrap_err();
+    assert_eq!(e.code(), Some("opt_in_required"), "{e:?}");
+    // the focused field: a name; none focused: None
+    let fld = remote::focus(&s).unwrap().unwrap();
+    assert_eq!(fld.name.len(), 32);
+    assert_eq!(fld.package, "com.whatsapp");
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .focus = None;
+    assert_eq!(remote::focus(&s).unwrap(), None);
 }

@@ -93,6 +93,78 @@ pub struct FakeCompanion {
     /// Says its sessions (hello's "session", not_found's "open_sessions");
     /// off: a companion before that.
     pub says_sessions: bool,
+    // --- revision 4 (messenger apps) ---
+    /// The switches of revision 4.
+    pub clipboard_read: bool,
+    pub share: bool,
+    pub notifications_optin: bool,
+    /// The focused field (None: no editable one).
+    pub focus: Option<FakeField>,
+    /// Once input.focus has answered, the focus moves here (a dialog came
+    /// up, the user tapped elsewhere).
+    pub focus_moves_to: Option<Option<FakeField>>,
+    /// What input.text appended, per field name.
+    pub typed: std::collections::BTreeMap<String, String>,
+    /// window.foreground's answer.
+    pub foreground: String,
+    /// The phone's clipboard as clipboard.get reads it.
+    pub phone_clip: Option<String>,
+    pub phone_clip_image: Option<(String, Vec<u8>)>,
+    /// ClipboardReadActivity was started (the read can go on).
+    pub clip_activity: bool,
+    /// The mirrored notifications, and what was done with them.
+    pub notes: Vec<Value>,
+    pub opened: Vec<String>,
+    pub replies: Vec<(String, String)>,
+}
+
+/// A focused field as revision 4's input.focus names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FakeField {
+    pub name: String,
+    pub package: String,
+    pub password: bool,
+    pub multiline: bool,
+}
+
+impl FakeField {
+    /// A chat's input field in `package` (its name from `n`).
+    pub fn chat(package: &str, n: u8) -> FakeField {
+        FakeField {
+            name: format!("{:02x}", n).repeat(16),
+            package: package.into(),
+            password: false,
+            multiline: true,
+        }
+    }
+}
+
+impl FakeCompanion {
+    /// The switches as hello, status and ping say them.
+    pub fn optins(&self) -> Value {
+        json!({"screen": self.screen, "control": self.control, "clipboard": self.clipboard_optin,
+               "clipboard_read": self.clipboard_read, "share": self.share,
+               "notifications": self.notifications_optin})
+    }
+
+    /// A notification of `package` mirrored now (and pushed to the sessions).
+    pub fn post_note(
+        &mut self,
+        key: &str,
+        package: &str,
+        title: &str,
+        text: &str,
+        can_reply: bool,
+    ) {
+        let n = json!({"key": key, "package": package, "title": title, "text": text,
+                       "when": 1_700_000_000_000u64, "can_reply": can_reply});
+        self.notes.retain(|x| x["key"] != key);
+        self.notes.push(n.clone());
+        let f = json_frame(&json!({"event": "notification.posted", "data": n}));
+        for tx in self.hub.lock().unwrap().iter() {
+            let _ = tx.try_send(f.clone());
+        }
+    }
 }
 
 impl FakeCompanion {
@@ -112,7 +184,7 @@ impl FakeCompanion {
             .collect();
         FakeCompanion {
             tokens: Vec::new(),
-            revision: 3,
+            revision: 4,
             screen: true,
             control: true,
             clipboard_optin: true,
@@ -135,6 +207,19 @@ impl FakeCompanion {
             open_sessions: Vec::new(),
             next_session: 1,
             says_sessions: true,
+            clipboard_read: true,
+            share: true,
+            notifications_optin: true,
+            focus: Some(FakeField::chat("com.whatsapp", 1)),
+            focus_moves_to: None,
+            typed: std::collections::BTreeMap::new(),
+            foreground: "com.whatsapp".into(),
+            phone_clip: None,
+            phone_clip_image: None,
+            clip_activity: false,
+            notes: Vec::new(),
+            opened: Vec::new(),
+            replies: Vec::new(),
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -267,6 +352,11 @@ pub(crate) fn am(slot: &Slot, component: &str, token: Option<&str>) {
             }
         }
         p.abstract_sockets.insert("axross-companion".into());
+    } else if component.ends_with("ClipboardReadActivity") {
+        // (only for a waiting read with the switch on, as the real one)
+        if c.clipboard_read {
+            c.clip_activity = true;
+        }
     } else if component.ends_with("ScreenCaptureActivity") {
         let ev = if !c.screen {
             Some(json!({"state": "denied", "reason": "opt_in_required"}))
@@ -375,6 +465,32 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     token = Some(t);
                     nonces = Some((cn, sn.clone()));
                     hello_at = Some(std::time::Instant::now());
+                    let mut caps: Vec<&str> = vec![
+                        "contacts",
+                        "threads",
+                        "messages",
+                        "sms.send",
+                        "sms.status",
+                        "subscribe",
+                        "sms.refs",
+                        "sms.dropped",
+                        "screen",
+                        "screen.jpeg",
+                        "screen.h264",
+                        "input",
+                        "input.expiry",
+                        "clipboard.set",
+                    ];
+                    if c.revision >= 4 {
+                        // (revision 4: messenger apps)
+                        caps.extend([
+                            "input.focus",
+                            "clipboard.get",
+                            "window.foreground",
+                            "share",
+                            "notifications",
+                        ]);
+                    }
                     let name = {
                         let mut p = slot.phone.lock().unwrap();
                         let cc = p.companion.as_mut().unwrap();
@@ -390,11 +506,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "protocol": 2, "revision": c.revision, "app": "axross-android-companion",
                         "app_version": "0.2.0", "app_version_code": 200, "package": PACKAGE,
                         "android": {"sdk_int": 35, "release": "15"},
-                        "capabilities": ["contacts", "threads", "messages", "sms.send", "sms.status", "subscribe",
-                            "sms.refs", "sms.dropped", "screen", "screen.jpeg", "screen.h264", "input", "input.expiry", "clipboard.set"],
+                        "capabilities": caps,
                         "sends": {"store": c.store, "keep_ms": 86_400_000u64, "next_id": c.next_id, "dropped_through": c.dropped_through},
                         "limits": {}, "default_sms_app": false, "permissions": {},
-                        "optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin},
+                        "optins": c.optins(),
                         "accessibility": {"enabled": c.accessibility},
                         "display": {"width": c.display.0, "height": c.display.1, "density": 420, "rotation": 0},
                         "session": if c.says_sessions { json!(session_name) } else { Value::Null },
@@ -420,13 +535,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     return Ok(());
                 }
                 // (the switches ride along: review 3, N3-M1)
-                "ping" => ok(
-                    &id,
-                    json!({"time": 1, "optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin}}),
-                ),
+                "ping" => ok(&id, json!({"time": 1, "optins": c.optins()})),
                 "status" => ok(
                     &id,
-                    json!({"optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin},
+                    json!({"optins": c.optins(),
                            "accessibility": {"enabled": c.accessibility}}),
                 ),
                 "subscribe" => ok(
@@ -649,9 +761,109 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     ok(&id, json!({}))
                 }
                 "screen.keyframe" => ok(&id, json!({})),
+                // --- revision 4 ---
+                "input.focus" => {
+                    let mut p = slot.phone.lock().unwrap();
+                    let cc = p.companion.as_mut().unwrap();
+                    let r = match &cc.focus {
+                        None => json!({"field": null}),
+                        Some(f) => json!({"field": f.name, "package": f.package,
+                                          "password": f.password, "multiline": f.multiline}),
+                    };
+                    if let Some(next) = cc.focus_moves_to.take() {
+                        cc.focus = next;
+                    }
+                    ok(&id, r)
+                }
+                "window.foreground" => ok(&id, json!({"package": c.foreground})),
+                "clipboard.get" if !c.clipboard_read => {
+                    err(&id, "opt_in_required", json!({"optin": "clipboard_read"}))
+                }
+                "clipboard.get" => {
+                    // (Android 10+: only once the shell has put the
+                    // companion's reader in front)
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let mut read = false;
+                    while std::time::Instant::now() < until {
+                        let mut p = slot.phone.lock().unwrap();
+                        let cc = p.companion.as_mut().unwrap();
+                        if cc.clip_activity {
+                            cc.clip_activity = false;
+                            read = true;
+                            break;
+                        }
+                        drop(p);
+                        thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let c = companion();
+                    if !read {
+                        err(&id, "unavailable", Value::Null)
+                    } else if let Some((mime, bytes)) = &c.phone_clip_image {
+                        let mut b = ((bytes.len() + 6) as u32).to_be_bytes().to_vec();
+                        b.push(2);
+                        b.extend_from_slice(&7u32.to_be_bytes());
+                        b.push(1);
+                        b.extend_from_slice(bytes);
+                        let _ = ctrl_tx.send(b);
+                        ok(
+                            &id,
+                            json!({"kind": "image", "image": {"blob": 7, "size": bytes.len(), "mime": mime}}),
+                        )
+                    } else if let Some(t) = &c.phone_clip {
+                        ok(&id, json!({"kind": "text", "text": t}))
+                    } else {
+                        ok(&id, json!({"kind": "none"}))
+                    }
+                }
+                m if m.starts_with("notification") && !c.notifications_optin => {
+                    err(&id, "opt_in_required", json!({"optin": "notifications"}))
+                }
+                "notifications.list" => ok(&id, json!({"notifications": c.notes})),
+                "notification.open" | "notification.reply" => {
+                    let key = params
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let mut p = slot.phone.lock().unwrap();
+                    let cc = p.companion.as_mut().unwrap();
+                    if !cc.notes.iter().any(|n| n["key"] == key.as_str()) {
+                        err(&id, "not_found", Value::Null)
+                    } else if method == "notification.open" {
+                        cc.opened.push(key);
+                        ok(&id, json!({}))
+                    } else {
+                        let t = params
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        cc.replies.push((key, t));
+                        ok(&id, json!({}))
+                    }
+                }
+                "input.text"
+                    if params
+                        .get("field")
+                        .and_then(Value::as_str)
+                        .is_some_and(|f| c.focus.as_ref().is_none_or(|x| x.name != f)) =>
+                {
+                    err(&id, "focus_changed", Value::Null)
+                }
                 m if m.starts_with("input.") || m == "clipboard.set" => {
                     let mut p = slot.phone.lock().unwrap();
                     let cc = p.companion.as_mut().unwrap();
+                    if m == "input.text"
+                        && let (Some(f), Some(t)) =
+                            (cc.focus.clone(), params.get("text").and_then(Value::as_str))
+                    {
+                        let now = cc.typed.entry(f.name).or_default();
+                        if params.get("mode").and_then(Value::as_str) == Some("append") {
+                            now.push_str(t);
+                        } else {
+                            *now = t.to_owned();
+                        }
+                    }
                     if m == "clipboard.set" {
                         cc.clipboard = params
                             .get("text")

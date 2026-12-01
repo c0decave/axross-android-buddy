@@ -155,6 +155,10 @@ pub struct OptIns {
     pub screen: bool,
     pub control: bool,
     pub clipboard: bool,
+    /// Revision 4: reading the clipboard, sharing files, the notification mirror.
+    pub clipboard_read: bool,
+    pub share: bool,
+    pub notifications: bool,
 }
 
 /// The companion's send store (revision 1, 2): what proves "never accepted".
@@ -274,6 +278,9 @@ impl Hello {
                 screen: b(optins, "screen"),
                 control: b(optins, "control"),
                 clipboard: b(optins, "clipboard"),
+                clipboard_read: b(optins, "clipboard_read"),
+                share: b(optins, "share"),
+                notifications: b(optins, "notifications"),
             },
             accessibility: b(r.get("accessibility"), "enabled"),
             display,
@@ -299,7 +306,13 @@ struct Wire {
     /// Just before hello went, and whether input carries its expiry.
     hello_at: Instant,
     input_expiry: bool,
+    /// Blobs from the companion (revision 4's clipboard image): id ->
+    /// (bytes, complete), at most MAX_BLOBS bytes in all.
+    blobs: Mutex<Vec<(u32, Vec<u8>, bool)>>,
 }
+
+/// The most bytes of blobs kept for their answers (older ones go first).
+pub const MAX_BLOBS: usize = 16 * 1024 * 1024;
 
 impl Wire {
     fn since_origin(&self) -> u64 {
@@ -541,6 +554,7 @@ impl Session {
             last_ping: Mutex::new(None),
             hello_at,
             input_expiry: hello.has(INPUT_EXPIRY_CAPABILITY),
+            blobs: Mutex::new(Vec::new()),
         });
         let (ev_tx, ev_rx) = bounded(EVENT_QUEUE);
         let (media_tx, media_rx) = bounded(MEDIA_QUEUE);
@@ -613,6 +627,14 @@ impl Session {
     /// events): above [`PING_AFTER`] the heartbeat is asking.
     pub fn silent_for(&self) -> Duration {
         self.wire.silent_for()
+    }
+
+    /// A complete blob the companion sent (its answer named it), taken.
+    pub fn take_blob(&self, id: u64) -> Option<Vec<u8>> {
+        let id = u32::try_from(id).ok()?;
+        let mut b = self.wire.blobs.lock().unwrap();
+        let i = b.iter().position(|(x, _, done)| *x == id && *done)?;
+        Some(b.remove(i).1)
     }
 
     /// The last heartbeat's answer, if one was needed yet.
@@ -793,8 +815,22 @@ fn read_loop(
                     }
                 }
             }
-            Frame::Blob { .. } => {
-                // (no method of revision 3 sends blobs to this client)
+            Frame::Blob { id, last, data } => {
+                // (revision 4: a clipboard image before its answer) kept
+                // within MAX_BLOBS, the oldest let go first
+                let mut b = wire.blobs.lock().unwrap();
+                match b.iter_mut().find(|(x, _, done)| *x == id && !*done) {
+                    Some((_, bytes, done)) => {
+                        bytes.extend_from_slice(&data);
+                        *done = last;
+                    }
+                    None => b.push((id, data, last)),
+                }
+                while b.iter().map(|(_, d, _)| d.len()).sum::<usize>() > MAX_BLOBS && !b.is_empty()
+                {
+                    b.remove(0);
+                    dropped_events.fetch_add(1, Ordering::Relaxed);
+                }
             }
         }
     }

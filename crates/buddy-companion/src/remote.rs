@@ -125,6 +125,161 @@ pub fn text(s: &Session, text: &str, append: bool) -> Result<(), Error> {
     .map(|_| ())
 }
 
+// --- revision 4: messenger apps (PROTOCOL.md section 12) ---
+
+/// The focused input field, by the companion's name for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    /// 32 hex: a hash of its window, app, view id, class, input type.
+    pub name: String,
+    pub package: String,
+    pub password: bool,
+    pub multiline: bool,
+}
+
+/// `input.focus`: the focused editable field, or None.
+pub fn focus(s: &Session) -> Result<Option<Field>, Error> {
+    let v = s.call("input.focus", json!({}), QUICK)?;
+    let Some(name) = v.get("field").and_then(Value::as_str) else {
+        return Ok(None);
+    };
+    if name.len() != 32 || !name.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(Error::Protocol("input.focus: not a field name".into()));
+    }
+    Ok(Some(Field {
+        name: name.to_owned(),
+        package: v
+            .get("package")
+            .and_then(Value::as_str)
+            .map(|p| buddy_adb::text::clean_line(p, 200))
+            .unwrap_or_default(),
+        password: v.get("password").and_then(Value::as_bool).unwrap_or(false),
+        multiline: v.get("multiline").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
+/// `input.text` appended to `field` only: another field focused by then is
+/// `focus_changed` (nothing typed).
+pub fn text_into(s: &Session, text: &str, field: &str) -> Result<(), Error> {
+    s.call(
+        "input.text",
+        json!({"text": text, "mode": "append", "field": field}),
+        QUICK,
+    )
+    .map(|_| ())
+}
+
+/// `window.foreground`: the app whose window is active ("" when unknown).
+pub fn foreground(s: &Session) -> Result<String, Error> {
+    let v = s.call("window.foreground", json!({}), QUICK)?;
+    Ok(v.get("package")
+        .and_then(Value::as_str)
+        .map(|p| buddy_adb::text::clean_line(p, 200))
+        .unwrap_or_default())
+}
+
+/// What `clipboard.get` read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Clip {
+    None,
+    Text(String),
+    /// An image: its type and bytes.
+    Image(String, Vec<u8>),
+}
+
+/// `clipboard.get` (the caller starts ClipboardReadActivity from the shell
+/// meanwhile: only the app in front may read the clipboard).
+pub fn clipboard_get(s: &Session, wait: Duration) -> Result<Clip, Error> {
+    let v = s.call("clipboard.get", json!({}), wait)?;
+    Ok(match v.get("kind").and_then(Value::as_str) {
+        Some("text") => Clip::Text(
+            v.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+        Some("image") => {
+            let i = v.get("image");
+            let mime = i
+                .and_then(|i| i.get("mime"))
+                .and_then(Value::as_str)
+                .map(|m| buddy_adb::text::clean_line(m, 60))
+                .unwrap_or_else(|| "image/png".into());
+            let bytes = i
+                .and_then(|i| i.get("blob"))
+                .and_then(Value::as_u64)
+                .and_then(|id| s.take_blob(id))
+                .ok_or_else(|| {
+                    Error::Protocol("clipboard.get: the image's blob did not come".into())
+                })?;
+            Clip::Image(mime, bytes)
+        }
+        _ => Clip::None,
+    })
+}
+
+/// A mirrored notification (title and text as Android gives them to a
+/// listener; held in memory only, never written).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub key: String,
+    pub package: String,
+    pub title: String,
+    pub text: String,
+    pub when: u64,
+    pub can_reply: bool,
+}
+
+impl Note {
+    pub fn from_value(v: &Value) -> Option<Note> {
+        let key = v.get("key").and_then(Value::as_str)?;
+        if key.len() != 32 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let s = |k: &str, max: usize| {
+            v.get(k)
+                .and_then(Value::as_str)
+                .map(|t| {
+                    t.chars()
+                        .filter(|c| !c.is_control() || *c == '\n')
+                        .take(max)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Some(Note {
+            key: key.to_owned(),
+            package: s("package", 200),
+            title: s("title", 200),
+            text: s("text", 2000),
+            when: v.get("when").and_then(Value::as_u64).unwrap_or(0),
+            can_reply: v.get("can_reply").and_then(Value::as_bool).unwrap_or(false),
+        })
+    }
+}
+
+pub fn notifications(s: &Session) -> Result<Vec<Note>, Error> {
+    let v = s.call("notifications.list", json!({}), QUICK)?;
+    Ok(v.get("notifications")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Note::from_value).take(200).collect())
+        .unwrap_or_default())
+}
+
+pub fn notification_open(s: &Session, key: &str) -> Result<(), Error> {
+    s.call("notification.open", json!({"key": key}), QUICK)
+        .map(|_| ())
+}
+
+pub fn notification_reply(s: &Session, key: &str, text: &str) -> Result<(), Error> {
+    s.call(
+        "notification.reply",
+        json!({"key": key, "text": text}),
+        QUICK,
+    )
+    .map(|_| ())
+}
+
 pub fn clipboard_set(s: &Session, text: &str) -> Result<(), Error> {
     s.call("clipboard.set", json!({"text": text}), QUICK)
         .map(|_| ())

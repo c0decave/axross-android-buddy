@@ -577,6 +577,59 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.out(b"NetworkProvider{...}\nActive default network: 100\nCurrent Networks:\n  NetworkAgentInfo{network{100}  handle{...}  ni{WIFI CONNECTED}  Score(...)  Transports: WIFI Capabilities: INTERNET&NOT_VPN\n")?;
             Ok(0)
         }
+        // `settings put global stay_on_while_plugged_in N`
+        "settings" if args.first().map(|a| a.as_slice()) == Some(b"put") => {
+            if args.get(2).map(|a| s(a)).as_deref() == Some("stay_on_while_plugged_in") {
+                ph.lock().unwrap().stay_on = args.get(3).map(|a| s(a)).unwrap_or_default();
+            }
+            Ok(0)
+        }
+        "settings" if args.last().map(|a| s(a)).as_deref() == Some("stay_on_while_plugged_in") => {
+            let v = ph.lock().unwrap().stay_on.clone();
+            sink.out(format!("{v}\n").as_bytes())?;
+            Ok(0)
+        }
+        "svc" => {
+            // svc power stayon true|false|usb|ac|wireless
+            if args.first().map(|a| a.as_slice()) == Some(b"power") {
+                let v = match args.get(2).map(|a| s(a)).as_deref() {
+                    Some("true") => "7",
+                    Some("false") => "0",
+                    Some("usb") => "2",
+                    Some("ac") => "1",
+                    _ => return Ok(1),
+                };
+                ph.lock().unwrap().stay_on = v.into();
+            }
+            Ok(0)
+        }
+        "monkey" => Ok(0),
+        // the media store's row of a file: `content query --uri
+        // content://media/external/file --projection _id --where _data='<path>'`
+        "content" if args.first().map(|a| a.as_slice()) == Some(b"query") => {
+            let w = args
+                .windows(2)
+                .find(|x| x[0] == b"--where")
+                .map(|x| s(&x[1]))
+                .unwrap_or_default();
+            let path = w
+                .split_once("_data='")
+                .map(|(_, r)| r.trim_end_matches('\''))
+                .unwrap_or("")
+                .replace("/storage/emulated/0/", "/sdcard/");
+            let p = ph.lock().unwrap();
+            match p.files.keys().position(|k| k.as_slice() == path.as_bytes()) {
+                Some(i) => {
+                    drop(p);
+                    sink.out(format!("Row: 0 _id={}\n", 1000 + i).as_bytes())?;
+                }
+                None => {
+                    drop(p);
+                    sink.out(b"No result found.\n")?;
+                }
+            }
+            Ok(0)
+        }
         "settings" => {
             let k = args.last().map(|a| s(a)).unwrap_or_default();
             let v = match k.as_str() {

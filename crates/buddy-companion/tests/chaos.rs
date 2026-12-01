@@ -310,7 +310,6 @@ fn a_reconnect_storm_leaves_nothing_behind() {
 /// screen shows by then. Requests carry no expiry the companion could
 /// check, and the client keeps writing input into a stalled link.
 #[test]
-#[ignore = "BUG-15: input reported as timed out is executed later when a stalled link recovers"]
 fn input_that_timed_out_is_never_done_later() {
     chaos(Duration::from_secs(30), || {
         let r = Rig::new(FakeCompanion::new());

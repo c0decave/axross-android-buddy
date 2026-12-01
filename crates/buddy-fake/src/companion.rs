@@ -322,6 +322,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     let mut nonces: Option<(String, String)> = None;
     let mut authed = false;
     let mut stream: Option<Stream> = None;
+    // when hello came (input's "not_after_ms" counts from here: chaos BUG-15)
+    let mut hello_at: Option<std::time::Instant> = None;
     let companion = || slot.phone.lock().unwrap().companion.clone().unwrap();
     let result = (|| -> io::Result<()> {
         loop {
@@ -356,6 +358,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     };
                     token = Some(t);
                     nonces = Some((cn, sn.clone()));
+                    hello_at = Some(std::time::Instant::now());
                     ok(
                         &id,
                         json!({
@@ -363,7 +366,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "app_version": "0.2.0", "app_version_code": 200, "package": PACKAGE,
                         "android": {"sdk_int": 35, "release": "15"},
                         "capabilities": ["contacts", "threads", "messages", "sms.send", "sms.status", "subscribe",
-                            "sms.refs", "sms.dropped", "screen", "screen.jpeg", "screen.h264", "input", "clipboard.set"],
+                            "sms.refs", "sms.dropped", "screen", "screen.jpeg", "screen.h264", "input", "input.expiry", "clipboard.set"],
                         "sends": {"store": c.store, "keep_ms": 86_400_000u64, "next_id": c.next_id, "dropped_through": c.dropped_through},
                         "limits": {}, "default_sms_app": false, "permissions": {},
                         "optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin},
@@ -514,6 +517,16 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 }
                 m if m.starts_with("input.") && !c.accessibility => {
                     err(&id, "service_disabled", json!({"service": "accessibility"}))
+                }
+                // input that arrives after its time is refused, not done
+                m if m.starts_with("input.")
+                    && params
+                        .get("not_after_ms")
+                        .and_then(Value::as_u64)
+                        .zip(hello_at)
+                        .is_some_and(|(n, h)| h.elapsed().as_millis() as u64 > n) =>
+                {
+                    err(&id, "expired", Value::Null)
                 }
                 "clipboard.set" if !c.clipboard_optin => {
                     err(&id, "opt_in_required", json!({"optin": "clipboard"}))

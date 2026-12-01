@@ -775,3 +775,69 @@ fn an_unknown_overlay_is_read_again_when_its_phone_is_back() {
         f.close_streams(None);
     });
 }
+
+/// Chaos BUG-15 in the window: taps given while the link stalls are never
+/// done later. The one on its way reaches the phone too late and is
+/// refused there; the ones queued behind it are dropped here - and the
+/// user is told, not left to tap again.
+#[test]
+fn taps_during_a_stall_are_dropped_and_said() {
+    chaos(Duration::from_secs(60), || {
+        use axross_android_buddy::link::Cmd2;
+        let f = FakeServer::start();
+        let id = f.add_phone(
+            "STALL1",
+            Phone::new("Pixel").with_companion(FakeCompanion::new()),
+        );
+        let px = ChaosProxy::start(f.addr);
+        let mut g = Gui::new(px.addr);
+        let key = g.opened();
+        g.start_live(&key);
+        g.until(Duration::from_secs(10), "streaming", |a| {
+            a.sessions[&key].screen.state == LinkState::Streaming
+                && a.sessions[&key].screen.frames_shown > 2
+        });
+        // the control session's link stalls upwards (the first companion
+        // link is the control one)
+        let control = px
+            .links()
+            .into_iter()
+            .find(|l| l.head_contains(b"localabstract:axross-companion"))
+            .unwrap();
+        control.set_flow(buddy_fake::chaos::Dir::Up, buddy_fake::chaos::Flow::Hold);
+        for i in 0..3 {
+            g.app.sessions[&key]
+                .screen
+                .send(Cmd2::Tap(0.2 + i as f32 * 0.1, 0.5));
+            g.for_time(Duration::from_millis(100));
+        }
+        g.for_time(Duration::from_millis(2500));
+        control.release();
+        let said = g.watch(Duration::from_secs(10), |a| {
+            a.sessions[&key]
+                .screen
+                .notice
+                .as_ref()
+                .is_some_and(|(t, e)| {
+                    *e && (t.contains("never done late") || t.contains("does not answer"))
+                })
+        });
+        g.for_time(Duration::from_millis(800));
+        let done = f
+            .phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .inputs
+            .iter()
+            .filter(|(m, _)| m == "input.tap")
+            .count();
+        drop(g);
+        drop(px);
+        f.close_streams(None);
+        assert!(said, "the user was not told the taps were dropped");
+        assert_eq!(done, 0, "a tap given during the stall was done later");
+    });
+}

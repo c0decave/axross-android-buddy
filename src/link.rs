@@ -39,6 +39,12 @@ pub struct ViewFrame {
     pub size: [u32; 2],
 }
 
+/// Input that waited this long here for its turn (behind a slow call) is
+/// dropped (chaos BUG-15); on the way, the companion refuses it past
+/// `session::INPUT_EXPIRY`. (A second: an `adb shell input` of the slow
+/// mirror takes about half of one.)
+pub const INPUT_QUEUE_EXPIRY: Duration = Duration::from_secs(1);
+
 /// Read silence on the screen session after which the picture counts as
 /// stale: the heartbeat's ping went and was not answered at once.
 pub const STALE_AFTER: Duration =
@@ -106,6 +112,22 @@ pub enum Cmd2 {
     AdbControl(bool),
 }
 
+impl Cmd2 {
+    /// What it is called when it steers the phone (input), else None.
+    pub fn input_name(&self) -> Option<&'static str> {
+        Some(match self {
+            Cmd2::Tap(..) => "Tap",
+            Cmd2::LongPress(..) => "Long press",
+            Cmd2::Swipe(..) => "Swipe",
+            Cmd2::Key(_) => "Key",
+            Cmd2::Global(a) => a,
+            Cmd2::Text(_) => "Typing",
+            Cmd2::Paste(_) => "Paste",
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkOptions {
     pub use_companion: bool,
@@ -133,14 +155,16 @@ impl Default for LinkOptions {
 pub struct LinkHandle {
     /// Its events carry this ([`crate::jobs::worker_id`]).
     pub id: u64,
-    pub cmds: Sender<Cmd2>,
+    /// Each command with when it was given (input that waited too long is
+    /// dropped, never done late: chaos BUG-15).
+    pub cmds: Sender<(Instant, Cmd2)>,
     pub frames: Receiver<ViewFrame>,
     pub cancel: Cancel,
 }
 
 impl LinkHandle {
     pub fn send(&self, c: Cmd2) -> bool {
-        self.cmds.try_send(c).is_ok()
+        self.cmds.try_send((Instant::now(), c)).is_ok()
     }
 
     pub fn stop(&self) {
@@ -252,7 +276,7 @@ struct Supervisor {
     dev: Device,
     opts: LinkOptions,
     cancel: Cancel,
-    cmds: Receiver<Cmd2>,
+    cmds: Receiver<(Instant, Cmd2)>,
     slot: Slot,
     control: Option<Session>,
     info: LinkInfo,
@@ -577,11 +601,11 @@ impl Supervisor {
     }
 
     fn take_cmds(&mut self, wait: Duration) {
-        if let Ok(c) = self.cmds.recv_timeout(wait) {
-            self.cmd(c);
+        if let Ok((at, c)) = self.cmds.recv_timeout(wait) {
+            self.cmd_at(at, c);
             // the rest that is waiting, without waiting again
-            while let Ok(c) = self.cmds.try_recv() {
-                self.cmd(c);
+            while let Ok((at, c)) = self.cmds.try_recv() {
+                self.cmd_at(at, c);
             }
         }
         self.check_phone_rec();
@@ -631,6 +655,30 @@ impl Supervisor {
         } else {
             "remote control needs the companion's accessibility service on the phone".into()
         }
+    }
+
+    /// Input that waited longer than [`INPUT_QUEUE_EXPIRY`] (behind a slow call)
+    /// or comes while the picture is stale is dropped and said - never
+    /// done later on whatever the screen shows by then (chaos BUG-15).
+    fn cmd_at(&mut self, at: Instant, c: Cmd2) {
+        if let Some(what) = c.input_name() {
+            let waited = at.elapsed();
+            let why = if self.stale {
+                Some("input paused: the phone does not answer - not done".to_owned())
+            } else if waited > INPUT_QUEUE_EXPIRY {
+                Some(format!(
+                    "dropped: it waited {} ms for the phone - input is never done late",
+                    waited.as_millis()
+                ))
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                self.emit(LinkEvent::Done(what.into(), Err(why)));
+                return;
+            }
+        }
+        self.cmd(c);
     }
 
     fn cmd(&mut self, c: Cmd2) {

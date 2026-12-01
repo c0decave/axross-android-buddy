@@ -27,6 +27,12 @@ pub const MAX_EVENT_JSON: usize = 1024 * 1024;
 pub const EVENT_BYTES: usize = 8 * 1024 * 1024;
 /// MEDIA frames kept; a new one pushes the oldest out.
 pub const MEDIA_QUEUE: usize = 4;
+/// Input (`input.*`) carries `not_after_ms`, counted from hello on the
+/// companion's clock: arriving later than this after it was sent, it is
+/// refused ("expired") instead of done late (chaos BUG-15). A companion
+/// says it checks it with the capability [`INPUT_EXPIRY_CAPABILITY`].
+pub const INPUT_EXPIRY: Duration = Duration::from_millis(500);
+pub const INPUT_EXPIRY_CAPABILITY: &str = "input.expiry";
 /// Liveness (chaos BUG-06): after this much read silence a `ping` goes...
 pub const PING_AFTER: Duration = Duration::from_secs(5);
 /// ... and must be answered within this ...
@@ -61,6 +67,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Adb(e) => write!(f, "{e}"),
+            Error::Remote { code, .. } if code == "expired" => f.write_str(
+                "it reached the phone too late and was not done (input is never done late)",
+            ),
             Error::Remote { code, .. } => write!(f, "the companion answered {code}"),
             Error::Impostor => f.write_str(
                 "something else answers on the companion's socket (it cannot prove the token): nothing was sent",
@@ -267,6 +276,9 @@ struct Wire {
     origin: Instant,
     /// The last `ping` answer (the companion may put its state there).
     last_ping: Mutex<Option<Value>>,
+    /// Just before hello went, and whether input carries its expiry.
+    hello_at: Instant,
+    input_expiry: bool,
 }
 
 impl Wire {
@@ -300,9 +312,16 @@ impl Wire {
         }
     }
 
-    fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+    fn call(&self, method: &str, mut params: Value, timeout: Duration) -> Result<Value, Error> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(Error::NotWritten(self.reason()));
+        }
+        if self.input_expiry
+            && method.starts_with("input.")
+            && let Some(o) = params.as_object_mut()
+        {
+            let not_after = (self.hello_at.elapsed() + INPUT_EXPIRY).as_millis() as u64;
+            o.insert("not_after_ms".into(), json!(not_after));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let bytes = frame::json(&json!({"id": id, "method": method, "params": params}))
@@ -433,6 +452,7 @@ impl Session {
         let ctl = Ctl::timeout(HANDSHAKE);
         let mut conn = adb.local_abstract(t, SOCKET, &ctl)?;
         let client_nonce = nonce();
+        let hello_at = Instant::now();
         send(
             &mut conn,
             &json!({"id": 1, "method": "hello", "params": {
@@ -474,20 +494,11 @@ impl Session {
         if v.get("ok") != Some(&Value::Bool(true)) {
             return Err(remote_error(&v));
         }
-        Session::run(conn, hello)
+        Session::run(conn, hello, hello_at)
     }
 
-    fn run(conn: Conn, hello: Hello) -> Result<Session, Error> {
-        Session::run_with(conn, hello, PING_AFTER, PING_TIMEOUT, PING_MISSES)
-    }
-
-    fn run_with(
-        conn: Conn,
-        hello: Hello,
-        ping_after: Duration,
-        ping_timeout: Duration,
-        ping_misses: u32,
-    ) -> Result<Session, Error> {
+    fn run(conn: Conn, hello: Hello, hello_at: Instant) -> Result<Session, Error> {
+        let (ping_after, ping_timeout, ping_misses) = (PING_AFTER, PING_TIMEOUT, PING_MISSES);
         let cancel = Cancel::new();
         let mut reader = conn.try_clone(Ctl::until_cancelled().with_cancel(&cancel))?;
         let wire = Arc::new(Wire {
@@ -500,6 +511,8 @@ impl Session {
             last_rx: AtomicU64::new(0),
             origin: Instant::now(),
             last_ping: Mutex::new(None),
+            hello_at,
+            input_expiry: hello.has(INPUT_EXPIRY_CAPABILITY),
         });
         let (ev_tx, ev_rx) = bounded(EVENT_QUEUE);
         let (media_tx, media_rx) = bounded(MEDIA_QUEUE);

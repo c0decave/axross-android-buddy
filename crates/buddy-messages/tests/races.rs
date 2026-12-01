@@ -21,6 +21,7 @@ use buddy_messages::{
 const DEV: Trust = Trust {
     allow_unpinned: true,
     allow_debug: false,
+    accept: None,
 };
 
 fn connect(addr: std::net::SocketAddr, serial: &str, id: u64) -> Session {

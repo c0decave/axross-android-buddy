@@ -176,6 +176,8 @@ pub struct App {
     pub adb: Adb,
     hub_cancel: Cancel,
     pub server_down: Option<String>,
+    /// A thread that could not be started (said until dismissed).
+    pub spawn_error: Option<String>,
     pub devices: Vec<DeviceEntry>,
     pub have_list: bool,
     gens: HashMap<DeviceKey, (u64, DeviceState)>,
@@ -231,6 +233,7 @@ impl App {
             adb,
             hub_cancel,
             server_down: None,
+            spawn_error: None,
             devices: Vec::new(),
             have_list: false,
             gens: HashMap::new(),
@@ -259,6 +262,19 @@ impl App {
         if !self.marked {
             buddy_adb::guard::mark_gui_thread();
             self.marked = true;
+        }
+        // (the workers scale pictures to what this GPU takes)
+        crate::texture::set_max_side(ctx.input(|i| i.max_texture_side));
+        // work that could not start: said, and nothing waits for it
+        let failed = self.jobs.spawn_errors();
+        if !failed.is_empty() {
+            for s in self.sessions.values_mut() {
+                if s.opening {
+                    s.opening = false;
+                    s.open_error = Some("could not start: the system has no thread left".into());
+                }
+            }
+            self.spawn_error = Some(failed.join("; "));
         }
         let start = Instant::now();
         while start.elapsed() < EVENT_BUDGET {
@@ -427,8 +443,13 @@ impl App {
                     s.network.loaded(result);
                 }
             }
-            Event::Messages { key, ev } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
+            Event::Messages { key, worker, ev } => {
+                // (a result is said whoever sent it; a state only from the
+                // worker that runs now)
+                let result = matches!(ev, crate::messages::MsgEvent::Done(..));
+                if let Some(s) = self.sessions.get_mut(&key)
+                    && (result || s.messages.handle.as_ref().is_some_and(|h| h.id == worker))
+                {
                     s.messages.event(ev);
                 }
             }
@@ -441,8 +462,14 @@ impl App {
                     s.apps.details_loaded(package, result);
                 }
             }
-            Event::Link { key, ev } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
+            Event::Link { key, link, ev } => {
+                let result = matches!(
+                    ev,
+                    crate::link::LinkEvent::Done(..) | crate::link::LinkEvent::Recording(None)
+                );
+                if let Some(s) = self.sessions.get_mut(&key)
+                    && (result || s.screen.link.as_ref().is_some_and(|l| l.id == link))
+                {
                     s.screen.event(ev);
                 }
             }
@@ -579,6 +606,17 @@ impl App {
     /// The window's content.
     pub fn ui(&mut self, ui: &mut Ui) {
         egui::Panel::top("top").show(ui, |ui| {
+            if let Some(e) = self.spawn_error.clone() {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        Color32::from_rgb(0xd0, 0x50, 0x40),
+                        format!("Work could not start ({e}): the system may be out of threads or memory."),
+                    );
+                    if ui.small_button("OK").clicked() {
+                        self.spawn_error = None;
+                    }
+                });
+            }
             ui.horizontal(|ui| {
                 ui.heading("axross-android-buddy");
                 ui.separator();
@@ -675,14 +713,13 @@ impl App {
             .and_then(|k| self.sessions.get_mut(k))
         {
             let st = &mut self.settings;
-            // (the trust switch is in two tabs: whichever changed wins)
-            if s.screen.allow_unpinned != st.allow_unpinned {
-                st.allow_unpinned = s.screen.allow_unpinned;
-            } else if s.messages.allow_unpinned != st.allow_unpinned {
-                st.allow_unpinned = s.messages.allow_unpinned;
+            // (a development build accepted in one tab is accepted for this
+            // phone in the other: per phone, per run, never saved)
+            if s.screen.accept.is_some() && s.messages.accept.is_none() {
+                s.messages.accept = s.screen.accept;
+            } else if s.messages.accept.is_some() && s.screen.accept.is_none() {
+                s.screen.accept = s.messages.accept;
             }
-            s.screen.allow_unpinned = st.allow_unpinned;
-            s.messages.allow_unpinned = st.allow_unpinned;
             st.use_companion = s.screen.use_companion;
             st.privacy = s.messages.privacy;
             st.preview = s.files.preview_on;
@@ -1015,8 +1052,6 @@ pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
 
 /// The settings into a new phone's panes.
 fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
-    s.screen.allow_unpinned |= st.allow_unpinned;
-    s.messages.allow_unpinned |= st.allow_unpinned;
     s.screen.use_companion = st.use_companion;
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;

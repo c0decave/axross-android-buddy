@@ -10,6 +10,7 @@ pub mod logfilter;
 pub mod messages;
 pub mod ops;
 pub mod settings;
+pub mod texture;
 pub mod ui;
 
 pub use ui::{App, Window};

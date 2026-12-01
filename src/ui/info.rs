@@ -70,7 +70,9 @@ impl InfoPane {
             self.load(jobs, key, dev);
         }
         // a decoded screenshot becomes a texture here (the upload only)
-        if let (Some(img), Some(png)) = (self.shot_pending.take(), self.shot_png.take()) {
+        if let (Some(img), Some(png)) = (self.shot_pending.take(), self.shot_png.take())
+            && crate::texture::fits(ui.ctx(), &img)
+        {
             let tex = ui
                 .ctx()
                 .load_texture("screenshot", img, egui::TextureOptions::LINEAR);

@@ -1,8 +1,16 @@
-"""The freeze rule, checked (SPEC section 9): the GUI modules (src/ui/)
-draw, read state and start work through src/ops.rs - they never touch a
-socket, a file, a process or a blocking wait themselves.
+"""The freeze rule, checked (SPEC section 9): code the GUI thread runs
+draws, reads state and starts work on workers - it never touches a
+socket, a file, a process or a blocking wait itself.
 
     python3 scripts/check_gui_thread.py
+
+Every module of src/ is scanned (buddy review 1, L10). Code that runs on a
+worker is left out:
+
+- the body of a closure handed to `.spawn(` (jobs.spawn, thread::Builder);
+- the body of a function whose line before `fn` is a comment
+  `// gui-worker: <why>` - a reviewer's note that only workers call it;
+- `#[cfg(test)]` items (the tests).
 
 Exits 1 and names file, line and the call for every hit. A line may carry
 `// gui-ok: <why>` when a reviewer decided the call cannot block (it is
@@ -14,7 +22,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-GUI = ROOT / "src" / "ui"
+SRC = ROOT / "src"
 
 # what may block, or scale with the machine, on the GUI thread
 FORBIDDEN = [
@@ -45,12 +53,59 @@ ALLOWED = [
 ]
 
 
+STRING = re.compile(r'"(?:\\.|[^"\\])*"')
+CHAR = re.compile(r"'(?:\\.|[^'\\])'")
+
+
+def braces(code: str) -> int:
+    """Opening minus closing braces of a line, its strings and chars left out."""
+    code = STRING.sub('""', code)
+    code = CHAR.sub("''", code)
+    code = code.split("//", 1)[0]
+    return code.count("{") - code.count("}")
+
+
+def worker_lines(lines: list[str]) -> set[int]:
+    """Line numbers (1-based) inside worker regions."""
+    inside: set[int] = set()
+    depth = 0
+    regions: list[int] = []  # the depth each open region started at
+    pending = False  # a region starts at the next opening brace
+    for n, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if regions:
+            inside.add(n)
+        if stripped.startswith("// gui-worker:") or stripped == "#[cfg(test)]":
+            # (a noted worker function, or the tests)
+            pending = True
+            continue
+        if ".spawn(" in line and not stripped.startswith("//"):
+            pending = True
+        before = depth
+        delta = braces(line)
+        depth += delta
+        if pending and depth > before:
+            regions.append(before)
+            pending = False
+            inside.add(n)
+        elif pending and stripped.endswith(";"):
+            # (a spawn of a named function, no closure body here)
+            pending = False
+        while regions and depth <= regions[-1]:
+            regions.pop()
+    return inside
+
+
 def check(path: Path) -> list[str]:
     hits = []
-    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    workers = worker_lines(lines)
+    for n, line in enumerate(lines, 1):
+        if n in workers:
+            continue
         code = line.split("//", 1)[0] if "gui-ok:" not in line else line
         stripped = code.strip()
-        if stripped.startswith("//") or stripped.startswith("///"):
+        if stripped.startswith("//") or stripped.startswith("///") or stripped.startswith("use "):
             continue
         scrubbed = code
         for a in ALLOWED:
@@ -65,10 +120,55 @@ def check(path: Path) -> list[str]:
     return hits
 
 
+def self_test() -> int:
+    """The checker on known text (buddy review 1, L10): a call outside
+    src/ui/ is caught; one in a spawned closure or a noted function is not."""
+    import tempfile
+
+    text = """
+pub fn on_the_gui(jobs: &Jobs) {
+    let x = format!("{}", 1);
+    let _ = std::fs::read("a");
+    jobs.spawn("w", move |jobs| {
+        let _ = std::fs::read("b");
+        if true { let _ = rx.recv(); }
+    });
+    let _ = rx.recv_timeout(d);
+}
+
+// gui-worker: tests
+fn worker() {
+    let _ = std::fs::read("c");
+}
+
+fn after() {
+    std::thread::sleep(d);
+}
+"""
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "ops.rs"
+        p.write_text(text, encoding="utf-8")
+        global ROOT
+        old, ROOT = ROOT, Path(d)
+        try:
+            hits = check(p)
+        finally:
+            ROOT = old
+    lines = sorted({int(h.split(":")[1]) for h in hits})
+    want = [4, 9, 18]
+    if lines != want:
+        print(f"self-test: hits on lines {lines}, want {want}", file=sys.stderr)
+        return 1
+    print("self-test: ok")
+    return 0
+
+
 def main() -> int:
-    files = sorted(GUI.rglob("*.rs"))
+    if "--self-test" in sys.argv:
+        return self_test()
+    files = sorted(SRC.rglob("*.rs"))
     if not files:
-        print("no GUI modules found in src/ui", file=sys.stderr)
+        print("no modules found in src", file=sys.stderr)
         return 1
     hits = [h for f in files for h in check(f)]
     for h in hits:

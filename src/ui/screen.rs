@@ -39,7 +39,12 @@ pub struct ScreenPane {
     pub detail: String,
     pub info: Option<LinkInfo>,
     pub use_companion: bool,
+    /// The tests' fakes only (BUDDY_COMPANION_UNPINNED): any build.
     pub allow_unpinned: bool,
+    /// A development build the user accepted for this phone (this run).
+    pub accept: Option<[u8; 32]>,
+    /// The installed companion's SHA-256 when it is not a release.
+    pub untrusted: Option<String>,
     press: Option<Press>,
     /// The wheel's movement not sent yet.
     scroll_acc: f32,
@@ -65,6 +70,8 @@ impl Default for ScreenPane {
             info: None,
             use_companion: true,
             allow_unpinned: std::env::var_os("BUDDY_COMPANION_UNPINNED").is_some(),
+            accept: None,
+            untrusted: None,
             press: None,
             scroll_acc: 0.0,
             view_rect: None,
@@ -97,6 +104,7 @@ impl ScreenPane {
         }
         opts.use_companion = self.use_companion;
         opts.trust.allow_unpinned |= self.allow_unpinned;
+        opts.trust.accept = self.accept;
         self.state = LinkState::Starting;
         self.link = Some(link::start(jobs, key.clone(), dev.clone(), opts));
     }
@@ -123,6 +131,7 @@ impl ScreenPane {
             }
             LinkEvent::Recording(r) => self.recording = r,
             LinkEvent::PhoneRecording(on) => self.phone_recording = on,
+            LinkEvent::Untrusted(d) => self.untrusted = Some(d),
         }
     }
 
@@ -145,6 +154,10 @@ impl ScreenPane {
             return;
         }
         let image = Arc::try_unwrap(f.image).unwrap_or_else(|a| (*a).clone());
+        if !crate::texture::fits(ctx, &image) {
+            // (a picture the GPU can't take: skipped, never a panic)
+            return;
+        }
         match &mut self.texture {
             Some(t) => t.set(image, egui::TextureOptions::LINEAR),
             None => {
@@ -174,7 +187,7 @@ impl ScreenPane {
                 ui.label(RichText::new(t).weak());
             }
         }
-        self.hints(ui);
+        self.hints(ui, jobs, key, dev);
         self.view(ui);
     }
 
@@ -186,16 +199,16 @@ impl ScreenPane {
                 }
                 ui.checkbox(&mut self.use_companion, "through the companion")
                     .on_hover_text("Off: screenshots over ADB only (slow, no companion needed)");
-                ui.checkbox(&mut self.allow_unpinned, "accept a development build")
-                    .on_hover_text(
-                        "The companion's APK is checked against the released builds. A development build \
-                         (not a release) is used only with this on.",
-                    );
             } else if ui.button("⏹ Stop").clicked() {
                 self.stop();
             }
             ui.separator();
-            for (label, action) in [("◀ Back", "back"), ("⌂ Home", "home"), ("▣ Apps", "recents"), ("☰ Notifications", "notifications")] {
+            for (label, action) in [
+                ("◀ Back", "back"),
+                ("⌂ Home", "home"),
+                ("▣ Apps", "recents"),
+                ("☰ Notifications", "notifications"),
+            ] {
                 if ui.small_button(label).clicked() {
                     self.send(Cmd2::Global(action));
                 }
@@ -212,7 +225,15 @@ impl ScreenPane {
                 .clicked()
             {
                 if let Some(j) = &self.last_jpeg {
-                    ops::save_new_for(jobs, key.clone(), Pane::Screen, pc.to_path_buf(), format!("screen-{}", key.serial), "jpg", j.as_ref().clone());
+                    ops::save_new_for(
+                        jobs,
+                        key.clone(),
+                        Pane::Screen,
+                        pc.to_path_buf(),
+                        format!("screen-{}", key.serial),
+                        "jpg",
+                        j.as_ref().clone(),
+                    );
                 } else {
                     ops::screenshot_to(jobs, key.clone(), dev.clone(), pc.to_path_buf());
                 }
@@ -224,12 +245,18 @@ impl ScreenPane {
                         .on_hover_text(format!("An MJPEG AVI into {}", pc.display()))
                         .clicked()
                     {
-                        self.send(Cmd2::StartRecording(pc.to_path_buf(), format!("screen-{}", key.serial)));
+                        self.send(Cmd2::StartRecording(
+                            pc.to_path_buf(),
+                            format!("screen-{}", key.serial),
+                        ));
                     }
                 }
                 Some(path) => {
                     if ui
-                        .button(RichText::new("⏹ Stop recording").color(Color32::from_rgb(0xe0, 0x50, 0x40)))
+                        .button(
+                            RichText::new("⏹ Stop recording")
+                                .color(Color32::from_rgb(0xe0, 0x50, 0x40)),
+                        )
                         .on_hover_text(path)
                         .clicked()
                     {
@@ -237,13 +264,22 @@ impl ScreenPane {
                     }
                 }
             }
-            let label = if self.phone_recording { "⏹ Stop phone recording" } else { "Record on the phone" };
+            let label = if self.phone_recording {
+                "⏹ Stop phone recording"
+            } else {
+                "Record on the phone"
+            };
             if ui
                 .add_enabled(self.link.is_some(), egui::Button::new(label))
-                .on_hover_text("screenrecord on the phone (at most 3 minutes, H.264 MP4), then copied here")
+                .on_hover_text(
+                    "screenrecord on the phone (at most 3 minutes, H.264 MP4), then copied here",
+                )
                 .clicked()
             {
-                self.send(Cmd2::PhoneRecording(!self.phone_recording, pc.to_path_buf()));
+                self.send(Cmd2::PhoneRecording(
+                    !self.phone_recording,
+                    pc.to_path_buf(),
+                ));
             }
         });
         ui.horizontal(|ui| {
@@ -273,13 +309,19 @@ impl ScreenPane {
         });
     }
 
-    fn hints(&mut self, ui: &mut Ui) {
+    fn restart(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        self.stop();
+        self.start(jobs, key, dev);
+    }
+
+    fn hints(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         let state = match self.state {
             LinkState::Starting => "connecting…",
             LinkState::WaitingConsent => "allow the screen capture on the phone…",
             LinkState::Streaming => "live",
             LinkState::Mirroring => "screenshots over ADB (slow)",
             LinkState::Reconnecting => "connecting again…",
+            LinkState::Declined => "not allowed on the phone",
             LinkState::Stopped => "stopped",
             LinkState::Failed => "failed",
         };
@@ -289,6 +331,47 @@ impl ScreenPane {
                 ui.label(RichText::new(&self.detail).weak());
             }
         });
+        if self.state == LinkState::Declined {
+            // (review 1, M2: no silent fallback - the user chooses)
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Try again").clicked() {
+                    self.restart(jobs, key, dev);
+                }
+                if ui
+                    .button("Mirror with ADB screenshots")
+                    .on_hover_text(
+                        "Screenshots over ADB instead (slow), and taps with `adb shell input`: \
+                         the companion's switches do not apply to ADB.",
+                    )
+                    .clicked()
+                {
+                    self.use_companion = false;
+                    self.restart(jobs, key, dev);
+                }
+            });
+        }
+        if let Some(d) = self.untrusted.clone()
+            && self.accept != buddy_companion::setup::digest_bytes(&d)
+        {
+            // (review 1, M3: one build, one phone, this run - never saved)
+            ui.label(
+                RichText::new(format!(
+                    "The companion on this phone is not a released build. SHA-256: {d}. \
+                     Accept it only if you built it yourself or know who did: whoever made it \
+                     sees this phone's screen, what you type, the clipboard and the messages it \
+                     handles."
+                ))
+                .color(Color32::from_rgb(0xd0, 0x90, 0x30)),
+            );
+            if ui
+                .button("Accept this build for this phone until the program ends")
+                .clicked()
+            {
+                self.accept = buddy_companion::setup::digest_bytes(&d);
+                self.use_companion = true;
+                self.restart(jobs, key, dev);
+            }
+        }
         if let Some(i) = &self.info
             && i.companion
         {
@@ -302,7 +385,7 @@ impl ScreenPane {
             if !missing.is_empty() {
                 ui.label(
                     RichText::new(format!(
-                        "Off in the companion app on the phone: {} (taps and typing go through ADB meanwhile).",
+                        "Off in the companion app on the phone: {} (what needs it is refused; keys still go through ADB).",
                         missing.join(", ")
                     ))
                     .weak(),
@@ -358,6 +441,7 @@ impl ScreenPane {
                     LinkState::Reconnecting => "connecting again…",
                     LinkState::WaitingConsent => "waiting for the phone…",
                     LinkState::Stopped => "stopped",
+                    LinkState::Declined => "not allowed on the phone",
                     _ => "…",
                 },
                 egui::FontId::proportional(13.0),

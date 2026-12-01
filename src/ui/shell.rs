@@ -12,6 +12,14 @@ use crate::ops;
 
 /// Lines kept.
 pub const MAX_LINES: usize = 20_000;
+/// The most of one line kept (the rest is said, not kept).
+pub const MAX_LINE: usize = 1 << 20;
+/// The most of all lines kept together.
+pub const MAX_BYTES: usize = 64 << 20;
+/// The most of one line shown (a longer one is cut on screen and can be
+/// copied whole): laying out a 786 KB line took a 165 ms frame (buddy
+/// review 1, M14).
+pub const SHOW_CHARS: usize = 2000;
 
 #[derive(Default)]
 pub struct ShellPane {
@@ -22,8 +30,42 @@ pub struct ShellPane {
     pub lines: VecDeque<(String, bool, bool)>,
     /// The last line is still being written to.
     open_line: bool,
+    /// Bytes in `lines`.
+    bytes: usize,
     run: u64,
     running: Option<Cancel>,
+}
+
+/// `part` onto `line`, the line kept to [`MAX_LINE`] bytes (at a char
+/// boundary; a mark says the rest was left).
+fn push_capped(line: &mut String, part: &str) {
+    const MARK: &str = " […]";
+    if line.ends_with(MARK) && line.len() >= MAX_LINE {
+        return;
+    }
+    let room = MAX_LINE.saturating_sub(line.len());
+    if part.len() <= room {
+        line.push_str(part);
+        return;
+    }
+    let mut cut = room.saturating_sub(MARK.len());
+    while cut > 0 && !part.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    line.push_str(&part[..cut]);
+    line.push_str(MARK);
+}
+
+/// What of a line is shown: at most [`SHOW_CHARS`] characters; true when
+/// it was cut.
+pub fn shown(t: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    match t.char_indices().nth(SHOW_CHARS) {
+        None => (std::borrow::Cow::Borrowed(t), false),
+        Some((at, _)) => (
+            std::borrow::Cow::Owned(format!("{}… ({} more bytes)", &t[..at], t.len() - at)),
+            true,
+        ),
+    }
 }
 
 impl ShellPane {
@@ -45,16 +87,21 @@ impl ShellPane {
                 && matches!(self.lines.back(), Some(l) if l.1 == stderr && !l.2);
             if go_on {
                 let l = self.lines.back_mut().unwrap();
-                if l.0.len() < 8000 {
-                    l.0.push_str(part);
-                }
+                let before = l.0.len();
+                push_capped(&mut l.0, part);
+                self.bytes += l.0.len() - before;
             } else if !(is_last && part.is_empty()) {
-                self.lines.push_back(((*part).to_owned(), stderr, false));
+                let mut t = String::new();
+                push_capped(&mut t, part);
+                self.bytes += t.len();
+                self.lines.push_back((t, stderr, false));
             }
         }
         self.open_line = parts.last().is_some_and(|p| !p.is_empty());
-        while self.lines.len() > MAX_LINES {
-            self.lines.pop_front();
+        while self.lines.len() > MAX_LINES || (self.bytes > MAX_BYTES && self.lines.len() > 1) {
+            if let Some(l) = self.lines.pop_front() {
+                self.bytes -= l.0.len();
+            }
         }
     }
 
@@ -70,6 +117,7 @@ impl ShellPane {
             Ok(s) => format!("(exit status {s})"),
             Err(e) => format!("({e})"),
         };
+        self.bytes += text.len();
         self.lines.push_back((text, true, false));
     }
 
@@ -89,6 +137,7 @@ impl ShellPane {
         self.hist_pos = None;
         self.input.clear();
         self.run += 1;
+        self.bytes += cmd.len() + 2;
         self.lines.push_back((format!("$ {cmd}"), false, true));
         self.open_line = false;
         let cancel = Cancel::new();
@@ -107,13 +156,23 @@ impl ShellPane {
             .show_rows(ui, row_h, self.lines.len(), |ui, range| {
                 for i in range {
                     let (t, err, cmd) = &self.lines[i];
-                    let mut rt = RichText::new(t).monospace();
+                    let (shown, cut) = shown(t);
+                    let mut rt = RichText::new(shown).monospace();
                     if *err {
                         rt = rt.color(Color32::from_rgb(0xe0, 0x70, 0x50));
                     } else if *cmd {
                         rt = rt.strong();
                     }
-                    ui.add(egui::Label::new(rt).extend());
+                    let r = ui.add(egui::Label::new(rt).extend());
+                    if cut {
+                        r.on_hover_text("A long line, cut here: right-click to copy it whole")
+                            .context_menu(|ui| {
+                                if ui.button("Copy the whole line").clicked() {
+                                    ui.ctx().copy_text(t.clone());
+                                    ui.close();
+                                }
+                            });
+                    }
                 }
             });
         ui.horizontal(|ui| {

@@ -4,9 +4,12 @@
 //! screen-capture consent, starts a JPEG stream on a session of its own,
 //! decodes pictures on a thread of its own, and routes input: taps,
 //! swipes and text through the companion when its "control" switch and
-//! accessibility service are on, else through `adb shell input`; keys
-//! always through ADB. Without the companion it mirrors slowly with
-//! `screencap`. The GUI gets the newest picture only, through a slot of
+//! accessibility service are on; keys always through ADB. Without the
+//! companion (not installed, not trusted, too old) it mirrors slowly with
+//! `screencap` and taps with `adb shell input`. When the phone's user said
+//! no - a switch off, the capture not allowed - it stops and says so
+//! (buddy review 1, M2): mirroring over ADB then is the user's explicit
+//! choice ("Mirror with ADB screenshots"), never a silent fallback. The GUI gets the newest picture only, through a slot of
 //! one (SPEC section 9): a slow window shows fewer pictures, never older.
 
 use std::fs::File;
@@ -43,6 +46,9 @@ pub enum LinkState {
     Streaming,
     Mirroring,
     Reconnecting,
+    /// The phone's user said no (a switch off, the capture not allowed):
+    /// nothing is shown or sent until the user asks again or chooses ADB.
+    Declined,
     Stopped,
     Failed,
 }
@@ -65,6 +71,9 @@ pub enum LinkEvent {
     Done(String, Result<String, String>),
     Recording(Option<String>),
     PhoneRecording(bool),
+    /// The installed companion is not a release: its SHA-256 (the user may
+    /// accept it for this phone and run).
+    Untrusted(String),
 }
 
 /// Points are fractions (0..1) of the picture; the worker maps them to
@@ -111,6 +120,8 @@ impl Default for LinkOptions {
 
 /// The GUI's side of a link.
 pub struct LinkHandle {
+    /// Its events carry this ([`crate::jobs::worker_id`]).
+    pub id: u64,
     pub cmds: Sender<Cmd2>,
     pub frames: Receiver<ViewFrame>,
     pub cancel: Cancel,
@@ -144,6 +155,7 @@ struct Slot {
     last_size: Arc<Mutex<Option<(u32, u32)>>>,
 }
 
+// gui-worker: the decoder and the link worker put pictures; the window only reads the channel
 impl Slot {
     fn put(&self, image: egui::ColorImage, jpeg: Option<Arc<Vec<u8>>>) {
         let size = [image.size[0] as u32, image.size[1] as u32];
@@ -184,8 +196,10 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
         last_size: Arc::new(Mutex::new(None)),
     };
     let c2 = cancel.clone();
+    let id = crate::jobs::worker_id();
     jobs.spawn("link", move |jobs| {
         let mut sup = Supervisor {
+            id,
             jobs: jobs.clone(),
             key,
             dev,
@@ -197,11 +211,13 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             info: LinkInfo::default(),
             display: None,
             phone_rec: None,
+            adb_input: false,
         };
         sup.run();
         sup.emit(LinkEvent::State(LinkState::Stopped, String::new()));
     });
     LinkHandle {
+        id,
         cmds: cmd_tx,
         frames: frx,
         cancel,
@@ -216,6 +232,7 @@ struct PhoneRec {
 }
 
 struct Supervisor {
+    id: u64,
     jobs: Jobs,
     key: DeviceKey,
     dev: Device,
@@ -228,6 +245,10 @@ struct Supervisor {
     /// The display's size in pixels, in the orientation it was read.
     display: Option<(u32, u32)>,
     phone_rec: Option<PhoneRec>,
+    /// Taps and typing may go through `adb shell input`: only without the
+    /// companion (absent, untrusted, too old, or ADB chosen by the user),
+    /// never because the phone's user switched control off.
+    adb_input: bool,
 }
 
 enum Outcome {
@@ -235,15 +256,19 @@ enum Outcome {
     Again(String),
     /// The companion cannot be used: mirror.
     Mirror(String),
+    /// The phone's user said no: stop, and say so.
+    Declined(String),
     /// Nothing more (an impostor; cancelled).
     End(Option<String>),
 }
 
+// gui-worker: the link's own thread (start() spawns it)
 impl Supervisor {
     fn emit(&self, ev: LinkEvent) {
         self.jobs.send(
             Event::Link {
                 key: self.key.clone(),
+                link: self.id,
                 ev,
             },
             Some(&self.cancel),
@@ -278,6 +303,13 @@ impl Supervisor {
                         return;
                     }
                 }
+                Outcome::Declined(why) => {
+                    // (the control session stays: taps go through it when
+                    // its own switch is on, never through ADB)
+                    self.state(LinkState::Declined, why);
+                    self.idle();
+                    return;
+                }
                 Outcome::Again(why) => {
                     self.state(LinkState::Reconnecting, why);
                     if !self.wait(backoff) {
@@ -311,9 +343,14 @@ impl Supervisor {
 
     fn companion(&mut self) -> Outcome {
         self.state(LinkState::Starting, "connecting to the companion");
+        self.adb_input = false;
         let inst = match setup::find(&self.dev, self.opts.trust) {
             Ok(i) => i,
-            Err(e @ (SetupError::NotInstalled | SetupError::NotTrusted { .. })) => {
+            Err(SetupError::NotTrusted { sha256 }) => {
+                self.emit(LinkEvent::Untrusted(sha256));
+                return Outcome::Mirror("the companion on the phone is not a known release".into());
+            }
+            Err(e @ SetupError::NotInstalled) => {
                 return Outcome::Mirror(e.to_string());
             }
             Err(e) => return Outcome::Again(e.to_string()),
@@ -354,8 +391,8 @@ impl Supervisor {
             );
         }
         if !h.optins.screen {
-            return Outcome::Mirror(
-                "screen sharing is off in the companion app (turn it on on the phone)".into(),
+            return Outcome::Declined(
+                "screen sharing is off in the companion app on the phone".into(),
             );
         }
         let screen = match setup::connect(
@@ -383,7 +420,7 @@ impl Supervisor {
             }
             match self.wait_consent() {
                 Some(Ok(())) => {}
-                Some(Err(why)) => return Outcome::Mirror(why),
+                Some(Err(why)) => return Outcome::Declined(why),
                 None => return Outcome::End(None),
             }
         }
@@ -458,11 +495,9 @@ impl Supervisor {
                     if m.kind != buddy_companion::MediaType::Jpeg {
                         continue;
                     }
-                    if let Ok(pic) = dec.decode_frame(&m.data) {
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [pic.width as usize, pic.height as usize],
-                            &pic.pixels,
-                        );
+                    if let Ok(pic) = dec.decode_frame(&m.data)
+                        && let Ok(img) = crate::texture::color_image(pic)
+                    {
                         slot.put(img, Some(Arc::new(m.data)));
                     }
                 }
@@ -472,6 +507,7 @@ impl Supervisor {
 
     /// The slow mirror: screenshots over ADB.
     fn mirror(&mut self, why: &str) -> Outcome {
+        self.adb_input = true;
         self.state(LinkState::Mirroring, why.to_owned());
         if self.display.is_none() {
             self.display = wm_size(&self.dev);
@@ -481,11 +517,9 @@ impl Supervisor {
                 Ok(png) => {
                     if let Ok(pic) = buddy_media::decode_image(&png, image_png()) {
                         self.display = Some((pic.width, pic.height));
-                        let img = egui::ColorImage::from_rgba_unmultiplied(
-                            [pic.width as usize, pic.height as usize],
-                            &pic.pixels,
-                        );
-                        self.slot.put(img, None);
+                        if let Ok(img) = crate::texture::color_image(pic) {
+                            self.slot.put(img, None);
+                        }
                     }
                 }
                 Err(e) => {
@@ -534,6 +568,15 @@ impl Supervisor {
             && self.info.accessibility
     }
 
+    /// Why a tap can't go: the companion is there, its control is not.
+    fn no_control(&self) -> String {
+        if !self.info.control {
+            "remote control is off in the companion app on the phone".into()
+        } else {
+            "remote control needs the companion's accessibility service on the phone".into()
+        }
+    }
+
     fn cmd(&mut self, c: Cmd2) {
         let (what, r): (String, Result<String, String>) = match c {
             Cmd2::Tap(x, y) => {
@@ -558,9 +601,11 @@ impl Supervisor {
                     remote::global(self.control.as_ref().unwrap(), action)
                         .map_err(|e| e.to_string())
                 } else {
+                    // (a key, as the hardware buttons: never the power key
+                    // for the power dialog - that turns the screen off)
                     match global_key(action) {
                         Some(k) => adb_input(&self.dev, &["keyevent", &k.to_string()]).map(|_| ()),
-                        None => Err("needs the companion's remote control".into()),
+                        None => Err(format!("{action} needs the companion's remote control")),
                     }
                 };
                 (action.to_owned(), r.map(|_| String::new()))
@@ -595,8 +640,10 @@ impl Supervisor {
     fn gesture_tap(&self, x: u32, y: u32) -> Result<String, String> {
         if self.can_control() {
             remote::tap(self.control.as_ref().unwrap(), x, y).map_err(|e| e.to_string())?;
-        } else {
+        } else if self.adb_input {
             adb_input(&self.dev, &["tap", &x.to_string(), &y.to_string()])?;
+        } else {
+            return Err(self.no_control());
         }
         Ok(String::new())
     }
@@ -605,6 +652,8 @@ impl Supervisor {
         if self.can_control() {
             remote::long_press(self.control.as_ref().unwrap(), x, y, ms)
                 .map_err(|e| e.to_string())?;
+        } else if !self.adb_input {
+            return Err(self.no_control());
         } else {
             let (xs, ys, ms) = (
                 x.to_string(),
@@ -622,6 +671,8 @@ impl Supervisor {
         }
         if self.can_control() {
             remote::swipe(self.control.as_ref().unwrap(), pts, ms).map_err(|e| e.to_string())?;
+        } else if !self.adb_input {
+            return Err(self.no_control());
         } else {
             let (a, b) = (pts[0], pts[pts.len() - 1]);
             adb_input(
@@ -641,8 +692,17 @@ impl Supervisor {
 
     fn type_text(&self, t: &str) -> Result<String, String> {
         if self.can_control() {
-            remote::text(self.control.as_ref().unwrap(), t, true).map_err(|e| e.to_string())?;
-            return Ok(String::new());
+            match remote::text(self.control.as_ref().unwrap(), t, true) {
+                Ok(()) => return Ok(String::new()),
+                // a password field takes no "append" (its text is never
+                // read back): typed as keys instead, where they can be
+                Err(CError::Remote { code, data, .. })
+                    if code == "bad_request"
+                        && data.get("field").and_then(|f| f.as_str()) == Some("mode") => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        } else if !self.adb_input {
+            return Err(self.no_control());
         }
         // `input text`: ASCII only, a space as %s
         if !t.chars().all(|c| c.is_ascii_graphic() || c == ' ') {
@@ -699,6 +759,7 @@ impl Supervisor {
             .ok_or_else(|| format!("no new file in {}", dir.display()))?;
         let jobs = self.jobs.clone();
         let key = self.key.clone();
+        let link = self.id;
         let p2 = path.clone();
         thread::Builder::new()
             .name("buddy-record".into())
@@ -711,6 +772,7 @@ impl Supervisor {
                 jobs.send(
                     Event::Link {
                         key,
+                        link,
                         ev: LinkEvent::Done("Recording".into(), text),
                     },
                     None,
@@ -761,12 +823,19 @@ impl Supervisor {
             self.emit(LinkEvent::PhoneRecording(true));
             Ok(String::new())
         } else {
-            let Some(_) = &self.phone_rec else {
+            // SIGINT to this recording only (its own file in its command
+            // line): screenrecord finishes the file; another tool's
+            // recording is left alone
+            let Some(r) = &self.phone_rec else {
                 return Ok(String::new());
             };
-            // SIGINT: screenrecord finishes the file
+            let pattern = String::from_utf8_lossy(&r.path).into_owned();
             let _ = self.dev.run(
-                &Cmd::new("pkill").lit("-2").lit("screenrecord"),
+                &Cmd::new("pkill")
+                    .lit("-2")
+                    .lit("-f")
+                    .arg(&pattern)
+                    .map_err(|e| e.to_string())?,
                 &Ctl::timeout(SHORT),
             );
             Ok(String::new())
@@ -792,8 +861,16 @@ impl Supervisor {
             &mut |_| {},
         )
         .map(|_| format!("saved to {}", r.into.display()))
-        .map_err(|e| e.to_string());
-        if let Ok(rm) = Cmd::new("rm").lit("-f").lit("--").path(&r.path) {
+        .map_err(|e| {
+            format!(
+                "{e} (the recording stays on the phone: {})",
+                String::from_utf8_lossy(&r.path)
+            )
+        });
+        // (removed from the phone only once it is here)
+        if res.is_ok()
+            && let Ok(rm) = Cmd::new("rm").lit("-f").lit("--").path(&r.path)
+        {
             let _ = self.dev.run(&rm, &Ctl::timeout(SHORT));
         }
         self.emit(LinkEvent::PhoneRecording(false));
@@ -802,6 +879,7 @@ impl Supervisor {
 }
 
 /// The pictures into an MJPEG AVI until the sender is dropped; how many.
+// gui-worker: the recording thread
 fn record(rx: Receiver<ViewFrame>, out: BufWriter<File>, fps: u32) -> Result<u32, String> {
     let mut w: Option<MjpegWriter<BufWriter<File>>> = None;
     let mut out = Some(out);
@@ -877,7 +955,6 @@ fn global_key(action: &str) -> Option<u32> {
         "home" => 3,
         "recents" => 187,
         "notifications" => 83,
-        "power_dialog" => 26,
         "lock_screen" => 223,
         "screenshot" => 120,
         _ => return None,

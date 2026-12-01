@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Accept a companion build that is not a pinned release.
-    pub allow_unpinned: bool,
+    // (no "accept a development build": that is per phone and per run,
+    // never saved - buddy review 1, M3; an old file's field is ignored)
     pub use_companion: bool,
     /// Messages: numbers and texts hidden.
     pub privacy: bool,
@@ -30,7 +30,6 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            allow_unpinned: false,
             use_companion: true,
             privacy: false,
             preview: true,
@@ -51,6 +50,7 @@ pub fn path() -> PathBuf {
         .join("settings.json")
 }
 
+// gui-worker: read once in main(), before the window opens - never in a frame
 pub fn load() -> Settings {
     let p = path();
     let Ok(bytes) = fs::read(&p) else {
@@ -65,11 +65,19 @@ pub fn load() -> Settings {
     }
 }
 
+// gui-worker: the settings saver's thread (ui/mod.rs keep_settings)
 pub fn save(s: &Settings) -> std::io::Result<()> {
     let p = path();
     let dir = p.parent().unwrap();
     fs::create_dir_all(dir)?;
-    let part = p.with_extension(format!("json.part-{}", std::process::id()));
+    // a part file of its own per save: two saves in flight never write
+    // into one file (buddy review 1, L8)
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part = p.with_extension(format!(
+        "json.part-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -81,12 +89,55 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     f.write_all(&serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?)?;
     f.sync_all()?;
     drop(f);
-    fs::rename(&part, &p)
+    let r = fs::rename(&part, &p);
+    if r.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    r
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review 1, L8: saves at the same time never mix their texts.
+    #[test]
+    fn concurrent_saves_stay_whole() {
+        let dir = std::env::temp_dir().join(format!("buddy-settings-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // (BUDDY_CONFIG_DIR is the process's: this test is the only one here
+        // that sets it)
+        unsafe { std::env::set_var("BUDDY_CONFIG_DIR", &dir) };
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    for k in 0..20 {
+                        let s = Settings {
+                            conflict: "x".repeat(1000 + i * 100 + k),
+                            ..Settings::default()
+                        };
+                        save(&s).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let text = fs::read(path()).unwrap();
+        let s: Settings = serde_json::from_slice(&text).expect("a whole file");
+        assert!(s.conflict.starts_with('x'));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "part files left");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Review 1, M3: an old file's "allow_unpinned" trusts nothing now.
+    #[test]
+    fn development_builds_are_never_saved() {
+        let s: Settings = serde_json::from_str(r#"{"allow_unpinned": true}"#).unwrap();
+        let text = String::from_utf8(serde_json::to_vec(&s).unwrap()).unwrap();
+        assert!(!text.contains("unpinned"), "{text}");
+    }
 
     #[test]
     fn round_trip_and_unknown_fields() {

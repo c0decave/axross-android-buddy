@@ -285,6 +285,25 @@ fn a_phone_without_a_serial_is_shown_not_used() {
     assert!(f.phone(id).lock().unwrap().commands.is_empty());
 }
 
+/// Review 1, L9: a thread that can't start is said, and "opening…" ends.
+#[test]
+fn work_that_can_not_start_is_said() {
+    let f = FakeServer::start();
+    // (two phones: none is opened by itself)
+    f.add_phone("SPAWN", Phone::default());
+    f.add_phone("SPAWN2", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "listed", |a| a.sessions.len() == 2);
+    let key = g.app.sessions.keys().next().cloned().unwrap();
+    assert!(g.app.sessions[&key].device.is_none());
+    g.app.jobs.fail_next_spawn("open");
+    g.app.selected = Some(key.clone());
+    g.until(Duration::from_secs(5), "said", |a| a.spawn_error.is_some());
+    let s = &g.app.sessions[&key];
+    assert!(!s.opening, "still opening");
+    assert!(s.open_error.as_ref().is_some_and(|e| e.contains("thread")));
+}
+
 // --- the live view (P1) ---
 
 use axross_android_buddy::link::LinkState;
@@ -538,8 +557,10 @@ fn without_the_companion_it_mirrors_and_taps_through_adb() {
     });
 }
 
+/// Review 1, M2: what the phone's user switched off is not done through
+/// ADB behind their back: taps are refused, not sent with `input`.
 #[test]
-fn switches_off_on_the_phone_fall_back_to_adb() {
+fn switches_off_on_the_phone_are_not_bypassed() {
     let f = FakeServer::start();
     let c = FakeCompanion {
         control: false,
@@ -554,14 +575,214 @@ fn switches_off_on_the_phone_fall_back_to_adb() {
     let info = s.info.clone().unwrap();
     assert!(!info.control && !info.clipboard);
     s.send(axross_android_buddy::link::Cmd2::Tap(0.1, 0.1));
-    s.send(axross_android_buddy::link::Cmd2::Paste("abc".into()));
-    g.until(Duration::from_secs(5), "tap and typing over ADB", |_| {
-        let p = f.phone(id);
-        let p = p.lock().unwrap();
-        p.commands.iter().any(|c| c.starts_with("input tap "))
-            && p.commands.iter().any(|c| c == "input text abc")
+    g.until(Duration::from_secs(5), "the tap refused", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, err)| *err && t.contains("remote control is off"))
     });
+    g.app.sessions[&key]
+        .screen
+        .send(axross_android_buddy::link::Cmd2::Paste("abc".into()));
+    g.for_time(Duration::from_millis(500));
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert!(
+        !p.commands
+            .iter()
+            .any(|c| c.starts_with("input tap ") || c.starts_with("input text")),
+        "{:?}",
+        p.commands
+    );
+    drop(p);
     assert!(inputs(&f, id).is_empty());
+}
+
+/// Review 1, M2: the screen switch off, or the capture not allowed, stops
+/// the view and says so; mirroring over ADB is the user's own choice.
+#[test]
+fn a_no_on_the_phone_stops_and_mirroring_is_a_choice() {
+    for c in [
+        FakeCompanion {
+            screen: false,
+            ..FakeCompanion::new()
+        },
+        FakeCompanion {
+            consent: buddy_fake::Consent::Deny,
+            ..FakeCompanion::new()
+        },
+    ] {
+        let f = FakeServer::start();
+        let (mut g, key, id) = live(&f, c);
+        g.until(Duration::from_secs(15), "declined", |a| {
+            a.sessions[&key].screen.state == LinkState::Declined
+        });
+        g.for_time(Duration::from_millis(800));
+        assert!(!g.app.sessions[&key].screen.has_picture());
+        assert!(
+            !f.phone(id)
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| c.contains("screencap")),
+            "mirrored without being asked"
+        );
+        // the user chooses ADB screenshots
+        {
+            let s = g.app.sessions.get_mut(&key).unwrap();
+            let dev = s.device.clone().unwrap();
+            s.screen.stop();
+            s.screen.use_companion = false;
+            s.screen.start(&g.app.jobs, &key, &dev);
+        }
+        g.until(Duration::from_secs(10), "mirrored", |a| {
+            let s = &a.sessions[&key].screen;
+            s.has_picture() && s.state == LinkState::Mirroring
+        });
+    }
+}
+
+/// Review 1, M3: a development build is used only after the user accepted
+/// that one build for that phone, in this run; nothing of it is saved.
+#[test]
+fn a_development_build_is_accepted_per_phone_and_run() {
+    state_dir_for_tests();
+    let f = FakeServer::start();
+    let id = f.add_phone(
+        "DEV1",
+        Phone::new("Pixel_9").with_companion(FakeCompanion::new()),
+    );
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Screen;
+        s.screen.allow_unpinned = false;
+        let dev = s.device.clone().unwrap();
+        s.screen.start(&g.app.jobs, &key, &dev);
+    }
+    g.until(Duration::from_secs(10), "the digest shown", |a| {
+        a.sessions[&key].screen.untrusted.is_some()
+    });
+    let digest = g.app.sessions[&key].screen.untrusted.clone().unwrap();
+    assert_eq!(digest.len(), 64);
+    assert!(inputs(&f, id).is_empty());
+    // accepted (as the button does): that digest, this phone
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.screen.stop();
+        s.screen.accept = buddy_companion::setup::digest_bytes(&digest);
+        s.screen.start(&g.app.jobs, &key, &dev);
+    }
+    g.until(Duration::from_secs(10), "streaming", |a| {
+        a.sessions[&key].screen.state == LinkState::Streaming
+    });
+    // the other tab of this phone follows; nothing goes to the settings
+    g.frame();
+    assert_eq!(
+        g.app.sessions[&key].messages.accept,
+        g.app.sessions[&key].screen.accept
+    );
+    let saved = serde_json::to_string(&g.app.settings).unwrap();
+    assert!(
+        !saved.contains("unpinned") && !saved.contains(&digest[..16]),
+        "{saved}"
+    );
+    // another build: not accepted by that
+    let other = buddy_companion::setup::Trust {
+        accept: buddy_companion::setup::digest_bytes(&"0".repeat(64)),
+        ..Default::default()
+    };
+    assert!(!other.takes_unpinned(&digest));
+}
+
+/// Review 1, M1: pictures larger than the GPU takes are scaled down, and
+/// ones beyond any sense are refused - never a panic.
+#[test]
+fn pictures_never_exceed_the_texture_limit() {
+    for (w, shown) in [(6000u32, true), (20000, false)] {
+        let mut png = Vec::new();
+        let img = image::RgbaImage::from_pixel(w, 2, image::Rgba([1, 2, 3, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let f = FakeServer::start();
+        let p = Phone {
+            screencap: png,
+            ..Phone::default()
+        };
+        f.add_phone("WIDE", p);
+        let mut g = Gui::new(&f);
+        g.until(Duration::from_secs(10), "opened", |a| {
+            a.sessions
+                .values()
+                .next()
+                .is_some_and(|s| s.device.is_some())
+        });
+        let key = g.app.selected.clone().unwrap();
+        {
+            let s = g.app.sessions.get_mut(&key).unwrap();
+            s.tab = Tab::Screen;
+            s.screen.use_companion = false;
+            let dev = s.device.clone().unwrap();
+            s.screen.start(&g.app.jobs, &key, &dev);
+        }
+        if shown {
+            g.until(Duration::from_secs(10), "a picture", |a| {
+                a.sessions[&key].screen.has_picture()
+            });
+            let size = g.app.sessions[&key].screen.size;
+            let max = g.ctx.input(|i| i.max_texture_side) as u32;
+            assert!(size[0] <= max && size[1] <= max, "{size:?}");
+        } else {
+            g.for_time(Duration::from_secs(2));
+            assert!(!g.app.sessions[&key].screen.has_picture());
+        }
+    }
+}
+
+/// Review 1, M14: one very long line costs no long frame; it is cut on
+/// screen and kept whole.
+#[test]
+fn a_long_shell_line_stays_within_the_frame_budget() {
+    let f = FakeServer::start();
+    f.add_phone("LONG", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&key).unwrap().tab = Tab::Shell;
+    g.for_time(Duration::from_millis(300));
+    let chunk: String = "{\"k\":\"vvvvvvvvvvvvvvv\"},".repeat(1 << 20 >> 5);
+    for _ in 0..4 {
+        g.app
+            .sessions
+            .get_mut(&key)
+            .unwrap()
+            .shell
+            .output(0, &chunk, false);
+        g.frame();
+    }
+    g.for_time(Duration::from_secs(1));
+    let lines = &g.app.sessions[&key].shell.lines;
+    let longest = lines.iter().map(|l| l.0.len()).max().unwrap();
+    assert!(longest > 100_000, "the text was not kept ({longest})");
+    let (shown, cut) = axross_android_buddy::ui::shell::shown(&lines.back().unwrap().0);
+    assert!(cut && shown.chars().count() < 2100);
+    // (the frame limits are checked by every frame and the p95 on drop)
 }
 
 #[test]

@@ -575,10 +575,11 @@ type 3 = JPEG image                                flags bit 0 = KEY (sync frame
 
 Input needs `control` and the service; reading needs `read` and the service.
 
-- `input.tap {x, y}`; `input.long_press {x, y, duration_ms: 400..10000}`;
+- `input.tap {point: [x, y]}`; `input.long_press {point: [x, y], duration_ms: 400..10000}`;
   `input.swipe {points: [[x,y], …] (2..64), duration_ms: 1..10000}` — display pixels of the
-  current rotation, each coordinate in `0 ≤ x < width`. Answered after the gesture completes, or
-  with `gesture_failed`.
+  current rotation, each point inside the display (`0 ≤ x < width`, checked by the companion
+  against the display as it is then). Answered after the gesture completes, or with
+  `gesture_failed`.
 - `input.global {action: "back"|"home"|"recents"|"notifications"|"quick_settings"|"power_dialog"
   |"lock_screen"|"screenshot"}` (lock and screenshot need API 28+).
 - `input.text {text (1..10000 UTF-16 units, no NUL), mode: "set"|"append"}` → the focused
@@ -593,7 +594,8 @@ Input needs `control` and the service; reading needs `read` and the service.
 
 ### 5.6 Clipboard
 
-- `clipboard.set {text (≤ 1 MiB UTF-8)}`. Labelled "axross" and marked sensitive
+- `clipboard.set {text (1..100000 UTF-16 units)}`, at most 2 a second per session. Labelled
+  "axross" and marked sensitive
   (`ClipDescription.EXTRA_IS_SENSITIVE`, API 33+) so the system preview does not show it.
 - `clipboard.get {}` → `{text}` or `clipboard_unavailable`.
 - The event `clipboard.changed {text}` goes to sessions that called `subscribe` with
@@ -702,14 +704,26 @@ Media sessions are ordinary sessions, so the same check applies.
   digests**. It does not verify signatures itself (M2:N-H1). The check is repeated before a token
   when more than 30 s have passed or the path changed. The debug package is accepted only behind
   an explicit setting.
+- **A development build (review 1, M3)** is used only when the user accepts **that one build**
+  (its SHA-256 shown in full, with a warning) **for that phone, until the program ends**: never
+  saved, never for another phone or another digest. Release step: a new companion release's
+  digest goes into `PINNED` (`crates/buddy-companion/src/setup.rs`) before the buddy's release
+  (0.2.0, revision 3, is not pinned yet).
 - The token lives in memory only (buddy and companion) and is never logged or shown.
 
 ### 8.4 Opt-ins
 
 Section 5.1. The buddy's code has a **command allow-list** for `settings`, `appops`, `pm grant`
-and `cmd` calls. A unit test checks that no command touches
+and `cmd` calls. A unit test (`tests/opt_ins.rs`) checks that no command touches
 `enabled_accessibility_services`, `accessibility_enabled`, `PROJECT_MEDIA`, the VPN appop, or
-the companion's own preferences.
+the companion's own preferences, that `settings` is only read and `appops` never run.
+
+When the phone's user said no - a switch off in the companion, Android's capture dialog
+answered no - the live view stops and says so; it never falls back to ADB on its own. Mirroring
+with ADB screenshots and tapping with `adb shell input` are the user's explicit choice on the
+computer ("Mirror with ADB screenshots"), or what is left when no usable companion is there at
+all (review 1, M2). The switches are consent shown on the phone, not a boundary against the ADB
+host, which can tap them (companion `docs/SECURITY.md`).
 
 ### 8.5 Gates for actions
 
@@ -754,11 +768,17 @@ crate, crates at least 14 days old, RustSec and OSV, YARA. Actions are pinned by
 
    It is enforced in three ways:
    - (a) code review;
-   - (b) `scripts/check_gui_thread.py`, run in CI, greps the `ui/` modules for `std::fs::`,
-     `TcpStream`, `Command::new`, `.recv()`, `.join()`, `read_to_`, `File::`;
+   - (b) `scripts/check_gui_thread.py`, run in CI (with its `--self-test`), greps **every module
+     of `src/`** for `std::fs::`, `TcpStream`, `Command::new`, `.recv()`, `.join()`, `read_to_`,
+     `File::`, locks, ADB and device calls; closures handed to `.spawn(`, functions noted
+     `// gui-worker: <why>` and the tests are left out (review 1, L10);
    - (c) a debug-build guard: worker-only APIs call `assert_not_gui_thread()`.
 2. **Every worker call has a deadline and a cancel** (3.3). There are no unbounded waits
    anywhere.
+   - What the GUI thread draws is bounded too (review 1): pictures are scaled on the worker to
+     the GPU's `max_texture_side` and checked again before the upload, never a panic (M1); a
+     shell line is shown up to 2000 characters, kept whole for copying (M14); a thread that
+     cannot start is said in the window and nothing waits for it (L9).
 3. **Results come in as events** over a crossbeam channel, with `ctx.request_repaint()`. The
    GUI drains at most a frame budget's worth per frame (4 ms of event handling); the rest waits
    for the next frame.

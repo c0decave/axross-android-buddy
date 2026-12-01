@@ -56,7 +56,12 @@ pub struct MessagesPane {
     pub outbox_dir: Option<std::path::PathBuf>,
     forget: Option<Forget>,
     pub privacy: bool,
+    /// The tests' fakes only (BUDDY_COMPANION_UNPINNED): any build.
     pub allow_unpinned: bool,
+    /// A development build the user accepted for this phone (this run).
+    pub accept: Option<[u8; 32]>,
+    /// The installed companion's SHA-256 when it is not a release.
+    pub untrusted: Option<String>,
     pub view: View,
     pub notice: Option<(String, bool)>,
 }
@@ -81,6 +86,8 @@ impl Default for MessagesPane {
             forget: None,
             privacy: false,
             allow_unpinned: std::env::var_os("BUDDY_COMPANION_UNPINNED").is_some(),
+            accept: None,
+            untrusted: None,
             view: View::Threads,
             notice: None,
         }
@@ -93,6 +100,7 @@ impl MessagesPane {
             let trust = buddy_companion::setup::Trust {
                 allow_unpinned: self.allow_unpinned,
                 allow_debug: false,
+                accept: self.accept,
             };
             self.handle = Some(messages::start(jobs, key.clone(), dev.clone(), trust));
         }
@@ -149,6 +157,7 @@ impl MessagesPane {
                 }
             }
             MsgEvent::OutboxAt(d) => self.outbox_dir = Some(d),
+            MsgEvent::Untrusted(d) => self.untrusted = Some(d),
             MsgEvent::SendEnded(client_ref) => {
                 if self.pending.as_deref() == Some(client_ref.as_str()) {
                     self.pending = None;
@@ -226,12 +235,32 @@ impl MessagesPane {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if let Some(d) = self.untrusted.clone()
+            && self.accept != buddy_companion::setup::digest_bytes(&d)
+        {
+            // (review 1, M3: one build, one phone, this run - never saved)
+            ui.label(
+                RichText::new(format!(
+                    "The companion on this phone is not a released build. SHA-256: {d}. \
+                     Accept it only if you built it yourself or know who did: whoever made it \
+                     reads and sends this phone's messages."
+                ))
+                .color(Color32::from_rgb(0xd0, 0x90, 0x30)),
+            );
+            if ui
+                .button("Accept this build for this phone until the program ends")
+                .clicked()
+            {
+                self.accept = buddy_companion::setup::digest_bytes(&d);
+                self.stop();
+                self.start(jobs, key, dev);
+            }
+        }
         ui.horizontal(|ui| {
             if self.handle.is_none() {
                 if ui.button("Connect to the companion").clicked() {
                     self.start(jobs, key, dev);
                 }
-                ui.checkbox(&mut self.allow_unpinned, "accept a development build");
             } else {
                 ui.label(if self.connected {
                     "connected"
@@ -560,6 +589,7 @@ mod tests {
         let (tx, _rx) = crossbeam_channel::bounded(1);
         let mut m = MessagesPane {
             handle: Some(MsgHandle {
+                id: 1,
                 cmds: tx,
                 cancel: buddy_adb::Cancel::new(),
             }),

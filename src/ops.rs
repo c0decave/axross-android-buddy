@@ -53,6 +53,7 @@ pub fn list_local(jobs: &Jobs, key: DeviceKey, path: PathBuf) {
     });
 }
 
+// gui-worker: called by list_local's worker (and the tests)
 pub fn read_local(path: &Path) -> Result<Vec<LocalEntry>, String> {
     let mut out = Vec::new();
     for e in fs::read_dir(path).map_err(s)? {
@@ -511,21 +512,11 @@ pub fn screenshot_to(jobs: &Jobs, key: DeviceKey, dev: Device, dir: PathBuf) {
 /// The largest picture decoded (pixels).
 pub const MAX_PIXELS: u64 = 40_000_000;
 
+/// A PNG decoded (within [`buddy_media::MAX_SIDE`] and [`MAX_PIXELS`]) and
+/// made to fit the GPU.
 pub fn decode_png(png: &[u8]) -> Result<egui::ColorImage, String> {
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(MAX_PIXELS * 4 + (1 << 20));
-    reader.limits(limits);
-    let img = reader.decode().map_err(s)?.to_rgba8();
-    let (w, h) = img.dimensions();
-    if (w as u64) * (h as u64) > MAX_PIXELS {
-        return Err("the picture is too large".into());
-    }
-    Ok(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        img.as_raw(),
-    ))
+    let pic = buddy_media::decode_image(png, image::ImageFormat::Png)?;
+    crate::texture::color_image(pic)
 }
 
 /// Saves bytes to a new file in `dir` (a screenshot), never over another.

@@ -42,6 +42,7 @@ pub struct JournalInfo {
 }
 
 /// The newest journals, read (on a worker).
+// gui-worker: called from jobs.spawn only (ui/mod.rs start-up list)
 pub fn journals(dir: &Path) -> Vec<JournalInfo> {
     buddy_fastboot::run::journal::recent(dir, 20)
         .into_iter()

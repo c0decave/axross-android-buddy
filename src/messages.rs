@@ -71,10 +71,15 @@ pub enum MsgEvent {
     SendEnded(String),
     /// Where this phone's outbox is (its folder: serial and android_id).
     OutboxAt(PathBuf),
+    /// The installed companion is not a release: its SHA-256 (the user may
+    /// accept it for this phone and run).
+    Untrusted(String),
     Done(String, Result<String, String>),
 }
 
 pub struct MsgHandle {
+    /// Its events carry this ([`crate::jobs::worker_id`]).
+    pub id: u64,
     pub cmds: Sender<MsgCmd>,
     pub cancel: Cancel,
 }
@@ -107,8 +112,10 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandl
     let (tx, rx) = bounded(256);
     let cancel = Cancel::new();
     let c2 = cancel.clone();
+    let id = crate::jobs::worker_id();
     jobs.spawn("messages", move |jobs| {
         let mut w = Worker {
+            id,
             jobs: jobs.clone(),
             key,
             dev,
@@ -127,10 +134,15 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandl
         };
         w.run();
     });
-    MsgHandle { cmds: tx, cancel }
+    MsgHandle {
+        id,
+        cmds: tx,
+        cancel,
+    }
 }
 
 struct Worker {
+    id: u64,
     jobs: Jobs,
     key: DeviceKey,
     dev: Device,
@@ -152,11 +164,13 @@ struct Worker {
     changed_at: Option<Instant>,
 }
 
+// gui-worker: the messages worker's own thread (start() spawns it)
 impl Worker {
     fn emit(&self, ev: MsgEvent) {
         self.jobs.send(
             Event::Messages {
                 key: self.key.clone(),
+                worker: self.id,
                 ev,
             },
             Some(&self.cancel),
@@ -297,6 +311,15 @@ impl Worker {
                         connected: false,
                         detail: buddy_companion::Error::Impostor.to_string(),
                     });
+                    return;
+                }
+                Err(SetupError::NotTrusted { sha256 }) => {
+                    self.emit(MsgEvent::Untrusted(sha256));
+                    self.emit(MsgEvent::State {
+                        connected: false,
+                        detail: "the companion on the phone is not a known release".into(),
+                    });
+                    // (nothing changes on its own: wait for the user)
                     return;
                 }
                 Err(e) => self.emit(MsgEvent::State {

@@ -25,6 +25,7 @@ fn phone(f: &FakeServer, c: FakeCompanion) -> (Device, u64) {
 const DEV: Trust = Trust {
     allow_unpinned: true,
     allow_debug: false,
+    accept: None,
 };
 
 fn connected(f: &FakeServer, c: FakeCompanion) -> (Device, u64, setup::Installed, Token, Session) {

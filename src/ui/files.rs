@@ -504,10 +504,13 @@ impl FilesPane {
         self.preview = Some(match result {
             Ok(p) => {
                 let (texture, lines) = match p.out {
-                    ops::PreviewOut::Image(img) => (
+                    ops::PreviewOut::Image(img) if crate::texture::fits(ctx, &img) => (
                         Some(ctx.load_texture("file-preview", img, egui::TextureOptions::LINEAR)),
                         Vec::new(),
                     ),
+                    ops::PreviewOut::Image(_) => {
+                        (None, vec!["(the picture is too large to show)".into()])
+                    }
                     ops::PreviewOut::Text(t) | ops::PreviewOut::Hex(t) => {
                         (None, t.lines().map(str::to_owned).collect())
                     }

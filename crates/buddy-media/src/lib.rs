@@ -11,6 +11,9 @@ use image::{ImageFormat, ImageReader, Limits};
 
 /// The largest picture decoded (pixels): far above any phone screen.
 pub const MAX_PIXELS: u64 = 40_000_000;
+/// The longest side decoded (20000 x 2 is within MAX_PIXELS but no GPU
+/// takes it: buddy review 1, M1).
+pub const MAX_SIDE: u32 = 8192;
 
 /// A decoded picture: RGBA, row by row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,10 +73,12 @@ pub fn decode_image(data: &[u8], format: ImageFormat) -> Result<Rgba, String> {
     let mut reader = ImageReader::with_format(Cursor::new(data), format);
     let mut limits = Limits::default();
     limits.max_alloc = Some(MAX_PIXELS * 4 + (1 << 20));
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     reader.limits(limits);
     let img = reader.decode().map_err(|e| e.to_string())?.to_rgba8();
     let (width, height) = img.dimensions();
-    if width as u64 * height as u64 > MAX_PIXELS {
+    if width as u64 * height as u64 > MAX_PIXELS || width > MAX_SIDE || height > MAX_SIDE {
         return Err("the picture is too large".into());
     }
     Ok(Rgba {
@@ -85,16 +90,22 @@ pub fn decode_image(data: &[u8], format: ImageFormat) -> Result<Rgba, String> {
 
 /// A picture decoded and made to fit `max_side` (a preview).
 pub fn decode_fit(data: &[u8], format: ImageFormat, max_side: u32) -> Result<Rgba, String> {
-    let pic = decode_image(data, format)?;
+    fit(decode_image(data, format)?, max_side)
+}
+
+/// `pic` scaled down (its proportions kept) so that neither side is above
+/// `max_side`; as it is when it fits.
+pub fn fit(pic: Rgba, max_side: u32) -> Result<Rgba, String> {
+    let max_side = max_side.max(1);
     if pic.width <= max_side && pic.height <= max_side {
         return Ok(pic);
     }
     let buf = image::RgbaImage::from_raw(pic.width, pic.height, pic.pixels)
         .ok_or("a picture of the wrong size")?;
-    let scale = max_side as f32 / pic.width.max(pic.height) as f32;
+    let scale = max_side as f64 / pic.width.max(pic.height) as f64;
     let (w, h) = (
-        ((pic.width as f32 * scale) as u32).max(1),
-        ((pic.height as f32 * scale) as u32).max(1),
+        ((pic.width as f64 * scale) as u32).clamp(1, max_side),
+        ((pic.height as f64 * scale) as u32).clamp(1, max_side),
     );
     let small = image::imageops::thumbnail(&buf, w, h);
     Ok(Rgba {

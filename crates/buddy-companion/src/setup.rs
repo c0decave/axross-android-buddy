@@ -17,8 +17,10 @@ pub const DEBUG_PACKAGE: &str = "io.github.c0decave.axross.companion.debug";
 pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 
 /// Released companion APKs (their SHA256SUMS), newest first. Revision 3
-/// (0.2.0) is not released yet: until it is, a phone with a development
-/// build needs [`Trust::allow_unpinned`].
+/// (0.2.0) is not released yet: its digest goes here when it is (a release
+/// step: docs/SPEC.md, "APK pin"); until then a phone with a development build is
+/// trusted only by the user's explicit, per-phone, per-run acceptance of
+/// that one digest ([`Trust::accept`]).
 pub const PINNED: &[(&str, &str)] = &[
     (
         "0.1.3",
@@ -36,10 +38,38 @@ pub const PINNED: &[(&str, &str)] = &[
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trust {
-    /// Accept an APK whose digest is not a known release (development).
+    /// Accept any APK whose digest is not a known release (the tests'
+    /// fakes; never set from the window).
     pub allow_unpinned: bool,
     /// Accept the debug package.
     pub allow_debug: bool,
+    /// Accept this one APK (its SHA-256) though it is not a known
+    /// release: what the user accepted for one phone, for this run only
+    /// (buddy review 1, M3).
+    pub accept: Option<[u8; 32]>,
+}
+
+impl Trust {
+    /// Whether an APK with `sha256` (hex) that is not a release is taken.
+    pub fn takes_unpinned(&self, sha256: &str) -> bool {
+        self.allow_unpinned
+            || self.accept.is_some_and(|d| {
+                let hex: String = d.iter().map(|b| format!("{b:02x}")).collect();
+                hex == sha256
+            })
+    }
+}
+
+/// A SHA-256 in hex as bytes (None when it is not one).
+pub fn digest_bytes(hex: &str) -> Option<[u8; 32]> {
+    if !crate::auth::is_hex(hex, 64) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,8 +100,7 @@ impl std::fmt::Display for SetupError {
             }
             SetupError::NotTrusted { sha256 } => write!(
                 f,
-                "the installed companion is not a known release (SHA-256 {}…); allow development builds to use it",
-                &sha256[..16.min(sha256.len())]
+                "the installed companion is not a known release (SHA-256 {sha256}): it is used only if you accept this build for this phone"
             ),
             SetupError::Adb(e) => write!(f, "{e}"),
             SetupError::Companion(e) => write!(f, "{e}"),
@@ -127,7 +156,7 @@ pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
             )));
         }
         let release = PINNED.iter().find(|(_, d)| *d == sha256).map(|(v, _)| *v);
-        if release.is_none() && !trust.allow_unpinned {
+        if release.is_none() && !trust.takes_unpinned(&sha256) {
             return Err(SetupError::NotTrusted { sha256 });
         }
         return Ok(Installed {

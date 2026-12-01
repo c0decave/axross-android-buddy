@@ -124,6 +124,8 @@ pub enum Event {
     },
     Messages {
         key: DeviceKey,
+        /// Which worker (a restarted one's late events are not the new one's).
+        worker: u64,
         ev: crate::messages::MsgEvent,
     },
     AppDetails {
@@ -134,6 +136,8 @@ pub enum Event {
     /// The live view's worker (crate::link).
     Link {
         key: DeviceKey,
+        /// Which link (a restarted one's late events are not the new one's).
+        link: u64,
         ev: crate::link::LinkEvent,
     },
     Screenshot {
@@ -152,6 +156,13 @@ pub enum Pane {
     Certs,
 }
 
+/// A number for a new worker of a pane (links, messages): its events carry
+/// it, so a stopped worker's late events never reach its successor.
+pub fn worker_id() -> u64 {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Starts work and carries its results back.
 #[derive(Clone)]
 pub struct Jobs {
@@ -160,6 +171,12 @@ pub struct Jobs {
     /// Changes running that must not be cut off by quitting (the system CA
     /// overlay): quitting asks first while this is above 0.
     critical: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Threads that could not be started (what, why): the window takes
+    /// them each frame and says so (buddy review 1, L9).
+    spawn_errors: (Sender<String>, Receiver<String>),
+    /// The tests: the next spawn of this name fails as if the system had no
+    /// thread left.
+    fail_next: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
 /// Held while a critical change runs (see [`Jobs::critical`]).
@@ -179,6 +196,8 @@ impl Jobs {
                 tx,
                 ctx: ctx.clone(),
                 critical: Default::default(),
+                spawn_errors: crossbeam_channel::unbounded(),
+                fail_next: Default::default(),
             },
             rx,
         )
@@ -187,13 +206,27 @@ impl Jobs {
     /// Runs `f` on a thread of its own.
     pub fn spawn(&self, name: &str, f: impl FnOnce(&Jobs) + Send + 'static) {
         let me = self.clone();
-        let started = std::thread::Builder::new()
-            .name(format!("buddy-{name}"))
-            .spawn(move || f(&me));
+        let fail = {
+            let mut f = self.fail_next.lock().unwrap_or_else(|e| e.into_inner()); // gui-ok: held for a compare only, never across a call
+            if f.as_deref() == Some(name) {
+                f.take();
+                true
+            } else {
+                false
+            }
+        };
+        let started = if fail {
+            Err(std::io::Error::other("no thread could be started (a test)"))
+        } else {
+            std::thread::Builder::new()
+                .name(format!("buddy-{name}"))
+                .spawn(move || f(&me))
+                .map(|_| ())
+        };
         if let Err(e) = started {
             // (no thread: said, never a hang)
-            self.ctx
-                .data_mut(|d| d.insert_temp(egui::Id::unique("buddy-spawn-error"), e.to_string()));
+            let _ = self.spawn_errors.0.send(format!("{name}: {e}"));
+            self.ctx.request_repaint();
         }
     }
 
@@ -215,6 +248,16 @@ impl Jobs {
                 Err(SendTimeoutError::Disconnected(_)) => return false,
             }
         }
+    }
+
+    /// Threads that could not be started since the last call.
+    pub fn spawn_errors(&self) -> Vec<String> {
+        self.spawn_errors.1.try_iter().collect()
+    }
+
+    #[doc(hidden)]
+    pub fn fail_next_spawn(&self, name: &str) {
+        *self.fail_next.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned()); // gui-ok: the tests; held for a store only
     }
 
     /// Marks a critical change as running until the guard is dropped.

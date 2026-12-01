@@ -304,6 +304,85 @@ fn work_that_can_not_start_is_said() {
     assert!(s.open_error.as_ref().is_some_and(|e| e.contains("thread")));
 }
 
+/// Review 1, L13: the identity a gated question acts on is read when the
+/// question opens; yes is off until then; a downgrade install is asked.
+#[test]
+fn a_question_reads_the_phone_when_it_opens() {
+    let f = FakeServer::start();
+    let id = f.add_phone("ASK1", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&key).unwrap().tab = Tab::Apps;
+    let reads_before = f
+        .phone(id)
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|c| c.contains("boot_id"))
+        .count();
+    // a downgrade install: a question, not an install
+    let apk = std::env::temp_dir().join(format!("buddy-dg-{}.apk", std::process::id()));
+    std::fs::write(&apk, b"PK\x03\x04apk").unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.apps.set_downgrade(true);
+        s.apps.install(&g.app.jobs, &key, &dev, apk.clone());
+    }
+    g.until(Duration::from_secs(5), "asked", |a| a.ask.is_some());
+    let ask = g.app.ask.as_ref().unwrap();
+    assert!(matches!(
+        ask.action,
+        axross_android_buddy::ui::AskAction::InstallDowngrade(_)
+    ));
+    // yes before the phone was read again does nothing
+    if g.app.ask.as_ref().unwrap().identity.is_none() {
+        let mut early = g.app.ask.clone().unwrap();
+        early.identity = None;
+        g.app.ask = Some(early);
+        g.app.ask_yes();
+        let n = g.app.sessions[&key].notice.clone().unwrap();
+        assert!(n.0.contains("not checked"), "{n:?}");
+        let dev = g.app.sessions[&key].device.clone().unwrap();
+        g.app
+            .sessions
+            .get_mut(&key)
+            .unwrap()
+            .apps
+            .install(&g.app.jobs, &key, &dev, apk.clone());
+        g.until(Duration::from_secs(5), "asked again", |a| a.ask.is_some());
+    }
+    g.until(Duration::from_secs(5), "the phone read", |a| {
+        a.ask.as_ref().is_some_and(|q| q.identity.is_some())
+    });
+    let reads_after = f
+        .phone(id)
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .filter(|c| c.contains("boot_id"))
+        .count();
+    assert!(reads_after > reads_before, "not read when asked");
+    assert!(
+        !f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c.contains("install") && c.contains("-d")),
+        "installed before the yes"
+    );
+    let _ = std::fs::remove_file(&apk);
+}
+
 // --- the live view (P1) ---
 
 use axross_android_buddy::link::LinkState;
@@ -1359,6 +1438,8 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
     // the system store: asked with the serial typed; a wrong one does nothing
     let der = fixture("utc.der");
     let generation = g.app.sessions[&key].generation;
+    // (as the question has it once the phone was read when it opened)
+    let identity = g.app.sessions[&key].identity.clone();
     let ask = |typed: &str| axross_android_buddy::ui::Ask {
         key: key.clone(),
         generation,
@@ -1368,6 +1449,8 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
         action: axross_android_buddy::ui::AskAction::SystemCa(der.clone()),
         typed_needed: true,
         typed: typed.into(),
+        identity: identity.clone(),
+        seq: 0,
     };
     g.app.ask = Some(ask("CERT2"));
     g.app.ask_yes();

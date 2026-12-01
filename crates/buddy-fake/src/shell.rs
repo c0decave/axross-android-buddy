@@ -351,6 +351,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         "cmd" if args.first().map(|a| a.as_slice()) == Some(b"package") => {
             pm(slot, &args[1..], sink)
         }
+        "am" if args.first().map(|a| a.as_slice()) == Some(b"get-current-user") => {
+            sink.out(b"0\n")?;
+            Ok(0)
+        }
         "am" => {
             let comp = args
                 .iter()

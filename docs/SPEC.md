@@ -95,9 +95,10 @@ count is small (about 10 threads per phone).
 - **Identity snapshot** for gated actions: `{serial, transport_id, generation, ro.serialno,
   ro.product.device, ro.build.fingerprint, /proc/sys/kernel/random/boot_id}`. Fastboot uses
   `{serial, usb path, generation, product, serialno, is-userspace, unlocked, current-slot}`.
-  The snapshot is taken **when the question opens**, and scanning pauses while it is open. It is
-  re-read on the worker right before execution, with the device-list check last. Any mismatch
-  means nothing runs (section 8.5).
+  The snapshot is taken **when the question opens** (read on a worker; yes stays off until it
+  is there - review 1, L13), and scanning pauses while it is open. It is re-read on the worker
+  right before execution, with the device-list check last. Any mismatch means nothing runs
+  (section 8.5).
 - Labels use the shortest serial prefix that is unique among the listed phones (or head…tail).
   The full serial is in the tooltip and in every dialog.
 
@@ -285,8 +286,10 @@ current rotation.
     phone. On older phones it is pushed to `/data/local/tmp/buddy-<hex>.apk`, then `pm install`,
     then `rm -f`. Split APKs and XAPK/APKS go through `install-create/-write/-commit` sessions
     (P3).
-  - **Uninstall** (gate B) and "uninstall for user 0" for system apps (gate B with an
-    explanation; it can be undone with `cmd package install-existing`). Clear data
+  - **Uninstall** (gate B), always `pm uninstall --user <current user>` (`am get-current-user`):
+    other users and a work profile keep the app, and the question names them; for a system app
+    the question explains that it can be undone with `cmd package install-existing --user <n>`
+    (review 1, M8). An install with "allow older version" asks first (gate B). Clear data
     (`pm clear`, gate B). Disable/enable (`pm disable-user`/`enable`). Force stop.
   - **Backup:** `pm path` → pull every split into `<pkg>-<versionCode>/` with a `meta.json`
     (versionCode, versionName, SHA-256 per file, installer). App data:
@@ -332,9 +335,16 @@ current rotation.
   its own process group with CREATE_NO_WINDOW on Windows. Output is capped and cleaned.
   - Commands: getvar, reboot targets, set_active, flash (slot a, b or all), boot, erase, format,
     `flashing (un)lock[_critical]`, `oem (un)lock`, and `adb sideload`.
-  - Image checks: a regular file of at least 512 B; not a ZIP; a valid sparse header; not larger
-    than the partition; boot and vbmeta magic as warnings. A stamp (size, mtime_ns, inode, dev)
-    is re-checked right before running.
+  - Image checks: a regular file of at least 512 B; not a ZIP; a valid sparse header, and never
+    a sparse image for a boot-type partition (boot, init_boot, vendor_boot, vendor_kernel_boot,
+    recovery, dtbo, vbmeta*); not larger than the partition, whose size is the slot's on an A/B
+    phone (`partition-size:<p>_<slot>`; an unknown size is a warning); the magic of every
+    allow-listed partition (boot header, vendor boot header, DT table, AVB0, an ext4/EROFS/F2FS
+    file system) as warnings (review 1, M7). A stamp (size, mtime_ns, inode, dev) is re-checked
+    right before running.
+  - Identity: every variable of the first read must be there again and equal (one missing is a
+    change); serials that `fastboot -s` would take as `usb:`, `tcp:` or `udp:` targets are never
+    used (review 1, L13). Locking the bootloader says that the phone erases all its data.
   - **Destructive runs** go through a watchdog wrapper with a journal (0600 files in a 0700
     folder; an end mark with a random token). Quitting during a flash asks, and the default is
     "Keep waiting". The journal is reported at the next start.

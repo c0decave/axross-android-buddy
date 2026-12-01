@@ -118,10 +118,23 @@ fn success(out: &[u8]) -> Result<()> {
     }
 }
 
-pub fn uninstall(dev: &Device, package: &str) -> Result<()> {
+/// The phone's current user (`am get-current-user`; 0 where it can't say).
+pub fn current_user(dev: &Device) -> u32 {
+    dev.text(&Cmd::new("am").lit("get-current-user"))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Uninstalls `package` for `user` only (buddy review 1, M8): other users
+/// and a work profile keep it; a system app's update is removed for that
+/// user and the app can come back with `cmd package install-existing`.
+pub fn uninstall(dev: &Device, package: &str, user: u32) -> Result<()> {
     let out = dev.run(
         &Cmd::new("pm")
             .lit("uninstall")
+            .lit("--user")
+            .arg(&user.to_string())?
             .arg(cmd::package(package)?)?,
         &Ctl::timeout(Duration::from_secs(120)),
     )?;
@@ -250,6 +263,10 @@ pub fn export(
 pub struct Details {
     pub version_name: String,
     pub version_code: Option<u64>,
+    /// The users that have it installed (`User N: ... installed=true`).
+    pub installed_users: Vec<u32>,
+    /// The phone's current user (filled by [`details`]).
+    pub current_user: u32,
     /// Runtime permissions of user 0: (name, granted).
     pub runtime: Vec<(String, bool)>,
     /// Permissions the app asks for.
@@ -299,6 +316,15 @@ pub fn parse_details(text: &str, package: &str) -> Result<Details> {
     let mut d = Details::default();
     for l in &section {
         let t = l.trim();
+        if let Some(rest) = t.strip_prefix("User ")
+            && let Some((n, attrs)) = rest.split_once(':')
+            && let Ok(n) = n.trim().parse::<u32>()
+            && attrs.split_whitespace().any(|a| a == "installed=true")
+            && !d.installed_users.contains(&n)
+            && d.installed_users.len() < 64
+        {
+            d.installed_users.push(n);
+        }
         if let Some(v) = t.strip_prefix("versionName=")
             && d.version_name.is_empty()
         {
@@ -363,7 +389,9 @@ pub fn details(dev: &Device, package: &str) -> Result<Details> {
             .arg(cmd::package(package)?)?,
         &Ctl::timeout(Duration::from_secs(30)),
     )?;
-    parse_details(&out.stdout_text(), package)
+    let mut d = parse_details(&out.stdout_text(), package)?;
+    d.current_user = current_user(dev);
+    Ok(d)
 }
 
 /// Grants or revokes a runtime permission, then reads it back.
@@ -629,11 +657,15 @@ mod tests {
       runtime permissions:
         android.permission.CAMERA: granted=false, flags=[ USER_SENSITIVE ]
         android.permission.READ_CONTACTS: granted=true
+    User 10: ceDataInode=2 installed=true
+    User 11: ceDataInode=0 installed=false
   Package [org.other] (def):
     versionName=9
 ";
         let d = parse_details(real, "org.x.y").unwrap();
         assert_eq!(d.version_name, "1.2");
+        // the users that have it (review 1, M8: named in the question)
+        assert_eq!(d.installed_users, vec![0, 10]);
         assert_eq!(d.version_code, Some(42));
         assert_eq!(
             d.requested,

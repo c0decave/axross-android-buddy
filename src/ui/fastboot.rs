@@ -51,6 +51,8 @@ pub struct FbPane {
     pub image: String,
     pub slot: Option<Slot>,
     pub checked: Option<(PathBuf, String, ImageCheck)>,
+    /// The slot the image was checked for (its size is that slot's).
+    pub checked_slot: Option<Option<Slot>>,
     check_since: Option<Instant>,
     pub erase_part: String,
     pub ask: Option<FbAsk>,
@@ -71,6 +73,7 @@ impl FbPane {
             image: String::new(),
             slot: None,
             checked: None,
+            checked_slot: None,
             check_since: None,
             erase_part: String::new(),
             ask: None,
@@ -104,6 +107,7 @@ impl FbPane {
                             self.partition.trim().to_owned(),
                             c,
                         ));
+                        self.checked_slot = Some(self.slot);
                         self.notice = None;
                     }
                     Err(e) => {
@@ -146,10 +150,14 @@ impl FbPane {
         let (warnings, stamp) = match (&change, &self.checked) {
             (
                 Change::Flash {
-                    image, partition, ..
+                    image,
+                    partition,
+                    slot,
                 },
                 Some((p, part, c)),
-            ) if p == image && part == partition => (c.warnings.clone(), Some(c.stamp.clone())),
+            ) if p == image && part == partition && self.checked_slot == Some(*slot) => {
+                (c.warnings.clone(), Some(c.stamp.clone()))
+            }
             (Change::Boot(image), Some((p, _, c))) if p == image => {
                 (c.warnings.clone(), Some(c.stamp.clone()))
             }
@@ -296,7 +304,7 @@ impl FbPane {
                     let size = self
                         .vars
                         .as_ref()
-                        .and_then(|v| fb::partition_size(v, &part));
+                        .and_then(|v| fb::partition_size(v, &part, self.slot));
                     self.check_since = Some(Instant::now());
                     fb::check(
                         jobs,
@@ -310,7 +318,7 @@ impl FbPane {
                 let matches = self.checked.as_ref().is_some_and(|(p, part, _)| {
                     p.as_path() == std::path::Path::new(self.image.trim())
                         && part == self.partition.trim()
-                });
+                }) && self.checked_slot == Some(self.slot);
                 if ui
                     .add_enabled(matches, egui::Button::new("Flash…"))
                     .clicked()

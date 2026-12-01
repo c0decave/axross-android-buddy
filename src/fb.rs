@@ -136,12 +136,50 @@ pub fn vars(jobs: &Jobs, fb: Fastboot, key: FbKey) {
 }
 
 /// The partition's size from `getvar all` (`partition-size:<p>: 0x...`).
+/// On an A/B phone only `<p>_a` and `<p>_b` have sizes (buddy review 1,
+/// M7): the slot written is looked up - the one given, both (the smaller),
+/// or the current slot. None when it is not known (then the question needs
+/// the typed serial).
 pub fn partition_size(
     vars: &std::collections::BTreeMap<String, String>,
     partition: &str,
+    slot: Option<buddy_fastboot::Slot>,
 ) -> Option<u64> {
-    let v = vars.get(&format!("partition-size:{partition}"))?;
-    u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+    let size = |p: &str| {
+        let v = vars.get(&format!("partition-size:{p}"))?;
+        u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
+    };
+    let has_suffix = partition.ends_with("_a") || partition.ends_with("_b");
+    if has_suffix {
+        return size(partition);
+    }
+    use buddy_fastboot::Slot;
+    match slot {
+        Some(Slot::A) => size(&format!("{partition}_a")),
+        Some(Slot::B) => size(&format!("{partition}_b")),
+        Some(Slot::All) => {
+            let (a, b) = (
+                size(&format!("{partition}_a")),
+                size(&format!("{partition}_b")),
+            );
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                _ => size(partition),
+            }
+        }
+        _ => size(partition).or_else(|| {
+            let cur = vars
+                .get("current-slot")?
+                .trim()
+                .trim_start_matches('_')
+                .to_owned();
+            if cur == "a" || cur == "b" {
+                size(&format!("{partition}_{cur}"))
+            } else {
+                None
+            }
+        }),
+    }
 }
 
 pub fn check(jobs: &Jobs, key: FbKey, image: PathBuf, partition: String, size: Option<u64>) {
@@ -193,4 +231,30 @@ pub fn change(
         );
         send(jobs, FbEvent::Journals(journals(&journal_dir())));
     });
+}
+
+#[cfg(test)]
+mod review1 {
+    use super::*;
+    use buddy_fastboot::Slot;
+
+    /// Review 1, M7: on an A/B phone the size is the slot's.
+    #[test]
+    fn partition_sizes_by_slot() {
+        let vars = buddy_fastboot::parse_vars(
+            "(bootloader) partition-size:boot_a: 0x4000000\n(bootloader) partition-size:boot_b: 0x2000000\n(bootloader) current-slot: b\n(bootloader) partition-size:misc: 0x100000\n",
+        );
+        assert_eq!(partition_size(&vars, "boot", None), Some(0x2000000));
+        assert_eq!(
+            partition_size(&vars, "boot", Some(Slot::A)),
+            Some(0x4000000)
+        );
+        assert_eq!(
+            partition_size(&vars, "boot", Some(Slot::All)),
+            Some(0x2000000)
+        );
+        assert_eq!(partition_size(&vars, "boot_a", None), Some(0x4000000));
+        assert_eq!(partition_size(&vars, "misc", None), Some(0x100000));
+        assert_eq!(partition_size(&vars, "dtbo", None), None);
+    }
 }

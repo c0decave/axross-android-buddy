@@ -148,6 +148,7 @@ impl Session {
 }
 
 /// A question before an action that loses data (gate B, SPEC section 8.5).
+#[derive(Clone)]
 pub struct Ask {
     pub key: DeviceKey,
     pub generation: u64,
@@ -158,11 +159,20 @@ pub struct Ask {
     /// Gate A: the phone's serial must be typed.
     pub typed_needed: bool,
     pub typed: String,
+    /// The phone's identity read when the question opened (review 1, L13);
+    /// None while it is read - yes is off until then.
+    pub identity: Option<Identity>,
+    /// Which question (the identity read answers this one only).
+    pub seq: u64,
 }
 
+#[derive(Clone)]
 pub enum AskAction {
     Delete(Vec<Vec<u8>>),
-    Uninstall(String),
+    /// The package, and the user it goes for.
+    Uninstall(String, u32),
+    /// APKs installed with "allow older version".
+    InstallDowngrade(Vec<PathBuf>),
     ClearData(String),
     Reboot(RebootTarget),
     /// Gate A: a CA into the system store until the next restart (root).
@@ -178,6 +188,8 @@ pub struct App {
     pub server_down: Option<String>,
     /// A thread that could not be started (said until dismissed).
     pub spawn_error: Option<String>,
+    /// The number of the last question asked.
+    pub ask_seq: u64,
     pub devices: Vec<DeviceEntry>,
     pub have_list: bool,
     gens: HashMap<DeviceKey, (u64, DeviceState)>,
@@ -234,6 +246,7 @@ impl App {
             hub_cancel,
             server_down: None,
             spawn_error: None,
+            ask_seq: 0,
             devices: Vec::new(),
             have_list: false,
             gens: HashMap::new(),
@@ -460,6 +473,27 @@ impl App {
             } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.apps.details_loaded(package, result);
+                }
+            }
+            Event::AskIdentity { key, seq, result } => {
+                if let Some(ask) = &mut self.ask
+                    && ask.key == key
+                    && ask.seq == seq
+                {
+                    match result {
+                        Ok(i) => ask.identity = Some(i),
+                        Err(e) => {
+                            self.ask = None;
+                            if let Some(s) = self.sessions.get_mut(&key) {
+                                s.notice = Some((
+                                    format!(
+                                        "The phone could not be checked: {e}. Nothing was done."
+                                    ),
+                                    true,
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             Event::Link { key, link, ev } => {
@@ -874,6 +908,13 @@ impl App {
             && identity.is_some()
         {
             let typed_needed = matches!(action, AskAction::SystemCa(_));
+            self.ask_seq += 1;
+            let seq = self.ask_seq;
+            // the phone as it is now, not as it was when it was opened
+            let needs_identity = !matches!(action, AskAction::Reboot(_));
+            if needs_identity {
+                ops::ask_identity(&self.jobs, key.clone(), dev.clone(), seq);
+            }
             self.ask = Some(Ask {
                 key: key.clone(),
                 generation: s.generation,
@@ -883,6 +924,8 @@ impl App {
                 action,
                 typed_needed,
                 typed: String::new(),
+                identity: None,
+                seq,
             });
         }
     }
@@ -921,6 +964,10 @@ impl App {
             }
             ui.add_space(8.0);
             let typed_ok = !ask.typed_needed || ask.typed == s.entry.serial;
+            let checked = ask.identity.is_some() || matches!(ask.action, AskAction::Reboot(_));
+            if !checked {
+                ui.label(RichText::new("Checking the phone…").weak());
+            }
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
                 // (Cancel has the focus: Enter never confirms by accident)
@@ -935,7 +982,7 @@ impl App {
                 }
                 if ui
                     .add_enabled(
-                        typed_ok,
+                        typed_ok && checked,
                         egui::Button::new(
                             RichText::new(&ask.confirm).color(Color32::from_rgb(0xd0, 0x50, 0x40)),
                         ),
@@ -971,10 +1018,25 @@ impl App {
             return;
         };
         // the phone must be the one asked about: same generation, open,
-        // and its identity is checked again on the worker
-        let (Some(dev), Some(identity)) = (s.ready().cloned(), s.identity.clone()) else {
+        // and its identity - read when the question opened - is checked
+        // again on the worker
+        let Some(dev) = s.ready().cloned() else {
             s.notice = Some(("The phone is gone: nothing was done.".into(), true));
             return;
+        };
+        let identity = match (&ask.identity, &ask.action) {
+            (Some(i), _) => i.clone(),
+            (None, AskAction::Reboot(_)) => match s.identity.clone() {
+                Some(i) => i,
+                None => return,
+            },
+            (None, _) => {
+                s.notice = Some((
+                    "The phone was not checked yet: nothing was done.".into(),
+                    true,
+                ));
+                return;
+            }
         };
         if s.generation != ask.generation {
             s.notice = Some((
@@ -985,13 +1047,21 @@ impl App {
         }
         let (pane, change) = match ask.action {
             AskAction::Delete(paths) => (Pane::Files, ops::Change::Delete { paths, identity }),
-            AskAction::Uninstall(package) => {
-                (Pane::Apps, ops::Change::Uninstall { package, identity })
-            }
+            AskAction::Uninstall(package, user) => (
+                Pane::Apps,
+                ops::Change::Uninstall {
+                    package,
+                    user,
+                    identity,
+                },
+            ),
             AskAction::ClearData(package) => {
                 (Pane::Apps, ops::Change::ClearData { package, identity })
             }
             AskAction::Reboot(target) => (Pane::Info, ops::Change::Reboot { target }),
+            AskAction::InstallDowngrade(apks) => {
+                (Pane::Apps, ops::Change::InstallDowngrade { apks, identity })
+            }
             AskAction::SystemCa(der) => {
                 if ask.typed_needed && ask.typed != s.entry.serial {
                     s.notice = Some((

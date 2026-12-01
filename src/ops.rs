@@ -185,6 +185,8 @@ pub enum Change {
     },
     Uninstall {
         package: String,
+        /// The user it goes for (the others keep it).
+        user: u32,
         identity: Identity,
     },
     ClearData {
@@ -210,6 +212,12 @@ pub enum Change {
         package: String,
         enabled: bool,
     },
+    /// Gate B (review 1, L13): an install that may put an older version
+    /// over a newer one, checked against the identity first.
+    InstallDowngrade {
+        apks: Vec<PathBuf>,
+        identity: Identity,
+    },
 }
 
 pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Change) {
@@ -233,11 +241,15 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                     .and_then(|_| files::delete(&dev, &paths, &cancel))
                     .map(|_| format!("{} deleted", paths.len())),
             ),
-            Change::Uninstall { package, identity } => (
+            Change::Uninstall {
+                package,
+                user,
+                identity,
+            } => (
                 format!("Uninstall {package}"),
                 identity::verify(&dev, &identity)
-                    .and_then(|_| packages::uninstall(&dev, &package))
-                    .map(|_| "uninstalled".to_owned()),
+                    .and_then(|_| packages::uninstall(&dev, &package, user))
+                    .map(|_| format!("uninstalled for user {user}")),
             ),
             Change::ClearData { package, identity } => (
                 format!("Clear data of {package}"),
@@ -284,6 +296,23 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                         "enabled".to_owned()
                     } else {
                         "disabled".to_owned()
+                    }
+                }),
+            ),
+            Change::InstallDowngrade { apks, identity } => (
+                format!("Install {} APK(s) (older version allowed)", apks.len()),
+                identity::verify(&dev, &identity).and_then(|_| {
+                    let opts = packages::InstallOptions {
+                        replace: true,
+                        downgrade: true,
+                        grant: false,
+                    };
+                    if apks.len() == 1 {
+                        packages::install(&dev, &apks[0], opts, &cancel, &mut |_, _| {})
+                            .map(|_| "installed".to_owned())
+                    } else {
+                        packages::install_split(&dev, &apks, opts, &cancel, &mut |_, _| {})
+                            .map(|_| "installed".to_owned())
                     }
                 }),
             ),
@@ -710,6 +739,15 @@ pub fn sync_run(
 }
 
 // --- P3: apps and system ---
+
+/// The phone's identity read for a question that just opened (review 1,
+/// L13: taken when asked, not when the phone was opened).
+pub fn ask_identity(jobs: &Jobs, key: DeviceKey, dev: Device, seq: u64) {
+    jobs.spawn("ask-identity", move |jobs| {
+        let result = identity::read(&dev).map_err(s);
+        jobs.send(Event::AskIdentity { key, seq, result }, None);
+    });
+}
 
 pub fn app_details(jobs: &Jobs, key: DeviceKey, dev: Device, package: String) {
     jobs.spawn("app-details", move |jobs| {

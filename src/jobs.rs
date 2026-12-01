@@ -144,6 +144,12 @@ pub enum Event {
         key: DeviceKey,
         result: Result<(Vec<u8>, egui::ColorImage), String>,
     },
+    /// The identity read for the question `seq`.
+    AskIdentity {
+        key: DeviceKey,
+        seq: u64,
+        result: Result<buddy_device::identity::Identity, String>,
+    },
 }
 
 /// Which pane an action belongs to.

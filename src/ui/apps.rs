@@ -25,6 +25,8 @@ pub struct AppsPane {
     install_path: String,
     replace: bool,
     downgrade: bool,
+    /// A question made outside ui() (an install dropped on the window).
+    pending_ask: Option<(String, String, String, AskAction)>,
     /// The selected app's details (package, what dumpsys said).
     pub details: Option<(String, Result<Details, String>)>,
     details_for: Option<String>,
@@ -68,6 +70,32 @@ impl AppsPane {
         self.selected = Some(name.to_owned());
     }
 
+    /// "Allow older version" (the tests: as the checkbox).
+    pub fn set_downgrade(&mut self, on: bool) {
+        self.downgrade = on;
+    }
+
+    /// An install that may downgrade: asked first (gate B).
+    fn ask_downgrade(&mut self, apks: Vec<PathBuf>) {
+        let names: Vec<String> = apks
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        self.pending_ask = Some((
+            "Install an older version".into(),
+            format!(
+                "Install {} with \"allow older version\" on? An older version over a newer one can lose the app's data or bring back fixed security problems.",
+                names.join(", ")
+            ),
+            "Install".into(),
+            AskAction::InstallDowngrade(apks),
+        ));
+    }
+
     pub fn install_split(
         &mut self,
         jobs: &Jobs,
@@ -75,6 +103,10 @@ impl AppsPane {
         dev: &Device,
         apks: Vec<PathBuf>,
     ) {
+        if self.downgrade {
+            self.ask_downgrade(apks);
+            return;
+        }
         let opts = InstallOptions {
             replace: self.replace,
             downgrade: self.downgrade,
@@ -84,6 +116,10 @@ impl AppsPane {
     }
 
     pub fn install(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, apk: PathBuf) {
+        if self.downgrade {
+            self.ask_downgrade(vec![apk]);
+            return;
+        }
         let opts = InstallOptions {
             replace: self.replace,
             downgrade: self.downgrade,
@@ -104,6 +140,9 @@ impl AppsPane {
         if !self.started {
             self.started = true;
             self.load(jobs, key, dev);
+        }
+        if let Some(a) = self.pending_ask.take() {
+            *ask = Some(a);
         }
         ui.horizontal(|ui| {
             if ui.button("Refresh").clicked() {
@@ -211,17 +250,37 @@ impl AppsPane {
                     AskAction::ClearData(name.clone()),
                 ));
             }
-            if ui.button("Uninstall…").clicked() {
+            // (for the phone's current user only; the others are named:
+            // buddy review 1, M8 - needs the details read)
+            let details = self.details.as_ref().filter(|(p, _)| p == &name).and_then(|(_, d)| d.as_ref().ok());
+            if ui
+                .add_enabled(details.is_some(), egui::Button::new("Uninstall…"))
+                .on_disabled_hover_text("Reading the app's details…")
+                .clicked()
+                && let Some(d) = details
+            {
                 let system = pkg.as_ref().is_some_and(|p| p.system);
+                let user = d.current_user;
+                let others: Vec<String> = d
+                    .installed_users
+                    .iter()
+                    .filter(|u| **u != user)
+                    .map(|u| format!("user {u}"))
+                    .collect();
+                let keep = if others.is_empty() {
+                    String::new()
+                } else {
+                    format!(" It stays installed for {} (another user or a work profile).", others.join(", "))
+                };
                 *ask = Some((
                     "Uninstall".into(),
                     if system {
-                        format!("{name} is a system app. Uninstalling it may fail or leave the phone without a function it needs.")
+                        format!("{name} is a system app: its updates and data are removed for user {user}, and the app is hidden for that user. It can come back with `cmd package install-existing --user {user} {name}`. Uninstalling it may leave the phone without a function it needs.{keep}")
                     } else {
-                        format!("Uninstall {name} and delete its data?")
+                        format!("Uninstall {name} for user {user} and delete its data for that user?{keep}")
                     },
                     "Uninstall".into(),
-                    AskAction::Uninstall(name.clone()),
+                    AskAction::Uninstall(name.clone(), user),
                 ));
             }
         });

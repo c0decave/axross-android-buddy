@@ -64,8 +64,14 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A serial as fastboot prints it (the same rule as ADB's).
+/// A serial as fastboot prints it (the same rule as ADB's), and never one
+/// `fastboot -s` takes for a USB path or a network target (`usb:1-4`,
+/// `tcp:host`, `udp:host`: buddy review 1, L13).
 pub fn valid_serial(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    if l.starts_with("usb:") || l.starts_with("tcp:") || l.starts_with("udp:") {
+        return false;
+    }
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 128
@@ -346,7 +352,7 @@ impl Change {
                     "unlock the bootloader: the phone erases ALL its data, and its security is lowered".into()
                 }
                 Lock::Lock | Lock::LockCritical => {
-                    "lock the bootloader: with software that is not the maker's, the phone may no longer start".into()
+                    "lock the bootloader: the phone erases ALL its data, and with software that is not the maker's it may no longer start".into()
                 }
             },
             Change::Boot(i) => format!("start {} once (nothing is written)", i.display()),
@@ -384,14 +390,15 @@ impl Identity {
     }
 
     /// Ok only when `now` (read right before the change) is the same phone:
-    /// the variables both reads have are equal, it is the only phone with
-    /// its serial, on the same USB port.
+    /// every variable the first read had is there again and equal (one
+    /// missing now is a change: buddy review 1, L13), it is the only phone
+    /// with its serial, on the same USB port.
     pub fn same(&self, devices: &[FbDevice], now_vars: &BTreeMap<String, String>) -> Result<()> {
         for (k, v) in &self.vars {
-            if let Some(n) = now_vars.get(k)
-                && n != v
-            {
-                return Err(Error::Changed(format!("{k} is now {n}, was {v}")));
+            match now_vars.get(k) {
+                Some(n) if n == v => {}
+                Some(n) => return Err(Error::Changed(format!("{k} is now {n}, was {v}"))),
+                None => return Err(Error::Changed(format!("{k} could not be read again"))),
             }
         }
         let same: Vec<&FbDevice> = devices.iter().filter(|d| d.serial == self.serial).collect();
@@ -488,9 +495,35 @@ mod tests {
         assert!(id.same(&[moved], &vars).is_err());
         assert!(id.same(&[dev.clone(), dev.clone()], &vars).is_err());
         assert!(id.same(&[], &vars).is_err());
-        // a variable the new read does not have is not compared
+        // a variable the new read does not have is a change (review 1,
+        // L13: an empty re-read passed on the serial alone)
         let mut fewer = vars.clone();
         fewer.remove("product");
-        assert!(id.same(&[dev], &fewer).is_ok());
+        assert!(id.same(std::slice::from_ref(&dev), &fewer).is_err());
+        assert!(
+            id.same(std::slice::from_ref(&dev), &BTreeMap::new())
+                .is_err()
+        );
+        // a variable neither read has is not asked for
+        let mut extra = vars.clone();
+        extra.remove("other");
+        assert!(id.same(&[dev], &extra).is_ok());
+    }
+
+    /// Review 1, L13: serials that `fastboot -s` reads as a USB path or a
+    /// network target are never taken.
+    #[test]
+    fn serials_that_are_targets_are_refused() {
+        for s in ["usb:1-4", "tcp:10.0.0.2", "udp:host", "USB:1-1"] {
+            assert!(!valid_serial(s), "{s}");
+        }
+        assert!(valid_serial("emulator-5554") && valid_serial("R58M12345"));
+        let d = parse_devices("usb:1-4\tfastboot\nGOOD\tfastboot\n");
+        assert_eq!(d.len(), 1);
+        assert!(
+            Change::Flashing(Lock::Lock)
+                .describe()
+                .contains("erases ALL its data")
+        );
     }
 }

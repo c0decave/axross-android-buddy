@@ -218,10 +218,22 @@ fn packages_list_install_uninstall_export() {
         std::fs::read(out.join("base.apk")).unwrap(),
         b"PK\x03\x04apk"
     );
-    packages::uninstall(&d, "org.example.notes").unwrap();
-    assert!(packages::uninstall(&d, "org.example.notes").is_err());
+    // for the current user only (review 1, M8)
+    let user = packages::current_user(&d);
+    assert_eq!(user, 0);
+    packages::uninstall(&d, "org.example.notes", user).unwrap();
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c == "pm uninstall --user 0 org.example.notes"),
+        "not for one user"
+    );
+    assert!(packages::uninstall(&d, "org.example.notes", user).is_err());
     assert!(matches!(
-        packages::uninstall(&d, "x; reboot"),
+        packages::uninstall(&d, "x; reboot", user),
         Err(AdbError::Refused(_))
     ));
     let _ = std::fs::remove_dir_all(&dir);

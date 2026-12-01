@@ -17,9 +17,11 @@ The first release: the Android part of axross, written fresh in Rust.
   its switch on the phone; `screencap` mirroring without it.
 - **Messenger apps** (WhatsApp, Signal, Telegram, Threema, Element, SMS)
   from the live view: typing bound to the field and chat it began in
-  (nothing is typed, and Enter is held, once the phone shows another);
-  files into a chat through the app's share screen; the clipboard both
-  ways (password-manager clips are never read); the notification mirror
+  (nothing is typed, no editing key goes, and Enter is held, once the
+  phone shows another; a dropped piece holds it too; two chats with the
+  same title in one reused view are a stated limit); files into a chat
+  through the app's share screen; the clipboard both ways (clips marked
+  sensitive are never read); the notification mirror
   (off by default; opening and quick replies need the control switch);
   keep the screen on (the phone's switch, off by default).
 - **Messages and contacts** through the companion: every send asked

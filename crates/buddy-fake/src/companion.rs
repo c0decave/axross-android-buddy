@@ -128,6 +128,8 @@ pub struct FakeCompanion {
     pub phone_clip_sensitive: bool,
     /// Whether Android lets the companion press Enter (11+).
     pub can_enter: bool,
+    /// Revision 4 from buddy review 5: input.check.
+    pub can_check: bool,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -250,6 +252,7 @@ impl FakeCompanion {
             awake: false,
             phone_clip_sensitive: false,
             can_enter: true,
+            can_check: true,
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -523,6 +526,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             "clipboard.clear",
                             "keep_awake",
                         ]);
+                        if c.can_check {
+                            caps.push("input.check");
+                        }
                     }
                     let name = {
                         let mut p = slot.phone.lock().unwrap();
@@ -805,7 +811,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             let token = nonce()[..32].to_owned();
                             cc.issued.insert(token.clone(), f.clone());
                             json!({"field": token, "package": f.package,
-                                   "password": f.password, "multiline": f.multiline})
+                                   "password": f.password, "multiline": f.multiline,
+                                   "conversation": if f.context.is_empty() { "none" } else { "title" }})
                         }
                     };
                     if let Some(next) = cc.focus_moves_to.take() {
@@ -887,7 +894,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     }
                 }
                 // the field and chat the token was given for, or refused
-                "input.text" | "input.enter"
+                "input.text" | "input.enter" | "input.check"
                     if params
                         .get("field")
                         .and_then(Value::as_str)
@@ -898,6 +905,15 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         }) =>
                 {
                     err(&id, "focus_changed", Value::Null)
+                }
+                "input.check" if !c.control => {
+                    err(&id, "opt_in_required", json!({"optin": "control"}))
+                }
+                "input.check" => {
+                    let mut p = slot.phone.lock().unwrap();
+                    let cc = p.companion.as_mut().unwrap();
+                    cc.inputs.push(("input.check".into(), params.clone()));
+                    ok(&id, json!({}))
                 }
                 "input.enter" if !c.can_enter => err(&id, "not_implemented", Value::Null),
                 "input.enter" => {

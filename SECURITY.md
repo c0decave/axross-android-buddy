@@ -37,8 +37,9 @@ against a computer the user allowed ADB to (ADB itself is that).
 - The phone's clipboard is read only when the user clicks **Phone
   clipboard → here** (the phone shows a notification for each read): text
   goes into this computer's clipboard, an image into the folder the user
-  chose. A clip the phone marks sensitive (a password manager's copy) is
-  never sent. This computer's clipboard history or cloud sync may keep
+  chose. A clip the phone marks sensitive (`EXTRA_IS_SENSITIVE`, Android
+  13's flag, which password managers that use it set) is never sent; a
+  clip from an app that does not mark it is sent like any other. This computer's clipboard history or cloud sync may keep
   what is copied there.
 
 ## Text goes only where the typing began
@@ -46,15 +47,24 @@ against a computer the user allowed ADB to (ADB itself is that).
 With companion revision 4, a typing run is bound to the field focused
 when it begins: the companion gives a token for that field and keeps its
 node (window and source node), its app and a hash of the conversation
-around it (window title, toolbar and heading texts - never sent). Every
-piece of the run, its Enter (the field's own IME action) and a paste
-(sent as typing) go with that token; the companion refuses them unless the
-focused field is that same node in the same app and conversation. After a
-refusal the rest of the run is dropped and Enter is held until the user
-clicks into the view again, and the program says so. What is guaranteed is
-exactly this check: a chat that reuses the same view and exposes no title
-or heading of its own can't be told apart. Text is never typed late either
-(input carries an expiry: the chaos review's BUG-15). Without the
+around it (the chat title above the field without its subtitle, the
+window's and pane's titles, the field's view-id path and window - never
+sent). Every piece of the run, its Enter (the field's own IME action) and
+a paste (sent as typing) go with that token; the companion refuses them
+unless the focused field is that same node in the same app and
+conversation. An editing key (Backspace, Delete, the arrows, Home/End)
+goes by ADB, which the companion can't see: it goes only after the
+companion confirmed the same check right before it (`input.check`); it
+never ends the run. After a refusal - or a piece of text dropped because
+the phone did not answer in time - the rest of the run is dropped and
+Enter is held until the user chooses a field again (a click, a swipe, an
+app, Back/Home/Recents, Tab), and the program says so; no key lets it go.
+What is guaranteed is exactly this check, and between `input.check` and
+its key a few milliseconds remain. Two chats with the same title shown in
+the same reused view can't be told apart, nor chats whose app shows no
+title the companion can read (the view says so when such a run begins).
+Text is never typed late either (input carries an expiry: the chaos
+review's BUG-15), and a late piece never leaves a hole in a sent message. Without the
 companion's field check (an older companion, or "control over ADB"
 chosen) there is no such guarantee. Password fields are never read, never
 typed as keys and never pasted: the companion sets them whole.

@@ -812,10 +812,10 @@ impl ScreenPane {
             ui.checkbox(&mut self.right_click_long_press, "Right click = long press");
             if ui
                 .checkbox(&mut self.keep_awake, "Keep the screen on")
-                .on_hover_text("While the view runs - only if allowed on the phone too (the companion's \"Keep the screen on\" switch); it ends with the connection")
+                .on_hover_text("While the view runs - only if allowed on the phone too (the companion's \"Keep the screen on\" switch); it ends with the connection, and at once when unticked")
                 .changed()
             {
-                // (takes effect with the next start of the view)
+                self.send(Cmd2::KeepAwake(self.keep_awake));
             }
             let mut m = self.mirror;
             if ui

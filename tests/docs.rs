@@ -61,3 +61,22 @@ fn the_spec_describes_the_clipboard_as_built() {
     let table = flat(&spec);
     assert!(!table.contains("the phone user taps \"Send clipboard to computer\""));
 }
+
+/// Review 5, N5-L6/L13: the typing claims say their limits, the clipboard
+/// claim says "marked sensitive", and an unsigned macOS app is explained.
+#[test]
+fn the_claims_say_their_limits() {
+    let readme = flat(&file("README.md"));
+    let security = flat(&file("SECURITY.md"));
+    for d in [&readme, &security] {
+        assert!(d.contains("same title"), "the same-title limit");
+        assert!(!d.contains("password-manager clips are never"));
+        assert!(!d.contains("(a password manager's copy) is never sent"));
+    }
+    assert!(readme.contains("never lets a held Enter go"));
+    assert!(security.contains("no key lets it go"));
+    assert!(readme.contains("not signed or notarised"));
+    assert!(readme.contains("Privacy & Security"));
+    let changelog = flat(&file("CHANGELOG.md"));
+    assert!(!changelog.contains("password-manager clips are never read"));
+}

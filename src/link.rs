@@ -274,6 +274,9 @@ pub struct LinkInfo {
     pub clipboard_clear: bool,
     pub keep_awake_cap: bool,
     pub keep_awake: bool,
+    /// Review 5: input.check - an editing key is checked against the
+    /// typing run's field before it goes.
+    pub check: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -338,6 +341,9 @@ pub enum Cmd2 {
     ClipboardGet(PathBuf),
     /// The notification mirror on or off (off by default; memory only).
     Mirror(bool),
+    /// The view's "Keep the screen on" box, ticked or not (at once, also
+    /// mid-view: review 5, N5-L2).
+    KeepAwake(bool),
     NoteOpen(String),
     NoteReply(String, String),
     /// An app started from the launcher row.
@@ -346,6 +352,31 @@ pub enum Cmd2 {
 
 impl Cmd2 {
     /// What it is called when it steers the phone (input), else None.
+    /// Whether this chooses a field or a screen on the phone - a typing
+    /// run ends with it (and a held Enter is let go). Editing keys, the
+    /// volume and power keys don't (review 5, N5-M1).
+    pub fn ends_run(&self) -> bool {
+        match self {
+            Cmd2::Tap(..)
+            | Cmd2::LongPress(..)
+            | Cmd2::Swipe(..)
+            | Cmd2::Global(_)
+            | Cmd2::Launch(_)
+            | Cmd2::NoteOpen(_) => true,
+            Cmd2::Key(code) => !editing_key(*code) && !matches!(code, 24 | 25 | 26 | 164),
+            _ => false,
+        }
+    }
+
+    /// Part of a typed message: text, a paste, its Enter, an editing key.
+    pub fn is_typing(&self) -> bool {
+        match self {
+            Cmd2::Text(_) | Cmd2::Paste(_) | Cmd2::Enter { .. } => true,
+            Cmd2::Key(code) => editing_key(*code),
+            _ => false,
+        }
+    }
+
     pub fn input_name(&self) -> Option<&'static str> {
         Some(match self {
             Cmd2::Tap(..) => "Tap",
@@ -724,10 +755,14 @@ impl Supervisor {
             clipboard_clear: h.has("clipboard.clear"),
             keep_awake_cap: h.has("keep_awake"),
             keep_awake: h.optins.keep_awake,
+            check: h.has("input.check"),
         };
         self.display = h.display.map(|d| (d.width, d.height));
         self.emit(LinkEvent::Info(self.info.clone()));
         self.control = Some(control);
+        // (a new session: the old one's wake lock went with it - asked for
+        // again at once, review 5, N5-L2)
+        self.awake_at = None;
         if !h.has("screen.jpeg") {
             return Outcome::Mirror(
                 "the companion has no screen stream (revision 3 needed)".into(),
@@ -1008,6 +1043,11 @@ impl Supervisor {
         if self.input_by_adb() || self.switches_at.is_some_and(|t| t.elapsed() < SWITCH_FRESH) {
             return;
         }
+        self.read_switches();
+    }
+
+    /// The phone's switches read now (`status`), whatever way input goes.
+    fn read_switches(&mut self) {
         let Some(c) = self.control.as_ref().filter(|c| c.is_open()) else {
             return;
         };
@@ -1033,6 +1073,11 @@ impl Supervisor {
         self.info.share = b("share", self.info.share);
         self.info.notifications = b("notifications", self.info.notifications);
         self.info.keep_awake = b("keep_awake", self.info.keep_awake);
+        if self.info.keep_awake != before.keep_awake {
+            // (switched off: the companion let the lock go; on: asked for
+            // at the next tick, not after AWAKE_RENEW)
+            self.awake_at = None;
+        }
         if self.info != before {
             self.emit(LinkEvent::Info(self.info.clone()));
         }
@@ -1074,6 +1119,15 @@ impl Supervisor {
                 None
             };
             if let Some(why) = why {
+                // a dropped piece of typing (or its Enter, or an editing
+                // key) is a hole in the message: the rest is not typed and
+                // Enter is held, as after a refusal (review 5, N5-M2)
+                let why = if c.is_typing() {
+                    self.hold_run();
+                    format!("{why}: {HELD}")
+                } else {
+                    why
+                };
                 self.emit(LinkEvent::Done(what.into(), Err(why)));
                 return;
             }
@@ -1087,18 +1141,12 @@ impl Supervisor {
         if matches!(c, Cmd2::Key(_) | Cmd2::Global(_) | Cmd2::Paste(_)) {
             self.refresh_switches();
         }
-        // the user acts on the phone (a tap, a key, an app): a new typing
-        // run begins with the next text - bound to the field then
-        if matches!(
-            c,
-            Cmd2::Tap(..)
-                | Cmd2::LongPress(..)
-                | Cmd2::Swipe(..)
-                | Cmd2::Key(_)
-                | Cmd2::Global(_)
-                | Cmd2::Launch(_)
-                | Cmd2::NoteOpen(_)
-        ) {
+        // the user chooses a field or a screen (a tap, a swipe, an app,
+        // Back/Home/Recents, Tab): a new typing run begins with the next
+        // text - bound to the field then. Editing keys (Backspace, the
+        // arrows, ...) choose nothing: they never end a run, and never
+        // release a held Enter (review 5, N5-M1)
+        if c.ends_run() {
             self.end_run();
         }
         let (what, r): (String, Result<String, String>) = match c {
@@ -1114,6 +1162,9 @@ impl Supervisor {
                 let pts: Vec<(u32, u32)> =
                     pts.iter().map(|&(x, y)| self.to_display(x, y)).collect();
                 ("Swipe".into(), self.gesture_swipe(&pts, ms))
+            }
+            Cmd2::Key(code) if editing_key(code) && self.checked_run() => {
+                ("Key".into(), self.edit_key(code))
             }
             Cmd2::Key(code) => (
                 "Key".into(),
@@ -1172,6 +1223,17 @@ impl Supervisor {
             Cmd2::Share(files, package) => ("Share".into(), self.share(files, package)),
             Cmd2::ClipboardGet(into) => ("Phone clipboard".into(), self.clipboard_get(into)),
             Cmd2::Mirror(on) => ("Notifications".into(), self.mirror_notes(on)),
+            Cmd2::KeepAwake(on) => {
+                self.opts.keep_awake = on;
+                if !on
+                    && self.awake_at.take().is_some()
+                    && let Some(c) = self.control.as_ref().filter(|c| c.is_open())
+                {
+                    let _ = remote::keep_awake(c, false);
+                }
+                self.keep_awake_tick();
+                return;
+            }
             Cmd2::NoteOpen(key) => ("Open".into(), self.note_open(&key)),
             Cmd2::NoteReply(key, text) => ("Reply".into(), self.note_reply(&key, &text)),
             Cmd2::Launch(package) => ("Open app".into(), self.launch(&package)),
@@ -1269,18 +1331,112 @@ impl Supervisor {
         };
         self.seen_foreground(&f.package);
         self.run_field = Some(f.clone());
+        // (said where the chat can't be told apart: review 5, N5-L4)
+        if matches!(
+            f.conversation,
+            remote::Conversation::Window | remote::Conversation::None
+        ) {
+            self.emit(LinkEvent::Done("Typing".into(), Ok(WEAK_CHAT.into())));
+        }
         Ok(f)
     }
 
     /// A refusal for this run: the rest of it (and its Enter) is dropped
     /// until the user acts on the view again, and that is said once.
     fn break_run(&mut self) -> String {
+        self.hold_run();
+        format!("the phone's focus moved to another field or chat: {HELD}")
+    }
+
+    /// The rest of this run is dropped and its Enter held, until the user
+    /// chooses a field again ([`Cmd2::ends_run`]).
+    fn hold_run(&mut self) {
         self.run_broken = true;
         self.run_password.clear();
-        "the phone's focus moved to another field or chat: the rest of this typing was not typed and Enter is held - click into the view to type again".into()
+    }
+
+    /// Typing is checked against a run's field (and one is bound or held).
+    fn checked_run(&self) -> bool {
+        self.can_control() && self.info.focus && (self.run_field.is_some() || self.run_broken)
+    }
+
+    /// An editing key inside a checked typing run (review 5, N5-M1): it
+    /// goes only while the run's field (and chat) still has the focus -
+    /// checked by the companion right before the key - and never after a
+    /// refusal. In a password field (set whole from here) Backspace takes
+    /// the last character off and sets the field again (N5-L1).
+    fn edit_key(&mut self, code: u32) -> Result<String, String> {
+        if self.run_broken {
+            return Err(format!("the key was not sent: {HELD}"));
+        }
+        let Some(f) = self.run_field.clone() else {
+            return Err("no typing run".into());
+        };
+        let c = self.control.as_ref().unwrap();
+        if f.password && code == KEY_BACKSPACE && self.run_password.chars().count() > 1 {
+            let mut whole = self.run_password.clone();
+            whole.pop();
+            return match remote::text_set_in(c, &whole, &f.name) {
+                Ok(()) => {
+                    self.run_password = whole;
+                    Ok(String::new())
+                }
+                Err(CError::Remote { code, .. }) if code == "focus_changed" => {
+                    Err(self.break_run())
+                }
+                Err(e) => {
+                    self.note_refusal(&e);
+                    Err(e.to_string())
+                }
+            };
+        }
+        if f.password && code != KEY_BACKSPACE {
+            return Err(
+                "in a password field only Backspace goes from the computer (the field is set whole from here)"
+                    .into(),
+            );
+        }
+        if !self.info.check {
+            // (no way to check it: the key goes, the run is held - nothing
+            // more is typed and Enter waits for a click)
+            self.hold_run();
+            let sent = if self.keys_allowed() {
+                adb_input(&self.dev, &["keyevent", &code.to_string()])
+            } else {
+                Err(self.no_control())
+            };
+            sent?;
+            return Err(format!(
+                "this companion can't check a key against the typing's field: {HELD}"
+            ));
+        }
+        match remote::check_in(c, &f.name) {
+            Ok(()) => {}
+            Err(CError::Remote { code, .. }) if code == "focus_changed" => {
+                return Err(self.break_run());
+            }
+            Err(e) => {
+                self.note_refusal(&e);
+                return Err(e.to_string());
+            }
+        }
+        if !self.keys_allowed() {
+            return Err(self.no_control());
+        }
+        adb_input(&self.dev, &["keyevent", &code.to_string()])?;
+        if f.password {
+            // (the one character left is gone)
+            self.run_password.clear();
+        }
+        Ok(String::new())
     }
 
     fn type_text(&mut self, t: &str) -> Result<String, String> {
+        // (a held run - a refusal or a dropped piece: nothing more is
+        // typed until the user chooses a field again)
+        if self.run_broken {
+            return Ok(String::new());
+        }
         if self.can_control() {
             if self.info.focus {
                 // (review 4, N4-M1) bound to the field the typing began in:
@@ -1407,7 +1563,7 @@ impl Supervisor {
     /// field only - never after a refusal, never by raw ADB (review 4).
     fn enter(&mut self, shift: bool) -> Result<String, String> {
         let checked = self.can_control() && self.info.focus;
-        if checked && self.run_broken {
+        if self.run_broken {
             return Ok(String::new());
         }
         let app = if checked {
@@ -1635,8 +1791,10 @@ impl Supervisor {
     /// Opening or answering a notification acts as the phone's user: it
     /// needs the control switch, read fresh (review 4, N4-M2).
     fn note_act_allowed(&mut self) -> Result<(), String> {
+        // (read even when input goes by ADB: opening and replying go
+        // through the companion, under its control switch - N5-L3)
         self.switches_at = None;
-        self.refresh_switches();
+        self.read_switches();
         if !self.info.control || self.switches_at.is_none() {
             return Err("answering or opening a notification is remote control: turn on \"Let the computer tap, swipe and type\" in the companion app (the mirror only shows otherwise)".into());
         }
@@ -1769,6 +1927,9 @@ impl Supervisor {
     /// The text into the phone's clipboard, then KEYCODE_PASTE; without
     /// the clipboard switch it is typed.
     fn paste(&mut self, t: &str) -> Result<String, String> {
+        if self.run_broken {
+            return Ok(String::new());
+        }
         // with the field check: the text goes as typing, into the run's
         // field only - never the clipboard and a raw paste key (review 4)
         if self.can_control() && self.info.focus {
@@ -2009,6 +2170,23 @@ fn global_key(action: &str) -> Option<u32> {
         "screenshot" => 120,
         _ => return None,
     })
+}
+
+/// What is said when a typing run is held (a refusal, a dropped piece).
+const HELD: &str =
+    "the rest of this typing was not typed and Enter is held - click into the view to type again";
+
+const KEY_BACKSPACE: u32 = 67;
+
+/// Said when a typing run binds to a field whose chat the companion can't
+/// name (review 5, N5-L4).
+pub const WEAK_CHAT: &str = "bound to this field only - this app shows no chat title the companion can read, so another chat opened in the same view would not be noticed";
+
+/// Keys that edit inside the focused field and choose no other one:
+/// Backspace, Delete, the arrows, Home/End, PageUp/PageDown (review 5,
+/// N5-M1). Tab moves to another field: not one of them.
+pub fn editing_key(code: u32) -> bool {
+    matches!(code, 67 | 112 | 19..=22 | 122 | 123 | 92 | 93)
 }
 
 /// egui's key to Android's KEYCODE_*, for the keys typed into the view.

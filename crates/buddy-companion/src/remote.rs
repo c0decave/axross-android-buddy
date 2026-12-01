@@ -137,6 +137,24 @@ pub struct Field {
     pub package: String,
     pub password: bool,
     pub multiline: bool,
+    /// How the companion tells this field's chat from another (buddy
+    /// review 5, N5-L4).
+    pub conversation: Conversation,
+}
+
+/// What the companion's check of the chat rests on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Conversation {
+    /// A chat title above the field (two chats with the same title in one
+    /// reused view are still not told apart).
+    Title,
+    /// Only the window's or a pane's title: another chat in the same view
+    /// is not noticed.
+    Window,
+    /// Nothing but the field itself.
+    None,
+    /// Not said (a companion before review 5).
+    Unknown,
 }
 
 /// `input.focus`: the focused editable field, or None.
@@ -157,6 +175,12 @@ pub fn focus(s: &Session) -> Result<Option<Field>, Error> {
             .unwrap_or_default(),
         password: v.get("password").and_then(Value::as_bool).unwrap_or(false),
         multiline: v.get("multiline").and_then(Value::as_bool).unwrap_or(false),
+        conversation: match v.get("conversation").and_then(Value::as_str) {
+            Some("title") => Conversation::Title,
+            Some("window") => Conversation::Window,
+            Some("none") => Conversation::None,
+            _ => Conversation::Unknown,
+        },
     }))
 }
 
@@ -185,6 +209,14 @@ pub fn text_set_in(s: &Session, text: &str, field: &str) -> Result<(), Error> {
 /// `input.enter`: the IME's action (send) in `field` only (review 4).
 pub fn enter_in(s: &Session, field: &str) -> Result<(), Error> {
     s.call("input.enter", json!({"field": field}), QUICK)
+        .map(|_| ())
+}
+
+/// `input.check`: whether the field (and chat) a typing run is bound to
+/// still has the focus - right before an editing key goes by ADB (buddy
+/// review 5, N5-M1). `focus_changed` when not.
+pub fn check_in(s: &Session, field: &str) -> Result<(), Error> {
+    s.call("input.check", json!({"field": field}), QUICK)
         .map(|_| ())
 }
 

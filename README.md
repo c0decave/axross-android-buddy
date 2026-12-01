@@ -47,18 +47,26 @@ written fresh, and goes further.
     right-to-left, line breaks - through accessibility, so no keyboard or
     autocorrect changes it. A typing run is bound to the field it began
     in (with companion revision 4): the companion checks every piece, its
-    Enter and a paste against that field's node, app and conversation (the
-    window title and toolbar texts). If the phone shows another field,
-    dialog, app or chat, nothing more is typed, Enter is held, and the
-    program says so until you click into the view again. Limit: a chat
-    whose app reuses the same view and shows no title of its own can't be
-    told apart. Typed text is sent in short batches; no key repeat,
-    nothing doubled. Without the companion's text path (no companion, or
+    Enter, a paste and - right before it goes - every editing key
+    (Backspace, Delete, the arrows, Home/End) against that field's node,
+    app and conversation (the chat title above the field, without its
+    "online"/"typing…" subtitle; the window's title). If the phone shows
+    another field, dialog, app or chat, nothing more is typed, no key
+    goes, Enter is held, and the program says so - until you click, swipe,
+    open an app or press Back/Home/Recents or Tab; an editing key never
+    lets a held Enter go. A piece of text dropped on the way (the phone
+    did not answer within a second) holds the run the same way: the
+    message is never sent with a hole in it. Limits: two chats with the
+    same title (two contacts named "Mama") shown in the same reused view
+    can't be told apart, nor chats in an app that shows no title the
+    companion can read - there the view says so when the typing begins.
+    Typed text is sent in short batches; no key repeat, nothing doubled. Without the companion's text path (no companion, or
     "control over ADB" chosen), plain ASCII goes as `adb shell input text`
     and every other character through the clipboard (cleared after the
     paste) - or it is refused, never mangled; there is no field check
     then. Password fields are only ever set by the companion, never typed
-    as keys or pasted.
+    as keys or pasted; Backspace there takes the last character off and
+    sets the field again.
   - Enter sends and Shift+Enter is a new line where the app sends on
     Enter (WhatsApp, Telegram); the other way round elsewhere - a
     checkbox per app, kept in the settings. Esc is Back, Ctrl+Shift+H
@@ -70,7 +78,10 @@ written fresh, and goes further.
     stops.
   - **Clipboard both ways:** Paste sends text to the phone; **Phone
     clipboard → here** brings the phone's text into this computer's
-    clipboard, or saves an image into the folder on the left.
+    clipboard, or saves an image into the folder on the left. A clip the
+    phone marks sensitive (Android 13's flag, set by password managers
+    that use it) is never sent; a clip from an app that doesn't mark it
+    is sent like any other.
   - **Protected screens:** Signal's screen security, Telegram's secret
     chats and WhatsApp's view-once media are black to every screen
     capture. The view says which app and how to turn it off there if the
@@ -83,7 +94,8 @@ written fresh, and goes further.
   - A row of the installed messengers to open; the wheel scrolls; a held
     click is a long press (reactions, menus), a right click too if
     chosen; the screen can be kept on while the view runs - only with the
-    companion's "Keep the screen on" switch (off by default) and the
+    companion's "Keep the screen on" switch (off by default, asked again
+    after a reconnect, let go at once when unticked) and the
     checkbox here; it ends with the connection, also after an unplug or a
     crash. Calls are answered or hung up with a
     tap; their audio stays on the phone.
@@ -263,10 +275,26 @@ See [SPEC section 9](docs/SPEC.md#9-freeze-safety-a-strict-project-rule).
 - USB debugging on the phone, and this computer allowed on it.
 - A GPU with Vulkan, Metal or DirectX 12 (egui on wgpu).
 
-## Building
+## Install
 
-Released binaries (Linux x86_64, macOS, Windows x64) come with a signed
-`SHA256SUMS`: [RELEASING](docs/RELEASING.md#checking-a-release-anyone).
+Each release on GitHub has the program for Linux, macOS and Windows, each
+packed with its licences, and a `SHA256SUMS` signed by the maintainer -
+check them first: [RELEASING](docs/RELEASING.md#checking-a-release-anyone).
+
+- **Linux x86_64** (glibc 2.34 or later: RHEL/AlmaLinux 9, Ubuntu 22.04,
+  Debian 12 and newer): unpack `axross-android-buddy-X.Y.Z-linux-x86_64.tar.gz`
+  and start `axross-android-buddy` (a desktop entry is beside it).
+- **macOS 11 or later** (Apple silicon and Intel): open the DMG and drag
+  `axross-android-buddy.app` to Applications. The app is **not signed or
+  notarised**, so the first start is refused: open it once with a right
+  click → Open, or allow it in System Settings → Privacy & Security →
+  Open Anyway (or `xattr -d com.apple.quarantine
+  /Applications/axross-android-buddy.app`).
+- **Windows 10/11 x64**: unpack the zip and start
+  `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
+  may warn about an unknown publisher: More info → Run anyway.
+
+## Building
 
 ```sh
 cargo build --release          # target/release/axross-android-buddy

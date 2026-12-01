@@ -460,17 +460,19 @@ impl MessagesPane {
             self.cmd(MsgCmd::Messages(t.id));
         }
         ui.horizontal(|ui| {
-            ui.label("To:");
+            let to = ui.label("To:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.to)
                     .desired_width(220.0)
                     .hint_text("+49 …, several with commas"),
-            );
+            )
+            .labelled_by(to.id);
             ui.add(
                 egui::TextEdit::multiline(&mut self.text)
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 90.0),
-            );
+            )
+            .on_hover_text("The message");
             let pending = self.pending.is_some();
             if ui
                 .add_enabled(

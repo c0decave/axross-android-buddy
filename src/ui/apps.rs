@@ -149,8 +149,9 @@ impl AppsPane {
                 self.load(jobs, key, dev);
             }
             delayed_spinner(ui, self.loading_since);
-            ui.label("Search:");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(200.0));
+            let l = ui.label("Search:");
+            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(200.0))
+                .labelled_by(l.id);
             ui.checkbox(&mut self.show_system, "System apps");
         });
         ui.horizontal(|ui| {

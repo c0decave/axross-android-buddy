@@ -161,8 +161,9 @@ impl CertsPane {
             {
                 ops::certs_user(jobs, key.clone(), dev.clone());
             }
-            ui.label("Filter:");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(160.0));
+            let l = ui.label("Filter:");
+            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(160.0))
+                .labelled_by(l.id);
         });
         if let Some(e) = &self.error {
             error_label(ui, e);

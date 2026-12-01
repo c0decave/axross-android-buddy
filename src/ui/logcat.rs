@@ -12,7 +12,7 @@ use buddy_adb::Cancel;
 use buddy_device::Device;
 use buddy_device::logcat::{Level, LogEntry};
 use crossbeam_channel::Receiver;
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs};
@@ -216,6 +216,7 @@ impl LogcatPane {
             }
             ui.separator();
             let mut changed = false;
+            let level = ui.label("Level:");
             egui::ComboBox::from_id_salt("level")
                 .selected_text(format!("{:?} and up", self.level))
                 .show_ui(ui, |ui| {
@@ -224,14 +225,18 @@ impl LogcatPane {
                             .selectable_value(&mut self.level, l, format!("{l:?}"))
                             .changed();
                     }
-                });
-            ui.label("Tag:");
+                })
+                .response
+                .labelled_by(level.id);
+            let tag = ui.label("Tag:");
             changed |= ui
                 .add(egui::TextEdit::singleline(&mut self.tag).desired_width(100.0))
+                .labelled_by(tag.id)
                 .changed();
-            ui.label("Find:");
+            let find = ui.label("Find:");
             changed |= ui
                 .add(egui::TextEdit::singleline(&mut self.text).desired_width(180.0))
+                .labelled_by(find.id)
                 .changed();
             changed |= ui.checkbox(&mut self.regex, "regex").changed();
             if changed {
@@ -333,7 +338,7 @@ pub fn clock(sec: u32) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn color(p: &crate::theme::Palette, l: Level) -> Color32 {
+fn color(p: &crate::theme::Palette, l: Level) -> crate::theme::Colour {
     match l {
         Level::Verbose => p.log_verbose,
         Level::Debug => p.log_debug,

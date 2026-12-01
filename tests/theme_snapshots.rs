@@ -74,9 +74,8 @@ fn the_main_screens_in_every_theme() {
         // (the program's arrows and icons come from the system's fonts in
         // the real window; the test's are egui's own)
         .allow_missing_glyphs()
-        // (pictures here, not the accessibility review: the path fields'
-        // names are a matter of their own)
-        .with_accessibility_check(false)
+        // (kittest's accessibility check is on: every input named - review
+        // 3, N3-L7)
         .wgpu()
         .build_ui_state(
             move |ui, app: &mut State| {

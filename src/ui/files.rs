@@ -845,7 +845,8 @@ impl FilesPane {
                 self.go_local(jobs, key, p.to_path_buf());
             }
             let r = ui
-                .add(egui::TextEdit::singleline(&mut self.local_edit).desired_width(f32::INFINITY));
+                .add(egui::TextEdit::singleline(&mut self.local_edit).desired_width(f32::INFINITY))
+                .on_hover_text("This computer's folder (Enter to go there)");
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 self.go_local(jobs, key, PathBuf::from(self.local_edit.clone()));
             }
@@ -928,9 +929,9 @@ impl FilesPane {
                 let up = files::parent(&self.remote_path);
                 self.go_remote(jobs, key, dev, up);
             }
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.remote_edit).desired_width(f32::INFINITY),
-            );
+            let r = ui
+                .add(egui::TextEdit::singleline(&mut self.remote_edit).desired_width(f32::INFINITY))
+                .on_hover_text("The phone's folder (Enter to go there)");
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let p = self.remote_edit.clone().into_bytes();
                 if p.starts_with(b"/") {

@@ -30,7 +30,6 @@ fn harness(addr: std::net::SocketAddr, size: [f32; 2]) -> Harness<'static, State
     Harness::builder()
         .with_size(size)
         .allow_missing_glyphs()
-        .with_accessibility_check(false)
         .build_ui_state(
             move |ui, app: &mut State| {
                 let app = app.get_or_insert_with(|| {
@@ -271,4 +270,103 @@ fn the_scale_keys_and_the_reset() {
     );
     drop(h);
     f.close_streams(None);
+}
+
+/// Review 3, N3-L9: the scale is applied when the slider is let go - not
+/// at every step of the drag, which moved the pointer's place on it.
+#[test]
+fn the_scale_is_applied_when_the_slider_is_let_go() {
+    let f = FakeServer::start();
+    let mut h = harness(f.addr, [900.0, 700.0]);
+    steps(&mut h, 3);
+    h.state_mut().as_mut().unwrap().appearance.settings_open = true;
+    steps(&mut h, 4);
+    let slider = h
+        .root()
+        .children_recursive()
+        .find(|n| {
+            n.accesskit_node().role() == egui::accesskit::Role::Slider
+                && n.accesskit_node().label().as_deref() == Some("Scale")
+        })
+        .map(|n| n.rect())
+        .expect("the Scale slider, named");
+    let scale = |h: &Harness<'_, State>| h.state().as_ref().unwrap().settings.ui_scale;
+    let y = slider.center().y;
+    h.hover_at(egui::pos2(slider.left() + 4.0, y));
+    steps(&mut h, 1);
+    h.drag_at(egui::pos2(slider.left() + 4.0, y));
+    steps(&mut h, 1);
+    for i in 1..=8 {
+        h.hover_at(egui::pos2(
+            slider.left() + 4.0 + (slider.width() - 8.0) * i as f32 / 8.0,
+            y,
+        ));
+        steps(&mut h, 1);
+        assert_eq!(scale(&h), 1.0, "applied during the drag (step {i})");
+    }
+    h.drop_at(egui::pos2(slider.right() - 4.0, y));
+    steps(&mut h, 2);
+    assert!(scale(&h) > 1.0, "not applied when let go: {}", scale(&h));
+    drop(h);
+    f.close_streams(None);
+}
+
+/// Review 3, N3-L7: every input on every tab, in the View menu and in the
+/// Settings window has an accessible name, and so has every theme's
+/// preview card (a screen reader says which theme it chooses).
+#[test]
+fn every_input_and_preview_card_is_named() {
+    let f = FakeServer::start();
+    f.add_phone("A11Y1", Phone::new("Pixel_9"));
+    let mut h = harness(f.addr, [1300.0, 860.0]);
+    let t = Instant::now();
+    while !h.state().as_ref().is_some_and(|a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    }) {
+        h.step();
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut unnamed = Vec::new();
+    for tab in Tab::ALL {
+        {
+            let app = h.state_mut().as_mut().unwrap();
+            let key = app.selected.clone().unwrap();
+            app.sessions.get_mut(&key).unwrap().tab = tab;
+        }
+        steps(&mut h, 6);
+        for u in h.unnamed_widgets() {
+            unnamed.push(format!("{tab:?}: {u}"));
+        }
+    }
+    h.get_by_label("View").click();
+    steps(&mut h, 3);
+    for u in h.unnamed_widgets() {
+        unnamed.push(format!("View menu: {u}"));
+    }
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 2);
+    h.state_mut().as_mut().unwrap().appearance.settings_open = true;
+    steps(&mut h, 4);
+    for u in h.unnamed_widgets() {
+        unnamed.push(format!("Settings: {u}"));
+    }
+    // a card per theme, named after it
+    for (_, name) in h.state().as_ref().unwrap().appearance.choices() {
+        assert!(
+            h.query_all_by_label(&name)
+                .any(|n| n.accesskit_node().role() == egui::accesskit::Role::Button),
+            "no named preview card for {name}"
+        );
+    }
+    drop(h);
+    f.close_streams(None);
+    assert!(
+        unnamed.is_empty(),
+        "inputs without a name:\n{}",
+        unnamed.join("\n")
+    );
 }

@@ -3,11 +3,21 @@
 #   python -I .axross/security/supply_chain_cargo.py --config security/supply-chain-cargo.toml check
 # Every crate needs a reviewed entry in cargo_baseline/ (one JSON per crate):
 # `review NAME==VERSION`, then `accept ... --by WHO --note "what was checked"`.
-# DRAFT (P0): the baseline is still empty - most crates are the ones
-# axross-amp reviewed already (egui/eframe/wgpu 0.37/30, image, crossbeam,
-# regex-lite); their entries can be taken over from axross-amp's baseline.
+# The entries are axross-amp's reviewed baseline (security/cargo_baseline/
+# there, as of 2026-12-01), kept to the versions in this Cargo.lock: every
+# crate and version here was reviewed there (buddy review 1, supply chain).
 lock = "../Cargo.lock"
-own = ["axross-android-buddy", "buddy-adb", "buddy-device", "buddy-fake"]
+own = [
+    "axross-android-buddy",
+    "buddy-adb",
+    "buddy-cert",
+    "buddy-companion",
+    "buddy-device",
+    "buddy-fake",
+    "buddy-fastboot",
+    "buddy-media",
+    "buddy-messages",
+]
 baseline_dir = "cargo_baseline"
 cache_dir = "../target/supply-chain-cache"
 min_age_days = 14

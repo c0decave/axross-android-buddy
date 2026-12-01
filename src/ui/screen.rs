@@ -153,7 +153,9 @@ impl ScreenPane {
         if f.seq <= self.shown_seq {
             return;
         }
-        let image = Arc::try_unwrap(f.image).unwrap_or_else(|a| (*a).clone());
+        // (the shared picture as it is: never copied here, also while a
+        // recording holds it too)
+        let image = f.image;
         if !crate::texture::fits(ctx, &image) {
             // (a picture the GPU can't take: skipped, never a panic)
             return;

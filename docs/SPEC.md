@@ -758,7 +758,11 @@ A read-only mode (setting) disables A and B everywhere and is checked on every a
 
 The same gate as amp: `security/supply-chain-cargo.toml`, a reviewed `cargo_baseline/` per
 crate, crates at least 14 days old, RustSec and OSV, YARA. Actions are pinned by commit.
-`Cargo.lock` is committed.
+`Cargo.lock` is committed. The gate **blocks** CI (review 1): the baseline is axross-amp's
+reviewed one for exactly the versions in this lock (every one of them was reviewed there); a
+new crate or version fails until it is reviewed. `own` lists all nine workspace crates.
+Licence lists are made and checked for each platform: `THIRD_PARTY_LICENSES.md` (Linux),
+`-windows.md`, `-macos.md` (the same crates for Apple silicon and Intel).
 
 ---
 
@@ -849,10 +853,11 @@ crate, crates at least 14 days old, RustSec and OSV, YARA. Actions are pinned by
 
 ## 11. Packaging and CI (as amp)
 
-- `ci.yml`: the supply-chain gate first (the same pinned axross gate checkout as amp); then a
-  matrix of ubuntu-24.04, macos-latest and windows-2022 running fmt, clippy `-D warnings`,
-  `scripts/check_gui_thread.py`, tests (with test-failure annotations) and a release build.
-  Windows checks the PE subsystem.
+- `ci.yml`: the supply-chain gate first (the same pinned axross gate checkout as amp; it
+  blocks); then a matrix of ubuntu-24.04, macos-15 and windows-2022 (pinned images, 60-minute
+  timeouts) running fmt, clippy `-D warnings`, `scripts/check_gui_thread.py` (and its
+  `--self-test`), tests (with test-failure annotations), the three licence lists' checks and a
+  release build. Windows checks the PE subsystem.
 - `release.yml` (P7): Linux built on an old glibc (AlmaLinux 9 container, glibc floor 2.34)
   plus an AppImage; macOS universal plus a DMG; a Windows zip; `THIRD_PARTY_LICENSES*.md` per
   target from `scripts/third_party_licenses.py --check`; SHA256SUMS signed with the release

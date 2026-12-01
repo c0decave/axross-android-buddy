@@ -4,6 +4,7 @@
 //! checks this folder for them in CI, and buddy-adb's guard panics in debug
 //! builds if a frame reaches a blocking call.
 
+pub mod appearance;
 pub mod apps;
 pub mod certs;
 pub mod devices;
@@ -24,7 +25,7 @@ use buddy_adb::{Adb, Cancel, DeviceEntry, DeviceState, RebootTarget};
 use buddy_device::Device;
 use buddy_device::identity::Identity;
 use crossbeam_channel::Receiver;
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 
 use crate::jobs::{DeviceKey, Event, Jobs, Pane};
 use crate::{hub, ops};
@@ -190,6 +191,8 @@ pub struct App {
     pub spawn_error: Option<String>,
     /// The number of the last question asked.
     pub ask_seq: u64,
+    /// Themes and design (crate::theme).
+    pub appearance: appearance::Appearance,
     pub devices: Vec<DeviceEntry>,
     pub have_list: bool,
     gens: HashMap<DeviceKey, (u64, DeviceState)>,
@@ -247,6 +250,7 @@ impl App {
             server_down: None,
             spawn_error: None,
             ask_seq: 0,
+            appearance: appearance::Appearance::default(),
             devices: Vec::new(),
             have_list: false,
             gens: HashMap::new(),
@@ -276,6 +280,8 @@ impl App {
             buddy_adb::guard::mark_gui_thread();
             self.marked = true;
         }
+        // the theme the settings name (only built when it changed)
+        self.appearance.ensure(ctx, &mut self.settings);
         // (the workers scale pictures to what this GPU takes)
         crate::texture::set_max_side(ctx.input(|i| i.max_texture_side));
         // work that could not start: said, and nothing waits for it
@@ -475,6 +481,7 @@ impl App {
                     s.apps.details_loaded(package, result);
                 }
             }
+            Event::Themes(list, notes) => self.appearance.set_custom(list, notes),
             Event::AskIdentity { key, seq, result } => {
                 if let Some(ask) = &mut self.ask
                     && ask.key == key
@@ -643,7 +650,7 @@ impl App {
             if let Some(e) = self.spawn_error.clone() {
                 ui.horizontal(|ui| {
                     ui.colored_label(
-                        Color32::from_rgb(0xd0, 0x50, 0x40),
+                        crate::theme::palette(ui.ctx()).error,
                         format!("Work could not start ({e}): the system may be out of threads or memory."),
                     );
                     if ui.small_button("OK").clicked() {
@@ -651,13 +658,16 @@ impl App {
                     }
                 });
             }
+            appearance::notice_bar(ui, self);
             ui.horizontal(|ui| {
+                appearance::view_menu(ui, self);
+                ui.separator();
                 ui.heading("axross-android-buddy");
                 ui.separator();
                 match &self.server_down {
                     Some(why) => {
                         ui.colored_label(
-                            Color32::from_rgb(0xd0, 0x60, 0x40),
+                            crate::theme::palette(ui.ctx()).error,
                             "ADB server not reachable",
                         )
                         .on_hover_text(why);
@@ -677,17 +687,27 @@ impl App {
                 .as_ref()
                 .and_then(|k| self.sessions.get(k))
                 .and_then(|s| s.notice.clone());
-            match notice {
-                Some((t, true)) => ui.colored_label(Color32::from_rgb(0xd0, 0x50, 0x40), t),
-                Some((t, false)) => ui.label(t),
-                None => ui.label(" "),
+            // the status bar: a notice on its own surface, an error as an alert
+            let pal = crate::theme::palette(ui.ctx());
+            let (fill, color, t) = match notice {
+                Some((t, true)) => (pal.alert_bg, pal.alert_text, t),
+                Some((t, false)) => (pal.notice_bg, pal.notice_text, t),
+                None => (pal.bg, pal.text, " ".to_owned()),
             };
+            egui::Frame::new()
+                .fill(fill)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(t).color(color));
+                });
         });
         egui::Panel::left("devices")
             .resizable(true)
             .default_size(250.0)
             .show(ui, |ui| devices::list(self, ui));
         egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+        appearance::settings_window(&ui.ctx().clone(), self);
         self.ask_dialog(ui.ctx());
         self.quit_dialog(&ui.ctx().clone());
     }
@@ -859,14 +879,14 @@ impl App {
             });
             ui.label(RichText::new(&s.entry.serial).monospace().weak());
             if !s.present {
-                ui.colored_label(Color32::from_rgb(0xd0, 0x50, 0x40), "disconnected");
+                ui.colored_label(crate::theme::palette(ui.ctx()).error, "disconnected");
             } else if !s.entry.state.usable() {
-                ui.colored_label(Color32::from_rgb(0xd0, 0x90, 0x30), s.entry.state.label());
+                ui.colored_label(crate::theme::palette(ui.ctx()).warn, s.entry.state.label());
             }
         });
         if let Some(e) = &s.open_error {
             ui.colored_label(
-                Color32::from_rgb(0xd0, 0x50, 0x40),
+                crate::theme::palette(ui.ctx()).error,
                 format!("Could not open the phone: {e}"),
             );
             if ui.button("Try again").clicked() {
@@ -955,7 +975,7 @@ impl App {
             ui.label(&ask.body);
             if ask.typed_needed {
                 ui.add_space(6.0);
-                ui.label("Type the phone's serial to go ahead:");
+                gate_banner(ui, "Type the phone's serial to go ahead:");
                 let r =
                     ui.add(egui::TextEdit::singleline(&mut ask.typed).hint_text(&s.entry.serial));
                 if ui.memory(|m| m.focused().is_none()) {
@@ -984,7 +1004,8 @@ impl App {
                     .add_enabled(
                         typed_ok && checked,
                         egui::Button::new(
-                            RichText::new(&ask.confirm).color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+                            RichText::new(&ask.confirm)
+                                .color(crate::theme::palette(ui.ctx()).danger),
                         ),
                     )
                     .clicked()
@@ -1102,14 +1123,14 @@ pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
     ui.strong("Earlier fastboot changes");
     for x in j.iter().take(10) {
         let (text, color) = match x.outcome {
-            Some(0) => ("done".to_owned(), Color32::from_rgb(0x50, 0xa0, 0x60)),
+            Some(0) => ("done".to_owned(), crate::theme::palette(ui.ctx()).ok),
             Some(rc) => (
                 format!("failed ({rc})"),
-                Color32::from_rgb(0xd0, 0x50, 0x40),
+                crate::theme::palette(ui.ctx()).error,
             ),
             None => (
                 "never said how it ended: check the phone".to_owned(),
-                Color32::from_rgb(0xe0, 0xa0, 0x30),
+                crate::theme::palette(ui.ctx()).warn,
             ),
         };
         ui.horizontal(|ui| {
@@ -1144,8 +1165,21 @@ pub fn delayed_spinner(ui: &mut Ui, since: Option<Instant>) {
     }
 }
 
+/// Gate A's line (the typed serial): the theme's danger surface, the same
+/// unmistakable red in every theme.
+pub fn gate_banner(ui: &mut Ui, text: &str) {
+    let pal = crate::theme::palette(ui.ctx());
+    egui::Frame::new()
+        .fill(pal.danger_bg)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .corner_radius(3.0)
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).color(pal.danger_text).strong());
+        });
+}
+
 pub fn error_label(ui: &mut Ui, text: &str) {
-    ui.colored_label(Color32::from_rgb(0xd0, 0x50, 0x40), text);
+    ui.colored_label(crate::theme::palette(ui.ctx()).error, text);
 }
 
 /// The type of a question's parts, as the panes hand them up.

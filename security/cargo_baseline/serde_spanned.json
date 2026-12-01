@@ -1,0 +1,47 @@
+{
+ "name": "serde_spanned",
+ "versions": {
+  "1.1.3": {
+   "accepted_findings": [],
+   "archive": {
+    "build_scripts": {},
+    "files": 10,
+    "links": "",
+    "manifest": "4d968d0361ceb94bb6590c715276e39c980df835b9ade2fbfaf7f718b0492003",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782",
+    "vcs": {
+     "git": {
+      "sha1": "563cb1a5d133e39d1008d4d4148ef35d3bba379f"
+     },
+     "path_in_vcs": "crates/serde_spanned"
+    }
+   },
+   "crates_io": {
+    "checksum": "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782",
+    "crate_size": 11176,
+    "created_at": "2026-11-06T13:51:59.982009Z",
+    "description": "Serde-compatible spanned Value",
+    "license": "MIT OR Apache-2.0",
+    "published_by": "epage",
+    "repository": "https://github.com/toml-rs/toml",
+    "rust_version": "1.85"
+   },
+   "name": "serde_spanned",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-11-17",
+    "note": "Nothing flagged: no build-time code. No binary; checksum = crates.io's; published by epage on 2026-11-06."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "1.1.3"
+  }
+ }
+}

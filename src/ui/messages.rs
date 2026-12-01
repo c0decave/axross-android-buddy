@@ -8,7 +8,7 @@
 use buddy_device::Device;
 use buddy_messages::model::masked_number;
 use buddy_messages::{Contact, Entry, Message, Summary, Thread};
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs};
@@ -245,7 +245,7 @@ impl MessagesPane {
                      Accept it only if you built it yourself or know who did: whoever made it \
                      reads and sends this phone's messages."
                 ))
-                .color(Color32::from_rgb(0xd0, 0x90, 0x30)),
+                .color(crate::theme::palette(ui.ctx()).warn),
             );
             if ui
                 .button("Accept this build for this phone until the program ends")
@@ -318,16 +318,17 @@ impl MessagesPane {
         if open.is_empty() {
             return;
         }
+        let pal = crate::theme::palette(ui.ctx());
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.strong("Outbox");
             for e in &open {
                 ui.horizontal(|ui| {
                     let (mark, color) = match e.summary() {
-                        Summary::Uncertain => ("?", Color32::from_rgb(0xe0, 0xa0, 0x30)),
-                        Summary::NotSent => ("not sent", Color32::from_rgb(0xd0, 0x50, 0x40)),
-                        Summary::Failed => ("failed", Color32::from_rgb(0xd0, 0x50, 0x40)),
-                        Summary::Queued => ("queued", Color32::GRAY),
-                        _ => ("sending", Color32::GRAY),
+                        Summary::Uncertain => ("?", pal.warn),
+                        Summary::NotSent => ("not sent", pal.error),
+                        Summary::Failed => ("failed", pal.error),
+                        Summary::Queued => ("queued", pal.muted),
+                        _ => ("sending", pal.muted),
                     };
                     ui.colored_label(color, RichText::new(mark).strong());
                     let to: Vec<String> = e.recipients.iter().map(|r| self.num(r)).collect();
@@ -405,7 +406,8 @@ impl MessagesPane {
                     }
                 });
             let ui = &mut cols[1];
-            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
+            let pal = crate::theme::palette(ui.ctx());
             egui::ScrollArea::vertical()
                 .id_salt("conversation")
                 .auto_shrink([false, false])
@@ -419,13 +421,29 @@ impl MessagesPane {
                             if mine { "→" } else { "←" },
                             self.body(&m.body.replace('\n', " "))
                         );
-                        ui.add(
-                            egui::Label::new(if mine {
-                                RichText::new(line).strong()
-                            } else {
-                                RichText::new(line)
-                            })
-                            .truncate(),
+                        // a bubble: the phone's own on the right
+                        let layout = if mine {
+                            egui::Layout::right_to_left(egui::Align::Center)
+                        } else {
+                            egui::Layout::left_to_right(egui::Align::Center)
+                        };
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(ui.available_width(), row_h - 2.0),
+                            layout,
+                            |ui| {
+                                egui::Frame::new()
+                                    .fill(if mine { pal.bubble_out } else { pal.bubble_in })
+                                    .corner_radius(6.0)
+                                    .inner_margin(egui::Margin::symmetric(6, 1))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(line).color(pal.bubble_text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                            },
                         );
                     }
                 });
@@ -510,7 +528,7 @@ impl MessagesPane {
                 ui.heading(if c.again.is_some() { "Send again" } else { "Send" });
                 if c.recipients.len() > 1 {
                     ui.colored_label(
-                        Color32::from_rgb(0xd0, 0x90, 0x30),
+                        crate::theme::palette(ui.ctx()).warn,
                         format!("{} separate SMS, one to each of:", c.recipients.len()),
                     );
                 }

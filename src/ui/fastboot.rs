@@ -16,7 +16,7 @@ use buddy_fastboot::{
     Change, Fastboot, FbDevice, Identity, ImageCheck, Lock, RebootTarget, Slot, Stamp,
     needs_typed_serial,
 };
-use egui::{Color32, Key, RichText, Ui};
+use egui::{Key, RichText, Ui};
 
 use super::{delayed_spinner, error_label};
 use crate::fb::{self, FbKey};
@@ -415,7 +415,8 @@ impl FbPane {
                     }
                     if ui
                         .button(
-                            RichText::new("Stop anyway").color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+                            RichText::new("Stop anyway")
+                                .color(crate::theme::palette(ui.ctx()).danger),
                         )
                         .clicked()
                     {
@@ -440,11 +441,17 @@ impl FbPane {
             ui.label(format!("Phone: {} (usb {})", self.key.serial, self.key.usb));
             ui.label(&ask.body);
             for w in &ask.warnings {
-                ui.colored_label(Color32::from_rgb(0xd0, 0x90, 0x30), format!("Warning: {w}"));
+                ui.colored_label(
+                    crate::theme::palette(ui.ctx()).warn,
+                    format!("Warning: {w}"),
+                );
             }
             if ask.typed_needed {
                 ui.add_space(6.0);
-                ui.label("This cannot be undone. Type the phone's serial to go ahead:");
+                super::gate_banner(
+                    ui,
+                    "This cannot be undone. Type the phone's serial to go ahead:",
+                );
                 let r =
                     ui.add(egui::TextEdit::singleline(&mut ask.typed).hint_text(&self.key.serial));
                 if ui.memory(|m| m.focused().is_none()) {
@@ -465,7 +472,7 @@ impl FbPane {
                     .add_enabled(
                         ok,
                         egui::Button::new(
-                            RichText::new("Do it").color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+                            RichText::new("Do it").color(crate::theme::palette(ui.ctx()).danger),
                         ),
                     )
                     .clicked()

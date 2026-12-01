@@ -12,7 +12,7 @@ use buddy_cert::Cert;
 use buddy_cert::android::Entry;
 use buddy_cert::x509::show_time;
 use buddy_device::Device;
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 
 use super::{AskAction, AskOut, delayed_spinner, error_label};
 use crate::jobs::{DeviceKey, Jobs};
@@ -129,7 +129,7 @@ impl CertsPane {
                 }
                 if c.not_after < now {
                     ui.label("");
-                    ui.colored_label(Color32::from_rgb(0xd0, 0x50, 0x40), "expired");
+                    ui.colored_label(crate::theme::palette(ui.ctx()).error, "expired");
                     ui.end_row();
                 }
             });
@@ -187,7 +187,7 @@ impl CertsPane {
                 Some(Err(e)) => error_label(ui, e),
                 Some(Ok((der, c))) => {
                     Self::details(ui, c);
-                    ui.label(RichText::new("A CA can read every connection of every app that trusts it. Add only one you made or know.").color(Color32::from_rgb(0xd0, 0x90, 0x30)));
+                    ui.label(RichText::new("A CA can read every connection of every app that trusts it. Add only one you made or know.").color(crate::theme::palette(ui.ctx()).warn));
                     ui.horizontal(|ui| {
                         if ui
                             .button("Add as a user CA…")
@@ -198,7 +198,7 @@ impl CertsPane {
                         }
                         let root = self.has_root();
                         if ui
-                            .add_enabled(root, egui::Button::new(RichText::new("Into the system store (root)…").color(Color32::from_rgb(0xd0, 0x50, 0x40))))
+                            .add_enabled(root, egui::Button::new(RichText::new("Into the system store (root)…").color(crate::theme::palette(ui.ctx()).danger)))
                             .on_disabled_hover_text("Needs root: read the user store first")
                             .clicked()
                         {

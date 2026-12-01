@@ -670,6 +670,33 @@ The companion already implements both codecs (`screen.start {codec}`); the clien
 
 ---
 
+### 6.1 Themes and designs
+
+- **Palette tokens** (`src/theme.rs`): every colour the window uses is a named token of a
+  `Palette` - surfaces, text, widgets, accent and links, states, the danger and gate colours,
+  the live view's frame and overlay, the SMS bubbles, the file rows, the shell, the notice and
+  alert bars, Logcat's levels. egui's `Visuals` are made from them. No other module writes a
+  colour; `tests/theme_tokens.rs` fails when one does.
+- **Built-in:** Follow system (Dark or Light, switched live through egui's theme preference
+  when the system switches), Dark, Light, High contrast (WCAG AAA: 7:1 for every text pair),
+  and three designs of our own: Neon Dusk, Slate, Paper. Every built-in theme reaches WCAG AA
+  (4.5:1) for every text pair (`TEXT_PAIRS`), and its danger colour is a saturated red far from
+  the accent's hue: the gate colours stay unmistakable (`tests/themes.rs`).
+- **Design:** scale 90-150 % (egui's zoom), comfortable or compact spacing, corner rounding
+  0-12 pt.
+- **Where:** View menu and Settings (a preview card per theme painted in its own tokens); a
+  choice applies on the next frame. Kept in `settings.json` (`theme`, `ui_scale`, `density`,
+  `rounding`); a value of the wrong kind never resets the rest of the file; unknown values fall
+  back to Follow system / the default with a notice.
+- **Custom themes:** `themes.toml` beside the settings (README), read before the window opens
+  and by "Reload" on a worker; every value checked, every problem named in the notice; an
+  unreadable theme is left out, a danger colour that can be missed is replaced by the base's.
+- **Freeze rule:** applying a theme builds two styles and two palettes in memory - no file, no
+  wait; a test switches themes, scale and density 40 times in a row within the frame limits.
+- **Pictures:** `tests/theme_snapshots.rs` renders the main screens in every built-in theme
+  with egui_kittest and wgpu (CI: Mesa's lavapipe), checks the background is the theme's, and
+  keeps the PNGs as a CI artifact.
+
 ## 7. Phase plan
 
 | phase | content | exit criteria |

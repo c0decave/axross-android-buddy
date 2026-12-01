@@ -144,6 +144,8 @@ pub enum Event {
         key: DeviceKey,
         result: Result<(Vec<u8>, egui::ColorImage), String>,
     },
+    /// The custom themes read again (crate::theme::load_custom).
+    Themes(Vec<crate::theme::Palette>, Vec<String>),
     /// The identity read for the question `seq`.
     AskIdentity {
         key: DeviceKey,

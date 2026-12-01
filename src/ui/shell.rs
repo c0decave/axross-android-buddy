@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 
 use buddy_adb::Cancel;
 use buddy_device::Device;
-use egui::{Color32, Key, RichText, Ui};
+use egui::{Key, RichText, Ui};
 
 use crate::jobs::{DeviceKey, Jobs};
 use crate::ops;
@@ -148,32 +148,43 @@ impl ShellPane {
     pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         let input_h = 36.0;
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
-        egui::ScrollArea::both()
-            .id_salt("shell")
-            .max_height((ui.available_height() - input_h).max(80.0))
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show_rows(ui, row_h, self.lines.len(), |ui, range| {
-                for i in range {
-                    let (t, err, cmd) = &self.lines[i];
-                    let (shown, cut) = shown(t);
-                    let mut rt = RichText::new(shown).monospace();
-                    if *err {
-                        rt = rt.color(Color32::from_rgb(0xe0, 0x70, 0x50));
-                    } else if *cmd {
-                        rt = rt.strong();
-                    }
-                    let r = ui.add(egui::Label::new(rt).extend());
-                    if cut {
-                        r.on_hover_text("A long line, cut here: right-click to copy it whole")
-                            .context_menu(|ui| {
-                                if ui.button("Copy the whole line").clicked() {
-                                    ui.ctx().copy_text(t.clone());
-                                    ui.close();
-                                }
-                            });
-                    }
-                }
+        let pal = crate::theme::palette(ui.ctx());
+        // the shell's own surface
+        egui::Frame::new()
+            .fill(pal.shell_bg)
+            .inner_margin(4.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::both()
+                    .id_salt("shell")
+                    .max_height((ui.available_height() - input_h - 8.0).max(80.0))
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, row_h, self.lines.len(), |ui, range| {
+                        for i in range {
+                            let (t, err, cmd) = &self.lines[i];
+                            let (shown, cut) = shown(t);
+                            let mut rt = RichText::new(shown).monospace();
+                            if *err {
+                                rt = rt.color(pal.shell_err);
+                            } else if *cmd {
+                                rt = rt.strong().color(pal.shell_cmd);
+                            } else {
+                                rt = rt.color(pal.shell_text);
+                            }
+                            let r = ui.add(egui::Label::new(rt).extend());
+                            if cut {
+                                r.on_hover_text(
+                                    "A long line, cut here: right-click to copy it whole",
+                                )
+                                .context_menu(|ui| {
+                                    if ui.button("Copy the whole line").clicked() {
+                                        ui.ctx().copy_text(t.clone());
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+                    });
             });
         ui.horizontal(|ui| {
             ui.label(RichText::new("$").monospace());

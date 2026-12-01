@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use buddy_device::Device;
-use egui::{Color32, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use egui::{Pos2, Rect, RichText, Sense, Ui, Vec2};
 
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs, Pane};
@@ -257,7 +257,7 @@ impl ScreenPane {
                     if ui
                         .button(
                             RichText::new("⏹ Stop recording")
-                                .color(Color32::from_rgb(0xe0, 0x50, 0x40)),
+                                .color(crate::theme::palette(ui.ctx()).danger),
                         )
                         .on_hover_text(path)
                         .clicked()
@@ -363,7 +363,7 @@ impl ScreenPane {
                      sees this phone's screen, what you type, the clipboard and the messages it \
                      handles."
                 ))
-                .color(Color32::from_rgb(0xd0, 0x90, 0x30)),
+                .color(crate::theme::palette(ui.ctx()).warn),
             );
             if ui
                 .button("Accept this build for this phone until the program ends")
@@ -430,25 +430,40 @@ impl ScreenPane {
             tex.id(),
             rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
+            crate::theme::IMAGE_TINT,
+        );
+        // the live view's frame
+        let pal = crate::theme::palette(ui.ctx());
+        ui.painter().rect_stroke(
+            rect.expand(1.0),
+            0.0,
+            egui::Stroke::new(1.0, pal.view_frame),
+            egui::StrokeKind::Outside,
         );
         self.view_rect = Some(rect);
         // states over the last picture, small: never a blank
         if !matches!(self.state, LinkState::Streaming | LinkState::Mirroring) {
             let galley_pos = rect.left_bottom() + Vec2::new(6.0, -22.0);
-            ui.painter().text(
-                galley_pos,
-                egui::Align2::LEFT_TOP,
-                match self.state {
-                    LinkState::Reconnecting => "connecting again…",
-                    LinkState::WaitingConsent => "waiting for the phone…",
-                    LinkState::Stopped => "stopped",
-                    LinkState::Declined => "not allowed on the phone",
-                    _ => "…",
-                },
+            let painter = ui.painter();
+            let words = match self.state {
+                LinkState::Reconnecting => "connecting again…",
+                LinkState::WaitingConsent => "waiting for the phone…",
+                LinkState::Stopped => "stopped",
+                LinkState::Declined => "not allowed on the phone",
+                _ => "…",
+            };
+            let galley = painter.layout_no_wrap(
+                words.to_owned(),
                 egui::FontId::proportional(13.0),
-                Color32::from_rgb(0xf0, 0xc0, 0x40),
+                pal.overlay_text,
             );
+            // (a plate behind the words: readable over any picture)
+            painter.rect_filled(
+                Rect::from_min_size(galley_pos, galley.size()).expand(3.0),
+                3.0,
+                pal.overlay_bg,
+            );
+            painter.galley(galley_pos, galley, pal.overlay_text);
         }
         self.pointer(ui, &response, rect);
         self.keys(ui, &response);

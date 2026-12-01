@@ -1,7 +1,7 @@
 //! The device list: every phone the adb server knows, by transport, with
 //! labels that tell look-alike serials apart.
 
-use egui::{Color32, RichText, Ui};
+use egui::{RichText, Ui};
 
 use buddy_adb::devices::{duplicate_serials, placeholder_serial};
 
@@ -71,17 +71,14 @@ pub fn list(app: &mut App, ui: &mut Ui) {
             }
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                let color = if e.state.usable() {
-                    Color32::from_rgb(0x40, 0xa0, 0x60)
-                } else {
-                    Color32::from_rgb(0xd0, 0x90, 0x30)
-                };
+                let pal = crate::theme::palette(ui.ctx());
+                let color = if e.state.usable() { pal.ok } else { pal.warn };
                 ui.label(RichText::new(e.state.label()).small().color(color));
                 if dups.contains(&e.serial) {
                     ui.label(
                         RichText::new("same serial twice")
                             .small()
-                            .color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+                            .color(crate::theme::palette(ui.ctx()).danger),
                     )
                     .on_hover_text(
                         "Two phones report this serial. Both are kept apart by their transport; \
@@ -143,7 +140,7 @@ fn fastboot_list(app: &mut App, ui: &mut Ui) {
             ui.label(
                 RichText::new("same serial twice: changes are refused")
                     .small()
-                    .color(Color32::from_rgb(0xd0, 0x50, 0x40)),
+                    .color(crate::theme::palette(ui.ctx()).danger),
             );
         }
     }

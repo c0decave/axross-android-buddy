@@ -25,6 +25,43 @@ pub struct Settings {
     pub pc_folder: Option<PathBuf>,
     pub fastboot: Option<PathBuf>,
     pub window: Option<[f32; 2]>,
+    /// The theme: "system", a built-in id, or "custom:<id>" (crate::theme).
+    /// A value of the wrong kind is kept as an invalid one, never a reset
+    /// of the whole file: the window falls back to Follow system and says so.
+    #[serde(deserialize_with = "lenient_string")]
+    pub theme: String,
+    /// The UI's scale, 0.9 ..= 1.5.
+    #[serde(deserialize_with = "lenient_f32")]
+    pub ui_scale: f32,
+    /// "comfortable" or "compact".
+    #[serde(deserialize_with = "lenient_string")]
+    pub density: String,
+    /// Corner rounding in points, 0 ..= 12.
+    #[serde(deserialize_with = "lenient_u8")]
+    pub rounding: u8,
+}
+
+/// A value read whatever it is: a string as it is, anything else as an
+/// invalid mark the checks name (crate::theme::resolve, design_of).
+fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v {
+        serde_json::Value::String(s) => s,
+        other => format!(
+            "(not a text: {})",
+            buddy_adb::text::clean_line(&other.to_string(), 30)
+        ),
+    })
+}
+
+fn lenient_f32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_f64().map(|f| f as f32).unwrap_or(f32::NAN))
+}
+
+fn lenient_u8<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_u64().map(|n| n.min(255) as u8).unwrap_or(255))
 }
 
 impl Default for Settings {
@@ -37,6 +74,10 @@ impl Default for Settings {
             pc_folder: None,
             fastboot: None,
             window: None,
+            theme: "system".into(),
+            ui_scale: 1.0,
+            density: "comfortable".into(),
+            rounding: 4,
         }
     }
 }
@@ -99,6 +140,26 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Themes: a wrong kind of value is kept as invalid (the window falls
+    /// back and says so), the other settings stay.
+    #[test]
+    fn theme_values_of_the_wrong_kind_spoil_nothing_else() {
+        let s: Settings = serde_json::from_str(
+            r#"{"privacy": true, "theme": 7, "ui_scale": "big", "rounding": -1, "density": "dense"}"#,
+        )
+        .unwrap();
+        assert!(s.privacy);
+        assert!(s.theme.starts_with("(not a text"));
+        assert!(s.ui_scale.is_nan());
+        assert_eq!(s.rounding, 255);
+        let (choice, note) = crate::theme::resolve(&s.theme, &[]);
+        assert_eq!(choice, crate::theme::Choice::System);
+        assert!(note.is_some());
+        let (d, notes) = crate::theme::design_of(s.ui_scale, &s.density, s.rounding);
+        assert_eq!(d, crate::theme::Design::default());
+        assert_eq!(notes.len(), 3);
+    }
 
     /// Review 1, L8: saves at the same time never mix their texts.
     #[test]

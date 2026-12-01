@@ -877,7 +877,10 @@ impl FilesPane {
                             }
                         );
                         let r = ui
-                            .add(egui::Button::selectable(sel, text).truncate())
+                            .add(
+                                egui::Button::selectable(sel, row_text(ui, text, e.is_dir, sel, i))
+                                    .truncate(),
+                            )
                             .interact(egui::Sense::drag());
                         if r.drag_started() && !sel {
                             self.local.selected = [i].into();
@@ -974,7 +977,13 @@ impl FilesPane {
                             }
                         );
                         let r = ui
-                            .add(egui::Button::selectable(sel, text).truncate())
+                            .add(
+                                egui::Button::selectable(
+                                    sel,
+                                    row_text(ui, text, e.is_dir(), sel, i),
+                                )
+                                .truncate(),
+                            )
                             .interact(egui::Sense::drag());
                         if r.drag_started() && !sel {
                             self.remote.selected = [i].into();
@@ -1091,4 +1100,26 @@ fn select(sel: &mut BTreeSet<usize>, anchor: &mut Option<usize>, i: usize, ui: &
         *sel = [i].into();
         *anchor = Some(i);
     }
+}
+
+/// A row's text in the theme's file colours, a stripe under every second
+/// row (the theme's tokens: row_dir, row_file, row_stripe).
+fn row_text(ui: &Ui, text: String, dir: bool, selected: bool, i: usize) -> egui::RichText {
+    let pal = crate::theme::palette(ui.ctx());
+    if i % 2 == 1 && !selected {
+        let h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h)),
+            0.0,
+            pal.row_stripe,
+        );
+    }
+    let color = if selected {
+        pal.accent_text
+    } else if dir {
+        pal.row_dir
+    } else {
+        pal.row_file
+    };
+    egui::RichText::new(text).color(color)
 }

@@ -1,0 +1,336 @@
+//! How the window looks: the View menu, the Settings window (with a live
+//! preview of every theme) and keeping the theme the settings name in the
+//! window (crate::theme). Choosing applies at once: only styles are built,
+//! in memory; the custom themes' file is read before the window opens and,
+//! on "Reload", by a worker.
+
+use egui::{RichText, Ui};
+
+use crate::theme::{self, BUILT_IN, Palette};
+
+/// The custom themes, what was said about them, what the window shows.
+#[derive(Default)]
+pub struct Appearance {
+    pub custom: Vec<Palette>,
+    /// What is wrong with the settings' theme values or the custom themes'
+    /// file (shown until dismissed).
+    pub notice: Option<String>,
+    /// The settings' values the window shows now, and the custom themes'
+    /// generation (a reload applies again).
+    applied: Option<(String, u32, String, u8, u64)>,
+    generation: u64,
+    pub settings_open: bool,
+    pub reloading: bool,
+}
+
+impl Appearance {
+    /// Custom themes read (before the window, or by the reload worker).
+    pub fn set_custom(&mut self, custom: Vec<Palette>, notes: Vec<String>) {
+        self.custom = custom;
+        self.generation += 1;
+        self.reloading = false;
+        if !notes.is_empty() {
+            self.add_notice(notes.join("; "));
+        }
+    }
+
+    fn add_notice(&mut self, t: String) {
+        self.notice = Some(match self.notice.take() {
+            Some(old) if !old.contains(&t) => format!("{old}; {t}"),
+            _ => t,
+        });
+    }
+
+    /// The settings' theme into the window, when it is not there yet.
+    /// Unknown or broken values: Follow system / the defaults, and said.
+    pub fn ensure(&mut self, ctx: &egui::Context, st: &mut crate::settings::Settings) {
+        let key = (
+            st.theme.clone(),
+            st.ui_scale.to_bits(),
+            st.density.clone(),
+            st.rounding,
+            self.generation,
+        );
+        if self.applied.as_ref() == Some(&key) {
+            return;
+        }
+        let (choice, note) = theme::resolve(&st.theme, &self.custom);
+        if let Some(n) = note {
+            self.add_notice(n);
+            st.theme = "system".into();
+        }
+        let (design, notes) = theme::design_of(st.ui_scale, &st.density, st.rounding);
+        if !notes.is_empty() {
+            self.add_notice(notes.join("; "));
+            st.ui_scale = design.scale;
+            st.density = if design.compact {
+                "compact"
+            } else {
+                "comfortable"
+            }
+            .into();
+            st.rounding = design.rounding;
+        }
+        theme::apply(ctx, &choice, &design);
+        self.applied = Some((
+            st.theme.clone(),
+            st.ui_scale.to_bits(),
+            st.density.clone(),
+            st.rounding,
+            self.generation,
+        ));
+    }
+
+    /// Every theme that can be chosen: (settings id, shown name).
+    pub fn choices(&self) -> Vec<(String, String)> {
+        BUILT_IN
+            .iter()
+            .map(|(id, name)| ((*id).to_owned(), (*name).to_owned()))
+            .chain(
+                self.custom
+                    .iter()
+                    .map(|p| (format!("custom:{}", p.id), format!("{} (custom)", p.name))),
+            )
+            .collect()
+    }
+
+    /// The palette a choice shows in a preview (Follow system: the one the
+    /// system has now).
+    fn preview_palette(&self, ctx: &egui::Context, id: &str) -> Palette {
+        match theme::resolve(id, &self.custom).0 {
+            theme::Choice::Palette(p) => (*p).clone(),
+            theme::Choice::System => {
+                if ctx.system_theme() == Some(egui::Theme::Light) {
+                    theme::light()
+                } else {
+                    theme::dark()
+                }
+            }
+        }
+    }
+}
+
+/// The design controls (shared by the View menu and Settings).
+fn design_controls(ui: &mut Ui, st: &mut crate::settings::Settings) {
+    let mut pct = (st.ui_scale * 100.0).round();
+    ui.horizontal(|ui| {
+        ui.label("Scale");
+        if ui
+            .add(
+                egui::Slider::new(&mut pct, 90.0..=150.0)
+                    .step_by(10.0)
+                    .suffix(" %"),
+            )
+            .changed()
+        {
+            st.ui_scale = pct / 100.0;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Density");
+        let mut compact = st.density == "compact";
+        ui.radio_value(&mut compact, false, "Comfortable");
+        ui.radio_value(&mut compact, true, "Compact");
+        st.density = if compact { "compact" } else { "comfortable" }.into();
+    });
+    ui.horizontal(|ui| {
+        ui.label("Corners");
+        let mut r = st.rounding.min(theme::ROUNDING_MAX);
+        if ui
+            .add(egui::Slider::new(&mut r, 0..=theme::ROUNDING_MAX).suffix(" pt"))
+            .changed()
+        {
+            st.rounding = r;
+        }
+    });
+}
+
+/// The View menu (in the top bar).
+pub fn view_menu(ui: &mut Ui, app: &mut super::App) {
+    ui.menu_button("View", |ui| {
+        ui.label(RichText::new("Theme").strong());
+        for (id, name) in app.appearance.choices() {
+            if ui.radio(app.settings.theme == id, name).clicked() {
+                app.settings.theme = id;
+            }
+        }
+        ui.separator();
+        design_controls(ui, &mut app.settings);
+        ui.separator();
+        if ui.button("Settings…").clicked() {
+            app.appearance.settings_open = true;
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !app.appearance.reloading,
+                egui::Button::new("Reload custom themes"),
+            )
+            .on_hover_text(theme::custom_path().display().to_string())
+            .clicked()
+        {
+            reload(app);
+            ui.close();
+        }
+    });
+}
+
+/// The custom themes read again, on a worker.
+pub fn reload(app: &mut super::App) {
+    app.appearance.reloading = true;
+    app.jobs.spawn("themes", |jobs| {
+        let (list, notes) = theme::load_custom();
+        jobs.send(crate::jobs::Event::Themes(list, notes), None);
+    });
+}
+
+/// One theme's preview card: its surfaces, text, a button, the danger
+/// colour, a bubble and a shell line, painted in its own colours.
+fn preview(ui: &mut Ui, p: &Palette, name: &str, chosen: bool) -> egui::Response {
+    let size = egui::vec2(180.0, 96.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click());
+    let painter = ui.painter_at(rect);
+    let f = |s: f32| egui::FontId::proportional(s);
+    painter.rect_filled(rect, 6.0, p.bg);
+    painter.rect_stroke(
+        rect,
+        6.0,
+        egui::Stroke::new(
+            if chosen { 3.0 } else { 1.0 },
+            if chosen { p.accent } else { p.widget_stroke },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let x = rect.min.x + 8.0;
+    painter.text(
+        egui::pos2(x, rect.min.y + 6.0),
+        egui::Align2::LEFT_TOP,
+        name,
+        f(13.0),
+        p.text_strong,
+    );
+    painter.text(
+        egui::pos2(x, rect.min.y + 24.0),
+        egui::Align2::LEFT_TOP,
+        "Text and weak text",
+        f(11.0),
+        p.text,
+    );
+    let b = egui::Rect::from_min_size(egui::pos2(x, rect.min.y + 42.0), egui::vec2(56.0, 18.0));
+    painter.rect_filled(b, 3.0, p.widget);
+    painter.text(
+        b.center(),
+        egui::Align2::CENTER_CENTER,
+        "Button",
+        f(11.0),
+        p.text,
+    );
+    let d = egui::Rect::from_min_size(
+        egui::pos2(x + 62.0, rect.min.y + 42.0),
+        egui::vec2(50.0, 18.0),
+    );
+    painter.rect_filled(d, 3.0, p.danger_bg);
+    painter.text(
+        d.center(),
+        egui::Align2::CENTER_CENTER,
+        "Flash",
+        f(11.0),
+        p.danger_text,
+    );
+    let s = egui::Rect::from_min_size(
+        egui::pos2(x + 118.0, rect.min.y + 42.0),
+        egui::vec2(46.0, 18.0),
+    );
+    painter.rect_filled(s, 3.0, p.accent);
+    painter.text(
+        s.center(),
+        egui::Align2::CENTER_CENTER,
+        "Sel",
+        f(11.0),
+        p.accent_text,
+    );
+    let bub = egui::Rect::from_min_size(egui::pos2(x, rect.min.y + 66.0), egui::vec2(72.0, 20.0));
+    painter.rect_filled(bub, 6.0, p.bubble_in);
+    painter.text(
+        bub.center(),
+        egui::Align2::CENTER_CENTER,
+        "Hi!",
+        f(11.0),
+        p.bubble_text,
+    );
+    let sh = egui::Rect::from_min_size(
+        egui::pos2(x + 78.0, rect.min.y + 66.0),
+        egui::vec2(86.0, 20.0),
+    );
+    painter.rect_filled(sh, 2.0, p.shell_bg);
+    painter.text(
+        sh.left_center() + egui::vec2(4.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        "$ ls",
+        egui::FontId::monospace(11.0),
+        p.shell_text,
+    );
+    r
+}
+
+/// The Settings window: the themes as previews (a click applies), the
+/// design, the custom themes' file.
+pub fn settings_window(ctx: &egui::Context, app: &mut super::App) {
+    let mut open = app.appearance.settings_open;
+    egui::Window::new("Settings")
+        .open(&mut open)
+        .resizable(true)
+        .default_width(620.0)
+        .show(ctx, |ui| {
+            ui.heading("Theme");
+            ui.horizontal_wrapped(|ui| {
+                for (id, name) in app.appearance.choices() {
+                    let p = app.appearance.preview_palette(ctx, &id);
+                    let chosen = app.settings.theme == id;
+                    if preview(ui, &p, &name, chosen)
+                        .on_hover_text(format!("{name}: click to use it"))
+                        .clicked()
+                    {
+                        app.settings.theme = id;
+                    }
+                }
+            });
+            ui.separator();
+            ui.heading("Design");
+            design_controls(ui, &mut app.settings);
+            ui.separator();
+            ui.label(format!(
+                "Custom themes: {} (see the README for the format)",
+                theme::custom_path().display()
+            ));
+            if ui
+                .add_enabled(
+                    !app.appearance.reloading,
+                    egui::Button::new("Reload custom themes"),
+                )
+                .clicked()
+            {
+                reload(app);
+            }
+        });
+    app.appearance.settings_open = open;
+}
+
+/// The appearance notice (themes that could not be used), as a bar.
+pub fn notice_bar(ui: &mut Ui, app: &mut super::App) {
+    let Some(t) = app.appearance.notice.clone() else {
+        return;
+    };
+    let pal = theme::palette(ui.ctx());
+    egui::Frame::new()
+        .fill(pal.notice_bg)
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("Appearance: {t}")).color(pal.notice_text));
+                if ui.small_button("OK").clicked() {
+                    app.appearance.notice = None;
+                }
+            });
+        });
+}

@@ -126,6 +126,63 @@ the PC folder, the window's size) are kept between runs, in the user's
 config folder. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
 
+## Themes and designs
+
+**View → Theme** (or **View → Settings…**, with a preview of every theme)
+changes the look at once, no restart: **Follow system** (dark or light as
+the system is, switched live when it switches), **Dark**, **Light**, **High
+contrast** (every text at least 7:1, WCAG AAA), and three designs of our
+own: **Neon Dusk** (a violet night with a sunset's orange and pink),
+**Slate** (calm grey-blue) and **Paper** (warm light). Next to the colours:
+the **scale** (90–150 %), the **density** (comfortable or compact) and the
+**corner rounding** (0–12 pt). All of it is kept in the settings file; a
+value the program does not know falls back to Follow system (or the
+default) and says so.
+
+The colours that warn - destructive fastboot changes, root, the system CA,
+"same serial twice" - are a clear red in every theme, and every text pair
+reaches WCAG AA (4.5:1); tests check both for each built-in theme.
+
+### Custom themes
+
+Put them in `themes.toml` next to the settings file (Linux
+`~/.config/axross-android-buddy/themes.toml`, macOS `~/Library/Application
+Support/axross-android-buddy/themes.toml`, Windows
+`%APPDATA%\axross-android-buddy\themes.toml`). The file is read when the
+program starts and by **View → Reload custom themes**:
+
+```toml
+[themes.harbour]          # the id: a-z, 0-9 and -, at most 32
+name = "Harbour"          # shown in the menus (1-40 characters)
+base = "dark"             # dark, light, high-contrast, neon-dusk, slate or paper
+# dark = true             # optional: egui's dark or light widgets (else the base's)
+
+[themes.harbour.colors]   # any of the tokens below, as "#rrggbb"
+bg = "#10202a"
+window = "#132631"
+text = "#e8f0f4"
+accent = "#2f7fa8"
+```
+
+Every colour not given is the base theme's. The tokens: surfaces `bg`,
+`window`, `extreme`, `faint`, `code`; text `text`, `text_weak`,
+`text_strong`; widgets `widget`, `widget_hover`, `widget_active`,
+`widget_stroke`; `accent`, `accent_text`, `hyperlink`; states `ok`, `warn`,
+`error`, `info`, `muted`; danger `danger`, `danger_bg`, `danger_text`; the
+live view `view_frame`, `overlay_bg`, `overlay_text`; SMS `bubble_in`,
+`bubble_out`, `bubble_text`; files `row_dir`, `row_file`, `row_stripe`; the
+shell `shell_bg`, `shell_text`, `shell_err`, `shell_cmd`; bars `notice_bg`,
+`notice_text`, `alert_bg`, `alert_text`; Logcat `log_verbose`, `log_debug`,
+`log_info`, `log_warn`, `log_error`.
+
+Every value is checked, and every problem is named in a notice at the top
+of the window - one bad value never stops the rest: a value that is not
+`#rrggbb`, or a name not known, is left out (the base's is used); a theme
+whose text could not be read on its background is left out; a `danger`
+colour that is not a clear red readable on the background is replaced by
+the base's (the warnings must stay unmistakable); pairs below WCAG AA are
+named. At most 32 themes, 256 KiB.
+
 ## The rule: the window never hangs
 
 All ADB, file and network work runs on worker threads with deadlines and a

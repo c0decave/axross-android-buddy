@@ -254,6 +254,7 @@ impl LogcatPane {
         let char_w = ui.ctx().fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0);
         let fit = ((ui.available_width() / char_w) as usize + 1).clamp(20, SHOWN);
         let mut click = None;
+        let pal = crate::theme::palette(ui.ctx());
         egui::ScrollArea::both()
             .id_salt("logcat")
             .max_height((ui.available_height() - detail_h).max(80.0))
@@ -272,9 +273,11 @@ impl LogcatPane {
                     let room = fit.saturating_sub(line.chars().count());
                     line.extend(e.msg.chars().take(room));
                     let r = ui.add(
-                        egui::Label::new(RichText::new(line).monospace().color(color(e.level)))
-                            .truncate()
-                            .sense(egui::Sense::click()),
+                        egui::Label::new(
+                            RichText::new(line).monospace().color(color(&pal, e.level)),
+                        )
+                        .truncate()
+                        .sense(egui::Sense::click()),
                     );
                     if r.clicked() {
                         click = Some(seq);
@@ -320,12 +323,12 @@ pub fn clock(sec: u32) -> String {
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-fn color(l: Level) -> Color32 {
+fn color(p: &crate::theme::Palette, l: Level) -> Color32 {
     match l {
-        Level::Verbose => Color32::from_gray(140),
-        Level::Debug => Color32::from_rgb(0x60, 0x90, 0xc0),
-        Level::Info => Color32::from_rgb(0x50, 0xa0, 0x60),
-        Level::Warn => Color32::from_rgb(0xd0, 0x90, 0x30),
-        Level::Error | Level::Fatal => Color32::from_rgb(0xe0, 0x50, 0x40),
+        Level::Verbose => p.log_verbose,
+        Level::Debug => p.log_debug,
+        Level::Info => p.log_info,
+        Level::Warn => p.log_warn,
+        Level::Error | Level::Fatal => p.log_error,
     }
 }

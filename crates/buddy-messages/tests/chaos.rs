@@ -21,9 +21,6 @@ const DEV: Trust = Trust {
     accept: None,
 };
 
-/// The proof's gap, short for the tests (the program uses 3000 ms).
-const GAP: u64 = 600;
-
 fn chaos(budget: Duration, f: impl FnOnce() + Send + 'static) {
     let _g = serial();
     let before = Probe::now();
@@ -81,7 +78,7 @@ fn transmitted(f: &FakeServer, id: u64, r: &str) -> usize {
 fn settle(s: &Session, ob: &Outbox, e: &mut Entry, wait: Duration) {
     let until = std::time::Instant::now() + wait;
     while !e.is_final() && std::time::Instant::now() < until {
-        resolve(s, ob, e, GAP);
+        resolve(s, ob, e);
         std::thread::sleep(Duration::from_millis(150));
     }
 }
@@ -177,7 +174,6 @@ fn a_cut_request_is_proven_not_sent_and_sent_again_once() {
 /// client_ref dedups it), but the user was told a falsehood and may write
 /// the message anew.
 #[test]
-#[ignore = "BUG-08: the time-based not_found proof is wrong when the request lands after it"]
 fn a_request_that_outlives_its_connection_is_never_proven_not_sent() {
     chaos(Duration::from_secs(40), || {
         let f = FakeServer::start();

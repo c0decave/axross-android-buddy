@@ -82,6 +82,11 @@ pub struct Entry {
     pub send_id: Option<u64>,
     /// The last reason, for the user (an error code, "answer lost", ...).
     pub note: String,
+    /// The companion session that carried it (its hello's `session`):
+    /// "never accepted" needs that one closed (chaos BUG-08). Empty for a
+    /// send made before, or over a companion that does not say.
+    #[serde(default)]
+    pub session: String,
 }
 
 pub fn now_ms() -> u64 {
@@ -132,6 +137,7 @@ impl Entry {
             floor,
             send_id: None,
             note: String::new(),
+            session: String::new(),
         }
     }
 

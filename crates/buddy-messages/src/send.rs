@@ -6,30 +6,20 @@
 //! send belongs to the companion send store it was made with: another
 //! phone's companion never sends it or decides about it (H3).
 
-use std::collections::HashMap;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use buddy_companion::{Error, Session};
 use serde_json::{Value, json};
 
 use crate::outbox::{Entry, Lease, Outbox, Phase, State, Summary};
 
-/// A proving `not_found` must be seen twice, at least this far apart (on
-/// this process's monotonic clock, kept in memory only: a clock step can't
-/// shorten it, a restart starts it again).
-pub const NOT_FOUND_GAP_MS: u64 = 3000;
+/// The note of a send proven never accepted (asked about once more at the
+/// next connect: the outbox converges to the truth).
+pub const NEVER_ACCEPTED: &str = "never accepted by the phone";
 
 /// How long one `sms.status` may take (the worker serves the GUI between
 /// checks; a slow phone is asked again next time).
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// First proving `not_found` of a send: (outbox folder, client_ref) → when.
-fn first_not_found() -> &'static Mutex<HashMap<(std::path::PathBuf, String), Instant>> {
-    static M: std::sync::OnceLock<Mutex<HashMap<(std::path::PathBuf, String), Instant>>> =
-        std::sync::OnceLock::new();
-    M.get_or_init(Default::default)
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendResult {
@@ -188,6 +178,7 @@ pub fn send_leased(session: &Session, outbox: &Outbox, e: &mut Entry, lease: Lea
         e.store = s.store.clone();
         e.floor = s.next_id;
     }
+    e.session = session.hello.session.clone().unwrap_or_default();
     if let Err(err) = outbox.put(e) {
         // (a send not on disk does not go)
         e.phase = Phase::Done;
@@ -270,12 +261,49 @@ fn advance(x: &mut State, new: State) {
     *x = new;
 }
 
+/// `sms.status`'s answer for a known send, into `e`.
+fn apply_status(e: &mut Entry, v: &Value) {
+    e.send_id = v.get("send_id").and_then(Value::as_u64).or(e.send_id);
+    if let Some(rs) = v.get("recipients").and_then(Value::as_array) {
+        for r in rs {
+            let i = r.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
+            let st = state_of(r.get("state").and_then(Value::as_str).unwrap_or(""));
+            if let Some(x) = e.states.get_mut(i) {
+                advance(x, st);
+            }
+        }
+    }
+    e.note = String::new();
+}
+
+/// Whether a `not_found` proves that `e` was never accepted - causally, no
+/// timer (chaos BUG-08): the same send store, nothing dropped since the
+/// send's floor, and the companion session that carried it closed (not in
+/// the answer's `open_sessions`): a session's requests are all noted when
+/// they are read, so once it is closed nothing of it can still arrive.
+fn proves_not_sent(e: &Entry, data: &Value) -> Option<bool> {
+    let store = data.get("store").and_then(Value::as_str).unwrap_or("");
+    let dropped = data.get("dropped_through").and_then(Value::as_u64);
+    let known = !e.store.is_empty()
+        && store == e.store
+        && e.floor > 0
+        && dropped.is_some_and(|d| d < e.floor);
+    if !known {
+        return None;
+    }
+    let open = data.get("open_sessions").and_then(Value::as_array);
+    Some(
+        !e.session.is_empty()
+            && open.is_some_and(|o| o.iter().all(|s| s.as_str() != Some(e.session.as_str()))),
+    )
+}
+
 /// Finds out how an open send ended (`sms.status` by `client_ref`). The
 /// decision is taken on the copy on disk, under the send's lease; `e` is
 /// replaced by it. True when `e` changed (and what changed was written).
 /// Does nothing while another process holds the send's lease, nor for a
 /// send of another phone.
-pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -> bool {
+pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry) -> bool {
     let Ok(Some(_lease)) = outbox.lease(&e.client_ref) else {
         return false;
     };
@@ -289,7 +317,6 @@ pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -
         return *e != mine;
     }
     let before = e.clone();
-    let key = (outbox.dir.clone(), e.client_ref.clone());
     if e.phase == Phase::Queued {
         // never handed over (that is written before a byte goes, under the
         // lease this process holds now): proof
@@ -303,52 +330,30 @@ pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -
             STATUS_TIMEOUT,
         ) {
             Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => {}
-            Ok(v) => {
-                first_not_found().lock().unwrap().remove(&key);
-                e.send_id = v.get("send_id").and_then(Value::as_u64).or(e.send_id);
-                if let Some(rs) = v.get("recipients").and_then(Value::as_array) {
-                    for r in rs {
-                        let i = r.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
-                        let st = state_of(r.get("state").and_then(Value::as_str).unwrap_or(""));
-                        if let Some(x) = e.states.get_mut(i) {
-                            advance(x, st);
-                        }
-                    }
-                }
-                e.note = String::new();
-            }
+            Ok(v) => apply_status(e, &v),
             Err(Error::Remote { code, data, .. }) if code == "not_found" => {
-                let store = data.get("store").and_then(Value::as_str).unwrap_or("");
-                let dropped = data.get("dropped_through").and_then(Value::as_u64);
-                let proves = !e.store.is_empty()
-                    && store == e.store
-                    && e.floor > 0
-                    && dropped.is_some_and(|d| d < e.floor);
-                if proves {
-                    let mut seen = first_not_found().lock().unwrap();
-                    match seen.get(&key) {
-                        None => {
-                            seen.insert(key, Instant::now());
-                            e.note = "the phone does not know it (asked again shortly)".into();
-                        }
-                        Some(t) if t.elapsed() >= Duration::from_millis(gap_ms) => {
-                            seen.remove(&key);
-                            e.set_all(State::NotSent);
-                            e.phase = Phase::Done;
-                            e.note = "never accepted by the phone".into();
-                        }
-                        Some(_) => {}
+                match proves_not_sent(e, &data) {
+                    Some(true) => {
+                        e.set_all(State::NotSent);
+                        e.phase = Phase::Done;
+                        e.note = NEVER_ACCEPTED.into();
                     }
-                } else {
-                    first_not_found().lock().unwrap().remove(&key);
-                    // another store, or dropped since: it may have gone -
-                    // recipients already reported stay as they are
-                    for x in &mut e.states {
-                        if !x.is_final() {
-                            *x = State::Unknown;
-                        }
+                    Some(false) => {
+                        // the session that carried it may still bring it
+                        // (or the companion does not say): "?" until then
+                        e.note = "the phone has no record of it yet - the connection that carried it may still bring it".into();
                     }
-                    e.note = "the phone no longer knows this send: it may have been sent".into();
+                    None => {
+                        // another store, or dropped since: it may have gone
+                        // - recipients already reported stay as they are
+                        for x in &mut e.states {
+                            if !x.is_final() {
+                                *x = State::Unknown;
+                            }
+                        }
+                        e.note =
+                            "the phone no longer knows this send: it may have been sent".into();
+                    }
                 }
             }
             Err(_) => {}
@@ -363,11 +368,48 @@ pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -
     *e != mine
 }
 
+/// A send proven never accepted, asked about once more (at a connect): if
+/// the phone has it after all, the outbox says what it says. True when `e`
+/// changed (and was written).
+pub fn recheck_not_sent(session: &Session, outbox: &Outbox, e: &mut Entry) -> bool {
+    let Ok(Some(_lease)) = outbox.lease(&e.client_ref) else {
+        return false;
+    };
+    match outbox.get(&e.client_ref) {
+        Ok(Some(d)) => *e = d,
+        _ => return false,
+    }
+    if !(e.phase == Phase::Done && e.summary() == Summary::NotSent && e.note == NEVER_ACCEPTED)
+        || !same_phone(session, e)
+    {
+        return false;
+    }
+    match session.call(
+        "sms.status",
+        json!({"client_ref": e.client_ref}),
+        STATUS_TIMEOUT,
+    ) {
+        Ok(v) => {
+            e.states.fill(State::Accepted);
+            apply_status(e, &v);
+            e.phase = if e.is_final() {
+                Phase::Done
+            } else {
+                Phase::Handed
+            };
+            e.note = "the phone has it after all".into();
+            let _ = outbox.put(e);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// What came of an event written to the outbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stored {
     /// The send changed (as written).
-    Changed(Entry),
+    Changed(Box<Entry>),
     /// Not a send of this outbox, or nothing changed.
     Nothing,
     /// Another process holds the send's lease: keep the event, try again.
@@ -394,7 +436,7 @@ pub fn apply_event_stored(outbox: &Outbox, client_ref: &str, name: &str, data: &
     let r = outbox.put(&e);
     drop(lease);
     match r {
-        Ok(()) => Stored::Changed(e),
+        Ok(()) => Stored::Changed(Box::new(e)),
         Err(_) => Stored::Nothing,
     }
 }

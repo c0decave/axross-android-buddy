@@ -10,8 +10,9 @@
 //!   only on proof: an explicit error answer, nothing written, a send the
 //!   program stopped before handing over, or `not_found` by `client_ref`
 //!   from the same store with `dropped_through` below the session's
-//!   `next_id` (revision 2; no wall clock), seen twice apart on this
-//!   process's monotonic clock;
+//!   `next_id` (revision 2; no wall clock) and the companion session that
+//!   carried it closed (no timer: chaos BUG-08); such a send is asked about
+//!   once more at the next connect;
 //! - every decision under the send's lease, on the copy on disk (another
 //!   process may have changed it), and only by the phone it was made on;
 //! - status events matched by `client_ref`, never by `send_id`.
@@ -23,6 +24,6 @@ pub mod send;
 pub use model::{Contact, Message, Thread};
 pub use outbox::{Claim, Entry, Lease, Outbox, Phase, State, Summary};
 pub use send::{
-    SendResult, Stored, apply_event, apply_event_stored, cancel_queued, queue, resolve, same_phone,
-    send, send_again, send_leased,
+    SendResult, Stored, apply_event, apply_event_stored, cancel_queued, queue, recheck_not_sent,
+    resolve, same_phone, send, send_again, send_leased,
 };

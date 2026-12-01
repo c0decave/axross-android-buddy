@@ -84,6 +84,15 @@ pub struct FakeCompanion {
     pub messages: std::collections::BTreeMap<u64, Vec<Value>>,
     /// The writers of authenticated sessions (for screen.state).
     pub hub: Arc<Mutex<Vec<Sender<Vec<u8>>>>>,
+    /// This run of the companion, and its sessions still open (named
+    /// "<instance>:<n>"; one leaves the list when its reader has read its
+    /// last request) - what proves "never accepted" (chaos BUG-08).
+    pub instance: String,
+    pub open_sessions: Vec<String>,
+    pub next_session: u64,
+    /// Says its sessions (hello's "session", not_found's "open_sessions");
+    /// off: a companion before that.
+    pub says_sessions: bool,
 }
 
 impl FakeCompanion {
@@ -122,6 +131,10 @@ impl FakeCompanion {
             dropped: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
             hub: Arc::new(Mutex::new(Vec::new())),
+            instance: "a1b2c3d4".into(),
+            open_sessions: Vec::new(),
+            next_session: 1,
+            says_sessions: true,
             store: "6feebacd6df89e21d7171200838883d5".into(),
             next_id: 1_530_497_217,
             dropped_through: 1_530_496_950,
@@ -324,6 +337,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     let mut stream: Option<Stream> = None;
     // when hello came (input's "not_after_ms" counts from here: chaos BUG-15)
     let mut hello_at: Option<std::time::Instant> = None;
+    let mut session_name: Option<String> = None;
     let companion = || slot.phone.lock().unwrap().companion.clone().unwrap();
     let result = (|| -> io::Result<()> {
         loop {
@@ -359,6 +373,15 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     token = Some(t);
                     nonces = Some((cn, sn.clone()));
                     hello_at = Some(std::time::Instant::now());
+                    let name = {
+                        let mut p = slot.phone.lock().unwrap();
+                        let cc = p.companion.as_mut().unwrap();
+                        let name = format!("{}:{}", cc.instance, cc.next_session);
+                        cc.next_session += 1;
+                        cc.open_sessions.push(name.clone());
+                        name
+                    };
+                    session_name = Some(name.clone());
                     ok(
                         &id,
                         json!({
@@ -372,6 +395,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "optins": {"screen": c.screen, "control": c.control, "clipboard": c.clipboard_optin},
                         "accessibility": {"enabled": c.accessibility},
                         "display": {"width": c.display.0, "height": c.display.1, "density": 420, "rotation": 0},
+                        "session": if c.says_sessions { json!(session_name) } else { Value::Null },
                         "auth": {"companion_nonce": sn, "proof": proof}}),
                     )
                 }
@@ -432,7 +456,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         err(
                             &id,
                             "not_found",
-                            json!({"store": c.store, "dropped_through": c.dropped_through}),
+                            if c.says_sessions {
+                                json!({"store": c.store, "dropped_through": c.dropped_through,
+                                       "open_sessions": c.open_sessions})
+                            } else {
+                                json!({"store": c.store, "dropped_through": c.dropped_through})
+                            },
                         )
                     }
                 }
@@ -628,6 +657,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
             }
         }
     })();
+    // its last request read and done: closed (and drained)
+    if let Some(n) = &session_name
+        && let Some(cc) = slot.phone.lock().unwrap().companion.as_mut()
+    {
+        cc.open_sessions.retain(|x| x != n);
+    }
     if let Some(s) = stream.take() {
         s.stop.store(true, Ordering::SeqCst);
     }

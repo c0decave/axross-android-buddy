@@ -19,7 +19,6 @@ use buddy_adb::Cancel;
 use buddy_companion::setup::{self, SetupError, Trust};
 use buddy_companion::{Session, Token};
 use buddy_device::Device;
-use buddy_messages::send::NOT_FOUND_GAP_MS;
 use buddy_messages::{
     Claim, Contact, Entry, Message, Outbox, Stored, Thread, apply_event_stored, cancel_queued,
     queue, resolve, send_again, send_leased,
@@ -301,6 +300,7 @@ impl Worker {
                             .unwrap_or_default(),
                     });
                     self.load_threads();
+                    self.recheck_not_sent();
                     self.serve();
                     let why = self.session.take().map(|s| s.reason()).unwrap_or_default();
                     if self.cancel.is_cancelled() {
@@ -384,7 +384,7 @@ impl Worker {
             self.events();
             if self.last_check.elapsed() > Duration::from_secs(2) {
                 self.last_check = Instant::now();
-                self.check_open(NOT_FOUND_GAP_MS);
+                self.check_open();
             }
             if let Some(t) = self.changed_at
                 && t.elapsed() > Duration::from_millis(800)
@@ -462,7 +462,7 @@ impl Worker {
                 self.emit(MsgEvent::SendEnded(client_ref));
             }
             MsgCmd::SendAgain(r) => self.send_again(&r),
-            MsgCmd::Check(r) => self.resolve_ref(&r, NOT_FOUND_GAP_MS),
+            MsgCmd::Check(r) => self.resolve_ref(&r),
             MsgCmd::Forget(r) => self.forget(&r),
         }
     }
@@ -588,7 +588,7 @@ impl Worker {
         }
     }
 
-    fn resolve_ref(&mut self, r: &str, gap: u64) {
+    fn resolve_ref(&mut self, r: &str) {
         if self.view_only().is_some() {
             return;
         }
@@ -598,7 +598,7 @@ impl Worker {
         let Some(mut e) = self.entries.iter().find(|e| e.client_ref == r).cloned() else {
             return;
         };
-        if resolve(s, ob, &mut e, gap)
+        if resolve(s, ob, &mut e)
             && let Some(x) = self.entries.iter_mut().find(|x| x.client_ref == r)
         {
             *x = e;
@@ -606,9 +606,42 @@ impl Worker {
         }
     }
 
+    /// Sends proven never accepted, asked about once more on a new
+    /// connection (chaos BUG-08): the outbox converges to what the phone
+    /// says.
+    fn recheck_not_sent(&mut self) {
+        if self.view_only().is_some() {
+            return;
+        }
+        self.reload();
+        let refs: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| e.note == buddy_messages::send::NEVER_ACCEPTED)
+            .map(|e| e.client_ref.clone())
+            .collect();
+        for r in refs {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            let (Some(ob), Some(s)) = (&self.outbox, &self.session) else {
+                return;
+            };
+            let Some(mut e) = self.entries.iter().find(|e| e.client_ref == r).cloned() else {
+                continue;
+            };
+            if buddy_messages::recheck_not_sent(s, ob, &mut e)
+                && let Some(x) = self.entries.iter_mut().find(|x| x.client_ref == r)
+            {
+                *x = e;
+                self.snapshot(Vec::new());
+            }
+        }
+    }
+
     /// Reads the outbox again and asks the phone about every open send of
     /// this phone; commands that came meanwhile are served between them.
-    fn check_open(&mut self, gap: u64) {
+    fn check_open(&mut self) {
         // the outbox's owner gone (another window closed, a predecessor's
         // call ended): this worker serves it from now on (review 2, N-L4)
         if self.claim.is_none()
@@ -637,7 +670,7 @@ impl Worker {
             if self.cancel.is_cancelled() {
                 return;
             }
-            self.resolve_ref(&r, gap);
+            self.resolve_ref(&r);
             while let Ok(c) = self.cmds.try_recv() {
                 self.cmd(c);
             }
@@ -681,8 +714,8 @@ impl Worker {
                 Stored::Changed(e) => {
                     changed = true;
                     match self.entries.iter_mut().find(|x| x.client_ref == r) {
-                        Some(x) => *x = e,
-                        None => self.entries.push(e),
+                        Some(x) => *x = *e,
+                        None => self.entries.push(*e),
                     }
                 }
                 // busy elsewhere: kept a minute

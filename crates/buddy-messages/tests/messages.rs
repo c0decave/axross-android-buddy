@@ -124,7 +124,7 @@ fn a_refusal_is_proof_but_a_lost_answer_is_not() {
         .unwrap()
         .drop_send_answer = false;
     let s2 = connect(f.addr, "M2", id);
-    assert!(resolve(&s2, &ob, &mut e, 0));
+    assert!(resolve(&s2, &ob, &mut e));
     assert_eq!(e.summary(), Summary::Sent);
     // sending it again (same ref) is refused before anything goes: it is
     // sent (on disk) - never a second SMS, even once the phone has dropped
@@ -142,28 +142,58 @@ fn a_refusal_is_proof_but_a_lost_answer_is_not() {
 }
 
 #[test]
-fn not_sent_only_with_the_clock_free_proof_seen_twice() {
+fn not_sent_only_once_the_carrying_session_is_closed() {
     let f = FakeServer::start();
     let id = f.add_phone("M3", Phone::default().with_companion(FakeCompanion::new()));
     let s = connect(f.addr, "M3", id);
     let ob = Outbox::open(&tmp("proof"), "phone:M3").unwrap();
-    // handed over, but the phone never got it
+    // handed over on `s`, but the phone never got it
     let mut e = entry(&s);
+    e.phase = Phase::Handed;
+    e.set_all(State::Unknown);
+    e.session = s.hello.session.clone().unwrap();
+    ob.put(&e).unwrap();
+    // `s` is open: a request of it may still arrive - "?", however often
+    // and however long one asks (no timer: chaos BUG-08)
+    for _ in 0..3 {
+        resolve(&s, &ob, &mut e);
+        assert_eq!(e.summary(), Summary::Uncertain);
+    }
+    // asked over a new session once `s` is closed: proven at once
+    let s2 = connect(f.addr, "M3", id);
+    drop(s);
+    let closed = |f: &FakeServer, name: &str| {
+        !f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .open_sessions
+            .iter()
+            .any(|x| x == name)
+    };
+    let t = Instant::now();
+    while !closed(&f, &e.session) {
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(resolve(&s2, &ob, &mut e));
+    assert_eq!(e.summary(), Summary::NotSent);
+    assert_eq!(e.note, buddy_messages::send::NEVER_ACCEPTED);
+    // a send without the session that carried it (made before, or by a
+    // companion that does not say): never proven - "?"
+    let mut e = entry(&s2);
     e.phase = Phase::Handed;
     e.set_all(State::Unknown);
     ob.put(&e).unwrap();
-    assert!(
-        resolve(&s, &ob, &mut e, 60_000),
-        "the first not_found noted"
-    );
+    resolve(&s2, &ob, &mut e);
     assert_eq!(e.summary(), Summary::Uncertain);
-    assert!(!resolve(&s, &ob, &mut e, 60_000), "too soon for the second");
-    assert!(resolve(&s, &ob, &mut e, 0));
-    assert_eq!(e.summary(), Summary::NotSent);
     // another store (app data cleared): never "not sent"
-    let mut e = entry(&s);
+    let mut e = entry(&s2);
     e.phase = Phase::Handed;
     e.set_all(State::Unknown);
+    e.session = "gone:1".into();
     ob.put(&e).unwrap();
     f.phone(id)
         .lock()
@@ -172,8 +202,8 @@ fn not_sent_only_with_the_clock_free_proof_seen_twice() {
         .as_mut()
         .unwrap()
         .lose_store();
-    resolve(&s, &ob, &mut e, 0);
-    resolve(&s, &ob, &mut e, 0);
+    resolve(&s2, &ob, &mut e);
+    resolve(&s2, &ob, &mut e);
     assert_eq!(e.summary(), Summary::Uncertain);
 }
 
@@ -194,8 +224,8 @@ fn a_dropped_send_is_uncertain_not_unsent() {
         .unwrap()
         .drop_all_sends();
     e.set_all(State::Unknown);
-    resolve(&s, &ob, &mut e, 0);
-    resolve(&s, &ob, &mut e, 0);
+    resolve(&s, &ob, &mut e);
+    resolve(&s, &ob, &mut e);
     assert_eq!(e.summary(), Summary::Uncertain);
 }
 
@@ -226,7 +256,7 @@ fn another_process_never_proves_a_send_it_does_not_hold() {
         .unwrap();
     for _ in 0..3 {
         assert!(
-            !resolve(&s_b, &b, &mut eb, 0),
+            !resolve(&s_b, &b, &mut eb),
             "B must leave it alone while A holds it"
         );
     }
@@ -236,7 +266,7 @@ fn another_process_never_proves_a_send_it_does_not_hold() {
         .into_iter()
         .find(|x| x.client_ref == e.client_ref)
         .unwrap();
-    resolve(&s_b, &b, &mut e, 0);
+    resolve(&s_b, &b, &mut e);
     assert_eq!(e.summary(), Summary::Sent);
     assert_eq!(transmitted(&f, id, &e.client_ref), 1);
 }
@@ -312,7 +342,7 @@ fn killed_before_the_hand_over_is_not_sent() {
     let mut e = the_entry(&dir).unwrap();
     let s = connect(f.addr, "KILL", id);
     let ob = Outbox::open(&dir, "phone:KILL").unwrap();
-    assert!(resolve(&s, &ob, &mut e, 0));
+    assert!(resolve(&s, &ob, &mut e));
     assert_eq!(e.summary(), Summary::NotSent);
     assert_eq!(transmitted(&f, id, &e.client_ref), 0);
 }
@@ -328,8 +358,35 @@ fn killed_while_the_phone_accepts_is_found_sent_once() {
     let t = Instant::now();
     while e.summary() != Summary::Sent {
         assert!(t.elapsed() < Duration::from_secs(10), "{:?}", e.summary());
-        resolve(&s, &ob, &mut e, buddy_messages::send::NOT_FOUND_GAP_MS);
+        resolve(&s, &ob, &mut e);
         std::thread::sleep(Duration::from_millis(200));
     }
+    assert_eq!(transmitted(&f, id, &e.client_ref), 1);
+}
+
+/// Chaos BUG-08: a send proven never accepted is asked about once more at
+/// the next connect - if the phone has it after all, the outbox says so.
+#[test]
+fn a_not_sent_send_is_asked_about_again_and_corrected() {
+    let f = FakeServer::start();
+    let id = f.add_phone("M11", Phone::default().with_companion(FakeCompanion::new()));
+    let s = connect(f.addr, "M11", id);
+    let ob = Outbox::open(&tmp("m11"), "phone:M11").unwrap();
+    let mut e = entry(&s);
+    assert!(matches!(send(&s, &ob, &mut e), SendResult::Sent { .. }));
+    // (as if it had been proven never accepted)
+    e.phase = Phase::Done;
+    e.set_all(State::NotSent);
+    e.note = buddy_messages::send::NEVER_ACCEPTED.into();
+    ob.put(&e).unwrap();
+    assert!(buddy_messages::recheck_not_sent(&s, &ob, &mut e));
+    assert!(
+        matches!(e.summary(), Summary::Sent | Summary::Sending),
+        "{:?}",
+        e.summary()
+    );
+    assert_eq!(ob.get(&e.client_ref).unwrap().unwrap(), e);
+    // asked again: nothing more to correct
+    assert!(!buddy_messages::recheck_not_sent(&s, &ob, &mut e));
     assert_eq!(transmitted(&f, id, &e.client_ref), 1);
 }

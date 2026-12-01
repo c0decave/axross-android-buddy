@@ -107,7 +107,7 @@ fn r1_stale_queued_copy_never_proves_a_sent_send_not_sent() {
         SendResult::Sent { .. }
     ));
     assert_eq!(transmitted(&f, id, &e.client_ref), 1);
-    resolve(&s_b, &b, &mut stale, 3000);
+    resolve(&s_b, &b, &mut stale);
     let disk = on_disk(&a, &e.client_ref);
     assert_ne!(disk.summary(), Summary::NotSent, "{:?}", disk);
     assert!(
@@ -226,7 +226,7 @@ fn r3_twins_never_act_on_each_others_sends() {
     let mut b2 = before.clone();
     b2.set_all(State::Unknown); // (B saw it as "?")
     for _ in 0..3 {
-        resolve(&sb, &ob, &mut b2, 0);
+        resolve(&sb, &ob, &mut b2);
     }
     assert_eq!(on_disk(&oa, &e2.client_ref), before, "B rewrote A's send");
 }
@@ -256,14 +256,15 @@ fn r4_unproven_not_found_keeps_sent_recipients() {
         .as_mut()
         .unwrap()
         .lose_store();
-    resolve(&s, &ob, &mut e, 0);
+    resolve(&s, &ob, &mut e);
     assert_eq!(e.states, vec![State::Sent, State::Unknown]);
     assert_eq!(on_disk(&ob, &e.client_ref).states, e.states);
 }
 
-/// M10: the gap between the two sightings is not read from the wall
-/// clock, and nothing of it is kept on disk: an old file carrying a
-/// "first seen" time from long ago proves nothing.
+/// M10, and chaos BUG-08: nothing of a proof is taken from disk or from a
+/// clock - an old file carrying a "first seen" time from long ago proves
+/// nothing, and neither do repeated sightings while the session that
+/// carried the send is open.
 #[test]
 fn the_not_found_proof_takes_no_time_from_disk() {
     let f = FakeServer::start();
@@ -273,22 +274,24 @@ fn the_not_found_proof_takes_no_time_from_disk() {
     let mut e = entry(&s);
     e.phase = Phase::Handed;
     e.set_all(State::Unknown);
+    e.session = s.hello.session.clone().unwrap();
     ob.put(&e).unwrap();
     // as the old format wrote it: first seen at 1 ms after 1970
     let p = ob.dir.join(format!("{}.json", e.client_ref));
     let mut v: serde_json::Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
     v["not_found_at"] = serde_json::json!(1);
     std::fs::write(&p, serde_json::to_vec(&v).unwrap()).unwrap();
-    resolve(&s, &ob, &mut e, 60_000);
-    assert_eq!(e.summary(), Summary::Uncertain, "proven on one sighting");
-    resolve(&s, &ob, &mut e, 60_000);
-    assert_eq!(e.summary(), Summary::Uncertain, "60 s have not passed");
+    for _ in 0..3 {
+        resolve(&s, &ob, &mut e);
+        assert_eq!(
+            e.summary(),
+            Summary::Uncertain,
+            "proven while its session is open"
+        );
+    }
     // nothing of the proof is written
     let text = std::fs::read_to_string(&p).unwrap();
     assert!(!text.contains("not_found_at"), "{text}");
-    // (seen twice, the gap passed: proven)
-    resolve(&s, &ob, &mut e, 0);
-    assert_eq!(e.summary(), Summary::NotSent);
 }
 
 /// One process serves an outbox; the others look only.

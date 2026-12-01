@@ -183,6 +183,11 @@ pub struct Hello {
     pub accessibility: bool,
     pub display: Option<Display>,
     pub sends: Option<Sends>,
+    /// The companion's name for this session (its instance and number):
+    /// `not_found` answers list the sessions still open, so "never
+    /// accepted" is proven only once the one that carried a send is closed
+    /// (chaos BUG-08). None from a companion that does not say.
+    pub session: Option<String>,
 }
 
 impl Hello {
@@ -229,7 +234,18 @@ impl Hello {
                     .unwrap_or(0),
             })
         });
+        let session = r
+            .get("session")
+            .and_then(Value::as_str)
+            .filter(|v| {
+                !v.is_empty()
+                    && v.len() <= 80
+                    && v.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-' | b'_'))
+            })
+            .map(str::to_owned);
         Ok(Hello {
+            session,
             sends,
             revision: r.get("revision").and_then(Value::as_u64).unwrap_or(0),
             app_version: buddy_adb::text::clean_line(&s("app_version"), 40),

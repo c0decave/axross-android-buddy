@@ -119,3 +119,38 @@ fn jobs_end_with_the_window() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Review 4, N4-L8: the short reads the user waits for are Interactive -
+/// the pool's reserve keeps them going while 32 long jobs (transfers,
+/// backups, exports, sync, shares) fill it; the long ones are not.
+#[test]
+fn listings_are_interactive_and_long_jobs_are_not() {
+    use axross_android_buddy::jobs::legacy_spec;
+    use buddy_rt::Priority;
+    for short in [
+        "remote-list",
+        "local-list",
+        "open",
+        "info",
+        "packages",
+        "preview",
+        "screenshot",
+    ] {
+        assert_eq!(
+            legacy_spec(short).priority,
+            Priority::Interactive,
+            "{short}"
+        );
+    }
+    for long in [
+        "transfer",
+        "backup",
+        "export",
+        "sync-run",
+        "sync-plan",
+        "share",
+        "install",
+    ] {
+        assert_ne!(legacy_spec(long).priority, Priority::Interactive, "{long}");
+    }
+}

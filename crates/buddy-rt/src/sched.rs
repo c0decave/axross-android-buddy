@@ -40,6 +40,11 @@ pub struct Limits {
     pub abandon_grace: Duration,
     /// How long a finished job's key still attaches a repeat.
     pub idem_ttl: Duration,
+    /// Slots kept for Interactive work (review 4, N4-L8): above a class's
+    /// global limit and in the pool, only Interactive jobs take these - 32
+    /// long jobs never hold back a listing. In the pool at most half of
+    /// `pool_max` is held back.
+    pub interactive_reserve: u32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -70,12 +75,14 @@ impl Default for Limits {
             queued_phone: 256,
             queued_global: 4096,
             pool_min: 4,
-            pool_max: 32,
+            // (32 for every class, 8 more kept for Interactive work)
+            pool_max: 40,
             pool_hard_cap: 64,
             aging: Duration::from_secs(10),
             cancel_grace: Duration::from_secs(2),
             abandon_grace: Duration::from_secs(5),
             idem_ttl: Duration::from_secs(600),
+            interactive_reserve: 8,
         }
     }
 }
@@ -254,6 +261,14 @@ impl SchedulerCore {
         if r.abandoned {
             self.abandoned -= 1;
         } else {
+            // (past its point of no return, any end but Ok is "it may have
+            // happened": the key stays - review 4, N4-L9)
+            let outcome = match outcome {
+                Err(e) if r.committed && !matches!(e, JobError::Unknown(_)) => Err(
+                    JobError::Unknown(format!("after its point of no return: {e}")),
+                ),
+                o => o,
+            };
             self.remember(&r.spec, id, now, &outcome);
             out.push(Action::Finish(id, outcome));
         }
@@ -489,7 +504,7 @@ impl SchedulerCore {
         }
         let l = &self.limits;
         for c in Class::ALL {
-            if u.class[c.index()] > l.global[c.index()] {
+            if u.class[c.index()] > l.global[c.index()].saturating_add(l.interactive_reserve) {
                 return Err(format!("{c:?}: {} running globally", u.class[c.index()]));
             }
         }
@@ -578,11 +593,26 @@ impl SchedulerCore {
     fn admit(&self, spec: &JobSpec) -> Option<Grant> {
         let l = &self.limits;
         let c = spec.class.index();
-        if self.usage.class[c] >= l.global[c] {
+        // (Interactive work may use the reserve above the class's limit and
+        // the pool's: N4-L8)
+        let interactive = spec.priority == crate::job::Priority::Interactive;
+        let class_cap = if interactive {
+            l.global[c].saturating_add(l.interactive_reserve)
+        } else {
+            l.global[c]
+        };
+        if self.usage.class[c] >= class_cap {
             return None;
         }
         if spec.class.pooled() {
             let cap = (l.pool_max + self.abandoned).min(l.pool_hard_cap);
+            let cap = if interactive {
+                cap
+            } else {
+                // (at most half the pool is held back: a small pool still
+                // runs long work)
+                cap.saturating_sub(l.interactive_reserve.min(l.pool_max / 2))
+            };
             if self.usage.pool >= cap {
                 return None;
             }
@@ -601,6 +631,17 @@ impl SchedulerCore {
                 return None;
             }
             if spec.needs.phone_write && pu.dangerous > 0 {
+                return None;
+            }
+            // a dangerous job waiting for the phone goes first: no new write
+            // starts beside the ones it waits for (review 4, N4-L10)
+            if spec.needs.phone_write
+                && spec.class != Class::Dangerous
+                && self
+                    .queues
+                    .get(&(spec.phone.clone(), Class::Dangerous))
+                    .is_some_and(|q| !q.is_empty())
+            {
                 return None;
             }
         }
@@ -660,6 +701,20 @@ impl SchedulerCore {
                 },
             );
             out.push(Action::Dispatch(id, grant));
+        }
+        // every pool thread written off (stuck phones): queued pool work
+        // would wait for ever - it ends now, Busy, said (review 4, N4-L13)
+        if self.abandoned >= self.limits.pool_hard_cap {
+            let stuck: Vec<JobId> = self
+                .waiting
+                .iter()
+                .filter(|(_, w)| w.spec.class.pooled())
+                .map(|(id, _)| *id)
+                .collect();
+            for id in stuck {
+                self.unqueue(id);
+                out.push(Action::Finish(id, Err(JobError::Busy)));
+            }
         }
         out
     }

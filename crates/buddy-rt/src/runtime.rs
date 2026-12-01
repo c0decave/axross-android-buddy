@@ -533,6 +533,14 @@ impl Driver {
                 None => never(),
             };
             let mut actions = Vec::new();
+            // (once shutting down the root's waiter is always ready: not
+            // waited on any more - the driver sleeps while it lingers,
+            // review 4, N4-L12)
+            let root_rx = if self.core.shutting_down() {
+                crossbeam_channel::never()
+            } else {
+                root_wait.rx().clone()
+            };
             select! {
                 recv(ctl_rx) -> m => match m {
                     Ok(Ctl::Cancel(id, why)) => actions = self.core.cancel(id, why),
@@ -555,7 +563,7 @@ impl Driver {
                         actions = self.admit(e);
                     }
                 },
-                recv(root_wait.rx()) -> _ => {
+                recv(root_rx) -> _ => {
                     if !self.core.shutting_down() {
                         actions = self.shutdown();
                     }
@@ -717,6 +725,11 @@ impl Driver {
         };
         if let Some(f) = s.finisher.take() {
             f.finish(o);
+        }
+        // a job that never ran: its work (and what it captured) is dropped
+        // here, its panic caught - the driver never dies of a Drop (N4-L11)
+        if let Some(run) = s.run.take() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(run)));
         }
         if state != JobState::Abandoned {
             self.slots.remove(&id);

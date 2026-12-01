@@ -228,6 +228,10 @@ impl Adb {
         let last: Arc<Mutex<Option<Vec<DeviceEntry>>>> = Arc::new(Mutex::new(None));
         let down: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        // (the probes see the caller's job scope too: built inside it on
+        // the watchdog's thread - a Ctl built outside a scope never sees it,
+        // review 4, N4-L14)
+        let job = crate::ctl::current_scope();
         let dog = {
             let (me, last, down, cancel, scope) = (
                 self.clone(),
@@ -239,47 +243,53 @@ impl Adb {
             std::thread::Builder::new()
                 .name("buddy-adb-watchdog".into())
                 .spawn(move || {
-                    let mut misses = 0;
-                    let mut contradicted = 0;
-                    loop {
-                        // (after a miss the next probe comes soon: a hung
-                        // server is said within about 10 s)
-                        let pause = if misses > 0 {
-                            Duration::from_secs(1)
-                        } else {
-                            PROBE_EVERY
-                        };
-                        match stop_rx.recv_timeout(pause) {
-                            Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            _ => return,
-                        }
-                        let probe = Ctl::timeout(PROBE_DEADLINE).with_cancel(&cancel);
-                        let why = match me.version(&probe) {
-                            Err(AdbError::Cancelled) => return,
-                            Err(_) => {
-                                misses += 1;
-                                (misses >= PROBE_MISSES)
-                                    .then(|| "no answer to its probes".to_owned())
+                    let run = move || {
+                        let mut misses = 0;
+                        let mut contradicted = 0;
+                        loop {
+                            // (after a miss the next probe comes soon: a hung
+                            // server is said within about 10 s)
+                            let pause = if misses > 0 {
+                                Duration::from_secs(1)
+                            } else {
+                                PROBE_EVERY
+                            };
+                            match stop_rx.recv_timeout(pause) {
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                _ => return,
                             }
-                            Ok(_) => {
-                                misses = 0;
-                                let now = me.devices(&probe).ok();
-                                let seen = last.lock().unwrap().clone();
-                                match (now, seen) {
-                                    (Some(now), Some(seen)) if !same_list(&now, &seen) => {
-                                        contradicted += 1;
-                                    }
-                                    _ => contradicted = 0,
+                            let probe = Ctl::timeout(PROBE_DEADLINE).with_cancel(&cancel);
+                            let why = match me.version(&probe) {
+                                Err(AdbError::Cancelled) => return,
+                                Err(_) => {
+                                    misses += 1;
+                                    (misses >= PROBE_MISSES)
+                                        .then(|| "no answer to its probes".to_owned())
                                 }
-                                (contradicted >= 2)
-                                    .then(|| "its device list stopped following it".to_owned())
+                                Ok(_) => {
+                                    misses = 0;
+                                    let now = me.devices(&probe).ok();
+                                    let seen = last.lock().unwrap().clone();
+                                    match (now, seen) {
+                                        (Some(now), Some(seen)) if !same_list(&now, &seen) => {
+                                            contradicted += 1;
+                                        }
+                                        _ => contradicted = 0,
+                                    }
+                                    (contradicted >= 2)
+                                        .then(|| "its device list stopped following it".to_owned())
+                                }
+                            };
+                            if let Some(why) = why {
+                                *down.lock().unwrap() = Some(why);
+                                scope.cancel();
+                                return;
                             }
-                        };
-                        if let Some(why) = why {
-                            *down.lock().unwrap() = Some(why);
-                            scope.cancel();
-                            return;
                         }
+                    };
+                    match job {
+                        Some(sc) => crate::ctl::with_scope(sc, run),
+                        None => run(),
                     }
                 })
                 .map_err(|e| AdbError::Io(e.to_string()))?

@@ -202,6 +202,29 @@ const DETACHED: &[&str] = &[
     "screenshot-save",
 ];
 
+/// Short reads the user waits for (a listing, opening a phone, a pane's
+/// facts): Interactive, so the reserve keeps them going while long jobs
+/// fill the pool (review 4, N4-L8).
+const INTERACTIVE: &[&str] = &[
+    "remote-list",
+    "local-list",
+    "open",
+    "info",
+    "packages",
+    "app-details",
+    "network",
+    "certs",
+    "certs-user",
+    "ask-identity",
+    "fastboot-vars",
+    "fastboot-check",
+    "root",
+    "preview",
+    "log-filter",
+    "themes",
+    "screenshot",
+];
+
 /// What a job of the old `spawn` is to the scheduler.
 pub fn legacy_spec(name: &'static str) -> JobSpec {
     let class = if STREAMS.contains(&name) {
@@ -209,7 +232,10 @@ pub fn legacy_spec(name: &'static str) -> JobSpec {
     } else {
         Class::Legacy
     };
-    let spec = JobSpec::new(name, class);
+    let mut spec = JobSpec::new(name, class);
+    if INTERACTIVE.contains(&name) {
+        spec = spec.priority(buddy_rt::Priority::Interactive);
+    }
     if DETACHED.contains(&name) {
         spec.on_exit(ExitPolicy::Detach)
     } else {

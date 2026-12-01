@@ -127,10 +127,12 @@ fn dangerous_work_is_alone_on_its_phone() {
     let (d3, a) = t.submit(JobSpec::new("apps.clear", Class::Dangerous).phone(phone(2)));
     assert_eq!(dispatched(&a), vec![d3], "another phone");
     let a = t.finish(d, Ok(()));
-    // (the write was first: it runs; the second dangerous job waits for it)
-    assert_eq!(dispatched(&a), vec![w]);
-    let a = t.finish(w, Ok(()));
+    // (a dangerous job waiting for the phone goes first: no write starts
+    // while one waits - else a stream of writes starves it, review 4,
+    // N4-L10; the write runs after it)
     assert_eq!(dispatched(&a), vec![d2]);
+    let a = t.finish(d2, Ok(()));
+    assert_eq!(dispatched(&a), vec![w]);
 }
 
 #[test]
@@ -449,6 +451,8 @@ struct Seen {
     outcomes: Vec<Outcome>,
     /// The worker reported its end (the job holds nothing any more).
     ended: bool,
+    /// Passed its point of no return while running.
+    committed: bool,
 }
 
 fn run_sequence(seed: u64, ops: usize) {
@@ -561,6 +565,14 @@ fn run_sequence(seed: u64, ops: usize) {
                 let acts = t.finish(id, o.clone());
                 apply(&mut t, &mut seen, acts);
                 if had == 0 {
+                    // (past its commit any failure is "it may have
+                    // happened": Unknown - review 4, N4-L9)
+                    let o = match o {
+                        Err(e) if seen[&id].committed && !matches!(e, JobError::Unknown(_)) => Err(
+                            JobError::Unknown(format!("after its point of no return: {e}")),
+                        ),
+                        o => o,
+                    };
                     assert_eq!(seen[&id].outcomes.first(), Some(&o), "seed {seed}");
                     let spec = seen[&id].spec.clone().unwrap();
                     if let Some(k) = spec.idem
@@ -580,6 +592,10 @@ fn run_sequence(seed: u64, ops: usize) {
                 apply(&mut t, &mut seen, acts);
                 if r.chance(1, 2) {
                     t.core.commit(id);
+                    let s = seen.get_mut(&id).unwrap();
+                    if s.dispatched == 1 && !s.ended {
+                        s.committed = true;
+                    }
                 }
             }
             8 => {

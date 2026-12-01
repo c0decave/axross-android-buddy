@@ -462,3 +462,54 @@ fn an_unplug_ends_every_stream_to_the_phone() {
         close(f);
     });
 }
+
+/// Review 4, N4-L14: the watchdog's probes run in the caller's job scope.
+/// A job cancelled while a probe hangs on a stopped server ends at once -
+/// not when the probe's own deadline runs out (a Ctl built on another
+/// thread, outside the scope, never saw the job's cancel).
+#[test]
+fn a_job_cancel_ends_the_device_list_while_a_probe_hangs() {
+    use buddy_adb::ctl::{Scope, with_scope};
+    chaos(Duration::from_secs(30), || {
+        let f = FakeServer::start();
+        f.add_phone("SCOPE1", Phone::new("Pixel"));
+        let px = ChaosProxy::start(f.addr);
+        let a = adb(px.addr);
+        let job = Cancel::new();
+        let scope = Scope {
+            cancel: job.clone(),
+            deadline: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            with_scope(scope, || {
+                // (the caller's own token: not the job's)
+                a.track_devices(&Ctl::timeout(Duration::from_secs(5)), |l| {
+                    tx.send(l.len()).is_ok()
+                })
+            })
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(1));
+        // new connections are taken but never answered: the first probe
+        // (after PROBE_EVERY) hangs for up to its PROBE_DEADLINE
+        px.set(Faults {
+            blackhole: true,
+            ..Faults::default()
+        });
+        std::thread::sleep(buddy_adb::host::PROBE_EVERY + Duration::from_millis(500));
+        assert!(!h.is_finished(), "the list ended before the job's cancel");
+        let t0 = Instant::now();
+        job.cancel();
+        let ended = eventually(Duration::from_secs(5), || h.is_finished());
+        let took = t0.elapsed();
+        let r = h.join().unwrap();
+        drop(px);
+        close(f);
+        assert!(ended);
+        assert!(matches!(r, Err(AdbError::Cancelled)), "{r:?}");
+        assert!(
+            took < Duration::from_millis(500),
+            "the job's cancel waited for the probe's deadline: {took:?}"
+        );
+    });
+}

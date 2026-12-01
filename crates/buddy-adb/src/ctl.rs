@@ -149,8 +149,12 @@ impl Cancel {
     }
 
     /// Runs `f` once when this is cancelled - at once (on this thread) when
-    /// it already is. Dropping the guard takes the hook back. `f` must not
-    /// block: it runs on the thread that cancels (often the GUI's).
+    /// it already is. Dropping the guard takes the hook back - unless a
+    /// cancel in progress on another thread has taken it out already: then
+    /// it may still run, once, after the guard is gone (review 4, N4-L14),
+    /// so a hook must stay safe to run late (hold what it acts on, as the
+    /// socket hook holds its stream). `f` must not block: it runs on the
+    /// thread that cancels (often the GUI's).
     pub fn on_cancel(&self, f: impl FnOnce() + Send + 'static) -> HookGuard {
         {
             let mut h = self.0.hooks();

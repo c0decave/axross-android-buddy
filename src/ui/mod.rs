@@ -290,7 +290,7 @@ impl App {
             for s in self.sessions.values_mut() {
                 if s.opening {
                     s.opening = false;
-                    s.open_error = Some("could not start: the system has no thread left".into());
+                    s.open_error = Some(crate::jobs::failure_note(&failed));
                 }
             }
             self.spawn_error = Some(failed.join("; "));
@@ -651,7 +651,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         crate::theme::palette(ui.ctx()).error,
-                        format!("Work could not start ({e}): the system may be out of threads or memory."),
+                        format!("Work did not finish ({e})."),
                     );
                     if ui.small_button("OK").clicked() {
                         self.spawn_error = None;
@@ -1104,6 +1104,9 @@ impl App {
         for s in self.sessions.values_mut() {
             s.stop_streams();
         }
+        // (never waits: queued jobs end, running ones are cancelled - their
+        // sockets shut at once; main joins the runtime after the window)
+        self.jobs.begin_shutdown();
     }
 }
 

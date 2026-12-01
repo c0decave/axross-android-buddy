@@ -1,9 +1,15 @@
-//! The job runtime: work runs on threads, results come back as [`Event`]s
-//! over one bounded channel, with a repaint asked for each. A worker whose
-//! event finds the channel full waits - in slices, watching its cancel flag -
-//! so a flood of output slows the worker, never the GUI and never memory.
+//! The job runtime: work runs on the scheduler's pool (buddy-rt), results
+//! come back as [`Event`]s over one bounded channel, with a repaint asked
+//! for each. A worker whose event finds the channel full waits - in slices,
+//! watching its cancel flag - so a flood of output slows the worker, never
+//! the GUI and never memory.
+//!
+//! [`Jobs::spawn`] submits a *legacy* job (design S2): the global limit
+//! only, its panic caught, and exactly one outcome - a job that panicked or
+//! could not start is said in the window, never waited for.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use buddy_adb::{Cancel, DeviceEntry};
@@ -12,6 +18,7 @@ use buddy_device::files::{Progress, RemoteEntry, Report};
 use buddy_device::identity::Identity;
 use buddy_device::info::Info;
 use buddy_device::packages::Package;
+use buddy_rt::{Class, ExitPolicy, JobError, JobSpec, JobTable, Limits, Runtime, Scheduler};
 use crossbeam_channel::{Receiver, SendTimeoutError, Sender};
 
 use crate::ops::LocalEntry;
@@ -171,6 +178,59 @@ pub fn worker_id() -> u64 {
     N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Work that does not end by itself: a thread of its own, outside the
+/// pool's limit (S5-S7 make them supervised children).
+const STREAMS: &[&str] = &["hub", "fastboot-hub", "logcat", "link", "messages", "shell"];
+
+/// Changes the user asked for: closing the program does not cancel them -
+/// the process exit ends them, as before the runtime (the quit dialog asks
+/// first for the ones that matter).
+const DETACHED: &[&str] = &[
+    "change",
+    "install",
+    "install-split",
+    "cert-install",
+    "fastboot-change",
+    "settings",
+    "save",
+    "screenshot-save",
+];
+
+/// What a job of the old `spawn` is to the scheduler.
+pub fn legacy_spec(name: &'static str) -> JobSpec {
+    let class = if STREAMS.contains(&name) {
+        Class::Stream
+    } else {
+        Class::Legacy
+    };
+    let spec = JobSpec::new(name, class);
+    if DETACHED.contains(&name) {
+        spec.on_exit(ExitPolicy::Detach)
+    } else {
+        spec
+    }
+}
+
+/// The program's runtime (set by `main`). Without it - the tests - every
+/// [`Jobs::new`] starts a runtime of its own, ended with its window.
+static RUNTIME: OnceLock<Scheduler> = OnceLock::new();
+
+/// `main`: every window's jobs run on `rt`.
+pub fn use_runtime(rt: &Runtime) {
+    let _ = RUNTIME.set(rt.scheduler());
+}
+
+/// A failure of [`Jobs::spawn_errors`] as one line for a pane ("open"'s
+/// first, else the first): what went wrong without the job's name.
+pub fn failure_note(failed: &[String]) -> String {
+    let pick = failed
+        .iter()
+        .find(|f| f.starts_with("open: "))
+        .or(failed.first());
+    pick.and_then(|f| f.split_once(": "))
+        .map_or_else(|| "could not run".to_owned(), |(_, why)| why.to_owned())
+}
+
 /// Starts work and carries its results back.
 #[derive(Clone)]
 pub struct Jobs {
@@ -179,12 +239,11 @@ pub struct Jobs {
     /// Changes running that must not be cut off by quitting (the system CA
     /// overlay): quitting asks first while this is above 0.
     critical: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    /// Threads that could not be started (what, why): the window takes
-    /// them each frame and says so (buddy review 1, L9).
+    /// Work that could not start or ended by an internal error (what,
+    /// why): the window takes them each frame and says so (buddy review 1,
+    /// L9; design F1).
     spawn_errors: (Sender<String>, Receiver<String>),
-    /// The tests: the next spawn of this name fails as if the system had no
-    /// thread left.
-    fail_next: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    sched: Scheduler,
 }
 
 /// Held while a critical change runs (see [`Jobs::critical`]).
@@ -197,7 +256,20 @@ impl Drop for CriticalGuard {
 }
 
 impl Jobs {
+    /// Jobs on the program's runtime (or, without one, a runtime of their
+    /// own: ended by [`Jobs::begin_shutdown`]).
     pub fn new(ctx: &egui::Context) -> (Jobs, Receiver<Event>) {
+        let sched = match RUNTIME.get() {
+            Some(s) => s.clone(),
+            None => Runtime::start(Limits::default(), None)
+                .map(Runtime::detach)
+                // (no thread for the driver: every job is said to fail)
+                .unwrap_or_else(|_| Scheduler::stopped()),
+        };
+        Self::with_scheduler(ctx, sched)
+    }
+
+    pub fn with_scheduler(ctx: &egui::Context, sched: Scheduler) -> (Jobs, Receiver<Event>) {
         let (tx, rx) = crossbeam_channel::bounded(CAPACITY);
         (
             Jobs {
@@ -205,37 +277,60 @@ impl Jobs {
                 ctx: ctx.clone(),
                 critical: Default::default(),
                 spawn_errors: crossbeam_channel::unbounded(),
-                fail_next: Default::default(),
+                sched,
             },
             rx,
         )
     }
 
-    /// Runs `f` on a thread of its own.
-    pub fn spawn(&self, name: &str, f: impl FnOnce(&Jobs) + Send + 'static) {
+    /// Runs `f` as a job: on the pool (a stream on a thread of its own),
+    /// inside its cancel scope. Never waits: the job is queued. Exactly one
+    /// outcome: a job that could not start or panicked is said through
+    /// [`Jobs::spawn_errors`].
+    pub fn spawn(&self, name: &'static str, f: impl FnOnce(&Jobs) + Send + 'static) {
         let me = self.clone();
-        let fail = {
-            let mut f = self.fail_next.lock().unwrap_or_else(|e| e.into_inner()); // gui-ok: held for a compare only, never across a call
-            if f.as_deref() == Some(name) {
-                f.take();
-                true
-            } else {
-                false
-            }
-        };
-        let started = if fail {
-            Err(std::io::Error::other("no thread could be started (a test)"))
-        } else {
-            std::thread::Builder::new()
-                .name(format!("buddy-{name}"))
-                .spawn(move || f(&me))
-                .map(|_| ())
-        };
-        if let Err(e) = started {
-            // (no thread: said, never a hang)
-            let _ = self.spawn_errors.0.send(format!("{name}: {e}"));
-            self.ctx.request_repaint();
-        }
+        let (errs, ctx, sched) = (
+            self.spawn_errors.0.clone(),
+            self.ctx.clone(),
+            self.sched.clone(),
+        );
+        self.sched.submit_fn(
+            legacy_spec(name),
+            move |_| {
+                f(&me);
+                Ok(())
+            },
+            move |_, outcome| {
+                let quiet = match &outcome {
+                    Ok(()) | Err(JobError::Cancelled(_)) => true,
+                    Err(JobError::Stopped) => sched.shutting_down(),
+                    Err(_) => false,
+                };
+                if let Err(e) = outcome
+                    && !quiet
+                {
+                    // (said, never a hang)
+                    let _ = errs.send(format!("{name}: {e}"));
+                    ctx.request_repaint();
+                }
+            },
+        );
+    }
+
+    /// The scheduler the jobs run on.
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.sched
+    }
+
+    /// The jobs queued, running and recently ended.
+    pub fn table(&self) -> std::sync::Arc<JobTable> {
+        self.sched.table()
+    }
+
+    /// Closing (never waits): queued jobs end, running ones are cancelled -
+    /// their connections shut at once - except the changes left to finish.
+    pub fn begin_shutdown(&self) {
+        self.sched.begin_shutdown();
     }
 
     /// Sends an event; false when the window is gone or `cancel` was set
@@ -248,7 +343,10 @@ impl Jobs {
                     return true;
                 }
                 Err(SendTimeoutError::Timeout(e)) => {
-                    if cancel.is_some_and(|c| c.is_cancelled()) {
+                    // (the job's own scope too: closing ends the wait)
+                    if cancel.is_some_and(|c| c.is_cancelled())
+                        || buddy_adb::ctl::current_scope().is_some_and(|s| s.cancel.is_cancelled())
+                    {
                         return false;
                     }
                     ev = e;
@@ -258,14 +356,23 @@ impl Jobs {
         }
     }
 
-    /// Threads that could not be started since the last call.
+    /// Work that could not start or ended by an internal error since the
+    /// last call ("name: why").
     pub fn spawn_errors(&self) -> Vec<String> {
         self.spawn_errors.1.try_iter().collect()
     }
 
+    /// The tests: the next job of this name fails as if the system had no
+    /// thread left.
     #[doc(hidden)]
-    pub fn fail_next_spawn(&self, name: &str) {
-        *self.fail_next.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_owned()); // gui-ok: the tests; held for a store only
+    pub fn fail_next_spawn(&self, name: &'static str) {
+        self.sched.fail_next_dispatch(name);
+    }
+
+    /// The tests: the next job of this name panics (design F1).
+    #[doc(hidden)]
+    pub fn panic_next_spawn(&self, name: &'static str) {
+        self.sched.fault_next(name, buddy_rt::runtime::Fault::Panic);
     }
 
     /// Marks a critical change as running until the guard is dropped.

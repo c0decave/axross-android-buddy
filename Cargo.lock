@@ -431,6 +431,7 @@ dependencies = [
  "buddy-fastboot",
  "buddy-media",
  "buddy-messages",
+ "buddy-rt",
  "crossbeam-channel",
  "dirs",
  "eframe",

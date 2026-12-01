@@ -23,6 +23,7 @@ buddy-device = { path = "crates/buddy-device" }
 buddy-fastboot = { path = "crates/buddy-fastboot" }
 buddy-media = { path = "crates/buddy-media" }
 buddy-messages = { path = "crates/buddy-messages" }
+buddy-rt = { path = "crates/buddy-rt" }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = "0.37.0"

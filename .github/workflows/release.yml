@@ -3,7 +3,8 @@
 # compile while the companion release the live view needs is not pinned)
 # for Linux (x86_64: built in AlmaLinux 9 - glibc 2.34 as the floor),
 # macOS (one universal binary, arm64 and x86_64, packed and as
-# axross-android-buddy.app in a DMG) and Windows (x64: the .exe and a .zip),
+# axross-android-buddy.app in a DMG) and Windows (x64, a .zip; the C runtime
+# linked in),
 # each packed with LICENSE and its platform's THIRD_PARTY_LICENSES; the
 # files' SHA-256 sums written, their provenance attested, and a draft
 # GitHub release made with the CHANGELOG's notes for that version - with
@@ -11,7 +12,8 @@
 # before the supply-chain gate, the release gate and the tests (ci.yml)
 # pass. No key is ever here: the maintainer signs SHA256SUMS on their own
 # machine (scripts/sign_release.py, docs/RELEASING.md). Third-party actions
-# are pinned by commit; the Rust toolchain comes from rustup.
+# are pinned by commit; the Rust toolchain comes from rustup, at the version
+# rust-toolchain.toml pins.
 
 name: release
 
@@ -50,6 +52,13 @@ jobs:
             grep -q '^version.workspace = true' "$c" || { echo "::error::$c has a version of its own"; exit 1; }
           done
           grep -q "^## $VERSION " CHANGELOG.md || { echo "::error::no '## $VERSION' in CHANGELOG.md"; exit 1; }
+          # (a dated section: not "unreleased" - review 5, N5-L12)
+          if grep "^## $VERSION " CHANGELOG.md | grep -qi "unreleased"; then
+            echo "::error::CHANGELOG.md still calls $VERSION unreleased"; exit 1
+          fi
+          grep -Eq "^## $VERSION - [0-9]{4}-[0-9]{2}-[0-9]{2}\$" CHANGELOG.md || { echo "::error::'## $VERSION - YYYY-MM-DD' in CHANGELOG.md"; exit 1; }
+          # (a key the users can check the signed sums against)
+          grep -Eq '^[A-Za-z0-9+/]{43}=( |$)' security/release-keys.txt || { echo "::error::no signing key pinned in security/release-keys.txt"; exit 1; }
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   # The supply-chain gate, the GUI-thread check, the release gate (the
@@ -76,10 +85,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust (rustup, stable)
+      - name: The image's glibc is the floor's (the tag could move)
+        run: ldd --version | head -1 | grep -q ' 2\.34$'
+      - name: Rust (rustup; the version rust-toolchain.toml pins)
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          "$HOME/.cargo/bin/rustup" toolchain install "$CH" --profile minimal --component clippy,rustfmt
       - name: Build (a release build, the companion pinned)
         run: cargo build --release --locked --features release
       - name: It needs no newer glibc than 2.34
@@ -104,10 +117,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust (rustup, stable; Apple silicon and Intel)
+      - name: Rust (rustup; the version rust-toolchain.toml pins; Apple silicon and Intel)
         run: |
-          rustup toolchain install stable --profile minimal && rustup default stable
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CH" --profile minimal --component clippy,rustfmt
+          rustup target add --toolchain "$CH" aarch64-apple-darwin x86_64-apple-darwin
       - name: Build (arm64; a release build, the companion pinned)
         run: cargo build --release --locked --features release --target aarch64-apple-darwin
       # (both, or no release: an Intel build that fails fails it - it is not
@@ -145,15 +159,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust (rustup, stable)
-        run: rustup toolchain install stable --profile minimal; rustup default stable
+      - name: Rust (rustup; the version rust-toolchain.toml pins)
+        shell: bash
+        run: |
+          CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CH" --profile minimal --component clippy,rustfmt
       - name: Build (a release build, the companion pinned)
         run: cargo build --release --locked --features release
       - name: A GUI program (no console window beside it)
         run: python scripts/pe_subsystem.py target/release/axross-android-buddy.exe gui
+      - name: The C runtime linked in (no VCRUNTIME140.dll needed - .cargo/config.toml)
+        shell: pwsh
+        run: |
+          $vs = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          if (-not $vs) { Write-Error "no dumpbin found to check the exe's DLLs"; exit 1 }
+          $deps = & $vs.FullName /dependents target/release/axross-android-buddy.exe
+          $deps
+          if ($deps -match 'VCRUNTIME140') { Write-Error "linked against VCRUNTIME140.dll"; exit 1 }
       - name: The third-party licences as checked in are Cargo.lock's
         run: python scripts/third_party_licenses.py --target x86_64-pc-windows-msvc --check THIRD_PARTY_LICENSES-windows.md
-      - name: Zipped (the program, LICENSE, the third-party licences, the README) and the program alone
+      - name: Zipped (the program, LICENSE, the third-party licences, the README)
         shell: pwsh
         run: |
           $name = "axross-android-buddy-$env:VERSION-windows-x64"
@@ -165,13 +190,10 @@ jobs:
           foreach ($f in "axross-android-buddy.exe", "LICENSE", "THIRD_PARTY_LICENSES.md") {
             if ($files -notcontains $f) { Write-Error "$f missing from the zip"; exit 1 }
           }
-          Copy-Item target/release/axross-android-buddy.exe "dist/$name.exe"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-windows
-          path: |
-            dist/*.zip
-            dist/*.exe
+          path: dist/*.zip
           if-no-files-found: error
 
   release:

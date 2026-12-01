@@ -10,7 +10,8 @@ The private key never goes to CI, into a repository or into a package
 buddy has no updater yet, so the pins live in a file of their own.)
 
     sign_release.py pubkey  --key KEY             the public half (to pin)
-    sign_release.py sign    SHA256SUMS --key KEY  writes SHA256SUMS.sig
+    sign_release.py sign    SHA256SUMS --key KEY  writes SHA256SUMS.sig (pins:
+                                                  security/release-keys.txt only)
     sign_release.py verify  SHA256SUMS [SIG]      checks a signature against
                                                   the pinned keys (no key)
     sign_release.py release vX.Y.Z --key KEY [--publish]
@@ -105,6 +106,9 @@ def check_sums(sums: bytes) -> dict[str, str]:
         match = _LINE.fullmatch(line)
         if not match:
             sys.exit(f"{SUMS}: a line that is not '<sha256>  <name>': {line[:80]!r}")
+        if match.group(2) in listed:
+            # (one name, two digests: `sha256sum -c` fails one of them)
+            sys.exit(f"{SUMS}: {match.group(2)} is listed twice")
         listed[match.group(2)] = match.group(1)
     if not listed:
         sys.exit(f"{SUMS} lists no file")
@@ -206,6 +210,13 @@ def self_test() -> int:
     assert refused(lambda: verify(sums, signature, [public_raw(other)])), "another key passed"
     assert refused(lambda: sign(b"not a sums line\n", good, trusted)), "a bad line signed"
     assert refused(lambda: check_sums(b"")), "an empty SUMS passed"
+    twice = sums + b"%s  axross-android-buddy-0.1.0-linux-x86_64.tar.gz\n" % (b"c" * 64)
+    assert refused(lambda: sign(twice, good, trusted)), "a name listed twice was signed"
+    import contextlib
+    import io
+    with contextlib.redirect_stderr(io.StringIO()):
+        assert refused(lambda: main(["sign", "x", "--key", "k", "--pinned-from", "p"])), \
+            "sign took a pins file of its own"
     with tempfile.TemporaryDirectory() as tmp:
         pins = Path(tmp) / "pins.txt"
         pins.write_text("# comment\n\n" + base64.b64encode(trusted[0]).decode() + "  test key\n")
@@ -221,12 +232,12 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pubkey")
     p.add_argument("--key", type=Path, required=True)
+    # (signing takes the repository's own pins only: a pins file of one's
+    # own would let any key sign - buddy review 5, N5-L11)
     p = sub.add_parser("sign")
     p.add_argument("sums", type=Path)
     p.add_argument("--key", type=Path, required=True)
     p.add_argument("--out", type=Path)
-    p.add_argument("--pinned-from", type=Path, default=PINS,
-                   help="the file of pinned public keys (default security/release-keys.txt)")
     p = sub.add_parser("verify")
     p.add_argument("sums", type=Path)
     p.add_argument("sig", type=Path, nargs="?")
@@ -255,7 +266,7 @@ def main(argv=None) -> int:
               "security/release-keys.txt)")
         return 0
     if args.cmd == "sign":
-        signature = sign(args.sums.read_bytes(), key, pinned_keys(args.pinned_from))
+        signature = sign(args.sums.read_bytes(), key, pinned_keys())
         out = args.out or args.sums.with_name(SIG)
         out.write_bytes(signature)
         print(f"{out} written")

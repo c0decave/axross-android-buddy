@@ -169,9 +169,11 @@ fn a_tag_builds_linux_macos_and_windows_after_the_gates() {
     assert!(mac.contains("dist/*.dmg"));
     let win = job(&wf, "windows");
     assert!(win.contains("pe_subsystem.py target/release/axross-android-buddy.exe gui"));
-    assert!(
-        win.contains("windows-x64") && win.contains("dist/*.zip") && win.contains("dist/*.exe")
-    );
+    assert!(win.contains("windows-x64") && win.contains("dist/*.zip"));
+    // (no bare .exe without its licences: there is no updater to fetch it;
+    // the C runtime linked in - review 5, N5-L13)
+    assert!(!win.contains("dist/*.exe") && !win.contains("\"dist/$name.exe\""));
+    assert!(win.contains("VCRUNTIME140"));
     for f in ["LICENSE", "THIRD_PARTY_LICENSES.md"] {
         assert!(win.contains(f), "the zip without {f}");
     }
@@ -251,4 +253,64 @@ fn the_archives_carry_the_licences() {
     assert!(app.contains("Resources/LICENSE") && app.contains("Resources/THIRD_PARTY_LICENSES.md"));
     file("packaging/macos/Info.plist");
     file("scripts/glibc_floor.py");
+}
+
+/// Review 5, N5-L12: a tag is refused while the CHANGELOG section is
+/// undated ("unreleased") or no signing key is pinned.
+#[test]
+fn a_tag_needs_a_dated_changelog_and_a_pinned_key() {
+    let wf = file(".github/workflows/release.yml");
+    let check = job(&wf, "check");
+    assert!(check.contains("unreleased"), "{check}");
+    assert!(check.contains("[0-9]{4}-[0-9]{2}-[0-9]{2}"), "{check}");
+    assert!(check.contains("security/release-keys.txt"), "{check}");
+    // the pin check's pattern finds the key the repository pins
+    let keys = file("security/release-keys.txt");
+    assert!(
+        keys.lines().any(|l| {
+            let w = l.split_whitespace().next().unwrap_or("");
+            w.len() == 44 && w.ends_with('=') && !l.starts_with('#')
+        }),
+        "no key pinned"
+    );
+}
+
+/// Review 5, N5-L13: the compiler is pinned (rust-toolchain.toml, used by
+/// CI and the release); the MSVC C runtime is linked in; the image's glibc
+/// is checked, as its tag could move.
+#[test]
+fn the_toolchain_and_the_runtimes_are_pinned() {
+    let tc = file("rust-toolchain.toml");
+    let channel = tc
+        .lines()
+        .find_map(|l| l.strip_prefix("channel = \""))
+        .expect("a channel")
+        .trim_end_matches('"');
+    assert!(
+        channel.split('.').count() == 3 && channel.split('.').all(|p| p.parse::<u32>().is_ok()),
+        "an exact version, not {channel:?}"
+    );
+    for wf in [".github/workflows/release.yml", ".github/workflows/ci.yml"] {
+        let w = file(wf);
+        for l in code(&w) {
+            assert!(!l.contains("install stable"), "{wf}: {l}");
+            assert!(!l.contains("default-toolchain stable"), "{wf}: {l}");
+        }
+    }
+    let cfg = file(".cargo/config.toml");
+    assert!(cfg.contains("[target.x86_64-pc-windows-msvc]") && cfg.contains("+crt-static"));
+    let linux = job(&file(".github/workflows/release.yml"), "linux");
+    assert!(linux.contains("ldd --version"), "{linux}");
+}
+
+/// Review 5, N5-L11: `sign` takes the repository's pins only (no pins file
+/// of one's own), and a name listed twice in SHA256SUMS is refused.
+#[test]
+fn signing_takes_the_repositorys_pins_only() {
+    let sign = file("scripts/sign_release.py");
+    let parser = &sign[sign.find("sub.add_parser(\"sign\")").unwrap()..];
+    let parser = &parser[..parser.find("sub.add_parser(\"verify\")").unwrap()];
+    assert!(!parser.contains("--pinned-from"), "{parser}");
+    assert!(sign.contains("pinned_keys(args.pinned_from)") == sign.contains("\"verify\""));
+    assert!(sign.contains("is listed twice"));
 }

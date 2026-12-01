@@ -64,8 +64,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust (rustup, stable)
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Rust (rustup; the version rust-toolchain.toml pins)
+        run: |
+          CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CH" --profile minimal --component clippy,rustfmt
       - name: Linux libraries
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6
       - name: The pinned companion (a release build refuses to compile without it)
@@ -88,8 +90,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Rust (rustup, stable, with clippy and rustfmt)
-        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
+      - name: Rust (rustup; the version rust-toolchain.toml pins, with clippy and rustfmt)
+        shell: bash
+        run: |
+          CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$CH" --profile minimal --component clippy,rustfmt
       - name: Linux libraries (the window's X and Wayland libraries winit loads by name)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 mesa-vulkan-drivers

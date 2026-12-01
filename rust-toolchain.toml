@@ -1,0 +1,7 @@
+# The Rust release builds and CI use (buddy review 5, N5-L13): a release is
+# built with a known compiler, not whatever "stable" is that day. Raised by
+# hand, as a change of its own.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

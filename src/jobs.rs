@@ -48,6 +48,12 @@ pub enum Event {
         key: DeviceKey,
         result: Result<(Device, Identity), String>,
     },
+    /// A root CA overlay whose outcome is not known yet (chaos BUG-04): read
+    /// again when that phone is opened next.
+    OverlayPending {
+        identity: Identity,
+        pending: buddy_cert::android::Pending,
+    },
     LocalList {
         key: DeviceKey,
         path: PathBuf,

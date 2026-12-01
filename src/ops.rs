@@ -271,8 +271,16 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                 "System CA".to_owned(),
                 identity::verify(&dev, &identity).and_then(|_| {
                     let c = buddy_cert::parse(&der).map_err(buddy_adb::AdbError::Refused)?;
-                    buddy_cert::android::system_overlay(&dev, &c)
-                        .map(|o| format!("{}: {}", c.title(), o.describe()))
+                    buddy_cert::android::system_overlay_noting(&dev, &c, &mut |p| {
+                        jobs.send(
+                            Event::OverlayPending {
+                                identity: identity.clone(),
+                                pending: p.clone(),
+                            },
+                            None,
+                        );
+                    })
+                    .map(|o| format!("{}: {}", c.title(), o.describe()))
                 }),
             ),
             Change::Permission {
@@ -324,6 +332,32 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
             ),
         };
         done(&jobs.clone(), key, pane, what, result.map_err(s));
+    });
+}
+
+/// A CA overlay whose outcome was not known, read again now that its phone
+/// is back (chaos BUG-04). `same_boot`: not restarted since - a restart
+/// ends every overlay, so then only the leftovers are removed.
+pub fn overlay_recheck(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    identity: Identity,
+    pending: buddy_cert::android::Pending,
+    same_boot: bool,
+) {
+    jobs.spawn("overlay-check", move |jobs| {
+        let result = if same_boot {
+            let r = buddy_cert::android::overlay_check(&dev, &pending, Duration::from_secs(60));
+            if let Err(buddy_adb::AdbError::Lost(_)) = &r {
+                jobs.send(Event::OverlayPending { identity, pending }, None);
+            }
+            r.map(|o| o.describe())
+        } else {
+            buddy_cert::android::overlay_forget(&dev, &pending)
+                .map(|_| "the phone restarted since - an overlay ends with a restart: the system store is the phone's own again".to_owned())
+        };
+        done(jobs, key, Pane::Certs, "System CA (read again)".to_owned(), result.map_err(s));
     });
 }
 

@@ -217,6 +217,12 @@ pub struct App {
     save_due: Option<Instant>,
     /// Earlier fastboot changes (their journals), newest first.
     pub journals: Vec<crate::fb::JournalInfo>,
+    /// CA overlays whose outcome is not known yet, by the phone they ran
+    /// on (chaos BUG-04): read again when it is opened next.
+    pub overlay_pending: Vec<(
+        buddy_device::identity::Identity,
+        buddy_cert::android::Pending,
+    )>,
 }
 
 impl App {
@@ -271,6 +277,7 @@ impl App {
             settings,
             save_due: None,
             journals: Vec::new(),
+            overlay_pending: Vec::new(),
         }
     }
 
@@ -352,6 +359,25 @@ impl App {
                     s.opening = false;
                     match result {
                         Ok((d, i)) => {
+                            // an overlay left unknown on this phone: read again
+                            let mut k = 0;
+                            while k < self.overlay_pending.len() {
+                                let (pi, _) = &self.overlay_pending[k];
+                                if pi.serialno == i.serialno && pi.fingerprint == i.fingerprint {
+                                    let (pi, p) = self.overlay_pending.remove(k);
+                                    let same_boot = pi.boot_id == i.boot_id;
+                                    crate::ops::overlay_recheck(
+                                        &self.jobs,
+                                        key.clone(),
+                                        d.clone(),
+                                        i.clone(),
+                                        p,
+                                        same_boot,
+                                    );
+                                } else {
+                                    k += 1;
+                                }
+                            }
                             s.device = Some(d);
                             s.identity = Some(i);
                             s.open_error = None;
@@ -359,6 +385,11 @@ impl App {
                         }
                         Err(e) => s.open_error = Some(e),
                     }
+                }
+            }
+            Event::OverlayPending { identity, pending } => {
+                if !self.overlay_pending.iter().any(|(_, p)| p == &pending) {
+                    self.overlay_pending.push((identity, pending));
                 }
             }
             Event::LocalList { key, path, result } => {

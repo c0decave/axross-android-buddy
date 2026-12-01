@@ -346,8 +346,29 @@ pub fn has_root(dev: &Device) -> Result<bool> {
 /// Puts `cert` into the system store until the next restart (root). The
 /// caller has asked with the typed serial and checked the identity. The
 /// script runs on even when the program quits or the phone disconnects, and
-/// cleans up after itself; the answer says what is true on the phone.
+/// cleans up after itself; the answer says what is true on the phone - or,
+/// when that can't be known (the connection lost while the script may run),
+/// [`AdbError::Lost`]: never "not changed" (chaos BUG-04).
 pub fn system_overlay(dev: &Device, cert: &Cert) -> Result<Overlay> {
+    system_overlay_noting(dev, cert, &mut |_| {})
+}
+
+/// An overlay whose outcome is not known yet: its folder on the phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+    /// `/data/local/tmp/buddy-ca-<12 hex>` (its result file: `<work>.result`).
+    pub work: String,
+    /// The CA's file name in it (`<hash>.0`).
+    pub ca_file: String,
+}
+
+/// As [`system_overlay`]; `pending` is told where it ran when the outcome
+/// is not known yet, for [`overlay_check`] once the phone is back.
+pub fn system_overlay_noting(
+    dev: &Device,
+    cert: &Cert,
+    pending: &mut dyn FnMut(&Pending),
+) -> Result<Overlay> {
     let work = format!(
         "/data/local/tmp/buddy-ca-{}",
         &buddy_adb::shell::marker()[..12]
@@ -363,22 +384,9 @@ pub fn system_overlay(dev: &Device, cert: &Cert) -> Result<Overlay> {
     )?;
     let ca_path = format!("{work}/{name}");
     let script_path = format!("{work}/overlay.sh");
-    // removes what the shell put there (the script cleans up after itself
-    // once it runs; it never needs `rm -r`)
-    let tidy = || {
-        let _ = dev.run(
-            &Cmd::new("rm")
-                .lit("-f")
-                .lit("--")
-                .path(ca_path.as_bytes())?
-                .path(script_path.as_bytes())?,
-            &Ctl::timeout(SHORT),
-        );
-        let _ = dev.run(
-            &Cmd::new("rmdir").lit("--").path(work.as_bytes())?,
-            &Ctl::timeout(SHORT),
-        );
-        Ok::<(), AdbError>(())
+    let here = Pending {
+        work: work.clone(),
+        ca_file: name.clone(),
     };
     let pushed = (|| {
         let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
@@ -403,7 +411,8 @@ pub fn system_overlay(dev: &Device, cert: &Cert) -> Result<Overlay> {
         Ok::<(), AdbError>(())
     })();
     if let Err(e) = pushed {
-        let _ = tidy();
+        // (no script ran yet: su was never asked)
+        let _ = tidy(dev, &here);
         return Err(AdbError::Fail(format!(
             "the system store was not changed: {e}"
         )));
@@ -415,17 +424,138 @@ pub fn system_overlay(dev: &Device, cert: &Cert) -> Result<Overlay> {
             .arg(&format!("sh {script_path} {ca_path} {work}"))?,
         &Ctl::timeout(Duration::from_secs(180)),
     );
-    let out = match out {
-        Ok(o) => o,
-        Err(e) => {
-            return Err(AdbError::Fail(format!(
-                "no answer from the phone ({e}); the script may still be running there. The system store may be changed — restart the phone to restore it"
-            )));
+    // the whole answer: what it says is what is true
+    if let Ok(o) = &out {
+        let stdout = o.stdout_text();
+        if let Some(r) = finished(&stdout) {
+            let _ = forget_result(dev, &work);
+            return r;
         }
-    };
-    let stdout = out.stdout_text();
-    if !stdout.contains("BUDDY-CA-START") {
-        let _ = tidy();
     }
-    overlay_outcome(&stdout, &String::from_utf8_lossy(&out.stderr)).map_err(AdbError::Fail)
+    // no outcome in the answer (su refused, the connection lost, the
+    // deadline): the phone-side lock and result file say what happened
+    let r = overlay_check(dev, &here, Duration::from_secs(60));
+    if let Err(AdbError::Lost(_)) = &r {
+        pending(&here);
+    }
+    r
+}
+
+/// The outcome lines in `text`, if the script got to one.
+fn finished(text: &str) -> Option<Result<Overlay>> {
+    let final_line = text.lines().any(|l| {
+        let k = l.strip_prefix("BUDDY-CA-").unwrap_or("");
+        let k = k.split(' ').next().unwrap_or("");
+        matches!(
+            k,
+            "UNCHANGED" | "ROLLED-BACK" | "UNKNOWN" | "ALREADY" | "DONE"
+        )
+    });
+    final_line.then(|| overlay_outcome(text, "").map_err(AdbError::Fail))
+}
+
+/// What became of an overlay whose answer did not come: the script's
+/// result file, else the work folder's lock. Waits up to `wait` for a
+/// running script. A definite answer (done, not changed, undone) or
+/// [`AdbError::Lost`] - "not changed" only when the lock was ours, so the
+/// script never ran and never will.
+pub fn overlay_check(dev: &Device, p: &Pending, wait: Duration) -> Result<Overlay> {
+    let work = p.work.as_str();
+    let until = std::time::Instant::now() + wait;
+    let unknown = |why: &str| {
+        AdbError::Lost(format!(
+            "{why}. The system store may be changed - the result is read again when the phone is back; a restart of the phone restores the store"
+        ))
+    };
+    let result = format!("{work}.result");
+    loop {
+        let r = dev.run(
+            &Cmd::new("cat").lit("--").path(result.as_bytes())?,
+            &Ctl::timeout(SHORT),
+        );
+        match r {
+            Err(e) => return Err(unknown(&format!("no answer from the phone ({e})"))),
+            Ok(o) if o.status == 0 => {
+                let text = o.stdout_text();
+                if let Some(r) = finished(&text) {
+                    let _ = forget_result(dev, work);
+                    return r;
+                }
+                if text.lines().any(|l| l == "BUDDY-CA-END") {
+                    // over, without its outcome line (killed hard)
+                    let _ = forget_result(dev, work);
+                    return Err(unknown("the script stopped without a result"));
+                }
+            }
+            Ok(_) => {
+                // no result file: take the lock - if it is ours, the
+                // script never started and will not (it checks it first)
+                match dev.run(
+                    &Cmd::new("mkdir")
+                        .lit("--")
+                        .path(format!("{work}/lock").as_bytes())?,
+                    &Ctl::timeout(SHORT),
+                ) {
+                    Ok(o) if o.status == 0 => {
+                        let _ = tidy(dev, p);
+                        return Err(AdbError::Fail(
+                            "the system store was not changed: su did not run the script (refused, or no answer)".into(),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(e) => return Err(unknown(&format!("no answer from the phone ({e})"))),
+                }
+                // the lock is the script's: it is starting
+            }
+        }
+        if std::time::Instant::now() >= until {
+            return Err(unknown("the script is still running on the phone"));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Removes what the program put into the work folder - only while it holds
+/// the folder's lock (taken by [`overlay_check`]) or before su was asked.
+/// Never `rm -r`.
+fn tidy(dev: &Device, p: &Pending) -> Result<()> {
+    let work = &p.work;
+    let _ = dev.run(
+        &Cmd::new("rm")
+            .lit("-f")
+            .lit("--")
+            .path(format!("{work}/overlay.sh").as_bytes())?
+            .path(format!("{work}/{}", p.ca_file).as_bytes())?
+            .path(format!("{work}.result").as_bytes())?,
+        &Ctl::timeout(SHORT),
+    );
+    let _ = dev.run(
+        &Cmd::new("rmdir")
+            .lit("--")
+            .path(format!("{work}/lock").as_bytes())?,
+        &Ctl::timeout(SHORT),
+    );
+    let _ = dev.run(
+        &Cmd::new("rmdir").lit("--").path(work.as_bytes())?,
+        &Ctl::timeout(SHORT),
+    );
+    Ok(())
+}
+
+/// The leftovers of an overlay on a phone restarted since (a restart ends
+/// the script and every mount): removed, the lock included.
+pub fn overlay_forget(dev: &Device, p: &Pending) -> Result<()> {
+    tidy(dev, p)
+}
+
+/// The result file, read: gone.
+fn forget_result(dev: &Device, work: &str) -> Result<()> {
+    dev.run(
+        &Cmd::new("rm")
+            .lit("-f")
+            .lit("--")
+            .path(format!("{work}.result").as_bytes())?,
+        &Ctl::timeout(SHORT),
+    )
+    .map(|_| ())
 }

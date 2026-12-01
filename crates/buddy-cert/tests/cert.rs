@@ -319,3 +319,77 @@ fn root_without_a_user_store_folder_is_still_root() {
     assert!(buddy_cert::android::has_root(&d).unwrap());
     assert_eq!(buddy_cert::android::user(&d).unwrap(), Vec::new());
 }
+
+/// Chaos BUG-04: after a lost answer the phone-side lock and result file
+/// decide. A script holding the lock is never tidied away and its outcome
+/// is "not known" until its result file says; "not changed" only when the
+/// program took the lock itself (the script never ran and never will).
+#[test]
+fn the_overlay_check_reads_the_lock_and_the_result_file() {
+    use buddy_adb::{Adb, AdbError, Ctl, Server, Transport};
+    use buddy_cert::android::{Pending, overlay_check};
+    use buddy_fake::Node;
+    use std::time::Duration;
+    let f = buddy_fake::FakeServer::start();
+    let work = "/data/local/tmp/buddy-ca-0123456789ab";
+    let mut p = buddy_fake::Phone::default();
+    for d in ["/data", "/data/local", "/data/local/tmp", work] {
+        p.files.insert(d.as_bytes().to_vec(), Node::dir());
+    }
+    p.files
+        .insert(format!("{work}/lock").into_bytes(), Node::dir());
+    p.files.insert(
+        format!("{work}/overlay.sh").into_bytes(),
+        Node::file(b"script"),
+    );
+    p.files
+        .insert(format!("{work}/02639f60.0").into_bytes(), Node::file(b"CA"));
+    let id = f.add_phone("CA3", p);
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    let d = buddy_device::Device::open(
+        &adb,
+        &Transport {
+            serial: "CA3".into(),
+            transport_id: Some(id),
+        },
+        &Ctl::timeout(Duration::from_secs(5)),
+    )
+    .unwrap();
+    let pending = Pending {
+        work: work.into(),
+        ca_file: "02639f60.0".into(),
+    };
+    let has = |path: &str| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .files
+            .contains_key(path.as_bytes())
+    };
+    // 1. the script holds the lock, no result yet: not known, nothing removed
+    let e = overlay_check(&d, &pending, Duration::from_millis(600)).unwrap_err();
+    assert!(matches!(e, AdbError::Lost(_)), "{e:?}");
+    assert!(!e.to_string().contains("not changed"), "{e}");
+    assert!(has(&format!("{work}/02639f60.0")) && has(&format!("{work}/overlay.sh")));
+    // 2. its result file says it is done: that outcome, the file read away
+    f.phone(id).lock().unwrap().files.insert(
+        format!("{work}.result").into_bytes(),
+        Node::file(
+            b"BUDDY-CA-START\nBUDDY-CA-ACTIVE /system/etc/security/cacerts 4\nBUDDY-CA-NEW 02639f60.0\nBUDDY-CA-DONE\nBUDDY-CA-END\n",
+        ),
+    );
+    let o = overlay_check(&d, &pending, Duration::from_millis(600)).unwrap();
+    assert_eq!(o.file, "02639f60.0");
+    assert!(!has(&format!("{work}.result")));
+    // 3. no script ever took the lock: ours, so "not changed" and tidied
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .files
+        .remove(format!("{work}/lock").as_bytes());
+    let e = overlay_check(&d, &pending, Duration::from_millis(600)).unwrap_err();
+    assert!(matches!(e, AdbError::Fail(_)), "{e:?}");
+    assert!(e.to_string().contains("not changed"), "{e}");
+    assert!(!has(&format!("{work}/02639f60.0")) && !has(&format!("{work}/overlay.sh")));
+    assert!(!has(work), "the work folder is removed");
+}

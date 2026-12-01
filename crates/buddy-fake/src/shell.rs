@@ -409,8 +409,25 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         }
         "mkdir" => {
             let mut p = ph.lock().unwrap();
+            // without -p an existing folder (or a missing parent) fails, as
+            // there: the overlay's lock is an mkdir (chaos BUG-04)
+            let parents = args.iter().any(|a| a == b"-p");
             for d in operands(args) {
                 let d = normalize(&d);
+                if !parents {
+                    let parent = match d.iter().rposition(|&c| c == b'/') {
+                        Some(0) => b"/".to_vec(),
+                        Some(i) => d[..i].to_vec(),
+                        None => b"/".to_vec(),
+                    };
+                    if p.files.contains_key(&d)
+                        || (parent != b"/" && !p.files.contains_key(&parent))
+                    {
+                        drop(p);
+                        sink.err(b"mkdir: cannot create directory\n")?;
+                        return Ok(1);
+                    }
+                }
                 let mut at = 1;
                 loop {
                     let end = d[at..].iter().position(|&c| c == b'/').map(|i| at + i);
@@ -445,6 +462,19 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             drop(p);
             sink.out(&out)?;
+            Ok(0)
+        }
+        "rmdir" => {
+            let mut p = ph.lock().unwrap();
+            for t in operands(args) {
+                let t = normalize(&t);
+                if !p.files.contains_key(&t) || !p.children(&t).is_empty() {
+                    drop(p);
+                    sink.err(b"rmdir: failed\n")?;
+                    return Ok(1);
+                }
+                p.remove_tree(&t);
+            }
             Ok(0)
         }
         "rm" => {

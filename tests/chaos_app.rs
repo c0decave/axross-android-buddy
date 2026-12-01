@@ -697,3 +697,72 @@ fn state_changes_stop_the_work_and_reopen_when_ready() {
         f.close_streams(None);
     });
 }
+
+/// Chaos BUG-04: a CA overlay whose answer was lost is read again when its
+/// phone is opened next - here its result file says it is done, and that is
+/// what the user is told (not "not changed", not a stale "unknown").
+#[test]
+fn an_unknown_overlay_is_read_again_when_its_phone_is_back() {
+    chaos(Duration::from_secs(30), || {
+        let f = FakeServer::start();
+        let work = "/data/local/tmp/buddy-ca-00aa11bb22cc";
+        let mut p = Phone::new("Pixel");
+        for d in ["/data", "/data/local", "/data/local/tmp", work] {
+            p.files
+                .insert(d.as_bytes().to_vec(), buddy_fake::Node::dir());
+        }
+        p.files.insert(
+            format!("{work}.result").into_bytes(),
+            buddy_fake::Node::file(
+                b"BUDDY-CA-START\nBUDDY-CA-ACTIVE /system/etc/security/cacerts 4\nBUDDY-CA-NEW 02639f60.0\nBUDDY-CA-DONE\nBUDDY-CA-END\n",
+            ),
+        );
+        let id = f.add_phone("OVL1", p.clone());
+        // the phone's identity as the overlay saw it
+        let adb = Adb::new(Server::new(f.addr).unwrap());
+        let dev = buddy_device::Device::open(
+            &adb,
+            &buddy_adb::Transport {
+                serial: "OVL1".into(),
+                transport_id: Some(id),
+            },
+            &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+        let identity = buddy_device::identity::read(&dev).unwrap();
+        drop(dev);
+        f.remove(id);
+        let mut g = Gui::new(f.addr);
+        g.app.overlay_pending.push((
+            identity,
+            buddy_cert::android::Pending {
+                work: work.into(),
+                ca_file: "02639f60.0".into(),
+            },
+        ));
+        let id = f.add_phone("OVL1", p);
+        let key = g.opened();
+        g.until(Duration::from_secs(10), "the overlay read again", |a| {
+            a.sessions[&key]
+                .notice
+                .as_ref()
+                .is_some_and(|(t, _)| t.starts_with("System CA (read again)"))
+        });
+        let (text, err) = g.app.sessions[&key].notice.clone().unwrap();
+        assert!(
+            !err && text.contains("active until the next restart"),
+            "{text}"
+        );
+        assert!(g.app.overlay_pending.is_empty());
+        assert!(
+            !f.phone(id)
+                .lock()
+                .unwrap()
+                .files
+                .contains_key(format!("{work}.result").as_bytes()),
+            "the result file is read away"
+        );
+        drop(g);
+        f.close_streams(None);
+    });
+}

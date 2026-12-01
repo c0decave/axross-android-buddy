@@ -64,7 +64,11 @@ impl Run {
         self.out
             .lines()
             .rev()
-            .find(|l| l.starts_with("BUDDY-CA-") && !l.starts_with("BUDDY-CA-WARN"))
+            .find(|l| {
+                l.starts_with("BUDDY-CA-")
+                    && !l.starts_with("BUDDY-CA-WARN")
+                    && *l != "BUDDY-CA-END"
+            })
             .unwrap_or("")
     }
     fn label(dir: &Path, name: &str) -> String {
@@ -135,6 +139,10 @@ fn run_with(scen: &str, apex: bool, ca_name: &str, ca: &str, extra: Option<&str>
         .replace(A, &a.display().to_string());
     fs::write(work.join("overlay.sh"), script).unwrap();
     fs::write(work.join(ca_name), ca).unwrap();
+    if scen == "locked" {
+        // the program took the work folder back before su ran the script
+        fs::create_dir(work.join("lock")).unwrap();
+    }
 
     let log = format!("echo \"$(basename \"$0\") $*\" >> {r}/log");
     stub(
@@ -542,4 +550,47 @@ fn an_app_is_rebound_only_when_it_reads_back() {
     assert_eq!(r.status, 0, "{}", r.out);
     let o = buddy_cert::android::overlay_outcome(&r.out, "").unwrap();
     assert_eq!((o.apps_bound, o.apps_missed), (2, 1));
+}
+
+/// Chaos BUG-04: the lock taken by the program first - the script changes
+/// nothing and removes nothing (the program tidies what it holds).
+#[test]
+fn a_script_that_finds_the_lock_taken_touches_nothing() {
+    let r = run("locked", true, "02639f60.0", NEW);
+    assert_eq!(r.status, 1, "{}", r.out);
+    assert!(r.last().starts_with("BUDDY-CA-UNCHANGED"), "{}", r.out);
+    assert_eq!(r.d(), legacy());
+    assert_eq!(r.a(), apex_store());
+    assert!(
+        r.work.join("02639f60.0").exists(),
+        "the CA file was removed"
+    );
+    assert!(r.work.join("overlay.sh").exists());
+    assert!(r.work.join("lock").is_dir());
+    assert!(r.log().is_empty(), "{}", r.log());
+}
+
+/// Chaos BUG-04: every outcome line also goes to `<work>.result`, readable
+/// after a lost connection, ending with BUDDY-CA-END once the script is
+/// over; the lock goes with the work folder.
+#[test]
+fn the_result_file_has_every_line_and_the_end() {
+    let r = run("resultfile", true, "02639f60.0", NEW);
+    assert_eq!(r.status, 0, "{}", r.out);
+    let result = fs::read_to_string(format!("{}.result", r.work.display())).unwrap();
+    let said: Vec<&str> = r
+        .out
+        .lines()
+        .filter(|l| l.starts_with("BUDDY-CA-"))
+        .collect();
+    assert_eq!(result.lines().collect::<Vec<_>>(), said);
+    assert_eq!(said.last(), Some(&"BUDDY-CA-END"));
+    assert!(result.contains("BUDDY-CA-DONE"));
+    cleaned(&r);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::metadata(format!("{}.result", r.work.display()))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o644);
 }

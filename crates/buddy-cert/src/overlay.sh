@@ -1,9 +1,18 @@
 # axross-android-buddy: puts a CA into the system store until the next
 # restart. $1: the CA file (named <subject hash>.0), $2: the work folder.
+# The work folder is the script's once it holds "$2/lock" (an atomic mkdir):
+# the program takes the same lock before it removes anything, so a script
+# that starts late finds it taken and goes without a change (chaos BUG-04).
+# Every BUDDY-CA-* line also goes to "$2.result" (readable by the shell),
+# so the program can read the outcome after a lost connection.
 # The store changes in one step - a bind mount of a complete, checked copy
 # - or not at all. Each outcome is one BUDDY-CA-* line; nothing is claimed
 # that was not read back. No `set -e`: every step is checked by hand.
-CA="$1"; T="$2"
+CA="$1"; T="$2"; R="$2.result"
+# the lock first: taken by the program, the work folder is no longer ours
+# (nothing touched, nothing removed - the program tidies it)
+mkdir "$T/lock" 2>/dev/null || { echo "BUDDY-CA-UNCHANGED the program took the work folder back"; exit 1; }
+: > "$R" && chmod 644 "$R"
 D=/system/etc/security/cacerts
 A=/apex/com.android.conscrypt/cacerts
 S="$T/stage"
@@ -12,7 +21,7 @@ export LC_ALL=C
 # to a checked undo) instead of dying half-done.
 trap '' HUP PIPE
 STATE=before; STAGED=; UNDO=; ZYG=; SRC=; NEW=
-say() { echo "$*" 2>/dev/null; }
+say() { echo "$*" 2>/dev/null; echo "$*" >> "$R" 2>/dev/null; }
 # The SELinux label of a file or folder (fails when there is none).
 label() {
   l=$(ls -Zd -- "$1" 2>/dev/null) || return 1
@@ -85,7 +94,9 @@ cleanup() {
   if [ -n "$STAGED" ]; then umount -l "$S" 2>/dev/null || umount "$S" 2>/dev/null; fi
   rmdir "$S" 2>/dev/null
   rm -f "$T"/*.sum "$T"/*.u "$T/overlay.sh" "$CA" 2>/dev/null
+  rmdir "$T/lock" 2>/dev/null
   rmdir "$T" 2>/dev/null || say "BUDDY-CA-WARN the work folder $T stays"
+  say BUDDY-CA-END
 }
 trap cleanup EXIT
 trap 'fail "stopped by a signal"' INT TERM

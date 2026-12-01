@@ -24,7 +24,6 @@ fn fixture(n: &str) -> Vec<u8> {
 /// When the phone is still attached (a server restart), `tidy()` even
 /// deletes the CA file and the script under the running script.
 #[test]
-#[ignore = "BUG-04: a cut during the CA overlay is reported as 'the system store was not changed'"]
 fn a_cut_during_the_overlay_never_says_unchanged() {
     let _g = serial();
     let before = Probe::now();

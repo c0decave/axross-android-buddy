@@ -21,6 +21,14 @@ fn dir(name: &str) -> PathBuf {
     d
 }
 
+/// One test at a time: a script written while another test forks a child
+/// stays open for writing in that child until it execs, and running it
+/// then fails with ETXTBSY ("Text file busy").
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// A stand-in for fastboot: `body` as a sh script.
 fn script(d: &Path, body: &str) -> Fastboot {
     use std::os::unix::fs::PermissionsExt;
@@ -42,6 +50,7 @@ fn image(d: &Path, len: u64) -> PathBuf {
 /// status and its journal (with the end mark) are kept.
 #[test]
 fn an_unplug_mid_flash_is_journaled_with_its_failure() {
+    let _g = serial();
     let d = dir("unplug");
     let fb = script(
         &d,
@@ -77,6 +86,7 @@ fn an_unplug_mid_flash_is_journaled_with_its_failure() {
 /// journal path (only a success names it).
 #[test]
 fn a_failed_write_says_the_partition_may_be_broken() {
+    let _g = serial();
     let d = dir("say");
     let fb = script(
         &d,
@@ -103,6 +113,7 @@ fn a_failed_write_says_the_partition_may_be_broken() {
 /// "writes" for 3 s.
 #[test]
 fn the_deadline_kills_fastboot_in_the_middle() {
+    let _g = serial();
     let d = dir("kill");
     let marker = d.join("written");
     let fb = script(
@@ -133,6 +144,7 @@ fn the_deadline_kills_fastboot_in_the_middle() {
 /// ([`the_deadline_kills_fastboot_in_the_middle`]).
 #[test]
 fn the_flash_deadline_allows_both_slots_and_a_slow_link() {
+    let _g = serial();
     let d = dir("deadline");
     let img = image(&d, 4 << 30);
     let one = Change::Flash {
@@ -158,6 +170,7 @@ fn the_flash_deadline_allows_both_slots_and_a_slow_link() {
 /// then says the partition may be partly written, with its journal.
 #[test]
 fn a_flash_past_its_deadline_runs_on_while_it_progresses() {
+    let _g = serial();
     let d = dir("progress");
     let mut fb = script(
         &d,

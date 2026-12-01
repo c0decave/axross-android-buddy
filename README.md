@@ -137,7 +137,10 @@ own: **Neon Dusk** (a violet night with a sunset's orange and pink),
 the **scale** (90–150 %), the **density** (comfortable or compact) and the
 **corner rounding** (0–12 pt). All of it is kept in the settings file; a
 value the program does not know falls back to Follow system (or the
-default) and says so.
+default) and says so. **Ctrl+plus** and **Ctrl+minus** change the scale,
+**Ctrl+0** puts it back to 100 %, and **View → Reset appearance** puts
+everything back; a window too small for a tab at a large scale scrolls,
+so no control is ever out of reach.
 
 The colours that warn - destructive fastboot changes, root, the system CA,
 "same serial twice" - are a clear red in every theme, and every text pair

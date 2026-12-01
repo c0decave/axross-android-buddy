@@ -145,17 +145,78 @@ fn design_controls(ui: &mut Ui, st: &mut crate::settings::Settings) {
     });
 }
 
-/// The View menu (in the top bar).
+/// The scales the keys step through.
+const SCALES: [f32; 7] = [0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5];
+
+/// Ctrl+0 (100 %), Ctrl+plus, Ctrl+minus: the scale from the keyboard, so
+/// it can always be put back (review 3, N3-M2). egui's own zoom keys are
+/// off: the scale is the settings' (saved), not a second one.
+pub fn scale_keys(ctx: &egui::Context, st: &mut crate::settings::Settings) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    let (reset, up, down) = ctx.input_mut(|i| {
+        let m = egui::Modifiers::COMMAND;
+        (
+            i.consume_key(m, egui::Key::Num0),
+            i.consume_key(m, egui::Key::Plus)
+                || i.consume_key(m, egui::Key::Equals)
+                || i.consume_key(m | egui::Modifiers::SHIFT, egui::Key::Equals),
+            i.consume_key(m, egui::Key::Minus),
+        )
+    });
+    let now = st.ui_scale;
+    if reset {
+        st.ui_scale = 1.0;
+    } else if up {
+        st.ui_scale = SCALES
+            .iter()
+            .copied()
+            .find(|s| *s > now + 0.001)
+            .unwrap_or(1.5);
+    } else if down {
+        st.ui_scale = SCALES
+            .iter()
+            .rev()
+            .copied()
+            .find(|s| *s < now - 0.001)
+            .unwrap_or(0.9);
+    }
+}
+
+/// Everything about the look back to the start: Follow system, 100 %,
+/// comfortable, the usual corners.
+pub fn reset_appearance(st: &mut crate::settings::Settings) {
+    let d = crate::settings::Settings::default();
+    st.theme = d.theme;
+    st.ui_scale = d.ui_scale;
+    st.density = d.density;
+    st.rounding = d.rounding;
+}
+
+/// The View menu (in the top bar). The design first and a reset, so the
+/// scale stays in reach however many themes there are (N3-M2); the themes
+/// in a list of their own that scrolls.
 pub fn view_menu(ui: &mut Ui, app: &mut super::App) {
     ui.menu_button("View", |ui| {
-        ui.label(RichText::new("Theme").strong());
-        for (id, name) in app.appearance.choices() {
-            if ui.radio(app.settings.theme == id, name).clicked() {
-                app.settings.theme = id;
-            }
+        design_controls(ui, &mut app.settings);
+        if ui
+            .button("Reset appearance")
+            .on_hover_text("Follow system, 100 %, comfortable (Ctrl+0: the scale only)")
+            .clicked()
+        {
+            reset_appearance(&mut app.settings);
         }
         ui.separator();
-        design_controls(ui, &mut app.settings);
+        ui.label(RichText::new("Theme").strong());
+        egui::ScrollArea::vertical()
+            .id_salt("view-themes")
+            .max_height(240.0)
+            .show(ui, |ui| {
+                for (id, name) in app.appearance.choices() {
+                    if ui.radio(app.settings.theme == id, name).clicked() {
+                        app.settings.theme = id;
+                    }
+                }
+            });
         ui.separator();
         if ui.button("Settings…").clicked() {
             app.appearance.settings_open = true;
@@ -280,8 +341,16 @@ pub fn settings_window(ctx: &egui::Context, app: &mut super::App) {
     egui::Window::new("Settings")
         .open(&mut open)
         .resizable(true)
+        .vscroll(true)
         .default_width(620.0)
         .show(ctx, |ui| {
+            // the design first: the scale in reach however many themes
+            ui.heading("Design");
+            design_controls(ui, &mut app.settings);
+            if ui.button("Reset appearance").clicked() {
+                reset_appearance(&mut app.settings);
+            }
+            ui.separator();
             ui.heading("Theme");
             ui.horizontal_wrapped(|ui| {
                 for (id, name) in app.appearance.choices() {
@@ -295,9 +364,6 @@ pub fn settings_window(ctx: &egui::Context, app: &mut super::App) {
                     }
                 }
             });
-            ui.separator();
-            ui.heading("Design");
-            design_controls(ui, &mut app.settings);
             ui.separator();
             ui.label(format!(
                 "Custom themes: {} (see the README for the format)",

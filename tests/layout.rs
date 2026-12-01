@@ -1,0 +1,274 @@
+//! Review 3, N3-M2: every control can be reached at every scale. The
+//! program's smallest window (720 x 480 px) and its default one (1200 x
+//! 780 px), at 90 % and at 150 % (kittest lays out in points: the pixel
+//! size divided by the scale), with no and with 32 custom themes: on every
+//! tab, in the View menu and in the Settings window, each actionable
+//! control is on the screen - or is brought there by scrolling to it (the
+//! accessibility action "scroll into view", which egui's scroll areas
+//! honour). And the scale is always reachable from the keyboard.
+#![cfg(unix)]
+
+use std::time::{Duration, Instant};
+
+use axross_android_buddy::App;
+use axross_android_buddy::ui::Tab;
+use buddy_adb::{Adb, Server};
+use buddy_fake::{FakeServer, Phone};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+
+type State = Option<App>;
+
+fn steps(h: &mut Harness<'_, State>, n: usize) {
+    for _ in 0..n {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn harness(addr: std::net::SocketAddr, size: [f32; 2]) -> Harness<'static, State> {
+    Harness::builder()
+        .with_size(size)
+        .allow_missing_glyphs()
+        .with_accessibility_check(false)
+        .build_ui_state(
+            move |ui, app: &mut State| {
+                let app = app.get_or_insert_with(|| {
+                    App::with_settings(
+                        ui.ctx(),
+                        Adb::new(Server::new(addr).unwrap()),
+                        std::env::temp_dir(),
+                        Default::default(),
+                    )
+                });
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            None,
+        )
+}
+
+fn actionable(role: egui::accesskit::Role) -> bool {
+    use egui::accesskit::Role::*;
+    matches!(
+        role,
+        Button
+            | CheckBox
+            | RadioButton
+            | TextInput
+            | MultilineTextInput
+            | Slider
+            | SpinButton
+            | ComboBox
+            | Tab
+            | MenuItem
+            | Link
+            | SearchInput
+    )
+}
+
+/// The actionable controls outside `screen`: (id, description).
+fn outside(h: &Harness<'_, State>, screen: egui::Rect) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for n in h.root().children_recursive() {
+        let a = n.accesskit_node();
+        if !actionable(a.role()) || a.is_hidden() || a.bounding_box().is_none() {
+            continue;
+        }
+        let r = n.rect();
+        if !screen.expand(0.5).contains_rect(r) {
+            out.push((
+                format!("{:?}", a.id()),
+                format!(
+                    "{:?} {:?} at {:.0},{:.0}..{:.0},{:.0}",
+                    a.role(),
+                    a.label().unwrap_or_default(),
+                    r.min.x,
+                    r.min.y,
+                    r.max.x,
+                    r.max.y
+                ),
+            ));
+        }
+    }
+    out
+}
+
+/// On the screen enough to be used: all of its height, and its width or
+/// (a field wider than the window) at least 40 points of it.
+fn in_reach(r: egui::Rect, screen: egui::Rect) -> bool {
+    let v = r.intersect(screen.expand(0.5));
+    v.is_positive()
+        && v.height() >= r.height().min(screen.height()) - 1.0
+        && v.width() >= r.width().min(40.0) - 1.0
+}
+
+/// The controls outside `screen` that scrolling to them does not bring in.
+fn unreachable(h: &mut Harness<'_, State>, screen: egui::Rect) -> Vec<String> {
+    let mut bad = Vec::new();
+    for (id, what) in outside(h, screen) {
+        let found = h
+            .root()
+            .children_recursive()
+            .find(|n| format!("{:?}", n.accesskit_node().id()) == id);
+        let Some(n) = found else { continue };
+        n.scroll_to_me();
+        steps(h, 3);
+        let inside = h
+            .root()
+            .children_recursive()
+            .find(|n| format!("{:?}", n.accesskit_node().id()) == id)
+            .is_none_or(|n| in_reach(n.rect(), screen));
+        if !inside {
+            bad.push(what);
+        }
+    }
+    bad
+}
+
+fn check(px: [f32; 2], scale: f32, custom: usize) {
+    let size = [px[0] / scale, px[1] / scale];
+    let f = FakeServer::start();
+    f.add_phone("LAY1", Phone::new("Pixel_9"));
+    let mut h = harness(f.addr, size);
+    let t = Instant::now();
+    loop {
+        h.step();
+        if h.state().as_ref().is_some_and(|a| {
+            a.sessions
+                .values()
+                .next()
+                .is_some_and(|s| s.device.is_some())
+        }) {
+            break;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the phone never opened"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if custom > 0 {
+        let text: String = (0..custom)
+            .map(|i| format!("[themes.t{i}]\nname = \"Custom theme number {i}\"\n"))
+            .collect();
+        let (list, notes) = axross_android_buddy::theme::parse_custom(&text);
+        h.state_mut()
+            .as_mut()
+            .unwrap()
+            .appearance
+            .set_custom(list, notes);
+    }
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+    let mut bad = Vec::new();
+    for tab in Tab::ALL {
+        {
+            let app = h.state_mut().as_mut().unwrap();
+            let key = app.selected.clone().unwrap();
+            app.sessions.get_mut(&key).unwrap().tab = tab;
+        }
+        steps(&mut h, 6);
+        for b in unreachable(&mut h, screen) {
+            bad.push(format!("{tab:?}: {b}"));
+        }
+    }
+    // the View menu: the scale in it, in reach
+    h.get_by_label("View").click();
+    steps(&mut h, 4);
+    let scale_slider = h
+        .root()
+        .children_recursive()
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Slider)
+        .map(|n| n.rect());
+    assert!(
+        scale_slider.is_some_and(|r| screen.expand(0.5).contains_rect(r)),
+        "{px:?} at {scale}: the View menu's scale is out of reach ({scale_slider:?})"
+    );
+    assert!(h.query_by_label("Reset appearance").is_some());
+    h.key_press(egui::Key::Escape);
+    steps(&mut h, 3);
+    // the Settings window
+    h.state_mut().as_mut().unwrap().appearance.settings_open = true;
+    steps(&mut h, 6);
+    for b in unreachable(&mut h, screen) {
+        bad.push(format!("Settings: {b}"));
+    }
+    drop(h);
+    f.close_streams(None);
+    assert!(
+        bad.is_empty(),
+        "{px:?} px at {:.0} % with {custom} custom themes: out of reach:\n{}",
+        scale * 100.0,
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn smallest_window_at_150_percent() {
+    check([720.0, 480.0], 1.5, 0);
+}
+
+#[test]
+fn smallest_window_at_150_percent_with_many_themes() {
+    check([720.0, 480.0], 1.5, 32);
+}
+
+#[test]
+fn smallest_window_at_90_percent() {
+    check([720.0, 480.0], 0.9, 0);
+}
+
+#[test]
+fn default_window_at_150_percent_with_many_themes() {
+    check([1200.0, 780.0], 1.5, 32);
+}
+
+#[test]
+fn default_window_at_90_percent() {
+    check([1200.0, 780.0], 0.9, 0);
+}
+
+/// Ctrl+plus, Ctrl+minus and Ctrl+0 change the scale (and it is saved as
+/// the settings' value, not egui's own zoom); Reset appearance puts all back.
+#[test]
+fn the_scale_keys_and_the_reset() {
+    let f = FakeServer::start();
+    let mut h = harness(f.addr, [800.0, 600.0]);
+    steps(&mut h, 3);
+    let scale = |h: &Harness<'_, State>| h.state().as_ref().unwrap().settings.ui_scale;
+    assert_eq!(scale(&h), 1.0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Plus);
+    steps(&mut h, 2);
+    assert!((scale(&h) - 1.1).abs() < 1e-4, "{}", scale(&h));
+    for _ in 0..10 {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Plus);
+        steps(&mut h, 1);
+    }
+    assert!((scale(&h) - 1.5).abs() < 1e-4, "capped: {}", scale(&h));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Minus);
+    steps(&mut h, 2);
+    assert!((scale(&h) - 1.4).abs() < 1e-4, "{}", scale(&h));
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Num0);
+    steps(&mut h, 2);
+    assert_eq!(scale(&h), 1.0);
+    // egui's own zoom stayed at the settings' value
+    assert!((h.ctx.zoom_factor() - 1.0).abs() < 1e-4);
+    {
+        let st = &mut h.state_mut().as_mut().unwrap().settings;
+        st.ui_scale = 1.5;
+        st.theme = "dark".into();
+        st.density = "compact".into();
+    }
+    steps(&mut h, 2);
+    h.get_by_label("View").click();
+    steps(&mut h, 3);
+    h.get_by_label("Reset appearance").click();
+    steps(&mut h, 3);
+    let st = h.state().as_ref().unwrap().settings.clone();
+    assert_eq!(
+        (st.ui_scale, st.theme.as_str(), st.density.as_str()),
+        (1.0, "system", "comfortable")
+    );
+    drop(h);
+    f.close_streams(None);
+}

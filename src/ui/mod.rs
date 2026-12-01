@@ -54,7 +54,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Files,
@@ -180,6 +180,9 @@ pub enum AskAction {
     SystemCa(Vec<u8>),
 }
 
+/// The least room (points) the tabs lay out in; a smaller window scrolls.
+pub const MIN_CONTENT: egui::Vec2 = egui::vec2(560.0, 360.0);
+
 pub struct App {
     pub jobs: Jobs,
     ctx: egui::Context,
@@ -294,6 +297,9 @@ impl App {
         }
         // the theme the settings name (only built when it changed)
         self.appearance.ensure(ctx, &mut self.settings);
+        // the scale's keys: Ctrl+0, Ctrl+plus, Ctrl+minus (review 3,
+        // N3-M2: the scale can always be put back from the keyboard)
+        appearance::scale_keys(ctx, &mut self.settings);
         // (the workers scale pictures to what this GPU takes)
         crate::texture::set_max_side(ctx.input(|i| i.max_texture_side));
         // work that could not start: said, and nothing waits for it
@@ -753,7 +759,7 @@ impl App {
                 });
             }
             appearance::notice_bar(ui, self);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 appearance::view_menu(ui, self);
                 ui.separator();
                 ui.heading("axross-android-buddy");
@@ -799,8 +805,32 @@ impl App {
         egui::Panel::left("devices")
             .resizable(true)
             .default_size(250.0)
-            .show(ui, |ui| devices::list(self, ui));
-        egui::CentralPanel::default().show(ui, |ui| self.central(ui));
+            .show(ui, |ui| {
+                // (scrolls as a whole when the window is small)
+                egui::ScrollArea::vertical()
+                    .id_salt("devices-panel")
+                    .show(ui, |ui| devices::list(self, ui));
+            });
+        egui::CentralPanel::default().show(ui, |ui| {
+            // (review 3, N3-M2) a window smaller than the tabs need - a
+            // small one, or a large scale - scrolls: no control is ever
+            // out of reach. The tabs lay out in at least MIN_CONTENT.
+            let avail = ui.available_size();
+            let size = egui::vec2(avail.x.max(MIN_CONTENT.x), avail.y.max(MIN_CONTENT.y));
+            egui::ScrollArea::both()
+                .id_salt("central")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.allocate_ui_with_layout(
+                        size,
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(size);
+                            self.central(ui)
+                        },
+                    );
+                });
+        });
         appearance::settings_window(&ui.ctx().clone(), self);
         self.ask_dialog(ui.ctx());
         self.quit_dialog(&ui.ctx().clone());
@@ -996,7 +1026,8 @@ impl App {
             }
             return;
         };
-        ui.horizontal(|ui| {
+        // (wraps to a second row in a narrow window: N3-M2)
+        ui.horizontal_wrapped(|ui| {
             for t in Tab::ALL {
                 ui.selectable_value(&mut s.tab, t, t.label());
             }

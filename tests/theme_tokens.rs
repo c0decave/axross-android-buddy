@@ -42,7 +42,10 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Calls that put egui's own look in place of the theme's.
+/// egui's look - its visuals, style, theme and options - is written in the
+/// theme module only: outside it none of these names is written at all
+/// (an allow-list by place, not a list of bad values: review 5, N5-L7;
+/// clippy.toml holds the same as disallowed methods and types).
 const STYLE_WRITES: &[&str] = &[
     "set_visuals",
     "set_visuals_of",
@@ -51,6 +54,22 @@ const STYLE_WRITES: &[&str] = &[
     "set_theme",
     "ThemePreference",
     "Shadow",
+    "visuals_mut",
+    "style_mut",
+    "style_mut_of",
+    "set_global_style",
+    "global_style_mut",
+    "all_styles_mut",
+    "options_mut",
+    "default_visuals",
+    "default_style",
+    "fallback_theme",
+    "system_theme",
+    "Widgets",
+    "WidgetVisuals",
+    "Selection",
+    "Visuals",
+    "Theme",
 ];
 
 /// A name a default value would be a colour or a look for.
@@ -179,16 +198,15 @@ fn literals(text: &str) -> Vec<(usize, String)> {
         }
         if FORBIDDEN.contains(&tok.as_str()) {
             hits.push((*line, tok.clone()));
-        } else if tok == "Visuals" && next(1) == "::" {
-            hits.push((*line, format!("Visuals::{}", next(2))));
         } else if tok == "Colour" && (next(1) == "::" || next(1) == "as") {
             hits.push((*line, format!("Colour {}", next(1))));
         } else if STYLE_WRITES.contains(&tok.as_str()) {
             // (review 4, N4-L6) egui's own visuals, style or theme put in
             // place of the theme's
             hits.push((*line, tok.clone()));
-        } else if tok == "Style" && next(1) == "::" {
-            hits.push((*line, format!("Style::{}", next(2))));
+        } else if (tok == "Style" || tok == "style") && next(1) == "::" {
+            // egui's Style and every type of its style module
+            hits.push((*line, format!("{tok}::{}", next(2))));
         } else if tok == "Default" && next(1) == "::" && next(2) == "default" {
             // a default colour (transparent black) or default visuals:
             // anywhere a colour, a shadow, visuals or a style is meant
@@ -252,6 +270,17 @@ fn the_scan_finds_what_it_must() {
         "let c = egui::epaint::Shadow { offset: [0, 0], blur: 0, spread: 0, color: Default::default() };",
         "let v = egui::Style::default().visuals.error_fg_color;",
         "ui.ctx().set_theme(egui::ThemePreference::Light);",
+        // review 5's four
+        "*ui.visuals_mut() = egui::Theme::Light.default_visuals();",
+        "ui.ctx().options_mut(|o| o.fallback_theme = egui::Theme::Light);",
+        "ui.visuals_mut().widgets = egui::style::Widgets::light();",
+        "ui.visuals_mut().selection = egui::style::Selection::default();",
+        // and their neighbours
+        "ui.style_mut().spacing.item_spacing = Default::default();",
+        "let w = egui::style::WidgetVisuals { ..w };",
+        "use egui::style::Widgets as W; let w = W::dark();",
+        "use egui::Visuals as V; let v = V::light();",
+        "if ctx.system_theme() == Some(egui::Theme::Dark) {}",
     ] {
         assert!(n(bypass) >= 1, "missed: {bypass}");
     }
@@ -265,4 +294,37 @@ fn the_scan_finds_what_it_must() {
         n("egui::ColorImage::from_rgba_unmultiplied([1, 1], &px)"),
         0
     );
+}
+
+/// Review 5, N5-L7: clippy holds the same line (clippy.toml), and only the
+/// theme module may allow it - no other source of the program does.
+#[test]
+fn clippy_disallows_the_look_outside_the_theme() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cfg = std::fs::read_to_string(root.join("clippy.toml")).unwrap();
+    for m in [
+        "egui::Context::set_visuals",
+        "egui::Context::set_global_style",
+        "egui::Context::global_style_mut",
+        "egui::Context::set_theme",
+        "egui::Context::options_mut",
+        "egui::Ui::visuals_mut",
+        "egui::Ui::style_mut",
+        "egui::Theme::default_visuals",
+        "egui::style::Widgets::light",
+        "egui::Color32",
+        "egui::style::Selection",
+        "egui::style::Widgets",
+    ] {
+        assert!(cfg.contains(&format!("\"{m}\"")), "clippy.toml lacks {m}");
+    }
+    let src = root.join("src");
+    let mut files = Vec::new();
+    sources(&src, &mut files);
+    for f in files {
+        let t = std::fs::read_to_string(&f).unwrap();
+        let allows =
+            t.contains("clippy::disallowed_methods") || t.contains("clippy::disallowed_types");
+        assert_eq!(allows, f == src.join("theme.rs"), "{}", f.display());
+    }
 }

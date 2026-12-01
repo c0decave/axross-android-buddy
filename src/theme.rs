@@ -17,6 +17,10 @@
 //! the density and the corner rounding. Applying a theme only builds
 //! styles in memory: no file, no wait (the GUI thread's rule).
 
+// (egui's look is written here and nowhere else: clippy.toml disallows
+// these methods and types everywhere but here - review 5, N5-L7)
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+
 use std::sync::Arc;
 
 use egui::{Color32, CornerRadius, Stroke, Theme, ThemePreference};
@@ -500,6 +504,22 @@ pub fn style(p: &Palette, d: &Design) -> egui::Style {
 
 fn palette_id(t: Theme) -> egui::Id {
     egui::Id::unique(("buddy-palette", t == Theme::Dark))
+}
+
+/// The palette Follow system shows now: light when the system is light.
+pub fn system_palette(ctx: &egui::Context) -> Palette {
+    if ctx.system_theme() == Some(Theme::Light) {
+        light()
+    } else {
+        dark()
+    }
+}
+
+/// egui's own zoom keys off: the scale is the settings' (saved), not a
+/// second one (the one write of egui's options outside the look, kept
+/// here with every other write of egui's style: review 5, N5-L7).
+pub fn no_egui_zoom_keys(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
 }
 
 /// The palette the window shows now (follows the system's switch when the

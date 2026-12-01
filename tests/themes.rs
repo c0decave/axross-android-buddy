@@ -3,6 +3,8 @@
 //! value by value, the settings' theme falling back with a notice, a live
 //! switch when the system goes dark or light, and switching never costing
 //! a long frame.
+// (it checks the theme module's colours, so it names them)
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
 use std::time::{Duration, Instant};
 

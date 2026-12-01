@@ -1,0 +1,32 @@
+# egui's look is written in src/theme.rs only (review 5, N5-L7): there the
+# lints are allowed; anywhere else these fail clippy, beside the token scan
+# of tests/theme_tokens.rs.
+disallowed-methods = [
+    { path = "egui::Context::set_visuals", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::set_visuals_of", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::set_global_style", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::set_style_of", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::global_style_mut", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::style_mut_of", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::all_styles_mut", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::set_theme", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Context::options_mut", reason = "egui's options are set in src/theme.rs" },
+    { path = "egui::Ui::visuals_mut", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Ui::style_mut", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Theme::default_visuals", reason = "egui's stock look: src/theme.rs only" },
+    { path = "egui::Theme::default_style", reason = "egui's stock look: src/theme.rs only" },
+    { path = "egui::Visuals::light", reason = "egui's stock look: src/theme.rs only" },
+    { path = "egui::Visuals::dark", reason = "egui's stock look: src/theme.rs only" },
+    { path = "egui::style::Widgets::light", reason = "egui's stock look: src/theme.rs only" },
+    { path = "egui::style::Widgets::dark", reason = "egui's stock look: src/theme.rs only" },
+]
+disallowed-types = [
+    { path = "egui::Color32", reason = "colours are theme tokens: src/theme.rs" },
+    { path = "egui::Rgba", reason = "colours are theme tokens: src/theme.rs" },
+    { path = "egui::ecolor::Hsva", reason = "colours are theme tokens: src/theme.rs" },
+    { path = "egui::ecolor::HsvaGamma", reason = "colours are theme tokens: src/theme.rs" },
+    { path = "egui::style::Selection", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::style::Widgets", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::style::WidgetVisuals", reason = "the look is the theme's: src/theme.rs" },
+    { path = "egui::Shadow", reason = "the look is the theme's: src/theme.rs" },
+]

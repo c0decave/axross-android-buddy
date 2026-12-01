@@ -7,6 +7,8 @@
 //!
 //! Needs a GPU adapter (CI: Mesa's lavapipe). Without one the test says so
 //! and passes, unless BUDDY_REQUIRE_GPU=1 (as in CI).
+// (it reads the pictures' pixels as egui colours: no colour is written)
+#![allow(clippy::disallowed_types)]
 
 use std::time::{Duration, Instant};
 

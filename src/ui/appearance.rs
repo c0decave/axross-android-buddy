@@ -104,13 +104,7 @@ impl Appearance {
     fn preview_palette(&self, ctx: &egui::Context, id: &str) -> Palette {
         match theme::resolve(id, &self.custom).0 {
             theme::Choice::Palette(p) => (*p).clone(),
-            theme::Choice::System => {
-                if ctx.system_theme() == Some(egui::Theme::Light) {
-                    theme::light()
-                } else {
-                    theme::dark()
-                }
-            }
+            theme::Choice::System => theme::system_palette(ctx),
         }
     }
 }
@@ -171,7 +165,7 @@ const SCALES: [f32; 7] = [0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5];
 /// it can always be put back (review 3, N3-M2). egui's own zoom keys are
 /// off: the scale is the settings' (saved), not a second one.
 pub fn scale_keys(ctx: &egui::Context, st: &mut crate::settings::Settings) {
-    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    theme::no_egui_zoom_keys(ctx);
     let (reset, up, down) = ctx.input_mut(|i| {
         let m = egui::Modifiers::COMMAND;
         (

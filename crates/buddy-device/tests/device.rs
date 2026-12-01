@@ -694,3 +694,30 @@ fn permissions_enable_split_install_backup_root() {
     assert_eq!(packages::detect_root(&d).unwrap(), packages::Root::Su);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- P5: the network over ADB ---
+
+#[test]
+fn sockets_with_their_apps_and_the_overview() {
+    let f = FakeServer::start();
+    let id = f.add_phone("NET", Phone::default());
+    let d = device(&f, "NET", id);
+    let socks = buddy_device::net::sockets(&d).unwrap();
+    assert_eq!(socks.len(), 4);
+    let names = buddy_device::net::uid_names(&packages::list(&d, &Cancel::new()).unwrap());
+    let web = socks
+        .iter()
+        .find(|s| s.remote.1 == 443 && s.proto == "tcp")
+        .unwrap();
+    assert_eq!(names[&web.uid], vec!["org.example.notes".to_owned()]);
+    assert!(
+        socks
+            .iter()
+            .any(|s| s.proto == "udp" && s.uid == 1051 && s.listening())
+    );
+    let o = buddy_device::net::overview(&d).unwrap();
+    let get = |k: &str| o.facts.iter().find(|(l, _)| l == k).map(|(_, v)| v.clone());
+    assert_eq!(get("Active network").as_deref(), Some("100"));
+    assert_eq!(get("Network").as_deref(), Some("WIFI"));
+    assert_eq!(get("Private DNS").as_deref(), Some("strict: dns.example"));
+}

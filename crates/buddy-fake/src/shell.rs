@@ -313,6 +313,19 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                             .to_vec(),
                     ),
                     b"/proc/uptime" => Some(b"12345.67 23456.78\n".to_vec()),
+                    b"/proc/net/tcp" => Some(
+                        b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:13AD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1 1\n   1: 0F02000A:C350 4A7D2B8E:01BB 01 00000000:00000000 00:00000000 00000000 10123        0 2 1\n"
+                            .to_vec(),
+                    ),
+                    b"/proc/net/tcp6" => Some(
+                        b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000FFFF00000F02000A:C351 0000000000000000FFFF00004A7D2B8E:01BB 01 00000000:00000000 00:00000000 00000000 10200 0 3 1\n"
+                            .to_vec(),
+                    ),
+                    b"/proc/net/udp" => Some(
+                        b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000:14E9 00000000:0000 07 00000000:00000000 00:00000000 00000000  1051        0 5 2\n"
+                            .to_vec(),
+                    ),
+                    b"/proc/net/udp6" => Some(b"  sl  local_address rem_address   st\n".to_vec()),
                     b"/proc/sys/kernel/random/boot_id" => {
                         Some(format!("{}\n", ph.lock().unwrap().boot_id).into_bytes())
                     }
@@ -479,6 +492,20 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 return Ok(127);
             }
             sink.out(b"0\n")?;
+            Ok(0)
+        }
+        "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"connectivity") => {
+            sink.out(b"NetworkProvider{...}\nActive default network: 100\nCurrent Networks:\n  NetworkAgentInfo{network{100}  handle{...}  ni{WIFI CONNECTED}  Score(...)  Transports: WIFI Capabilities: INTERNET&NOT_VPN\n")?;
+            Ok(0)
+        }
+        "settings" => {
+            let k = args.last().map(|a| s(a)).unwrap_or_default();
+            let v = match k.as_str() {
+                "private_dns_mode" => "hostname",
+                "private_dns_specifier" => "dns.example",
+                _ => "null",
+            };
+            sink.out(format!("{v}\n").as_bytes())?;
             Ok(0)
         }
         "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"battery") => {

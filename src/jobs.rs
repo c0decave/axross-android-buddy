@@ -114,6 +114,10 @@ pub enum Event {
         result: Result<buddy_device::foldersync::SyncPlan, String>,
     },
     Fastboot(crate::fb::FbEvent),
+    Network {
+        key: DeviceKey,
+        result: Result<crate::ops::NetworkRead, String>,
+    },
     Messages {
         key: DeviceKey,
         ev: crate::messages::MsgEvent,

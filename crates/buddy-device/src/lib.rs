@@ -8,6 +8,7 @@ pub mod foldersync;
 pub mod identity;
 pub mod info;
 pub mod logcat;
+pub mod net;
 pub mod packages;
 pub mod preview;
 pub mod transfer;

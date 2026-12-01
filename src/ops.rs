@@ -757,3 +757,39 @@ pub fn detect_root(jobs: &Jobs, key: DeviceKey, dev: Device) {
         done(jobs, key, Pane::Info, "Root".into(), r);
     });
 }
+
+// --- P5: the network over ADB ---
+
+pub struct NetworkRead {
+    pub sockets: Vec<buddy_device::net::Socket>,
+    /// uid -> apps (read again only when asked for).
+    pub names: Option<std::collections::HashMap<u32, Vec<String>>>,
+    pub overview: Option<buddy_device::net::Overview>,
+}
+
+impl std::fmt::Debug for NetworkRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NetworkRead({} sockets)", self.sockets.len())
+    }
+}
+
+pub fn network(jobs: &Jobs, key: DeviceKey, dev: Device, with_names: bool) {
+    jobs.spawn("network", move |jobs| {
+        let result = buddy_device::net::sockets(&dev)
+            .map_err(s)
+            .map(|sockets| NetworkRead {
+                sockets,
+                names: with_names
+                    .then(|| {
+                        packages::list(&dev, &Cancel::new())
+                            .ok()
+                            .map(|p| buddy_device::net::uid_names(&p))
+                    })
+                    .flatten(),
+                overview: with_names
+                    .then(|| buddy_device::net::overview(&dev).ok())
+                    .flatten(),
+            });
+        jobs.send(Event::Network { key, result }, None);
+    });
+}

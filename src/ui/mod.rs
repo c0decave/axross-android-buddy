@@ -11,6 +11,7 @@ pub mod files;
 pub mod info;
 pub mod logcat;
 pub mod messages;
+pub mod network;
 pub mod screen;
 pub mod shell;
 
@@ -42,6 +43,7 @@ pub enum Tab {
     Screen,
     Messages,
     Files,
+    Network,
     Apps,
     Logcat,
     Shell,
@@ -49,10 +51,11 @@ pub enum Tab {
 }
 
 impl Tab {
-    const ALL: [Tab; 7] = [
+    const ALL: [Tab; 8] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Files,
+        Tab::Network,
         Tab::Apps,
         Tab::Logcat,
         Tab::Shell,
@@ -62,6 +65,7 @@ impl Tab {
         match self {
             Tab::Screen => "Screen",
             Tab::Messages => "Messages",
+            Tab::Network => "Network",
             Tab::Files => "Files",
             Tab::Apps => "Apps",
             Tab::Logcat => "Logcat",
@@ -90,6 +94,7 @@ pub struct Session {
     pub info: info::InfoPane,
     pub screen: screen::ScreenPane,
     pub messages: messages::MessagesPane,
+    pub network: network::NetworkPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -113,6 +118,7 @@ impl Session {
             info: info::InfoPane::default(),
             screen: screen::ScreenPane::default(),
             messages: messages::MessagesPane::default(),
+            network: network::NetworkPane::default(),
             notice: None,
         }
     }
@@ -368,6 +374,11 @@ impl App {
                 }
             }
             Event::Fastboot(ev) => self.fastboot_event(ev),
+            Event::Network { key, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.network.loaded(result);
+                }
+            }
             Event::Messages { key, ev } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.messages.event(ev);
@@ -707,6 +718,7 @@ impl App {
         match s.tab {
             Tab::Screen => s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
+            Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
             Tab::Files => s.files.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Apps => s
                 .apps

@@ -920,3 +920,29 @@ fn messages_send_through_one_question_and_never_twice() {
     });
     assert_eq!(transmitted(&f), 3);
 }
+
+// --- P5: the network tab ---
+
+#[test]
+fn the_network_tab_maps_sockets_to_apps() {
+    let f = FakeServer::start();
+    f.add_phone("NET1", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&key).unwrap().tab = Tab::Network;
+    g.until(Duration::from_secs(10), "sockets and apps", |a| {
+        let n = &a.sessions[&key].network;
+        n.sockets.len() == 4 && n.overview.is_some() && !n.names.is_empty()
+    });
+    let n = &g.app.sessions[&key].network;
+    assert_eq!(n.app(10123), "org.example.notes");
+    assert_eq!(n.app(1051), "netd / dns");
+    // read again while shown
+    g.for_time(Duration::from_millis(2500));
+}

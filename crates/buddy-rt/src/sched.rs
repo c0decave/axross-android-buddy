@@ -504,7 +504,12 @@ impl SchedulerCore {
         }
         let l = &self.limits;
         for c in Class::ALL {
-            if u.class[c.index()] > l.global[c.index()].saturating_add(l.interactive_reserve) {
+            let reserve = if c == Class::Legacy {
+                l.interactive_reserve
+            } else {
+                0
+            };
+            if u.class[c.index()] > l.global[c.index()].saturating_add(reserve) {
                 return Err(format!("{c:?}: {} running globally", u.class[c.index()]));
             }
         }
@@ -596,7 +601,10 @@ impl SchedulerCore {
         // (Interactive work may use the reserve above the class's limit and
         // the pool's: N4-L8)
         let interactive = spec.priority == crate::job::Priority::Interactive;
-        let class_cap = if interactive {
+        // (only the Legacy class - the program's short and long work alike
+        // - gets the reserve above its limit; a Dangerous or Transfer
+        // limit stays what it is: review 5, N5-L9)
+        let class_cap = if interactive && spec.class == Class::Legacy {
             l.global[c].saturating_add(l.interactive_reserve)
         } else {
             l.global[c]
@@ -634,9 +642,14 @@ impl SchedulerCore {
                 return None;
             }
             // a dangerous job waiting for the phone goes first: no new write
-            // starts beside the ones it waits for (review 4, N4-L10)
+            // starts beside the ones it waits for (review 4, N4-L10) - but
+            // only while the phone's writes are all that keep it waiting,
+            // not the global limit (busy on other phones: review 5, N5-L10)
+            let d = Class::Dangerous.index();
             if spec.needs.phone_write
                 && spec.class != Class::Dangerous
+                && pu.dangerous == 0
+                && self.usage.class[d] < l.global[d]
                 && self
                     .queues
                     .get(&(spec.phone.clone(), Class::Dangerous))
@@ -679,6 +692,23 @@ impl SchedulerCore {
                 }
                 if let Some(g) = self.admit(&self.waiting[&id].spec) {
                     best = Some((order, id, g));
+                    continue;
+                }
+                // the head can't run (an aged long job with no reserve, a
+                // write waiting for its phone): Interactive work behind it
+                // may still take the reserve (review 5, N5-L8)
+                for (&order, &id) in q.iter().skip(1) {
+                    if best.as_ref().is_some_and(|(b, _, _)| *b <= order) {
+                        break;
+                    }
+                    let spec = &self.waiting[&id].spec;
+                    if spec.priority != crate::job::Priority::Interactive {
+                        continue;
+                    }
+                    if let Some(g) = self.admit(spec) {
+                        best = Some((order, id, g));
+                        break;
+                    }
                 }
             }
             let Some((_, id, grant)) = best else { break };

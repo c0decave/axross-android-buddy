@@ -27,6 +27,10 @@ import javax.net.ssl.SSLSocketFactory;
 final class Relay {
     /** How long one resolver may take. */
     static final int TIMEOUT_MS = 2000;
+    /** How long one query may take in all, every resolver and retry
+     * together: the app is answered (SERVFAIL at worst) within it, and a
+     * dead resolver is noticed in seconds (review 2, N-L-D4). */
+    static final int QUERY_MS = 4000;
     /** The most resolvers asked for one query. */
     static final int MAX_SERVERS = 3;
 
@@ -46,6 +50,10 @@ final class Relay {
         /** Non-null when the network speaks DNS over TLS to its resolvers. */
         SSLSocketFactory tls();
 
+        /** Where TLS goes: in strict mode the named server's own
+         * addresses (review 2, N-L-D1), else the network's resolvers. */
+        List<InetAddress> tlsServers();
+
         /** The strict mode's name (verified), or null (opportunistic). */
         String tlsName();
 
@@ -58,17 +66,15 @@ final class Relay {
 
     /** The answer to {@code query}, or null (the caller answers SERVFAIL). */
     static byte[] forward(Upstream up, byte[] query) {
-        List<InetAddress> servers = up.servers();
-        if (servers == null || servers.isEmpty()) {
-            return null;
-        }
-        int n = Math.min(MAX_SERVERS, servers.size());
+        long until = System.nanoTime() + QUERY_MS * 1_000_000L;
         if (up.tls() != null) {
-            for (int i = 0; i < n; i++) {
+            List<InetAddress> tls = up.tlsServers();
+            int n = tls == null ? 0 : Math.min(MAX_SERVERS, tls.size());
+            for (int i = 0; i < n && left(until) > 0; i++) {
                 try {
-                    byte[] a = tcpQuery(up, servers.get(i), up.tlsPort(), query, true);
+                    byte[] a = tcpQuery(up, tls.get(i), up.tlsPort(), query, true, until);
                     if (DnsPacket.answers(query, a)) {
-                        return a;
+                        return DnsPacket.fit(a, DnsPacket.udpSize(query));
                     }
                 } catch (IOException | RuntimeException e) {
                     // the next one
@@ -80,21 +86,30 @@ final class Relay {
             }
             // (opportunistic: as Android itself, cleartext when TLS fails)
         }
-        for (int i = 0; i < n; i++) {
+        List<InetAddress> servers = up.servers();
+        if (servers == null || servers.isEmpty()) {
+            return null;
+        }
+        int n = Math.min(MAX_SERVERS, servers.size());
+        for (int i = 0; i < n && left(until) > 0; i++) {
             try {
-                byte[] a = udpQuery(up, servers.get(i), query);
+                byte[] a = udpQuery(up, servers.get(i), query, until);
                 if (a == null) {
                     continue;
                 }
-                if (DnsPacket.truncated(a)) {
+                if (DnsPacket.truncated(a) && left(until) > 0) {
                     try {
-                        byte[] whole = tcpQuery(up, servers.get(i), up.port(), query, false);
-                        if (DnsPacket.answers(query, whole)
-                                && whole.length <= DnsPacket.udpSize(query)) {
-                            return whole;
+                        byte[] whole = tcpQuery(up, servers.get(i), up.port(), query, false, until);
+                        if (DnsPacket.answers(query, whole)) {
+                            // within the app's UDP size: its own TCP retry
+                            // would meet the observer's reset (N-L-D2)
+                            byte[] f = DnsPacket.fit(whole, DnsPacket.udpSize(query));
+                            if (f != null) {
+                                return f;
+                            }
                         }
                     } catch (IOException | RuntimeException e) {
-                        // the truncated one, then: the app may retry
+                        // the truncated one, then
                     }
                 }
                 return a;
@@ -105,13 +120,23 @@ final class Relay {
         return null;
     }
 
-    /** UDP: a socket of its own, connected to the resolver. */
+    /** Milliseconds left until {@code until} (nanoTime). */
+    static int left(long until) {
+        return (int) Math.max(0, (until - System.nanoTime()) / 1_000_000L);
+    }
+
     static byte[] udpQuery(Upstream up, InetAddress server, byte[] query) throws IOException {
+        return udpQuery(up, server, query, System.nanoTime() + TIMEOUT_MS * 1_000_000L);
+    }
+
+    /** UDP: a socket of its own, connected to the resolver. */
+    static byte[] udpQuery(Upstream up, InetAddress server, byte[] query, long deadline)
+            throws IOException {
         try (DatagramSocket s = new DatagramSocket()) {
             up.bind(s);
             s.connect(new InetSocketAddress(server, up.port()));
             s.send(new DatagramPacket(query, query.length));
-            long until = System.nanoTime() + TIMEOUT_MS * 1_000_000L;
+            long until = Math.min(deadline, System.nanoTime() + TIMEOUT_MS * 1_000_000L);
             byte[] buf = new byte[65535];
             while (true) {
                 long left = (until - System.nanoTime()) / 1_000_000L;
@@ -138,14 +163,15 @@ final class Relay {
     }
 
     /** TCP (or TLS): a two-byte length, then the message. */
-    static byte[] tcpQuery(Upstream up, InetAddress server, int port, byte[] query, boolean tls)
-            throws IOException {
+    static byte[] tcpQuery(Upstream up, InetAddress server, int port, byte[] query, boolean tls,
+            long deadline) throws IOException {
+        int ms = Math.max(1, Math.min(TIMEOUT_MS, left(deadline)));
         Socket raw = new Socket();
         Socket s = raw;
         try {
             up.bind(raw);
-            raw.connect(new InetSocketAddress(server, port), TIMEOUT_MS);
-            raw.setSoTimeout(TIMEOUT_MS);
+            raw.connect(new InetSocketAddress(server, port), ms);
+            raw.setSoTimeout(ms);
             if (tls) {
                 String name = up.tlsName();
                 SSLSocket t = (SSLSocket) up.tls().createSocket(

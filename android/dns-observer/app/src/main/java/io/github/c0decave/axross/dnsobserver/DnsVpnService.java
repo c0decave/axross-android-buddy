@@ -101,47 +101,98 @@ public final class DnsVpnService extends VpnService {
         final boolean privateDns;
         final String privateDnsName;
 
+        private List<InetAddress> strict;
+
         Snapshot(Network network, LinkProperties lp) {
             this.network = network;
             this.servers = new ArrayList<>(lp.getDnsServers());
             this.privateDns = lp.isPrivateDnsActive();
             this.privateDnsName = lp.getPrivateDnsServerName();
         }
+
+        /**
+         * Strict Private DNS: the named server's own addresses, looked up on
+         * the network (not the network's resolvers: review 2, N-L-D1).
+         * Looked up once per network state; none when the name can't be.
+         */
+        synchronized List<InetAddress> strictServers() {
+            if (strict == null) {
+                try {
+                    strict = java.util.Arrays.asList(network.getAllByName(privateDnsName));
+                } catch (java.net.UnknownHostException | RuntimeException e) {
+                    return java.util.Collections.emptyList();
+                }
+            }
+            return strict;
+        }
     }
 
-    private ParcelFileDescriptor tun;
-    private FileOutputStream tunOut;
-    private Thread loop;
-    private volatile boolean running;
+    /**
+     * One run of the observer: its TUN, workers and fail-open count. Every
+     * worker holds the session it was made for, and only that session's
+     * end - never a later one's (review 2, N-L-D3).
+     */
+    private final class Run {
+        final ParcelFileDescriptor tun;
+        final FileOutputStream out;
+        final ThreadPoolExecutor queries;
+        final FailOpen failOpen = new FailOpen();
+        volatile boolean running = true;
+
+        Run(ParcelFileDescriptor tun) {
+            this.tun = tun;
+            this.out = new FileOutputStream(tun.getFileDescriptor());
+            // (16 queries at once, each on its own socket: one slow answer
+            // never holds up the others)
+            this.queries = new ThreadPoolExecutor(16, 16, 30, TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(256));
+            this.queries.allowCoreThreadTimeOut(true);
+        }
+
+        void write(byte[] packet) {
+            synchronized (this) {
+                if (!running) {
+                    return;
+                }
+                try {
+                    out.write(packet);
+                } catch (IOException e) {
+                    // (the TUN is closing)
+                }
+            }
+        }
+    }
+
+    private volatile Run run;
     private volatile Snapshot upstream;
     private ConnectivityManager cm;
     private ConnectivityManager.NetworkCallback callback;
-    private ThreadPoolExecutor queries;
     private ScheduledExecutorService ticker;
-    private final FailOpen failOpen = new FailOpen();
+    private final FailOpen networkGone = new FailOpen();
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopObserving("stopped on the phone");
+            // Stop on the phone is the switch off too: the computer can't
+            // start it again behind the user's back (review 2, N-L-D5)
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(ALLOWED, false).apply();
+            stopObserving(run, "stopped on the phone");
             return START_NOT_STICKY;
         }
-        if (tun != null) {
+        if (run != null) {
             return START_NOT_STICKY;
         }
         // (startForegroundService: in the foreground first, whatever follows)
         startForeground(NOTE, notification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-        if (!getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(ALLOWED, false)) {
-            stopObserving("switched off on the phone");
-            return START_NOT_STICKY;
-        }
         cm = getSystemService(ConnectivityManager.class);
-        if (otherVpnActive()) {
-            // (starting would silently replace it: its traffic would leave
-            // its tunnel)
-            stopObserving("another VPN is active: the observer does not replace it");
+        // the switch, no other VPN, the notification shown (also asked in
+        // ConsentActivity before prepare(): review 2, N-M2/N-M3)
+        String no = Guard.refusal(this);
+        if (no != null) {
+            stopObserving(null, no);
             return START_NOT_STICKY;
         }
+        ParcelFileDescriptor tun;
         try {
             Builder b = new Builder()
                     .setSession("axross DNS observer")
@@ -167,16 +218,16 @@ public final class DnsVpnService extends VpnService {
             tun = null;
         }
         if (tun == null) {
-            stopObserving("Android did not give the VPN");
+            stopObserving(null, "Android did not give the VPN");
             return START_NOT_STICKY;
         }
-        tunOut = new FileOutputStream(tun.getFileDescriptor());
-        // (16 queries at once, each on its own socket: one slow answer
-        // never holds up the others)
-        queries = new ThreadPoolExecutor(16, 16, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(256));
-        queries.allowCoreThreadTimeOut(true);
+        synchronized (LOG) {
+            LOG.clear();
+        }
+        final Run r = new Run(tun);
+        run = r;
         ticker = Executors.newSingleThreadScheduledExecutor();
-        ticker.scheduleWithFixedDelay(this::tick, 2, 2, TimeUnit.SECONDS);
+        ticker.scheduleWithFixedDelay(() -> tick(r), 2, 2, TimeUnit.SECONDS);
         callback = new ConnectivityManager.NetworkCallback() {
             @Override
             public void onLinkPropertiesChanged(Network n, LinkProperties lp) {
@@ -195,20 +246,9 @@ public final class DnsVpnService extends VpnService {
         // (this app is not in its own VPN: its default network is the
         // phone's real one)
         cm.registerDefaultNetworkCallback(callback);
-        running = true;
-        loop = new Thread(this::run, "dns-observer");
+        Thread loop = new Thread(() -> read(r), "dns-observer");
         loop.start();
         return START_NOT_STICKY;
-    }
-
-    private boolean otherVpnActive() {
-        for (Network n : cm.getAllNetworks()) {
-            NetworkCapabilities c = cm.getNetworkCapabilities(n);
-            if (c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private void follow(Network n, LinkProperties lp) {
@@ -222,9 +262,9 @@ public final class DnsVpnService extends VpnService {
         setUnderlyingNetworks(new Network[] {n});
     }
 
-    private void tick() {
-        if (running && failOpen.network(upstream != null, SystemClock.elapsedRealtime())) {
-            stopObserving("no network to forward the queries to");
+    private void tick(Run r) {
+        if (r.running && networkGone.network(upstream != null, SystemClock.elapsedRealtime())) {
+            stopObserving(r, "no network to forward the queries to");
         }
     }
 
@@ -267,6 +307,11 @@ public final class DnsVpnService extends VpnService {
             }
 
             @Override
+            public List<InetAddress> tlsServers() {
+                return s.privateDnsName != null ? s.strictServers() : s.servers;
+            }
+
+            @Override
             public int tlsPort() {
                 return 853;
             }
@@ -306,17 +351,17 @@ public final class DnsVpnService extends VpnService {
         }
     }
 
-    private void run() {
+    private void read(Run r) {
         byte[] buf = new byte[32767];
         String why = "the observer stopped";
-        try (FileInputStream in = new FileInputStream(tun.getFileDescriptor())) {
-            while (running) {
+        try (FileInputStream in = new FileInputStream(r.tun.getFileDescriptor())) {
+            while (r.running) {
                 int n = in.read(buf);
                 if (n <= 0) {
                     continue;
                 }
                 try {
-                    handle(Arrays.copyOf(buf, n));
+                    handle(r, Arrays.copyOf(buf, n));
                 } catch (RuntimeException e) {
                     // one packet: never the loop
                 }
@@ -325,23 +370,26 @@ public final class DnsVpnService extends VpnService {
             why = "the VPN's connection ended";
         } finally {
             // whatever ended the loop: the phone gets its own DNS back
-            stopObserving(why);
+            stopObserving(r, why);
         }
     }
 
-    private void handle(byte[] p) {
+    private void handle(Run r, byte[] p) {
         IpUdp q = IpUdp.parse(p, p.length);
         if (q != null) {
             if (q.dstPort != 53) {
                 return;
             }
+            // (who asked, now, before the connection is gone: N-L-D8)
+            final int uid = owner(q);
+            final long since = SystemClock.elapsedRealtime();
             try {
-                queries.execute(() -> answer(q));
+                r.queries.execute(() -> answer(r, q, uid, since));
             } catch (RejectedExecutionException e) {
                 // (too many at once: this one fails now, not later)
                 byte[] f = DnsPacket.servfail(q.payload);
                 if (f != null) {
-                    write(q.reply(f));
+                    r.write(q.reply(f));
                 }
             }
             return;
@@ -349,46 +397,53 @@ public final class DnsVpnService extends VpnService {
         IpTcp t = IpTcp.parse(p, p.length);
         if (t != null) {
             // DNS over TCP or TLS to the virtual resolver: refused at once
-            byte[] r = t.reset();
-            if (r != null) {
-                write(r);
+            byte[] reset = t.reset();
+            if (reset != null) {
+                r.write(reset);
             }
         }
     }
 
-    private void answer(IpUdp q) {
+    private void answer(Run r, IpUdp q, int uid, long since) {
+        if (!r.running) {
+            return;
+        }
         DnsPacket query = DnsPacket.parse(q.payload);
         if (query == null || query.response) {
             return;
         }
         byte[] data = null;
         Snapshot s = upstream;
-        try {
-            if (s != null) {
+        // a query that waited in the queue past its time is not forwarded
+        // any more: the app gets its answer now (N-L-D4)
+        if (s != null && SystemClock.elapsedRealtime() - since < Relay.QUERY_MS) {
+            try {
                 data = Relay.forward(relayTo(s), q.payload);
+                if (data != null && data.length > q.maxPayload()) {
+                    data = DnsPacket.fit(data, q.maxPayload());
+                }
+            } catch (RuntimeException e) {
+                data = null;
             }
-        } catch (RuntimeException e) {
-            data = null;
         }
         long now = SystemClock.elapsedRealtime();
         if (data == null) {
             data = DnsPacket.servfail(q.payload);
-            if (failOpen.failed(now)) {
+            if (r.failOpen.failed(now)) {
                 if (data != null) {
-                    write(q.reply(data));
+                    r.write(q.reply(data));
                 }
-                stopObserving("the network's resolver does not answer");
+                stopObserving(r, "the network's resolver does not answer");
                 return;
             }
         } else {
-            failOpen.ok();
+            r.failOpen.ok();
         }
         if (data == null) {
             return;
         }
         DnsPacket a = DnsPacket.parse(data);
-        if (a != null) {
-            int uid = owner(q);
+        if (a != null && r.running) {
             synchronized (LOG) {
                 LOG.addLast(new Query(System.currentTimeMillis(), uid, query.qname, query.qtype, a.rcode, a.answers));
                 while (LOG.size() > RING) {
@@ -396,7 +451,7 @@ public final class DnsVpnService extends VpnService {
                 }
             }
         }
-        write(q.reply(data));
+        r.write(q.reply(data));
     }
 
     /** The app that asked (API 29+), else -1. */
@@ -408,20 +463,6 @@ public final class DnsVpnService extends VpnService {
                     new InetSocketAddress(InetAddress.getByAddress(q.dst), q.dstPort));
         } catch (Exception e) {
             return -1;
-        }
-    }
-
-    private void write(byte[] packet) {
-        FileOutputStream out = tunOut;
-        if (out == null) {
-            return;
-        }
-        synchronized (this) {
-            try {
-                out.write(packet);
-            } catch (IOException e) {
-                // (the TUN is closing)
-            }
         }
     }
 
@@ -441,22 +482,30 @@ public final class DnsVpnService extends VpnService {
                 .build();
     }
 
-    /** Ends everything: the VPN (and its DNS setting) goes first. */
-    private synchronized void stopObserving(String why) {
-        boolean was = running || tun != null;
-        running = false;
-        if (was && why != null) {
+    /**
+     * Ends the run {@code r} (null: there was none): the VPN - and its DNS
+     * setting - goes first. A worker of an earlier run never ends a later
+     * one (review 2, N-L-D3).
+     */
+    private synchronized void stopObserving(Run r, String why) {
+        if (r != null && r != run) {
+            return;
+        }
+        if (why != null && (r != null || run == null)) {
             lastStop = why;
         }
-        try {
-            if (tun != null) {
-                tun.close();
+        if (r != null) {
+            synchronized (r) {
+                r.running = false;
             }
-        } catch (IOException e) {
-            // (closed)
+            try {
+                r.tun.close();
+            } catch (IOException e) {
+                // (closed)
+            }
+            r.queries.shutdownNow();
+            run = null;
         }
-        tun = null;
-        tunOut = null;
         if (callback != null && cm != null) {
             try {
                 cm.unregisterNetworkCallback(callback);
@@ -464,10 +513,6 @@ public final class DnsVpnService extends VpnService {
                 // (not registered)
             }
             callback = null;
-        }
-        if (queries != null) {
-            queries.shutdownNow();
-            queries = null;
         }
         if (ticker != null) {
             ticker.shutdownNow();
@@ -484,13 +529,13 @@ public final class DnsVpnService extends VpnService {
     @Override
     public void onRevoke() {
         // (the user took the VPN away, or another VPN started)
-        stopObserving("the VPN was revoked");
+        stopObserving(run, "the VPN was revoked");
         super.onRevoke();
     }
 
     @Override
     public void onDestroy() {
-        stopObserving(null);
+        stopObserving(run, null);
         super.onDestroy();
     }
 }

@@ -60,6 +60,18 @@ companion's `check_manifest.py`) must hold this list exactly.
 
 ## Opt-in and visibility
 
+- **Asked before Android's consent (review 2):** `VpnService.prepare()` revokes another app's
+  VPN on its own, so `ConsentActivity` calls it only when no other app's VPN is active (a VPN
+  whose owner uid is not ours) and the app's notification can be shown (Android 13+:
+  `POST_NOTIFICATIONS`, asked when the switch is turned on). Otherwise the switch's screen
+  shows why, and the service refuses the same way.
+- "Stop" in the notification also turns the switch off: the computer can't start it again
+  without the phone's user.
+- Each run of the observer has its own TUN, workers and fail-open count; a worker of an earlier
+  run never ends a later one. A query has 4 s in all (every resolver and retry); one that waited
+  in the queue past that is answered SERVFAIL at once. Strict Private DNS goes to the named
+  server's own addresses. An answer larger than the app's UDP size is made to fit: authority and
+  additional records left out, TC cleared when every answer record fits.
 - Off until the phone's user switches it on in the app (`MainActivity`;
   the switch ignores taps while another window covers it) and gives
   Android's VPN consent (`VpnService.prepare`, shown by `ConsentActivity`,

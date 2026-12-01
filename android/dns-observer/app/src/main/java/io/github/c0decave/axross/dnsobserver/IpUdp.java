@@ -99,8 +99,20 @@ public final class IpUdp {
         return ~acc & 0xffff;
     }
 
-    /** The answer to this query: from its destination back to its source. */
+    /** The most a reply's DNS message may be (the IP and UDP lengths are 16 bits). */
+    public int maxPayload() {
+        return 65535 - 8 - (v6 ? 0 : 20);
+    }
+
+    /**
+     * The answer to this query: from its destination back to its source.
+     * A message above {@link #maxPayload()} is refused, never wrapped into a
+     * broken length (review 2, N-L-D7).
+     */
     public byte[] reply(byte[] data) {
+        if (data.length > maxPayload()) {
+            throw new IllegalArgumentException("a DNS message too long for one UDP packet");
+        }
         int ulen = 8 + data.length;
         int head = v6 ? 40 : 20;
         byte[] p = new byte[head + ulen];

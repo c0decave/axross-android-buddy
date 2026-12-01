@@ -1,5 +1,6 @@
 package io.github.c0decave.axross.dnsobserver;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
@@ -43,6 +44,12 @@ public final class MainActivity extends Activity {
                     .edit()
                     .putBoolean(DnsVpnService.ALLOWED, on)
                     .apply();
+            // the notification is part of the deal: asked for with the
+            // switch (Android 13+; review 2, N-M3)
+            if (on && android.os.Build.VERSION.SDK_INT >= 33
+                    && !Guard.notificationsAllowed(this)) {
+                requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS}, 1);
+            }
             if (!on) {
                 startService(new Intent(this, DnsVpnService.class)
                         .setAction(DnsVpnService.ACTION_STOP));
@@ -54,6 +61,12 @@ public final class MainActivity extends Activity {
         String why = DnsVpnService.lastStop;
         last.setText(why.isEmpty() ? "" : "Last stopped: " + why);
         box.addView(last);
+        if (!Guard.notificationsAllowed(this)) {
+            TextView note = new TextView(this);
+            note.setText("Notifications are off for this app: the observer does not run "
+                    + "without its notification (allow them, or turn the switch on again).");
+            box.addView(note);
+        }
         setContentView(box);
     }
 }

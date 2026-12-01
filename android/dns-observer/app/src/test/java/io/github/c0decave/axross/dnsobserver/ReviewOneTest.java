@@ -222,6 +222,9 @@ public class ReviewOneTest {
             public int tlsPort() {
                 return tlsPort;
             }
+            public List<InetAddress> tlsServers() {
+                return servers();
+            }
         };
     }
 
@@ -282,6 +285,9 @@ public class ReviewOneTest {
             }
             public int tlsPort() {
                 return 853;
+            }
+            public List<InetAddress> tlsServers() {
+                return Collections.emptyList();
             }
         }, QUERY));
     }

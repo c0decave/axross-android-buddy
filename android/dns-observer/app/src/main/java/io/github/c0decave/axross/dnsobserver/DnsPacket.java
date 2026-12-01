@@ -135,14 +135,82 @@ public final class DnsPacket {
         if (u16(query, 0) != u16(answer, 0) || (u16(answer, 2) & 0x8000) == 0) {
             return false;
         }
+        // the name: ASCII letters without case (0x20 echoes), every other
+        // byte - lengths, type, class - exactly (review 2, N-L-D6)
+        int nameEnd = qe - 4;
         for (int i = 12; i < qe; i++) {
             int a = query[i] & 0xff;
             int b = answer[i] & 0xff;
-            if (a != b && Character.toLowerCase(a) != Character.toLowerCase(b)) {
+            if (a == b) {
+                continue;
+            }
+            if (i >= nameEnd || asciiLower(a) != asciiLower(b)) {
                 return false;
             }
         }
         return true;
+    }
+
+    private static int asciiLower(int c) {
+        return c >= 'A' && c <= 'Z' ? c + 32 : c;
+    }
+
+    /** Where the resource record at {@code at} ends, or -1. */
+    private static int recordEnd(byte[] b, int at) {
+        int[] next = new int[1];
+        if (name(b, at, next) == null || next[0] + 10 > b.length) {
+            return -1;
+        }
+        int end = next[0] + 10 + u16(b, next[0] + 8);
+        return end <= b.length ? end : -1;
+    }
+
+    /**
+     * An answer made to fit {@code size} bytes (review 2, N-L-D2): the
+     * authority and additional records left out first - they are optional
+     * (RFC 2181 9) - and TC cleared when every answer record still fits; if
+     * the answer records themselves do not fit, as many as fit with TC set
+     * (the app may then ask over TCP). Null when it is not an answer.
+     */
+    public static byte[] fit(byte[] answer, int size) {
+        if (answer == null) {
+            return null;
+        }
+        if (answer.length <= size) {
+            return answer;
+        }
+        int qe = questionEnd(answer);
+        if (qe < 0 || qe > size) {
+            return null;
+        }
+        int an = u16(answer, 6);
+        int pos = qe;
+        int kept = 0;
+        int end = qe;
+        for (int i = 0; i < an; i++) {
+            int e = recordEnd(answer, pos);
+            if (e < 0) {
+                break;
+            }
+            if (e > size) {
+                break;
+            }
+            kept++;
+            end = e;
+            pos = e;
+        }
+        byte[] r = java.util.Arrays.copyOf(answer, end);
+        boolean whole = kept == an;
+        int flags = u16(answer, 2);
+        flags = whole ? flags & ~0x0200 : flags | 0x0200;
+        r[2] = (byte) (flags >> 8);
+        r[3] = (byte) flags;
+        r[6] = (byte) (kept >> 8);
+        r[7] = (byte) kept;
+        for (int i = 8; i < 12; i++) {
+            r[i] = 0;
+        }
+        return r;
     }
 
     /** The UDP size the asking app takes (its EDNS0 OPT record), else 512. */

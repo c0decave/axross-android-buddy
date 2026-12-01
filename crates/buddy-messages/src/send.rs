@@ -1,14 +1,35 @@
 //! Sending and finding out (PROTOCOL.md `sms.send`, `sms.status`).
+//!
+//! Every decision is taken under the send's lease on the copy read from
+//! disk right then ([`Outbox::get`]): another process may have sent,
+//! checked or forgotten it since this one last looked (review 1, H2). A
+//! send belongs to the companion send store it was made with: another
+//! phone's companion never sends it or decides about it (H3).
 
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use buddy_companion::{Error, Session};
 use serde_json::{Value, json};
 
-use crate::outbox::{Entry, Lease, Outbox, Phase, State, now_ms};
+use crate::outbox::{Entry, Lease, Outbox, Phase, State, Summary};
 
-/// A proving `not_found` must be seen twice, at least this far apart.
+/// A proving `not_found` must be seen twice, at least this far apart (on
+/// this process's monotonic clock, kept in memory only: a clock step can't
+/// shorten it, a restart starts it again).
 pub const NOT_FOUND_GAP_MS: u64 = 3000;
+
+/// How long one `sms.status` may take (the worker serves the GUI between
+/// checks; a slow phone is asked again next time).
+pub const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// First proving `not_found` of a send: (outbox folder, client_ref) → when.
+fn first_not_found() -> &'static Mutex<HashMap<(std::path::PathBuf, String), Instant>> {
+    static M: std::sync::OnceLock<Mutex<HashMap<(std::path::PathBuf, String), Instant>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendResult {
@@ -24,36 +45,145 @@ pub enum SendResult {
     Busy,
     /// It could not be written to disk: not sent.
     NotWritten(String),
+    /// Not sent now, nothing went this time (why): it is on its way or gone
+    /// already, it was forgotten, or it belongs to another phone.
+    Refused(String),
 }
 
-/// Sends an entry that is on disk already: the lease taken, the entry
-/// marked handed over (on disk) before a byte of the request goes, then
-/// the request. Only an explicit error answer, or nothing written, is "not
-/// sent"; anything else after the hand-over is "?".
+/// The session's send store, if it has one.
+fn session_store(session: &Session) -> Option<&str> {
+    session.hello.sends.as_ref().map(|s| s.store.as_str())
+}
+
+/// Whether `e` belongs to this session's phone (its companion's send
+/// store). An entry made without a store (a companion before revision 1)
+/// is taken as this phone's.
+pub fn same_phone(session: &Session, e: &Entry) -> bool {
+    e.store.is_empty() || session_store(session) == Some(e.store.as_str())
+}
+
+/// Whether `e` (from disk, under its lease) may be handed over now: new,
+/// queued and never handed, or proven not sent.
+fn may_go(disk: Option<&Entry>) -> Result<(), String> {
+    match disk {
+        None => Ok(()),
+        Some(d) if d.phase == Phase::Queued => Ok(()),
+        Some(d) if d.phase == Phase::Done && d.summary() == Summary::NotSent => Ok(()),
+        Some(d) => Err(format!(
+            "it is {} already: not sent again",
+            match d.summary() {
+                Summary::Sending | Summary::Queued => "on its way",
+                Summary::Uncertain => "possibly sent (?)",
+                Summary::NotSent => "being sent",
+                _ => "sent",
+            }
+        )),
+    }
+}
+
+/// Sends an entry (new, or proven not sent): the lease taken, the copy on
+/// disk read and checked, the entry marked handed over (on disk) before a
+/// byte of the request goes, then the request. Only an explicit error
+/// answer, or nothing written, is "not sent"; anything else after the
+/// hand-over is "?".
 pub fn send(session: &Session, outbox: &Outbox, e: &mut Entry) -> SendResult {
     let lease = match outbox.lease(&e.client_ref) {
         Ok(Some(l)) => l,
         Ok(None) => return SendResult::Busy,
         Err(err) => return SendResult::NotWritten(err.to_string()),
     };
+    match outbox.get(&e.client_ref) {
+        Ok(disk) => {
+            if let Err(why) = may_go(disk.as_ref()) {
+                if let Some(d) = disk {
+                    *e = d;
+                }
+                return SendResult::Refused(why);
+            }
+        }
+        Err(err) => return SendResult::Refused(format!("its file can't be read: {err}")),
+    }
     send_leased(session, outbox, e, lease)
 }
 
 /// Writes a new send (Queued) under its lease: done at Send, before the
-/// compose box is cleared; the lease is kept until [`send_leased`].
+/// compose box is cleared; the lease is kept until [`send_leased`]. A send
+/// with this client_ref on disk already that is not proven "not sent" is
+/// refused (the same yes twice, or another process sent it meanwhile).
 pub fn queue(outbox: &Outbox, e: &Entry) -> std::io::Result<Lease> {
     let lease = outbox
         .lease(&e.client_ref)?
         .ok_or_else(|| std::io::Error::other("the send is busy elsewhere"))?;
+    let disk = outbox.get(&e.client_ref)?;
+    if let Some(d) = &disk
+        && d.store != e.store
+    {
+        return Err(std::io::Error::other(
+            "this send belongs to another phone: not sent",
+        ));
+    }
+    may_go(disk.as_ref()).map_err(std::io::Error::other)?;
     outbox.put(e)?;
     Ok(lease)
 }
 
-/// As [`send`], with the lease already held.
+/// Sends a send again that was proven not sent, by its client_ref: under
+/// its lease, on the copy on disk, only from the phone it was made for.
+pub fn send_again(
+    session: &Session,
+    outbox: &Outbox,
+    client_ref: &str,
+) -> (SendResult, Option<Entry>) {
+    let lease = match outbox.lease(client_ref) {
+        Ok(Some(l)) => l,
+        Ok(None) => return (SendResult::Busy, None),
+        Err(err) => return (SendResult::NotWritten(err.to_string()), None),
+    };
+    let mut e = match outbox.get(client_ref) {
+        Ok(Some(e)) => e,
+        Ok(None) => return (SendResult::Refused("it was forgotten".into()), None),
+        Err(err) => {
+            return (
+                SendResult::Refused(format!("its file can't be read: {err}")),
+                None,
+            );
+        }
+    };
+    if !(e.phase == Phase::Done && e.summary() == Summary::NotSent) {
+        let why = may_go(Some(&e))
+            .err()
+            .unwrap_or_else(|| "it is not proven not sent".into());
+        return (SendResult::Refused(why), Some(e));
+    }
+    if !same_phone(session, &e) {
+        return (
+            SendResult::Refused("it was made on another phone (or before the companion was reset): not sent from this one".into()),
+            Some(e),
+        );
+    }
+    e.phase = Phase::Queued;
+    e.set_all(State::Queued);
+    e.note.clear();
+    if let Err(err) = outbox.put(&e) {
+        return (SendResult::NotWritten(err.to_string()), None);
+    }
+    let r = send_leased(session, outbox, &mut e, lease);
+    (r, Some(e))
+}
+
+/// As [`send`], with the lease already held (from [`queue`]).
 pub fn send_leased(session: &Session, outbox: &Outbox, e: &mut Entry, lease: Lease) -> SendResult {
+    if !same_phone(session, e) {
+        // (never handed over: proof)
+        e.phase = Phase::Done;
+        e.set_all(State::NotSent);
+        e.note = "made for another phone: not sent from this one".into();
+        let _ = outbox.put(e);
+        drop(lease);
+        return SendResult::NotSent(e.note.clone());
+    }
     e.phase = Phase::Handed;
     e.set_all(State::Sending);
-    e.not_found_at = None;
     if let Some(s) = &session.hello.sends {
         e.store = s.store.clone();
         e.floor = s.next_id;
@@ -111,6 +241,16 @@ pub fn send_leased(session: &Session, outbox: &Outbox, e: &mut Entry, lease: Lea
     out
 }
 
+/// Marks a queued send (never handed over) not sent: the program stops or
+/// the user cancelled between queueing and the hand-over.
+pub fn cancel_queued(outbox: &Outbox, e: &mut Entry, lease: Lease, why: &str) {
+    e.phase = Phase::Done;
+    e.set_all(State::NotSent);
+    e.note = why.into();
+    let _ = outbox.put(e);
+    drop(lease);
+}
+
 fn state_of(s: &str) -> State {
     match s {
         "sending" => State::Accepted,
@@ -121,19 +261,38 @@ fn state_of(s: &str) -> State {
     }
 }
 
-/// Finds out how an open send ended (`sms.status` by `client_ref`). True
-/// when the entry changed (and was written). Does nothing while another
-/// process holds the send's lease.
-pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -> bool {
-    if e.is_final() {
-        return false;
+/// A recipient's state from a later report: never back from a final state
+/// to an open one, never away from delivered.
+fn advance(x: &mut State, new: State) {
+    if *x == State::Delivered || (x.is_final() && !new.is_final()) {
+        return;
     }
+    *x = new;
+}
+
+/// Finds out how an open send ended (`sms.status` by `client_ref`). The
+/// decision is taken on the copy on disk, under the send's lease; `e` is
+/// replaced by it. True when `e` changed (and what changed was written).
+/// Does nothing while another process holds the send's lease, nor for a
+/// send of another phone.
+pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -> bool {
     let Ok(Some(_lease)) = outbox.lease(&e.client_ref) else {
         return false;
     };
+    let mine = e.clone();
+    match outbox.get(&e.client_ref) {
+        Ok(Some(d)) => *e = d,
+        // forgotten, or unreadable now: nothing to decide
+        _ => return false,
+    }
+    if e.is_final() || !same_phone(session, e) {
+        return *e != mine;
+    }
     let before = e.clone();
+    let key = (outbox.dir.clone(), e.client_ref.clone());
     if e.phase == Phase::Queued {
-        // never handed over (that is written before a byte goes): proof
+        // never handed over (that is written before a byte goes, under the
+        // lease this process holds now): proof
         e.set_all(State::NotSent);
         e.phase = Phase::Done;
         e.note = "the program stopped before sending it".into();
@@ -141,20 +300,18 @@ pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -
         match session.call(
             "sms.status",
             json!({"client_ref": e.client_ref}),
-            Duration::from_secs(15),
+            STATUS_TIMEOUT,
         ) {
             Ok(v) if v.get("pending").and_then(Value::as_bool) == Some(true) => {}
             Ok(v) => {
+                first_not_found().lock().unwrap().remove(&key);
                 e.send_id = v.get("send_id").and_then(Value::as_u64).or(e.send_id);
-                e.not_found_at = None;
                 if let Some(rs) = v.get("recipients").and_then(Value::as_array) {
                     for r in rs {
                         let i = r.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX) as usize;
                         let st = state_of(r.get("state").and_then(Value::as_str).unwrap_or(""));
-                        if let Some(x) = e.states.get_mut(i)
-                            && *x != State::Delivered
-                        {
-                            *x = st;
+                        if let Some(x) = e.states.get_mut(i) {
+                            advance(x, st);
                         }
                     }
                 }
@@ -168,10 +325,14 @@ pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -
                     && e.floor > 0
                     && dropped.is_some_and(|d| d < e.floor);
                 if proves {
-                    let now = now_ms();
-                    match e.not_found_at {
-                        None => e.not_found_at = Some(now),
-                        Some(t) if now.saturating_sub(t) >= gap_ms => {
+                    let mut seen = first_not_found().lock().unwrap();
+                    match seen.get(&key) {
+                        None => {
+                            seen.insert(key, Instant::now());
+                            e.note = "the phone does not know it (asked again shortly)".into();
+                        }
+                        Some(t) if t.elapsed() >= Duration::from_millis(gap_ms) => {
+                            seen.remove(&key);
                             e.set_all(State::NotSent);
                             e.phase = Phase::Done;
                             e.note = "never accepted by the phone".into();
@@ -179,8 +340,14 @@ pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -
                         Some(_) => {}
                     }
                 } else {
-                    // another store, or dropped since: it may have gone
-                    e.set_all(State::Unknown);
+                    first_not_found().lock().unwrap().remove(&key);
+                    // another store, or dropped since: it may have gone -
+                    // recipients already reported stay as they are
+                    for x in &mut e.states {
+                        if !x.is_final() {
+                            *x = State::Unknown;
+                        }
+                    }
                     e.note = "the phone no longer knows this send: it may have been sent".into();
                 }
             }
@@ -192,9 +359,43 @@ pub fn resolve(session: &Session, outbox: &Outbox, e: &mut Entry, gap_ms: u64) -
     }
     if *e != before {
         let _ = outbox.put(e);
-        true
-    } else {
-        false
+    }
+    *e != mine
+}
+
+/// What came of an event written to the outbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// The send changed (as written).
+    Changed(Entry),
+    /// Not a send of this outbox, or nothing changed.
+    Nothing,
+    /// Another process holds the send's lease: keep the event, try again.
+    Busy,
+}
+
+/// An `sms.*` event for the send `client_ref`, written under its lease on
+/// the copy on disk.
+pub fn apply_event_stored(outbox: &Outbox, client_ref: &str, name: &str, data: &Value) -> Stored {
+    if !crate::outbox::valid_ref(client_ref) {
+        return Stored::Nothing;
+    }
+    let lease = match outbox.lease(client_ref) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Stored::Busy,
+        Err(_) => return Stored::Nothing,
+    };
+    let Ok(Some(mut e)) = outbox.get(client_ref) else {
+        return Stored::Nothing;
+    };
+    if !apply_event(&mut e, name, data) {
+        return Stored::Nothing;
+    }
+    let r = outbox.put(&e);
+    drop(lease);
+    match r {
+        Ok(()) => Stored::Changed(e),
+        Err(_) => Stored::Nothing,
     }
 }
 

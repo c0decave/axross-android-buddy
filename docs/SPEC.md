@@ -348,6 +348,16 @@ These are taken over from axross with its fixes built in from the start:
   - Every send path (new, reply, send again) goes through **one confirmation chokepoint**. There
     is no "send again" for MMS. Cancel is checked before the write, and closing the window
     cancels queued sends.
+  - **Decided on disk (review 1, H2/H3/M9/M10):** every decision (check, send again, an event's
+    write) is taken under the send's lease on the copy read from disk right then, never on one
+    held in memory; a send with that `client_ref` on disk that is not proven "not sent" is
+    never handed over again. The `client_ref` is made when the question opens, so the same yes
+    twice is one send; Send stays off while one is being written. A send belongs to the
+    companion send store it was made with: another phone never sends or checks it. One process
+    serves an outbox (`owner.lock`); another window gets a view only. The outbox folder is keyed
+    by the serial and `android_id`; sending is off for placeholder serials and while another
+    device has the same serial. The not-found gap is measured on the monotonic clock in memory
+    only. Done sends older than 30 days, old tombstones and orphaned lease files are tidied.
 - One reconnect supervisor per phone. "Connected" is shown only while a reader runs.
 - A privacy mode (global, persisted) masks numbers, names and text in every view, notification,
   tooltip and accessible name.

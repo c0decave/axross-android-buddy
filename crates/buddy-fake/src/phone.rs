@@ -83,6 +83,8 @@ pub struct Phone {
     pub abstract_sockets: BTreeSet<String>,
     /// Whether `su` gives root.
     pub su: bool,
+    /// `settings get secure android_id` (each phone made has its own).
+    pub android_id: String,
     /// Install sessions: id -> the APKs written.
     pub sessions: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
     /// The axross companion, installed (revision 3).
@@ -125,6 +127,18 @@ impl Phone {
         ] {
             props.insert(k.to_owned(), v.to_owned());
         }
+        // `settings get secure android_id`: one of its own per phone made
+        // (twins with one serial still differ here, as real phones do)
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let android_id = format!(
+            "{:016x}",
+            t.rotate_left(17) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        );
         let files = crate::tree(&[
             (b"/sdcard/Download/hello.txt", b"hello from the phone\n"),
             (
@@ -134,6 +148,7 @@ impl Phone {
             (b"/data/local/tmp/.keep", b""),
         ]);
         Phone {
+            android_id,
             product: "fake_product".into(),
             model: model.into(),
             device: "fake".into(),

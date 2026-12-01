@@ -125,14 +125,18 @@ fn a_refusal_is_proof_but_a_lost_answer_is_not() {
     let s2 = connect(f.addr, "M2", id);
     assert!(resolve(&s2, &ob, &mut e, 0));
     assert_eq!(e.summary(), Summary::Sent);
-    // sending it again (same ref) is a duplicate, not a second SMS
-    assert!(matches!(
-        send(&s2, &ob, &mut e),
-        SendResult::Sent {
-            duplicate: true,
-            ..
-        }
-    ));
+    // sending it again (same ref) is refused before anything goes: it is
+    // sent (on disk) - never a second SMS, even once the phone has dropped
+    // its record (review 1, H2)
+    assert!(matches!(send(&s2, &ob, &mut e), SendResult::Refused(_)));
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .drop_all_sends();
+    assert!(matches!(send(&s2, &ob, &mut e), SendResult::Refused(_)));
     assert_eq!(transmitted(&f, id, &e.client_ref), 1);
 }
 
@@ -159,6 +163,7 @@ fn not_sent_only_with_the_clock_free_proof_seen_twice() {
     let mut e = entry(&s);
     e.phase = Phase::Handed;
     e.set_all(State::Unknown);
+    ob.put(&e).unwrap();
     f.phone(id)
         .lock()
         .unwrap()

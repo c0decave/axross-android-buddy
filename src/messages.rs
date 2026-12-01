@@ -3,6 +3,14 @@
 //! companion, follows its events (sms.* by client_ref; new messages), sends
 //! through the outbox rules (buddy-messages) and asks the phone about open
 //! sends every two seconds. The GUI sends commands and gets snapshots.
+//!
+//! The outbox is the phone's: its folder is keyed by the serial and the
+//! phone's android_id (twins with one serial never share it; buddy review
+//! 1, H3), and only one process serves it at a time (`owner.lock`; another
+//! window gets a view only). What this worker holds in memory is only for
+//! showing: every decision is taken on the copy on disk under the send's
+//! lease (H2), and the view is read from disk again on each check. No
+//! sending while the serial is a placeholder or another device has it.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -13,8 +21,8 @@ use buddy_companion::{Session, Token};
 use buddy_device::Device;
 use buddy_messages::send::NOT_FOUND_GAP_MS;
 use buddy_messages::{
-    Contact, Entry, Lease, Message, Outbox, Phase, State, Thread, apply_event, queue, resolve,
-    send_leased,
+    Claim, Contact, Entry, Message, Outbox, Stored, Thread, apply_event_stored, cancel_queued,
+    queue, resolve, send_again, send_leased,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde_json::{Value, json};
@@ -26,8 +34,11 @@ pub enum MsgCmd {
     Threads,
     Messages(u64),
     Contacts,
-    /// A new send (asked already: the GUI's one confirmation).
+    /// A new send (asked already: the GUI's one confirmation). Its
+    /// client_ref was made when the question opened: the same yes sent
+    /// twice is one send.
     Send {
+        client_ref: String,
         recipients: Vec<String>,
         text: String,
     },
@@ -52,9 +63,14 @@ pub enum MsgEvent {
     },
     /// The send is on disk: the compose box may be cleared.
     Queued {
+        client_ref: String,
         recipients: Vec<String>,
         text: String,
     },
+    /// A Send command is finished with (whatever came of it).
+    SendEnded(String),
+    /// Where this phone's outbox is (its folder: serial and android_id).
+    OutboxAt(PathBuf),
     Done(String, Result<String, String>),
 }
 
@@ -64,6 +80,8 @@ pub struct MsgHandle {
 }
 
 impl MsgHandle {
+    /// False when the worker can't take it now (its queue is full, or it
+    /// ended): the caller says so, never drops it silently.
     pub fn send(&self, c: MsgCmd) -> bool {
         self.cmds.try_send(c).is_ok()
     }
@@ -99,8 +117,9 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandl
             cmds: rx,
             session: None,
             outbox: None,
+            claim: None,
+            no_send: None,
             entries: Vec::new(),
-            leases: Vec::new(),
             early: Vec::new(),
             open_thread: None,
             last_check: Instant::now(),
@@ -120,10 +139,12 @@ struct Worker {
     cmds: Receiver<MsgCmd>,
     session: Option<Session>,
     outbox: Option<Outbox>,
+    /// Held while this worker serves the outbox (None: a view only).
+    claim: Option<Claim>,
+    /// Why sending is off for this phone (placeholder or shared serial).
+    no_send: Option<String>,
+    /// As on disk when last read (for showing only).
     entries: Vec<Entry>,
-    /// Leases of sends queued here and not handed over yet.
-    #[allow(dead_code)]
-    leases: Vec<(String, Lease)>,
     /// sms.* events for refs not known yet (kept a minute).
     early: Vec<(Instant, String, Value)>,
     open_thread: Option<u64>,
@@ -149,19 +170,98 @@ impl Worker {
         });
     }
 
-    fn run(&mut self) {
-        match Outbox::open(&outbox_root(), &format!("phone:{}", self.key.serial)) {
-            Ok(ob) => {
-                let (entries, corrupt) = ob.load().unwrap_or_default();
-                self.entries = entries;
-                self.outbox = Some(ob);
+    /// The outbox key: the serial and the phone's android_id (hashed into
+    /// the folder's name by [`Outbox::open`]; never on disk as such).
+    fn outbox_key(&self) -> Result<String, String> {
+        let id = self
+            .dev
+            .text(
+                &buddy_device::Cmd::new("settings")
+                    .lit("get")
+                    .lit("secure")
+                    .lit("android_id"),
+            )
+            .map_err(|e| format!("the phone's identity can't be read: {e}"))?;
+        let id = id.trim();
+        if id.is_empty() || id == "null" || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("the phone's identity (android_id) can't be read".into());
+        }
+        Ok(format!("phone:{}:android_id:{id}", self.key.serial))
+    }
+
+    /// Why this phone must not send now, if it must not: a placeholder
+    /// serial, or another device with the same one (a send could be
+    /// mixed up with the other phone's).
+    fn send_blocked(&self) -> Option<String> {
+        if let Some(why) = &self.no_send {
+            return Some(why.clone());
+        }
+        let list = self
+            .dev
+            .adb
+            .devices(&buddy_adb::Ctl::timeout(Duration::from_secs(5)))
+            .ok()?;
+        let n = list.iter().filter(|e| e.serial == self.key.serial).count();
+        (n > 1).then(|| {
+            "another device has the same serial: sending is off while both are attached".into()
+        })
+    }
+
+    fn open_outbox(&mut self) {
+        if buddy_adb::devices::placeholder_serial(&self.key.serial) {
+            self.no_send = Some(
+                "this phone reports a placeholder serial: sending is off (it can't be told apart)"
+                    .into(),
+            );
+        }
+        let ob = match self
+            .outbox_key()
+            .and_then(|k| Outbox::open(&outbox_root(), &k).map_err(|e| e.to_string()))
+        {
+            Ok(ob) => ob,
+            Err(e) => {
+                self.emit(MsgEvent::State {
+                    connected: false,
+                    detail: format!("the outbox cannot be opened: {e}; nothing can be sent"),
+                });
+                return;
+            }
+        };
+        self.emit(MsgEvent::OutboxAt(ob.dir.clone()));
+        self.claim = ob.claim().ok().flatten();
+        if let Some(c) = &self.claim {
+            let _ = ob.tidy(c);
+        }
+        self.outbox = Some(ob);
+        self.reload();
+    }
+
+    /// The view, read from disk again.
+    fn reload(&mut self) {
+        if let Some(ob) = &self.outbox
+            && let Ok((entries, corrupt)) = ob.load()
+        {
+            let changed = entries != self.entries || !corrupt.is_empty();
+            self.entries = entries;
+            if changed {
                 self.snapshot(corrupt);
             }
-            Err(e) => self.emit(MsgEvent::State {
-                connected: false,
-                detail: format!("the outbox cannot be opened: {e}"),
-            }),
         }
+    }
+
+    /// Why this worker must not change the outbox, if it must not.
+    fn view_only(&self) -> Option<&'static str> {
+        if self.outbox.is_none() {
+            Some("the outbox is not open: nothing can be sent")
+        } else if self.claim.is_none() {
+            Some("another window of this program serves this phone's messages: sending is off here")
+        } else {
+            None
+        }
+    }
+
+    fn run(&mut self) {
+        self.open_outbox();
         let mut backoff = Duration::from_millis(500);
         while !self.cancel.is_cancelled() {
             match self.connect() {
@@ -175,7 +275,11 @@ impl Worker {
                     self.session = Some(s);
                     self.emit(MsgEvent::State {
                         connected: true,
-                        detail: String::new(),
+                        detail: self
+                            .view_only()
+                            .map(str::to_owned)
+                            .or_else(|| self.no_send.clone())
+                            .unwrap_or_default(),
                     });
                     self.load_threads();
                     self.serve();
@@ -226,7 +330,14 @@ impl Worker {
         if let Ok(c) = self.cmds.recv_timeout(Duration::from_millis(100)) {
             match c {
                 MsgCmd::Forget(r) => self.forget(&r),
-                MsgCmd::Send { .. } | MsgCmd::SendAgain(_) => self.emit(MsgEvent::Done(
+                MsgCmd::Send { client_ref, .. } => {
+                    self.emit(MsgEvent::Done(
+                        "Send".into(),
+                        Err("not connected to the companion: nothing was sent".into()),
+                    ));
+                    self.emit(MsgEvent::SendEnded(client_ref));
+                }
+                MsgCmd::SendAgain(_) => self.emit(MsgEvent::Done(
                     "Send".into(),
                     Err("not connected to the companion: nothing was sent".into()),
                 )),
@@ -315,18 +426,39 @@ impl Worker {
                 }
                 Err(e) => self.emit(MsgEvent::Done("Contacts".into(), Err(e))),
             },
-            MsgCmd::Send { recipients, text } => self.send_new(recipients, text),
-            MsgCmd::SendAgain(r) => self.send_again(&r),
-            MsgCmd::Check(r) => {
-                if let Some(i) = self.entries.iter().position(|e| e.client_ref == r) {
-                    self.resolve_at(i, NOT_FOUND_GAP_MS);
-                }
+            MsgCmd::Send {
+                client_ref,
+                recipients,
+                text,
+            } => {
+                self.send_new(&client_ref, recipients, text);
+                self.emit(MsgEvent::SendEnded(client_ref));
             }
+            MsgCmd::SendAgain(r) => self.send_again(&r),
+            MsgCmd::Check(r) => self.resolve_ref(&r, NOT_FOUND_GAP_MS),
             MsgCmd::Forget(r) => self.forget(&r),
         }
     }
 
-    fn send_new(&mut self, recipients: Vec<String>, text: String) {
+    /// Refuses a send for the reason, if there is one.
+    fn refuse_send(&self, what: &str) -> bool {
+        let why = self
+            .view_only()
+            .map(str::to_owned)
+            .or_else(|| self.send_blocked());
+        match why {
+            Some(w) => {
+                self.emit(MsgEvent::Done(what.into(), Err(format!("not sent: {w}"))));
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn send_new(&mut self, client_ref: &str, recipients: Vec<String>, text: String) {
+        if self.refuse_send("Send") {
+            return;
+        }
         let (Some(ob), Some(s)) = (&self.outbox, &self.session) else {
             return;
         };
@@ -336,57 +468,58 @@ impl Worker {
             .as_ref()
             .map(|x| (x.store.clone(), x.next_id))
             .unwrap_or_default();
-        let mut e = Entry::new(recipients.clone(), text.clone(), -1, store, floor);
-        // on disk (and leased) before the compose box is cleared
+        if !buddy_messages::outbox::valid_ref(client_ref) {
+            return;
+        }
+        let mut e = Entry::with_ref(
+            client_ref.to_owned(),
+            recipients.clone(),
+            text.clone(),
+            -1,
+            store,
+            floor,
+        );
+        // on disk (and leased) before the compose box is cleared; the same
+        // client_ref twice (the same yes again) is refused here
         let lease = match queue(ob, &e) {
             Ok(l) => l,
             Err(err) => {
                 self.emit(MsgEvent::Done(
                     "Send".into(),
-                    Err(format!("not written to disk, nothing was sent: {err}")),
+                    Err(format!("not sent now: {err}")),
                 ));
                 return;
             }
         };
-        self.entries.push(e.clone());
-        self.snapshot(Vec::new());
-        self.emit(MsgEvent::Queued { recipients, text });
+        self.emit(MsgEvent::Queued {
+            client_ref: client_ref.to_owned(),
+            recipients,
+            text,
+        });
+        if self.cancel.is_cancelled() {
+            // (the tab closes between the question and the hand-over)
+            cancel_queued(ob, &mut e, lease, "stopped before sending it");
+            self.reload();
+            return;
+        }
         let r = send_leased(s, ob, &mut e, lease);
-        self.store(e);
+        self.reload();
         self.report(r);
         // events that came before the answer
         self.events();
     }
 
     fn send_again(&mut self, r: &str) {
-        let Some(i) = self.entries.iter().position(|e| e.client_ref == r) else {
-            return;
-        };
-        if self.entries[i].summary() != buddy_messages::Summary::NotSent {
-            // (only a send proven not sent is sent again; "?" never)
-            self.emit(MsgEvent::Done(
-                "Send again".into(),
-                Err("it may have been sent: it is not sent again".into()),
-            ));
+        if self.refuse_send("Send again") {
             return;
         }
         let (Some(ob), Some(s)) = (&self.outbox, &self.session) else {
             return;
         };
-        let mut e = self.entries[i].clone();
-        e.phase = Phase::Queued;
-        e.set_all(State::Queued);
-        e.note.clear();
-        let lease = match queue(ob, &e) {
-            Ok(l) => l,
-            Err(err) => {
-                self.emit(MsgEvent::Done("Send again".into(), Err(err.to_string())));
-                return;
-            }
-        };
-        let r = send_leased(s, ob, &mut e, lease);
-        self.store(e);
-        self.report(r);
+        // (decided on the copy on disk, under the send's lease)
+        let (res, _) = send_again(s, ob, r);
+        self.reload();
+        self.report(res);
     }
 
     fn report(&self, r: buddy_messages::SendResult) {
@@ -400,20 +533,9 @@ impl Worker {
             R::NotWritten(why) => Err(format!("not sent (not written to disk): {why}")),
             R::Uncertain(why) => Err(format!("? may have been sent - the phone is asked ({why})")),
             R::Busy => Err("another window sends it".into()),
+            R::Refused(why) => Err(format!("not sent now: {why}")),
         };
         self.emit(MsgEvent::Done("Send".into(), text));
-    }
-
-    fn store(&mut self, e: Entry) {
-        match self
-            .entries
-            .iter_mut()
-            .find(|x| x.client_ref == e.client_ref)
-        {
-            Some(x) => *x = e,
-            None => self.entries.push(e),
-        }
-        self.snapshot(Vec::new());
     }
 
     fn forget(&mut self, r: &str) {
@@ -421,25 +543,49 @@ impl Worker {
             let _ = ob.forget(r);
         }
         self.entries.retain(|e| e.client_ref != r);
-        self.leases.retain(|(x, _)| x != r);
         self.snapshot(Vec::new());
     }
 
-    fn resolve_at(&mut self, i: usize, gap: u64) {
+    fn resolve_ref(&mut self, r: &str, gap: u64) {
+        if self.view_only().is_some() {
+            return;
+        }
         let (Some(ob), Some(s)) = (&self.outbox, &self.session) else {
             return;
         };
-        let mut e = self.entries[i].clone();
-        if resolve(s, ob, &mut e, gap) {
-            self.entries[i] = e;
+        let Some(mut e) = self.entries.iter().find(|e| e.client_ref == r).cloned() else {
+            return;
+        };
+        if resolve(s, ob, &mut e, gap)
+            && let Some(x) = self.entries.iter_mut().find(|x| x.client_ref == r)
+        {
+            *x = e;
             self.snapshot(Vec::new());
         }
     }
 
+    /// Reads the outbox again and asks the phone about every open send of
+    /// this phone; commands that came meanwhile are served between them.
     fn check_open(&mut self, gap: u64) {
-        for i in 0..self.entries.len() {
-            if !self.entries[i].is_final() {
-                self.resolve_at(i, gap);
+        self.reload();
+        let open: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_final())
+            .filter(|e| {
+                self.session
+                    .as_ref()
+                    .is_some_and(|s| buddy_messages::same_phone(s, e))
+            })
+            .map(|e| e.client_ref.clone())
+            .collect();
+        for r in open {
+            if self.cancel.is_cancelled() {
+                return;
+            }
+            self.resolve_ref(&r, gap);
+            while let Ok(c) = self.cmds.try_recv() {
+                self.cmd(c);
             }
         }
     }
@@ -462,19 +608,36 @@ impl Worker {
             }
         }
         let early = std::mem::take(&mut self.early);
+        let writable = self.view_only().is_none();
         for (t, name, data) in early {
-            let mut used = false;
-            for e in &mut self.entries {
-                if apply_event(e, &name, &data) {
-                    used = true;
+            let Some(r) = data
+                .get("client_ref")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            // written under the send's lease, on the copy on disk
+            let res = match (&self.outbox, writable) {
+                (Some(ob), true) => apply_event_stored(ob, &r, &name, &data),
+                _ => Stored::Nothing,
+            };
+            let young = t.elapsed() < Duration::from_secs(60);
+            match res {
+                Stored::Changed(e) => {
                     changed = true;
-                    if let Some(ob) = &self.outbox {
-                        let _ = ob.put(e);
+                    match self.entries.iter_mut().find(|x| x.client_ref == r) {
+                        Some(x) => *x = e,
+                        None => self.entries.push(e),
                     }
                 }
-            }
-            if !used && t.elapsed() < Duration::from_secs(60) {
-                self.early.push((t, name, data));
+                // busy elsewhere: kept a minute
+                Stored::Busy if young => self.early.push((t, name, data)),
+                // not known yet (another window queued it): kept a minute
+                Stored::Nothing if young && !self.entries.iter().any(|x| x.client_ref == r) => {
+                    self.early.push((t, name, data))
+                }
+                _ => {}
             }
         }
         if changed {

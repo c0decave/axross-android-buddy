@@ -342,3 +342,57 @@ fn consent_denied_is_an_event() {
     assert_eq!(ev["state"], "denied");
     assert_eq!(ev["reason"], "user");
 }
+
+/// Review 1, M11: events wait within a byte budget, and one larger than
+/// MAX_EVENT_JSON is dropped (counted), never held.
+#[test]
+fn events_are_bounded_in_bytes() {
+    use buddy_companion::session::{EVENT_BYTES, MAX_EVENT_JSON};
+    let f = FakeServer::start();
+    let c = FakeCompanion::new();
+    let hub = c.hub.clone();
+    let (_d, _id, _i, _t, s) = connected(&f, c);
+    let frame = |n: usize| {
+        buddy_fake::companion::json_frame(&serde_json::json!({
+            "event": "messages.changed", "data": {"pad": "x".repeat(n)}}))
+    };
+    // one too large: dropped
+    for tx in hub.lock().unwrap().iter() {
+        tx.send(frame(MAX_EVENT_JSON + 10)).unwrap();
+    }
+    let t = Instant::now();
+    while s.dropped().0 < 1 {
+        assert!(t.elapsed() < Duration::from_secs(10), "not dropped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.events().is_empty());
+    // 600 KiB events, never read: the budget holds, the rest is dropped
+    let n = 40;
+    for _ in 0..n {
+        for tx in hub.lock().unwrap().iter() {
+            tx.send(frame(600 * 1024)).unwrap();
+        }
+    }
+    let t = Instant::now();
+    while s.events().len() as u64 + s.dropped().0 < n + 1 {
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", s.dropped());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        s.queued_event_bytes() <= EVENT_BYTES,
+        "{}",
+        s.queued_event_bytes()
+    );
+    let kept = s.events().len();
+    assert!(kept > 0 && kept < n as usize, "{kept}");
+    // read: their share is given back, new ones fit again
+    let got: Vec<_> = s.events().try_iter().collect();
+    assert_eq!(got.len(), kept);
+    drop(got);
+    assert_eq!(s.queued_event_bytes(), 0);
+    for tx in hub.lock().unwrap().iter() {
+        tx.send(frame(600 * 1024)).unwrap();
+    }
+    let ev = s.events().recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(ev.name, "messages.changed");
+}

@@ -825,12 +825,34 @@ fn messages_send_through_one_question_and_never_twice() {
     }
     g.frame();
     assert_eq!(transmitted(&f), 0, "nothing goes before the yes");
+    let first = g.app.sessions[&key].messages.confirm.clone().unwrap();
     g.app.sessions.get_mut(&key).unwrap().messages.confirm_yes();
+    // a second question while the first is pending is not opened, and the
+    // same yes again (a second window, a racing click) is one send (M9)
+    {
+        let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+        assert!(m.pending.is_some());
+        m.ask_send(vec!["+15555215554".into()], "Hi Ada".into(), None);
+        assert!(m.confirm.is_none(), "asked again while pending");
+        m.pending = None;
+        m.confirm = Some(first.clone());
+        m.confirm_yes();
+    }
     g.until(Duration::from_secs(10), "sent", |a| {
         let m = &a.sessions[&key].messages;
-        m.text.is_empty() && m.outbox.iter().any(|e| e.summary() == Summary::Sent)
+        m.text.is_empty()
+            && m.pending.is_none()
+            && m.outbox.iter().any(|e| e.summary() == Summary::Sent)
+    });
+    g.until(Duration::from_secs(10), "the second yes answered", |a| {
+        a.sessions[&key]
+            .messages
+            .notice
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("not sent again") || t.contains("on its way"))
     });
     assert_eq!(transmitted(&f), 1);
+    assert_eq!(g.app.sessions[&key].messages.outbox.len(), 1);
     // the answer lost: "?", then the phone is asked again: sent, once
     f.phone(id)
         .lock()
@@ -922,6 +944,88 @@ fn messages_send_through_one_question_and_never_twice() {
             == 3
     });
     assert_eq!(transmitted(&f), 3);
+}
+
+/// Review 1, H3: twins with one (placeholder) serial get an outbox each
+/// (keyed by serial and android_id), and neither sends.
+#[test]
+fn twins_keep_their_outboxes_apart_and_do_not_send() {
+    state_dir_for_tests();
+    let f = FakeServer::start();
+    let serial = "0123456789ABCDEF";
+    let a = f.add_phone(
+        serial,
+        Phone::default().with_companion(FakeCompanion::new()),
+    );
+    let b = f.add_phone(
+        serial,
+        Phone::default().with_companion(FakeCompanion::new()),
+    );
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "both listed", |a| {
+        a.sessions.len() == 2
+    });
+    let keys: Vec<_> = g.app.sessions.keys().cloned().collect();
+    for k in &keys {
+        g.app.selected = Some(k.clone());
+        g.until(Duration::from_secs(10), "opened", |a| {
+            a.sessions[k].device.is_some()
+        });
+    }
+    for k in &keys {
+        let s = g.app.sessions.get_mut(k).unwrap();
+        s.tab = Tab::Messages;
+        s.messages.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.messages.start(&g.app.jobs, k, &dev);
+    }
+    g.until(Duration::from_secs(10), "both connected", |a| {
+        keys.iter().all(|k| {
+            let m = &a.sessions[k].messages;
+            m.connected && m.outbox_dir.is_some()
+        })
+    });
+    let dirs: Vec<_> = keys
+        .iter()
+        .map(|k| g.app.sessions[k].messages.outbox_dir.clone().unwrap())
+        .collect();
+    assert_ne!(dirs[0], dirs[1], "one outbox for two phones");
+    assert!(
+        g.app.sessions[&keys[0]]
+            .messages
+            .detail
+            .contains("placeholder"),
+        "{}",
+        g.app.sessions[&keys[0]].messages.detail
+    );
+    {
+        let m = &mut g.app.sessions.get_mut(&keys[0]).unwrap().messages;
+        m.ask_send(
+            vec!["+15555215554".into()],
+            "to the wrong phone?".into(),
+            None,
+        );
+        m.confirm_yes();
+    }
+    g.until(Duration::from_secs(10), "refused", |a| {
+        a.sessions[&keys[0]]
+            .messages
+            .notice
+            .as_ref()
+            .is_some_and(|(t, err)| *err && t.contains("placeholder serial"))
+    });
+    for id in [a, b] {
+        let n = f
+            .phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .transmitted
+            .len();
+        assert_eq!(n, 0);
+    }
 }
 
 // --- P5: the network tab ---

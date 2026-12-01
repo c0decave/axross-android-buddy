@@ -27,6 +27,8 @@ pub struct Confirm {
     pub text: String,
     /// Some(client_ref): again (a send proven not sent).
     pub again: Option<String>,
+    /// A new send's client_ref, made when the question opened.
+    pub client_ref: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +49,11 @@ pub struct MessagesPane {
     pub to: String,
     pub text: String,
     pub confirm: Option<Confirm>,
+    /// A new send said yes to and not finished with yet (its client_ref):
+    /// Send stays off meanwhile (review 1, M9).
+    pub pending: Option<String>,
+    /// The phone's outbox folder (from the worker).
+    pub outbox_dir: Option<std::path::PathBuf>,
     forget: Option<Forget>,
     pub privacy: bool,
     pub allow_unpinned: bool,
@@ -69,6 +76,8 @@ impl Default for MessagesPane {
             to: String::new(),
             text: String::new(),
             confirm: None,
+            pending: None,
+            outbox_dir: None,
             forget: None,
             privacy: false,
             allow_unpinned: std::env::var_os("BUDDY_COMPANION_UNPINNED").is_some(),
@@ -92,12 +101,19 @@ impl MessagesPane {
     pub fn stop(&mut self) {
         self.handle = None;
         self.connected = false;
+        self.pending = None;
     }
 
-    fn cmd(&self, c: MsgCmd) {
-        if let Some(h) = &self.handle {
-            h.send(c);
+    /// To the worker; false (and said) when it can't take it now.
+    fn cmd(&mut self, c: MsgCmd) -> bool {
+        let ok = self.handle.as_ref().is_some_and(|h| h.send(c));
+        if !ok {
+            self.notice = Some((
+                "The messages worker is busy or stopped: nothing was done, try again".into(),
+                true,
+            ));
         }
+        ok
     }
 
     pub fn event(&mut self, ev: MsgEvent) {
@@ -119,10 +135,23 @@ impl MessagesPane {
                     self.corrupt = corrupt;
                 }
             }
-            MsgEvent::Queued { recipients, text } => {
+            MsgEvent::Queued {
+                client_ref,
+                recipients,
+                text,
+            } => {
                 // the send is on disk: now the compose box may go
-                if text == self.text && recipients == parse_recipients(&self.to) {
+                if self.pending.as_deref() == Some(client_ref.as_str())
+                    && text == self.text
+                    && recipients == parse_recipients(&self.to)
+                {
                     self.text.clear();
+                }
+            }
+            MsgEvent::OutboxAt(d) => self.outbox_dir = Some(d),
+            MsgEvent::SendEnded(client_ref) => {
+                if self.pending.as_deref() == Some(client_ref.as_str()) {
+                    self.pending = None;
                 }
             }
             MsgEvent::Done(what, r) => {
@@ -140,22 +169,43 @@ impl MessagesPane {
             self.notice = Some(("Who to, and what?".into(), true));
             return;
         }
+        if again.is_none() && self.pending.is_some() {
+            self.notice = Some((
+                "The last send is still being written: wait for it".into(),
+                true,
+            ));
+            return;
+        }
         self.confirm = Some(Confirm {
             recipients,
             text,
             again,
+            client_ref: buddy_companion::auth::client_ref(),
         });
     }
 
-    /// The question answered yes.
+    /// The question answered yes. A new send stays pending (Send off)
+    /// until the worker is done with it; a second yes meanwhile does
+    /// nothing, and the worker refuses the same client_ref twice anyway.
     pub fn confirm_yes(&mut self) {
         let Some(c) = self.confirm.take() else { return };
         match c.again {
-            Some(r) => self.cmd(MsgCmd::SendAgain(r)),
-            None => self.cmd(MsgCmd::Send {
-                recipients: c.recipients,
-                text: c.text,
-            }),
+            Some(r) => {
+                self.cmd(MsgCmd::SendAgain(r));
+            }
+            None => {
+                if self.pending.is_some() {
+                    return;
+                }
+                let r = c.client_ref.clone();
+                if self.cmd(MsgCmd::Send {
+                    client_ref: c.client_ref,
+                    recipients: c.recipients,
+                    text: c.text,
+                }) {
+                    self.pending = Some(r);
+                }
+            }
         }
     }
 
@@ -369,8 +419,12 @@ impl MessagesPane {
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 90.0),
             );
+            let pending = self.pending.is_some();
             if ui
-                .add_enabled(self.connected, egui::Button::new("Send…"))
+                .add_enabled(
+                    self.connected && !pending,
+                    egui::Button::new(if pending { "Sending…" } else { "Send…" }),
+                )
                 .clicked()
             {
                 self.ask_send(parse_recipients(&self.to), self.text.clone(), None);
@@ -493,4 +547,30 @@ pub fn parse_recipients(s: &str) -> Vec<String> {
         .filter(|x| !x.is_empty())
         .take(10)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Review 1, L15: a command the worker can't take now is said, not
+    /// dropped, and a send that did not reach it is not left pending.
+    #[test]
+    fn a_full_worker_queue_is_said_not_dropped() {
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let mut m = MessagesPane {
+            handle: Some(MsgHandle {
+                cmds: tx,
+                cancel: buddy_adb::Cancel::new(),
+            }),
+            connected: true,
+            ..MessagesPane::default()
+        };
+        assert!(m.handle.as_ref().unwrap().send(MsgCmd::Threads));
+        m.ask_send(vec!["+1".into()], "x".into(), None);
+        m.confirm_yes();
+        assert!(m.pending.is_none());
+        let n = m.notice.clone().unwrap();
+        assert!(n.1 && n.0.contains("nothing was done"), "{n:?}");
+    }
 }

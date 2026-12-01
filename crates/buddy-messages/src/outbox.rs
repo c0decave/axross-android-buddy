@@ -1,9 +1,14 @@
 //! The outbox on disk: one file per send (`<ref>.json`, 0600, in a 0700
 //! folder per phone), written whole to a part file, fsync'd, renamed, the
-//! folder fsync'd. A torn or unreadable file is moved to `.corrupt` and
-//! reported, never read as empty. `<ref>.ended` (a tombstone) keeps a send
-//! that was forgotten from coming back from another process's older write.
-//! `<ref>.lease` is locked while a process sends or checks that send.
+//! folder fsync'd. A torn file (not JSON, or not this send) is moved to
+//! `.corrupt` and reported, never read as empty; a file that merely could
+//! not be read now stays where it is and is reported. `<ref>.ended` (a
+//! tombstone) keeps a send that was forgotten from coming back from another
+//! process's older write. `<ref>.lease` is locked while a process sends or
+//! checks that send, and every decision is taken on the copy read from disk
+//! under that lease ([`Outbox::get`]), never on one held in memory.
+//! `owner.lock` is held by the one process that serves the phone; any other
+//! gets a view only ([`Outbox::claim`]).
 
 use std::fs;
 use std::io::{self, Write};
@@ -77,9 +82,6 @@ pub struct Entry {
     pub send_id: Option<u64>,
     /// The last reason, for the user (an error code, "answer lost", ...).
     pub note: String,
-    /// When a proving `not_found` was first seen (ms; the second must come
-    /// at least the gap later).
-    pub not_found_at: Option<u64>,
 }
 
 pub fn now_ms() -> u64 {
@@ -97,9 +99,29 @@ impl Entry {
         store: String,
         floor: u64,
     ) -> Entry {
+        Entry::with_ref(
+            buddy_companion::auth::client_ref(),
+            recipients,
+            text,
+            sub_id,
+            store,
+            floor,
+        )
+    }
+
+    /// As [`Entry::new`], with a client_ref made earlier (at the question:
+    /// the same yes twice is the same send).
+    pub fn with_ref(
+        client_ref: String,
+        recipients: Vec<String>,
+        text: String,
+        sub_id: i64,
+        store: String,
+        floor: u64,
+    ) -> Entry {
         let n = recipients.len();
         Entry {
-            client_ref: buddy_companion::auth::client_ref(),
+            client_ref,
             recipients,
             text,
             sub_id,
@@ -110,7 +132,6 @@ impl Entry {
             floor,
             send_id: None,
             note: String::new(),
-            not_found_at: None,
         }
     }
 
@@ -172,6 +193,16 @@ pub struct Lease {
     _file: fs::File,
 }
 
+/// The lock that makes this process the one that serves a phone's outbox.
+pub struct Claim {
+    _file: fs::File,
+}
+
+/// Done sends are kept this long, then forgotten.
+pub const KEEP_DONE: Duration = Duration::from_secs(30 * 86_400);
+/// Tombstones are kept this long (an older write comes within a session).
+pub const KEEP_ENDED: Duration = Duration::from_secs(7 * 86_400);
+
 fn private_dir(dir: &Path) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     #[cfg(unix)]
@@ -191,6 +222,37 @@ fn private_open(path: &Path) -> io::Result<fs::File> {
         o.mode(0o600);
     }
     o.open(path)
+}
+
+enum Locked {
+    Got(fs::File),
+    /// Another process holds it.
+    Held,
+    /// The file was removed (a tidy-up) after it was opened: open again.
+    Stale,
+}
+
+/// Takes `f`'s lock, and checks that `f` is still the file at `p`: a lease
+/// file removed by a tidy-up and made again would otherwise be two locks
+/// on two files.
+fn lock_at(p: &Path, f: fs::File) -> io::Result<Locked> {
+    match f.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(Locked::Held),
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let held = f.metadata()?;
+        match fs::metadata(p) {
+            Ok(now) if now.ino() == held.ino() && now.dev() == held.dev() => {}
+            _ => return Ok(Locked::Stale),
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+    Ok(Locked::Got(f))
 }
 
 impl Outbox {
@@ -243,23 +305,64 @@ impl Outbox {
         r
     }
 
+    fn open_lock(&self, p: &Path) -> io::Result<Option<fs::File>> {
+        for _ in 0..3 {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(p)?;
+            match lock_at(p, f)? {
+                Locked::Got(f) => return Ok(Some(f)),
+                Locked::Held => return Ok(None),
+                Locked::Stale => continue,
+            }
+        }
+        Ok(None)
+    }
+
     /// This process's lease on a send; None when another one holds it.
     pub fn lease(&self, r: &str) -> io::Result<Option<Lease>> {
         let p = self.path(r, "lease")?;
-        let f = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&p)?;
-        match f.try_lock() {
-            Ok(()) => Ok(Some(Lease { _file: f })),
-            Err(fs::TryLockError::WouldBlock) => Ok(None),
-            Err(fs::TryLockError::Error(e)) => Err(e),
+        Ok(self.open_lock(&p)?.map(|f| Lease { _file: f }))
+    }
+
+    /// The right to serve this outbox (send, check, write events): one
+    /// process at a time; None when another holds it.
+    pub fn claim(&self) -> io::Result<Option<Claim>> {
+        Ok(self
+            .open_lock(&self.dir.join("owner.lock"))?
+            .map(|f| Claim { _file: f }))
+    }
+
+    /// One send as it is on disk now: None when there is none, or it was
+    /// forgotten. Not JSON (torn): moved to `.corrupt`, an error. Could not
+    /// be read: an error, the file stays.
+    pub fn get(&self, r: &str) -> io::Result<Option<Entry>> {
+        if self.path(r, "ended")?.exists() {
+            return Ok(None);
+        }
+        let p = self.path(r, "json")?;
+        let b = match fs::read(&p) {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        match serde_json::from_slice::<Entry>(&b) {
+            Ok(e) if e.client_ref == r => Ok(Some(e)),
+            _ => {
+                let _ = fs::rename(&p, self.dir.join(format!("{r}.json.corrupt")));
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the send's file is torn (moved to .corrupt)",
+                ))
+            }
         }
     }
 
-    /// Every send kept, and the names of files that could not be read
-    /// (moved to `.corrupt`). Part files older than a minute are removed.
+    /// Every send kept, and the names of files that could not be read:
+    /// torn ones (moved to `.corrupt`) and, marked so, ones unreadable for
+    /// now (left in place). Part files older than a minute are removed.
     pub fn load(&self) -> io::Result<(Vec<Entry>, Vec<String>)> {
         let mut out = Vec::new();
         let mut corrupt = Vec::new();
@@ -283,22 +386,62 @@ impl Outbox {
             let Some(r) = name.strip_suffix(".json") else {
                 continue;
             };
-            if self.dir.join(format!("{r}.ended")).exists() {
+            if !valid_ref(r) {
                 continue;
             }
-            match fs::read(&p)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<Entry>(&b).ok())
-            {
-                Some(entry) if entry.client_ref == r => out.push(entry),
-                _ => {
-                    let _ = fs::rename(&p, self.dir.join(format!("{name}.corrupt")));
-                    corrupt.push(name);
-                }
+            match self.get(r) {
+                Ok(Some(entry)) => out.push(entry),
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => corrupt.push(name),
+                Err(e) => corrupt.push(format!("{name} (could not be read now: {e})")),
             }
         }
         out.sort_by_key(|e| e.created_ms);
         Ok((out, corrupt))
+    }
+
+    /// Tidies up (the outbox's owner only): Done sends older than
+    /// [`KEEP_DONE`] are forgotten, tombstones older than [`KEEP_ENDED`]
+    /// and lease files of sends that are gone are removed (each under its
+    /// own lock). Returns how many sends were forgotten.
+    pub fn tidy(&self, _claim: &Claim) -> io::Result<usize> {
+        let now = now_ms();
+        let mut forgotten = 0;
+        let (entries, _) = self.load()?;
+        for e in &entries {
+            let age = now.saturating_sub(e.created_ms);
+            if e.phase == Phase::Done && age > KEEP_DONE.as_millis() as u64 {
+                // (under its lease: never while another process checks it)
+                if let Ok(Some(_l)) = self.lease(&e.client_ref) {
+                    self.forget(&e.client_ref)?;
+                    forgotten += 1;
+                }
+            }
+        }
+        for d in fs::read_dir(&self.dir)? {
+            let p = d?.path();
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(r) = name.strip_suffix(".ended") {
+                let old = fs::metadata(&p)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|d| d > KEEP_ENDED);
+                if old && valid_ref(r) && !self.dir.join(format!("{r}.json")).exists() {
+                    let _ = fs::remove_file(&p);
+                }
+            } else if let Some(r) = name.strip_suffix(".lease")
+                && valid_ref(r)
+                && !self.dir.join(format!("{r}.json")).exists()
+                && let Ok(Some(_l)) = self.lease(r)
+            {
+                let _ = fs::remove_file(&p);
+            }
+        }
+        Ok(forgotten)
     }
 
     /// Forgets a send: a tombstone, then the file goes.

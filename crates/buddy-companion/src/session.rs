@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,11 @@ pub const SOCKET: &str = "axross-companion";
 pub const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Events kept for a slow consumer; more are dropped (and counted).
 pub const EVENT_QUEUE: usize = 1024;
+/// The largest event taken (its JSON frame); larger ones are dropped and
+/// counted (review 1, M11: 1024 events of 16 MiB each were 16 GiB).
+pub const MAX_EVENT_JSON: usize = 1024 * 1024;
+/// The most bytes of events (their JSON frames) waiting at once.
+pub const EVENT_BYTES: usize = 8 * 1024 * 1024;
 /// MEDIA frames kept; a new one pushes the oldest out.
 pub const MEDIA_QUEUE: usize = 4;
 
@@ -84,6 +89,45 @@ impl Error {
 pub struct Event {
     pub name: String,
     pub data: Value,
+    held: Held,
+}
+
+impl Event {
+    pub fn new(name: String, data: Value) -> Event {
+        Event {
+            name,
+            data,
+            held: Held::default(),
+        }
+    }
+}
+
+/// An event's share of [`EVENT_BYTES`], given back when it is dropped (a
+/// clone holds none).
+#[derive(Debug, Default)]
+struct Held {
+    size: usize,
+    pool: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(p) = &self.pool {
+            p.fetch_sub(self.size, Ordering::SeqCst);
+        }
+    }
+}
+
+impl Clone for Held {
+    fn clone(&self) -> Held {
+        Held::default()
+    }
+}
+
+impl PartialEq for Held {
+    fn eq(&self, _: &Held) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -213,6 +257,7 @@ pub struct Session {
     reason: Arc<Mutex<Option<String>>>,
     dropped_events: Arc<AtomicU64>,
     dropped_media: Arc<AtomicU64>,
+    event_bytes: Arc<AtomicUsize>,
     cancel: Cancel,
     pub hello: Hello,
 }
@@ -323,14 +368,16 @@ impl Session {
         let reason = Arc::new(Mutex::new(None));
         let dropped_events = Arc::new(AtomicU64::new(0));
         let dropped_media = Arc::new(AtomicU64::new(0));
+        let event_bytes = Arc::new(AtomicUsize::new(0));
         {
-            let (pending, closed, reason, de, dm, media_rx) = (
+            let (pending, closed, reason, de, dm, media_rx, eb) = (
                 pending.clone(),
                 closed.clone(),
                 reason.clone(),
                 dropped_events.clone(),
                 dropped_media.clone(),
                 media_rx.clone(),
+                event_bytes.clone(),
             );
             std::thread::Builder::new()
                 .name("buddy-companion-reader".into())
@@ -343,6 +390,7 @@ impl Session {
                         &media_rx,
                         &de,
                         &dm,
+                        &eb,
                         &reason,
                     );
                     closed.store(true, Ordering::SeqCst);
@@ -367,6 +415,7 @@ impl Session {
             reason,
             dropped_events,
             dropped_media,
+            event_bytes,
             cancel,
             hello,
         })
@@ -423,7 +472,13 @@ impl Session {
             .unwrap_or_else(|| "closed".into())
     }
 
-    /// Frames and events let go because their consumer was behind.
+    /// Bytes of events (their JSON frames) waiting now.
+    pub fn queued_event_bytes(&self) -> usize {
+        self.event_bytes.load(Ordering::SeqCst)
+    }
+
+    /// Frames and events let go because their consumer was behind (or an
+    /// event was larger than [`MAX_EVENT_JSON`]).
     pub fn dropped(&self) -> (u64, u64) {
         (
             self.dropped_events.load(Ordering::Relaxed),
@@ -454,6 +509,20 @@ impl Drop for Session {
     }
 }
 
+/// Takes `size` of the event budget, if it is there.
+fn take_share(pool: &AtomicUsize, size: usize) -> bool {
+    let mut q = pool.load(Ordering::SeqCst);
+    loop {
+        if q + size > EVENT_BYTES {
+            return false;
+        }
+        match pool.compare_exchange(q, q + size, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(now) => q = now,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn read_loop(
     conn: &mut Conn,
@@ -463,6 +532,7 @@ fn read_loop(
     media_rx: &Receiver<MediaFrame>,
     dropped_events: &AtomicU64,
     dropped_media: &AtomicU64,
+    event_bytes: &Arc<AtomicUsize>,
     reason: &Mutex<Option<String>>,
 ) -> Option<String> {
     loop {
@@ -497,10 +567,22 @@ fn read_loop(
                             .unwrap_or_else(|| "closing".into());
                         *reason.lock().unwrap() = Some(why);
                     }
+                    // within the byte budget, or dropped (and counted)
+                    let size = b.len();
+                    let room = size <= MAX_EVENT_JSON && take_share(event_bytes, size);
+                    if !room {
+                        dropped_events.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let ev = Event {
                         name: buddy_adb::text::clean_line(name, 64),
                         data,
+                        held: Held {
+                            size,
+                            pool: Some(event_bytes.clone()),
+                        },
                     };
+                    // (a full queue drops the event, and its share with it)
                     if events.try_send(ev).is_err() {
                         dropped_events.fetch_add(1, Ordering::Relaxed);
                     }

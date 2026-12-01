@@ -234,5 +234,33 @@ fn gate_a_identity_replug_and_the_close_guard() {
     });
     assert!(cancelled, "the close was cancelled");
     until(&ctx, &mut app, "the flash done", |a| !a.busy());
+    until(&ctx, &mut app, "the journals listed", |a| {
+        a.journals.iter().filter(|j| j.outcome == Some(0)).count() >= 2
+    });
+    assert!(
+        app.journals.iter().all(|j| j.title.starts_with("FB1: ")),
+        "{:?}",
+        app.journals
+    );
+
+    // a change that never said how it ended (the program was killed): said
+    // at the next start
+    let jdir = axross_android_buddy::fb::journal_dir();
+    std::fs::write(
+        jdir.join("change-9999999999999-deadbeef.log"),
+        "BUDDY-JOURNAL deadbeefdeadbeef FB1 -s FB1 flash boot_a /x.img\nSending OKAY\n",
+    )
+    .unwrap();
+    let ctx2 = egui::Context::default();
+    let mut app2 = App::new(
+        &ctx2,
+        Adb::new(Server::new(f.addr).unwrap()),
+        std::env::temp_dir(),
+    );
+    until(&ctx2, &mut app2, "the journals at the start", |a| {
+        !a.journals.is_empty()
+    });
+    assert_eq!(app2.journals[0].outcome, None, "{:?}", app2.journals[0]);
+    assert_eq!(app2.journals[0].title, "FB1: flash boot_a /x.img");
     let _ = std::fs::remove_dir_all(&e.dir);
 }

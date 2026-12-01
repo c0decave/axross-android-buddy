@@ -31,9 +31,42 @@ impl FbKey {
     }
 }
 
+/// One earlier change, from its journal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalInfo {
+    pub path: PathBuf,
+    /// The status its end mark says; None: it never said.
+    pub outcome: Option<i32>,
+    /// `<serial>: <what>` (the token left out).
+    pub title: String,
+}
+
+/// The newest journals, read (on a worker).
+pub fn journals(dir: &Path) -> Vec<JournalInfo> {
+    buddy_fastboot::run::journal::recent(dir, 20)
+        .into_iter()
+        .map(|(path, outcome)| {
+            let first = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| t.lines().next().map(str::to_owned))
+                .unwrap_or_default();
+            // BUDDY-JOURNAL <token> <serial> -s <serial> <args...>
+            let mut w = first.split(' ').skip(2);
+            let serial = w.next().unwrap_or("?").to_owned();
+            let rest: Vec<&str> = w.skip(2).collect();
+            JournalInfo {
+                path,
+                outcome,
+                title: buddy_fastboot::clean(&format!("{serial}: {}", rest.join(" ")), 200),
+            }
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub enum FbEvent {
     Found(Option<Fastboot>),
+    Journals(Vec<JournalInfo>),
     Devices(Vec<FbDevice>),
     Vars {
         key: FbKey,
@@ -67,9 +100,11 @@ pub fn journal_dir() -> PathBuf {
 }
 
 /// Finds fastboot, then follows its device list until `cancel`.
-pub fn start(jobs: &Jobs, cancel: Cancel) {
+pub fn start(jobs: &Jobs, cancel: Cancel, setting: Option<PathBuf>) {
     jobs.spawn("fastboot-hub", move |jobs| {
-        let fb = Fastboot::find(None);
+        // (how earlier changes ended: said at the start)
+        send(jobs, FbEvent::Journals(journals(&journal_dir())));
+        let fb = Fastboot::find(setting.as_deref());
         send(jobs, FbEvent::Found(fb.clone()));
         let Some(fb) = fb else { return };
         let mut last: Option<Vec<FbDevice>> = None;
@@ -155,10 +190,6 @@ pub fn change(
                 journal,
             },
         );
+        send(jobs, FbEvent::Journals(journals(&journal_dir())));
     });
-}
-
-/// The last journals, for the pane (newest first).
-pub fn recent_journals(dir: &Path) -> Vec<(PathBuf, Option<i32>)> {
-    buddy_fastboot::run::journal::recent(dir, 10)
 }

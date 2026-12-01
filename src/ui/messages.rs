@@ -266,16 +266,13 @@ impl MessagesPane {
                                 self.cmd(MsgCmd::Check(e.client_ref.clone()));
                             }
                         }
-                        Summary::NotSent | Summary::Failed => {
-                            if e.summary() == Summary::NotSent
-                                && ui.small_button("Send again…").clicked()
-                            {
-                                self.ask_send(
-                                    e.recipients.clone(),
-                                    e.text.clone(),
-                                    Some(e.client_ref.clone()),
-                                );
-                            }
+                        // (only a send proven not sent is offered again)
+                        Summary::NotSent if ui.small_button("Send again…").clicked() => {
+                            self.ask_send(
+                                e.recipients.clone(),
+                                e.text.clone(),
+                                Some(e.client_ref.clone()),
+                            );
                         }
                         _ => {}
                     }

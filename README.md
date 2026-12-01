@@ -6,9 +6,9 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: P3.** The ADB layer, the device list, the screen and remote
-> control, the file manager, apps, fastboot, Logcat, the shell and device
-> info work.
+> **Status: P6.** The ADB layer, the device list, the screen and remote
+> control, messages and contacts, the file manager, the network view,
+> certificates, apps, fastboot, Logcat, the shell and device info work.
 > Messages, network and certificates follow in later phases
 > ([SPEC](docs/SPEC.md#7-phase-plan)). Nothing is released yet.
 
@@ -33,6 +33,18 @@ written fresh, and goes further.
     Android's consent for the screen. Taps and typing fall back to
     `adb shell input` when a switch is off.
   - Without the companion, the screen is mirrored slowly with `screencap`.
+- **Messages and contacts**, through the companion:
+  - Conversations, contacts (a number starts a message) and a privacy
+    mode that hides numbers and texts.
+  - Every send asks first, in one question for every path.
+  - A send is written to disk before it goes, and kept until the phone
+    says how it went. A send whose answer was lost shows **?** and keeps
+    its text until the phone is asked again; it is never sent twice, as
+    every send has its own name (`client_ref`).
+  - "Not sent" only with proof: an error answer, nothing written, or the
+    phone's send store showing it was never accepted (with no clock
+    involved). Only then is "Send again" offered, and it asks.
+  - A process killed mid-send and two windows on one phone are tested.
 - **Files.** Two panes, this computer and the phone:
   - copy both ways with the buttons, F5, or by dragging rows between the
     panes; files dropped from the desktop go to the phone's folder;
@@ -71,6 +83,20 @@ written fresh, and goes further.
   - Keeps 200,000 lines.
   - Filters by level, tag, text, or a regular expression in linear time, so
     no pattern can freeze the window.
+- **Network.** The phone's sockets (`/proc/net` over ADB) with the app
+  each belongs to, the active network, VPN and Private DNS. Addresses are
+  shown as they are: no names are looked up from this computer. The DNS
+  observer (which shows the queries themselves) is a separate app,
+  designed in [`android/dns-observer/SPEC.md`](android/dns-observer/SPEC.md)
+  and not built yet.
+- **Certificates.**
+  - The phone's system CA store, and with root the user store, with
+    subject, issuer, validity, key and SHA-256.
+  - Adding a user CA: copied to the phone's Download folder, Settings
+    opened, and the user installs it there (Android 11+ allows it only
+    there). Removing one: Trusted credentials opened.
+  - With root, a CA into the system store until the next restart, behind
+    the typed serial, strong warnings and the identity check.
 - **Fastboot.** Phones in bootloader mode appear in the list, through the
   platform's `fastboot`, which is taken from an absolute path only (never
   the current folder).
@@ -94,6 +120,11 @@ written fresh, and goes further.
   - A screenshot, which can be saved.
   - Restart into the system, the bootloader, recovery, fastbootd or
     sideload, asked first.
+
+Settings (the trust switch, privacy mode, previews, the conflict rule,
+the PC folder, the window's size) are kept between runs, in the user's
+config folder. Earlier fastboot changes are listed at start-up, and one
+that never said how it ended is flagged.
 
 ## The rule: the window never hangs
 
@@ -130,6 +161,8 @@ The workspace:
 | `crates/buddy-adb` | The adb server's host protocol: devices, transports by id, shell v2, exec, sync, `localabstract:` streams. Deadlines and cancel on every call. |
 | `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
 | `crates/buddy-companion` | The companion's protocol 2 (revision 3) client: the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen and input. |
+| `crates/buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. |
+| `crates/buddy-cert` | A minimal, fuzzed DER/X.509 reader for display, PEM, Android's CA file names; the phone's CA stores. |
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
 | `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |
 | `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |

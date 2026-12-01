@@ -767,9 +767,12 @@ fn state_dir_for_tests() {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
             .join(format!("buddy-gui-state-{}", std::process::id()));
-        // SAFETY: once, before this test's workers read it (no other test
-        // of this binary reads it)
-        unsafe { std::env::set_var("BUDDY_STATE_DIR", d) };
+        // SAFETY: once, before this test's workers read them (no other
+        // test of this binary reads them)
+        unsafe {
+            std::env::set_var("BUDDY_STATE_DIR", d.join("state"));
+            std::env::set_var("BUDDY_CONFIG_DIR", d.join("config"));
+        }
     });
 }
 
@@ -1050,4 +1053,60 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
             .any(|c| c.starts_with("su -c sh /data/local/tmp/buddy-ca-"))
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// --- settings kept between runs ---
+
+#[test]
+fn settings_go_to_new_phones_and_are_saved() {
+    state_dir_for_tests();
+    let f = FakeServer::start();
+    f.add_phone("SET1", Phone::default());
+    let ctx = egui::Context::default();
+    let st = axross_android_buddy::settings::Settings {
+        privacy: true,
+        conflict: "newer".into(),
+        preview: false,
+        ..Default::default()
+    };
+    let mut app = App::with_settings(
+        &ctx,
+        Adb::new(Server::new(f.addr).unwrap()),
+        std::env::temp_dir(),
+        st,
+    );
+    let t = Instant::now();
+    let frame = |app: &mut App| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    while app.selected.is_none() {
+        assert!(t.elapsed() < Duration::from_secs(10));
+        frame(&mut app);
+    }
+    let key = app.selected.clone().unwrap();
+    let s = &app.sessions[&key];
+    assert!(s.messages.privacy);
+    assert!(!s.files.preview_on);
+    assert_eq!(s.files.conflict, buddy_device::files::Conflict::Newer);
+    // a change is saved a second later
+    app.sessions.get_mut(&key).unwrap().messages.privacy = false;
+    let path = axross_android_buddy::settings::path();
+    let t = Instant::now();
+    loop {
+        frame(&mut app);
+        if let Ok(b) = std::fs::read(&path) {
+            let saved: axross_android_buddy::settings::Settings =
+                serde_json::from_slice(&b).unwrap();
+            if !saved.privacy && saved.conflict == "newer" {
+                break;
+            }
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "not saved");
+    }
+    assert_eq!(axross_android_buddy::settings::load().conflict, "newer");
 }

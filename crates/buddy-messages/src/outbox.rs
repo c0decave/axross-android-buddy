@@ -120,19 +120,19 @@ impl Entry {
         };
         if all(&|s| s == State::NotSent) {
             Summary::NotSent
-        } else if self.states.iter().any(|&s| s == State::Unknown) {
+        } else if self.states.contains(&State::Unknown) {
             Summary::Uncertain
-        } else if self.states.iter().any(|&s| s == State::Sending) {
+        } else if self.states.contains(&State::Sending) {
             if self.phase == Phase::Handed {
                 Summary::Sending
             } else {
                 Summary::Queued
             }
-        } else if self.states.iter().any(|&s| s == State::Queued) {
+        } else if self.states.contains(&State::Queued) {
             Summary::Queued
-        } else if self.states.iter().any(|&s| s == State::Accepted) {
+        } else if self.states.contains(&State::Accepted) {
             Summary::Sending
-        } else if self.states.iter().any(|&s| s == State::Failed) {
+        } else if self.states.contains(&State::Failed) {
             Summary::Failed
         } else if all(&|s| s == State::Delivered) {
             Summary::Delivered

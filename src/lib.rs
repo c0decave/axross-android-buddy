@@ -9,6 +9,7 @@ pub mod link;
 pub mod logfilter;
 pub mod messages;
 pub mod ops;
+pub mod settings;
 pub mod ui;
 
 pub use ui::{App, Window};

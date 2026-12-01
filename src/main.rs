@@ -19,11 +19,12 @@ fn main() -> eframe::Result<()> {
         }
     };
     let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+    let settings = axross_android_buddy::settings::load();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("axross-android-buddy")
             .with_app_id("axross-android-buddy")
-            .with_inner_size([1200.0, 780.0])
+            .with_inner_size(settings.window.unwrap_or([1200.0, 780.0]))
             .with_min_inner_size([720.0, 480.0])
             .with_drag_and_drop(true),
         ..Default::default()
@@ -33,7 +34,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             Ok(Box::new(Window {
-                app: App::new(&cc.egui_ctx, Adb::new(server), home),
+                app: App::with_settings(&cc.egui_ctx, Adb::new(server), home, settings),
             }))
         }),
     )

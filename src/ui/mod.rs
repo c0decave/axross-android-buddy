@@ -194,15 +194,36 @@ pub struct App {
     /// The window's close waits while a change is written.
     pub quit_ask: bool,
     allow_quit: bool,
+    /// Kept between runs (crate::settings).
+    pub settings: crate::settings::Settings,
+    saved: crate::settings::Settings,
+    save_due: Option<Instant>,
+    /// Earlier fastboot changes (their journals), newest first.
+    pub journals: Vec<crate::fb::JournalInfo>,
 }
 
 impl App {
     /// The app; the Hub starts following the adb server's devices.
     pub fn new(ctx: &egui::Context, adb: Adb, home: PathBuf) -> App {
+        Self::with_settings(ctx, adb, home, crate::settings::Settings::default())
+    }
+
+    /// The app with settings read before the window opened.
+    pub fn with_settings(
+        ctx: &egui::Context,
+        adb: Adb,
+        home: PathBuf,
+        settings: crate::settings::Settings,
+    ) -> App {
+        let home = settings
+            .pc_folder
+            .clone()
+            .filter(|p| p.is_absolute())
+            .unwrap_or(home);
         let (jobs, rx) = Jobs::new(ctx);
         let hub_cancel = Cancel::new();
         hub::start(&jobs, adb.clone(), hub_cancel.clone());
-        crate::fb::start(&jobs, hub_cancel.clone());
+        crate::fb::start(&jobs, hub_cancel.clone(), settings.fastboot.clone());
         App {
             jobs,
             ctx: ctx.clone(),
@@ -226,6 +247,10 @@ impl App {
             fb_next_gen: 1,
             quit_ask: false,
             allow_quit: false,
+            saved: settings.clone(),
+            settings,
+            save_due: None,
+            journals: Vec::new(),
         }
     }
 
@@ -254,6 +279,13 @@ impl App {
             }
         }
         self.dropped_files(ctx);
+        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
+            let size = [r.width().round(), r.height().round()];
+            if size[0] >= 400.0 && size[1] >= 300.0 {
+                self.settings.window = Some(size);
+            }
+        }
+        self.keep_settings();
         // closing while a fastboot change is written: asked first
         if ctx.input(|i| i.viewport().close_requested()) && self.busy() && !self.allow_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -441,10 +473,12 @@ impl App {
                 self.gens.insert(key.clone(), (g, e.state.clone()));
             }
             let generation = self.gens[&key].0;
-            let s = self
-                .sessions
-                .entry(key.clone())
-                .or_insert_with(|| Session::new(e, generation, &self.home));
+            let settings = &self.settings;
+            let s = self.sessions.entry(key.clone()).or_insert_with(|| {
+                let mut s = Session::new(e, generation, &self.home);
+                apply_settings(&mut s, settings);
+                s
+            });
             if s.generation != generation || !s.present {
                 // a change of state: what was open is open no more
                 s.generation = generation;
@@ -590,6 +624,7 @@ impl App {
         use crate::fb::{FbEvent, FbKey};
         match ev {
             FbEvent::Found(f) => self.fastboot = f,
+            FbEvent::Journals(j) => self.journals = j,
             FbEvent::Devices(list) => {
                 let keys: Vec<FbKey> = list.iter().map(FbKey::of).collect();
                 for d in &list {
@@ -627,6 +662,49 @@ impl App {
                 if let Some(p) = self.fb_panes.get_mut(&key) {
                     p.event(ev);
                 }
+            }
+        }
+    }
+
+    /// The selected phone's panes' choices into the settings; saved by a
+    /// worker a second after the last change.
+    fn keep_settings(&mut self) {
+        if let Some(s) = self
+            .selected
+            .as_ref()
+            .and_then(|k| self.sessions.get_mut(k))
+        {
+            let st = &mut self.settings;
+            // (the trust switch is in two tabs: whichever changed wins)
+            if s.screen.allow_unpinned != st.allow_unpinned {
+                st.allow_unpinned = s.screen.allow_unpinned;
+            } else if s.messages.allow_unpinned != st.allow_unpinned {
+                st.allow_unpinned = s.messages.allow_unpinned;
+            }
+            s.screen.allow_unpinned = st.allow_unpinned;
+            s.messages.allow_unpinned = st.allow_unpinned;
+            st.use_companion = s.screen.use_companion;
+            st.privacy = s.messages.privacy;
+            st.preview = s.files.preview_on;
+            st.conflict = match s.files.conflict {
+                buddy_device::files::Conflict::Skip => "skip",
+                buddy_device::files::Conflict::Overwrite => "overwrite",
+                buddy_device::files::Conflict::Newer => "newer",
+            }
+            .into();
+            st.pc_folder = Some(s.files.local_path.clone());
+        }
+        if self.settings != self.saved {
+            if self.save_due.is_none() {
+                self.save_due = Some(Instant::now() + Duration::from_secs(1));
+            }
+            if self.save_due.is_some_and(|t| Instant::now() >= t) {
+                self.save_due = None;
+                self.saved = self.settings.clone();
+                let s = self.settings.clone();
+                self.jobs.spawn("settings", move |_| {
+                    let _ = crate::settings::save(&s);
+                });
             }
         }
     }
@@ -672,6 +750,7 @@ impl App {
         if let Some(k) = self.selected_fb.clone() {
             if let (Some(p), Some(fbt)) = (self.fb_panes.get_mut(&k), self.fastboot.clone()) {
                 p.ui(ui, &self.jobs, &fbt);
+                journals(ui, &self.journals);
                 return;
             }
             self.selected_fb = None;
@@ -682,6 +761,7 @@ impl App {
                     ui.label("Start the ADB server (adb start-server) and connect a phone with USB debugging on.");
                 } else if self.devices.is_empty() {
                     ui.label("No phone yet. Connect one with USB debugging on.");
+                    journals(ui, &self.journals);
                 } else {
                     ui.label("Choose a phone on the left.");
                 }
@@ -896,6 +976,48 @@ impl Drop for App {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Earlier fastboot changes, as their journals say (an unfinished one
+/// says so: it never told how it ended).
+pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
+    if j.is_empty() {
+        return;
+    }
+    ui.separator();
+    ui.strong("Earlier fastboot changes");
+    for x in j.iter().take(10) {
+        let (text, color) = match x.outcome {
+            Some(0) => ("done".to_owned(), Color32::from_rgb(0x50, 0xa0, 0x60)),
+            Some(rc) => (
+                format!("failed ({rc})"),
+                Color32::from_rgb(0xd0, 0x50, 0x40),
+            ),
+            None => (
+                "never said how it ended: check the phone".to_owned(),
+                Color32::from_rgb(0xe0, 0xa0, 0x30),
+            ),
+        };
+        ui.horizontal(|ui| {
+            ui.colored_label(color, text);
+            ui.label(RichText::new(&x.title).monospace().small())
+                .on_hover_text(x.path.display().to_string());
+        });
+    }
+}
+
+/// The settings into a new phone's panes.
+fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
+    s.screen.allow_unpinned |= st.allow_unpinned;
+    s.messages.allow_unpinned |= st.allow_unpinned;
+    s.screen.use_companion = st.use_companion;
+    s.messages.privacy = st.privacy;
+    s.files.preview_on = st.preview;
+    s.files.conflict = match st.conflict.as_str() {
+        "overwrite" => buddy_device::files::Conflict::Overwrite,
+        "newer" => buddy_device::files::Conflict::Newer,
+        _ => buddy_device::files::Conflict::Skip,
+    };
 }
 
 /// A spinner, but only once something has taken longer than

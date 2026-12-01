@@ -16,6 +16,10 @@ pub struct Cert {
     pub sha256: [u8; 32],
     /// The subject as DER (for Android's file name).
     pub subject_der: Vec<u8>,
+    pub issuer_der: Vec<u8>,
+    /// The certificate itself, exactly (what is pushed to a phone; never
+    /// bytes that followed it in a file).
+    pub raw: Vec<u8>,
 }
 
 fn attr_name(o: &str) -> String {
@@ -103,6 +107,15 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 /// UTCTime (YYMMDDHHMMSSZ) or GeneralizedTime (YYYYMMDDHHMMSSZ).
 fn time(t: &Tlv) -> Result<i64> {
     let v = t.value;
@@ -119,7 +132,7 @@ fn time(t: &Tlv) -> Result<i64> {
     }
     let f = |i: usize| digits(&rest[i..i + 2]);
     let (mo, d, h, mi, s) = (f(0)?, f(2)?, f(4)?, f(6)?, f(8)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+    if !(1..=12).contains(&mo) || d < 1 || d > month_days(y, mo) || h > 23 || mi > 59 || s > 59 {
         return Err("a time out of range".into());
     }
     Ok(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + s)
@@ -160,8 +173,12 @@ fn key(spki: &Tlv) -> Result<String> {
             let inner = bits.value.get(1..).ok_or("an empty key")?;
             let (seq, _) = expect(inner, 0x30)?;
             let (m, _) = expect(seq.value, 0x02)?;
-            let n = m.value.iter().skip_while(|&&b| b == 0).count();
-            format!("RSA {}", n * 8)
+            let digits: Vec<u8> = m.value.iter().copied().skip_while(|&b| b == 0).collect();
+            let bits = match digits.first() {
+                Some(&top) => (digits.len() - 1) * 8 + (8 - top.leading_zeros() as usize),
+                None => 0,
+            };
+            format!("RSA {bits}")
         }
         "1.2.840.10045.2.1" => {
             let curve = a
@@ -186,7 +203,10 @@ pub fn parse(der_bytes: &[u8]) -> Result<Cert> {
     if der_bytes.len() > crate::pem::MAX_CERT {
         return Err("larger than a certificate".into());
     }
-    let (cert, _) = expect(der_bytes, 0x30)?;
+    let (cert, rest) = expect(der_bytes, 0x30)?;
+    if !rest.is_empty() {
+        return Err("bytes after the certificate".into());
+    }
     let (tbs, _) = expect(cert.value, 0x30)?;
     let mut fields = items(tbs.value, 16)?.into_iter();
     let mut f = fields.next().ok_or("an empty certificate")?;
@@ -222,11 +242,15 @@ pub fn parse(der_bytes: &[u8]) -> Result<Cert> {
         key: key(&spki)?,
         sha256: sha.as_ref().try_into().unwrap(),
         subject_der: subject.raw.to_vec(),
+        issuer_der: issuer.raw.to_vec(),
+        raw: cert.raw.to_vec(),
     })
 }
 
 impl Cert {
-    /// RFC 2253's order (the last attribute first), as OpenSSL prints it.
+    /// RFC 4514: the last attribute first, as OpenSSL prints it, with the
+    /// special characters of a value escaped (so `CN=a\,O=Bank` can't pass
+    /// for two attributes).
     pub fn subject_text(&self) -> String {
         show_name(&self.subject)
     }
@@ -260,15 +284,34 @@ impl Cert {
         format!("{:08x}.0", u32::from_le_bytes([h[0], h[1], h[2], h[3]]))
     }
 
+    /// The issuer is the subject, byte for byte (not by the shown text).
     pub fn self_signed(&self) -> bool {
-        self.subject == self.issuer
+        self.subject_der == self.issuer_der
     }
+}
+
+/// An attribute value escaped as RFC 4514 says.
+pub fn escape_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let n = v.chars().count();
+    for (i, c) in v.chars().enumerate() {
+        match c {
+            '"' | '+' | ',' | ';' | '<' | '>' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '#' if i == 0 => out.push_str("\\#"),
+            ' ' if i == 0 || i + 1 == n => out.push_str("\\ "),
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn show_name(n: &[(String, String)]) -> String {
     n.iter()
         .rev()
-        .map(|(k, v)| format!("{k}={v}"))
+        .map(|(k, v)| format!("{k}={}", escape_value(v)))
         .collect::<Vec<_>>()
         .join(",")
 }

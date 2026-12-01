@@ -167,11 +167,14 @@ fn the_phone_stores_through_the_fake() {
     assert_eq!(path, "/sdcard/Download/BuddyTestCA.crt");
     let phone = f.phone(id);
     let phone = phone.lock().unwrap();
-    assert!(
-        phone
-            .files
-            .contains_key(&b"/sdcard/Download/BuddyTestCA.crt"[..])
-    );
+    // pushed with the time of now, not 1970 (L4)
+    let Some(buddy_fake::Node::File { mtime, .. }) =
+        phone.files.get(&b"/sdcard/Download/BuddyTestCA.crt"[..])
+    else {
+        panic!("not pushed")
+    };
+    let now = buddy_adb::sync::now_mtime() as i64;
+    assert!((now - *mtime as i64).abs() < 600, "dated {mtime}");
     assert!(
         phone
             .commands
@@ -201,9 +204,13 @@ fn the_overlay_runs_its_fixed_script_through_su() {
     .unwrap();
     let der = fixture("utc.der");
     let c = parse(&der).unwrap();
-    // (the fake's su answers "0", not the script's end mark: refused)
-    let e = buddy_cert::android::system_overlay(&d, &der, &c).unwrap_err();
-    assert!(e.to_string().contains("not changed"), "{e}");
+    // (the fake's su answers "0", not the script's start mark: the script
+    // never ran, so the store is untouched - and said so)
+    let e = buddy_cert::android::system_overlay(&d, &c).unwrap_err();
+    assert!(
+        e.to_string().contains("not changed") && e.to_string().contains("did not run"),
+        "{e}"
+    );
     let phone = f.phone(id);
     let phone = phone.lock().unwrap();
     let su = phone
@@ -212,11 +219,103 @@ fn the_overlay_runs_its_fixed_script_through_su() {
         .find(|c| c.starts_with("su -c sh /data/local/tmp/buddy-ca-"))
         .unwrap();
     assert!(su.contains("/02639f60.0 "), "{su}");
-    // the work folder is removed again
+    // the work folder is removed again: the shell's own two files, never
+    // `rm -r` (the root script cleans up after itself when it runs)
     assert!(
         phone
             .commands
             .iter()
-            .any(|c| c.starts_with("rm -rf -- /data/local/tmp/buddy-ca-"))
+            .any(|c| c.starts_with("rm -f -- /data/local/tmp/buddy-ca-"))
     );
+    assert!(phone.commands.iter().all(|c| !c.contains("rm -rf")));
+}
+
+/// Review 1, L12: names escaped as RFC 4514 (and OpenSSL) do, strict
+/// dates, the exact key size, self-signed by bytes, no trailing bytes.
+#[test]
+fn names_dates_keys_and_bytes_are_shown_as_they_are() {
+    let first = |n: &str| pem::certificates(&fixture(n)).into_iter().next().unwrap();
+    // a comma inside a value can't pass for another attribute
+    let c = parse(&first("commaspoof.pem")).unwrap();
+    assert_eq!(
+        c.subject_text(),
+        r"CN=Fake\,O=Google Trust Services LLC\,C=US,O=Evil"
+    );
+    let c = parse(&first("raw_specialchars.der")).unwrap();
+    assert_eq!(c.subject_text(), r"CN=a\,O=Bank\+CN=x");
+    assert_eq!(buddy_cert::x509::escape_value(" #x "), r"\ #x\ ");
+    assert_eq!(
+        buddy_cert::x509::escape_value("#a;b<c>\"d\\"),
+        r#"\#a\;b\<c\>\"d\\"#
+    );
+    // RSA 2047 is 2047 bits
+    assert_eq!(parse(&first("rsa2047.pem")).unwrap().key, "RSA 2047");
+    // 30 February and a 60th second are not dates
+    assert!(parse(&fixture("raw_feb30.der")).is_err());
+    assert!(parse(&fixture("raw_leapsec.der")).is_err());
+    // issuer "Same" as PrintableString, subject "Same" as UTF8String: the
+    // same text, not the same name bytes
+    let c = parse(&fixture("raw_selfsigned_fake.der")).unwrap();
+    assert_eq!(c.subject_text(), c.issuer_text());
+    assert!(!c.self_signed());
+    assert!(parse(&fixture("utc.der")).unwrap().self_signed());
+    // bytes after a DER certificate: not part of it, never pushed
+    let t = fixture("raw_trailing.der");
+    assert!(parse(&t).is_err(), "parse takes one certificate exactly");
+    let got = pem::certificates(&t);
+    assert_eq!(got.len(), 1);
+    assert!(!got[0].ends_with(b"GARBAGE"));
+    let c = parse(&got[0]).unwrap();
+    assert_eq!(c.raw, got[0]);
+    // a PEM text that starts with "0" (ASCII 0x30) is read as text
+    let mut text = b"0 s:CN=example\n".to_vec();
+    text.extend_from_slice(&fixture("utc.pem"));
+    assert_eq!(pem::certificates(&text), vec![fixture("utc.der")]);
+}
+
+/// Review 1, L12: a system store that can't be listed is an error, not
+/// "no CAs".
+#[test]
+fn an_unreadable_store_is_an_error() {
+    use buddy_adb::{Adb, Cancel, Ctl, Server, Transport};
+    let f = buddy_fake::FakeServer::start();
+    // no cacerts folder at all
+    let id = f.add_phone("CA3", buddy_fake::Phone::default());
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    let d = buddy_device::Device::open(
+        &adb,
+        &Transport {
+            serial: "CA3".into(),
+            transport_id: Some(id),
+        },
+        &Ctl::timeout(std::time::Duration::from_secs(5)),
+    )
+    .unwrap();
+    let r = buddy_cert::android::system(&d, &Cancel::new());
+    assert!(r.is_err(), "{r:?}");
+}
+
+/// Review 1, L17: root is `su -c id -u`; a rooted phone without any user
+/// CA (no cacerts-added folder yet) has root and an empty user store.
+#[test]
+fn root_without_a_user_store_folder_is_still_root() {
+    use buddy_adb::{Adb, Ctl, Server, Transport};
+    let f = buddy_fake::FakeServer::start();
+    let p = buddy_fake::Phone {
+        su: true,
+        ..buddy_fake::Phone::default()
+    };
+    let id = f.add_phone("CA4", p);
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    let d = buddy_device::Device::open(
+        &adb,
+        &Transport {
+            serial: "CA4".into(),
+            transport_id: Some(id),
+        },
+        &Ctl::timeout(std::time::Duration::from_secs(5)),
+    )
+    .unwrap();
+    assert!(buddy_cert::android::has_root(&d).unwrap());
+    assert_eq!(buddy_cert::android::user(&d).unwrap(), Vec::new());
 }

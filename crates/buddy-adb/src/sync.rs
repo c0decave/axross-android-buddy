@@ -48,6 +48,14 @@ pub struct DirEntry {
 
 /// One `sync:` connection. Requests go one after another; a FAIL ends the
 /// service on adbd's side, so after an error the connection is not reused.
+/// Now, as a sync `mtime` (seconds since the epoch).
+pub fn now_mtime() -> u32 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().min(u32::MAX as u64) as u32)
+        .unwrap_or(0)
+}
+
 pub struct Sync {
     conn: Conn,
     v2: bool,
@@ -331,7 +339,8 @@ impl Sync {
     }
 
     /// Writes `input` to `path` with the permission bits `mode` (e.g. 0o644)
-    /// and the time `mtime` (seconds; 0: now).
+    /// and the modification time `mtime` (seconds since the epoch). adbd
+    /// sets exactly this time: 0 dates the file 1970 (see [`now_mtime`]).
     pub fn send(
         &mut self,
         path: &[u8],

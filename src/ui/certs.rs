@@ -59,6 +59,41 @@ impl CertsPane {
     }
 
     /// Whether root was shown (the user store could be read).
+    /// What the system store (as last read) already holds under this CA's
+    /// subject hash: the same CA, or others that stay next to it.
+    pub fn collision_note(&self, c: &Cert) -> String {
+        let name = c.android_name();
+        let hash = name.split('.').next().unwrap_or_default();
+        let same: Vec<&Entry> = self
+            .system
+            .iter()
+            .filter(|e| e.file.split('.').next() == Some(hash))
+            .collect();
+        if let Some(e) = same
+            .iter()
+            .find(|e| e.cert.as_ref().is_ok_and(|x| x.raw == c.raw))
+        {
+            return format!(
+                "\n\nThis CA is in the system store already, as {}: nothing would change.",
+                e.file
+            );
+        }
+        if same.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = same
+            .iter()
+            .map(|e| match &e.cert {
+                Ok(x) => format!("{} ({})", e.file, x.title()),
+                Err(_) => e.file.clone(),
+            })
+            .collect();
+        format!(
+            "\n\nThe store already holds a CA with the same subject hash: {}. It stays as it is; the new CA is added under the next free name ({hash}.1 or later).",
+            list.join(", ")
+        )
+    }
+
     pub fn has_root(&self) -> bool {
         matches!(self.user, Some(Ok(_)))
     }
@@ -170,8 +205,9 @@ impl CertsPane {
                             *ask = Some((
                                 "A CA into the system store".into(),
                                 format!(
-                                    "{} becomes a system CA until the phone restarts: every app trusts it, also those that do not trust user CAs. Whoever holds its key can read and change their encrypted connections. The system store is mounted over with a copy (root); after a restart it is as before.\n\nSHA-256 {}",
+                                    "{} becomes a system CA until the phone restarts: every app trusts it, also those that do not trust user CAs. Whoever holds its key can read and change their encrypted connections. The system store is mounted over with a checked copy (root); after a restart it is as before.{}\n\nSHA-256 {}",
                                     c.title(),
+                                    self.collision_note(c),
                                     c.fingerprint()
                                 ),
                                 "Put it in".into(),

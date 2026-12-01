@@ -491,6 +491,24 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 sink.err(b"su: not found\n")?;
                 return Ok(127);
             }
+            // `su -c "ls <dir>"`: a listing as root (a missing folder fails,
+            // as there); anything else answers "0" (`id -u`)
+            let cmd = args.get(1).map(|a| s(a)).unwrap_or_default();
+            if let Some(dir) = cmd.strip_prefix("ls ") {
+                let p = ph.lock().unwrap();
+                if !p.files.contains_key(dir.as_bytes()) {
+                    sink.err(format!("ls: {dir}: No such file or directory\n").as_bytes())?;
+                    return Ok(1);
+                }
+                let mut t = String::new();
+                for (name, _) in p.children(dir.as_bytes()) {
+                    t.push_str(&String::from_utf8_lossy(&name));
+                    t.push('\n');
+                }
+                drop(p);
+                sink.out(t.as_bytes())?;
+                return Ok(0);
+            }
             sink.out(b"0\n")?;
             Ok(0)
         }

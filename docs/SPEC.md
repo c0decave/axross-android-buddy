@@ -419,13 +419,26 @@ Two sources, chosen for safety (decision D5 in section 14):
   open that screen (`com.android.settings.TRUSTED_CREDENTIALS_USER`) and highlight the
   fingerprint to look for.
 - **System store (root only, offered only when root is detected):**
-  - Root detection: `su -c id -u` or `su 0 id -u` under `timeout 10`, plus `id -u` of the adb
+  - Root detection: `su -c id -u`, plus `id -u` of the adb
     shell (an `adbd` running as root on userdebug builds). It is shown in Device info.
   - Mode 1, **until reboot (default)**: a tmpfs copy of the cacerts folder plus the new cert
-    (named `<subject_hash_old>.0`), bind-mounted over `/system/etc/security/cacerts`. On
-    Android 14+ it is bind-mounted over `/apex/com.android.conscrypt/cacerts` in every relevant
-    mount namespace (zygote's children through `nsenter`), the known technique, with SELinux
-    contexts copied.
+    (named `<subject_hash_old>.<n>`, the first free `n`: a CA with the same subject hash is
+    never replaced, and a byte-identical one means nothing to do), bind-mounted over
+    `/system/etc/security/cacerts`. On Android 14+ it is bind-mounted over
+    `/apex/com.android.conscrypt/cacerts` in every relevant mount namespace (zygote,
+    webview_zygote, their children and grandchildren through `nsenter`), the known technique,
+    with SELinux contexts copied.
+  - **Atomic (review 1, H1):** the complete new store is prepared in a staging tmpfs
+    (`mode=755`) and checked - the file count, every file's checksum, every SELinux label
+    (copied from the original with `chcon`; a failure stops it) - before anything is mounted
+    over the store. The store is then switched by bind mounts; the store is read back after
+    the switch, also in zygote's namespace. Any failure after the switch, or a signal, unmounts
+    again, reads the original store back and reports it as checked; when that check fails the
+    user is told the store may be changed and to restart the phone. A hangup (the program
+    quits, the cable is pulled) does not stop the script. The script cleans up its work folder
+    itself (never `rm -r`). Quitting the program while it runs asks first. The result names
+    what is active: the file, the folders and their counts, the zygotes, and running apps
+    rebound or missed.
   - Mode 2, persistent: not done by the tool. It gives instructions for a Magisk/KernelSU
     module.
   - **Warnings:** a system CA can intercept all TLS on the phone, it is effective for every app,

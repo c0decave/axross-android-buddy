@@ -157,6 +157,18 @@ pub enum Pane {
 pub struct Jobs {
     tx: Sender<Event>,
     ctx: egui::Context,
+    /// Changes running that must not be cut off by quitting (the system CA
+    /// overlay): quitting asks first while this is above 0.
+    critical: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Held while a critical change runs (see [`Jobs::critical`]).
+pub struct CriticalGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for CriticalGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl Jobs {
@@ -166,6 +178,7 @@ impl Jobs {
             Jobs {
                 tx,
                 ctx: ctx.clone(),
+                critical: Default::default(),
             },
             rx,
         )
@@ -202,6 +215,18 @@ impl Jobs {
                 Err(SendTimeoutError::Disconnected(_)) => return false,
             }
         }
+    }
+
+    /// Marks a critical change as running until the guard is dropped.
+    pub fn critical_guard(&self) -> CriticalGuard {
+        self.critical
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CriticalGuard(self.critical.clone())
+    }
+
+    /// How many critical changes run now.
+    pub fn critical(&self) -> usize {
+        self.critical.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn repaint(&self) {

@@ -212,7 +212,10 @@ pub enum Change {
 }
 
 pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Change) {
+    // (taken before the thread starts: quitting asks from this frame on)
+    let critical = matches!(change, Change::SystemCa { .. }).then(|| jobs.critical_guard());
     jobs.spawn("change", move |jobs| {
+        let _critical = critical;
         let cancel = Cancel::new();
         let (what, result) = match change {
             Change::Mkdir(p) => (
@@ -255,12 +258,8 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                 "System CA".to_owned(),
                 identity::verify(&dev, &identity).and_then(|_| {
                     let c = buddy_cert::parse(&der).map_err(buddy_adb::AdbError::Refused)?;
-                    buddy_cert::android::system_overlay(&dev, &der, &c).map(|_| {
-                        format!(
-                            "{} is in the system store until the next restart",
-                            c.title()
-                        )
-                    })
+                    buddy_cert::android::system_overlay(&dev, &c)
+                        .map(|o| format!("{}: {}", c.title(), o.describe()))
                 }),
             ),
             Change::Permission {

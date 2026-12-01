@@ -43,25 +43,46 @@ fn entries_from(files: Vec<(String, Vec<u8>)>) -> Vec<Entry> {
         .collect()
 }
 
-/// The system store (its folder, and its entries).
+/// The system store (its folder, and its entries). A store that can't be
+/// listed is an error (never shown as "no CAs"); a file that can't be read
+/// is an entry saying so.
 pub fn system(dev: &Device, cancel: &Cancel) -> Result<(String, Vec<Entry>)> {
     let ctl = Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-    let mut store = SYSTEM_STORE;
-    let mut list = Vec::new();
+    let mut found: Option<(&[u8], Vec<buddy_adb::sync::DirEntry>)> = None;
+    let mut errors = Vec::new();
     for dir in [APEX_STORE, SYSTEM_STORE] {
-        if let Ok(l) = s.list(dir, 2000)
-            && !l.is_empty()
-        {
-            store = dir;
-            list = l;
-            break;
+        match s.list(dir, 2000) {
+            Ok(l) if !l.is_empty() => {
+                found = Some((dir, l));
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if matches!(e, AdbError::Cancelled) {
+                    return Err(e);
+                }
+                errors.push(format!("{}: {e}", String::from_utf8_lossy(dir)));
+            }
         }
         if !s.usable() {
             s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
         }
     }
+    let (store, list) = match found {
+        Some(f) => f,
+        // the platform store could not be read (an empty APEX folder or a
+        // missing one is normal on older Android; the platform one is not)
+        None if errors.iter().any(|e| e.starts_with("/system/")) => {
+            return Err(AdbError::Fail(format!(
+                "the system store could not be listed: {}",
+                errors.join("; ")
+            )));
+        }
+        None => (SYSTEM_STORE, Vec::new()),
+    };
     let mut files = Vec::new();
+    let mut unreadable = Vec::new();
     for e in list
         .iter()
         .filter(|e| e.stat.is_file() && e.stat.size <= pem::MAX_CERT as u64)
@@ -73,15 +94,21 @@ pub fn system(dev: &Device, cancel: &Cancel) -> Result<(String, Vec<Entry>)> {
         let mut path = store.to_vec();
         path.push(b'/');
         path.extend_from_slice(&e.name);
-        if s.recv(&path, &mut data, &mut |_| {}).is_ok() {
-            files.push((String::from_utf8_lossy(&e.name).into_owned(), data));
+        let name = String::from_utf8_lossy(&e.name).into_owned();
+        match s.recv(&path, &mut data, &mut |_| {}) {
+            Ok(_) => files.push((name, data)),
+            Err(AdbError::Cancelled) => return Err(AdbError::Cancelled),
+            Err(err) => unreadable.push(Entry {
+                file: name,
+                cert: Err(format!("could not be read: {err}")),
+            }),
         }
     }
     files.sort();
-    Ok((
-        String::from_utf8_lossy(store).into_owned(),
-        entries_from(files),
-    ))
+    let mut entries = entries_from(files);
+    entries.extend(unreadable);
+    entries.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok((String::from_utf8_lossy(store).into_owned(), entries))
 }
 
 /// A user store file name: hex hash and a number (what Android writes).
@@ -98,12 +125,16 @@ fn store_name(n: &str) -> bool {
 /// The user store, through `su` (root only).
 pub fn user(dev: &Device) -> Result<Vec<Entry>> {
     let ctl = Ctl::timeout(Duration::from_secs(20));
+    if !has_root(dev)? {
+        return Err(AdbError::Refused("the user store needs root".into()));
+    }
     let ls = dev.run(
         &Cmd::new("su").lit("-c").arg(&format!("ls {USER_STORE}"))?,
         &ctl,
     )?;
+    // (the folder only exists once a user CA was added)
     if ls.status != 0 {
-        return Err(AdbError::Refused("the user store needs root".into()));
+        return Ok(Vec::new());
     }
     let mut files = Vec::new();
     for name in ls
@@ -139,7 +170,13 @@ pub fn offer_user_install(dev: &Device, cert_der: &[u8], name: &str) -> Result<S
     let ctl = Ctl::timeout(Duration::from_secs(30));
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let p = pem::encode(cert_der);
-    s.send(path.as_bytes(), 0o644, 0, &mut p.as_bytes(), &mut |_| {})?;
+    s.send(
+        path.as_bytes(),
+        0o644,
+        buddy_adb::sync::now_mtime(),
+        &mut p.as_bytes(),
+        &mut |_| {},
+    )?;
     s.quit();
     dev.run_ok(
         &Cmd::new("am")
@@ -164,36 +201,153 @@ pub fn open_trusted_credentials(dev: &Device) -> Result<()> {
 }
 
 /// The script that puts a CA into the system store until the next
-/// restart. Fixed text; its arguments are the CA file and the work folder.
-pub const OVERLAY_SCRIPT: &str = r#"set -e
-CA="$1"; T="$2"
-D=/system/etc/security/cacerts
-A=/apex/com.android.conscrypt/cacerts
-[ -d "$A" ] && [ -n "$(ls "$A" 2>/dev/null)" ] && SRC="$A" || SRC="$D"
-rm -rf "$T/store"; mkdir -p "$T/store"
-cp "$SRC"/* "$T/store"/
-cp "$CA" "$T/store"/
-chmod 644 "$T/store"/*
-chcon u:object_r:system_file:s0 "$T/store"/* 2>/dev/null || true
-mount -t tmpfs tmpfs "$D"
-cp "$T/store"/* "$D"/
-chmod 644 "$D"/*
-chcon u:object_r:system_file:s0 "$D"/* 2>/dev/null || true
-if [ "$SRC" = "$A" ]; then
-  mount --bind "$D" "$A"
-  for z in $(pidof zygote zygote64); do
-    nsenter --mount=/proc/$z/ns/mnt -- mount --bind "$D" "$A" || true
-    for p in $(ps -o PID= -P $z); do
-      nsenter --mount=/proc/$p/ns/mnt -- mount --bind "$D" "$A" 2>/dev/null || true
-    done
-  done
-fi
-echo BUDDY-CA-DONE
-"#;
+/// restart (`overlay.sh` next to this file). Fixed text; its arguments are
+/// the CA file and the work folder. It prepares the complete new store in
+/// a staging tmpfs, checks the count, every file's checksum and every
+/// SELinux label, and only then bind-mounts it over the store; any failure
+/// after that is undone and the original store read back. Each outcome is
+/// one `BUDDY-CA-*` line ([`overlay_outcome`]).
+pub const OVERLAY_SCRIPT: &str = include_str!("overlay.sh");
+
+/// What the overlay script did, as it read the store back.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Overlay {
+    /// The new CA's file name (`<hash>.<n>`), or the name of the identical
+    /// file that is already in the store ([`Overlay::already`]).
+    pub file: String,
+    /// The CA was in the store already, byte for byte: nothing changed.
+    pub already: bool,
+    /// Other CAs in the store with the same subject hash (they all stay).
+    pub same_hash: Vec<String>,
+    /// The folders that now show the new store, with their file count.
+    pub active: Vec<(String, usize)>,
+    /// The zygote processes (Android 14+) that see it.
+    pub zygotes: usize,
+    /// Running apps rebound, and those that keep the old store until
+    /// they restart.
+    pub apps_bound: usize,
+    pub apps_missed: usize,
+}
+
+impl Overlay {
+    pub fn describe(&self) -> String {
+        if self.already {
+            return format!(
+                "this CA is in the system store already (as {}); nothing changed",
+                self.file
+            );
+        }
+        let mut t = format!("active until the next restart: {}", self.file);
+        for (dir, n) in &self.active {
+            t.push_str(&format!("; {dir} holds {n} CAs"));
+        }
+        if !self.same_hash.is_empty() {
+            t.push_str(&format!(
+                "; another CA has the same subject hash ({}) and stays as it is",
+                self.same_hash.join(", ")
+            ));
+        }
+        if self.zygotes > 0 {
+            t.push_str(&format!(
+                "; apps started from now on see it ({} zygote{}); {} running app{} rebound",
+                self.zygotes,
+                if self.zygotes == 1 { "" } else { "s" },
+                self.apps_bound,
+                if self.apps_bound == 1 { "" } else { "s" },
+            ));
+            if self.apps_missed > 0 {
+                t.push_str(&format!(
+                    ", {} keep the old store until they restart",
+                    self.apps_missed
+                ));
+            }
+        }
+        t
+    }
+}
+
+/// The overlay script's answer, read: what is true on the phone now.
+/// `started`: whether the script ran at all.
+pub fn overlay_outcome(stdout: &str, stderr: &str) -> std::result::Result<Overlay, String> {
+    let mut o = Overlay::default();
+    let mut started = false;
+    let mut done = false;
+    let clean = |t: &str| buddy_adb::text::clean_line(t, 300);
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("BUDDY-CA-") else {
+            continue;
+        };
+        let (key, val) = rest.split_once(' ').unwrap_or((rest, ""));
+        match key {
+            "START" => started = true,
+            "UNCHANGED" => {
+                return Err(format!("the system store was not changed: {}", clean(val)));
+            }
+            "ROLLED-BACK" => {
+                return Err(format!(
+                    "the change failed and was undone; the original system store is back (read back and checked): {}",
+                    clean(val)
+                ));
+            }
+            "UNKNOWN" => {
+                return Err(format!(
+                    "the change failed and could not be undone completely: {}. The system store may be changed — restart the phone to restore it",
+                    clean(val)
+                ));
+            }
+            "ALREADY" => {
+                o.already = true;
+                o.file = clean(val);
+                return Ok(o);
+            }
+            "SAME-HASH" => o.same_hash = val.split_whitespace().map(clean).collect(),
+            "ACTIVE" => {
+                if let Some((dir, n)) = val.rsplit_once(' ')
+                    && let Ok(n) = n.trim().parse()
+                {
+                    o.active.push((clean(dir), n));
+                }
+            }
+            "ZYGOTE" => o.zygotes += 1,
+            "APPS" => {
+                let mut it = val.split_whitespace().map(|v| v.parse().unwrap_or(0));
+                o.apps_bound = it.next().unwrap_or(0);
+                o.apps_missed = it.next().unwrap_or(0);
+            }
+            "NEW" => o.file = clean(val),
+            "DONE" => done = true,
+            _ => {}
+        }
+    }
+    if done && !o.file.is_empty() && !o.active.is_empty() {
+        return Ok(o);
+    }
+    if !started {
+        return Err(format!(
+            "the system store was not changed: su did not run the script ({})",
+            clean(&format!("{} {}", stdout.trim(), stderr.trim()))
+        ));
+    }
+    Err(format!(
+        "the script stopped without a result ({}). The system store may be changed — restart the phone to restore it",
+        clean(stderr.trim())
+    ))
+}
+
+/// Whether `su` gives root on this phone (asks su: the phone may ask).
+pub fn has_root(dev: &Device) -> Result<bool> {
+    let o = dev.run(
+        &Cmd::new("su").lit("-c").lit("id -u"),
+        &Ctl::timeout(Duration::from_secs(20)),
+    )?;
+    Ok(o.status == 0 && o.stdout_text().trim() == "0")
+}
 
 /// Puts `cert` into the system store until the next restart (root). The
-/// caller has asked with the typed serial and checked the identity.
-pub fn system_overlay(dev: &Device, cert_der: &[u8], cert: &Cert) -> Result<()> {
+/// caller has asked with the typed serial and checked the identity. The
+/// script runs on even when the program quits or the phone disconnects, and
+/// cleans up after itself; the answer says what is true on the phone.
+pub fn system_overlay(dev: &Device, cert: &Cert) -> Result<Overlay> {
     let work = format!(
         "/data/local/tmp/buddy-ca-{}",
         &buddy_adb::shell::marker()[..12]
@@ -207,35 +361,71 @@ pub fn system_overlay(dev: &Device, cert_der: &[u8], cert: &Cert) -> Result<()> 
             .path(work.as_bytes())?,
         &ctl,
     )?;
-    let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let ca_path = format!("{work}/{name}");
     let script_path = format!("{work}/overlay.sh");
-    let p = pem::encode(cert_der);
-    s.send(ca_path.as_bytes(), 0o644, 0, &mut p.as_bytes(), &mut |_| {})?;
-    s.send(
-        script_path.as_bytes(),
-        0o700,
-        0,
-        &mut OVERLAY_SCRIPT.as_bytes(),
-        &mut |_| {},
-    )?;
-    s.quit();
+    // removes what the shell put there (the script cleans up after itself
+    // once it runs; it never needs `rm -r`)
+    let tidy = || {
+        let _ = dev.run(
+            &Cmd::new("rm")
+                .lit("-f")
+                .lit("--")
+                .path(ca_path.as_bytes())?
+                .path(script_path.as_bytes())?,
+            &Ctl::timeout(SHORT),
+        );
+        let _ = dev.run(
+            &Cmd::new("rmdir").lit("--").path(work.as_bytes())?,
+            &Ctl::timeout(SHORT),
+        );
+        Ok::<(), AdbError>(())
+    };
+    let pushed = (|| {
+        let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+        let now = buddy_adb::sync::now_mtime();
+        // only the certificate itself (never bytes after it)
+        let p = pem::encode(&cert.raw);
+        s.send(
+            ca_path.as_bytes(),
+            0o644,
+            now,
+            &mut p.as_bytes(),
+            &mut |_| {},
+        )?;
+        s.send(
+            script_path.as_bytes(),
+            0o700,
+            now,
+            &mut OVERLAY_SCRIPT.as_bytes(),
+            &mut |_| {},
+        )?;
+        s.quit();
+        Ok::<(), AdbError>(())
+    })();
+    if let Err(e) = pushed {
+        let _ = tidy();
+        return Err(AdbError::Fail(format!(
+            "the system store was not changed: {e}"
+        )));
+    }
     // (the paths are ours: letters, digits, '/', '-', '.')
     let out = dev.run(
         &Cmd::new("su")
             .lit("-c")
             .arg(&format!("sh {script_path} {ca_path} {work}"))?,
-        &Ctl::timeout(Duration::from_secs(120)),
-    )?;
-    let _ = dev.run(
-        &Cmd::new("rm").lit("-rf").lit("--").path(work.as_bytes())?,
-        &Ctl::timeout(SHORT),
+        &Ctl::timeout(Duration::from_secs(180)),
     );
-    if out.status != 0 || !out.stdout_text().contains("BUDDY-CA-DONE") {
-        return Err(AdbError::Fail(format!(
-            "the system store was not changed: {}",
-            buddy_adb::text::clean_line(&String::from_utf8_lossy(&out.stderr), 300)
-        )));
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            return Err(AdbError::Fail(format!(
+                "no answer from the phone ({e}); the script may still be running there. The system store may be changed — restart the phone to restore it"
+            )));
+        }
+    };
+    let stdout = out.stdout_text();
+    if !stdout.contains("BUDDY-CA-START") {
+        let _ = tidy();
     }
-    Ok(())
+    overlay_outcome(&stdout, &String::from_utf8_lossy(&out.stderr)).map_err(AdbError::Fail)
 }

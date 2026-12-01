@@ -64,11 +64,19 @@ pub fn encode(der: &[u8]) -> String {
     out
 }
 
-/// The DER certificates in `data`: PEM blocks, or `data` itself when it is
-/// DER (a SEQUENCE).
+/// The DER certificates in `data`: PEM blocks, or, when there is none and
+/// `data` starts with a DER SEQUENCE, that SEQUENCE exactly (bytes after it
+/// are not part of the certificate). A text that merely starts with `0`
+/// (ASCII 0x30) is read as text.
 pub fn certificates(data: &[u8]) -> Vec<Vec<u8>> {
-    if data.first() == Some(&0x30) {
-        return vec![data[..data.len().min(MAX_CERT)].to_vec()];
+    const BEGIN: &[u8] = b"-----BEGIN CERTIFICATE-----";
+    let head = &data[..data.len().min(16 * MAX_CERT)];
+    let has_pem = head.windows(BEGIN.len()).any(|w| w == BEGIN);
+    if !has_pem && data.first() == Some(&0x30) {
+        return match crate::der::expect(&data[..data.len().min(MAX_CERT)], 0x30) {
+            Ok((t, _)) => vec![t.raw.to_vec()],
+            Err(_) => Vec::new(),
+        };
     }
     let text = String::from_utf8_lossy(&data[..data.len().min(16 * MAX_CERT)]);
     let mut out = Vec::new();

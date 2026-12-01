@@ -710,8 +710,10 @@ impl App {
     }
 
     /// Whether a change is being written (closing asks first).
+    /// A change runs that quitting would cut off: fastboot, or the system
+    /// CA overlay.
     pub fn busy(&self) -> bool {
-        self.fb_panes.values().any(|p| p.busy())
+        self.fb_panes.values().any(|p| p.busy()) || self.jobs.critical() > 0
     }
 
     fn quit_dialog(&mut self, ctx: &egui::Context) {
@@ -719,9 +721,14 @@ impl App {
             return;
         }
         let mut answer = None;
+        let what = if self.jobs.critical() > 0 {
+            "The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result."
+        } else {
+            "A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended."
+        };
         egui::Modal::new(egui::Id::unique("quit-busy")).show(ctx, |ui| {
             ui.heading("A change is being written");
-            ui.label("A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended.");
+            ui.label(what);
             ui.horizontal(|ui| {
                 let keep = ui.button("Keep waiting");
                 if ui.memory(|m| m.focused().is_none()) {

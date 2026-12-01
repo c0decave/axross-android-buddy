@@ -1037,6 +1037,8 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
     );
     g.app.ask = Some(ask("CERT1"));
     g.app.ask_yes();
+    // quitting asks first while the overlay runs (review 1, H1)
+    assert!(g.app.busy(), "the CA change counts as busy");
     // (the fake's su does not run the script: the change is refused after it ran)
     g.until(Duration::from_secs(10), "the overlay tried", |a| {
         a.sessions[&key]
@@ -1044,6 +1046,20 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
             .as_ref()
             .is_some_and(|(t, err)| *err && t.contains("not changed"))
     });
+    assert!(!g.app.busy());
+    // the question names a CA with the same subject hash (review 1, M4)
+    let certs = &g.app.sessions[&key].certs;
+    let isrg = buddy_cert::parse(&buddy_cert::pem::certificates(&fixture("isrg.pem"))[0]).unwrap();
+    let note = certs.collision_note(&isrg);
+    assert!(note.contains("already, as 6187b673.0"), "{note}");
+    let clone = buddy_cert::parse(&fixture("isrg_clone.der")).unwrap();
+    assert_eq!(clone.android_name(), "6187b673.0");
+    let note = certs.collision_note(&clone);
+    assert!(
+        note.contains("same subject hash: 6187b673.0 (ISRG Root X1)") && note.contains("stays"),
+        "{note}"
+    );
+    assert_eq!(certs.collision_note(&buddy_cert::parse(&der).unwrap()), "");
     assert!(
         f.phone(id)
             .lock()

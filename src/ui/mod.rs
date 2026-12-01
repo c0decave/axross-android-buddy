@@ -146,6 +146,7 @@ pub enum AskAction {
 
 pub struct App {
     pub jobs: Jobs,
+    ctx: egui::Context,
     rx: Receiver<Event>,
     pub adb: Adb,
     hub_cancel: Cancel,
@@ -169,6 +170,7 @@ impl App {
         hub::start(&jobs, adb.clone(), hub_cancel.clone());
         App {
             jobs,
+            ctx: ctx.clone(),
             rx,
             adb,
             hub_cancel,
@@ -323,6 +325,16 @@ impl App {
             Event::Info { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.info.loaded(result);
+                }
+            }
+            Event::Preview { key, seq, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files.preview_done(&self.ctx, seq, result);
+                }
+            }
+            Event::SyncPlan { key, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files.sync_planned(result);
                 }
             }
             Event::Link { key, ev } => {

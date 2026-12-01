@@ -21,6 +21,11 @@ mod sync;
 pub use companion::{Consent, FakeCompanion};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
 
+/// The 1x1 PNG the fake's screencap gives.
+pub fn phone_png() -> &'static [u8] {
+    phone::PNG_1X1
+}
+
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};

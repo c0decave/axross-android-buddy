@@ -68,6 +68,9 @@ pub struct Phone {
     pub log_flood: bool,
     /// Every shell command waits this long first.
     pub shell_delay_ms: u64,
+    /// Every sync request waits this long first (a phone over USB 2: a few
+    /// ms a round trip).
+    pub sync_delay_us: u64,
     pub boot_id: String,
     pub screencap: Vec<u8>,
     pub reboots: Vec<String>,
@@ -165,6 +168,7 @@ impl Phone {
             ],
             log_flood: false,
             shell_delay_ms: 0,
+            sync_delay_us: 0,
             boot_id: "8b2c6a0e-0000-4000-8000-00000000b007".into(),
             screencap: PNG_1X1.to_vec(),
             reboots: Vec::new(),

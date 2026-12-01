@@ -4,10 +4,13 @@
 
 pub mod cmd;
 pub mod files;
+pub mod foldersync;
 pub mod identity;
 pub mod info;
 pub mod logcat;
 pub mod packages;
+pub mod preview;
+pub mod transfer;
 
 use std::time::Duration;
 

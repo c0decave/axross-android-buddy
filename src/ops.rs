@@ -544,3 +544,127 @@ mod tests {
         assert_eq!(take_utf8(&mut bad), "x\u{fffd}y");
     }
 }
+
+// --- P2: previews and folder sync ---
+
+/// What the preview area shows.
+#[derive(Debug)]
+pub enum PreviewOut {
+    Image(egui::ColorImage),
+    Text(String),
+    Hex(String),
+    Note(String),
+}
+
+#[derive(Debug)]
+pub struct Preview {
+    pub title: String,
+    pub out: PreviewOut,
+    /// The file is longer than what is shown.
+    pub cut: bool,
+}
+
+fn preview_of(title: String, sample: buddy_device::preview::Sample) -> Preview {
+    use buddy_device::preview::{self, Kind};
+    let out = match sample.kind {
+        Kind::Empty => PreviewOut::Note("(empty)".into()),
+        k if k.is_image() && sample.cut => {
+            PreviewOut::Note("a picture too large for a preview".into())
+        }
+        k if k.is_image() => {
+            let format = match k {
+                Kind::Jpeg => image::ImageFormat::Jpeg,
+                Kind::Png => image::ImageFormat::Png,
+                _ => image::ImageFormat::Bmp,
+            };
+            match buddy_media::decode_fit(&sample.bytes, format, 1024) {
+                Ok(p) => PreviewOut::Image(egui::ColorImage::from_rgba_unmultiplied(
+                    [p.width as usize, p.height as usize],
+                    &p.pixels,
+                )),
+                Err(e) => PreviewOut::Note(format!("not a picture that can be shown: {e}")),
+            }
+        }
+        Kind::Text => PreviewOut::Text(preview::text(&sample.bytes)),
+        _ => PreviewOut::Hex(preview::hex(&sample.bytes)),
+    };
+    Preview {
+        title,
+        out,
+        cut: sample.cut,
+    }
+}
+
+/// A preview of a file on the phone (read and decoded here).
+pub fn preview_phone(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    seq: u64,
+    path: Vec<u8>,
+    size: u64,
+    cancel: Cancel,
+) {
+    jobs.spawn("preview", move |jobs| {
+        let title = buddy_adb::text::show_bytes(&path, 300);
+        let result = buddy_device::preview::read_phone(&dev, &path, size, &cancel)
+            .map(|s| preview_of(title, s))
+            .map_err(s);
+        jobs.send(Event::Preview { key, seq, result }, Some(&cancel));
+    });
+}
+
+/// A preview of a file on this computer.
+pub fn preview_pc(jobs: &Jobs, key: DeviceKey, seq: u64, path: PathBuf, cancel: Cancel) {
+    jobs.spawn("preview", move |jobs| {
+        let title = path.display().to_string();
+        let result = buddy_device::preview::read_pc(&path)
+            .map(|s| preview_of(title, s))
+            .map_err(s);
+        jobs.send(Event::Preview { key, seq, result }, Some(&cancel));
+    });
+}
+
+/// Compares two folders (nothing changes).
+pub fn sync_plan(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    pc: PathBuf,
+    phone: Vec<u8>,
+    dir: buddy_device::foldersync::Direction,
+    cancel: Cancel,
+) {
+    jobs.spawn("sync-plan", move |jobs| {
+        let result = buddy_device::foldersync::plan(&dev, &pc, &phone, dir, &cancel).map_err(s);
+        jobs.send(Event::SyncPlan { key, result }, Some(&cancel));
+    });
+}
+
+/// Runs a sync plan as a transfer (its progress and result as one).
+pub fn sync_run(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    id: u64,
+    plan: buddy_device::foldersync::SyncPlan,
+    cancel: Cancel,
+) {
+    jobs.spawn("sync-run", move |jobs| {
+        let mut throttle = Throttle(Instant::now() - Duration::from_secs(1));
+        let result = buddy_device::foldersync::run(&dev, plan, &cancel, &mut |p| {
+            if throttle.ready() || p.files_done == p.files_total {
+                jobs.send(
+                    Event::Transfer {
+                        key: key.clone(),
+                        id,
+                        progress: p.clone(),
+                    },
+                    Some(&cancel),
+                );
+            }
+        })
+        .map_err(s);
+        jobs.send(Event::TransferDone { key, id, result }, None);
+    });
+}

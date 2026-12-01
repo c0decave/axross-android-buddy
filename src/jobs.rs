@@ -104,6 +104,15 @@ pub enum Event {
         key: DeviceKey,
         result: Result<Info, String>,
     },
+    Preview {
+        key: DeviceKey,
+        seq: u64,
+        result: Result<crate::ops::Preview, String>,
+    },
+    SyncPlan {
+        key: DeviceKey,
+        result: Result<buddy_device::foldersync::SyncPlan, String>,
+    },
     /// The live view's worker (crate::link).
     Link {
         key: DeviceKey,

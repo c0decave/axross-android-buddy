@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 buddy-adb = { path = "../buddy-adb" }
+crossbeam-channel = "0.5.17"
 
 [dev-dependencies]
 buddy-fake = { path = "../buddy-fake" }

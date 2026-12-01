@@ -598,3 +598,102 @@ fn recordings_of_the_view_and_on_the_phone() {
     assert_eq!(mp4.len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- P2: previews and big folders ---
+
+#[test]
+fn previews_follow_the_selection_and_keep_the_last_one() {
+    let f = FakeServer::start();
+    let mut p = Phone::default();
+    p.files.insert(
+        b"/sdcard/notes.txt".to_vec(),
+        buddy_fake::Node::file("first line\nsecond line\n".repeat(10).as_bytes()),
+    );
+    p.files.insert(
+        b"/sdcard/shot.png".to_vec(),
+        buddy_fake::Node::file(buddy_fake::phone_png()),
+    );
+    f.add_phone("PREV", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "listed", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.files.remote.items.iter().any(|e| e.name == b"notes.txt"))
+    });
+    let key = g.app.selected.clone().unwrap();
+    let idx = |a: &App, name: &[u8]| {
+        a.sessions[&key]
+            .files
+            .remote
+            .items
+            .iter()
+            .position(|e| e.name == name)
+            .unwrap()
+    };
+    let i = idx(&g.app, b"notes.txt");
+    g.app.sessions.get_mut(&key).unwrap().files.select(true, i);
+    g.until(Duration::from_secs(5), "a text preview", |a| {
+        a.sessions[&key]
+            .files
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.lines.first().is_some_and(|l| l == "first line"))
+    });
+    let i = idx(&g.app, b"shot.png");
+    g.app.sessions.get_mut(&key).unwrap().files.select(true, i);
+    // while the next one loads, the last stays (no blank)
+    g.frame();
+    assert!(g.app.sessions[&key].files.preview.is_some());
+    g.until(Duration::from_secs(5), "a picture preview", |a| {
+        a.sessions[&key]
+            .files
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.texture.is_some())
+    });
+}
+
+#[test]
+fn a_folder_of_twenty_thousand_entries_stays_fast() {
+    let f = FakeServer::start();
+    let mut p = Phone::default();
+    p.files
+        .insert(b"/sdcard/many".to_vec(), buddy_fake::Node::dir());
+    for i in 0..20_000 {
+        p.files.insert(
+            format!("/sdcard/many/file-{i:05}-{}.jpg", "x".repeat(i % 40)).into_bytes(),
+            buddy_fake::Node::file(b"x"),
+        );
+    }
+    f.add_phone("MANY", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.files
+            .open_phone_folder(&g.app.jobs, &key, &dev, b"/sdcard/many");
+    }
+    g.until(Duration::from_secs(20), "20000 entries listed", |a| {
+        a.sessions[&key].files.remote.items.len() == 20_000
+    });
+    // scrolling through it
+    for _ in 0..30 {
+        g.events = vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -40.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        }];
+        g.frame();
+    }
+    eprintln!("many: {} frames, worst {:?}", g.frames, g.worst);
+}

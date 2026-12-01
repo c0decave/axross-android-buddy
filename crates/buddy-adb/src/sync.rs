@@ -283,6 +283,42 @@ impl Sync {
         }
     }
 
+    /// The first `max` bytes of a file (a preview). The service cannot be
+    /// stopped in the middle of a file: the connection is used up after it.
+    pub fn recv_head(&mut self, path: &[u8], max: usize) -> Result<Vec<u8>> {
+        check_path(path)?;
+        let r = self.recv_head_inner(path, max);
+        self.broken = true;
+        r
+    }
+
+    fn recv_head_inner(&mut self, path: &[u8], max: usize) -> Result<Vec<u8>> {
+        self.request(b"RECV", path)?;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; MAX_DATA];
+        loop {
+            let mut head = [0u8; 8];
+            self.conn.read_exact(&mut head)?;
+            let len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+            match &head[..4] {
+                b"DATA" => {
+                    if len > MAX_DATA {
+                        return Err(AdbError::Protocol("a DATA block above 64 KiB".into()));
+                    }
+                    self.conn.read_exact(&mut buf[..len])?;
+                    let take = len.min(max - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                    if out.len() >= max {
+                        return Ok(out);
+                    }
+                }
+                b"DONE" => return Ok(out),
+                b"FAIL" => return Err(self.fail_text(len)),
+                _ => return Err(AdbError::Protocol("not a DATA block".into())),
+            }
+        }
+    }
+
     fn fail_text(&mut self, len: usize) -> AdbError {
         if len > 64 * 1024 {
             return AdbError::Protocol("a FAIL text above 64 KiB".into());

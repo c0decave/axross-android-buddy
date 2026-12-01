@@ -12,6 +12,7 @@ use buddy_adb::Cancel;
 use buddy_adb::text::show_bytes;
 use buddy_device::Device;
 use buddy_device::files::{self, Conflict, Progress, RemoteEntry, Report};
+use buddy_device::foldersync::{Direction as SyncDirection, SyncPlan};
 use buddy_device::info::human_bytes;
 use egui::{Key, RichText, Ui};
 
@@ -75,6 +76,38 @@ pub struct FilesPane {
     rename: Option<(Vec<u8>, String)>,
     started: bool,
     focus: Side,
+    preview_on: bool,
+    pub preview: Option<Shown>,
+    preview_seq: u64,
+    /// The file a preview was asked for (or is waiting to be).
+    preview_target: Option<Target>,
+    preview_due: Option<Instant>,
+    preview_since: Option<Instant>,
+    preview_cancel: Option<Cancel>,
+    pub sync: Option<SyncDialog>,
+}
+
+/// The file the preview shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    Phone(Vec<u8>, u64),
+    Pc(PathBuf),
+}
+
+/// A preview as shown: a texture, or lines (laid out only when visible).
+pub struct Shown {
+    pub title: String,
+    pub texture: Option<egui::TextureHandle>,
+    pub lines: Vec<String>,
+    pub cut: bool,
+}
+
+pub struct SyncDialog {
+    pub dir: SyncDirection,
+    pub planning: Option<Instant>,
+    pub plan: Option<SyncPlan>,
+    pub error: Option<String>,
+    cancel: Cancel,
 }
 
 impl FilesPane {
@@ -93,6 +126,14 @@ impl FilesPane {
             rename: None,
             started: false,
             focus: Side::Remote,
+            preview_on: true,
+            preview: None,
+            preview_seq: 0,
+            preview_target: None,
+            preview_due: None,
+            preview_since: None,
+            preview_cancel: None,
+            sync: None,
         }
     }
 
@@ -336,21 +377,315 @@ impl FilesPane {
             ui.label("If it exists:");
             ui.selectable_value(&mut self.conflict, Conflict::Skip, "skip");
             ui.selectable_value(&mut self.conflict, Conflict::Overwrite, "overwrite");
+            ui.selectable_value(&mut self.conflict, Conflict::Newer, "if newer");
+            ui.separator();
+            if ui
+                .button("Sync…")
+                .on_hover_text(
+                    "Compare this computer's folder with the phone's and copy what differs",
+                )
+                .clicked()
+                && self.sync.is_none()
+            {
+                self.sync = Some(SyncDialog {
+                    dir: SyncDirection::Both,
+                    planning: None,
+                    plan: None,
+                    error: None,
+                    cancel: Cancel::new(),
+                });
+            }
+            ui.checkbox(&mut self.preview_on, "Preview");
         });
+        self.sync_dialog(ui, jobs, key, dev);
+        self.preview_tick(jobs, key, dev);
         self.small_dialogs(ui, jobs, key, dev);
         let transfers_h = if self.transfers.is_empty() {
             0.0
         } else {
             110.0
         };
-        let h = (ui.available_height() - transfers_h).max(120.0);
+        let preview_h = if self.preview_on { 210.0 } else { 0.0 };
+        let h = (ui.available_height() - transfers_h - preview_h).max(120.0);
         ui.columns(2, |cols| {
             cols[0].set_min_height(h);
             cols[1].set_min_height(h);
             self.local_side(&mut cols[0], jobs, key, dev, h);
             self.remote_side(&mut cols[1], jobs, key, dev, h);
         });
+        if self.preview_on {
+            self.preview_area(ui);
+        }
         self.transfer_list(ui);
+    }
+
+    /// Selects one row (the phone's side or this computer's), as a click.
+    pub fn select(&mut self, phone: bool, i: usize) {
+        if phone {
+            self.focus = Side::Remote;
+            self.remote.selected = [i].into();
+        } else {
+            self.focus = Side::Local;
+            self.local.selected = [i].into();
+        }
+    }
+
+    /// Goes to a folder on the phone (as the path bar).
+    pub fn open_phone_folder(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: &[u8]) {
+        self.go_remote(jobs, key, dev, path.to_vec());
+    }
+
+    /// The single file selected on the focused side.
+    fn selected_file(&self) -> Option<Target> {
+        match self.focus {
+            Side::Remote if self.remote.selected.len() == 1 => {
+                let e = self.remote.items.get(*self.remote.selected.first()?)?;
+                (e.stat.is_file())
+                    .then(|| Target::Phone(files::join(&self.remote_path, &e.name), e.stat.size))
+            }
+            Side::Local if self.local.selected.len() == 1 => {
+                let e = self.local.items.get(*self.local.selected.first()?)?;
+                (!e.is_dir).then(|| Target::Pc(e.path.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A preview asked for 150 ms after the selection settles (the last
+    /// one stays shown until the new one is there).
+    fn preview_tick(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if !self.preview_on {
+            return;
+        }
+        let want = self.selected_file();
+        if want != self.preview_target {
+            self.preview_target = want;
+            self.preview_due = Some(Instant::now() + std::time::Duration::from_millis(150));
+        }
+        let Some(due) = self.preview_due else { return };
+        if Instant::now() < due {
+            return;
+        }
+        self.preview_due = None;
+        if let Some(c) = self.preview_cancel.take() {
+            c.cancel();
+        }
+        let Some(t) = self.preview_target.clone() else {
+            return;
+        };
+        self.preview_seq += 1;
+        let cancel = Cancel::new();
+        self.preview_cancel = Some(cancel.clone());
+        self.preview_since = Some(Instant::now());
+        match t {
+            Target::Phone(path, size) => ops::preview_phone(
+                jobs,
+                key.clone(),
+                dev.clone(),
+                self.preview_seq,
+                path,
+                size,
+                cancel,
+            ),
+            Target::Pc(path) => ops::preview_pc(jobs, key.clone(), self.preview_seq, path, cancel),
+        }
+    }
+
+    pub fn preview_done(
+        &mut self,
+        ctx: &egui::Context,
+        seq: u64,
+        result: Result<ops::Preview, String>,
+    ) {
+        if seq != self.preview_seq {
+            return;
+        }
+        self.preview_since = None;
+        self.preview = Some(match result {
+            Ok(p) => {
+                let (texture, lines) = match p.out {
+                    ops::PreviewOut::Image(img) => (
+                        Some(ctx.load_texture("file-preview", img, egui::TextureOptions::LINEAR)),
+                        Vec::new(),
+                    ),
+                    ops::PreviewOut::Text(t) | ops::PreviewOut::Hex(t) => {
+                        (None, t.lines().map(str::to_owned).collect())
+                    }
+                    ops::PreviewOut::Note(n) => (None, vec![n]),
+                };
+                Shown {
+                    title: p.title,
+                    texture,
+                    lines,
+                    cut: p.cut,
+                }
+            }
+            Err(e) => Shown {
+                title: String::new(),
+                texture: None,
+                lines: vec![format!("(no preview: {e})")],
+                cut: false,
+            },
+        });
+    }
+
+    fn preview_area(&mut self, ui: &mut Ui) {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong("Preview");
+            delayed_spinner(ui, self.preview_since);
+            if let Some(p) = &self.preview {
+                ui.label(RichText::new(&p.title).weak().small());
+                if p.cut {
+                    ui.label(RichText::new("(the start of the file)").weak().small());
+                }
+            }
+        });
+        let h = 180.0;
+        match &self.preview {
+            None => {
+                ui.allocate_space(egui::vec2(ui.available_width(), h));
+            }
+            Some(p) => {
+                if let Some(t) = &p.texture {
+                    let size = t.size_vec2();
+                    let scale = (h / size.y).min(ui.available_width() / size.x).min(1.0);
+                    ui.allocate_ui(egui::vec2(ui.available_width(), h), |ui| {
+                        ui.image((t.id(), size * scale));
+                    });
+                } else {
+                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
+                    egui::ScrollArea::both()
+                        .id_salt("preview")
+                        .max_height(h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, row_h, p.lines.len(), |ui, range| {
+                            for line in &p.lines[range] {
+                                ui.add(egui::Label::new(RichText::new(line).monospace()).extend());
+                            }
+                        });
+                }
+            }
+        }
+    }
+
+    pub fn sync_planned(&mut self, result: Result<SyncPlan, String>) {
+        if let Some(d) = &mut self.sync {
+            d.planning = None;
+            match result {
+                Ok(p) => d.plan = Some(p),
+                Err(e) => d.error = Some(e),
+            }
+        }
+    }
+
+    fn sync_dialog(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let Some(d) = &mut self.sync else { return };
+        let mut close = false;
+        let mut run = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Sync");
+                ui.label(RichText::new(self.local_path.display().to_string()).monospace());
+                ui.label("with the phone's");
+                ui.label(RichText::new(show_bytes(&self.remote_path, 200)).monospace());
+            });
+            ui.horizontal(|ui| {
+                let before = d.dir;
+                ui.radio_value(&mut d.dir, SyncDirection::ToPhone, "this computer → phone");
+                ui.radio_value(&mut d.dir, SyncDirection::ToPc, "phone → this computer");
+                ui.radio_value(&mut d.dir, SyncDirection::Both, "both ways (newer wins)");
+                if d.dir != before {
+                    d.plan = None;
+                }
+            });
+            ui.label(
+                RichText::new("Compared by size and time. Nothing is deleted on either side.")
+                    .weak()
+                    .small(),
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(d.planning.is_none(), egui::Button::new("Compare"))
+                    .clicked()
+                {
+                    d.plan = None;
+                    d.error = None;
+                    d.planning = Some(Instant::now());
+                    ops::sync_plan(
+                        jobs,
+                        key.clone(),
+                        dev.clone(),
+                        self.local_path.clone(),
+                        self.remote_path.clone(),
+                        d.dir,
+                        d.cancel.clone(),
+                    );
+                }
+                delayed_spinner(ui, d.planning);
+                if let Some(p) = &d.plan {
+                    let can = !p.is_empty();
+                    if ui.add_enabled(can, egui::Button::new("Copy now")).clicked() {
+                        run = Some(());
+                    }
+                }
+                if ui.button("Close").clicked() {
+                    d.cancel.cancel();
+                    close = true;
+                }
+            });
+            if let Some(e) = &d.error {
+                error_label(ui, e);
+            }
+            if let Some(p) = &d.plan {
+                ui.label(format!(
+                    "{} to the phone ({}), {} to this computer ({}), {} the same{}",
+                    p.to_phone,
+                    human_bytes(p.bytes_to_phone),
+                    p.to_pc,
+                    human_bytes(p.bytes_to_pc),
+                    p.same,
+                    if p.conflicts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", {} left alone (same time, other size)", p.conflicts.len())
+                    }
+                ));
+                let row_h = ui.text_style_height(&egui::TextStyle::Body) + 2.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("sync-plan")
+                    .max_height(100.0)
+                    .show_rows(ui, row_h, p.sample.len(), |ui, range| {
+                        for line in &p.sample[range] {
+                            ui.label(RichText::new(line).small());
+                        }
+                    });
+            }
+        });
+        if run.is_some()
+            && let Some(plan) = self.sync.as_mut().and_then(|d| d.plan.take())
+        {
+            let id = self.next_id;
+            self.next_id += 1;
+            let cancel = Cancel::new();
+            self.transfers.push(TransferRow {
+                id,
+                label: format!(
+                    "Sync {} ↔ {}",
+                    self.local_path.display(),
+                    show_bytes(&self.remote_path, 60)
+                ),
+                progress: Progress::default(),
+                cancel: cancel.clone(),
+                result: None,
+                into_phone: true,
+            });
+            ops::sync_run(jobs, key.clone(), dev.clone(), id, plan, cancel);
+            close = true;
+        }
+        if close {
+            self.sync = None;
+        }
     }
 
     fn keys(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, ask: &mut AskOut) {

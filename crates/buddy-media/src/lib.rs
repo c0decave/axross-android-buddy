@@ -83,6 +83,27 @@ pub fn decode_image(data: &[u8], format: ImageFormat) -> Result<Rgba, String> {
     })
 }
 
+/// A picture decoded and made to fit `max_side` (a preview).
+pub fn decode_fit(data: &[u8], format: ImageFormat, max_side: u32) -> Result<Rgba, String> {
+    let pic = decode_image(data, format)?;
+    if pic.width <= max_side && pic.height <= max_side {
+        return Ok(pic);
+    }
+    let buf = image::RgbaImage::from_raw(pic.width, pic.height, pic.pixels)
+        .ok_or("a picture of the wrong size")?;
+    let scale = max_side as f32 / pic.width.max(pic.height) as f32;
+    let (w, h) = (
+        ((pic.width as f32 * scale) as u32).max(1),
+        ((pic.height as f32 * scale) as u32).max(1),
+    );
+    let small = image::imageops::thumbnail(&buf, w, h);
+    Ok(Rgba {
+        width: w,
+        height: h,
+        pixels: small.into_raw(),
+    })
+}
+
 /// A JPEG of an RGBA picture (the fakes' frames; screenshots of the view).
 pub fn encode_jpeg(rgba: &Rgba, quality: u8) -> Result<Vec<u8>, String> {
     let rgb: Vec<u8> = rgba

@@ -298,3 +298,310 @@ fn identity_catches_a_replug_and_a_twin() {
     assert!(identity::verify(&d, &me).is_err());
     assert!(identity::verify(&device(&f, "S1", new), &me).is_err());
 }
+
+// --- P2: big trees, kept times, sync, previews ---
+
+use buddy_device::{foldersync, preview, transfer};
+
+fn big_phone(n: usize, delay_us: u64) -> Phone {
+    let mut p = Phone {
+        sync_delay_us: delay_us,
+        ..Phone::default()
+    };
+    p.files
+        .insert(b"/sdcard/big".to_vec(), buddy_fake::Node::dir());
+    for d in 0..10 {
+        p.files.insert(
+            format!("/sdcard/big/d{d}").into_bytes(),
+            buddy_fake::Node::dir(),
+        );
+    }
+    for i in 0..n {
+        p.files.insert(
+            format!("/sdcard/big/d{}/f{i:05}.txt", i % 10).into_bytes(),
+            buddy_fake::Node::file(format!("file {i}\n").as_bytes()),
+        );
+    }
+    p
+}
+
+#[test]
+fn a_big_tree_on_four_lanes_is_faster_than_on_one() {
+    let f = FakeServer::start();
+    let id = f.add_phone("BIG", big_phone(400, 2000));
+    let d = device(&f, "BIG", id);
+    let cancel = Cancel::new();
+    let one = tmpdir("lanes1");
+    let t = std::time::Instant::now();
+    let r1 = transfer::pull_lanes(
+        &d,
+        b"/sdcard/big",
+        &one,
+        transfer::Conflict::Overwrite,
+        1,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let t1 = t.elapsed();
+    let four = tmpdir("lanes4");
+    let t = std::time::Instant::now();
+    let mut last = files::Progress::default();
+    let r4 = transfer::pull_lanes(
+        &d,
+        b"/sdcard/big",
+        &four,
+        transfer::Conflict::Overwrite,
+        4,
+        &cancel,
+        &mut |p| last = p.clone(),
+    )
+    .unwrap();
+    let t4 = t.elapsed();
+    assert_eq!(r1.files, 400);
+    assert_eq!(r4.files, 400);
+    assert_eq!(last.files_done, 400);
+    assert_eq!(last.bytes_done, last.bytes_total);
+    assert_eq!(
+        std::fs::read(four.join("big/d3/f00123.txt")).unwrap(),
+        b"file 123\n"
+    );
+    eprintln!("1 lane {t1:?}, 4 lanes {t4:?}");
+    assert!(t4 * 2 < t1, "4 lanes {t4:?} vs 1 lane {t1:?}");
+    let _ = std::fs::remove_dir_all(&one);
+    let _ = std::fs::remove_dir_all(&four);
+}
+
+#[test]
+fn a_big_push_renames_in_batches_and_keeps_times() {
+    let f = FakeServer::start();
+    let id = f.add_phone("BIGP", Phone::default());
+    let d = device(&f, "BIGP", id);
+    let dir = tmpdir("bigpush");
+    let top = dir.join("tree");
+    for k in 0..5 {
+        std::fs::create_dir_all(top.join(format!("sub{k}"))).unwrap();
+    }
+    for i in 0..300 {
+        let p = top.join(format!("sub{}/n{i}.bin", i % 5));
+        std::fs::write(&p, vec![i as u8; 100 + i]).unwrap();
+    }
+    let when = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(top.join("sub0/n0.bin"))
+        .unwrap()
+        .set_modified(when)
+        .unwrap();
+    let r = files::push(
+        &d,
+        &top,
+        b"/sdcard",
+        files::Conflict::Overwrite,
+        &Cancel::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(r.files, 300);
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    let on_phone = p
+        .files
+        .keys()
+        .filter(|k| k.starts_with(b"/sdcard/tree/sub"))
+        .filter(|k| k.ends_with(b".bin"))
+        .count();
+    assert_eq!(on_phone, 300);
+    assert!(
+        !p.files
+            .keys()
+            .any(|k| k.windows(10).any(|w| w == b"buddy-part"))
+    );
+    // folders in one mkdir, renames in batches - not a command per file
+    let mkdirs = p.commands.iter().filter(|c| c.starts_with("mkdir")).count();
+    let mvs = p.commands.iter().filter(|c| c.starts_with("mv")).count();
+    assert!(mkdirs <= 2, "{mkdirs} mkdir commands");
+    assert_eq!(mvs, 300, "each file renamed");
+    match p.files.get(&b"/sdcard/tree/sub0/n0.bin"[..]).unwrap() {
+        buddy_fake::Node::File { mtime, .. } => assert_eq!(*mtime, 1_600_000_000),
+        n => panic!("{n:?}"),
+    }
+    drop(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn newer_only_and_kept_times_on_pull() {
+    let f = FakeServer::start();
+    let id = f.add_phone("NEW", Phone::default());
+    let d = device(&f, "NEW", id);
+    let dir = tmpdir("newer");
+    files::pull(
+        &d,
+        b"/sdcard/Download/hello.txt",
+        &dir,
+        files::Conflict::Overwrite,
+        &Cancel::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    let m = std::fs::metadata(dir.join("hello.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert_eq!(transfer::secs(m), 1_700_000_000, "the phone's time kept");
+    // the phone's copy changes but keeps an older time: Newer skips it
+    if let Some(buddy_fake::Node::File { data, .. }) = f
+        .phone(id)
+        .lock()
+        .unwrap()
+        .files
+        .get_mut(&b"/sdcard/Download/hello.txt"[..])
+    {
+        *data = b"changed".to_vec();
+    }
+    let r = files::pull(
+        &d,
+        b"/sdcard/Download/hello.txt",
+        &dir,
+        files::Conflict::Newer,
+        &Cancel::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((r.files, r.skipped), (0, 1));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn folder_sync_both_ways() {
+    let f = FakeServer::start();
+    let id = f.add_phone("SYNC", Phone::default());
+    let d = device(&f, "SYNC", id);
+    let pc = tmpdir("sync");
+    let t = |s: u64| std::time::UNIX_EPOCH + Duration::from_secs(s);
+    let write = |name: &str, body: &[u8], secs: u64| {
+        let p = pc.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(t(secs))
+            .unwrap();
+    };
+    write("only-pc.txt", b"pc", 1_700_000_100);
+    write("same.txt", b"same", 1_700_000_000);
+    write("pc-newer.txt", b"pc wins", 1_700_000_900);
+    write("phone-newer.txt", b"old", 1_700_000_000);
+    write("sub/deep.txt", b"deep", 1_700_000_000);
+    {
+        let ph = f.phone(id);
+        let mut p = ph.lock().unwrap();
+        let mut put = |name: &str, body: &[u8], mtime: u32| {
+            p.files.insert(
+                format!("/sdcard/S/{name}").into_bytes(),
+                buddy_fake::Node::File {
+                    data: body.to_vec(),
+                    mode: 0o660,
+                    mtime,
+                },
+            );
+        };
+        put("only-phone.txt", b"phone", 1_700_000_100);
+        put("same.txt", b"same", 1_700_000_001);
+        put("pc-newer.txt", b"old", 1_700_000_000);
+        put("phone-newer.txt", b"phone wins", 1_700_000_900);
+        p.files
+            .insert(b"/sdcard/S".to_vec(), buddy_fake::Node::dir());
+    }
+    let cancel = Cancel::new();
+    let one_way = foldersync::plan(
+        &d,
+        &pc,
+        b"/sdcard/S",
+        foldersync::Direction::ToPhone,
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        (one_way.to_phone, one_way.to_pc),
+        (4, 0),
+        "{:?}",
+        one_way.sample
+    );
+    let plan =
+        foldersync::plan(&d, &pc, b"/sdcard/S", foldersync::Direction::Both, &cancel).unwrap();
+    assert_eq!(plan.same, 1);
+    assert_eq!((plan.to_phone, plan.to_pc), (3, 2), "{:?}", plan.sample);
+    let r = foldersync::run(&d, plan, &cancel, &mut |_| {}).unwrap();
+    assert_eq!(r.files, 5);
+    assert_eq!(
+        std::fs::read(pc.join("phone-newer.txt")).unwrap(),
+        b"phone wins"
+    );
+    assert_eq!(std::fs::read(pc.join("only-phone.txt")).unwrap(), b"phone");
+    match f
+        .phone(id)
+        .lock()
+        .unwrap()
+        .files
+        .get(&b"/sdcard/S/sub/deep.txt"[..])
+    {
+        Some(buddy_fake::Node::File { data, .. }) => assert_eq!(data, b"deep"),
+        n => panic!("{n:?}"),
+    }
+    // afterwards both sides are the same
+    let again =
+        foldersync::plan(&d, &pc, b"/sdcard/S", foldersync::Direction::Both, &cancel).unwrap();
+    assert!(again.is_empty(), "{:?}", again.sample);
+    let _ = std::fs::remove_dir_all(&pc);
+}
+
+#[test]
+fn previews_by_their_bytes() {
+    let f = FakeServer::start();
+    let id = f.add_phone("PRE", Phone::default());
+    let d = device(&f, "PRE", id);
+    {
+        let ph = f.phone(id);
+        let mut p = ph.lock().unwrap();
+        p.files.insert(
+            b"/sdcard/pic.txt".to_vec(),
+            buddy_fake::Node::file(buddy_fake::phone_png()),
+        );
+        p.files.insert(
+            b"/sdcard/long.log".to_vec(),
+            buddy_fake::Node::file("line\n".repeat(100_000).as_bytes()),
+        );
+        p.files.insert(
+            b"/sdcard/blob.jpg".to_vec(),
+            buddy_fake::Node::file(&[0u8, 1, 2, 3]),
+        );
+    }
+    let c = Cancel::new();
+    let png = preview::read_phone(
+        &d,
+        b"/sdcard/pic.txt",
+        buddy_fake::phone_png().len() as u64,
+        &c,
+    )
+    .unwrap();
+    assert_eq!(
+        png.kind,
+        preview::Kind::Png,
+        "a picture by its bytes, whatever its name"
+    );
+    assert!(!png.cut);
+    let log = preview::read_phone(&d, b"/sdcard/long.log", 500_000, &c).unwrap();
+    assert_eq!(log.kind, preview::Kind::Text);
+    assert!(log.cut);
+    assert_eq!(log.bytes.len(), preview::TEXT_MAX);
+    let blob = preview::read_phone(&d, b"/sdcard/blob.jpg", 4, &c).unwrap();
+    assert_eq!(
+        blob.kind,
+        preview::Kind::Binary,
+        "not a JPEG, whatever its name"
+    );
+}

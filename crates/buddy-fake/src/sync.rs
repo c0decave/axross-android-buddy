@@ -61,6 +61,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
         }
         let mut data = vec![0u8; len];
         peer.read_exact(&mut data)?;
+        let delay = slot.phone.lock().unwrap().sync_delay_us;
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(delay));
+        }
         match &id {
             b"QUIT" => return Ok(()),
             b"STAT" => {

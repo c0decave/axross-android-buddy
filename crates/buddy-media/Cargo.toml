@@ -7,4 +7,4 @@ license.workspace = true
 publish = false
 
 [dependencies]
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp"] }

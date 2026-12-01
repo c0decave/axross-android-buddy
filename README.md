@@ -40,6 +40,17 @@ written fresh, and goes further.
   - Names with spaces, quotes, newlines or invalid UTF-8 round-trip,
     because listings use ADB's sync protocol, never `ls`.
   - Uploads land under a temporary name and are renamed when complete.
+  - Big trees go on four lanes, each with a connection of its own: about
+    3.4 times faster than one with 2 ms per round trip. Folders are made
+    in one command, renames batched, and modification times kept both
+    ways.
+  - If a file exists: skip, overwrite, or copy only if newer.
+  - **Sync** compares a folder of this computer with one on the phone by
+    size and time, shows what it will copy (one way or both, newer wins),
+    then copies. It never deletes.
+  - **Preview** of the selected file: pictures (JPEG, PNG, BMP, known by
+    their bytes, never by their name), text (its start, cleaned), or a hex
+    view. The last preview stays until the next is ready.
 - **Apps.**
   - The list with versions, uids, and system and disabled flags.
   - Install: drop an `.apk` on the window. It is streamed to

@@ -8,17 +8,36 @@ and a skeleton: it is **not built by CI yet** and has not been compiled
 
 ## What it does
 
-- A `VpnService` whose VPN routes **only one address**: a virtual resolver,
-  `10.111.222.1/32`, set as the VPN's DNS server. Every other packet keeps
-  the phone's normal route: the VPN is not a default route, it never sees,
-  carries or blocks other traffic.
-- Each DNS query that arrives on the TUN (UDP to 10.111.222.1:53) is parsed,
-  logged into an in-memory ring (2,000 entries), and forwarded **from the
-  phone** to the underlying network's own DNS server (its `LinkProperties`)
-  through a socket excluded from the VPN (`VpnService.protect`). The answer
-  goes back into the TUN. Nothing is sent anywhere else.
-- TCP to the virtual resolver (DNS over TCP, DoT on 853) is dropped: Android
-  falls back to UDP in "automatic" Private DNS. In strict Private DNS, the
+- A `VpnService` whose VPN routes **only two addresses**: a virtual
+  resolver, `10.111.222.1/32` and `fd00:a55:b0dd::1/128`, set as the VPN's
+  DNS servers. Every other packet keeps the phone's normal route: the VPN
+  is not a default route, it never sees, carries or blocks other traffic.
+  The app itself is left out of its VPN (`addDisallowedApplication`), and
+  the VPN is not metered (`setMetered(false)`) and names the default
+  network as its underlying one (`setUnderlyingNetworks`).
+- Each DNS query that arrives on the TUN (UDP over IPv4 or IPv6 to the
+  virtual resolver, port 53) is parsed, logged into an in-memory ring
+  (2,000 entries), and forwarded **from the phone** to the DNS servers of
+  the phone's **default network** (followed with
+  `registerDefaultNetworkCallback`; its `LinkProperties`, IPv4 and IPv6
+  resolvers alike) over a socket of its own: a fresh random port, bound to
+  that network (`Network.bindSocket`), connected to the resolver, and
+  taking only an answer to this very question (id and question checked).
+  Queries run side by side (16 at once). A truncated answer is fetched
+  again over TCP. When the network uses Private DNS, the query goes over
+  TLS: verified against the name in strict mode (never in the clear), and
+  unauthenticated in opportunistic mode, exactly as Android does it there
+  (cleartext only when TLS fails, as Android). Nothing is sent anywhere
+  else.
+- **Fail open (review 1, H5):** a query whose resolvers do not answer, or
+  that hits any error, is answered SERVFAIL at once. Eight failures in a
+  row over at least 5 s, no default network for 10 s, a revoked VPN or any
+  end of the read loop close the TUN and stop the service: Android drops
+  the VPN and its DNS setting, and the phone resolves as before.
+- TCP to the virtual resolver (DNS over TCP, DoT on 853) is answered with a
+  reset at once (no timeout for the app; Android's resolver then uses UDP;
+  a truncated answer is fetched over TCP by the observer itself, so apps
+  get whole answers up to their EDNS size). In strict Private DNS, the
   queries go to the named DoT server and bypass the observer (shown in the
   buddy: its Network tab reads the Private DNS mode).
 - axross-android-buddy reads the log over ADB only, through the abstract
@@ -41,14 +60,16 @@ companion's `check_manifest.py`) must hold this list exactly.
 
 ## Opt-in and visibility
 
-- Off until the phone's user starts it: Android's VPN consent dialog
-  (`VpnService.prepare`, shown by `ConsentActivity`, which the shell opens
-  after the buddy asked) on top of the app's own switch.
-- While it runs: Android's key icon and the app's ongoing notification with
-  **Stop**.
-- Starting it **replaces any other VPN** the user has (Android allows one):
-  the buddy warns before, and the app refuses when another VPN is
-  "always-on".
+- Off until the phone's user switches it on in the app (`MainActivity`;
+  the switch ignores taps while another window covers it) and gives
+  Android's VPN consent (`VpnService.prepare`, shown by `ConsentActivity`,
+  which the shell opens after the buddy asked; without the switch it opens
+  the switch's screen instead). The switch is consent on the phone, not a
+  boundary against the computer: an ADB shell can tap it as a finger can.
+- While it runs: Android's key icon and the app's ongoing foreground
+  notification with **Stop**; switching it off stops it.
+- It **never starts over another VPN** (Android allows one, and the other
+  VPN's traffic would leave its tunnel): it refuses and says so.
 
 ## Privacy
 
@@ -81,7 +102,14 @@ qname, qtype, rcode, answers: [string]}`. `uid` from
 |---|---|---|
 | `DnsPacket.java` | DNS message parsing (question, rcode, A/AAAA answers; compression pointers bounded) | written, unit test |
 | `IpUdp.java` | IPv4/UDP headers of the TUN's packets, the answer's headers and checksums | written, unit test |
-| `DnsVpnService.java` | the VPN (one /32 route), the read/forward/write loop, the ring | written |
-| `ConsentActivity.java` | `VpnService.prepare`, DUMP-guarded | written |
+| `IpTcp.java` | TCP to the resolver: the reset | written, unit test |
+| `Relay.java` | one query to the default network's resolvers (own socket, checked answer, TCP for TC, TLS for Private DNS) | written, unit test (local servers) |
+| `FailOpen.java` | when observing stops so the phone gets its DNS back | written, unit test |
+| `DnsVpnService.java` | the VPN (two host routes), the read loop, a query per task, fail open, the notification | written |
+| `ConsentActivity.java` | `VpnService.prepare`, DUMP-guarded, behind the switch | written |
+| `MainActivity.java` | the phone-side switch | written |
 | `ControlService.java` | the abstract socket, peer check, token handshake | outline (reuse the companion's `protocol` package) |
-| IPv6 | the virtual resolver over IPv6 | not yet |
+| IPv6 | the virtual resolver over IPv6, IPv6 resolvers | written, unit test |
+
+None of the Java has been compiled or run yet (no JDK where it was
+written): the unit tests are for CI to run first.

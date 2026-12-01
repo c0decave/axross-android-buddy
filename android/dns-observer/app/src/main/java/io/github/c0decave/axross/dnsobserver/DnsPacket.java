@@ -78,6 +78,96 @@ public final class DnsPacket {
         return sb.toString();
     }
 
+    /** Where the question ends (after its type and class), or -1. */
+    static int questionEnd(byte[] b) {
+        if (b == null || b.length < 12 || u16(b, 4) != 1) {
+            return -1;
+        }
+        int[] next = new int[1];
+        if (name(b, 12, next) == null || next[0] + 4 > b.length) {
+            return -1;
+        }
+        return next[0] + 4;
+    }
+
+    /**
+     * SERVFAIL for a query (its id, opcode, RD and question kept): what an
+     * app gets when the network's resolver can't be reached, at once,
+     * instead of nothing (buddy review 1, H5). Null for a message that is
+     * not a query with one question.
+     */
+    public static byte[] servfail(byte[] query) {
+        int end = questionEnd(query);
+        if (end < 0 || (u16(query, 2) & 0x8000) != 0) {
+            return null;
+        }
+        byte[] r = new byte[end];
+        System.arraycopy(query, 0, r, 0, end);
+        int flags = u16(query, 2);
+        int out = 0x8000 | (flags & 0x7800) | (flags & 0x0100) | 0x0080 | 2;
+        r[2] = (byte) (out >> 8);
+        r[3] = (byte) out;
+        // one question, no answer, authority or additional records
+        r[4] = 0;
+        r[5] = 1;
+        for (int i = 6; i < 12; i++) {
+            r[i] = 0;
+        }
+        return r;
+    }
+
+    /** Whether an answer was truncated (TC). */
+    public static boolean truncated(byte[] answer) {
+        return answer != null && answer.length >= 12 && (answer[2] & 0x02) != 0;
+    }
+
+    /**
+     * Whether {@code answer} answers {@code query}: a response, the same id,
+     * the same question (the name compared without case, as resolvers may
+     * echo it in another case).
+     */
+    public static boolean answers(byte[] query, byte[] answer) {
+        int qe = questionEnd(query);
+        int ae = questionEnd(answer);
+        if (qe < 0 || ae < 0 || qe != ae) {
+            return false;
+        }
+        if (u16(query, 0) != u16(answer, 0) || (u16(answer, 2) & 0x8000) == 0) {
+            return false;
+        }
+        for (int i = 12; i < qe; i++) {
+            int a = query[i] & 0xff;
+            int b = answer[i] & 0xff;
+            if (a != b && Character.toLowerCase(a) != Character.toLowerCase(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** The UDP size the asking app takes (its EDNS0 OPT record), else 512. */
+    public static int udpSize(byte[] query) {
+        int pos = questionEnd(query);
+        if (pos < 0) {
+            return 512;
+        }
+        int records = u16(query, 6) + u16(query, 8) + u16(query, 10);
+        int[] next = new int[1];
+        for (int i = 0; i < records && i < 16; i++) {
+            if (name(query, pos, next) == null || next[0] + 10 > query.length) {
+                return 512;
+            }
+            int type = u16(query, next[0]);
+            int cls = u16(query, next[0] + 2);
+            int rdlen = u16(query, next[0] + 8);
+            if (type == 41) {
+                return Math.max(512, Math.min(cls, 65535));
+            }
+            pos = next[0] + 10 + rdlen;
+        }
+        return 512;
+    }
+
     /** The message, or null when it is not one. */
     public static DnsPacket parse(byte[] b) {
         if (b == null || b.length < 12) {

@@ -28,6 +28,16 @@
                 android:value="Shows this phone's DNS queries to the user's computer over ADB" />
         </service>
 
+        <!-- The phone-side switch: off until the user turns it on. -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
         <!-- Android's VPN consent; opened by the shell (DUMP), as the
              companion's ScreenCaptureActivity. -->
         <activity

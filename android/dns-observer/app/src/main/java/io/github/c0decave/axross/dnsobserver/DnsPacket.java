@@ -184,6 +184,10 @@ public final class DnsPacket {
             return null;
         }
         int an = u16(answer, 6);
+        // the OPT record (EDNS, RFC 6891) is kept: a reply to an EDNS query
+        // carries one, with the extended RCODE (review 3, J6)
+        byte[] opt = opt(answer, qe);
+        int room = size - (opt == null ? 0 : opt.length);
         int pos = qe;
         int kept = 0;
         int end = qe;
@@ -192,14 +196,18 @@ public final class DnsPacket {
             if (e < 0) {
                 break;
             }
-            if (e > size) {
+            if (e > room) {
                 break;
             }
             kept++;
             end = e;
             pos = e;
         }
-        byte[] r = java.util.Arrays.copyOf(answer, end);
+        int len = end + (opt == null ? 0 : opt.length);
+        byte[] r = java.util.Arrays.copyOf(answer, len);
+        if (opt != null) {
+            System.arraycopy(opt, 0, r, end, opt.length);
+        }
         boolean whole = kept == an;
         int flags = u16(answer, 2);
         flags = whole ? flags & ~0x0200 : flags | 0x0200;
@@ -210,7 +218,32 @@ public final class DnsPacket {
         for (int i = 8; i < 12; i++) {
             r[i] = 0;
         }
+        if (opt != null) {
+            r[11] = 1;
+        }
         return r;
+    }
+
+    /**
+     * The answer's OPT record (type 41, in any section past the question),
+     * its owner the root name, or null.
+     */
+    static byte[] opt(byte[] b, int qe) {
+        int records = u16(b, 6) + u16(b, 8) + u16(b, 10);
+        int pos = qe;
+        int[] next = new int[1];
+        for (int i = 0; i < records && i < 4096; i++) {
+            int e = recordEnd(b, pos);
+            if (e < 0 || name(b, pos, next) == null) {
+                return null;
+            }
+            // (the root owner: one zero byte; never a compressed name)
+            if (u16(b, next[0]) == 41 && next[0] == pos + 1 && b[pos] == 0) {
+                return java.util.Arrays.copyOfRange(b, pos, e);
+            }
+            pos = e;
+        }
+        return null;
     }
 
     /** The UDP size the asking app takes (its EDNS0 OPT record), else 512. */

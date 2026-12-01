@@ -60,7 +60,7 @@ public final class DnsVpnService extends VpnService {
     static final String ACTION_STOP = "io.github.c0decave.axross.dnsobserver.STOP";
     static final String PREFS = "observer";
     static final String ALLOWED = "allowed";
-    private static final String CHANNEL = "observer";
+    static final String CHANNEL = "observer";
     private static final int NOTE = 1;
 
     /** One logged query (no disk). */
@@ -102,6 +102,8 @@ public final class DnsVpnService extends VpnService {
         final String privateDnsName;
 
         private List<InetAddress> strict;
+        private boolean looking;
+        private long failedAt;
 
         Snapshot(Network network, LinkProperties lp) {
             this.network = network;
@@ -115,15 +117,46 @@ public final class DnsVpnService extends VpnService {
          * the network (not the network's resolvers: review 2, N-L-D1).
          * Looked up once per network state; none when the name can't be.
          */
-        synchronized List<InetAddress> strictServers() {
-            if (strict == null) {
-                try {
-                    strict = java.util.Arrays.asList(network.getAllByName(privateDnsName));
-                } catch (java.net.UnknownHostException | RuntimeException e) {
+        List<InetAddress> strictServers() {
+            // one lookup at a time, outside the lock the workers read under;
+            // a failure is remembered for a while, never repeated by every
+            // worker (review 3, J3)
+            synchronized (this) {
+                long now = SystemClock.elapsedRealtime();
+                long until = now + 2000;
+                while (looking && now < until) {
+                    try {
+                        wait(until - now);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        return java.util.Collections.emptyList();
+                    }
+                    now = SystemClock.elapsedRealtime();
+                }
+                if (strict != null) {
+                    return strict;
+                }
+                if (looking || (failedAt != 0 && now - failedAt < 30_000)) {
                     return java.util.Collections.emptyList();
                 }
+                looking = true;
             }
-            return strict;
+            List<InetAddress> found;
+            try {
+                found = java.util.Arrays.asList(network.getAllByName(privateDnsName));
+            } catch (java.net.UnknownHostException | RuntimeException e) {
+                found = null;
+            }
+            synchronized (this) {
+                looking = false;
+                if (found == null) {
+                    failedAt = SystemClock.elapsedRealtime();
+                } else {
+                    strict = found;
+                }
+                notifyAll();
+                return found == null ? java.util.Collections.<InetAddress>emptyList() : found;
+            }
         }
     }
 
@@ -137,6 +170,8 @@ public final class DnsVpnService extends VpnService {
         final FileOutputStream out;
         final ThreadPoolExecutor queries;
         final FailOpen failOpen = new FailOpen();
+        /** This run's "no network" count (review 3, J2: was the service's). */
+        final FailOpen networkGone = new FailOpen();
         volatile boolean running = true;
 
         Run(ParcelFileDescriptor tun) {
@@ -168,10 +203,9 @@ public final class DnsVpnService extends VpnService {
     private ConnectivityManager cm;
     private ConnectivityManager.NetworkCallback callback;
     private ScheduledExecutorService ticker;
-    private final FailOpen networkGone = new FailOpen();
 
     @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
+    public synchronized int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             // Stop on the phone is the switch off too: the computer can't
             // start it again behind the user's back (review 2, N-L-D5)
@@ -263,8 +297,13 @@ public final class DnsVpnService extends VpnService {
     }
 
     private void tick(Run r) {
-        if (r.running && networkGone.network(upstream != null, SystemClock.elapsedRealtime())) {
+        if (r.running && r.networkGone.network(upstream != null, SystemClock.elapsedRealtime())) {
             stopObserving(r, "no network to forward the queries to");
+        }
+        // the notification blocked while running (the app's, or just its
+        // category): the observer does not run unseen (review 3, J1)
+        if (r.running && !Guard.notificationsAllowed(this)) {
+            stopObserving(r, "notifications were turned off for the observer: it does not run unseen");
         }
     }
 
@@ -418,7 +457,9 @@ public final class DnsVpnService extends VpnService {
         // any more: the app gets its answer now (N-L-D4)
         if (s != null && SystemClock.elapsedRealtime() - since < Relay.QUERY_MS) {
             try {
-                data = Relay.forward(relayTo(s), q.payload);
+                // (4 s in all, counted from the query's arrival: review 3, J4)
+                data = Relay.forward(relayTo(s), q.payload,
+                        since + Relay.QUERY_MS - SystemClock.elapsedRealtime());
                 if (data != null && data.length > q.maxPayload()) {
                     data = DnsPacket.fit(data, q.maxPayload());
                 }
@@ -528,7 +569,10 @@ public final class DnsVpnService extends VpnService {
 
     @Override
     public void onRevoke() {
-        // (the user took the VPN away, or another VPN started)
+        // (the user took the VPN away, or another VPN started): the switch
+        // goes off too, as with Stop - the computer can't bring it back
+        // behind the user's back (review 3, J5)
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(ALLOWED, false).apply();
         stopObserving(run, "the VPN was revoked");
         super.onRevoke();
     }

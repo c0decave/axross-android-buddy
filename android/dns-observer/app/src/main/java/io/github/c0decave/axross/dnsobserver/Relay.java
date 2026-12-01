@@ -66,7 +66,15 @@ final class Relay {
 
     /** The answer to {@code query}, or null (the caller answers SERVFAIL). */
     static byte[] forward(Upstream up, byte[] query) {
-        long until = System.nanoTime() + QUERY_MS * 1_000_000L;
+        return forward(up, query, QUERY_MS);
+    }
+
+    /**
+     * As {@link #forward(Upstream, byte[])}, within {@code leftMs} (what is
+     * left of the query's QUERY_MS since it arrived - review 3, J4).
+     */
+    static byte[] forward(Upstream up, byte[] query, long leftMs) {
+        long until = System.nanoTime() + Math.max(0, Math.min(QUERY_MS, leftMs)) * 1_000_000L;
         if (up.tls() != null) {
             List<InetAddress> tls = up.tlsServers();
             int n = tls == null ? 0 : Math.min(MAX_SERVERS, tls.size());

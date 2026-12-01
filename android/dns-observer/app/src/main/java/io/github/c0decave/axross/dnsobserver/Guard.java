@@ -41,7 +41,8 @@ final class Guard {
             }
             // (Android tells a VPN's owner only to that owner: a VPN whose
             // owner is not said is someone else's)
-            if (caps.getOwnerUid() != me) {
+            // (getOwnerUid is API 29, the app's minimum: review 3, J7)
+            if (Build.VERSION.SDK_INT < 29 || caps.getOwnerUid() != me) {
                 return true;
             }
         }
@@ -56,7 +57,13 @@ final class Guard {
             return false;
         }
         NotificationManager nm = c.getSystemService(NotificationManager.class);
-        return nm != null && nm.areNotificationsEnabled();
+        if (nm == null || !nm.areNotificationsEnabled()) {
+            return false;
+        }
+        // the observer's own category may be blocked while the app's are
+        // on (review 3, J1)
+        android.app.NotificationChannel ch = nm.getNotificationChannel(DnsVpnService.CHANNEL);
+        return ch == null || ch.getImportance() != NotificationManager.IMPORTANCE_NONE;
     }
 
     /** Why the observer must not start now, or null. */

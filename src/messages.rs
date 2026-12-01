@@ -210,11 +210,15 @@ impl Worker {
         if let Some(why) = &self.no_send {
             return Some(why.clone());
         }
-        let list = self
+        // (a list that can't be read blocks: review 2, N-L4)
+        let list = match self
             .dev
             .adb
             .devices(&buddy_adb::Ctl::timeout(Duration::from_secs(5)))
-            .ok()?;
+        {
+            Ok(l) => l,
+            Err(e) => return Some(format!("the device list can't be read ({e})")),
+        };
         let n = list.iter().filter(|e| e.serial == self.key.serial).count();
         (n > 1).then(|| {
             "another device has the same serial: sending is off while both are attached".into()
@@ -561,12 +565,27 @@ impl Worker {
         self.emit(MsgEvent::Done("Send".into(), text));
     }
 
+    /// Forgets a send: only by the outbox's owner, under the send's lease
+    /// (review 2, N-L3); refused (and said) otherwise.
     fn forget(&mut self, r: &str) {
-        if let Some(ob) = &self.outbox {
-            let _ = ob.forget(r);
+        if let Some(why) = self.view_only() {
+            self.emit(MsgEvent::Done(
+                "Forget".into(),
+                Err(format!("not forgotten: {why}")),
+            ));
+            return;
         }
-        self.entries.retain(|e| e.client_ref != r);
-        self.snapshot(Vec::new());
+        let Some(ob) = &self.outbox else { return };
+        match ob.forget(r) {
+            Ok(()) => {
+                self.entries.retain(|e| e.client_ref != r);
+                self.snapshot(Vec::new());
+            }
+            Err(e) => self.emit(MsgEvent::Done(
+                "Forget".into(),
+                Err(format!("not forgotten: {e}")),
+            )),
+        }
     }
 
     fn resolve_ref(&mut self, r: &str, gap: u64) {
@@ -590,6 +609,18 @@ impl Worker {
     /// Reads the outbox again and asks the phone about every open send of
     /// this phone; commands that came meanwhile are served between them.
     fn check_open(&mut self, gap: u64) {
+        // the outbox's owner gone (another window closed, a predecessor's
+        // call ended): this worker serves it from now on (review 2, N-L4)
+        if self.claim.is_none()
+            && let Some(ob) = &self.outbox
+            && let Ok(Some(c)) = ob.claim()
+        {
+            self.claim = Some(c);
+            self.emit(MsgEvent::State {
+                connected: self.session.as_ref().is_some_and(Session::is_open),
+                detail: self.no_send.clone().unwrap_or_default(),
+            });
+        }
         self.reload();
         let open: Vec<String> = self
             .entries

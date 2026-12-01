@@ -98,16 +98,19 @@ impl FbPane {
                     Err(e) => self.vars_error = Some(e),
                 }
             }
-            fb::FbEvent::Checked { result, .. } => {
+            fb::FbEvent::Checked {
+                image,
+                partition,
+                slot,
+                result,
+                ..
+            } => {
                 self.check_since = None;
                 match result {
                     Ok(c) => {
-                        self.checked = Some((
-                            PathBuf::from(self.image.trim()),
-                            self.partition.trim().to_owned(),
-                            c,
-                        ));
-                        self.checked_slot = Some(self.slot);
+                        // (what was asked about, not what the fields say now)
+                        self.checked = Some((image, partition, c));
+                        self.checked_slot = Some(slot);
                         self.notice = None;
                     }
                     Err(e) => {
@@ -311,6 +314,7 @@ impl FbPane {
                         self.key.clone(),
                         PathBuf::from(self.image.trim()),
                         part,
+                        self.slot,
                         size,
                     );
                 }

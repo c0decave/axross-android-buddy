@@ -45,6 +45,8 @@ pub struct ScreenPane {
     pub accept: Option<[u8; 32]>,
     /// The installed companion's SHA-256 when it is not a release.
     pub untrusted: Option<String>,
+    /// Taps and keys go through ADB by the user's choice (review 2, N-M1).
+    pub adb_control: bool,
     press: Option<Press>,
     /// The wheel's movement not sent yet.
     scroll_acc: f32,
@@ -69,9 +71,10 @@ impl Default for ScreenPane {
             detail: String::new(),
             info: None,
             use_companion: true,
-            allow_unpinned: std::env::var_os("BUDDY_COMPANION_UNPINNED").is_some(),
+            allow_unpinned: buddy_companion::setup::test_unpinned(),
             accept: None,
             untrusted: None,
+            adb_control: false,
             press: None,
             scroll_acc: 0.0,
             view_rect: None,
@@ -113,6 +116,7 @@ impl ScreenPane {
         if let Some(l) = self.link.take() {
             l.stop();
         }
+        self.adb_control = false;
         self.state = LinkState::Stopped;
     }
 
@@ -132,6 +136,7 @@ impl ScreenPane {
             LinkEvent::Recording(r) => self.recording = r,
             LinkEvent::PhoneRecording(on) => self.phone_recording = on,
             LinkEvent::Untrusted(d) => self.untrusted = Some(d),
+            LinkEvent::AdbControl(on) => self.adb_control = on,
         }
     }
 
@@ -387,11 +392,40 @@ impl ScreenPane {
             if !missing.is_empty() {
                 ui.label(
                     RichText::new(format!(
-                        "Off in the companion app on the phone: {} (what needs it is refused; keys still go through ADB).",
+                        "Off in the companion app on the phone: {} (what needs it is refused: taps, keys and typing too).",
                         missing.join(", ")
                     ))
                     .weak(),
                 );
+            }
+            if !i.control {
+                // (review 2, N-M1: steering the phone over ADB is the
+                // user's own, said choice - never a fallback)
+                ui.horizontal(|ui| {
+                    let label = if self.adb_control {
+                        "Stop control over ADB"
+                    } else {
+                        "Control over ADB…"
+                    };
+                    if ui
+                        .button(label)
+                        .on_hover_text(
+                            "Taps, keys and typing through `adb shell input`: the companion's \
+                             \"control\" switch on the phone does not apply to ADB.",
+                        )
+                        .clicked()
+                    {
+                        self.send(Cmd2::AdbControl(!self.adb_control));
+                    }
+                    if self.adb_control {
+                        ui.label(
+                            RichText::new(
+                                "Control over ADB is on: the phone's switch is off, and you steer it anyway.",
+                            )
+                            .color(crate::theme::palette(ui.ctx()).warn),
+                        );
+                    }
+                });
             }
             if i.control && !i.accessibility {
                 ui.horizontal(|ui| {

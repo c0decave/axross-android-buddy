@@ -36,6 +36,45 @@ pub const PINNED: &[(&str, &str)] = &[
     ),
 ];
 
+/// The companion release the live view needs (protocol 2, revision 3). A
+/// release of the buddy is refused while it is not in [`PINNED`] (review 2,
+/// N-M4): `cargo build --release --features release` fails then, and so
+/// does CI's release gate.
+pub const NEEDED_RELEASE: &str = "0.2.0";
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `version` has a pinned digest (a 64-hex SHA-256).
+pub const fn pinned(version: &str) -> bool {
+    let mut i = 0;
+    while i < PINNED.len() {
+        if same(PINNED[i].0, version) && PINNED[i].1.len() == 64 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The tests' fakes: `BUDDY_COMPANION_UNPINNED` trusts any APK - in a
+/// debug build only; a release build ignores it (review 2, N-L9).
+pub fn test_unpinned() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("BUDDY_COMPANION_UNPINNED").is_some()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Trust {
     /// Accept any APK whose digest is not a known release (the tests'

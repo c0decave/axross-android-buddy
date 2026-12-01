@@ -144,6 +144,9 @@ fn a_reused_transport_id_never_reaches_another_phone() {
     let a = f.add_phone("PHONE_A", pa);
     let b = f.add_phone("PHONE_B", pb);
     let da = device(&f, "PHONE_A", a);
+    // (phone B's handle before the swap: after it, f.phone(b) is phone A -
+    // review 2's note on this test)
+    let phone_b = f.phone(b);
     // the server restarts: ids swapped
     f.swap_ids(a, b);
     let paths: Vec<Vec<u8>> = (0..5)
@@ -152,8 +155,7 @@ fn a_reused_transport_id_never_reaches_another_phone() {
     let e = files::delete(&da, &paths, &Cancel::new()).unwrap_err();
     assert!(e.to_string().contains("changed"), "{e}");
     // phone B (now on A's old id) lost nothing, and ran no rm
-    let pb = f.phone(b);
-    let pb = pb.lock().unwrap();
+    let pb = phone_b.lock().unwrap();
     assert!(pb.files.contains_key(&b"/sdcard/Download/f0"[..]));
     assert!(
         !pb.commands.iter().any(|c| c.starts_with("rm ")),

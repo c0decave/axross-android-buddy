@@ -34,6 +34,11 @@ serde_json = "1.0.154"
 # (custom themes: a TOML file in the config folder)
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde"] }
 
+[features]
+# A release build: refuses to compile while the companion release the live
+# view needs is not pinned (crates/buddy-companion/src/setup.rs).
+release = []
+
 [dev-dependencies]
 buddy-fake = { path = "crates/buddy-fake" }
 # (the themes' pictures: the main screens rendered in each theme)

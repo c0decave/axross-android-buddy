@@ -108,7 +108,7 @@ enum Msg {
 /// Makes folders on the phone, many in one `mkdir -p`.
 pub fn mkdir_many(dev: &Device, dirs: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
     let head = Cmd::new("mkdir").lit("-p").lit("--");
-    for c in crate::cmd::with_paths(&head, dirs, dev.batch_bytes())? {
+    for c in dev.with_paths(&head, dirs)? {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
@@ -337,7 +337,7 @@ fn lane(
         // (part files of this lane are removed again)
         let parts: Vec<Vec<u8>> = renames.iter().map(|(p, _, _)| p.clone()).collect();
         let head = Cmd::new("rm").lit("-f").lit("--");
-        if let Ok(cmds) = crate::cmd::with_paths(&head, &parts, dev.batch_bytes()) {
+        if let Ok(cmds) = dev.with_paths(&head, &parts) {
             for c in cmds {
                 let _ = dev.run(&c, &Ctl::timeout(SHORT));
             }
@@ -367,7 +367,7 @@ fn finish_renames(
     for (part, dst, _) in renames.iter() {
         parts.push(Cmd::new("mv").lit("-f").lit("--").path(part)?.path(dst)?);
     }
-    for c in crate::cmd::joined(parts, dev.batch_bytes()) {
+    for c in dev.joined(parts) {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }

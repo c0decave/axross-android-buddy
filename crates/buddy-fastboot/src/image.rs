@@ -166,15 +166,15 @@ pub fn check_image(
             |at: usize, m: &[u8]| head.len() >= at + m.len() && &head[at..at + m.len()] == m;
         let missing = match base {
             "boot" | "recovery" | "init_boot" if !magic(0, b"ANDROID!") => {
-                Some("a boot image header (ANDROID!)")
+                Some("boot image header (ANDROID!)")
             }
             "vendor_boot" | "vendor_kernel_boot" if !magic(0, b"VNDRBOOT") => {
-                Some("a vendor boot header (VNDRBOOT)")
+                Some("vendor boot header (VNDRBOOT)")
             }
-            "dtbo" if !magic(0, &[0xd7, 0xb7, 0xab, 0x1e]) => Some("a DT table header (dtbo)"),
-            b if b.starts_with("vbmeta") && !magic(0, b"AVB0") => Some("a vbmeta header (AVB0)"),
+            "dtbo" if !magic(0, &[0xd7, 0xb7, 0xab, 0x1e]) => Some("DT table header (dtbo)"),
+            b if b.starts_with("vbmeta") && !magic(0, b"AVB0") => Some("vbmeta header (AVB0)"),
             b if FILE_SYSTEMS.contains(&b) && !file_system(head) => {
-                Some("an ext4, EROFS or F2FS file system")
+                Some("ext4, EROFS or F2FS file system")
             }
             _ => None,
         };

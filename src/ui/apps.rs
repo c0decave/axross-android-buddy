@@ -252,15 +252,20 @@ impl AppsPane {
             }
             // (for the phone's current user only; the others are named:
             // buddy review 1, M8 - needs the details read)
+            // (and only when the phone said who that is: review 2, N-L11)
             let details = self.details.as_ref().filter(|(p, _)| p == &name).and_then(|(_, d)| d.as_ref().ok());
+            let user = details.and_then(|d| d.current_user);
             if ui
-                .add_enabled(details.is_some(), egui::Button::new("Uninstall…"))
-                .on_disabled_hover_text("Reading the app's details…")
+                .add_enabled(user.is_some(), egui::Button::new("Uninstall…"))
+                .on_disabled_hover_text(if details.is_some() {
+                    "The phone did not say its current user: nothing is uninstalled"
+                } else {
+                    "Reading the app's details…"
+                })
                 .clicked()
-                && let Some(d) = details
+                && let (Some(d), Some(user)) = (details, user)
             {
                 let system = pkg.as_ref().is_some_and(|p| p.system);
-                let user = d.current_user;
                 let others: Vec<String> = d
                     .installed_users
                     .iter()

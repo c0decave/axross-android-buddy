@@ -97,13 +97,25 @@ fn stub(bin: &Path, name: &str, body: &str) {
 
 /// Runs the script once. `apex`: Android 14+ (the APEX store in use).
 fn run(scen: &str, apex: bool, ca_name: &str, ca: &str) -> Run {
-    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("overlay-{scen}"));
+    run_with(scen, apex, ca_name, ca, None)
+}
+
+/// As [`run`], the legacy store holding one file more (`extra`).
+fn run_with(scen: &str, apex: bool, ca_name: &str, ca: &str, extra: Option<&str>) -> Run {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "overlay-{scen}{}",
+        extra.map(|e| format!("-{e}")).unwrap_or_default()
+    ));
     let _ = fs::remove_dir_all(&root);
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
     let d = root.join("system-cacerts");
     let a = root.join("apex-cacerts");
-    originals(&d, &["6187b673.0", "02639f60.0", "aaaaaaaa.0"], SYS_LABEL);
+    let mut legacy_names = vec!["6187b673.0", "02639f60.0", "aaaaaaaa.0"];
+    if let Some(e) = extra {
+        legacy_names.push(e);
+    }
+    originals(&d, &legacy_names, SYS_LABEL);
     if apex {
         originals(
             &a,
@@ -214,7 +226,8 @@ mount)
   exit 0;;
 umount) [ -e {r}/ns-$pid ] || exit 1; rm -f {r}/ns-$pid; exit 0;;
 ls) [ -e {r}/ns-$pid ]; exit;;
-cat) [ -e {r}/ns-$pid ] || exit 1;;
+cat) [ -e {r}/ns-$pid ] || exit 1
+     [ "{scen}" = appstale ] && [ $pid = 5000 ] && exit 1;;
 esac
 exec "$@""#
         ),
@@ -503,4 +516,30 @@ fn the_answer_without_an_end_is_never_called_unchanged() {
     // su never ran it: unchanged
     let e = buddy_cert::android::overlay_outcome("", "su: permission denied").unwrap_err();
     assert!(e.contains("not changed"), "{e}");
+}
+
+/// Review 2, N-L5: on Android 14 the legacy store already holds the new
+/// name (a module's copy of the CA): a clean undo is reported as rolled
+/// back, not "unknown".
+#[test]
+fn a_legacy_store_with_the_new_name_still_rolls_back_cleanly() {
+    let r = run_with("zygotefail", true, "0badcafe.0", NEW, Some("0badcafe.0"));
+    assert_ne!(r.status, 0);
+    assert!(r.last().starts_with("BUDDY-CA-ROLLED-BACK"), "{}", r.out);
+    let mut want = legacy();
+    want.push(("0badcafe.0".into(), "ORIGINAL 0badcafe.0\n".into()));
+    want.sort();
+    assert_eq!(r.d(), want);
+    assert_eq!(r.a(), apex_store());
+    assert!(!Run::mounted(&r.a) && !Run::mounted(&r.d));
+}
+
+/// Review 2, N-L6: an app counts as rebound only when the new CA reads
+/// back in its namespace.
+#[test]
+fn an_app_is_rebound_only_when_it_reads_back() {
+    let r = run("appstale", true, "0badcafe.0", NEW);
+    assert_eq!(r.status, 0, "{}", r.out);
+    let o = buddy_cert::android::overlay_outcome(&r.out, "").unwrap();
+    assert_eq!((o.apps_bound, o.apps_missed), (2, 1));
 }

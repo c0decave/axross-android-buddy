@@ -924,6 +924,19 @@ impl App {
                 .info
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
         }
+        // (SPEC 2.2, review 2 N-L2: a phone whose serial another device
+        // shares gets no destructive action - a reboot is not one)
+        let twin = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
+        let ask = match ask {
+            Some((_, _, _, action)) if twin && !matches!(action, AskAction::Reboot(_)) => {
+                s.notice = Some((
+                    "Another device has this phone's serial: changes that lose data are off until only one is attached.".into(),
+                    true,
+                ));
+                None
+            }
+            other => other,
+        };
         if let Some((title, body, confirm, action)) = ask
             && identity.is_some()
         {

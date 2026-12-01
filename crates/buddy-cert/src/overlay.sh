@@ -45,7 +45,12 @@ reads_as() { sums "$1" "$T/now.sum" && cmp -s "$T/now.sum" "$2"; }
 # signal can come between a mount and its note).
 gone() {
   if [ "$1" = self ]; then
-    [ ! -e "$2/$NEW" ]
+    if [ "$2" = "$D" ] && [ -n "$PRE_D" ]; then
+      # (the legacy store had that name already: its own contents tell)
+      reads_as "$D" "$T/d-before.sum"
+    else
+      [ ! -e "$2/$NEW" ]
+    fi
   else
     ! nsenter --mount="/proc/$1/ns/mnt" -- ls "$2/$NEW" >/dev/null 2>&1
   fi
@@ -129,6 +134,11 @@ chcon "$DL" "$S" || fail "chcon $DL failed"
 reads_as "$S" "$T/want.sum" || fail "the staged copy is not the store plus the new CA"
 labels_ok "$S" || fail "staged: $WHY"
 
+# where the new name was visible before the switch (review 2, N-L5: the
+# legacy store may hold it, e.g. a module's copy of the same CA)
+PRE_D=
+[ -e "$D/$NEW" ] && PRE_D=1
+
 # 3. only now the store itself
 # (each place is noted before its mount: the undo looks at what is there)
 STATE=switching
@@ -169,7 +179,9 @@ if [ "$SRC" = "$A" ]; then
     case "$SEEN" in *" $p "*) continue;; esac
     SEEN="$SEEN$p "
     UNDO="$p:$A $UNDO"
-    if nsenter --mount="/proc/$p/ns/mnt" -- mount --bind "$D" "$A" 2>/dev/null; then
+    # rebound only when read back there (review 2, N-L6)
+    if nsenter --mount="/proc/$p/ns/mnt" -- mount --bind "$D" "$A" 2>/dev/null \
+      && [ "$(nsenter --mount="/proc/$p/ns/mnt" -- cat "$A/$NEW" 2>/dev/null | cksum)" = "$C" ]; then
       OK=$((OK + 1))
     else
       MISS=$((MISS + 1))

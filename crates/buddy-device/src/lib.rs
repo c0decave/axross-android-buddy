@@ -23,14 +23,15 @@ pub use cmd::Cmd;
 pub const MAX_OUTPUT: usize = 64 * 1024 * 1024;
 /// A short command's deadline.
 pub const SHORT: Duration = Duration::from_secs(15);
-/// The longest command for an adbd before Android 7 (no `shell_v2`): its
-/// service name may be 4096 bytes in all, and a longer OPEN can abort the
-/// whole adb server (buddy review 1, L11).
-pub const MAX_CMD_OLD: usize = 4096 - 64;
-/// The longest command otherwise (the server's request limit, less the
-/// service's prefix).
-pub const MAX_CMD: usize = buddy_adb::conn::MAX_REQUEST - 64;
-/// What batched commands (many paths) are cut to: well below the limits.
+/// The longest service for an adbd before Android 7 (no `shell_v2`): 4096
+/// bytes in all with its NUL, and a longer OPEN can abort the whole adb
+/// server (buddy review 1, L11). Counted on the service as sent - the v1
+/// wrapper quotes the command once more (review 2, N-L1).
+pub const MAX_CMD_OLD: usize = 4096 - 1;
+/// The longest service otherwise (the server's request limit).
+pub const MAX_CMD: usize = buddy_adb::conn::MAX_REQUEST;
+/// What batched commands (many paths) are cut to, as sent: well below the
+/// limits.
 pub const BATCH_CMD_OLD: usize = 3 * 1024;
 pub const BATCH_CMD: usize = 12 * 1024;
 
@@ -40,17 +41,41 @@ pub struct Device {
     pub adb: Adb,
     pub t: Transport,
     pub features: Features,
+    /// The phone's android_id as read when it was opened (None where it
+    /// can't be read): what tells twins with one serial apart.
+    pub android_id: Option<String>,
 }
 
 impl Device {
     /// Binds to `t` and reads its features.
     pub fn open(adb: &Adb, t: &Transport, ctl: &Ctl) -> Result<Device> {
         let features = adb.features(t, ctl)?;
-        Ok(Device {
+        let mut d = Device {
             adb: adb.clone(),
             t: t.clone(),
             features,
-        })
+            android_id: None,
+        };
+        d.android_id = d.read_android_id();
+        Ok(d)
+    }
+
+    /// `settings get secure android_id`, when the phone says one.
+    fn read_android_id(&self) -> Option<String> {
+        let t = self
+            .text(
+                &Cmd::new("settings")
+                    .lit("get")
+                    .lit("secure")
+                    .lit("android_id"),
+            )
+            .ok()?;
+        let id = t.trim();
+        (!id.is_empty()
+            && id != "null"
+            && id.len() <= 64
+            && id.bytes().all(|c| c.is_ascii_alphanumeric()))
+        .then(|| id.to_owned())
     }
 
     /// The longest command this phone's adbd takes.
@@ -71,22 +96,78 @@ impl Device {
         }
     }
 
+    /// The bytes `cmd` takes as the service sent for it (run, not exec).
+    pub fn cost(&self, cmd: &Cmd) -> usize {
+        shell::service_len(&self.features, cmd.bytes())
+    }
+
     fn check_len(&self, cmd: &Cmd) -> Result<()> {
-        if cmd.bytes().len() > self.max_cmd() {
+        let n = self.cost(cmd);
+        if n > self.max_cmd() {
             return Err(buddy_adb::AdbError::Refused(format!(
-                "the command is too long for this phone ({} bytes, at most {})",
-                cmd.bytes().len(),
+                "the command is too long for this phone ({n} bytes as sent, at most {})",
                 self.max_cmd()
             )));
         }
         Ok(())
     }
 
+    /// Commands joined with `;` into as few as fit [`Device::batch_bytes`]
+    /// each, as sent (one alone may be longer: it goes by itself).
+    pub fn joined(&self, parts: Vec<Cmd>) -> Vec<Cmd> {
+        let budget = self.batch_bytes();
+        let mut out: Vec<Cmd> = Vec::new();
+        for p in parts {
+            match out.last_mut() {
+                Some(c) if self.cost(&c.clone().then(p.clone())) <= budget => {
+                    *c = c.clone().then(p);
+                }
+                _ => out.push(p),
+            }
+        }
+        out
+    }
+
+    /// `head` with as many of `paths` as fit [`Device::batch_bytes`] per
+    /// command, as sent.
+    pub fn with_paths(&self, head: &Cmd, paths: &[Vec<u8>]) -> Result<Vec<Cmd>> {
+        let budget = self.batch_bytes();
+        let mut out = Vec::new();
+        let mut c = head.clone();
+        let mut n = 0;
+        for p in paths {
+            let next = c.clone().path(p)?;
+            if n > 0 && self.cost(&next) > budget {
+                out.push(std::mem::replace(&mut c, head.clone().path(p)?));
+                n = 1;
+                continue;
+            }
+            c = next;
+            n += 1;
+        }
+        if n > 0 {
+            out.push(c);
+        }
+        Ok(out)
+    }
+
     /// Ok when this device's transport still leads to this device (an adb
     /// server restart numbers transports anew): asked before each command
     /// of work that spans many (buddy review 1, M6).
+    ///
+    /// Twins share a serial: the phone's android_id is asked too, over the
+    /// transport, so a server restart that swapped two twins' ids stops
+    /// the work (review 2, N-L2).
     pub fn still_same(&self) -> Result<()> {
-        self.adb.still_same(&self.t, &Ctl::timeout(SHORT))
+        self.adb.still_same(&self.t, &Ctl::timeout(SHORT))?;
+        if let Some(id) = &self.android_id
+            && self.read_android_id().as_ref() != Some(id)
+        {
+            return Err(buddy_adb::AdbError::Refused(
+                "the phone's connection now leads to another phone (the adb server restarted): stopped".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Runs a command; its output whatever the status.
@@ -114,7 +195,11 @@ impl Device {
 
     /// Binary-clean output (`exec:`).
     pub fn exec(&self, cmd: &Cmd, ctl: &Ctl, max: usize) -> Result<Vec<u8>> {
-        self.check_len(cmd)?;
+        if b"exec:".len() + cmd.len() > self.max_cmd() {
+            return Err(buddy_adb::AdbError::Refused(
+                "the command is too long for this phone".into(),
+            ));
+        }
         shell::exec(&self.adb, &self.t, cmd.bytes(), ctl, max)
     }
 }

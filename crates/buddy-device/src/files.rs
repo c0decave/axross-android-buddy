@@ -188,7 +188,7 @@ fn resolve_all(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<V
         );
     }
     let mut out = Vec::with_capacity(paths.len());
-    for c in crate::cmd::joined(parts, dev.batch_bytes()) {
+    for c in dev.joined(parts) {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
@@ -236,7 +236,7 @@ pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
         }
     }
     let head = Cmd::new("rm").lit("-rf").lit("--");
-    for c in crate::cmd::with_paths(&head, paths, dev.batch_bytes())? {
+    for c in dev.with_paths(&head, paths)? {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }

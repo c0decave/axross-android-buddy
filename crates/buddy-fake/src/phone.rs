@@ -85,6 +85,8 @@ pub struct Phone {
     pub su: bool,
     /// `settings get secure android_id` (each phone made has its own).
     pub android_id: String,
+    /// `am get-current-user` fails (an old or odd phone).
+    pub no_current_user: bool,
     /// Symlinks for `readlink -f` (a path, what it leads to).
     pub links: Vec<(Vec<u8>, Vec<u8>)>,
     /// Install sessions: id -> the APKs written.
@@ -151,6 +153,7 @@ impl Phone {
         ]);
         Phone {
             android_id,
+            no_current_user: false,
             links: vec![
                 (b"/sdcard".to_vec(), b"/storage/emulated/0".to_vec()),
                 (

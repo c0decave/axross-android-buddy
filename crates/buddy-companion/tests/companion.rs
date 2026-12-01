@@ -397,3 +397,29 @@ fn events_are_bounded_in_bytes() {
     let ev = s.events().recv_timeout(Duration::from_secs(10)).unwrap();
     assert_eq!(ev.name, "messages.changed");
 }
+
+/// Review 2, N-L8: with no call waiting, a frame above the event cap is
+/// dropped before it is parsed - also one that is not even JSON (it would
+/// have ended the session, after costing its parse).
+#[test]
+fn an_oversized_frame_without_a_call_is_dropped_unparsed() {
+    use buddy_companion::session::MAX_EVENT_JSON;
+    let f = FakeServer::start();
+    let c = FakeCompanion::new();
+    let hub = c.hub.clone();
+    let (_d, _id, _i, _t, s) = connected(&f, c);
+    let mut junk = vec![b'['; MAX_EVENT_JSON + 100];
+    junk[0] = b'x';
+    let mut frame = ((junk.len() + 1) as u32).to_be_bytes().to_vec();
+    frame.push(1); // JSON
+    frame.extend_from_slice(&junk);
+    for tx in hub.lock().unwrap().iter() {
+        tx.send(frame.clone()).unwrap();
+    }
+    let t = Instant::now();
+    while s.dropped().0 < 1 {
+        assert!(t.elapsed() < Duration::from_secs(10), "not dropped");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(s.is_open(), "{}", s.reason());
+}

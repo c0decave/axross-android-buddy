@@ -544,6 +544,14 @@ fn read_loop(
         };
         match f {
             Frame::Json(b) => {
+                // (review 2, N-L8) with no call waiting for an answer, a
+                // frame can only be an event: one above the event cap is
+                // dropped before it is parsed (a hostile 16 MiB array would
+                // otherwise cost half a GiB to parse first)
+                if b.len() > MAX_EVENT_JSON && pending.lock().unwrap().is_empty() {
+                    dropped_events.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
                 let Ok(v) = serde_json::from_slice::<Value>(&b) else {
                     return Some("a frame that is not JSON".into());
                 };

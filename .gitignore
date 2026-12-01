@@ -1,3 +1,4 @@
 /target
 *.orig
 *.rej
+__pycache__/

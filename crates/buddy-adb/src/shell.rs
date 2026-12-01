@@ -185,6 +185,18 @@ pub fn marker() -> String {
     format!("{:016x}{:016x}", words[0], words[1])
 }
 
+/// The bytes of the service a command is sent as: `shell,v2,raw:<cmd>`, or
+/// for an adbd without shell_v2 `shell:sh -c '<cmd quoted>'; echo <tag> $?`
+/// - every `'` of the command four bytes there (review 2, N-L1).
+pub fn service_len(features: &Features, cmd: &[u8]) -> usize {
+    if features.shell_v2 {
+        b"shell,v2,raw:".len() + cmd.len()
+    } else {
+        let tag = format!("__BUDDY_RC_{}__", marker());
+        b"shell:sh -c ".len() + quote(cmd).len() + format!("; echo {tag} $?").len()
+    }
+}
+
 fn run_v1(
     adb: &Adb,
     t: &Transport,

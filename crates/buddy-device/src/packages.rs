@@ -118,12 +118,14 @@ fn success(out: &[u8]) -> Result<()> {
     }
 }
 
-/// The phone's current user (`am get-current-user`; 0 where it can't say).
-pub fn current_user(dev: &Device) -> u32 {
-    dev.text(&Cmd::new("am").lit("get-current-user"))
-        .ok()
-        .and_then(|t| t.trim().parse().ok())
-        .unwrap_or(0)
+/// The phone's current user (`am get-current-user`). An error when it
+/// can't say: never a guess of 0 - with a second user in front that would
+/// uninstall for the owner (review 2, N-L11).
+pub fn current_user(dev: &Device) -> Result<u32> {
+    let t = dev.text(&Cmd::new("am").lit("get-current-user"))?;
+    t.trim()
+        .parse()
+        .map_err(|_| AdbError::Fail("the phone did not say its current user".into()))
 }
 
 /// Uninstalls `package` for `user` only (buddy review 1, M8): other users
@@ -265,8 +267,9 @@ pub struct Details {
     pub version_code: Option<u64>,
     /// The users that have it installed (`User N: ... installed=true`).
     pub installed_users: Vec<u32>,
-    /// The phone's current user (filled by [`details`]).
-    pub current_user: u32,
+    /// The phone's current user (filled by [`details`]; None when it can't
+    /// be read: then nothing is uninstalled).
+    pub current_user: Option<u32>,
     /// Runtime permissions of user 0: (name, granted).
     pub runtime: Vec<(String, bool)>,
     /// Permissions the app asks for.
@@ -390,7 +393,7 @@ pub fn details(dev: &Device, package: &str) -> Result<Details> {
         &Ctl::timeout(Duration::from_secs(30)),
     )?;
     let mut d = parse_details(&out.stdout_text(), package)?;
-    d.current_user = current_user(dev);
+    d.current_user = current_user(dev).ok();
     Ok(d)
 }
 

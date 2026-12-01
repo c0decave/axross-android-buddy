@@ -85,7 +85,7 @@ impl Default for MessagesPane {
             outbox_dir: None,
             forget: None,
             privacy: false,
-            allow_unpinned: std::env::var_os("BUDDY_COMPANION_UNPINNED").is_some(),
+            allow_unpinned: buddy_companion::setup::test_unpinned(),
             accept: None,
             untrusted: None,
             view: View::Threads,
@@ -191,6 +191,11 @@ impl MessagesPane {
             again,
             client_ref: buddy_companion::auth::client_ref(),
         });
+    }
+
+    #[doc(hidden)]
+    pub fn forget_for_tests(&mut self, client_ref: &str) {
+        self.cmd(MsgCmd::Forget(client_ref.to_owned()));
     }
 
     /// The question answered yes. A new send stays pending (Send off)

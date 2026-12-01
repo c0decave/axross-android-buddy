@@ -363,3 +363,27 @@ fn cancelled_before_the_hand_over_is_not_sent() {
     assert_eq!(d.summary(), Summary::NotSent);
     assert_eq!(d.phase, Phase::Done);
 }
+
+/// Review 2, N-L3: Forget takes the send's lease; a send in flight is not
+/// forgotten under its owner.
+#[test]
+fn forget_waits_for_the_lease() {
+    let root = tmp("forget");
+    let owner = Outbox::open(&root, "phone:X:android_id:abc").unwrap();
+    let view = Outbox::open(&root, "phone:X:android_id:abc").unwrap();
+    let mut e = Entry::new(vec!["+15550100".into()], "hi".into(), -1, "store".into(), 5);
+    owner.put(&e).unwrap();
+    let lease = owner.lease(&e.client_ref).unwrap().expect("lease");
+    e.phase = Phase::Handed;
+    e.set_all(State::Sending);
+    owner.put(&e).unwrap();
+    let err = view.forget(&e.client_ref).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    e.set_all(State::Accepted);
+    owner.put(&e).unwrap();
+    drop(lease);
+    assert!(owner.get(&e.client_ref).unwrap().is_some());
+    // once nobody holds it: forgotten
+    view.forget(&e.client_ref).unwrap();
+    assert!(owner.get(&e.client_ref).unwrap().is_none());
+}

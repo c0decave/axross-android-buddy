@@ -75,41 +75,6 @@ impl Cmd {
     }
 }
 
-/// Commands joined with `;` into as few commands as fit in `budget` bytes
-/// each (one alone may be longer: it goes by itself).
-pub fn joined(parts: Vec<Cmd>, budget: usize) -> Vec<Cmd> {
-    let mut out: Vec<Cmd> = Vec::new();
-    for p in parts {
-        match out.last_mut() {
-            Some(c) if c.len() + 2 + p.len() <= budget => {
-                let last = std::mem::replace(c, Cmd(Vec::new()));
-                *c = last.then(p);
-            }
-            _ => out.push(p),
-        }
-    }
-    out
-}
-
-/// `head` with as many of `paths` as fit in `budget` bytes per command.
-pub fn with_paths(head: &Cmd, paths: &[Vec<u8>], budget: usize) -> Result<Vec<Cmd>> {
-    let mut out = Vec::new();
-    let mut c = head.clone();
-    let mut n = 0;
-    for p in paths {
-        if n > 0 && c.len() + Cmd::path_cost(p) > budget {
-            out.push(std::mem::replace(&mut c, head.clone()));
-            n = 0;
-        }
-        c = c.path(p)?;
-        n += 1;
-    }
-    if n > 0 {
-        out.push(c);
-    }
-    Ok(out)
-}
-
 /// An Android package name: `[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+`,
 /// at most 255 characters.
 pub fn is_package(s: &str) -> bool {

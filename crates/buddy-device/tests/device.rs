@@ -219,7 +219,7 @@ fn packages_list_install_uninstall_export() {
         b"PK\x03\x04apk"
     );
     // for the current user only (review 1, M8)
-    let user = packages::current_user(&d);
+    let user = packages::current_user(&d).unwrap();
     assert_eq!(user, 0);
     packages::uninstall(&d, "org.example.notes", user).unwrap();
     assert!(

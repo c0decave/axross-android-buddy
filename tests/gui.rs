@@ -678,6 +678,61 @@ fn switches_off_on_the_phone_are_not_bypassed() {
     assert!(inputs(&f, id).is_empty());
 }
 
+/// Review 2, N-M1: with "control" off on the phone, keys and the toolbar's
+/// global actions do not go through ADB either - until the user chooses
+/// "Control over ADB" (said in the window), and only then.
+#[test]
+fn keys_respect_the_control_switch() {
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        control: false,
+        ..FakeCompanion::new()
+    };
+    let (mut g, key, id) = live(&f, c);
+    g.until(Duration::from_secs(10), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    let keyevents = |f: &FakeServer| -> Vec<String> {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("input "))
+            .cloned()
+            .collect()
+    };
+    {
+        let s = &g.app.sessions[&key].screen;
+        assert!(!s.info.clone().unwrap().control);
+        s.send(axross_android_buddy::link::Cmd2::Global("home"));
+        s.send(axross_android_buddy::link::Cmd2::Key(61)); // Tab
+        s.send(axross_android_buddy::link::Cmd2::Key(66)); // Enter
+    }
+    g.until(Duration::from_secs(5), "refused", |a| {
+        a.sessions[&key]
+            .screen
+            .notice
+            .as_ref()
+            .is_some_and(|(t, err)| *err && t.contains("remote control is off"))
+    });
+    g.for_time(Duration::from_millis(500));
+    assert!(keyevents(&f).is_empty(), "{:?}", keyevents(&f));
+    // the user's explicit choice: then keys go, and the window says so
+    g.app.sessions[&key]
+        .screen
+        .send(axross_android_buddy::link::Cmd2::AdbControl(true));
+    g.until(Duration::from_secs(5), "chosen", |a| {
+        a.sessions[&key].screen.adb_control
+    });
+    g.app.sessions[&key]
+        .screen
+        .send(axross_android_buddy::link::Cmd2::Key(66));
+    g.until(Duration::from_secs(5), "the key sent", |_| {
+        keyevents(&f).iter().any(|c| c == "input keyevent 66")
+    });
+}
+
 /// Review 1, M2: the screen switch off, or the capture not allowed, stops
 /// the view and says so; mirroring over ADB is the user's own choice.
 #[test]
@@ -1347,6 +1402,102 @@ fn twins_keep_their_outboxes_apart_and_do_not_send() {
             .len();
         assert_eq!(n, 0);
     }
+}
+
+/// Review 2, N-L2 (SPEC 2.2): while two devices share a serial, no change
+/// that loses data is even asked about on either.
+#[test]
+fn twins_get_no_destructive_questions() {
+    let f = FakeServer::start();
+    f.add_phone("TWINX", Phone::default());
+    f.add_phone("TWINX", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "both listed", |a| {
+        a.sessions.len() == 2
+    });
+    let key = g.app.sessions.keys().next().cloned().unwrap();
+    g.app.selected = Some(key.clone());
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions[&key].device.is_some()
+    });
+    let apk = std::env::temp_dir().join(format!("buddy-twin-{}.apk", std::process::id()));
+    std::fs::write(&apk, b"PK\x03\x04apk").unwrap();
+    {
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Apps;
+        let dev = s.device.clone().unwrap();
+        s.apps.set_downgrade(true);
+        s.apps.install(&g.app.jobs, &key, &dev, apk.clone());
+    }
+    g.until(Duration::from_secs(5), "refused", |a| {
+        a.sessions[&key]
+            .notice
+            .as_ref()
+            .is_some_and(|(t, err)| *err && t.contains("Another device has this phone's serial"))
+    });
+    assert!(g.app.ask.is_none());
+    let _ = std::fs::remove_file(&apk);
+}
+
+/// Review 2, N-L4: a window that only looked at a phone's outbox serves it
+/// once the window that served it is gone - no restart needed. And Forget
+/// is refused where the outbox is only looked at (N-L3).
+#[test]
+fn the_outbox_passes_to_the_next_window() {
+    state_dir_for_tests();
+    let f = FakeServer::start();
+    f.add_phone(
+        "OWN1",
+        Phone::default().with_companion(FakeCompanion::new()),
+    );
+    let open = |g: &mut Gui| {
+        g.until(Duration::from_secs(10), "opened", |a| {
+            a.sessions
+                .values()
+                .next()
+                .is_some_and(|s| s.device.is_some())
+        });
+        let key = g.app.selected.clone().unwrap();
+        let s = g.app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Messages;
+        s.messages.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.messages.start(&g.app.jobs, &key, &dev);
+        key
+    };
+    let mut first = Gui::new(&f);
+    let k1 = open(&mut first);
+    first.until(Duration::from_secs(10), "serving", |a| {
+        let m = &a.sessions[&k1].messages;
+        m.connected && m.outbox_dir.is_some()
+    });
+    let mut second = Gui::new(&f);
+    let k2 = open(&mut second);
+    second.until(Duration::from_secs(10), "view only", |a| {
+        a.sessions[&k2].messages.detail.contains("another window")
+    });
+    // Forget from the window that only looks: refused
+    second
+        .app
+        .sessions
+        .get_mut(&k2)
+        .unwrap()
+        .messages
+        .forget_for_tests("abcdef");
+    second.until(Duration::from_secs(5), "refused", |a| {
+        a.sessions[&k2]
+            .messages
+            .notice
+            .as_ref()
+            .is_some_and(|(t, err)| *err && t.contains("not forgotten"))
+    });
+    // the first window's tab goes: the second serves within a check or two
+    first.app.sessions.get_mut(&k1).unwrap().messages.stop();
+    first.for_time(Duration::from_millis(300));
+    second.until(Duration::from_secs(10), "serving now", |a| {
+        let m = &a.sessions[&k2].messages;
+        m.connected && !m.detail.contains("another window")
+    });
 }
 
 // --- P5: the network tab ---

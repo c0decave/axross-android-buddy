@@ -51,6 +51,26 @@ jobs:
       - run: python3 scripts/check_gui_thread.py --self-test
       - run: python3 scripts/check_gui_thread.py
 
+  # The release gate (review 2, N-M4): a release build needs the companion
+  # release the live view needs pinned. It blocks a tag; on a branch it
+  # shows the state without failing the run.
+  release-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: ${{ !startsWith(github.ref, 'refs/tags/') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (rustup, stable)
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Linux libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6
+      - name: The pinned companion (a release build refuses to compile without it)
+        run: |
+          BUDDY_RELEASE_GATE=1 cargo test --locked --test release_gate
+          cargo check --release --locked --features release
+
   test:
     needs: [supply-chain, gui-thread]
     strategy:

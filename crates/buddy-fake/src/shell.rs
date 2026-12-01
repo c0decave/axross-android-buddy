@@ -352,6 +352,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             pm(slot, &args[1..], sink)
         }
         "am" if args.first().map(|a| a.as_slice()) == Some(b"get-current-user") => {
+            if ph.lock().unwrap().no_current_user {
+                sink.err(b"Unknown command: get-current-user\n")?;
+                return Ok(255);
+            }
             sink.out(b"0\n")?;
             Ok(0)
         }

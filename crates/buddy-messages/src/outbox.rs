@@ -412,8 +412,8 @@ impl Outbox {
             let age = now.saturating_sub(e.created_ms);
             if e.phase == Phase::Done && age > KEEP_DONE.as_millis() as u64 {
                 // (under its lease: never while another process checks it)
-                if let Ok(Some(_l)) = self.lease(&e.client_ref) {
-                    self.forget(&e.client_ref)?;
+                if let Ok(Some(l)) = self.lease(&e.client_ref) {
+                    self.forget_held(&e.client_ref, &l)?;
                     forgotten += 1;
                 }
             }
@@ -444,8 +444,22 @@ impl Outbox {
         Ok(forgotten)
     }
 
-    /// Forgets a send: a tombstone, then the file goes.
+    /// Forgets a send under its lease: refused (an error of kind
+    /// WouldBlock) while another process or this one sends or checks it -
+    /// the record of a send in flight never vanishes (review 2, N-L3).
     pub fn forget(&self, r: &str) -> io::Result<()> {
+        match self.lease(r)? {
+            Some(l) => self.forget_held(r, &l),
+            None => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "the send is being sent or checked: try again in a moment",
+            )),
+        }
+    }
+
+    /// Forgets a send whose lease `_lease` is held here: a tombstone, then
+    /// the file goes.
+    pub fn forget_held(&self, r: &str, _lease: &Lease) -> io::Result<()> {
         let t = self.path(r, "ended")?;
         let _ = private_open(&t);
         let _ = fs::remove_file(self.path(r, "json")?);

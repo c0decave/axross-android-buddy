@@ -745,7 +745,11 @@ Media sessions are ordinary sessions, so the same check applies.
   (its SHA-256 shown in full, with a warning) **for that phone, until the program ends**: never
   saved, never for another phone or another digest. Release step: a new companion release's
   digest goes into `PINNED` (`crates/buddy-companion/src/setup.rs`) before the buddy's release
-  (0.2.0, revision 3, is not pinned yet).
+  (0.2.0, revision 3, is not pinned yet). **Release gate (review 2, N-M4):**
+  `setup::NEEDED_RELEASE` names the release the live view needs; a build with
+  `--features release` does not compile while it has no pin, `tests/release_gate.rs` fails with
+  `BUDDY_RELEASE_GATE=1`, and CI's `release-gate` job blocks a tag. The tests' "any companion"
+  switch (`BUDDY_COMPANION_UNPINNED`) works in debug builds only.
 - The token lives in memory only (buddy and companion) and is never logged or shown.
 
 ### 8.4 Opt-ins
@@ -756,7 +760,10 @@ and `cmd` calls. A unit test (`tests/opt_ins.rs`) checks that no command touches
 the companion's own preferences, that `settings` is only read and `appops` never run.
 
 When the phone's user said no - a switch off in the companion, Android's capture dialog
-answered no - the live view stops and says so; it never falls back to ADB on its own. Mirroring
+answered no - the live view stops and says so; it never falls back to ADB on its own. With
+"control" off, nothing steers the phone - taps, typing, keys (Back, Home, Tab, arrows, Enter)
+and the paste key alike - unless the user chooses "Control over ADB" on the computer, which the
+window then says (review 2, N-M1). Mirroring
 with ADB screenshots and tapping with `adb shell input` are the user's explicit choice on the
 computer ("Mirror with ADB screenshots"), or what is left when no usable companion is there at
 all (review 1, M2). The switches are consent shown on the phone, not a boundary against the ADB

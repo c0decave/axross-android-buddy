@@ -203,10 +203,26 @@ fn gate_a_identity_replug_and_the_close_guard() {
     p.image = img.display().to_string();
     p.partition = "boot_a".into();
     let check = buddy_fastboot::check_image(&img, "boot_a", Some(0x4000000)).unwrap();
+    // review 2, N-L7: the slot changed while the check ran - the answer
+    // (for the current slot) is not taken for slot b
+    p.slot = Some(buddy_fastboot::Slot::B);
     p.event(axross_android_buddy::fb::FbEvent::Checked {
         key: key.clone(),
-        result: Ok(check),
+        image: img.clone(),
+        partition: "boot_a".into(),
+        slot: None,
+        result: Ok(check.clone()),
     });
+    p.ask_for(Change::Flash {
+        partition: "boot_a".into(),
+        image: img.clone(),
+        slot: Some(buddy_fastboot::Slot::B),
+    });
+    assert!(
+        p.ask.is_none(),
+        "a check of the current slot taken for slot b"
+    );
+    p.slot = None;
     p.ask_for(Change::Flash {
         partition: "boot_a".into(),
         image: img.clone(),

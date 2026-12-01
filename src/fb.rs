@@ -73,8 +73,13 @@ pub enum FbEvent {
         key: FbKey,
         result: Result<std::collections::BTreeMap<String, String>, String>,
     },
+    /// An image checked: for this file, partition and slot (as asked, not
+    /// as the fields read when the answer comes: review 2, N-L7).
     Checked {
         key: FbKey,
+        image: PathBuf,
+        partition: String,
+        slot: Option<buddy_fastboot::Slot>,
         result: Result<ImageCheck, String>,
     },
     Done {
@@ -182,10 +187,26 @@ pub fn partition_size(
     }
 }
 
-pub fn check(jobs: &Jobs, key: FbKey, image: PathBuf, partition: String, size: Option<u64>) {
+pub fn check(
+    jobs: &Jobs,
+    key: FbKey,
+    image: PathBuf,
+    partition: String,
+    slot: Option<buddy_fastboot::Slot>,
+    size: Option<u64>,
+) {
     jobs.spawn("fastboot-check", move |jobs| {
         let result = check_image(&image, &partition, size).map_err(|e| e.to_string());
-        send(jobs, FbEvent::Checked { key, result });
+        send(
+            jobs,
+            FbEvent::Checked {
+                key,
+                image,
+                partition,
+                slot,
+                result,
+            },
+        );
     });
 }
 

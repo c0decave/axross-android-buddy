@@ -71,6 +71,8 @@ pub enum LinkEvent {
     Done(String, Result<String, String>),
     Recording(Option<String>),
     PhoneRecording(bool),
+    /// Whether taps, keys and typing go through ADB by the user's choice.
+    AdbControl(bool),
     /// The installed companion is not a release: its SHA-256 (the user may
     /// accept it for this phone and run).
     Untrusted(String),
@@ -93,6 +95,10 @@ pub enum Cmd2 {
     StopRecording,
     PhoneRecording(bool, PathBuf),
     OpenAccessibility,
+    /// The user's explicit choice: taps, keys and typing through
+    /// `adb shell input` though the companion's control is off (review 2,
+    /// N-M1). Off again with false.
+    AdbControl(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +218,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             display: None,
             phone_rec: None,
             adb_input: false,
+            adb_chosen: false,
         };
         sup.run();
         sup.emit(LinkEvent::State(LinkState::Stopped, String::new()));
@@ -249,6 +256,8 @@ struct Supervisor {
     /// companion (absent, untrusted, too old, or ADB chosen by the user),
     /// never because the phone's user switched control off.
     adb_input: bool,
+    /// The user chose "control over ADB" (review 2, N-M1).
+    adb_chosen: bool,
 }
 
 enum Outcome {
@@ -568,6 +577,19 @@ impl Supervisor {
             && self.info.accessibility
     }
 
+    /// Whether `adb shell input` may steer the phone now: no usable
+    /// companion, the user's explicit choice, or the companion's control
+    /// switch on (the phone's consent).
+    fn input_by_adb(&self) -> bool {
+        self.adb_input || self.adb_chosen
+    }
+
+    /// Whether keys may go (they go through ADB: the companion has none).
+    fn keys_allowed(&self) -> bool {
+        self.input_by_adb()
+            || (self.control.as_ref().is_some_and(Session::is_open) && self.info.control)
+    }
+
     /// Why a tap can't go: the companion is there, its control is not.
     fn no_control(&self) -> String {
         if !self.info.control {
@@ -594,16 +616,30 @@ impl Supervisor {
             }
             Cmd2::Key(code) => (
                 "Key".into(),
-                adb_input(&self.dev, &["keyevent", &code.to_string()]),
+                // (keys steer the phone as taps do: only with its consent -
+                // the control switch on - or without a usable companion, or
+                // by the user's explicit "control over ADB")
+                if self.keys_allowed() {
+                    adb_input(&self.dev, &["keyevent", &code.to_string()])
+                } else {
+                    Err(self.no_control())
+                },
             ),
+            Cmd2::AdbControl(on) => {
+                self.adb_chosen = on;
+                self.emit(LinkEvent::AdbControl(on));
+                return;
+            }
             Cmd2::Global(action) => {
                 let r = if self.can_control() {
                     remote::global(self.control.as_ref().unwrap(), action)
                         .map_err(|e| e.to_string())
                 } else {
                     // (a key, as the hardware buttons: never the power key
-                    // for the power dialog - that turns the screen off)
+                    // for the power dialog - that turns the screen off -
+                    // and only where keys are allowed at all)
                     match global_key(action) {
+                        Some(_) if !self.keys_allowed() => Err(self.no_control()),
                         Some(k) => adb_input(&self.dev, &["keyevent", &k.to_string()]).map(|_| ()),
                         None => Err(format!("{action} needs the companion's remote control")),
                     }
@@ -640,7 +676,7 @@ impl Supervisor {
     fn gesture_tap(&self, x: u32, y: u32) -> Result<String, String> {
         if self.can_control() {
             remote::tap(self.control.as_ref().unwrap(), x, y).map_err(|e| e.to_string())?;
-        } else if self.adb_input {
+        } else if self.input_by_adb() {
             adb_input(&self.dev, &["tap", &x.to_string(), &y.to_string()])?;
         } else {
             return Err(self.no_control());
@@ -652,7 +688,7 @@ impl Supervisor {
         if self.can_control() {
             remote::long_press(self.control.as_ref().unwrap(), x, y, ms)
                 .map_err(|e| e.to_string())?;
-        } else if !self.adb_input {
+        } else if !self.input_by_adb() {
             return Err(self.no_control());
         } else {
             let (xs, ys, ms) = (
@@ -671,7 +707,7 @@ impl Supervisor {
         }
         if self.can_control() {
             remote::swipe(self.control.as_ref().unwrap(), pts, ms).map_err(|e| e.to_string())?;
-        } else if !self.adb_input {
+        } else if !self.input_by_adb() {
             return Err(self.no_control());
         } else {
             let (a, b) = (pts[0], pts[pts.len() - 1]);
@@ -701,7 +737,7 @@ impl Supervisor {
                         && data.get("field").and_then(|f| f.as_str()) == Some("mode") => {}
                 Err(e) => return Err(e.to_string()),
             }
-        } else if !self.adb_input {
+        } else if !self.input_by_adb() {
             return Err(self.no_control());
         }
         // `input text`: ASCII only, a space as %s
@@ -732,6 +768,12 @@ impl Supervisor {
     fn paste(&self, t: &str) -> Result<String, String> {
         if self.control.as_ref().is_some_and(Session::is_open) && self.info.clipboard {
             self.clipboard(t)?;
+            // (the paste key steers the phone: only where keys may go)
+            if !self.keys_allowed() {
+                return Ok(
+                    "set in the phone's clipboard: paste it there (remote control is off)".into(),
+                );
+            }
             adb_input(&self.dev, &["keyevent", "279"])?;
             return Ok(String::new());
         }

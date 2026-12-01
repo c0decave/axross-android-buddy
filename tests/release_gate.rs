@@ -38,3 +38,59 @@ fn the_tests_trust_switch_is_debug_only() {
         cfg!(debug_assertions)
     );
 }
+
+/// The lines of one job of ci.yml (from its "  name:" to the next job).
+fn ci_job(name: &str) -> String {
+    let ci = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/.github/workflows/ci.yml"
+    ))
+    .unwrap();
+    let mut out = String::new();
+    let mut inside = false;
+    for l in ci.lines() {
+        let job_header =
+            l.starts_with("  ") && !l.starts_with("   ") && l.trim_end().ends_with(':');
+        if job_header {
+            inside = l.trim() == format!("{name}:");
+        }
+        if inside {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    assert!(!out.is_empty(), "no job {name} in ci.yml");
+    out
+}
+
+/// Review 3, N3-L1: the release gate builds (build scripts, proc macros)
+/// only after the supply-chain gate passed.
+#[test]
+fn ci_the_release_gate_waits_for_the_supply_chain_gate() {
+    let job = ci_job("release-gate");
+    assert!(
+        job.lines()
+            .any(|l| l.trim_start().starts_with("needs:") && l.contains("supply-chain")),
+        "{job}"
+    );
+}
+
+/// Review 3, N3-L2: the binaries a tag publishes are built with the release
+/// feature (so never unpinned), and only after the release gate.
+#[test]
+fn ci_tag_builds_are_release_builds_after_the_gate() {
+    let job = ci_job("test");
+    assert!(
+        job.lines()
+            .any(|l| l.trim_start().starts_with("needs:") && l.contains("release-gate")),
+        "{job}"
+    );
+    let build = job
+        .lines()
+        .find(|l| l.contains("cargo build --release"))
+        .expect("a release build");
+    assert!(
+        build.contains("--features release") && build.contains("refs/tags/"),
+        "{build}"
+    );
+}

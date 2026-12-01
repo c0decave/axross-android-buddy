@@ -5,3 +5,4 @@
 # None is pinned yet: the maintainer makes the key and adds its line
 # (`scripts/sign_release.py pubkey --key KEY`) before the first release -
 # docs/RELEASING.md, "The key".
+gOIA5dGJb/Gl/LVXfm3nrIWeMcaLADkBIAe/S9VJMCs=  buddy-release-signing (2026-12-01)

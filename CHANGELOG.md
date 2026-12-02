@@ -5,6 +5,70 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased (0.2.0)
+
+The live view, much faster: H.264 through Cisco's OpenH264, an ADB fast
+mode, a pipeline that never polls and decodes only what is shown, touch as
+it happens. Numbers from `cargo run --release --example bench_stream`
+(the fakes, a 1080x2400 phone; before = 0.1.1, after = this):
+
+| mode | pictures/s | phone to display (median) | tap to picture (median) | CPU per picture |
+|---|---|---|---|---|
+| screenshots over ADB | 2.5 -> 7.9 | 19 -> 11 ms | 449 -> 134 ms | 13.0 -> 13.8 ms |
+| companion, JPEG | 20 -> 30 | 12 -> 10 ms | 50-101 -> 34 ms | 3.7 -> 2.0 ms |
+| companion, H.264 | new: 60 | 10 ms | 34 ms | 2.3 ms |
+| ADB fast mode | new: 60 | 10 ms | 50 ms | 2.3 ms |
+
+The window paints once per picture (44 -> 30 frames a second for a
+30-pictures stream) and not at all for a stream on another tab (40 -> 0.2
+frames a second). The H.264 rows decode with buddy-fake's fixture decoder,
+not OpenH264; the fakes run in the same process, so CPU includes them.
+
+- **H.264 with Cisco's OpenH264…** (decision D2): on that click only,
+  after a notice with Cisco's licence, Cisco's own OpenH264 2.7.0 for this
+  computer from ciscobinary.openh264.org (https, that host only), its
+  `.bz2` and the library pinned by SHA-256 per platform, unpacked by the
+  program's own bzip2 decoder, loaded at run time and checked again before
+  every load; a switch turns it off and on ("OpenH264 Video Codec provided
+  by Cisco Systems, Inc."). The licence ships in every archive
+  (OPENH264-BINARY-LICENSE.txt). JPEG stays the fallback. The pins are
+  written by `scripts/pin_openh264.py` where Cisco's host is reachable; a
+  release build refuses to compile without them for its platform.
+- **Fast mode over ADB…** - an explicit choice with a notice each time:
+  the companion's `axross-adb-mirror` helper, pinned by SHA-256, checked
+  before every push and on the phone, run with `app_process` and shell
+  rights for the session (it deletes itself; nothing is installed):
+  MediaCodec H.264 at up to 60 pictures a second, input through the
+  InputManager, touch streamed. The companion's switches do not apply,
+  and the view says so while it runs. The release archives carry the
+  helper; "Get the helper" downloads it from the companion's GitHub
+  release (pinned).
+- **The pipeline** (design 9.2): a queue of four that never waits (JPEG
+  drops the oldest; H.264 drops to the next key frame and asks for one),
+  one decoder thread that makes a picture of the newest frame only,
+  decoded straight into the texture's pixel layout (no conversion, no
+  copy on the GUI thread), the texture written in place and only in the
+  rows that changed, an unchanged picture not handed over at all, and no
+  33 ms polling repaint: the window paints when a picture comes.
+- **The companion's stream** (revision 5, companion 0.3.0, used when it is
+  there): H.264 at up to 60 pictures a second, the bit rate and size
+  adapted to dropped pictures, latency and decode time (`screen.adapt`),
+  the phone-to-picture latency measured (`screen.clock`), touch as it
+  happens (`input.touch`). With companion 0.2.0 the view works as before
+  (H.264 too, once OpenH264 is there).
+- **Screenshots over ADB** (no companion): raw `screencap` instead of PNG
+  (nothing to compress on the phone), two in flight, decoded here; PNG
+  only where the raw format is not one this program reads.
+- **Input:** a drag's moves are merged when they wait; the status line
+  shows the input-to-picture time of the last tap.
+- **Recording** keeps the real time (a still screen repeats its picture)
+  and records H.264 streams too (JPEG made by the recorder).
+- **Benchmarks:** `examples/bench_stream.rs` (fps, latency, tap-to-photon,
+  CPU, memory per mode) and `examples/bench_app.rs` (start-up, idle frames
+  per tab, a 5000-entry listing, pull/push); buddy-fake has a bench screen,
+  an H.264 test stream of its own (I_PCM + P_Skip, with a decoder for that
+  subset) and the fast mode's helper.
+
 ## 0.1.2 - 2026-12-04
 
 The file manager reworked: copy and move every way, drag and drop, a

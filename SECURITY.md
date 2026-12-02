@@ -199,8 +199,9 @@ the companion sessions and the jobs (labels only), never what was in them
 ## Network access
 
 The program talks to the adb server on this computer and to nothing on the
-network - with two exceptions: the update check, only once you allowed it
-([Updates](#updates)), and, on an explicit click only, **Download from
+network - with these exceptions: the update check, only once you allowed it
+([Updates](#updates)), and, each on an explicit click only, the OpenH264
+download and the fast mode's helper (below) and **Download from
 GitHub and install** on the companion card fetches the companion APK from
 its GitHub release by its tag
 (`https://github.com/c0decave/axross-android-companion/releases/download/v0.2.1/axross-android-companion-0.2.1.apk`).
@@ -215,6 +216,16 @@ file in between); a copy is kept in the user's cache folder (0600, never in
 a shared temporary folder). Offline, the APK in the release archive beside
 the program covers it; a build without the default `net` feature has no
 network code at all.
+
+**H.264 with Cisco's OpenH264…** (the Screen tab), after a notice with
+Cisco's licence and its own click, downloads Cisco's OpenH264 2.7.0 for
+this computer from `https://ciscobinary.openh264.org/` - that host only,
+https only, at most 16 MB - checks the `.bz2` and the library in it
+against the SHA-256 pinned in the program, keeps the library in the cache
+folder, and checks it again before every load. It decodes the live view's
+pictures only. **Get the helper** in the fast mode's notice downloads the
+fast mode's helper from the companion's GitHub release (the GitHub rules
+above, its own pinned SHA-256).
 
 ### Updates
 
@@ -268,3 +279,17 @@ networks need:
   it.
 - **To turn it off:** start the program with `NO_PROXY=*` (for example
   `NO_PROXY=* axross-android-buddy`), or without the proxy variables.
+
+## The ADB fast mode
+
+**Fast mode over ADB…** is your explicit choice, with a notice each time:
+the companion's `axross-adb-mirror` helper (pinned SHA-256, checked before
+every push and again with `sha256sum` on the phone) runs for the session
+in `/data/local/tmp` with ADB's shell rights. It reads the screen and
+injects input without the companion: **the companion's switches and
+Android's screen-capture consent do not apply**, and the phone shows no
+notice - the view says so while it runs. It listens on an abstract socket
+with a random name and takes only a peer with the shell's (or root's)
+uid; it deletes its jar once started, the program removes it again at the
+end, and nothing is installed or logged.
+

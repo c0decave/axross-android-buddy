@@ -13,8 +13,8 @@ written fresh, and goes further.
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer, the device list, the
 > screen and remote control, messenger apps, messages and contacts, the
 > file manager, the network view, certificates, apps, fastboot, Logcat,
-> the shell and device info work. Still to come: the DNS observer app, H.264
-> pictures and the rest of the [phase plan](SPEC.md#7-phase-plan).
+> the shell and device info work. Still to come: the DNS observer app and
+> the rest of the [phase plan](SPEC.md#7-phase-plan).
 
 ## What it does now
 
@@ -22,27 +22,63 @@ written fresh, and goes further.
   not by its serial alone, so two phones that report the same serial stay
   two phones. Labels are shortened to the shortest prefix that tells the
   serials apart.
-- **Screen.** The phone's screen live, through the axross companion
-  (0.2.1: protocol 2, revisions 3 and 4, and `optins.show`):
-  - JPEG pictures from the companion's screen stream, each one a whole
-    picture, decoded off the GUI thread. The newest wins, and the last one
-    stays until a new one has decoded, so reconnects never blank the view.
+- **Screen.** The phone's screen live, three ways:
+  - **Through the axross companion** (0.2.1: protocol 2, revisions 3 and
+    4, and `optins.show`; the screen additions of companion 0.3.0 -
+    `screen.adapt`, `screen.clock`, `input.touch` - are used where it has
+    them): JPEG
+    pictures, or **H.264** once you turned on Cisco's OpenH264 (below) -
+    the companion's hardware encoder with low-latency settings, up to 60
+    pictures a second. With revision 5 the stream adapts its bit rate and
+    size to what the link and this computer manage, a lost picture asks
+    for a key frame at once, and a touch goes to the phone as it happens
+    (down, the moves, up) instead of as a finished gesture.
+  - **Fast mode over ADB…** - your explicit choice, asked for with a
+    notice each time: a small helper (axross-adb-mirror, built from source
+    in the companion's repository, pinned by SHA-256 and checked before
+    every push and again on the phone) runs for the session in
+    /data/local/tmp with ADB's shell rights, mirrors the display with
+    MediaCodec's H.264 encoder at up to 60 pictures a second and injects
+    input itself. Nothing is installed; the helper deletes itself. It
+    needs no companion - and therefore **none of the companion's switches
+    or Android's capture consent apply**, which the view says while it
+    runs. It needs OpenH264.
+  - **Screenshots over ADB** without the companion: raw `screencap` (no
+    PNG made on the phone), two in flight, decoded here.
+  - Every way, the pictures are decoded off the GUI thread straight into
+    the texture's pixel layout, only the newest is shown, the texture is
+    updated in place (only the rows that changed), and a picture that is
+    the same as the one before costs no frame at all: the window paints
+    when a picture comes and never polls. The last picture stays until a
+    new one has decoded, so reconnects never blank the view. The line
+    under the toolbar shows the codec, pictures a second, the bit rate,
+    the decode time, the phone-to-picture latency (revision 5, fast mode)
+    and the input-to-picture time of your last tap.
+  - **H.264 with Cisco's OpenH264…**: on that click only, after a notice
+    with Cisco's licence, the program downloads Cisco's own OpenH264
+    2.7.0 for this computer from ciscobinary.openh264.org - nothing else,
+    https only - checks it against the SHA-256 built into the program and
+    keeps it in its cache folder; it is loaded at run time (dlopen) and
+    checked again before each load. The Screen tab's **H.264** switch
+    turns its use off and on ("OpenH264 Video Codec provided by Cisco
+    Systems, Inc."). Cisco's licence is in
+    [OPENH264-BINARY-LICENSE.txt](OPENH264-BINARY-LICENSE.txt) and in every
+    release archive. Without it, the view stays JPEG.
   - Click for a tap, hold for a long press, drag for a swipe, the wheel to
     scroll. Typing and keys go into the phone. Back, Home, Apps,
     Notifications, Power and volume are buttons.
   - Paste types the text into the focused field through the companion,
     with the same field check as typing; without the companion's text
     path it goes through the phone's clipboard and the paste key.
-  - Save a picture. Record the view as an MJPEG AVI, or record on the phone
-    with `screenrecord`.
-  - Each part needs its switch in the companion app on the phone, plus
-    Android's consent for the screen. With the companion's "control"
-    switch off, taps, keys and typing are refused - they never fall back
-    to `adb shell input` by themselves. Only **Control over ADB…**, your
-    own choice in the view (said in red while it is on), steers the phone
-    through `adb shell input` with the switch off.
-  - Without the companion, the screen is mirrored slowly with `screencap`,
-    and taps and typing go through `adb shell input`.
+  - Save a picture. Record the view as an MJPEG AVI (at its real time: a
+    still screen repeats its last picture), or record on the phone with
+    `screenrecord`.
+  - With the companion, each part needs its switch in the companion app on
+    the phone, plus Android's consent for the screen. With the companion's
+    "control" switch off, taps, keys and typing are refused - they never
+    fall back to `adb shell input` by themselves. Only **Control over
+    ADB…**, your own choice in the view (said in red while it is on),
+    steers the phone through `adb shell input` with the switch off.
 - **Messenger apps on the phone** (WhatsApp, Signal, Telegram, Threema,
   Element, the SMS app), used from the live view (companion revision 4;
   an older companion falls back where it can and says what needs it):
@@ -636,7 +672,7 @@ committing one.
 | `crates/buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. |
 | `crates/buddy-cert` | A minimal, fuzzed DER/X.509 reader for display, PEM, Android's CA file names; the phone's CA stores. |
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
-| `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |
+| `crates/buddy-media` | The stream's pictures in the texture's layout: JPEG (zune-jpeg), H.264 through Cisco's OpenH264 loaded at run time (pinned), YUV, raw `screencap`, a bzip2 decompressor for Cisco's downloads, the MJPEG AVI writer. |
 | `crates/buddy-rt` | The job runtime on std threads: hierarchical cancel, deadlines, the scheduler (classes, per-phone limits, an Interactive reserve) and its worker pool. |
 | `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
 | `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |

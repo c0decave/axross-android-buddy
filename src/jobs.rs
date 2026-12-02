@@ -480,4 +480,11 @@ impl Jobs {
     pub fn repaint_after(&self, d: std::time::Duration) {
         self.ctx.request_repaint_after(d);
     }
+
+    /// One frame, at once: egui paints twice for a request without a delay
+    /// (to let layouts settle) and once for one with a delay - a live
+    /// picture needs one (half the frames of a 30-pictures stream).
+    pub fn repaint_once(&self) {
+        self.ctx.request_repaint_after(Duration::from_millis(1));
+    }
 }

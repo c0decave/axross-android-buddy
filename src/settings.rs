@@ -61,6 +61,9 @@ pub struct Settings {
     pub apk_pc_folder: Option<PathBuf>,
     /// ... and on the phone (as text; a path that is not UTF-8 is not kept).
     pub apk_phone_folder: Option<String>,
+    /// H.264 through Cisco's OpenH264, once the user downloaded it (the
+    /// switch Cisco's licence asks for: on, off, on again).
+    pub h264: bool,
 }
 
 /// A value read whatever it is: a string as it is, anything else as an
@@ -109,6 +112,7 @@ impl Default for Settings {
             show_hidden: false,
             apk_pc_folder: None,
             apk_phone_folder: None,
+            h264: true,
         }
     }
 }

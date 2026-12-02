@@ -834,7 +834,7 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                     })[i]
                         .clone()
                 } else {
-                    crate::screen::screencap_raw(&b.picture(i, b.width, b.height))
+                    b.raw(i)
                 };
                 b.stamp(i);
                 sink.out(&out)?;
@@ -844,12 +844,14 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 let png = ph.lock().unwrap().screencap.clone();
                 sink.out(&png)?;
             } else {
-                // (raw: a 1x1 picture, as the PNG)
-                sink.out(&crate::screen::screencap_raw(&buddy_media::Rgba {
-                    width: 1,
-                    height: 1,
-                    pixels: vec![255, 255, 255, 255],
-                }))?;
+                // (raw: the phone's picture as raw pixels; one this fake
+                // cannot read goes as it is - a format the buddy does not
+                // know, which then asks for PNG)
+                let png = ph.lock().unwrap().screencap.clone();
+                match buddy_media::decode_png(&png) {
+                    Ok(p) => sink.out(&crate::screen::screencap_raw(&p))?,
+                    Err(_) => sink.out(&png)?,
+                }
             }
             Ok(0)
         }

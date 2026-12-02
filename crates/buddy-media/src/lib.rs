@@ -133,6 +133,11 @@ pub fn decode_image(data: &[u8], format: ImageFormat) -> Result<Rgba, String> {
     })
 }
 
+/// A PNG (the fakes' screenshots, `screencap -p`).
+pub fn decode_png(data: &[u8]) -> Result<Rgba, String> {
+    decode_image(data, ImageFormat::Png)
+}
+
 /// A picture decoded and made to fit `max_side` (a preview).
 pub fn decode_fit(data: &[u8], format: ImageFormat, max_side: u32) -> Result<Rgba, String> {
     fit(decode_image(data, format)?, max_side)

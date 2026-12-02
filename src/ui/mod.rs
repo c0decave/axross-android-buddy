@@ -1106,6 +1106,7 @@ impl App {
             st.enter_sends = s.screen.enter_sends.clone();
             st.right_click_long_press = s.screen.right_click_long_press;
             st.keep_awake = s.screen.keep_awake;
+            st.h264 = s.screen.h264;
             st.privacy = s.messages.privacy;
             st.preview = s.files.preview_on;
             st.conflict = match s.files.conflict {
@@ -1686,6 +1687,7 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.screen.enter_sends = st.enter_sends.clone();
     s.screen.right_click_long_press = st.right_click_long_press;
     s.screen.keep_awake = st.keep_awake;
+    s.screen.h264 = st.h264;
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.show_hidden = st.show_hidden;

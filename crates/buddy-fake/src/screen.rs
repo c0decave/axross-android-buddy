@@ -16,6 +16,9 @@ use std::time::Instant;
 
 use buddy_media::Rgba;
 
+/// Encoded pictures, one per number.
+pub type Encoded = Arc<Vec<Vec<u8>>>;
+
 /// Cells across the top row: a white and a black marker, then the bits.
 pub const CELLS: u32 = 16;
 const BITS: u32 = 8;
@@ -32,7 +35,7 @@ pub struct BenchScreen {
     /// fake's input sets it, the benchmark clears it (tap-to-photon).
     touched: Mutex<Option<Instant>>,
     /// Encoded pictures by (kind, width, height): made once.
-    cache: Mutex<HashMap<(u8, u32, u32), Arc<Vec<Vec<u8>>>>>,
+    cache: Mutex<HashMap<(u8, u32, u32), Encoded>>,
 }
 
 impl std::fmt::Debug for BenchScreen {
@@ -144,8 +147,27 @@ impl BenchScreen {
         all
     }
 
+    /// `screencap`'s raw output of picture `index` at the display's size:
+    /// the still part made once, the number painted in per request (a copy
+    /// of a phone screen's bytes, as a phone would send).
+    pub fn raw(&self, index: usize) -> Vec<u8> {
+        let (w, h) = (self.width, self.height);
+        let base = self.encoded_all(5, w, h, |_| {
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            paint_app(&mut px, w, h);
+            vec![screencap_raw(&Rgba {
+                width: w,
+                height: h,
+                pixels: px,
+            })]
+        });
+        let mut out = base[0].clone();
+        paint_index(&mut out[16..], w, h, index, self.touched());
+        out
+    }
+
     /// The H.264 test stream of the screen now: (key frames, deltas).
-    pub fn h264(&self, w: u32, h: u32) -> (Arc<Vec<Vec<u8>>>, Arc<Vec<Vec<u8>>>) {
+    pub fn h264(&self, w: u32, h: u32) -> (Encoded, Encoded) {
         let keys = self.encoded(3, w, h, |p| {
             crate::h264::TestEncoder::new(w, h).encode(p, true).0
         });
@@ -207,7 +229,7 @@ fn paint_app(px: &mut [u8], w: u32, h: u32) {
             } else if in_bar && x > w / 16 {
                 // a "line of text": its length from the row
                 let len = w / 3 + (row * 977 % (w / 2).max(1));
-                if x < w / 16 + len && (x / unit) % 9 != 0 {
+                if x < w / 16 + len && !(x / unit).is_multiple_of(9) {
                     c = [70, 70, 78];
                 }
             }
@@ -226,7 +248,7 @@ fn paint_index(px: &mut [u8], w: u32, h: u32, index: usize, touched: bool) {
                 1 => false,
                 b if b < 2 + BITS => index >> (b - 2) & 1 == 1,
                 b if b == CELLS - 1 => touched,
-                _ => (i % 2) == 0,
+                _ => i.is_multiple_of(2),
             };
             let v = if white { 255 } else { 0 };
             let at = ((y * w + x) * 4) as usize;

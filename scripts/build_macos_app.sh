@@ -27,6 +27,9 @@ NAME="${5:-axross-android-buddy-$VERSION-macos}"
 HERE="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 APK="${COMPANION_APK:?COMPANION_APK: the companion APK the release ships (scripts/fetch_companion.py)}"
 APK_NAME="$(basename -- "$APK")"
+# MIRROR_JAR (required): the fast mode helper, checked against its pin
+JAR="${MIRROR_JAR:?MIRROR_JAR: the fast mode helper the release ships (scripts/fetch_companion.py --mirror)}"
+JAR_NAME="$(basename -- "$JAR")"
 case "$APK_NAME" in
     axross-android-companion-*.apk) ;;
     *) echo "::error::$APK_NAME is not a companion APK's name" >&2; exit 1 ;;
@@ -39,6 +42,8 @@ install -m 0755 -- "$BINARY" "$APP/Contents/MacOS/axross-android-buddy"
 install -m 0644 -- "$HERE/LICENSE" "$APP/Contents/Resources/LICENSE"
 install -m 0644 -- "$THIRD" "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 install -m 0644 -- "$APK" "$APP/Contents/Resources/$APK_NAME"
+install -m 0644 -- "$JAR" "$APP/Contents/Resources/$JAR_NAME"
+install -m 0644 -- "$(dirname -- "$0")/../docs/OPENH264-BINARY-LICENSE.txt" "$APP/Contents/Resources/OPENH264-BINARY-LICENSE.txt"
 install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$APP/Contents/Resources/COMPANION.txt"
 sed -e "s/@VERSION@/$VERSION/g" -- "$HERE/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"

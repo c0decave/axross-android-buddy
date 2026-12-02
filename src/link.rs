@@ -9,8 +9,11 @@
 //! `screencap` and taps with `adb shell input`. When the phone's user said
 //! no - a switch off, the capture not allowed - it stops and says so
 //! (buddy review 1, M2): mirroring over ADB then is the user's explicit
-//! choice ("Mirror with ADB screenshots"), never a silent fallback. The GUI gets the newest picture only, through a slot of
-//! one (SPEC section 9): a slow window shows fewer pictures, never older.
+//! choice ("Mirror with ADB screenshots"), never a silent fallback; so is
+//! the ADB fast mode (crate::fastmode: a helper with shell rights). The
+//! pictures go through crate::media: decoded on a thread of their own, the
+//! newest handed to the window through a slot of one (SPEC section 9) - a
+//! slow window shows fewer pictures, never older.
 
 use std::fs::File;
 use std::io::BufWriter;
@@ -26,18 +29,12 @@ use buddy_companion::setup::{self, SetupError, Trust};
 use buddy_companion::{Error as CError, Session, Token};
 use buddy_device::{Cmd, Device, SHORT, info};
 use buddy_media::avi::MjpegWriter;
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 
 use crate::jobs::{DeviceKey, Event, Jobs};
 
-/// A picture for the view: decoded, with the JPEG it came from (to save).
-#[derive(Clone)]
-pub struct ViewFrame {
-    pub seq: u64,
-    pub image: Arc<egui::ColorImage>,
-    pub jpeg: Option<Arc<Vec<u8>>>,
-    pub size: [u32; 2],
-}
+use crate::media::Media;
+pub use crate::media::ViewFrame;
 
 /// The companion's wake lock (it lasts 10 minutes) is renewed this often.
 pub const AWAKE_RENEW: Duration = Duration::from_secs(4 * 60);
@@ -307,6 +304,13 @@ pub struct LinkInfo {
     /// optins.show: the companion opens its screen at a switch for the
     /// phone's user to tap ([`Cmd2::ShowSwitch`]); older ones can't.
     pub show_optin: bool,
+    /// Touch goes as a stream (down, moves, up) - the fast mode's helper,
+    /// or the companion's input.touch (revision 5): the window sends
+    /// [`Cmd2::Touch`] instead of finished gestures.
+    pub touch: bool,
+    /// The ADB fast mode runs (shell rights; the companion's switches do
+    /// not apply).
+    pub fast: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -391,6 +395,16 @@ pub enum Cmd2 {
     /// The companion's screen opened on the phone at this switch, marked,
     /// for the phone's user to tap (it changes nothing itself).
     ShowSwitch(&'static str),
+    /// A touch as it happens (when [`LinkInfo::touch`]): down, moves, up.
+    Touch(TouchPhase, f32, f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
 }
 
 impl Cmd2 {
@@ -403,6 +417,7 @@ impl Cmd2 {
             Cmd2::Tap(..)
             | Cmd2::LongPress(..)
             | Cmd2::Swipe(..)
+            | Cmd2::Touch(TouchPhase::Down, ..)
             | Cmd2::Global(_)
             | Cmd2::Launch(_)
             | Cmd2::NoteOpen(_) => true,
@@ -426,6 +441,7 @@ impl Cmd2 {
             Cmd2::Tap(..) => "Tap",
             Cmd2::LongPress(..) => "Long press",
             Cmd2::Swipe(..) => "Swipe",
+            Cmd2::Touch(..) => "Touch",
             Cmd2::Key(_) | Cmd2::Keys(..) => "Key",
             Cmd2::Global(a) => a,
             Cmd2::Text(_) => "Typing",
@@ -442,12 +458,19 @@ pub struct LinkOptions {
     pub use_companion: bool,
     pub trust: Trust,
     pub params: StreamParams,
-    /// The slow mirror's pause between screenshots.
+    /// The screenshot mirror: each of its two lanes' least time between
+    /// screenshots.
     pub mirror_every: Duration,
     /// How long the user has to allow the capture on the phone.
     pub consent_wait: Duration,
     /// The phone's screen stays on while the view runs (restored after).
     pub keep_awake: bool,
+    /// The ADB fast mode (the user's explicit choice: a helper with shell
+    /// rights, the companion's switches do not apply).
+    pub fast: bool,
+    /// H.264 from the companion when a decoder is loaded (the user's
+    /// OpenH264 switch); JPEG otherwise.
+    pub h264: bool,
 }
 
 impl Default for LinkOptions {
@@ -456,9 +479,11 @@ impl Default for LinkOptions {
             use_companion: true,
             trust: Trust::default(),
             params: StreamParams::default(),
-            mirror_every: Duration::from_millis(400),
+            mirror_every: Duration::from_millis(150),
             consent_wait: Duration::from_secs(90),
             keep_awake: false,
+            fast: false,
+            h264: true,
         }
     }
 }
@@ -470,7 +495,10 @@ pub struct LinkHandle {
     /// Each command with when it was given (input that waited too long is
     /// dropped, never done late: chaos BUG-15).
     pub cmds: Sender<(Instant, Cmd2)>,
-    pub frames: Receiver<ViewFrame>,
+    /// The pictures (the newest), the stream's numbers.
+    pub media: Media,
+    /// Wakes the window when a picture is ready (once a frame).
+    pub repaint: buddy_rt::Repaint,
     pub cancel: Cancel,
 }
 
@@ -490,58 +518,14 @@ impl Drop for LinkHandle {
     }
 }
 
-/// The newest-wins slot of one picture.
-#[derive(Clone)]
-struct Slot {
-    tx: Sender<ViewFrame>,
-    rx: Receiver<ViewFrame>,
-    seq: Arc<AtomicU64>,
-    jobs: Jobs,
-    recorder: Arc<Mutex<Option<Sender<ViewFrame>>>>,
-    /// The size of the newest picture (for mapping input).
-    last_size: Arc<Mutex<Option<(u32, u32)>>>,
-}
-
-// gui-worker: the decoder and the link worker put pictures; the window only reads the channel
-impl Slot {
-    fn put(&self, image: egui::ColorImage, jpeg: Option<Arc<Vec<u8>>>) {
-        let size = [image.size[0] as u32, image.size[1] as u32];
-        let mut f = ViewFrame {
-            seq: self.seq.fetch_add(1, Ordering::SeqCst) + 1,
-            image: Arc::new(image),
-            jpeg,
-            size,
-        };
-        *self.last_size.lock().unwrap() = Some((size[0], size[1]));
-        if let Some(rec) = self.recorder.lock().unwrap().as_ref() {
-            let _ = rec.try_send(f.clone());
-        }
-        loop {
-            match self.tx.try_send(f) {
-                Ok(()) => break,
-                Err(TrySendError::Full(back)) => {
-                    let _ = self.rx.try_recv();
-                    f = back;
-                }
-                Err(TrySendError::Disconnected(_)) => break,
-            }
-        }
-        self.jobs.repaint();
-    }
-}
-
 pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> LinkHandle {
     let (cmd_tx, cmd_rx) = bounded(256);
-    let (ftx, frx) = bounded(1);
     let cancel = Cancel::new();
-    let slot = Slot {
-        tx: ftx,
-        rx: frx.clone(),
-        seq: Arc::new(AtomicU64::new(0)),
-        jobs: jobs.clone(),
-        recorder: Arc::new(Mutex::new(None)),
-        last_size: Arc::new(Mutex::new(None)),
-    };
+    // (a picture wakes the window - once a frame, however many come)
+    let j = jobs.clone();
+    let repaint = buddy_rt::Repaint::new(move || j.repaint_once());
+    let media = Media::new(Some(repaint.clone()));
+    let m2 = media.clone();
     let c2 = cancel.clone();
     let id = crate::jobs::worker_id();
     jobs.spawn("link", move |jobs| {
@@ -553,7 +537,11 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             opts,
             cancel: c2,
             cmds: cmd_rx,
-            slot,
+            media: m2,
+            fast: None,
+            touch_down: false,
+            touch_from: None,
+            timed: Vec::new(),
             control: None,
             info: LinkInfo::default(),
             display: None,
@@ -565,7 +553,6 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             ping_seen: None,
             enter_map: std::collections::BTreeMap::new(),
             foreground: String::new(),
-            black_since: Arc::new(Mutex::new(None)),
             secure_said: false,
             secure_app: String::new(),
             secure_checked: None,
@@ -587,7 +574,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
     LinkHandle {
         id,
         cmds: cmd_tx,
-        frames: frx,
+        media,
+        repaint,
         cancel,
     }
 }
@@ -629,7 +617,16 @@ struct Supervisor {
     opts: LinkOptions,
     cancel: Cancel,
     cmds: Receiver<(Instant, Cmd2)>,
-    slot: Slot,
+    media: Media,
+    /// The ADB fast mode's helper, while it runs.
+    fast: Option<crate::fastmode::FastSession>,
+    /// A touch stream is down (its moves and its up may follow).
+    touch_down: bool,
+    /// Where a touch went down (the ADB path makes a tap or a swipe of it).
+    touch_from: Option<(f32, f32, Instant)>,
+    /// Fast mode: control messages due later (a long press's release, a
+    /// swipe's moves).
+    timed: Vec<(Instant, crate::fastmode::wire::Control)>,
     control: Option<Session>,
     info: LinkInfo,
     /// The display's size in pixels, in the orientation it was read.
@@ -651,8 +648,6 @@ struct Supervisor {
     enter_map: std::collections::BTreeMap<String, bool>,
     /// The app in front, as last seen.
     foreground: String,
-    /// Since when the pictures have been black (the decoder sets it).
-    black_since: Arc<Mutex<Option<Instant>>>,
     /// The protected-screen notice is shown, for which app, last checked.
     secure_said: bool,
     secure_app: String,
@@ -740,7 +735,9 @@ impl Supervisor {
             );
         }
         while !self.cancel.is_cancelled() {
-            let outcome = if use_companion {
+            let outcome = if self.opts.fast {
+                self.fast_mode()
+            } else if use_companion {
                 self.companion()
             } else {
                 self.mirror("")
@@ -891,6 +888,8 @@ impl Supervisor {
             check: h.has("input.check"),
             key: h.has("input.key"),
             show_optin: h.has("optins.show"),
+            touch: h.has("input.touch"),
+            fast: false,
         };
         self.display = h.display.map(|d| (d.width, d.height));
         self.emit(LinkEvent::Info(self.info.clone()));
@@ -939,16 +938,38 @@ impl Supervisor {
                 None => return Outcome::End(None),
             }
         }
-        if let Err(e) = remote::screen_start(&screen, self.opts.params) {
+        // H.264 when the companion has it and a decoder is loaded (the
+        // user's OpenH264), else JPEG
+        let mut params = self.opts.params;
+        let h264 = self.opts.h264 && h.has("screen.h264") && buddy_media::h264_ready();
+        params.codec = if h264 {
+            remote::Codec::H264
+        } else {
+            remote::Codec::Jpeg
+        };
+        if h264 {
+            // (H.264 costs the phone little more at 60 than at 30: the
+            // encoder is hardware, a still screen sends little)
+            params.max_fps = params.max_fps.max(60);
+        }
+        if let Err(e) = remote::screen_start(&screen, params) {
             return Outcome::Again(e.to_string());
         }
-        log::info!("live view: streaming through the companion");
+        log::info!(
+            "live view: streaming through the companion ({})",
+            if h264 { "H.264" } else { "JPEG" }
+        );
         self.state(LinkState::Streaming, "");
         self.backoff.up();
         self.stale = false;
         let screen = Arc::new(screen);
-        let decoding = self.decoder(screen.clone());
+        let decoding = self.decoder(&screen);
         let mut said_silent = 0;
+        // (revision 5: the stream's clock - the latency from the encoder -
+        // and live settings)
+        let clocked = h.has("screen.clock");
+        let mut clock_at: Option<Instant> = None;
+        let mut adapt = crate::adapt::Adapt::new(params, h264 && h.has("screen.adapt"));
         // commands while the stream lives
         loop {
             if self.cancel.is_cancelled() {
@@ -957,7 +978,19 @@ impl Supervisor {
                 self.stale = false;
                 return Outcome::End(None);
             }
-            self.take_cmds(Duration::from_millis(100));
+            self.take_cmds(Duration::from_millis(50));
+            // a key frame, once per gap (the queue dropped, a decode failed)
+            if screen.media_gate().take_key_request() {
+                let _ = remote::screen_keyframe(&screen);
+            }
+            if clocked && clock_at.is_none_or(|t| t.elapsed() > CLOCK_EVERY) {
+                clock_at = Some(Instant::now());
+                self.read_clock(&screen);
+            }
+            if let Some(change) = adapt.tick(&self.media.stats.get(), screen.media_gate().dropped())
+            {
+                let _ = remote::screen_adapt(&screen, change);
+            }
             let control_open = self.control.as_ref().is_some_and(Session::is_open);
             if !screen.is_open() || !control_open {
                 decoding.store(false, Ordering::SeqCst);
@@ -1104,100 +1137,244 @@ impl Supervisor {
         Some(Err("no answer on the phone to the screen capture".into()))
     }
 
-    /// The decoder thread of a screen session: MEDIA in, pictures out.
-    fn decoder(&self, screen: Arc<Session>) -> Arc<AtomicBool> {
+    /// The decoder thread of a screen session: MEDIA in, pictures out
+    /// (crate::media).
+    fn decoder(&self, screen: &Arc<Session>) -> Arc<AtomicBool> {
         let on = Arc::new(AtomicBool::new(true));
-        let (on2, slot) = (on.clone(), self.slot.clone());
-        let black = self.black_since.clone();
-        let _ = thread::Builder::new()
-            .name("buddy-decode".into())
-            .spawn(move || {
-                let mut dec = buddy_media::JpegDecoder;
-                while on2.load(Ordering::SeqCst) && screen.is_open() {
-                    let Ok(m) = screen.media().recv_timeout(Duration::from_millis(100)) else {
-                        continue;
-                    };
-                    if m.kind != buddy_companion::MediaType::Jpeg {
-                        continue;
-                    }
-                    if let Ok(pic) = dec.decode_frame(&m.data) {
-                        // (a black picture: a protected screen, FLAG_SECURE -
-                        // said, never worked around)
-                        let is = crate::messenger::is_black(
-                            &pic.pixels,
-                            pic.width as usize,
-                            pic.height as usize,
-                        );
-                        {
-                            let mut b = black.lock().unwrap();
-                            match (is, b.is_some()) {
-                                (true, false) => *b = Some(Instant::now()),
-                                (false, true) => *b = None,
-                                _ => {}
-                            }
-                        }
-                        if let Ok(img) = crate::texture::color_image(pic) {
-                            slot.put(img, Some(Arc::new(m.data)));
-                        }
-                    }
-                }
-            });
+        if let Err(e) = crate::media::spawn_decoder(
+            self.media.clone(),
+            screen.media().clone(),
+            screen.media_gate().clone(),
+            on.clone(),
+        ) {
+            log::warn!("live view: no decoder thread: {e}");
+        }
         on
     }
 
-    /// The slow mirror: screenshots over ADB.
+    /// The phone's stream clock (revision 5's screen.clock): one round
+    /// trip's middle.
+    fn read_clock(&mut self, s: &Session) {
+        let sent = Instant::now();
+        if let Ok(now_us) = remote::screen_clock(s) {
+            let c = crate::media::PhoneClock::from_round_trip(sent, Instant::now(), now_us);
+            self.media.clock.set(Some(c));
+        }
+    }
+
+    /// The slow mirror: screenshots over ADB - raw `screencap` (no PNG to
+    /// make on the phone), two requests in flight so the phone takes the
+    /// next while this one travels, decoded on the decoder thread.
     fn mirror(&mut self, why: &str) -> Outcome {
         self.adb_input = true;
         self.state(LinkState::Mirroring, why.to_owned());
         if self.display.is_none() {
             self.display = wm_size(&self.dev);
         }
-        log::info!("live view: mirroring with screenshots over ADB (screencap)");
-        let (mut frames, mut failed, mut since) = (0u32, 0u32, Instant::now());
-        while !self.cancel.is_cancelled() {
-            // (the rate, now and then; a failed screenshot is said and the
-            // loop goes on - it never ends the view or loses the phone)
-            if since.elapsed() >= Duration::from_secs(30) {
-                log::debug!(
-                    "live view: screencap {frames} pictures, {failed} failed in {:.0?}",
-                    since.elapsed()
-                );
-                (frames, failed, since) = (0, 0, Instant::now());
-            }
-            match info::screenshot(&self.dev) {
-                Ok(png) => {
-                    frames += 1;
-                    if let Ok(pic) = buddy_media::decode_image(&png, image_png()) {
-                        self.display = Some((pic.width, pic.height));
-                        if let Ok(img) = crate::texture::color_image(pic) {
-                            self.slot.put(img, None);
-                        }
-                    }
-                }
-                Err(e) => {
-                    failed += 1;
-                    log::warn!("live view: a screenshot failed: {e}");
-                    self.state(LinkState::Mirroring, format!("screenshot: {e}"));
-                }
-            }
-            if !self.wait(self.opts.mirror_every) {
-                break;
+        log::info!("live view: mirroring with screenshots over ADB (screencap, raw)");
+        self.media.clock.set(None);
+        // (one waiting picture: a newer one replaces it)
+        let (tx, rx) = bounded(1);
+        let gate = Arc::new(buddy_companion::frame::MediaGate::default());
+        let on = Arc::new(AtomicBool::new(true));
+        if let Err(e) =
+            crate::media::spawn_decoder(self.media.clone(), rx.clone(), gate.clone(), on.clone())
+        {
+            return Outcome::End(Some(format!("no decoder thread: {e}")));
+        }
+        let shared = Arc::new(Capture {
+            raw: AtomicBool::new(true),
+            started: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            failed: Mutex::new(None),
+            frames: AtomicU64::new(0),
+        });
+        let every = self.opts.mirror_every;
+        for n in 0..MIRROR_LANES {
+            let (dev, tx, rx, gate, on, cap, cancel) = (
+                self.dev.clone(),
+                tx.clone(),
+                rx.clone(),
+                gate.clone(),
+                on.clone(),
+                shared.clone(),
+                self.cancel.clone(),
+            );
+            let spawned = thread::Builder::new()
+                .name(format!("buddy-screencap-{n}"))
+                .spawn(move || capture_lane(&dev, &tx, &rx, &gate, &on, &cap, &cancel, every));
+            if let Err(e) = spawned {
+                log::warn!("live view: no screenshot thread: {e}");
             }
         }
+        drop(tx);
+        let (mut said, mut since, mut counted) = (None::<String>, Instant::now(), 0u64);
+        while !self.cancel.is_cancelled() {
+            self.take_cmds(Duration::from_millis(100));
+            if let Some(s) = self.media.size() {
+                self.display.get_or_insert(s);
+            }
+            // (a failed screenshot is said and the loop goes on - it never
+            // ends the view or loses the phone)
+            let failed = shared.failed.lock().unwrap().take();
+            if failed != said {
+                if let Some(e) = &failed {
+                    log::warn!("live view: a screenshot failed: {e}");
+                    self.state(LinkState::Mirroring, format!("screenshot: {e}"));
+                } else {
+                    self.state(LinkState::Mirroring, why.to_owned());
+                }
+                said = failed;
+            }
+            if since.elapsed() >= Duration::from_secs(30) {
+                let n = shared.frames.load(Ordering::Relaxed);
+                log::debug!(
+                    "live view: screencap {} pictures in {:.0?}",
+                    n - counted,
+                    since.elapsed()
+                );
+                (counted, since) = (n, Instant::now());
+            }
+        }
+        on.store(false, Ordering::Release);
         Outcome::End(None)
     }
 
+    /// The ADB fast mode: the helper pushed, checked and started with shell
+    /// rights (the user's explicit choice, said in the window), its H.264
+    /// stream decoded here, input streamed to it.
+    fn fast_mode(&mut self) -> Outcome {
+        self.state(
+            LinkState::Starting,
+            "starting the fast mode (a helper with shell rights)",
+        );
+        let Some(jar) = crate::fastmode::find_jar() else {
+            return Outcome::End(Some(format!(
+                "the fast mode's helper ({}) is not here: it comes with the program's release, or download it in the Screen tab",
+                crate::fastmode::jar_name(crate::fastmode::MIRROR_RELEASE)
+            )));
+        };
+        if !buddy_media::h264_ready() {
+            return Outcome::End(Some(
+                "the fast mode needs H.264: turn on OpenH264 in the Screen tab first".into(),
+            ));
+        }
+        let params = crate::fastmode::FastParams {
+            max_size: self.opts.params.max_size,
+            ..Default::default()
+        };
+        let fs = match crate::fastmode::start(&self.dev, &jar, params, &self.cancel) {
+            Ok(f) => f,
+            Err(e) if e.contains("not pinned") || e.contains("not the one pushed") => {
+                return Outcome::End(Some(e));
+            }
+            Err(e) => return Outcome::Again(e),
+        };
+        self.media.clock.set(None);
+        let on = Arc::new(AtomicBool::new(true));
+        if let Err(e) = crate::media::spawn_decoder(
+            self.media.clone(),
+            fs.media.clone(),
+            fs.gate.clone(),
+            on.clone(),
+        ) {
+            return Outcome::End(Some(format!("no decoder thread: {e}")));
+        }
+        use crate::fastmode::wire;
+        self.info = LinkInfo {
+            screen: true,
+            control: fs.has(wire::CAP_TOUCH),
+            touch: fs.has(wire::CAP_TOUCH),
+            fast: true,
+            ..LinkInfo::default()
+        };
+        self.emit(LinkEvent::Info(self.info.clone()));
+        // (keys and text the helper cannot do go through `adb shell input`:
+        // the user chose shell rights already)
+        self.adb_input = true;
+        self.fast = Some(fs);
+        self.touch_down = false;
+        self.state(LinkState::Streaming, "fast mode over ADB");
+        self.backoff.up();
+        let mut ping_at: Option<Instant> = None;
+        let mut adapt = crate::adapt::Adapt::new(
+            buddy_companion::remote::StreamParams {
+                codec: remote::Codec::H264,
+                max_size: params.max_size,
+                max_fps: params.max_fps,
+                quality: 0,
+                bit_rate: params.bit_rate,
+            },
+            true,
+        );
+        let outcome = loop {
+            if self.cancel.is_cancelled() {
+                break Outcome::End(None);
+            }
+            self.take_cmds(Duration::from_millis(30));
+            let fs = self.fast.as_ref().unwrap();
+            if !fs.is_open() {
+                break Outcome::Again(fs.reason());
+            }
+            if fs.gate.take_key_request() {
+                fs.send(&wire::Control::Keyframe);
+            }
+            if fs.has(wire::CAP_CLOCK) && ping_at.is_none_or(|t| t.elapsed() > CLOCK_EVERY) {
+                ping_at = Some(Instant::now());
+                fs.send(&wire::Control::Ping(0));
+            }
+            let mut clock = None;
+            for (_, now_us, at) in fs.pongs.try_iter() {
+                if let Some(sent) = ping_at {
+                    clock = Some(crate::media::PhoneClock::from_round_trip(sent, at, now_us));
+                }
+            }
+            let errors: Vec<String> = fs.errors.try_iter().collect();
+            if fs.has(wire::CAP_ADAPT)
+                && let Some(c) = adapt.tick(&self.media.stats.get(), fs.gate.dropped())
+            {
+                if let Some(b) = c.bit_rate {
+                    fs.send(&wire::Control::BitRate(b));
+                }
+                if let Some(m) = c.max_size {
+                    fs.send(&wire::Control::MaxSize(m.min(4096) as u16));
+                }
+            }
+            if let Some(f) = *fs.format.lock().unwrap() {
+                self.display = Some((f.display_w, f.display_h));
+            }
+            if clock.is_some() {
+                self.media.clock.set(clock);
+            }
+            for e in errors {
+                self.emit(LinkEvent::Done("Fast mode".into(), Err(e)));
+            }
+        };
+        on.store(false, Ordering::Release);
+        self.fast = None;
+        self.touch_down = false;
+        outcome
+    }
+
     fn take_cmds(&mut self, wait: Duration) {
+        // (a timed message due sooner wakes the wait sooner)
+        let wait = self
+            .timed
+            .iter()
+            .map(|(t, _)| t.saturating_duration_since(Instant::now()))
+            .min()
+            .map_or(wait, |d| d.min(wait));
         if let Ok(first) = self.cmds.recv_timeout(wait) {
             // the rest that is waiting, without waiting again
             let mut all = vec![first];
             while let Ok(c) = self.cmds.try_recv() {
                 all.push(c);
             }
-            for (at, c) in coalesce_keys(all) {
+            for (at, c) in coalesce_moves(coalesce_keys(all)) {
                 self.cmd_at(at, c);
             }
         }
+        self.fast_timed();
         self.check_phone_rec();
     }
 
@@ -1215,8 +1392,7 @@ impl Supervisor {
     }
 
     fn frame_size_now(&self) -> (u32, u32) {
-        let last = *self.slot.last_size.lock().unwrap();
-        last.or(self.display).unwrap_or((1080, 1920))
+        self.media.size().or(self.display).unwrap_or((1080, 1920))
     }
 
     fn can_control(&self) -> bool {
@@ -1461,6 +1637,8 @@ impl Supervisor {
             self.end_run();
         }
         let (what, r): (String, Result<String, String>) = match c {
+            c if self.fast.is_some() && fast_handles(&c) => self.fast_cmd(c),
+            Cmd2::Touch(phase, x, y) => ("Touch".into(), self.touch(phase, x, y)),
             Cmd2::Tap(x, y) => {
                 let (x, y) = self.to_display(x, y);
                 ("Tap".into(), self.gesture_tap(x, y))
@@ -1535,7 +1713,7 @@ impl Supervisor {
                 ("Recording".into(), self.start_recording(dir, &stem))
             }
             Cmd2::StopRecording => {
-                *self.slot.recorder.lock().unwrap() = None;
+                self.media.recorder.set(None);
                 self.emit(LinkEvent::Recording(None));
                 return;
             }
@@ -1590,6 +1768,165 @@ impl Supervisor {
         // (quiet when it worked: a tap needs no message)
         if r.is_err() || r.as_ref().is_ok_and(|s| !s.is_empty()) {
             self.emit(LinkEvent::Done(what, r));
+        }
+    }
+
+    /// Input in the fast mode: to the helper (shell rights), never waiting
+    /// for it.
+    fn fast_cmd(&mut self, c: Cmd2) -> (String, Result<String, String>) {
+        use crate::fastmode::wire::{Control, Touch, frac};
+        let what = c.input_name().unwrap_or("Input").to_owned();
+        let at = |action: Touch, x: f32, y: f32| Control::Touch {
+            action,
+            pointer: 0,
+            x: frac(x),
+            y: frac(y),
+            pressure: if action == Touch::Up { 0 } else { u16::MAX },
+        };
+        let key = |code: u32, meta: u32| {
+            [true, false].map(|down| Control::Key {
+                down,
+                code,
+                repeat: 0,
+                meta,
+            })
+        };
+        let now = Instant::now();
+        let mut msgs: Vec<Control> = Vec::new();
+        match c {
+            Cmd2::Touch(phase, x, y) => {
+                // (a move or an up whose down was let go - late - goes too)
+                let action = match phase {
+                    TouchPhase::Down => Touch::Down,
+                    TouchPhase::Move => Touch::Move,
+                    TouchPhase::Up => Touch::Up,
+                    TouchPhase::Cancel => Touch::Cancel,
+                };
+                if phase == TouchPhase::Down {
+                    self.touch_down = true;
+                } else if !self.touch_down {
+                    return (what, Ok(String::new()));
+                }
+                if matches!(phase, TouchPhase::Up | TouchPhase::Cancel) {
+                    self.touch_down = false;
+                }
+                msgs.push(at(action, x, y));
+            }
+            Cmd2::Tap(x, y) => {
+                msgs.push(at(Touch::Down, x, y));
+                msgs.push(at(Touch::Up, x, y));
+            }
+            Cmd2::LongPress(x, y, ms) => {
+                msgs.push(at(Touch::Down, x, y));
+                self.timed.push((
+                    now + Duration::from_millis(ms.clamp(400, 10_000)),
+                    at(Touch::Up, x, y),
+                ));
+            }
+            Cmd2::Swipe(pts, ms) if !pts.is_empty() => {
+                msgs.push(at(Touch::Down, pts[0].0, pts[0].1));
+                let n = pts.len().max(2) - 1;
+                let ms = ms.clamp(1, 10_000);
+                for (i, p) in pts.iter().enumerate().skip(1) {
+                    let t = now + Duration::from_millis(ms * i as u64 / n as u64);
+                    self.timed.push((t, at(Touch::Move, p.0, p.1)));
+                }
+                let last = pts[pts.len() - 1];
+                self.timed.push((
+                    now + Duration::from_millis(ms),
+                    at(Touch::Up, last.0, last.1),
+                ));
+            }
+            Cmd2::Key(code) => msgs.extend(key(code, 0)),
+            Cmd2::Keys(code, n) => {
+                for _ in 0..n.clamp(1, MAX_REPEAT) {
+                    msgs.extend(key(code, 0));
+                }
+            }
+            Cmd2::Global(action) => match fast_global(action) {
+                Some(code) => msgs.extend(key(code, 0)),
+                None => {
+                    return (what, Err(format!("{action}: not in the fast mode")));
+                }
+            },
+            Cmd2::Text(t) | Cmd2::Paste(t) => msgs.push(Control::Text(t)),
+            // (Shift+Enter: META_SHIFT_ON)
+            Cmd2::Enter { shift } => msgs.extend(key(66, if shift { 1 } else { 0 })),
+            _ => {}
+        }
+        let fs = self.fast.as_ref().unwrap();
+        if msgs.iter().all(|m| fs.send(m)) {
+            (what, Ok(String::new()))
+        } else {
+            (
+                what,
+                Err("the fast mode's helper is behind: not done".into()),
+            )
+        }
+    }
+
+    /// The fast mode's timed messages that are due.
+    fn fast_timed(&mut self) {
+        let Some(fs) = self.fast.as_ref() else {
+            self.timed.clear();
+            return;
+        };
+        let now = Instant::now();
+        self.timed.sort_by_key(|(t, _)| *t);
+        while self.timed.first().is_some_and(|(t, _)| *t <= now) {
+            let (_, m) = self.timed.remove(0);
+            fs.send(&m);
+        }
+    }
+
+    /// A touch as it happens: the companion's input.touch (revision 5);
+    /// over ADB a tap or a swipe made of it once it is up.
+    fn touch(&mut self, phase: TouchPhase, fx: f32, fy: f32) -> Result<String, String> {
+        if phase == TouchPhase::Down {
+            self.touch_from = Some((fx, fy, Instant::now()));
+            self.touch_down = true;
+        } else if !self.touch_down {
+            // (its down was let go - late, refused): nothing half-done
+            return Ok(String::new());
+        }
+        if matches!(phase, TouchPhase::Up | TouchPhase::Cancel) {
+            self.touch_down = false;
+        }
+        if self.can_control() && self.info.touch {
+            let (x, y) = self.to_display(fx, fy);
+            let action = match phase {
+                TouchPhase::Down => "down",
+                TouchPhase::Move => "move",
+                TouchPhase::Up => "up",
+                TouchPhase::Cancel => "cancel",
+            };
+            let r = remote::touch(self.control.as_ref().unwrap(), action, x, y);
+            if r.is_err() {
+                self.touch_down = false;
+            }
+            self.via_companion(r)?;
+            return Ok(String::new());
+        }
+        if !self.input_by_adb() {
+            self.touch_down = false;
+            return Err(self.no_control());
+        }
+        if phase != TouchPhase::Up {
+            return Ok(String::new());
+        }
+        let Some((x0, y0, t0)) = self.touch_from.take() else {
+            return Ok(String::new());
+        };
+        let ms = t0.elapsed().as_millis() as u64;
+        let (a, b) = (self.to_display(x0, y0), self.to_display(fx, fy));
+        if (fx - x0).abs().max((fy - y0).abs()) < 0.015 {
+            if ms >= 500 {
+                self.gesture_long(a.0, a.1, ms)
+            } else {
+                self.gesture_tap(a.0, a.1)
+            }
+        } else {
+            self.gesture_swipe(&[a, b], ms.clamp(50, 3000))
         }
     }
 
@@ -2327,7 +2664,7 @@ impl Supervisor {
     /// A black picture for a moment: the app in front protects its screen
     /// (FLAG_SECURE). Said with what the user can do - never worked around.
     fn check_secure(&mut self) {
-        let since = *self.black_since.lock().unwrap();
+        let since = *self.media.black_since.get();
         match since {
             Some(t) if t.elapsed() >= SECURE_AFTER => {
                 // (said once, then looked at again every 2 s: another
@@ -2446,7 +2783,7 @@ impl Supervisor {
                 );
             })
             .map_err(|e| e.to_string())?;
-        *self.slot.recorder.lock().unwrap() = Some(tx);
+        self.media.recorder.set(Some(tx));
         self.emit(LinkEvent::Recording(Some(path.display().to_string())));
         Ok(String::new())
     }
@@ -2582,39 +2919,61 @@ impl Supervisor {
 
 /// The pictures into an MJPEG AVI until the sender is dropped; how many.
 // gui-worker: the recording thread
+/// The recording: at `fps` pictures a second, each the newest one then
+/// (a still screen - no new pictures - repeats the last, so the file keeps
+/// the real time). Ends when its sender goes.
 fn record(rx: Receiver<ViewFrame>, out: BufWriter<File>, fps: u32) -> Result<u32, String> {
     let mut w: Option<MjpegWriter<BufWriter<File>>> = None;
     let mut out = Some(out);
     let mut size = [0, 0];
-    while let Ok(f) = rx.recv() {
-        let jpeg = match &f.jpeg {
-            Some(j) => j.as_ref().clone(),
-            None => {
-                let rgba = buddy_media::Rgba {
-                    width: f.size[0],
-                    height: f.size[1],
-                    pixels: f.image.as_raw().to_vec(),
-                };
-                buddy_media::encode_jpeg(&rgba, 80)?
+    let period = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
+    let mut next = Instant::now();
+    let mut last: Option<(Arc<Vec<u8>>, [u32; 2])> = None;
+    let mut newest: Option<ViewFrame> = None;
+    loop {
+        match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
+            Ok(f) => {
+                newest = Some(f);
+                continue;
             }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+        next += period;
+        if let Some(f) = newest.take() {
+            let jpeg = match &f.jpeg {
+                Some(j) => j.clone(),
+                None => {
+                    let rgba = buddy_media::Rgba {
+                        width: f.size[0],
+                        height: f.size[1],
+                        pixels: f.image.as_raw().to_vec(),
+                    };
+                    Arc::new(buddy_media::encode_jpeg(&rgba, 80)?)
+                }
+            };
+            last = Some((jpeg, f.size));
+        }
+        let Some((jpeg, fsize)) = &last else {
+            continue;
         };
         if w.is_none() {
-            size = f.size;
+            size = *fsize;
             w = Some(
-                MjpegWriter::new(out.take().unwrap(), f.size[0], f.size[1], fps)
+                MjpegWriter::new(out.take().unwrap(), size[0], size[1], fps)
                     .map_err(|e| e.to_string())?,
             );
         }
         // (a picture of another size - a rotation - ends the file's run of
         // that size: AVI has one size per stream)
-        if f.size != size {
+        if *fsize != size {
             continue;
         }
         let writer = w.as_mut().unwrap();
         if !writer.fits(jpeg.len()) {
             break;
         }
-        writer.add(&jpeg).map_err(|e| e.to_string())?;
+        writer.add(jpeg).map_err(|e| e.to_string())?;
     }
     match w {
         Some(w) => {
@@ -2626,8 +2985,129 @@ fn record(rx: Receiver<ViewFrame>, out: BufWriter<File>, fps: u32) -> Result<u32
     }
 }
 
-fn image_png() -> image::ImageFormat {
-    image::ImageFormat::Png
+/// How often the phone's stream clock is read again (revision 5; the fast
+/// mode's PING).
+pub const CLOCK_EVERY: Duration = Duration::from_secs(5);
+
+/// Screenshots in flight at once (the phone takes the next while one
+/// travels).
+const MIRROR_LANES: usize = 2;
+
+/// The screenshot lanes' shared state.
+struct Capture {
+    /// Raw `screencap` works on this phone (else PNG).
+    raw: AtomicBool,
+    /// Requests started; the newest picture handed over (by start order).
+    started: AtomicU64,
+    delivered: AtomicU64,
+    failed: Mutex<Option<String>>,
+    frames: AtomicU64,
+}
+
+/// One screenshot lane: requests one after another, at most one each
+/// `every`; a picture older than one already handed over is let go.
+// gui-worker: the screenshot threads (Supervisor::mirror)
+#[allow(clippy::too_many_arguments)]
+fn capture_lane(
+    dev: &Device,
+    tx: &Sender<buddy_companion::MediaFrame>,
+    rx: &Receiver<buddy_companion::MediaFrame>,
+    gate: &buddy_companion::frame::MediaGate,
+    on: &AtomicBool,
+    cap: &Capture,
+    cancel: &Cancel,
+    every: Duration,
+) {
+    while on.load(Ordering::Acquire) && !cancel.is_cancelled() {
+        let t0 = Instant::now();
+        let n = cap.started.fetch_add(1, Ordering::SeqCst) + 1;
+        let raw = cap.raw.load(Ordering::Acquire);
+        let ctl = Ctl::timeout(Duration::from_secs(20)).with_cancel(cancel);
+        let r = if raw {
+            info::screenshot_raw(dev, &ctl)
+        } else {
+            info::screenshot(dev)
+        };
+        match r {
+            Ok(data) if raw && !buddy_media::pic::screencap_raw_fits(&data) => {
+                // (a format this phone's screencap gives that is not read
+                // here: PNG from now on)
+                log::info!("live view: raw screencap not readable here: PNG from now on");
+                cap.raw.store(false, Ordering::Release);
+            }
+            Ok(data) => {
+                if cap.delivered.fetch_max(n, Ordering::SeqCst) < n {
+                    let kind = if raw {
+                        buddy_companion::MediaType::ScreencapRaw
+                    } else {
+                        buddy_companion::MediaType::Png
+                    };
+                    gate.offer(tx, rx, crate::media::local_frame(kind, data));
+                    cap.frames.fetch_add(1, Ordering::Relaxed);
+                    *cap.failed.lock().unwrap() = None;
+                }
+            }
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                *cap.failed.lock().unwrap() = Some(e.to_string());
+            }
+        }
+        while t0.elapsed() < every && on.load(Ordering::Acquire) && !cancel.is_cancelled() {
+            thread::sleep(Duration::from_millis(10).min(every));
+        }
+    }
+}
+
+/// Fast mode: the global actions as keys (KEYCODE_BACK, HOME, APP_SWITCH,
+/// NOTIFICATION, SLEEP, SYSRQ); the others have none.
+fn fast_global(action: &str) -> Option<u32> {
+    Some(match action {
+        "back" => 4,
+        "home" => 3,
+        "recents" => 187,
+        "notifications" => 83,
+        "lock_screen" => 223,
+        "screenshot" => 120,
+        _ => return None,
+    })
+}
+
+/// What the fast mode's helper does itself (the rest goes the usual way).
+fn fast_handles(c: &Cmd2) -> bool {
+    matches!(
+        c,
+        Cmd2::Touch(..)
+            | Cmd2::Tap(..)
+            | Cmd2::LongPress(..)
+            | Cmd2::Swipe(..)
+            | Cmd2::Key(_)
+            | Cmd2::Keys(..)
+            | Cmd2::Global(_)
+            | Cmd2::Text(_)
+            | Cmd2::Paste(_)
+            | Cmd2::Enter { .. }
+    )
+}
+
+/// A drag's moves that wait together: only the newest of each run goes (a
+/// down, an up, anything else is kept, in order).
+pub fn coalesce_moves(cmds: Vec<(Instant, Cmd2)>) -> Vec<(Instant, Cmd2)> {
+    let mut out: Vec<(Instant, Cmd2)> = Vec::with_capacity(cmds.len());
+    for (at, c) in cmds {
+        if matches!(c, Cmd2::Touch(TouchPhase::Move, ..))
+            && let Some((last_at, last)) = out.last_mut()
+            && matches!(last, Cmd2::Touch(TouchPhase::Move, ..))
+        {
+            // (the move keeps the time of the first: its wait counts)
+            let _ = last_at;
+            *last = c;
+            continue;
+        }
+        out.push((at, c));
+    }
+    out
 }
 
 /// `wm size`: the display's pixels.

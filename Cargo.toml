@@ -80,7 +80,10 @@ eframe = "0.37.0"
 # part of epaint_default_fonts, already in the lock: the record/stop/pause
 # and folder/file glyphs, which a system without Noto Symbols has no font
 # for - src/fonts.rs; about 0.7 MB of the binary)
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
+egui = { version = "0.37", features = ["monochrome_emoji_fonts", "bytemuck"] }
+# (in the lock already through egui-wgpu: the decoded pixels become the
+# texture's image without a copy - src/media.rs)
+bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 # (the log facade, in the lock already through egui; the program's own file
 # logger is src/logfile.rs - no logger crate)

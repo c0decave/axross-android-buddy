@@ -110,6 +110,12 @@ jobs:
           apk=$(python3 scripts/fetch_companion.py companion)
           test -s "$apk"
           echo "COMPANION_APK=$apk" >> "$GITHUB_ENV"
+      - name: The fast mode's helper the release ships (the companion's GitHub release by tag, checked against the pinned SHA-256)
+        run: |
+          set -euo pipefail
+          jar=$(python3 scripts/fetch_companion.py --mirror companion)
+          test -s "$jar"
+          echo "MIRROR_JAR=$jar" >> "$GITHUB_ENV"
       - name: Packed (the program, the companion APK, LICENSE, the third-party licences, the desktop entry)
         run: scripts/pack_release.sh target/release/axross-android-buddy "axross-android-buddy-$VERSION-linux-x86_64" dist THIRD_PARTY_LICENSES.md linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -156,6 +162,12 @@ jobs:
           apk=$(python3 scripts/fetch_companion.py companion)
           test -s "$apk"
           echo "COMPANION_APK=$apk" >> "$GITHUB_ENV"
+      - name: The fast mode's helper the release ships (the companion's GitHub release by tag, checked against the pinned SHA-256)
+        run: |
+          set -euo pipefail
+          jar=$(python3 scripts/fetch_companion.py --mirror companion)
+          test -s "$jar"
+          echo "MIRROR_JAR=$jar" >> "$GITHUB_ENV"
       - name: Packed (the binary, the companion APK, LICENSE, the third-party licences)
         run: scripts/pack_release.sh pack/axross-android-buddy "axross-android-buddy-$VERSION-macos-universal" dist THIRD_PARTY_LICENSES-macos.md
       - name: axross-android-buddy.app in a DMG
@@ -209,6 +221,13 @@ jobs:
           apk=$(python scripts/fetch_companion.py companion)
           test -s "$apk"
           echo "COMPANION_APK=$apk" >> "$GITHUB_ENV"
+      - name: The fast mode's helper the release ships (checked against the pinned SHA-256)
+        shell: bash
+        run: |
+          set -euo pipefail
+          jar=$(python scripts/fetch_companion.py --mirror companion)
+          test -s "$jar"
+          echo "MIRROR_JAR=$jar" >> "$GITHUB_ENV"
       # (the README, SECURITY.md and CHANGELOG.md with their links into the
       # repository as GitHub URLs at the tag: scripts/release_docs.py, as
       # for Linux and macOS)
@@ -220,6 +239,9 @@ jobs:
           Copy-Item target/release/axross-android-buddy.exe, LICENSE, packaging/COMPANION.txt "pack/$name/"
           Copy-Item $env:COMPANION_APK "pack/$name/"
           $apk = Split-Path $env:COMPANION_APK -Leaf
+          Copy-Item $env:MIRROR_JAR "pack/$name/"
+          $jar = Split-Path $env:MIRROR_JAR -Leaf
+          Copy-Item docs/OPENH264-BINARY-LICENSE.txt "pack/$name/"
           Copy-Item THIRD_PARTY_LICENSES-windows.md "pack/$name/THIRD_PARTY_LICENSES.md"
           python scripts/release_docs.py "pack/$name"
           if ($LASTEXITCODE -ne 0) { Write-Error "release_docs.py failed"; exit 1 }
@@ -227,7 +249,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Error "a link of the packed documents points at nothing"; exit 1 }
           Compress-Archive -Path "pack/$name" -DestinationPath "dist/$name.zip"
           $files = (Get-ChildItem "pack/$name").Name
-          foreach ($f in "axross-android-buddy.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "SECURITY.md", "CHANGELOG.md", "COMPANION.txt", $apk) {
+          foreach ($f in "axross-android-buddy.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "SECURITY.md", "CHANGELOG.md", "COMPANION.txt", $apk, $jar, "OPENH264-BINARY-LICENSE.txt") {
             if ($files -notcontains $f) { Write-Error "$f missing from the zip"; exit 1 }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

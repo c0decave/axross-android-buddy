@@ -432,6 +432,7 @@ dependencies = [
  "axross-buddy-messages",
  "axross-buddy-rt",
  "buddy-fake",
+ "bytemuck",
  "crossbeam-channel",
  "dirs",
  "eframe",

@@ -257,6 +257,8 @@ enum Locked {
     /// Another process holds it.
     Held,
     /// The file was removed (a tidy-up) after it was opened: open again.
+    /// (Unix only: Windows does not remove a file another process has open.)
+    #[cfg_attr(not(unix), allow(dead_code))]
     Stale,
 }
 

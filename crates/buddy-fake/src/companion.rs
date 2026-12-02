@@ -401,13 +401,18 @@ pub fn json_frame(v: &Value) -> Vec<u8> {
 }
 
 fn media_frame(stream: u32, pts: u64, jpeg: &[u8]) -> Vec<u8> {
-    let mut out = ((1 + 14 + jpeg.len()) as u32).to_be_bytes().to_vec();
+    media_frame_of(stream, 3, true, pts, jpeg)
+}
+
+/// A MEDIA frame: type 1 H.264 config, 2 H.264, 3 JPEG.
+fn media_frame_of(stream: u32, kind: u8, key: bool, pts: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = ((1 + 14 + data.len()) as u32).to_be_bytes().to_vec();
     out.push(3);
     out.extend_from_slice(&stream.to_be_bytes());
-    out.push(3); // JPEG
-    out.push(1); // KEY
+    out.push(kind);
+    out.push(key as u8);
     out.extend_from_slice(&pts.to_be_bytes());
-    out.extend_from_slice(jpeg);
+    out.extend_from_slice(data);
     out
 }
 
@@ -483,6 +488,8 @@ fn err(id: &Value, code: &str, data: Value) -> Vec<u8> {
 
 struct Stream {
     stop: Arc<AtomicBool>,
+    /// screen.keyframe asked (the H.264 stream sends one next).
+    key: Arc<AtomicBool>,
 }
 
 /// One session, until the client leaves.
@@ -582,6 +589,16 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         if c.can_show_optin {
                             caps.push("optins.show");
                         }
+                    }
+                    if c.revision >= 5 {
+                        // (revision 5: the stream's latency and touch)
+                        caps.extend([
+                            "screen.lowlatency",
+                            "screen.adapt",
+                            "screen.clock",
+                            "screen.maxage",
+                            "input.touch",
+                        ]);
                     }
                     let name = {
                         let mut p = slot.phone.lock().unwrap();
@@ -836,19 +853,54 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             cc.streams_started
                         };
                         let stop = Arc::new(AtomicBool::new(false));
-                        stream = Some(Stream { stop: stop.clone() });
+                        let key_asked = Arc::new(AtomicBool::new(true));
+                        stream = Some(Stream {
+                            stop: stop.clone(),
+                            key: key_asked.clone(),
+                        });
                         let fps = params
                             .get("max_fps")
                             .and_then(Value::as_u64)
                             .unwrap_or(30)
                             .min(c.fps as u64)
                             .max(1);
+                        // (a bench screen: its numbered pictures at the
+                        // stream's size, stamped as they leave)
+                        let bench = slot.phone.lock().unwrap().bench.clone();
+                        let quality =
+                            params.get("quality").and_then(Value::as_u64).unwrap_or(70) as u8;
+                        let (frames, size) = match &bench {
+                            Some(b) => {
+                                let max = params
+                                    .get("max_size")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1280);
+                                let (w, h) =
+                                    crate::screen::stream_size(b.width, b.height, max as u32);
+                                (
+                                    b.encoded(2, w, h, |p| {
+                                        buddy_media::encode_jpeg(p, quality).unwrap()
+                                    }),
+                                    (w, h),
+                                )
+                            }
+                            None => (c.frames.clone(), c.frame_size),
+                        };
+                        // (H.264: the bench screen's test stream - only
+                        // with a bench screen; else JPEG, as before)
+                        let h264 = bench.is_some()
+                            && params
+                                .get("codec")
+                                .and_then(Value::as_str)
+                                .unwrap_or("h264")
+                                == "h264";
+                        let codec = if h264 { "h264" } else { "jpeg" };
                         let _ = ctrl_tx.send(ok(&id, json!({"stream": sid})));
                         let _ = ctrl_tx.send(json_frame(&json!({"event": "screen.format", "data": {
-                            "stream": sid, "codec": "jpeg", "width": c.frame_size.0, "height": c.frame_size.1, "rotation": 0}})));
-                        let (mtx, frames, close_after, dropped, sent) = (
+                            "stream": sid, "codec": codec, "width": size.0, "height": size.1, "rotation": 0,
+                            "lowlatency": true}})));
+                        let (mtx, close_after, dropped, sent) = (
                             media_tx.clone(),
-                            c.frames.clone(),
                             c.close_after_frames,
                             c.dropped.clone(),
                             c.sent.clone(),
@@ -856,20 +908,75 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         let shut = peer.stream.try_clone()?;
                         thread::spawn(move || {
                             let mut n = 0u64;
+                            // (H.264: deltas only after a key frame; one
+                            // after a drop, a touch, a request)
+                            let (mut need_key, mut was_touched, mut frame_num) =
+                                (true, false, 0u32);
                             while !stop.load(Ordering::SeqCst) {
-                                let f = media_frame(
-                                    sid,
-                                    n * 1_000_000 / fps,
-                                    &frames[n as usize % frames.len()],
-                                );
-                                match mtx.try_send(f) {
-                                    Ok(()) => {
-                                        sent.fetch_add(1, Ordering::Relaxed);
+                                let i = match &bench {
+                                    Some(b) => b.next_index(),
+                                    None => n as usize % frames.len(),
+                                };
+                                let pts = crate::screen::now_us();
+                                let mut out: Vec<Vec<u8>> = Vec::new();
+                                if let (true, Some(b)) = (h264, &bench) {
+                                    let touched = b.touched();
+                                    if touched != was_touched
+                                        || key_asked.swap(false, Ordering::SeqCst)
+                                    {
+                                        need_key = true;
                                     }
-                                    Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                        dropped.fetch_add(1, Ordering::Relaxed);
+                                    was_touched = touched;
+                                    let (keys, deltas) = b.h264(size.0, size.1);
+                                    if need_key {
+                                        let cfg =
+                                            crate::h264::TestEncoder::new(size.0, size.1).config();
+                                        out.push(media_frame_of(sid, 1, true, pts, &cfg));
+                                        out.push(media_frame_of(sid, 2, true, pts, &keys[i]));
+                                        frame_num = 0;
+                                    } else {
+                                        frame_num += 1;
+                                        let d = crate::h264::with_frame_num(&deltas[i], frame_num);
+                                        out.push(media_frame_of(sid, 2, false, pts, &d));
                                     }
-                                    Err(_) => break,
+                                } else {
+                                    // (the bench screen as it is now: touched or not)
+                                    let now = bench.as_ref().map(|b| {
+                                        b.encoded(2, size.0, size.1, |p| {
+                                            buddy_media::encode_jpeg(p, quality).unwrap()
+                                        })
+                                    });
+                                    out.push(media_frame(
+                                        sid,
+                                        pts,
+                                        &now.as_ref().unwrap_or(&frames)[i],
+                                    ));
+                                }
+                                if let Some(b) = &bench {
+                                    b.stamp(i);
+                                }
+                                let mut gone = false;
+                                for f in out {
+                                    match mtx.try_send(f) {
+                                        Ok(()) => {
+                                            sent.fetch_add(1, Ordering::Relaxed);
+                                            need_key = false;
+                                        }
+                                        Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                            // (as the companion: a drop, then
+                                            // a key frame)
+                                            dropped.fetch_add(1, Ordering::Relaxed);
+                                            need_key = true;
+                                            break;
+                                        }
+                                        Err(_) => {
+                                            gone = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if gone {
+                                    break;
                                 }
                                 n += 1;
                                 if close_after.is_some_and(|max| n >= max as u64) {
@@ -895,7 +1002,24 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     }
                     ok(&id, json!({}))
                 }
-                "screen.keyframe" => ok(&id, json!({})),
+                "screen.keyframe" => {
+                    if let Some(s) = &stream {
+                        s.key.store(true, Ordering::SeqCst);
+                    }
+                    ok(&id, json!({}))
+                }
+                // revision 5: the stream's clock, its live settings
+                "screen.clock" => ok(&id, json!({"now_us": crate::screen::now_us()})),
+                "screen.adapt" => {
+                    let mut p = slot.phone.lock().unwrap();
+                    let cc = p.companion.as_mut().unwrap();
+                    cc.inputs.push(("screen.adapt".into(), params.clone()));
+                    ok(
+                        &id,
+                        json!({"bit_rate": params.get("bit_rate"), "max_size": params.get("max_size"),
+                                   "max_fps": params.get("max_fps")}),
+                    )
+                }
                 // --- revision 4 ---
                 "input.focus" => {
                     let mut p = slot.phone.lock().unwrap();
@@ -1121,6 +1245,11 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             .map(str::to_owned);
                     }
                     cc.inputs.push((m.to_owned(), params.clone()));
+                    if m.starts_with("input.")
+                        && let Some(b) = p.bench.clone()
+                    {
+                        b.touch();
+                    }
                     ok(&id, json!({}))
                 }
                 _ => err(&id, "unknown_method", Value::Null),

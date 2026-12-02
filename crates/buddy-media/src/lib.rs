@@ -1,11 +1,19 @@
 //! The screen stream's pictures (SPEC section 6): decoders behind one
-//! trait - JPEG now; H.264 later through Cisco's OpenH264 binary, fetched
-//! only when the user asks (decision D2) - and an MJPEG AVI writer that
-//! records the stream without decoding or re-encoding it.
+//! trait - JPEG (zune-jpeg, straight into the texture's layout) and H.264
+//! through Cisco's OpenH264 binary, fetched only when the user asks
+//! (decision D2, [`openh264`]) - `screencap`'s raw pixels, and an MJPEG AVI
+//! writer that records the stream without decoding or re-encoding it.
 
 pub mod avi;
+pub mod bzip2;
+pub mod openh264;
+pub mod pic;
+
+pub use pic::{Change, Pic, Px};
 
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use image::{ImageFormat, ImageReader, Limits};
 
@@ -33,8 +41,10 @@ pub enum Codec {
 pub trait FrameDecoder: Send {
     fn codec(&self) -> Codec;
     /// One frame in, zero or one picture out (an H.264 config frame gives
-    /// none; a JPEG always one).
-    fn decode(&mut self, data: &[u8], key: bool) -> Result<Option<Rgba>, String>;
+    /// none; a JPEG always one). `want`: false when the picture will not be
+    /// shown (a newer one is waiting) - H.264 still decodes it (later
+    /// pictures need it) but skips making the picture.
+    fn decode(&mut self, data: &[u8], key: bool, want: bool) -> Result<Option<Pic>, String>;
 }
 
 /// JPEG frames (each one a whole picture).
@@ -46,25 +56,60 @@ impl FrameDecoder for JpegDecoder {
         Codec::Jpeg
     }
 
-    fn decode(&mut self, data: &[u8], _key: bool) -> Result<Option<Rgba>, String> {
-        decode_image(data, ImageFormat::Jpeg).map(Some)
+    fn decode(&mut self, data: &[u8], _key: bool, want: bool) -> Result<Option<Pic>, String> {
+        if !want {
+            return Ok(None);
+        }
+        pic::jpeg(data).map(Some)
     }
 }
 
 impl JpegDecoder {
-    /// One JPEG picture.
+    /// One JPEG picture (RGBA bytes).
     pub fn decode_frame(&mut self, data: &[u8]) -> Result<Rgba, String> {
         decode_image(data, ImageFormat::Jpeg)
     }
 }
 
-/// The decoder for a codec; None where none is available yet (H.264
-/// until the user has fetched OpenH264).
+/// What makes an H.264 decoder: OpenH264 once loaded, or the tests'.
+pub type H264Factory = Arc<dyn Fn() -> Result<Box<dyn FrameDecoder>, String> + Send + Sync>;
+
+static H264: Mutex<Option<H264Factory>> = Mutex::new(None);
+static H264_READY: AtomicBool = AtomicBool::new(false);
+
+/// H.264 decoders are made by `f` from now on (None: no H.264).
+pub fn set_h264(f: Option<H264Factory>) {
+    let ready = f.is_some();
+    *H264.lock().unwrap_or_else(|p| p.into_inner()) = f;
+    H264_READY.store(ready, Ordering::Release);
+}
+
+/// Whether H.264 can be decoded (one atomic load: the GUI may ask).
+pub fn h264_ready() -> bool {
+    H264_READY.load(Ordering::Acquire)
+}
+
+/// The decoder for a codec; None where none is available (H.264 until
+/// OpenH264 is loaded).
 pub fn decoder_for(codec: Codec) -> Option<Box<dyn FrameDecoder>> {
     match codec {
         Codec::Jpeg => Some(Box::new(JpegDecoder)),
-        Codec::H264 => None,
+        Codec::H264 => {
+            let f = H264.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+            match f() {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    log_h264_failure(&e);
+                    None
+                }
+            }
+        }
     }
+}
+
+fn log_h264_failure(e: &str) {
+    // (the program's log; never the stream's content)
+    log::warn!("H.264: no decoder: {e}");
 }
 
 /// A JPEG or PNG, by the format named (never by what the data claims),
@@ -136,6 +181,21 @@ pub fn encode_jpeg(rgba: &Rgba, quality: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// A PNG of an RGBA picture (the fakes' screenshots).
+pub fn encode_png(rgba: &Rgba) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(
+            &rgba.pixels,
+            rgba.width,
+            rgba.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -148,10 +208,16 @@ mod tests {
             pixels: [200u8, 30, 30, 255].repeat(16 * 8),
         };
         let jpeg = encode_jpeg(&pic, 90).unwrap();
-        let back = JpegDecoder.decode(&jpeg, true).unwrap().unwrap();
+        let back = JpegDecoder.decode(&jpeg, true, true).unwrap().unwrap();
         assert_eq!((back.width, back.height), (16, 8));
-        assert!(back.pixels[0] > 150 && back.pixels[1] < 80);
-        assert!(JpegDecoder.decode(b"not a jpeg", true).is_err());
-        assert!(decoder_for(Codec::H264).is_none());
+        assert!(back.px[0].0[0] > 150 && back.px[0].0[1] < 80);
+        assert!(JpegDecoder.decode(b"not a jpeg", true, true).is_err());
+        assert!(
+            JpegDecoder
+                .decode(b"not a jpeg", true, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!h264_ready() || decoder_for(Codec::H264).is_some());
     }
 }

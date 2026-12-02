@@ -504,7 +504,13 @@ dependencies = [
 name = "axross-buddy-media"
 version = "0.1.2"
 dependencies = [
+ "bytemuck",
  "image",
+ "libloading",
+ "log",
+ "ring",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

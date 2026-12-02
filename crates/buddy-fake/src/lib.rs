@@ -15,12 +15,16 @@
 
 pub mod chaos;
 pub mod companion;
+pub mod h264;
+pub mod mirror;
 mod phone;
+pub mod screen;
 mod shell;
 mod sync;
 
 pub use companion::{Consent, FakeCompanion, FakeField};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
+pub use screen::BenchScreen;
 
 /// The 1x1 PNG the fake's screencap gives.
 pub fn phone_png() -> &'static [u8] {
@@ -504,6 +508,9 @@ fn device_service(mut peer: Peer, slot: &Slot, service: &[u8]) -> io::Result<()>
         peer.okay()?;
         if companion && name == "axross-companion" {
             return companion::serve(&mut peer, slot);
+        }
+        if mirror::listening(slot, name) {
+            return mirror::serve(&mut peer, slot);
         }
         // an echo service: what comes is sent back
         let mut b = [0u8; 4096];

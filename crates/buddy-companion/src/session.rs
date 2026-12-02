@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use buddy_adb::{Adb, AdbError, Cancel, Conn, Ctl, Transport};
-use crossbeam_channel::{Receiver, Sender, TryRecvError, TrySendError, bounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
@@ -453,7 +453,7 @@ pub struct Session {
     events: Receiver<Event>,
     media: Receiver<MediaFrame>,
     dropped_events: Arc<AtomicU64>,
-    dropped_media: Arc<AtomicU64>,
+    media_gate: Arc<frame::MediaGate>,
     event_bytes: Arc<AtomicUsize>,
     /// Dropped with the session: the heartbeat ends.
     _stop: Sender<()>,
@@ -586,13 +586,13 @@ impl Session {
         let (ev_tx, ev_rx) = bounded(EVENT_QUEUE);
         let (media_tx, media_rx) = bounded(MEDIA_QUEUE);
         let dropped_events = Arc::new(AtomicU64::new(0));
-        let dropped_media = Arc::new(AtomicU64::new(0));
+        let media_gate = Arc::new(frame::MediaGate::default());
         let event_bytes = Arc::new(AtomicUsize::new(0));
         {
             let (wire, de, dm, media_rx, eb) = (
                 wire.clone(),
                 dropped_events.clone(),
-                dropped_media.clone(),
+                media_gate.clone(),
                 media_rx.clone(),
                 event_bytes.clone(),
             );
@@ -642,7 +642,7 @@ impl Session {
             events: ev_rx,
             media: media_rx,
             dropped_events,
-            dropped_media,
+            media_gate,
             event_bytes,
             _stop: stop_tx,
             hello,
@@ -681,6 +681,11 @@ impl Session {
         &self.media
     }
 
+    /// The media queue's state: drops, and key frames to ask for.
+    pub fn media_gate(&self) -> &Arc<frame::MediaGate> {
+        &self.media_gate
+    }
+
     pub fn is_open(&self) -> bool {
         !self.wire.closed.load(Ordering::SeqCst)
     }
@@ -700,7 +705,7 @@ impl Session {
     pub fn dropped(&self) -> (u64, u64) {
         (
             self.dropped_events.load(Ordering::Relaxed),
-            self.dropped_media.load(Ordering::Relaxed),
+            self.media_gate.dropped(),
         )
     }
 
@@ -746,7 +751,7 @@ fn read_loop(
     media: &Sender<MediaFrame>,
     media_rx: &Receiver<MediaFrame>,
     dropped_events: &AtomicU64,
-    dropped_media: &AtomicU64,
+    media_gate: &frame::MediaGate,
     event_bytes: &Arc<AtomicUsize>,
 ) -> Option<String> {
     let pending = &wire.pending;
@@ -830,21 +835,8 @@ fn read_loop(
                 }
             }
             Frame::Media(m) => {
-                // the newest wins: the oldest goes when the queue is full
-                let mut m = m;
-                loop {
-                    match media.try_send(m) {
-                        Ok(()) => break,
-                        Err(TrySendError::Full(back)) => {
-                            dropped_media.fetch_add(1, Ordering::Relaxed);
-                            match media_rx.try_recv() {
-                                Ok(_) | Err(TryRecvError::Empty) => m = back,
-                                Err(TryRecvError::Disconnected) => break,
-                            }
-                        }
-                        Err(TrySendError::Disconnected(_)) => break,
-                    }
-                }
+                // JPEG: the newest wins; H.264: drops to the next key frame
+                media_gate.offer(media, media_rx, m);
             }
             Frame::Blob { id, last, data } => {
                 // (revision 4: a clipboard image before its answer) kept

@@ -265,7 +265,9 @@ fn a_trickling_server_cannot_stretch_a_deadline() {
 /// lost packet), 512 KiB/s: a 2 MiB pull and a push arrive byte-exact.
 #[test]
 fn a_slow_lossy_link_still_moves_files_exactly() {
-    chaos(Duration::from_secs(60), || {
+    // (the budget and the stall limit leave room for a loaded runner: the
+    // point is the exact bytes, not the speed)
+    chaos(Duration::from_secs(180), || {
         let f = FakeServer::start();
         let data = big(2 << 20);
         let mut p = Phone::new("Pixel");
@@ -282,7 +284,7 @@ fn a_slow_lossy_link_still_moves_files_exactly() {
             stall_every: Some((7, Duration::from_millis(400))),
             ..Faults::default()
         });
-        let ctl = Ctl::stall(Duration::from_secs(10));
+        let ctl = Ctl::stall(Duration::from_secs(30));
         let mut s = Sync::open(&a, &tr, &feat, &ctl).unwrap();
         let mut got = Vec::new();
         let n = s.recv(b"/sdcard/big.bin", &mut got, &mut |_| {}).unwrap();

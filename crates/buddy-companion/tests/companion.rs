@@ -217,10 +217,18 @@ fn a_slow_consumer_keeps_the_newest_frames() {
         },
     )
     .unwrap();
-    // nobody takes the pictures for a second
-    std::thread::sleep(Duration::from_millis(1000));
+    // nobody takes the pictures: wait until well more than the queue were
+    // sent (at 60 fps about a second; a loaded runner, e.g. macOS in CI,
+    // makes fewer pictures a second, so the wait is by count, not by time)
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let dropped = loop {
+        let (_, dropped) = screen.dropped();
+        if dropped > 10 || std::time::Instant::now() > deadline {
+            break dropped;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert!(screen.media().len() <= buddy_companion::session::MEDIA_QUEUE);
-    let (_, dropped) = screen.dropped();
     assert!(dropped > 10, "dropped {dropped}");
     // what is left is the newest: the first pictures were pushed out
     let mut first = None;

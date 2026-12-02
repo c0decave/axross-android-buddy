@@ -241,6 +241,26 @@ pub fn screencap_raw(data: &[u8]) -> Result<Pic, String> {
     Ok(pic)
 }
 
+/// Whether `data` is `screencap` raw output this module reads (its header
+/// and length agree; the pixels are not looked at).
+pub fn screencap_raw_fits(data: &[u8]) -> bool {
+    if data.len() < 12 {
+        return false;
+    }
+    let le = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let (w, h, format) = (le(0), le(4), le(8));
+    let bpp = match format {
+        1 | 2 | 5 => 4,
+        3 => 3,
+        4 => 2,
+        _ => return false,
+    };
+    check_size(w, h).is_ok() && {
+        let body = w as usize * h as usize * bpp;
+        data.len() == 16 + body || data.len() == 12 + body
+    }
+}
+
 /// `pic` made to fit `max_side` (its proportions kept) by averaging whole
 /// blocks of pixels (sharp text, one pass); as it is when it fits.
 pub fn fit(pic: Pic, max_side: u32) -> Pic {
@@ -252,12 +272,14 @@ pub fn fit(pic: Pic, max_side: u32) -> Pic {
     let (w, h) = (pic.width as usize / k, pic.height as usize / k);
     let (w, h) = (w.max(1), h.max(1));
     let mut px = Vec::with_capacity(w * h);
-    let sw = pic.width as usize;
-    let n = (k * k) as u32;
+    let (sw, sh) = (pic.width as usize, pic.height as usize);
     let mut acc = vec![[0u32; 3]; w];
     for oy in 0..h {
         acc.iter_mut().for_each(|a| *a = [0; 3]);
-        for sy in oy * k..oy * k + k {
+        // (a picture lower than a block: the rows there are)
+        let rows = (oy * k..(oy * k + k).min(sh)).len().max(1);
+        let n = (rows * k) as u32;
+        for sy in oy * k..(oy * k + k).min(sh) {
             let row = &pic.px[sy * sw..sy * sw + w * k];
             for (a, block) in acc.iter_mut().zip(row.chunks_exact(k)) {
                 for p in block {
@@ -433,6 +455,10 @@ mod tests {
         assert_eq!(s.px[0], Px([128, 128, 128, 255]));
         assert_eq!(s.px[1], Px([0, 0, 0, 255]));
         assert_eq!(fit(p.clone(), 4), p);
+        // wider than tall by more than a block: no row past the end
+        let wide = Pic::black(6000, 2).unwrap();
+        let s = fit(wide, 2048);
+        assert_eq!((s.width, s.height), (2000, 1));
     }
 
     #[test]

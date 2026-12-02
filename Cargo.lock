@@ -432,6 +432,7 @@ dependencies = [
  "buddy-media",
  "buddy-messages",
  "buddy-rt",
+ "bytemuck",
  "crossbeam-channel",
  "dirs",
  "eframe",

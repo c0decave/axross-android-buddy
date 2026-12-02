@@ -207,6 +207,44 @@ pub fn screenshot(dev: &Device) -> Result<Vec<u8>> {
     Ok(png)
 }
 
+/// `screencap` without `-p`: its raw pixels (width, height, format,
+/// Android 9+ a colour space, then RGBA) - no PNG made on the phone, which
+/// is what made the screenshot loop slow.
+pub fn screenshot_raw(dev: &Device, ctl: &Ctl) -> Result<Vec<u8>> {
+    // (read as it comes, the buffer sized once from the header: one 10 MB
+    // picture is one allocation, not a doubling run)
+    let mut out: Vec<u8> = Vec::new();
+    let mut sized = false;
+    let mut too_large = false;
+    buddy_adb::shell::exec_streaming(&dev.adb, &dev.t, b"screencap", ctl, &mut |d| {
+        if out.len() + d.len() > MAX_SCREENSHOT {
+            too_large = true;
+            return false;
+        }
+        out.extend_from_slice(d);
+        if !sized && out.len() >= 12 {
+            sized = true;
+            let le = |i: usize| u32::from_le_bytes(out[i..i + 4].try_into().unwrap()) as usize;
+            let want = (le(0).saturating_mul(le(4)).saturating_mul(4)).saturating_add(16);
+            if want <= MAX_SCREENSHOT {
+                out.reserve_exact(want.saturating_sub(out.len()));
+            }
+        }
+        true
+    })
+    .map_err(|e| {
+        if too_large {
+            AdbError::TooLarge("the screenshot")
+        } else {
+            e
+        }
+    })?;
+    if out.len() < 12 {
+        return Err(AdbError::Protocol("screencap gave no picture".into()));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -63,9 +63,9 @@ fn main() {
         modes = MODES.iter().map(|m| (*m).to_owned()).collect();
     }
     println!(
-        "| mode | fps | latency median | latency p95 | process CPU | GUI CPU/frame | RSS | peak RSS |"
+        "| mode | fps | latency median | latency p95 | tap-to-photon median | process CPU | CPU per picture | GUI CPU/frame | RSS | peak RSS |"
     );
-    println!("|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|");
     for m in &modes {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--child", "--secs", &secs.to_string(), m])
@@ -97,18 +97,42 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
         std::env::set_var("BUDDY_CACHE_DIR", dir.join("cache"));
     }
     let f = FakeServer::start();
-    let screen = BenchScreen::new(1080, 2400, if mode == "screencap" { 16 } else { 128 });
+    let screen = BenchScreen::new(
+        1080,
+        2400,
+        match mode {
+            "screencap" => 16,
+            "jpeg" => 128,
+            _ => 32,
+        },
+    );
     let mut phone = Phone::new("Pixel_Bench");
     phone.bench = Some(screen.clone());
+    let companion = FakeCompanion {
+        fps: 60,
+        revision: 5,
+        ..FakeCompanion::new()
+    };
+    let mut fast = false;
     match mode {
         "screencap" => {}
-        "jpeg" => {
-            phone = phone.with_companion(FakeCompanion {
-                fps: 60,
-                ..FakeCompanion::new()
-            })
+        "jpeg" => phone = phone.with_companion(companion),
+        "h264" => {
+            h264_fixture();
+            phone = phone.with_companion(companion);
         }
-        _ => return Err("not in this build".into()),
+        "fast" => {
+            h264_fixture();
+            let jar = dir.join("axross-adb-mirror.jar");
+            std::fs::write(&jar, buddy_fake::mirror::JAR).map_err(|e| e.to_string())?;
+            // SAFETY: before the link's threads read the environment
+            unsafe { std::env::set_var("BUDDY_MIRROR_JAR", &jar) };
+            axross_android_buddy::fastmode::set_bench_pin(
+                axross_android_buddy::companion_get::sha256(buddy_fake::mirror::JAR),
+            );
+            fast = true;
+        }
+        _ => return Err("unknown mode".into()),
     }
     f.add_phone("BENCH1", phone);
     let ctx = egui::Context::default();
@@ -131,6 +155,7 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
         let s = app.sessions.get_mut(&key).unwrap();
         s.tab = Tab::Screen;
         s.screen.allow_unpinned = true;
+        s.screen.fast = fast;
         let dev = s.device.clone().unwrap();
         s.screen.start(&app.jobs, &key, &dev);
     }
@@ -138,10 +163,8 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     while !app.sessions[&key].screen.has_picture() {
         frame.run(&ctx, &mut app);
         if Instant::now() > until {
-            return Err(format!(
-                "no picture ({:?})",
-                app.sessions[&key].screen.state
-            ));
+            let s = &app.sessions[&key].screen;
+            return Err(format!("no picture ({:?}: {})", s.state, s.detail));
         }
     }
     let warm = Instant::now() + WARMUP;
@@ -171,6 +194,45 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     }
     let wall = wall0.elapsed().as_secs_f64();
     let cpu = (process_cpu() - cpu0).as_secs_f64();
+    // tap-to-photon: a press and release on the view's middle, until the
+    // picture shows the touch (the bench screen marks it)
+    let mut taps: Vec<f64> = Vec::new();
+    for _ in 0..5 {
+        screen.untouch();
+        let t = Instant::now();
+        while shows_touch(&app, &key) && t.elapsed() < Duration::from_secs(3) {
+            frame.run(&ctx, &mut app);
+        }
+        let Some(rect) = app.sessions[&key].screen.view_rect else {
+            break;
+        };
+        let c = rect.center();
+        frame.events = vec![
+            egui::Event::PointerMoved(c),
+            egui::Event::PointerButton {
+                pos: c,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: Default::default(),
+            },
+        ];
+        let sent = Instant::now();
+        frame.run(&ctx, &mut app);
+        frame.events = vec![egui::Event::PointerButton {
+            pos: c,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }];
+        frame.run(&ctx, &mut app);
+        while !shows_touch(&app, &key) && sent.elapsed() < Duration::from_secs(5) {
+            frame.run(&ctx, &mut app);
+        }
+        if shows_touch(&app, &key) {
+            taps.push(sent.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    taps.sort_by(f64::total_cmp);
     lat.sort_by(f64::total_cmp);
     gui_cpu.sort();
     let pct = |v: &[f64], p: f64| {
@@ -185,11 +247,13 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     let (rss, peak) = memory();
     let _ = std::fs::remove_dir_all(&dir);
     Ok(format!(
-        "| {mode} | {:.1} | {:.0} ms | {:.0} ms | {:.0} % | {:.2} ms | {} MiB | {} MiB |",
+        "| {mode} | {:.1} | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} % | {:.1} ms | {:.2} ms | {} MiB | {} MiB |",
         shown as f64 / wall,
         pct(&lat, 0.5),
         pct(&lat, 0.95),
+        pct(&taps, 0.5),
         cpu / wall * 100.0,
+        cpu * 1000.0 / shown.max(1) as f64,
         gui_mean,
         rss / 1024,
         peak / 1024
@@ -202,10 +266,31 @@ fn read_index(img: &Arc<egui::ColorImage>) -> Option<usize> {
     BenchScreen::read_index(w, h, |x, y| img.pixels[(y * w + x) as usize].r())
 }
 
+/// The H.264 decoder: buddy-fake's fixture decoder in OpenH264's place
+/// (Cisco's binary is not here; its own decode time is not measured).
+fn h264_fixture() {
+    axross_android_buddy::openh264_get::set_for_tests(Arc::new(|| {
+        Ok(Box::new(buddy_fake::h264::TestDecoder::default())
+            as Box<dyn buddy_media::FrameDecoder>)
+    }));
+}
+
+fn shows_touch(app: &App, key: &axross_android_buddy::jobs::DeviceKey) -> bool {
+    app.sessions[key]
+        .screen
+        .shown_image
+        .as_ref()
+        .is_some_and(|img| {
+            let (w, h) = (img.size[0] as u32, img.size[1] as u32);
+            BenchScreen::read_touched(w, h, |x, y| img.pixels[(y * w + x) as usize].r())
+        })
+}
+
 /// The window: frames at 60 a second, as a display asks for them.
 #[derive(Default)]
 struct Frame {
     last: Option<Instant>,
+    events: Vec<egui::Event>,
 }
 
 impl Frame {
@@ -218,6 +303,7 @@ impl Frame {
         }
         self.last = Some(Instant::now());
         let raw = egui::RawInput {
+            events: std::mem::take(&mut self.events),
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
                 egui::vec2(1200.0, 800.0),

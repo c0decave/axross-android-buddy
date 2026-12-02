@@ -21,6 +21,9 @@ use crate::{Peer, Slot};
 pub const JAR: &[u8] = b"PK\x03\x04 the fake axross-adb-mirror helper (classes.dex)";
 pub const MAIN: &str = "io.github.c0decave.axross.mirror.Main";
 
+/// A plain stream's key frames and deltas.
+type Plain = Arc<Mutex<(Vec<Vec<u8>>, Vec<Vec<u8>>)>>;
+
 /// The helper's state on a phone.
 #[derive(Clone, Debug)]
 pub struct FakeMirror {
@@ -229,7 +232,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
             stop2.store(true, Ordering::SeqCst);
         });
         // a plain stream without a bench screen: three colours
-        let plain: Option<Arc<Mutex<(Vec<Vec<u8>>, Vec<Vec<u8>>)>>> = bench.is_none().then(|| {
+        let plain: Option<Plain> = bench.is_none().then(|| {
             let pics: Vec<buddy_media::Rgba> = [[200u8, 40, 40], [40, 200, 40], [40, 40, 200]]
                 .iter()
                 .map(|c| buddy_media::Rgba {

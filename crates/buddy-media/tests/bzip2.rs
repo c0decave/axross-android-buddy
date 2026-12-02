@@ -17,7 +17,7 @@ fn generate() -> Vec<u8> {
             x = (x * 1_103_515_245 + 12345) & 0x7fff_ffff;
             out.extend_from_slice(words[(x >> 29) as usize]);
         }
-        if i % 500 == 0 {
+        if i.is_multiple_of(500) {
             out.extend(std::iter::repeat_n(b'a', 1000));
             out.extend(0..=255u8);
         }

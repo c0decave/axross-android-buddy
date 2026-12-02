@@ -46,6 +46,9 @@ pub struct Settings {
     pub right_click_long_press: bool,
     /// The phone's screen stays on while the live view runs (restored after).
     pub keep_awake: bool,
+    /// H.264 through Cisco's OpenH264, once the user downloaded it (the
+    /// switch Cisco's licence asks for: on, off, on again).
+    pub h264: bool,
 }
 
 /// A value read whatever it is: a string as it is, anything else as an
@@ -88,6 +91,7 @@ impl Default for Settings {
             enter_sends: std::collections::BTreeMap::new(),
             right_click_long_press: false,
             keep_awake: false,
+            h264: true,
         }
     }
 }

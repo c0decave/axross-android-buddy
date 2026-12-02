@@ -6,11 +6,14 @@
 //! before anything touches the phone: an APK that is not is never
 //! installed, and there is no "install anyway".
 //!
-//! The download is the program's only network access: https to github.com
-//! and GitHub's download hosts only (redirects are followed here, one by
-//! one, to those hosts only), a size cap and time-outs, nothing sent but
-//! the request. Without the default feature `net` the program has no
-//! network code at all; the bundled APK covers offline use.
+//! The downloads are the program's only network access, each on an
+//! explicit click: https to github.com and GitHub's download hosts (the
+//! companion, the fast mode's helper) and to ciscobinary.openh264.org
+//! (Cisco's OpenH264, crate::openh264_get) - each download to its own
+//! hosts only (redirects are followed here, one by one, to those hosts
+//! only), a size cap and time-outs, nothing sent but the request. Without
+//! the default feature `net` the program has no network code at all; the
+//! bundled APK and helper cover offline use (H.264 then needs none).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -46,6 +49,10 @@ pub fn download_url(version: &str) -> String {
 /// Requests made by [`Web`] in this process (the tests: none without the
 /// click).
 pub static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The host Cisco's OpenH264 binaries come from (https; that download's
+/// only host).
+pub const CISCO_HOSTS: [&str; 1] = [buddy_media::openh264::HOST];
 
 /// The tests' stand-in APK: `BUDDY_COMPANION_TEST_PIN` (a SHA-256 in hex)
 /// replaces the pin - in a debug build only; a release build ignores it
@@ -201,7 +208,7 @@ impl Allowed {
             Ok(host)
         } else {
             Err(format!(
-                "{} is not GitHub: not followed",
+                "{} is not an allowed host for this download: not followed",
                 host.chars().take(80).collect::<String>()
             ))
         }

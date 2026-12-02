@@ -1,0 +1,846 @@
+//! The ADB fast mode - the user's explicit choice, never a fallback: a
+//! small helper (axross-android-companion's `axross-adb-mirror`, its
+//! docs/ADB-MIRROR.md) pushed to /data/local/tmp for the session and run
+//! with `app_process` under the shell's rights. It mirrors the display
+//! through MediaCodec's H.264 encoder at up to 60 pictures a second and
+//! injects input through the InputManager - no companion, no
+//! accessibility service, and therefore none of the companion's switches
+//! or consents: the window says so before it starts and while it runs.
+//!
+//! The helper is a release asset of the companion, built reproducibly in
+//! its CI; its SHA-256 is pinned here ([`PINNED`]) and checked before
+//! every push to a phone, and again on the phone (`sha256sum`) before it
+//! runs. It deletes its jar as soon as it has started; the session removes
+//! it again at the end. Nothing is installed.
+//!
+//! The socket is an abstract one with a random name; the helper accepts
+//! only a peer with the shell's (or root's) uid - adbd's forward - so no
+//! app on the phone can take it over. Nothing of the screen or of input
+//! is logged.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use buddy_adb::{Cancel, Conn, Ctl};
+use buddy_companion::frame::MediaGate;
+use buddy_companion::{MediaFrame, MediaType};
+use buddy_device::Device;
+use crossbeam_channel::{Receiver, Sender, bounded};
+
+/// The helper's release (the companion's version that ships it).
+pub const MIRROR_RELEASE: &str = "0.3.0";
+
+/// Released helpers (the companion release's SHA256SUMS), newest first.
+/// Empty until the companion release that carries the helper is out: the
+/// fast mode is then unavailable, and a release build of the buddy is
+/// refused (src/lib.rs).
+pub const PINNED: &[(&str, &str)] = &[];
+
+pub const MAIN_CLASS: &str = "io.github.c0decave.axross.mirror.Main";
+/// The largest jar taken.
+pub const MAX_JAR: u64 = 8 << 20;
+
+pub fn jar_name(version: &str) -> String {
+    format!("axross-adb-mirror-{version}.jar")
+}
+
+/// The release's download address, by its tag.
+pub fn download_url(version: &str) -> String {
+    format!(
+        "https://github.com/{}/releases/download/v{version}/{}",
+        crate::companion_get::REPOSITORY,
+        jar_name(version)
+    )
+}
+
+const fn same(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `version` has a pinned digest.
+pub const fn pinned(version: &str) -> bool {
+    let mut i = 0;
+    while i < PINNED.len() {
+        if same(PINNED[i].0, version) && PINNED[i].1.len() == 64 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// The tests' stand-in helper: `BUDDY_MIRROR_TEST_PIN` (a SHA-256 in hex)
+/// replaces the pin - in a debug build only; or [`set_bench_pin`].
+fn test_pin() -> Option<[u8; 32]> {
+    if let Some(p) = *BENCH_PIN.get().unwrap_or(&None) {
+        return Some(p);
+    }
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("BUDDY_MIRROR_TEST_PIN")
+        .ok()
+        .and_then(|h| buddy_companion::setup::digest_bytes(&h))
+}
+
+static BENCH_PIN: std::sync::OnceLock<Option<[u8; 32]>> = std::sync::OnceLock::new();
+
+/// The benchmark (examples/bench_stream.rs, a release build): the fake
+/// helper's digest in the pin's place. Code in this process only - no
+/// environment, file or setting reaches it.
+#[doc(hidden)]
+pub fn set_bench_pin(digest: [u8; 32]) {
+    let _ = BENCH_PIN.set(Some(digest));
+}
+
+/// The pin of the helper this build uses.
+pub fn pin() -> Option<[u8; 32]> {
+    test_pin().or_else(|| {
+        PINNED
+            .iter()
+            .find(|(v, _)| *v == MIRROR_RELEASE)
+            .and_then(|(_, h)| buddy_companion::setup::digest_bytes(h))
+    })
+}
+
+pub fn hex(d: &[u8]) -> String {
+    d.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The bytes are the pinned helper, or why not.
+pub fn verify(jar: &[u8]) -> Result<(), String> {
+    let want = pin().ok_or_else(|| {
+        format!("the fast mode's helper {MIRROR_RELEASE} is not pinned in this build")
+    })?;
+    let have = crate::companion_get::sha256(jar);
+    if have == want {
+        Ok(())
+    } else {
+        Err(format!(
+            "the helper is not the pinned {MIRROR_RELEASE} build (its SHA-256 is {}): not used",
+            hex(&have)
+        ))
+    }
+}
+
+/// Where a downloaded helper is kept.
+pub fn cache_path() -> PathBuf {
+    crate::companion_get::cache_dir().join(jar_name(MIRROR_RELEASE))
+}
+
+/// The helper beside the program (the release archive carries it) or
+/// downloaded earlier - checked against its pin (None: none, or not it).
+// gui-worker: read on the link's worker (fast mode start)
+pub fn find_jar() -> Option<Vec<u8>> {
+    let mut places: Vec<PathBuf> = crate::companion_get::bundle_dirs()
+        .into_iter()
+        .map(|d| d.join(jar_name(MIRROR_RELEASE)))
+        .collect();
+    places.push(cache_path());
+    if let Some(d) = std::env::var_os("BUDDY_MIRROR_JAR") {
+        places.insert(0, PathBuf::from(d));
+    }
+    for p in places {
+        let Ok(meta) = std::fs::metadata(&p) else {
+            continue;
+        };
+        if meta.len() > MAX_JAR {
+            continue;
+        }
+        match std::fs::read(&p) {
+            Ok(b) if verify(&b).is_ok() => return Some(b),
+            Ok(_) => log::warn!("fast mode: a helper that is not the pinned build, left alone"),
+            Err(e) => log::warn!("fast mode: the helper could not be read: {e}"),
+        }
+    }
+    None
+}
+
+/// The helper from the companion's GitHub release (an explicit click),
+/// checked against its pin, kept in the cache folder.
+// gui-worker: on a worker only (ops)
+pub fn download() -> Result<PathBuf, String> {
+    #[cfg(feature = "net")]
+    {
+        if pin().is_none() {
+            return Err(format!(
+                "the fast mode's helper {MIRROR_RELEASE} is not pinned in this build"
+            ));
+        }
+        let web = crate::companion_get::Web::new(true, Duration::from_secs(30));
+        let bytes = crate::companion_get::fetch(
+            &web,
+            &download_url(MIRROR_RELEASE),
+            MAX_JAR,
+            &crate::companion_get::Allowed::github(),
+        )?;
+        verify(&bytes)?;
+        let path = cache_path();
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("the cache folder: {e}"))?;
+        }
+        let tmp = path.with_extension("part");
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("the cache folder: {e}"))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("the cache folder: {e}"))?;
+        Ok(path)
+    }
+    #[cfg(not(feature = "net"))]
+    {
+        Err("this build has no network access: use the helper beside the program".into())
+    }
+}
+
+/// The wire (docs/ADB-MIRROR.md in the companion; its byte vectors are
+/// tested on both sides).
+pub mod wire {
+    pub const HEADER: usize = 14;
+    pub const MAX_PAYLOAD: usize = 16 << 20;
+
+    pub const HELLO: u8 = 1;
+    pub const FORMAT: u8 = 2;
+    pub const CONFIG: u8 = 3;
+    pub const FRAME: u8 = 4;
+    pub const PONG: u8 = 5;
+    pub const STATS: u8 = 6;
+    pub const BYE: u8 = 7;
+    pub const ERROR: u8 = 8;
+
+    pub const CAP_VIDEO: u16 = 1;
+    pub const CAP_TOUCH: u16 = 2;
+    pub const CAP_KEYS: u16 = 4;
+    pub const CAP_TEXT: u16 = 8;
+    pub const CAP_SCROLL: u16 = 16;
+    pub const CAP_ADAPT: u16 = 32;
+    pub const CAP_CLOCK: u16 = 64;
+
+    /// A packet's header: (type, flags, length, pts_us).
+    pub fn header(h: &[u8; HEADER]) -> Result<(u8, u8, usize, u64), String> {
+        let len = u32::from_be_bytes([h[2], h[3], h[4], h[5]]) as usize;
+        if len > MAX_PAYLOAD {
+            return Err("fast mode: a packet too large".into());
+        }
+        let pts = u64::from_be_bytes(h[6..14].try_into().unwrap());
+        Ok((h[0], h[1], len, pts))
+    }
+
+    pub fn packet(t: u8, flags: u8, pts: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![t, flags];
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&pts.to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Hello {
+        pub protocol: u16,
+        pub caps: u16,
+        pub version: String,
+    }
+
+    pub fn hello(p: &[u8]) -> Result<Hello, String> {
+        if p.len() < 8 || &p[..4] != b"AXMR" {
+            return Err("fast mode: not the helper".into());
+        }
+        Ok(Hello {
+            protocol: u16::from_be_bytes([p[4], p[5]]),
+            caps: u16::from_be_bytes([p[6], p[7]]),
+            version: String::from_utf8_lossy(&p[8..]).chars().take(40).collect(),
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Format {
+        pub width: u32,
+        pub height: u32,
+        pub display_w: u32,
+        pub display_h: u32,
+        pub rotation: u16,
+    }
+
+    pub fn format(p: &[u8]) -> Result<Format, String> {
+        if p.len() < 18 {
+            return Err("fast mode: a short FORMAT".into());
+        }
+        let u = |i: usize| u32::from_be_bytes(p[i..i + 4].try_into().unwrap());
+        Ok(Format {
+            width: u(0),
+            height: u(4),
+            display_w: u(8),
+            display_h: u(12),
+            rotation: u16::from_be_bytes([p[16], p[17]]),
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Touch {
+        Down = 0,
+        Up = 1,
+        Move = 2,
+        Cancel = 3,
+    }
+
+    /// A control message (PC to helper).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Control {
+        /// x, y: fractions of the display times 65535.
+        Touch {
+            action: Touch,
+            pointer: u8,
+            x: u16,
+            y: u16,
+            pressure: u16,
+        },
+        Key {
+            down: bool,
+            code: u32,
+            repeat: u32,
+            meta: u32,
+        },
+        Text(String),
+        Scroll {
+            x: u16,
+            y: u16,
+            h: i16,
+            v: i16,
+        },
+        Keyframe,
+        BitRate(u32),
+        MaxSize(u16),
+        Ping(u64),
+        Bye,
+    }
+
+    /// A fraction 0..1 as the wire's u16.
+    pub fn frac(f: f32) -> u16 {
+        (f.clamp(0.0, 1.0) * 65535.0).round() as u16
+    }
+
+    impl Control {
+        pub fn bytes(&self) -> Vec<u8> {
+            let (t, p): (u8, Vec<u8>) = match self {
+                Control::Touch {
+                    action,
+                    pointer,
+                    x,
+                    y,
+                    pressure,
+                } => {
+                    let mut p = vec![*action as u8, *pointer];
+                    p.extend_from_slice(&x.to_be_bytes());
+                    p.extend_from_slice(&y.to_be_bytes());
+                    p.extend_from_slice(&pressure.to_be_bytes());
+                    (1, p)
+                }
+                Control::Key {
+                    down,
+                    code,
+                    repeat,
+                    meta,
+                } => {
+                    let mut p = vec![if *down { 0 } else { 1 }];
+                    for v in [code, repeat, meta] {
+                        p.extend_from_slice(&v.to_be_bytes());
+                    }
+                    (2, p)
+                }
+                Control::Text(t) => {
+                    // (at most 4096 bytes, cut at a character)
+                    let mut end = t.len().min(4096);
+                    while !t.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    (3, t.as_bytes()[..end].to_vec())
+                }
+                Control::Scroll { x, y, h, v } => {
+                    let mut p = Vec::new();
+                    p.extend_from_slice(&x.to_be_bytes());
+                    p.extend_from_slice(&y.to_be_bytes());
+                    p.extend_from_slice(&h.to_be_bytes());
+                    p.extend_from_slice(&v.to_be_bytes());
+                    (4, p)
+                }
+                Control::Keyframe => (5, Vec::new()),
+                Control::BitRate(b) => (6, (*b).clamp(250_000, 32_000_000).to_be_bytes().to_vec()),
+                Control::MaxSize(s) => (7, s.to_be_bytes().to_vec()),
+                Control::Ping(v) => (8, v.to_be_bytes().to_vec()),
+                Control::Bye => (9, Vec::new()),
+            };
+            let mut out = vec![t];
+            out.extend_from_slice(&(p.len() as u16).to_be_bytes());
+            out.extend_from_slice(&p);
+            out
+        }
+    }
+}
+
+/// What the helper is started with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FastParams {
+    pub max_size: u32,
+    pub bit_rate: u32,
+    pub max_fps: u32,
+}
+
+impl Default for FastParams {
+    fn default() -> Self {
+        FastParams {
+            max_size: 1280,
+            bit_rate: 8_000_000,
+            max_fps: 60,
+        }
+    }
+}
+
+/// A running helper and its connection.
+pub struct FastSession {
+    pub hello: wire::Hello,
+    pub format: Arc<Mutex<Option<wire::Format>>>,
+    pub media: Receiver<MediaFrame>,
+    pub gate: Arc<MediaGate>,
+    /// PONGs: (the PING's value, the phone's time in us), when they came.
+    pub pongs: Receiver<(u64, u64, Instant)>,
+    /// The helper's ERROR packets (a control message it could not do).
+    pub errors: Receiver<String>,
+    ctl: Sender<Vec<u8>>,
+    closed: Arc<AtomicBool>,
+    reason: Arc<Mutex<Option<String>>>,
+    sock: Conn,
+    process: Conn,
+    dev: Device,
+    path: String,
+}
+
+// gui-worker: the link's thread uses a session (crate::link::Supervisor)
+impl FastSession {
+    pub fn is_open(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn reason(&self) -> String {
+        self.reason
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "closed".into())
+    }
+
+    /// A control message (never waits: a full queue drops it, said false).
+    pub fn send(&self, c: &wire::Control) -> bool {
+        self.ctl.try_send(c.bytes()).is_ok()
+    }
+
+    pub fn has(&self, cap: u16) -> bool {
+        self.hello.caps & cap != 0
+    }
+}
+
+impl Drop for FastSession {
+    fn drop(&mut self) {
+        let _ = self.ctl.try_send(wire::Control::Bye.bytes());
+        self.closed.store(true, Ordering::Release);
+        self.sock.shutdown();
+        self.process.shutdown();
+        // (the helper deleted its jar when it started; once more, in case
+        // it never got that far)
+        if let Ok(c) = buddy_device::Cmd::new("rm")
+            .lit("-f")
+            .path(self.path.as_bytes())
+        {
+            let _ = self.dev.run(&c, &Ctl::timeout(Duration::from_secs(3)));
+        }
+    }
+}
+
+fn random_hex16() -> String {
+    buddy_companion::auth::nonce()[..16].to_owned()
+}
+
+/// Pushes the pinned helper, checks it on the phone, starts it and
+/// connects. On a worker.
+// gui-worker: the link's thread
+pub fn start(
+    dev: &Device,
+    jar: &[u8],
+    params: FastParams,
+    cancel: &Cancel,
+) -> Result<FastSession, String> {
+    // the pin, before anything touches the phone
+    verify(jar)?;
+    let id = random_hex16();
+    let path = format!("/data/local/tmp/axross-adb-mirror-{id}.jar");
+    let socket = format!("axross-mirror-{}", random_hex16());
+    let ctl = Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel);
+    {
+        let mut sync = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)
+            .map_err(|e| format!("fast mode: {e}"))?;
+        sync.send(
+            path.as_bytes(),
+            0o644,
+            buddy_adb::sync::now_mtime(),
+            &mut &jar[..],
+            &mut |_| {},
+        )
+        .map_err(|e| format!("fast mode: pushing the helper: {e}"))?;
+        sync.quit();
+    }
+    let cleanup = |dev: &Device| {
+        if let Ok(c) = buddy_device::Cmd::new("rm").lit("-f").path(path.as_bytes()) {
+            let _ = dev.run(&c, &Ctl::timeout(Duration::from_secs(3)));
+        }
+    };
+    // and on the phone, before it runs
+    let want = hex(&crate::companion_get::sha256(jar));
+    let sum = buddy_device::Cmd::new("sha256sum")
+        .path(path.as_bytes())
+        .map_err(|e| e.to_string())
+        .and_then(|c| {
+            dev.run(
+                &c,
+                &Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel),
+            )
+            .map_err(|e| e.to_string())
+        });
+    let ok = sum
+        .as_ref()
+        .is_ok_and(|o| o.stdout_text().split_whitespace().next() == Some(want.as_str()));
+    if !ok {
+        cleanup(dev);
+        return Err("fast mode: the helper on the phone is not the one pushed: not run".into());
+    }
+    let cmd = format!(
+        "exec:CLASSPATH={path} app_process / {MAIN_CLASS} version={MIRROR_RELEASE} socket={socket} max_size={} bit_rate={} max_fps={} video=1 control=1 cleanup={path}",
+        params.max_size,
+        params.bit_rate.clamp(250_000, 32_000_000),
+        params.max_fps.clamp(1, 60)
+    );
+    let mut process = dev
+        .adb
+        .open(
+            &dev.t,
+            cmd.as_bytes(),
+            &Ctl::until_cancelled().with_cancel(cancel),
+        )
+        .map_err(|e| format!("fast mode: starting the helper: {e}"))?;
+    // its first line: READY <name> or ERROR ...
+    process.set_ctl(Ctl::timeout(Duration::from_secs(15)).with_cancel(cancel));
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    while line.len() < 256 {
+        match process.read_some(&mut b) {
+            Ok(0) => break,
+            Ok(_) if b[0] == b'\n' => break,
+            Ok(_) => line.push(b[0]),
+            Err(e) => {
+                cleanup(dev);
+                return Err(format!("fast mode: the helper did not start: {e}"));
+            }
+        }
+    }
+    let line = String::from_utf8_lossy(&line).trim().to_owned();
+    if line != format!("READY {socket}") {
+        cleanup(dev);
+        let shown: String = line.chars().filter(|c| !c.is_control()).take(120).collect();
+        return Err(if shown.is_empty() {
+            "fast mode: the helper ended at once (Android older than 8?)".into()
+        } else {
+            format!("fast mode: the helper said: {shown}")
+        });
+    }
+    process.set_ctl(Ctl::until_cancelled().with_cancel(cancel));
+    // its socket (adbd's forward: the shell's uid, the only peer it takes)
+    let mut sock = {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            match dev.adb.local_abstract(
+                &dev.t,
+                &socket,
+                &Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel),
+            ) {
+                Ok(c) => break c,
+                Err(e) if Instant::now() > until => {
+                    return Err(format!("fast mode: the helper's socket: {e}"));
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    };
+    sock.set_ctl(Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel));
+    let mut head = [0u8; wire::HEADER];
+    sock.read_exact(&mut head)
+        .map_err(|e| format!("fast mode: {e}"))?;
+    let (t, _, len, _) = wire::header(&head)?;
+    if t != wire::HELLO || len > 256 {
+        return Err("fast mode: the helper did not say hello".into());
+    }
+    let mut p = vec![0u8; len];
+    sock.read_exact(&mut p)
+        .map_err(|e| format!("fast mode: {e}"))?;
+    let hello = wire::hello(&p)?;
+    if hello.protocol != 1 {
+        return Err(format!(
+            "fast mode: the helper speaks protocol {} (1 needed)",
+            hello.protocol
+        ));
+    }
+    sock.set_ctl(Ctl::until_cancelled().with_cancel(cancel));
+    let closed = Arc::new(AtomicBool::new(false));
+    let reason = Arc::new(Mutex::new(None));
+    let (media_tx, media_rx) = bounded(4);
+    let gate = Arc::new(MediaGate::default());
+    let (pong_tx, pong_rx) = bounded(8);
+    let (err_tx, err_rx) = bounded(16);
+    let format = Arc::new(Mutex::new(None));
+    // the reader
+    {
+        let mut rd = sock
+            .try_clone(Ctl::until_cancelled().with_cancel(cancel))
+            .map_err(|e| format!("fast mode: {e}"))?;
+        let (closed, reason, gate, format, mrx) = (
+            closed.clone(),
+            reason.clone(),
+            gate.clone(),
+            format.clone(),
+            media_rx.clone(),
+        );
+        std::thread::Builder::new()
+            .name("buddy-fast-reader".into())
+            .spawn(move || {
+                let why = read_loop(&mut rd, &media_tx, &mrx, &gate, &format, &pong_tx, &err_tx);
+                *reason.lock().unwrap() = Some(why);
+                closed.store(true, Ordering::Release);
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    // the writer: control messages in order, never on the caller's thread
+    let (ctl_tx, ctl_rx) = bounded::<Vec<u8>>(256);
+    {
+        let mut wr = sock
+            .try_clone(Ctl::until_cancelled().with_cancel(cancel))
+            .map_err(|e| format!("fast mode: {e}"))?;
+        let closed = closed.clone();
+        std::thread::Builder::new()
+            .name("buddy-fast-writer".into())
+            .spawn(move || {
+                while let Ok(m) = ctl_rx.recv() {
+                    if closed.load(Ordering::Acquire) || wr.write_all(&m).is_err() {
+                        break;
+                    }
+                }
+                closed.store(true, Ordering::Release);
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    // the helper's own stdout after READY (it says nothing more; its end
+    // is the helper's end)
+    {
+        let mut pr = process
+            .try_clone(Ctl::until_cancelled().with_cancel(cancel))
+            .map_err(|e| format!("fast mode: {e}"))?;
+        let closed = closed.clone();
+        std::thread::Builder::new()
+            .name("buddy-fast-process".into())
+            .spawn(move || {
+                let mut sink = [0u8; 512];
+                while matches!(pr.read_some(&mut sink), Ok(n) if n > 0) {}
+                closed.store(true, Ordering::Release);
+            })
+            .map_err(|e| e.to_string())?;
+    }
+    log::info!(
+        "fast mode: the helper runs (protocol {}, its version {})",
+        hello.protocol,
+        hello.version
+    );
+    Ok(FastSession {
+        hello,
+        format,
+        media: media_rx,
+        gate,
+        pongs: pong_rx,
+        errors: err_rx,
+        ctl: ctl_tx,
+        closed,
+        reason,
+        sock,
+        process,
+        dev: dev.clone(),
+        path,
+    })
+}
+
+// gui-worker: the helper's reader thread
+fn read_loop(
+    rd: &mut Conn,
+    media: &Sender<MediaFrame>,
+    media_rx: &Receiver<MediaFrame>,
+    gate: &MediaGate,
+    format: &Mutex<Option<wire::Format>>,
+    pongs: &Sender<(u64, u64, Instant)>,
+    errors: &Sender<String>,
+) -> String {
+    let mut head = [0u8; wire::HEADER];
+    loop {
+        if let Err(e) = rd.read_exact(&mut head) {
+            return format!("the helper's connection ended ({e})");
+        }
+        let (t, flags, len, pts) = match wire::header(&head) {
+            Ok(h) => h,
+            Err(e) => return e,
+        };
+        let mut p = vec![0u8; len];
+        if let Err(e) = rd.read_exact(&mut p) {
+            return format!("the helper's connection ended ({e})");
+        }
+        match t {
+            wire::CONFIG | wire::FRAME => gate.offer(
+                media,
+                media_rx,
+                MediaFrame {
+                    stream: 1,
+                    kind: if t == wire::CONFIG {
+                        MediaType::Config
+                    } else {
+                        MediaType::H264
+                    },
+                    key: flags & 1 != 0,
+                    pts_us: pts,
+                    data: p,
+                    at: Instant::now(),
+                },
+            ),
+            wire::FORMAT => match wire::format(&p) {
+                Ok(f) => *format.lock().unwrap() = Some(f),
+                Err(e) => return e,
+            },
+            wire::PONG if p.len() >= 16 => {
+                let echo = u64::from_be_bytes(p[..8].try_into().unwrap());
+                let now = u64::from_be_bytes(p[8..16].try_into().unwrap());
+                let _ = pongs.try_send((echo, now, Instant::now()));
+            }
+            wire::BYE => {
+                let why: String = String::from_utf8_lossy(&p).chars().take(80).collect();
+                return format!("the helper ended ({why})");
+            }
+            wire::ERROR => {
+                let why: String = String::from_utf8_lossy(p.get(1..).unwrap_or(&[]))
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(120)
+                    .collect();
+                let _ = errors.try_send(why);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wire::*;
+
+    fn h(s: &str) -> Vec<u8> {
+        let s: String = s.split_whitespace().collect();
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// The contract's byte vectors (the companion's tests have them too).
+    #[test]
+    fn byte_vectors() {
+        assert_eq!(
+            packet(FRAME, 1, 0x01_0203_0405, &[9, 8, 7]),
+            h("04 01 00000003 0000000102030405 090807")
+        );
+        let hello_bytes = h("01 00 0000000d 0000000000000000 41584d52 0001 007f 302e332e30");
+        let (t, _, len, pts) = header(hello_bytes[..14].try_into().unwrap()).unwrap();
+        assert_eq!((t, len, pts), (HELLO, 13, 0));
+        assert_eq!(
+            hello(&hello_bytes[14..]).unwrap(),
+            Hello {
+                protocol: 1,
+                caps: 0x7f,
+                version: "0.3.0".into()
+            }
+        );
+        let f = h("02 00 00000012 0000000000000000 00000240 00000500 00000438 00000960 005a");
+        assert_eq!(
+            format(&f[14..]).unwrap(),
+            Format {
+                width: 576,
+                height: 1280,
+                display_w: 1080,
+                display_h: 2400,
+                rotation: 90
+            }
+        );
+        let pong = h("05 00 00000010 0000000000000000 0000000000000007 0000000000000010");
+        assert_eq!(header(pong[..14].try_into().unwrap()).unwrap().2, 16);
+        let c = |m: Control| m.bytes();
+        assert_eq!(
+            c(Control::Touch {
+                action: Touch::Down,
+                pointer: 0,
+                x: 0x8000,
+                y: 0x4000,
+                pressure: 0xffff
+            }),
+            h("01 0008 00 00 8000 4000 ffff")
+        );
+        assert_eq!(
+            c(Control::Key {
+                down: true,
+                code: 4,
+                repeat: 0,
+                meta: 0
+            }),
+            h("02 000d 00 00000004 00000000 00000000")
+        );
+        assert_eq!(c(Control::Text("hi".into())), h("03 0002 6869"));
+        assert_eq!(
+            c(Control::Scroll {
+                x: 0x8000,
+                y: 0x8000,
+                h: 0,
+                v: -128
+            }),
+            h("04 0008 8000 8000 0000 ff80")
+        );
+        assert_eq!(c(Control::Keyframe), h("05 0000"));
+        assert_eq!(c(Control::BitRate(4_000_000)), h("06 0004 003d0900"));
+        assert_eq!(c(Control::MaxSize(720)), h("07 0002 02d0"));
+        assert_eq!(c(Control::Ping(0x2a)), h("08 0008 000000000000002a"));
+        assert_eq!(c(Control::Bye), h("09 0000"));
+    }
+
+    #[test]
+    fn bounds() {
+        let mut big = [0u8; 14];
+        big[2] = 0x7f;
+        assert!(header(&big).is_err(), "a payload over 16 MiB");
+        assert!(hello(b"NOPE\0\x01\0\x7f").is_err());
+        assert!(format(&[0; 10]).is_err());
+        // text is cut at 4096 bytes, at a character
+        let t = "é".repeat(3000);
+        let b = Control::Text(t).bytes();
+        let n = u16::from_be_bytes([b[1], b[2]]) as usize;
+        assert!(n <= 4096 && std::str::from_utf8(&b[3..]).is_ok());
+        assert_eq!(frac(0.5), 32768);
+        assert_eq!(frac(2.0), 65535);
+    }
+}

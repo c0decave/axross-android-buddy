@@ -28,6 +28,37 @@ fn the_companion_the_live_view_needs_is_pinned_for_a_release() {
     }
 }
 
+/// The fast mode's helper and Cisco's OpenH264 for this platform are
+/// pinned for a release too (src/lib.rs refuses to compile otherwise).
+#[test]
+fn the_helper_and_openh264_are_pinned_for_a_release() {
+    use axross_android_buddy::fastmode::{MIRROR_RELEASE, pinned as helper_pinned};
+    use buddy_media::openh264::{TARGET, pinned_for};
+    let helper = helper_pinned(MIRROR_RELEASE);
+    let h264 = pinned_for(TARGET);
+    if cfg!(feature = "release") || std::env::var("BUDDY_RELEASE_GATE").as_deref() == Ok("1") {
+        assert!(
+            helper,
+            "the fast mode's helper {MIRROR_RELEASE} is not pinned: no release"
+        );
+        assert!(
+            h264,
+            "OpenH264 is not pinned for {TARGET}: no release (scripts/pin_openh264.py)"
+        );
+    } else {
+        if !helper {
+            eprintln!(
+                "release gate: the fast mode's helper {MIRROR_RELEASE} is not pinned yet - a release is refused"
+            );
+        }
+        if !h264 {
+            eprintln!(
+                "release gate: OpenH264 is not pinned for {TARGET} yet - a release is refused"
+            );
+        }
+    }
+}
+
 /// Review 2, N-L9: the tests' "any companion" switch is off in a release.
 #[test]
 fn the_tests_trust_switch_is_debug_only() {
@@ -453,6 +484,13 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
     );
     let apk = tmp.join(&apk_name);
     std::fs::write(&apk, b"PK stand-in").unwrap();
+    // (and for the fast mode's helper)
+    let jar_name = format!(
+        "axross-adb-mirror-{}.jar",
+        axross_android_buddy::fastmode::MIRROR_RELEASE
+    );
+    let jar = tmp.join(&jar_name);
+    std::fs::write(&jar, b"PK stand-in").unwrap();
     let name = format!("axross-android-buddy-{v}-linux-x86_64");
     let out = tmp.join("dist");
     let st = Command::new("bash")
@@ -463,6 +501,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .arg(format!("{root}/THIRD_PARTY_LICENSES.md"))
         .arg("linux")
         .env("COMPANION_APK", &apk)
+        .env("MIRROR_JAR", &jar)
         .status()
         .expect("bash");
     assert!(st.success(), "pack_release.sh failed");
@@ -477,7 +516,12 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .expect("tar");
     assert!(st.success());
     links_work(&x.join(&name), &tag);
-    for f in [apk_name.as_str(), "COMPANION.txt"] {
+    for f in [
+        apk_name.as_str(),
+        "COMPANION.txt",
+        jar_name.as_str(),
+        "OPENH264-BINARY-LICENSE.txt",
+    ] {
         assert!(x.join(&name).join(f).is_file(), "{f} is not in the tarball");
     }
     // the DMG's folder (hdiutil left out)
@@ -491,6 +535,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .arg("dmg")
         .env("STAGE_ONLY", "1")
         .env("COMPANION_APK", &apk)
+        .env("MIRROR_JAR", &jar)
         .status()
         .expect("bash");
     assert!(st.success(), "build_macos_app.sh failed");

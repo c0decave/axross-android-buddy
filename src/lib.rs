@@ -2,9 +2,11 @@
 //! See SPEC.md for the architecture; the freeze rule (section 9) is the one
 //! every change is measured against.
 
+pub mod adapt;
 pub mod backoff;
 pub mod companion_get;
 pub mod connlog;
+pub mod fastmode;
 pub mod fb;
 pub mod fonts;
 pub mod hub;
@@ -12,8 +14,10 @@ pub mod jobs;
 pub mod link;
 pub mod logfile;
 pub mod logfilter;
+pub mod media;
 pub mod messages;
 pub mod messenger;
+pub mod openh264_get;
 pub mod ops;
 pub mod settings;
 pub mod texture;
@@ -26,6 +30,19 @@ pub mod theme;
 const _: () = assert!(
     buddy_companion::setup::pinned(buddy_companion::setup::NEEDED_RELEASE),
     "the companion release the live view needs (setup::NEEDED_RELEASE) is not in setup::PINNED: pin its SHA-256 before a release"
+);
+// ... nor while the fast mode's helper has none (fastmode::PINNED), nor
+// while Cisco's OpenH264 has none for the platform built for
+// (buddy_media::openh264::PLATFORMS; scripts/pin_openh264.py).
+#[cfg(feature = "release")]
+const _: () = assert!(
+    fastmode::pinned(fastmode::MIRROR_RELEASE),
+    "the fast mode's helper (fastmode::MIRROR_RELEASE) is not in fastmode::PINNED: pin its SHA-256 before a release"
+);
+#[cfg(feature = "release")]
+const _: () = assert!(
+    buddy_media::openh264::pinned_for(buddy_media::openh264::TARGET),
+    "OpenH264 is not pinned for this platform (buddy_media::openh264::PLATFORMS): run scripts/pin_openh264.py before a release"
 );
 pub mod ui;
 

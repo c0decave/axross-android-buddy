@@ -1073,13 +1073,13 @@ impl FilesPane {
                                         String::new()
                                     },
                                 )));
-                                if ui.small_button("✕").clicked() {
+                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
                                     dismiss = Some(t.id);
                                 }
                             }
                             Some(Err(e)) => {
                                 error_label(ui, e);
-                                if ui.small_button("✕").clicked() {
+                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
                                     dismiss = Some(t.id);
                                 }
                             }

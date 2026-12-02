@@ -8,8 +8,8 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: 0.1.0, released**
-> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.0),
+> **Status: 0.1.1, released**
+> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.1),
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer, the device list, the
 > screen and remote control, messenger apps, messages and contacts, the
 > file manager, the network view, certificates, apps, fastboot, Logcat,
@@ -202,6 +202,28 @@ the PC folder, the window's size) are kept between runs, in the user's
 config folder. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
 
+## The companion app
+
+The live view with input, messages, the clipboard and notifications need
+the axross companion app (0.2.0) on the phone. When it is missing or older,
+the **Screen** and **Messages** tabs show a card:
+
+- **Install from this download** - the APK beside the program (the
+  release archives carry it: Linux and Windows next to the program, macOS
+  inside the .app's `Contents/Resources`; a package may put it in
+  `share/axross-android-buddy/`).
+- **Download from GitHub and install** - only when there is no bundled APK,
+  and only on that click: the companion's release by its tag, never
+  "latest" (see [SECURITY: network access](../SECURITY.md#network-access)).
+
+Either way the APK's SHA-256 must be the one pinned in the program before
+anything touches the phone; it is installed with `pm install -r` (never a
+downgrade). Then open **axross companion** on the phone and turn on what
+you want under *Computer control* - *Share the screen with the computer*,
+*Let the computer tap, swipe and type* (with "axross companion" turned on
+in Settings → Accessibility; the app has a button for it) - and click
+**Connect again** on the card.
+
 ## Themes and designs
 
 **View → Theme** (or **View → Settings…**, with a preview of every theme)
@@ -274,6 +296,54 @@ ways:
 
 See [SPEC section 9](SPEC.md#9-freeze-safety-a-strict-project-rule).
 
+## Troubleshooting
+
+### The phone keeps disconnecting
+
+1. **Try another USB cable or port first.** A worn cable or a weak port is
+   the usual cause: adb loses the phone for a moment while the kernel log
+   (`dmesg`) can stay silent. A USB 2 port often helps; avoid hubs and
+   front-panel ports.
+2. **Two adb versions.** Android Studio, scrcpy or a distribution package
+   may bring an adb of another version; each one stops the other's server
+   ("adb server version (41) doesn't match this client (39); killing...").
+   The connection log then says *the ADB server was restarted*. Use one adb:
+   `which -a adb`, `adb version`.
+3. **Programs that open the phone's USB connection:** MTP/gvfs (the file
+   manager mounting the phone), KDE Connect, ModemManager (it probes
+   USB serial devices; a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for the
+   phone, or stop it), fwupd.
+4. **USB power saving (autosuspend)** can drop an idle phone:
+   `cat /sys/module/usbcore/parameters/autosuspend` (-1 is off), or the
+   phone's `power/control` set to `on`.
+
+What to look at while it happens:
+
+- **View → Connection log…** in the program: why each phone was lost
+  (removed from the server's list, offline, another transport, the server
+  restarted or another version of it), with the time; the phone's row on
+  the left shows its last ones.
+- `adb track-devices -l` (the server's own list, live), `which -a adb`,
+  `adb version`, the adb server's log `/tmp/adb.$UID.log` (Linux), and
+  `journalctl -f` (or `dmesg -w`) for the kernel's view of the USB device.
+
+### How to send a log
+
+Turn on **View → Debug log** (or start with `--debug`), let the problem
+happen, then **View → Open the log folder** and attach `buddy.log` (and
+`buddy.log.1` if it rolled over). The log holds no message, notification or
+clipboard text, contact names, phone numbers or typed text, serials are
+hashed and file paths are left out ([SECURITY: the log](../SECURITY.md#the-log));
+read it before you send it all the same.
+
+The log: `buddy.log` in `$XDG_STATE_HOME/axross-android-buddy/` on Linux,
+`~/Library/Logs/axross-android-buddy/` on macOS,
+`%LOCALAPPDATA%\axross-android-buddy\logs\` on Windows; five files of at
+most 5 MB, mode 0600. Levels: error, warn, info (the default), debug,
+trace - `--log-level LEVEL`, `BUDDY_LOG=LEVEL`, `--debug`; `--log-stderr`
+writes it to standard error too; `--log-paths` adds file paths at trace
+level.
+
 ## Requirements
 
 - Android **platform-tools** (the `adb` server, and `fastboot` for phones
@@ -282,11 +352,17 @@ See [SPEC section 9](SPEC.md#9-freeze-safety-a-strict-project-rule).
   `ADB_SERVER_SOCKET` / `ANDROID_ADB_SERVER_PORT`, but only on loopback.
 - USB debugging on the phone, and this computer allowed on it.
 - A GPU with Vulkan, Metal or DirectX 12 (egui on wgpu).
+- No network: the program talks to the adb server on this computer only.
+  The one exception is the companion's download, on an explicit click
+  ([SECURITY](../SECURITY.md#network-access)); offline, the APK in the
+  release archive covers it.
 
 ## Install
 
 Each release on GitHub has the program for Linux, macOS and Windows, each
-packed with its licences, and a `SHA256SUMS` signed by the maintainer -
+packed with its licences, the README, SECURITY.md and CHANGELOG.md (their
+links to the rest of the documentation go to GitHub, at the release's
+tag), and a `SHA256SUMS` signed by the maintainer -
 check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
 
 - **Linux x86_64** (glibc 2.34 or later: RHEL/AlmaLinux 9, Ubuntu 22.04,
@@ -326,12 +402,11 @@ phone whose data is all invented - its photos and folders, apps, SMS and
 contacts, sockets (documentation addresses), CAs, log and the home screen
 it streams, drawn by the example. The PC side is a demo folder made for
 the run (`~/Pictures` in the pictures); settings and state go to the
-run's own folders. The text uses egui's fonts plus the system's fallback
-fonts, as the real window does, and egui's own symbol fonts for the
-record/stop/pause and folder signs; a character no font can draw stops
-the run instead of becoming a box. It needs a GPU adapter (on Linux without
-one, Mesa's lavapipe) and, on Linux, DejaVu Sans for the arrows and
-symbols. Look at every picture before committing one.
+run's own folders. The text uses the program's own fonts and then the
+system's fallback fonts, as the real window does; a character no font can
+draw stops the run instead of becoming a box. It needs a GPU adapter (on
+Linux without one, Mesa's lavapipe). Look at every picture before
+committing one.
 
 ### The workspace
 

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Build axross-android-buddy.app and a DMG holding it (and the licences).
-# (Taken from axross-amp's scripts/build_macos_app.sh; no icon yet.)
+# Build axross-android-buddy.app and a DMG holding it, the licences, the
+# README, SECURITY.md and CHANGELOG.md - their links into the repository as
+# GitHub URLs at the release's tag (scripts/release_docs.py). (Taken from
+# axross-amp's scripts/build_macos_app.sh; no icon yet.)
 #
 # Usage: scripts/build_macos_app.sh BINARY VERSION OUTDIR THIRD_PARTY [NAME]
 #   BINARY       the macOS program (arm64, x86_64 or a universal one)
@@ -8,7 +10,13 @@
 #   OUTDIR       where axross-android-buddy.app and NAME.dmg go
 #   THIRD_PARTY  THIRD_PARTY_LICENSES-macos.md
 #   NAME         the DMG's name (default axross-android-buddy-VERSION-macos)
+# COMPANION_APK (required): the companion APK the release ships, checked
+# against its pin when it was downloaded (scripts/fetch_companion.py) - into
+# the .app's Resources (where the program looks for it) and beside the .app
+# in the DMG, with packaging/COMPANION.txt.
 # APP_ONLY=1 builds the .app alone (no hdiutil: for a check on any system).
+# STAGE_ONLY=1 builds the DMG's folder as OUTDIR/NAME.dmg-folder and stops
+# before hdiutil (the release test checks what the DMG would hold).
 set -euo pipefail
 
 BINARY="${1:?usage: build_macos_app.sh BINARY VERSION OUTDIR THIRD_PARTY [NAME]}"
@@ -17,6 +25,12 @@ OUTDIR="${3:?outdir}"
 THIRD="${4:?third-party licences}"
 NAME="${5:-axross-android-buddy-$VERSION-macos}"
 HERE="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+APK="${COMPANION_APK:?COMPANION_APK: the companion APK the release ships (scripts/fetch_companion.py)}"
+APK_NAME="$(basename -- "$APK")"
+case "$APK_NAME" in
+    axross-android-companion-*.apk) ;;
+    *) echo "::error::$APK_NAME is not a companion APK's name" >&2; exit 1 ;;
+esac
 
 APP="$OUTDIR/axross-android-buddy.app"
 rm -rf -- "$APP"
@@ -24,17 +38,34 @@ mkdir -p -- "$APP/Contents/MacOS" "$APP/Contents/Resources"
 install -m 0755 -- "$BINARY" "$APP/Contents/MacOS/axross-android-buddy"
 install -m 0644 -- "$HERE/LICENSE" "$APP/Contents/Resources/LICENSE"
 install -m 0644 -- "$THIRD" "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
+install -m 0644 -- "$APK" "$APP/Contents/Resources/$APK_NAME"
+install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$APP/Contents/Resources/COMPANION.txt"
 sed -e "s/@VERSION@/$VERSION/g" -- "$HERE/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 echo ">>> $APP"
 if [ "${APP_ONLY:-0}" = 1 ]; then
     exit 0
 fi
-STAGE="$(mktemp -d)"
-trap 'rm -rf -- "$STAGE"' EXIT
+if [ "${STAGE_ONLY:-0}" = 1 ]; then
+    STAGE="$OUTDIR/$NAME.dmg-folder"
+    rm -rf -- "$STAGE"
+    mkdir -p -- "$STAGE"
+else
+    STAGE="$(mktemp -d)"
+    trap 'rm -rf -- "$STAGE"' EXIT
+fi
 cp -R -- "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 cp -- "$HERE/LICENSE" "$STAGE/LICENSE"
 cp -- "$THIRD" "$STAGE/THIRD_PARTY_LICENSES.md"
+cp -- "$APK" "$STAGE/$APK_NAME"
+cp -- "$HERE/packaging/COMPANION.txt" "$STAGE/COMPANION.txt"
+PYTHON="$(command -v python3 || command -v python)"
+"$PYTHON" "$HERE/scripts/release_docs.py" "$STAGE"
+"$PYTHON" "$HERE/scripts/release_docs.py" --check "$STAGE"
+if [ "${STAGE_ONLY:-0}" = 1 ]; then
+    echo ">>> $STAGE"
+    exit 0
+fi
 hdiutil create -volname "axross-android-buddy $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$OUTDIR/$NAME.dmg"
 echo ">>> $OUTDIR/$NAME.dmg"

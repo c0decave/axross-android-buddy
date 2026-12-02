@@ -409,11 +409,13 @@ fn heartbeat(wire: &Wire, stop: &Receiver<()>, after: Duration, timeout: Duratio
             }
             Err(Error::Timeout) => {
                 missed += 1;
+                log::debug!("companion: ping unanswered ({missed} of {misses})");
                 if missed >= misses {
                     let why = format!(
                         "no answer from the phone for {} s",
                         wire.silent_for().as_secs()
                     );
+                    log::info!("companion: heartbeat missed, closing: {why}");
                     wire.reason.lock().unwrap().get_or_insert(why);
                     wire.close();
                     return;
@@ -609,6 +611,10 @@ impl Session {
                 return Err(Error::Adb(AdbError::Io(e.to_string())));
             }
         }
+        log::info!(
+            "companion: session open (hello: protocol 2 revision {})",
+            hello.revision
+        );
         Ok(Session {
             wire,
             events: ev_rx,

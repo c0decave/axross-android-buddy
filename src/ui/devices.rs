@@ -59,12 +59,28 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                     short_serial(&e.serial, n)
                 )
             };
+            // (with the last reasons from the connection log: why it was
+            // lost, the server restarted, ...)
+            let recent: Vec<String> = app
+                .conn_log
+                .about(&e.serial, 3)
+                .into_iter()
+                .map(crate::connlog::line)
+                .collect();
             let r = ui.selectable_label(selected, title).on_hover_text(format!(
-                "Serial: {}\nTransport: {}\nProduct: {}\nUSB: {}",
+                "Serial: {}\nTransport: {}\nProduct: {}\nUSB: {}{}",
                 e.serial,
                 e.transport_id.map(|t| t.to_string()).unwrap_or("-".into()),
                 e.product,
-                e.usb
+                e.usb,
+                if recent.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "\n\nLast changes (View → Connection log):\n{}",
+                        recent.join("\n")
+                    )
+                }
             ));
             if r.clicked() {
                 choose = Some(key.clone());

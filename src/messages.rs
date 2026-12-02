@@ -53,6 +53,8 @@ pub enum MsgEvent {
         connected: bool,
         detail: String,
     },
+    /// The companion is missing or older than needed (why), or fine (None).
+    Companion(Option<String>),
     Threads(Vec<Thread>),
     Messages(u64, Vec<Message>),
     Contacts(Vec<Contact>),
@@ -307,6 +309,7 @@ impl Worker {
         while !self.cancel.is_cancelled() {
             match self.connect() {
                 Ok(s) => {
+                    log::info!("messages: connected to the companion");
                     backoff.up();
                     let _ = s.call(
                         "subscribe",
@@ -330,6 +333,7 @@ impl Worker {
                     if self.cancel.is_cancelled() {
                         return;
                     }
+                    log::info!("messages: the companion session closed: {why}");
                     self.emit(MsgEvent::State {
                         connected: false,
                         detail: format!("connecting again ({why})"),
@@ -351,12 +355,22 @@ impl Worker {
                     // (nothing changes on its own: wait for the user)
                     return;
                 }
-                Err(e) => self.emit(MsgEvent::State {
-                    connected: false,
-                    detail: e.to_string(),
-                }),
+                Err(e) => {
+                    log::info!("messages: no companion session: {e}");
+                    if e == SetupError::NotInstalled {
+                        self.emit(MsgEvent::Companion(Some(
+                            "The companion app is not installed".into(),
+                        )));
+                    }
+                    self.emit(MsgEvent::State {
+                        connected: false,
+                        detail: e.to_string(),
+                    })
+                }
             }
-            let until = Instant::now() + backoff.down();
+            let pause = backoff.down();
+            log::debug!("messages: connecting again in {pause:.1?}");
+            let until = Instant::now() + pause;
             while Instant::now() < until && !self.cancel.is_cancelled() {
                 self.offline_cmds();
             }
@@ -365,6 +379,7 @@ impl Worker {
 
     fn connect(&self) -> Result<Session, SetupError> {
         let inst = setup::find(&self.dev, self.trust)?;
+        self.emit(MsgEvent::Companion(crate::link::older(&inst)));
         let token = Token::generate();
         setup::start(&self.dev, &inst, &token)?;
         setup::connect(

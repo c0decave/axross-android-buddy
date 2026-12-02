@@ -1,0 +1,14 @@
+axross companion (the Android app the live view with input, messages, the
+clipboard and notifications need)
+
+axross-android-companion-<version>.apk beside the program is the companion
+release this program needs, taken from its GitHub release
+(https://github.com/c0decave/axross-android-companion/releases) and checked
+against the SHA-256 pinned in the program when this archive was made.
+
+You do not need to install it by hand: when a phone has no companion (or an
+older one), the Screen and Messages tabs offer "Install from this download".
+The program checks the APK against its pinned SHA-256 again before it
+installs it with `adb install -r`. By hand: `adb install -r
+axross-android-companion-<version>.apk`. Then open axross companion on the
+phone and turn on its switches and its Accessibility service.

@@ -331,6 +331,9 @@ pub enum LinkEvent {
     PhoneClipboard(String),
     /// The mirrored notifications now (memory only).
     Notes(Vec<buddy_companion::remote::Note>),
+    /// The companion is missing or older than needed (why), or (None) it
+    /// is the one needed: the view offers to install it.
+    Companion(Option<String>),
 }
 
 /// Points are fractions (0..1) of the picture; the worker maps them to
@@ -683,12 +686,14 @@ impl Supervisor {
             match outcome {
                 Outcome::End(None) => return,
                 Outcome::End(Some(why)) => {
+                    log::warn!("live view: ended: {why}");
                     self.state(LinkState::Failed, why);
                     // (input and keys still work through ADB)
                     self.idle();
                     return;
                 }
                 Outcome::Mirror(why) => {
+                    log::info!("live view: no companion session ({why}): screenshots over ADB");
                     use_companion = false;
                     self.control = None;
                     if let Outcome::End(_) = self.mirror(&why) {
@@ -696,6 +701,7 @@ impl Supervisor {
                     }
                 }
                 Outcome::Declined(why) => {
+                    log::info!("live view: declined on the phone: {why}");
                     // (the control session stays: taps go through it when
                     // its own switch is on, never through ADB)
                     self.state(LinkState::Declined, why);
@@ -703,10 +709,11 @@ impl Supervisor {
                     return;
                 }
                 Outcome::Again(why) => {
-                    self.state(LinkState::Reconnecting, why);
                     // (reset only after a healthy stretch, with jitter:
                     // chaos BUG-09)
                     let pause = self.backoff.down();
+                    log::info!("live view: connecting again in {pause:.1?}: {why}");
+                    self.state(LinkState::Reconnecting, why);
                     if !self.wait(pause) {
                         return;
                     }
@@ -744,10 +751,14 @@ impl Supervisor {
                 return Outcome::Mirror("the companion on the phone is not a known release".into());
             }
             Err(e @ SetupError::NotInstalled) => {
+                self.emit(LinkEvent::Companion(Some(
+                    "The companion app is not installed".into(),
+                )));
                 return Outcome::Mirror(e.to_string());
             }
             Err(e) => return Outcome::Again(e.to_string()),
         };
+        self.emit(LinkEvent::Companion(older(&inst)));
         self.inst = Some(inst.clone());
         let token = Token::generate();
         if let Err(e) = setup::start(&self.dev, &inst, &token) {
@@ -837,6 +848,7 @@ impl Supervisor {
         if let Err(e) = remote::screen_start(&screen, self.opts.params) {
             return Outcome::Again(e.to_string());
         }
+        log::info!("live view: streaming through the companion");
         self.state(LinkState::Streaming, "");
         self.backoff.up();
         self.stale = false;
@@ -861,6 +873,7 @@ impl Supervisor {
                 } else {
                     screen.reason()
                 };
+                log::info!("live view: the companion session closed: {why}");
                 return Outcome::Again(why);
             }
             // (review 3, N3-M1) the phone's switches as the companion says
@@ -902,6 +915,9 @@ impl Supervisor {
             let silent = screen.silent_for();
             if silent >= STALE_AFTER {
                 let secs = silent.as_secs();
+                if !self.stale {
+                    log::info!("live view: the heartbeat went unanswered ({secs} s silent)");
+                }
                 if !self.stale || secs != said_silent {
                     self.stale = true;
                     said_silent = secs;
@@ -911,6 +927,7 @@ impl Supervisor {
                     );
                 }
             } else if self.stale {
+                log::info!("live view: the phone answers again");
                 self.stale = false;
                 self.state(LinkState::Streaming, "");
             }
@@ -994,9 +1011,21 @@ impl Supervisor {
         if self.display.is_none() {
             self.display = wm_size(&self.dev);
         }
+        log::info!("live view: mirroring with screenshots over ADB (screencap)");
+        let (mut frames, mut failed, mut since) = (0u32, 0u32, Instant::now());
         while !self.cancel.is_cancelled() {
+            // (the rate, now and then; a failed screenshot is said and the
+            // loop goes on - it never ends the view or loses the phone)
+            if since.elapsed() >= Duration::from_secs(30) {
+                log::debug!(
+                    "live view: screencap {frames} pictures, {failed} failed in {:.0?}",
+                    since.elapsed()
+                );
+                (frames, failed, since) = (0, 0, Instant::now());
+            }
             match info::screenshot(&self.dev) {
                 Ok(png) => {
+                    frames += 1;
                     if let Ok(pic) = buddy_media::decode_image(&png, image_png()) {
                         self.display = Some((pic.width, pic.height));
                         if let Ok(img) = crate::texture::color_image(pic) {
@@ -1005,6 +1034,8 @@ impl Supervisor {
                     }
                 }
                 Err(e) => {
+                    failed += 1;
+                    log::warn!("live view: a screenshot failed: {e}");
                     self.state(LinkState::Mirroring, format!("screenshot: {e}"));
                 }
             }
@@ -2364,5 +2395,16 @@ pub fn keycode(k: egui::Key) -> Option<u32> {
         K::PageUp => 92,
         K::PageDown => 93,
         _ => return None,
+    })
+}
+
+/// "older than needed" when the installed companion is a pinned release
+/// before the one this program needs.
+pub fn older(inst: &setup::Installed) -> Option<String> {
+    let needed = setup::NEEDED_RELEASE;
+    let v = inst.release?;
+    let parse = |s: &str| -> Vec<u32> { s.split('.').filter_map(|p| p.parse().ok()).collect() };
+    (parse(v) < parse(needed)).then(|| {
+        format!("The companion app on the phone is {v}, older than the {needed} this program needs")
     })
 }

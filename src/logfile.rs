@@ -1,0 +1,493 @@
+//! The program's log: the `log` facade into a file of its own (and, asked
+//! for, standard error) - written by a thread of its own, never by the
+//! caller (the window's thread never waits on a disk: SPEC section 9).
+//!
+//! - Levels: error, warn, info (the default), debug, trace. `--debug`,
+//!   `--log-level LEVEL`, `BUDDY_LOG=LEVEL`, and the View menu's "Debug
+//!   log" (at run time).
+//! - The file: `buddy.log` in the log folder ([`dir`]), mode 0600, five of
+//!   at most 5 MB each (`buddy.log`, `buddy.log.1` ... `buddy.log.4`).
+//! - Privacy: no message, notification or clipboard text, no contact name,
+//!   phone number or typed text is ever passed to it; serials are hashed
+//!   ([`serial`]); file paths only at trace level with `--log-paths`
+//!   ([`path`]). Every line is scrubbed once more on the way out ([`scrub`]):
+//!   what looks like a path or a phone number is replaced.
+
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use log::{LevelFilter, Log, Metadata, Record};
+
+/// One file's size limit, and how many are kept.
+pub const FILE_MAX: u64 = 5 * 1024 * 1024;
+pub const FILES: usize = 5;
+pub const FILE_NAME: &str = "buddy.log";
+/// Lines waiting for the writer; more are dropped (and counted).
+const QUEUE: usize = 4096;
+/// A line's longest length.
+const LINE_MAX: usize = 2000;
+
+static BASE: AtomicUsize = AtomicUsize::new(LevelFilter::Info as usize);
+static PATHS: AtomicBool = AtomicBool::new(false);
+static DROPPED: AtomicU64 = AtomicU64::new(0);
+static LOGGER: OnceLock<Logger> = OnceLock::new();
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub level: LevelFilter,
+    pub stderr: bool,
+    /// File paths in the log (at trace level only).
+    pub paths: bool,
+    /// The folder (None: [`dir`]).
+    pub dir: Option<PathBuf>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            level: LevelFilter::Info,
+            stderr: false,
+            paths: false,
+            dir: None,
+        }
+    }
+}
+
+impl Options {
+    /// From the command line and `BUDDY_LOG` (the command line wins).
+    pub fn from_args(args: &[String]) -> Result<Options, String> {
+        let mut o = Options::default();
+        if let Ok(v) = std::env::var("BUDDY_LOG")
+            && !v.is_empty()
+        {
+            o.level = parse_level(&v).ok_or_else(|| format!("BUDDY_LOG={v}: not a level"))?;
+        }
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--debug" => o.level = o.level.max(LevelFilter::Debug),
+                "--log-stderr" => o.stderr = true,
+                "--log-paths" => o.paths = true,
+                "--log-level" => {
+                    let v = args.get(i + 1).ok_or("--log-level needs a level")?;
+                    o.level =
+                        parse_level(v).ok_or_else(|| format!("--log-level {v}: not a level"))?;
+                    i += 1;
+                }
+                a if a.starts_with("--log-level=") => {
+                    let v = &a["--log-level=".len()..];
+                    o.level =
+                        parse_level(v).ok_or_else(|| format!("--log-level {v}: not a level"))?;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        Ok(o)
+    }
+}
+
+pub fn parse_level(s: &str) -> Option<LevelFilter> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(LevelFilter::Off),
+        "error" => Some(LevelFilter::Error),
+        "warn" | "warning" => Some(LevelFilter::Warn),
+        "info" => Some(LevelFilter::Info),
+        "debug" => Some(LevelFilter::Debug),
+        "trace" => Some(LevelFilter::Trace),
+        _ => None,
+    }
+}
+
+/// The log folder: `BUDDY_LOG_DIR`; else Linux `$XDG_STATE_HOME/
+/// axross-android-buddy` (`~/.local/state/...`), macOS `~/Library/Logs/
+/// axross-android-buddy`, Windows `%LOCALAPPDATA%\axross-android-buddy\logs`.
+pub fn dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("BUDDY_LOG_DIR") {
+        return PathBuf::from(d);
+    }
+    let base = if cfg!(target_os = "macos") {
+        dirs::home_dir().map(|h| h.join("Library").join("Logs"))
+    } else if cfg!(windows) {
+        dirs::data_local_dir()
+    } else {
+        dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
+    };
+    let d = base
+        .unwrap_or_else(std::env::temp_dir)
+        .join("axross-android-buddy");
+    if cfg!(windows) { d.join("logs") } else { d }
+}
+
+/// The folder the running log writes to (None: no file log).
+pub fn active_dir() -> Option<PathBuf> {
+    LOGGER.get().and_then(|l| l.dir.clone())
+}
+
+/// Starts the log (once a process; later calls change nothing): the file
+/// opened by its writer thread, the level set. Returns the folder.
+pub fn init(o: Options) -> Result<PathBuf, String> {
+    let dir = o.dir.clone().unwrap_or_else(dir);
+    if LOGGER.get().is_some() {
+        return Ok(dir);
+    }
+    PATHS.store(o.paths, Ordering::SeqCst);
+    BASE.store(o.level as usize, Ordering::SeqCst);
+    let (tx, rx) = crossbeam_channel::bounded::<String>(QUEUE);
+    let file_dir = dir.clone();
+    let stderr = o.stderr;
+    std::thread::Builder::new()
+        .name("buddy-log".into())
+        .spawn(move || writer(&file_dir, stderr, rx))
+        .map_err(|e| e.to_string())?;
+    let logger = Logger {
+        tx,
+        dir: Some(dir.clone()),
+    };
+    if LOGGER.set(logger).is_err() {
+        return Ok(dir);
+    }
+    log::set_logger(LOGGER.get().unwrap()).map_err(|e| e.to_string())?;
+    log::set_max_level(o.level);
+    log::info!(
+        "axross-android-buddy {} on {} ({}), log level {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        o.level
+    );
+    Ok(dir)
+}
+
+/// The debug level on or off at run time (off: back to the level started with).
+pub fn set_debug(on: bool) {
+    let base = level_of(BASE.load(Ordering::SeqCst));
+    let l = if on {
+        base.max(LevelFilter::Debug)
+    } else {
+        base
+    };
+    log::set_max_level(l);
+    log::info!("log level {l}");
+}
+
+pub fn debug_on() -> bool {
+    log::max_level() >= LevelFilter::Debug
+}
+
+fn level_of(n: usize) -> LevelFilter {
+    [
+        LevelFilter::Off,
+        LevelFilter::Error,
+        LevelFilter::Warn,
+        LevelFilter::Info,
+        LevelFilter::Debug,
+        LevelFilter::Trace,
+    ]
+    .get(n)
+    .copied()
+    .unwrap_or(LevelFilter::Info)
+}
+
+/// A serial as the log names it: a short hash, the same within the log.
+pub fn serial(s: &str) -> String {
+    let d = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("axross-android-buddy serial:{s}").as_bytes(),
+    );
+    let mut out = String::from("phone-");
+    for b in &d.as_ref()[..4] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+/// A file path as the log names it: itself only at trace level with
+/// `--log-paths`, else "<path>".
+pub fn path(p: &Path) -> String {
+    if PATHS.load(Ordering::SeqCst) && log::max_level() >= LevelFilter::Trace {
+        p.display().to_string()
+    } else {
+        "<path>".into()
+    }
+}
+
+/// A line made safe for the file: control characters out, cut to a
+/// length; what looks like a file path (unless allowed) or a phone number
+/// (six digits or more in a run, with + or spaces) replaced.
+pub fn scrub(line: &str) -> String {
+    let paths = PATHS.load(Ordering::SeqCst) && log::max_level() >= LevelFilter::Trace;
+    let mut out = String::with_capacity(line.len().min(LINE_MAX));
+    for word in line.split(' ') {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let core = word.trim_matches(|c: char| "()[]{}\"',;:".contains(c));
+        let digits = core.chars().filter(char::is_ascii_digit).count();
+        let numberish = digits >= 6
+            && core
+                .chars()
+                .all(|c| c.is_ascii_digit() || "+-./".contains(c))
+            && !core.contains("..")
+            && core.matches('.').count() < 3;
+        let pathish = !paths
+            && core.len() > 1
+            && !core.contains("://")
+            && (core.matches('/').count() >= 2
+                || core.matches('\\').count() >= 1
+                || core.starts_with('~')
+                || (core.starts_with('/') && core.len() > 1));
+        if numberish && (core.starts_with('+') || digits >= 7) {
+            out.push_str("<number>");
+        } else if pathish {
+            out.push_str("<path>");
+        } else {
+            out.push_str(word);
+        }
+    }
+    let mut s: String = out
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if s.len() > LINE_MAX {
+        let mut cut = LINE_MAX;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push('…');
+    }
+    s
+}
+
+/// "2026-12-02T17:03:12.123Z".
+pub fn timestamp(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // (civil from days: Howard Hinnant's algorithm)
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        d.subsec_millis()
+    )
+}
+
+struct Logger {
+    tx: crossbeam_channel::Sender<String>,
+    dir: Option<PathBuf>,
+}
+
+impl Log for Logger {
+    fn enabled(&self, m: &Metadata<'_>) -> bool {
+        m.level() <= log::max_level()
+    }
+
+    fn log(&self, r: &Record<'_>) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let line = format!(
+            "{} {:<5} {}: {}",
+            timestamp(SystemTime::now()),
+            r.level(),
+            r.target(),
+            scrub(&r.args().to_string())
+        );
+        // (never waits: a full queue drops the line, counted)
+        if self.tx.try_send(line).is_err() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+// gui-worker: the log's writer thread only (and its tests)
+fn open(path: &Path) -> std::io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        // (an older file made with another mode)
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(f)
+}
+
+/// The log files moved one on (the oldest goes).
+// gui-worker: the log's writer thread only (and its tests)
+fn rotate(dir: &Path) {
+    let name = |i: usize| {
+        if i == 0 {
+            dir.join(FILE_NAME)
+        } else {
+            dir.join(format!("{FILE_NAME}.{i}"))
+        }
+    };
+    let _ = std::fs::remove_file(name(FILES - 1));
+    for i in (0..FILES - 1).rev() {
+        let _ = std::fs::rename(name(i), name(i + 1));
+    }
+}
+
+// gui-worker: the log's writer thread only (and its tests)
+fn writer(dir: &Path, stderr: bool, rx: crossbeam_channel::Receiver<String>) {
+    let file_path = dir.join(FILE_NAME);
+    let mut file = None;
+    let mut size = 0u64;
+    let mut failed = false;
+    #[cfg(unix)]
+    let make_dir = || {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+    };
+    #[cfg(not(unix))]
+    let make_dir = || std::fs::create_dir_all(dir);
+    for line in rx.iter() {
+        let dropped = DROPPED.swap(0, Ordering::Relaxed);
+        let mut text = String::new();
+        if dropped > 0 {
+            text.push_str(&format!(
+                "{} WARN  buddy-log: {dropped} line(s) dropped (the log could not keep up)\n",
+                timestamp(SystemTime::now())
+            ));
+        }
+        text.push_str(&line);
+        text.push('\n');
+        if stderr {
+            let _ = std::io::stderr().write_all(text.as_bytes());
+        }
+        if failed {
+            continue;
+        }
+        if file.is_none() {
+            match make_dir().and_then(|_| open(&file_path)) {
+                Ok(f) => {
+                    size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                    file = Some(f);
+                }
+                Err(e) => {
+                    failed = true;
+                    let _ = writeln!(std::io::stderr(), "axross-android-buddy: no log file ({e})");
+                    continue;
+                }
+            }
+        }
+        if size + text.len() as u64 > FILE_MAX && size > 0 {
+            file = None;
+            rotate(dir);
+            match open(&file_path) {
+                Ok(f) => {
+                    size = 0;
+                    file = Some(f);
+                }
+                Err(_) => {
+                    failed = true;
+                    continue;
+                }
+            }
+        }
+        if let Some(f) = file.as_mut()
+            && f.write_all(text.as_bytes()).is_ok()
+        {
+            size += text.len() as u64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_from_the_command_line() {
+        let a = |v: &[&str]| {
+            Options::from_args(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap()
+        };
+        assert_eq!(a(&[]).level, LevelFilter::Info);
+        assert_eq!(a(&["--debug"]).level, LevelFilter::Debug);
+        assert_eq!(a(&["--log-level", "trace"]).level, LevelFilter::Trace);
+        assert_eq!(a(&["--log-level=warn"]).level, LevelFilter::Warn);
+        assert!(a(&["--log-stderr"]).stderr);
+        assert!(a(&["--log-paths"]).paths);
+        assert!(Options::from_args(&["--log-level".into(), "loud".into()]).is_err());
+    }
+
+    #[test]
+    fn numbers_and_paths_are_scrubbed() {
+        let s = scrub("send to +49 1512 3456789 failed: /home/ada/notes.txt (C:\\Users\\ada) ~/x");
+        assert!(!s.contains("3456789") && !s.contains("ada"), "{s}");
+        assert!(s.contains("<path>"), "{s}");
+        let s = scrub("adb server version 41, transport 7, 12 frames in 10 s, at 127.0.0.1:5037");
+        assert_eq!(
+            s,
+            "adb server version 41, transport 7, 12 frames in 10 s, at 127.0.0.1:5037"
+        );
+        let s = scrub("+15555215554");
+        assert_eq!(s, "<number>");
+        assert!(!scrub("a\nb\u{1b}[31m").contains('\n'));
+        assert_eq!(scrub(&"x".repeat(5000)).chars().count(), LINE_MAX + 1);
+    }
+
+    #[test]
+    fn serials_are_hashed() {
+        let a = serial("R58M12345XYZ");
+        assert!(a.starts_with("phone-") && a.len() == 14 && !a.contains("R58M"));
+        assert_eq!(a, serial("R58M12345XYZ"));
+        assert_ne!(a, serial("R58M12345XYW"));
+    }
+
+    #[test]
+    fn timestamps_in_utc() {
+        assert_eq!(timestamp(UNIX_EPOCH), "1970-01-01T00:00:00.000Z");
+        let t = UNIX_EPOCH + std::time::Duration::from_millis(1_796_207_000_123);
+        assert_eq!(timestamp(t), "2026-12-02T10:23:20.123Z");
+    }
+
+    #[test]
+    fn files_rotate_at_five() {
+        let d = std::env::temp_dir().join(format!("buddy-rotate-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..7 {
+            std::fs::write(d.join(FILE_NAME), format!("{i}")).unwrap();
+            rotate(&d);
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["buddy.log.1", "buddy.log.2", "buddy.log.3", "buddy.log.4"]
+        );
+        assert_eq!(std::fs::read_to_string(d.join("buddy.log.1")).unwrap(), "6");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

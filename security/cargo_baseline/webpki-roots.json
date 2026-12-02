@@ -1,0 +1,51 @@
+{
+ "name": "webpki-roots",
+ "versions": {
+  "1.0.12": {
+   "accepted_findings": [
+    "rs-include-bytes|tests/verify.rs|3d29f97ea1c350b3",
+    "rs-include-bytes|tests/verify.rs|9aad6caedf0dcab8",
+    "rs-include-bytes|tests/verify.rs|a31f0a8a01ff55b0"
+   ],
+   "archive": {
+    "build_scripts": {},
+    "files": 12,
+    "links": "",
+    "manifest": "346cf21f63209c0839a9019618eefc53f85884617f07f066ac32809eb58e1fac",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297",
+    "vcs": {
+     "git": {
+      "sha1": "b5d2438fce188490ae60193c187a3b0b02f61d54"
+     },
+     "path_in_vcs": "webpki-roots"
+    }
+   },
+   "crates_io": {
+    "checksum": "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297",
+    "crate_size": 200391,
+    "created_at": "2026-11-10T21:08:56.515281Z",
+    "description": "Mozilla's CA root certificates for use with webpki",
+    "license": "CDLA-Permissive-2.0",
+    "published_by": "ctz",
+    "repository": "https://github.com/rustls/webpki-roots",
+    "rust_version": "1.71"
+   },
+   "name": "webpki-roots",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-11-17",
+    "note": "Nothing flagged: no build-time code. No binary; checksum = crates.io's; published by ctz on 2026-11-10."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "1.0.12"
+  }
+ }
+}

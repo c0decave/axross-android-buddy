@@ -1,0 +1,67 @@
+{
+ "name": "rustls-pki-types",
+ "versions": {
+  "1.16.0": {
+   "accepted_findings": [
+    "rs-include-bytes|src/alg_id.rs|0b2b343502637a8c",
+    "rs-include-bytes|src/alg_id.rs|13705ca851a91de4",
+    "rs-include-bytes|src/alg_id.rs|37b98f8001fb737d",
+    "rs-include-bytes|src/alg_id.rs|380ef34a56349543",
+    "rs-include-bytes|src/alg_id.rs|4a2c81978b1d3b4d",
+    "rs-include-bytes|src/alg_id.rs|55653b51f0c1b288",
+    "rs-include-bytes|src/alg_id.rs|62a05958e9b460c4",
+    "rs-include-bytes|src/alg_id.rs|694a2183bdea7503",
+    "rs-include-bytes|src/alg_id.rs|6c286f726ab6de30",
+    "rs-include-bytes|src/alg_id.rs|6e277a9c300a163a",
+    "rs-include-bytes|src/alg_id.rs|886869cfedb190fd",
+    "rs-include-bytes|src/alg_id.rs|89899efbce901f96",
+    "rs-include-bytes|src/alg_id.rs|9de9a37b9596f81a",
+    "rs-include-bytes|src/alg_id.rs|a207211278cb9520",
+    "rs-include-bytes|src/alg_id.rs|b002fefbb0390064",
+    "rs-include-bytes|src/alg_id.rs|c23b3fca06238e3a",
+    "rs-include-bytes|src/alg_id.rs|ccca2a11ef3175b1",
+    "rs-include-bytes|src/alg_id.rs|f6fcb3efb689bfd0",
+    "rs-include-bytes|src/alg_id.rs|f7e8b2a725094816"
+   ],
+   "archive": {
+    "build_scripts": {},
+    "files": 32,
+    "links": "",
+    "manifest": "26c99f1b9608f838999c72dc5d6394d5c0ad515e175307fe9daa052749149372",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb",
+    "vcs": {
+     "git": {
+      "sha1": "26de75cf1eab9143c5a97faa1effca237b401b86"
+     },
+     "path_in_vcs": ""
+    }
+   },
+   "crates_io": {
+    "checksum": "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb",
+    "crate_size": 40077,
+    "created_at": "2026-11-10T17:38:32.491976Z",
+    "description": "Shared types for the rustls PKI ecosystem",
+    "license": "MIT OR Apache-2.0",
+    "published_by": "ctz",
+    "repository": "https://github.com/rustls/pki-types",
+    "rust_version": "1.60"
+   },
+   "name": "rustls-pki-types",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-11-17",
+    "note": "Nothing flagged: no build-time code. No binary; checksum = crates.io's; published by ctz on 2026-11-10."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "1.16.0"
+  }
+ }
+}

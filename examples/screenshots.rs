@@ -14,17 +14,14 @@
 //! path inside it), and so are the settings and state folders
 //! (`~/.config`, `~/.local/state`).
 //!
-//! The text is drawn as the real window draws it - egui's fonts, then the
-//! system's fonts for what they lack (eframe's "system_fonts") - plus
-//! egui's own symbol fonts (its `monochrome_emoji_fonts`, a dev-dependency
-//! feature) for the record/stop/pause and folder signs, which the real
-//! window takes from the system too and a system without Noto Symbols
-//! has no font for. A character no font can draw stops the run instead of
-//! becoming a box.
+//! The text is drawn as the real window draws it - the program's own
+//! fonts (src/fonts.rs: egui's, its symbol fonts and Hack's arrows - every
+//! symbol the window draws), then the system's fonts for what they lack
+//! (eframe's "system_fonts"). A character no font can draw stops the run
+//! instead of becoming a box.
 //!
 //! Needs a GPU adapter (Linux without one: Mesa's lavapipe, e.g.
-//! `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`) and, on
-//! Linux, DejaVu Sans (the arrows; macOS and Windows have them).
+//! `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json`).
 // (the demo phone's own screen and photos are drawn in colours of their
 // own: they are the phone's pictures, not the program's look)
 #![allow(clippy::disallowed_types)]
@@ -141,8 +138,8 @@ fn window(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> 
     Harness::builder()
         .with_size(SIZE)
         .with_render_cursor(false)
-        // (the real window's fonts: egui's, then the system's for the
-        // arrows and symbols they lack - eframe's "system_fonts")
+        // (the real window's fonts: the program's own, then the system's
+        // for what they lack - eframe's "system_fonts")
         .with_context_setup(system_fonts)
         .wgpu()
         // (the real window: eframe's app, as main.rs starts it)

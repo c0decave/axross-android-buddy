@@ -160,6 +160,20 @@ pub fn transfer(
 }
 
 fn done(jobs: &Jobs, key: DeviceKey, pane: Pane, what: String, result: Result<String, String>) {
+    // (the pane and the outcome; an error's text is scrubbed on its way
+    // into the log - never `what`, which can name a file)
+    match &result {
+        Ok(_) => log::debug!("{pane:?} on {}: done", crate::logfile::serial(&key.serial)),
+        // (a file's error names the file: its text at trace level only)
+        Err(e) if pane == Pane::Files => {
+            log::warn!("Files on {}: failed", crate::logfile::serial(&key.serial));
+            log::trace!("Files: {e}");
+        }
+        Err(e) => log::warn!(
+            "{pane:?} on {}: failed: {e}",
+            crate::logfile::serial(&key.serial)
+        ),
+    }
     jobs.send(
         Event::Done {
             key,
@@ -936,5 +950,88 @@ pub fn cert_open_trusted(jobs: &Jobs, key: DeviceKey, dev: Device) {
             .map(|_| "Settings → Trusted credentials is open on the phone: the User tab, the certificate, Remove".to_owned())
             .map_err(s);
         done(jobs, key, Pane::Certs, "Remove a user CA".into(), r);
+    });
+}
+
+/// Opens a folder in the system's file manager (the log folder).
+pub fn open_folder(jobs: &Jobs, dir: PathBuf) {
+    jobs.spawn("open-folder", move |_| {
+        let _ = std::fs::create_dir_all(&dir);
+        let program = if cfg!(target_os = "macos") {
+            "open"
+        } else if cfg!(windows) {
+            "explorer"
+        } else {
+            "xdg-open"
+        };
+        match std::process::Command::new(program).arg(&dir).status() {
+            Ok(_) => log::debug!("the log folder opened ({program})"),
+            Err(e) => log::warn!("the log folder could not be opened with {program}: {e}"),
+        }
+    });
+}
+
+/// Where the companion to install comes from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CompanionFrom {
+    /// The APK beside the program (found by [`companion_bundle`]).
+    Bundled(PathBuf),
+    /// Its GitHub release, by its tag (an explicit click).
+    Download,
+}
+
+/// Looks for the APK beside the program (checked against its pin).
+pub fn companion_bundle(jobs: &Jobs) {
+    jobs.spawn("companion-bundle", move |jobs| {
+        let found = crate::companion_get::bundled();
+        log::info!(
+            "companion: {}",
+            if found.is_some() {
+                "the release's APK is beside the program"
+            } else {
+                "no APK beside the program"
+            }
+        );
+        jobs.send(Event::CompanionBundle(found), None);
+    });
+}
+
+/// Installs the companion on a phone: its bytes read (or downloaded),
+/// checked against the pinned SHA-256 before anything touches the phone,
+/// installed from a copy of those very bytes (`pm install -r`, never a
+/// downgrade).
+pub fn companion_install(jobs: &Jobs, key: DeviceKey, dev: Device, from: CompanionFrom) {
+    jobs.spawn("companion-install", move |jobs| {
+        use buddy_companion::setup::NEEDED_RELEASE;
+        let r = (|| -> Result<String, String> {
+            let source = match &from {
+                CompanionFrom::Bundled(p) => p.clone(),
+                CompanionFrom::Download => crate::companion_get::download_release()?,
+            };
+            let bytes = std::fs::read(&source).map_err(|e| format!("the APK: {e}"))?;
+            crate::companion_get::verify(&bytes, NEEDED_RELEASE)?;
+            let dir = crate::companion_get::cache_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| format!("the cache folder: {e}"))?;
+            let copy = dir.join(format!(
+                "install-{}-{}",
+                std::process::id(),
+                crate::companion_get::apk_name(NEEDED_RELEASE)
+            ));
+            std::fs::write(&copy, &bytes).map_err(|e| format!("the cache folder: {e}"))?;
+            let opts = packages::InstallOptions {
+                replace: true,
+                downgrade: false,
+                grant: false,
+            };
+            let r = packages::install(&dev, &copy, opts, &Cancel::new(), &mut |_, _| {});
+            let _ = std::fs::remove_file(&copy);
+            r.map_err(s)?;
+            log::info!("companion: release {NEEDED_RELEASE} installed");
+            Ok(format!("the companion {NEEDED_RELEASE} is installed"))
+        })();
+        if let Err(e) = &r {
+            log::warn!("companion: not installed: {e}");
+        }
+        jobs.send(Event::CompanionInstalled { key, result: r }, None);
     });
 }

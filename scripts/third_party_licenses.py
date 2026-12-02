@@ -5,7 +5,10 @@ licence texts its package carries - the files at its top and in its folders
 two deep named LICENSE, COPYING, NOTICE, OFL, UFL ... (egui's fonts: the
 OFL, the Ubuntu Font Licence and the icon fonts' licences in
 epaint_default_fonts/fonts). A crate that carries no text gets the standard
-text of its licence from scripts/licenses/.
+text of its licence from scripts/licenses/. The fonts built into the program
+are named in a section of their own. The output is the same on every OS
+(paths with "/", one sort order, LF line ends): CI checks the three lists on
+Linux, macOS and Windows.
 
     python3 scripts/third_party_licenses.py --target x86_64-unknown-linux-gnu --output THIRD_PARTY_LICENSES.md
     python3 scripts/third_party_licenses.py --target x86_64-unknown-linux-gnu --check THIRD_PARTY_LICENSES.md
@@ -57,6 +60,42 @@ def linked(meta):
     )
 
 
+# The fonts the program carries (egui's, in epaint_default_fonts: src/fonts.rs
+# installs them all): (font file, what it is, licence, its text's file). The
+# symbol fonts only with egui's `monochrome_emoji_fonts` feature on.
+FONTS = [
+    ("Ubuntu-Light.ttf", "the proportional text", "Ubuntu Font Licence 1.0", "fonts/UFL.txt", None),
+    ("Hack-Regular.ttf", "the monospace text, the arrows", "MIT (Hack), Bitstream Vera Licence", "fonts/Hack-Regular.txt", None),
+    ("egui-icons.ttf", "five logos", "MIT (a subset of emoji-icon-font)", "fonts/egui-icons.txt", None),
+    ("NotoEmoji-Regular.ttf", "symbols (Noto Emoji)", "OFL-1.1", "fonts/OFL.txt", "monochrome_emoji_fonts"),
+    ("emoji-icon-font.ttf", "symbols: record, stop, pause, folders, files", "MIT", "fonts/emoji-icon-font-mit-license.txt", "monochrome_emoji_fonts"),
+]
+
+
+def fonts(meta, packages):
+    """The section naming the fonts built into the program (the same text on
+    every OS: nothing in it comes from a path)."""
+    pkg = next((p for p in packages if p["name"] == "epaint_default_fonts"), None)
+    if pkg is None:
+        return []
+    node = next(n for n in meta["resolve"]["nodes"] if n["id"] == pkg["id"])
+    on = set(node.get("features", []))
+    lines = [
+        "## Fonts in the program",
+        "",
+        f"The program carries these fonts of epaint_default_fonts {pkg['version']} (egui's);",
+        "their licence texts are below, under that crate.",
+        "",
+        "| Font | For | Licence | Text |",
+        "|---|---|---|---|",
+    ]
+    for name, what, lic, text, feature in FONTS:
+        if feature is None or feature in on:
+            lines.append(f"| {name} | {what} | {lic} | {text} |")
+    lines.append("")
+    return lines
+
+
 def texts(package):
     """(file, text) of the licence files the package carries."""
     top = Path(package["manifest_path"]).parent
@@ -82,9 +121,11 @@ def texts(package):
         if text.strip():
             found.append((rel.as_posix(), text.strip() + "\n"))
     if package.get("license_file"):
-        own = top / package["license_file"]
-        if own.is_file() and all(f != package["license_file"] for f, _ in found):
-            found.append((package["license_file"], own.read_text(encoding="utf-8", errors="replace").strip() + "\n"))
+        # (named with "/" on every OS, as the files found above)
+        name = package["license_file"].replace("\\", "/")
+        own = top / name
+        if own.is_file() and all(f != name for f, _ in found):
+            found.append((name, own.read_text(encoding="utf-8", errors="replace").strip() + "\n"))
     return found
 
 
@@ -109,7 +150,7 @@ def standard(expression, found):
     return out
 
 
-def render(target, packages):
+def render(target, packages, meta=None):
     lines = [
         "# Third-party licences",
         "",
@@ -132,7 +173,10 @@ def render(target, packages):
             missing.append(f"{p['name']} {p['version']} ({lic})")
         for name, text in found:
             groups.setdefault(text, []).append(f"{p['name']} {p['version']} ({name})")
-    lines += ["", "## The texts", ""]
+    lines.append("")
+    if meta is not None:
+        lines += fonts(meta, packages)
+    lines += ["## The texts", ""]
     for text, users in sorted(groups.items(), key=lambda g: g[1][0]):
         lines.append("### " + ", ".join(users))
         lines.append("")
@@ -150,7 +194,8 @@ def main():
     ap.add_argument("--output", metavar="FILE", help="written as UTF-8 (else stdout)")
     ap.add_argument("--offline", action="store_true")
     a = ap.parse_args()
-    text, missing = render(a.target, linked(metadata(a.target, a.offline)))
+    meta = metadata(a.target, a.offline)
+    text, missing = render(a.target, linked(meta), meta)
     if missing:
         print("no licence text for: " + "; ".join(missing), file=sys.stderr)
         sys.exit(1)

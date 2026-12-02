@@ -28,8 +28,11 @@ against a computer the user allowed ADB to (ADB itself is that).
 
 - Typed text, message text, notification titles and texts, clipboard
   contents: never written to a log, a crash report or the settings file.
-  The program writes no log of its own; errors shown name what failed,
-  not what was in it.
+  Errors shown name what failed, not what was in it.
+- The program's log file (`buddy.log`, see [the log](#the-log)) never
+  holds message, notification or clipboard text, contact names, phone
+  numbers or typed text; serials are hashed; file paths only at trace
+  level with `--log-paths`. A test plants such texts and checks the file.
 - The settings file holds package names and flags only (whether Enter
   sends per app, right click as long press, keep the screen on).
 - The notification mirror is off by default, held in memory while the
@@ -112,3 +115,30 @@ on: the companion holds a wake lock for that connection, renewed while the
 view runs and released when the connection ends - an unplug or a crash of
 the program included - or after 10 minutes without renewal. No system
 setting is changed.
+
+## The log
+
+`buddy.log` in the log folder - Linux `$XDG_STATE_HOME/axross-android-buddy/`
+(`~/.local/state/axross-android-buddy/`), macOS
+`~/Library/Logs/axross-android-buddy/`, Windows
+`%LOCALAPPDATA%\axross-android-buddy\logs\` - readable by your user only
+(0600), at most five files of 5 MB. It says what happened to connections,
+the companion sessions and the jobs (labels only), never what was in them
+(see above). **View → Open the log folder** opens it; **View → Debug log**,
+`--debug`, `--log-level LEVEL` or `BUDDY_LOG=LEVEL` add detail.
+
+## Network access
+
+The program talks to the adb server on this computer and to nothing on the
+network - with one exception, on an explicit click only: **Download from
+GitHub and install** on the companion card fetches the companion APK from
+its GitHub release by its tag
+(`https://github.com/c0decave/axross-android-companion/releases/download/v0.2.0/axross-android-companion-0.2.0.apk`).
+It goes to github.com and GitHub's download hosts
+(`objects.githubusercontent.com`, `release-assets.githubusercontent.com`)
+only, over https (redirects elsewhere are not followed), sends nothing but
+the request, stops at 64 MB and after its time-outs, and the APK's SHA-256
+must be the one pinned in the program before it touches the phone - one
+that is not is never installed, and there is no "install anyway". Offline,
+the APK in the release archive beside the program covers it; a build
+without the default `net` feature has no network code at all.

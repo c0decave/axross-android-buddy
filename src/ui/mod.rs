@@ -7,6 +7,7 @@
 pub mod appearance;
 pub mod apps;
 pub mod certs;
+pub mod companion;
 pub mod devices;
 pub mod fastboot;
 pub mod files;
@@ -191,6 +192,15 @@ pub struct App {
     pub adb: Adb,
     hub_cancel: Cancel,
     pub server_down: Option<String>,
+    /// Why phones were lost or the server went (memory only).
+    pub conn_log: crate::connlog::ConnLog,
+    /// The connection log's window is open.
+    pub conn_log_open: bool,
+    /// The companion's APK beside the program (checked against its pin).
+    pub companion_bundle: Option<PathBuf>,
+    /// A companion install running for this phone, and the last outcome.
+    pub companion_busy: Option<DeviceKey>,
+    pub companion_result: Option<(DeviceKey, Result<String, String>)>,
     /// A thread that could not be started (said until dismissed).
     pub spawn_error: Option<String>,
     /// The number of the last question asked.
@@ -251,7 +261,11 @@ impl App {
             .clone()
             .filter(|p| p.is_absolute())
             .unwrap_or(home);
+        // (the program's own fonts: every symbol it draws, on every system)
+        crate::fonts::install(ctx);
         let (jobs, rx) = Jobs::new(ctx);
+        // (the companion's APK beside the program, for the install card)
+        ops::companion_bundle(&jobs);
         let hub_cancel = Cancel::new();
         hub::start(&jobs, adb.clone(), hub_cancel.clone());
         crate::fb::start(&jobs, hub_cancel.clone(), settings.fastboot.clone());
@@ -262,6 +276,11 @@ impl App {
             adb,
             hub_cancel,
             server_down: None,
+            conn_log: Default::default(),
+            conn_log_open: false,
+            companion_bundle: None,
+            companion_busy: None,
+            companion_result: None,
             spawn_error: None,
             ask_seq: 0,
             appearance: appearance::Appearance::default(),
@@ -363,8 +382,21 @@ impl App {
         match ev {
             Event::Devices(list) => self.devices_changed(list),
             Event::ServerDown(why) => {
+                // (once while it stays down: the hub retries every 2 s)
+                if self.server_down.as_ref() != Some(&why) {
+                    self.conn_log
+                        .push(None, format!("The ADB server went away: {why}"));
+                }
                 self.server_down = Some(why);
                 self.devices_changed(Vec::new());
+            }
+            Event::ConnNote { serial, text } => self.conn_log.push(serial, text),
+            Event::CompanionBundle(p) => self.companion_bundle = p,
+            Event::CompanionInstalled { key, result } => {
+                if self.companion_busy.as_ref() == Some(&key) {
+                    self.companion_busy = None;
+                }
+                self.companion_result = Some((key, result));
             }
             Event::Opened { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
@@ -596,6 +628,15 @@ impl App {
             (Some(a), Some(b), _, _) => a.serialno == b.serialno && a.fingerprint == b.fingerprint,
             _ => false,
         };
+        log::info!(
+            "device {}: identity checked after it came back: {}",
+            crate::logfile::serial(&key.serial),
+            if same {
+                "the same phone"
+            } else {
+                "another phone"
+            }
+        );
         if same {
             s.tab = old.tab;
             s.files.carry_view(&old.files);
@@ -603,6 +644,10 @@ impl App {
             s.logcat.carry_view(&old.logcat);
             s.notice = Some(("The phone is back (connected again).".into(), false));
         } else if old.identity.is_some() {
+            self.conn_log.push(
+                Some(key.serial.clone()),
+                "another phone came with this serial (its identity is not the one before)",
+            );
             s.notice = Some((
                 "Another phone came with this serial: it is not the one that was here before."
                     .into(),
@@ -614,6 +659,21 @@ impl App {
     fn devices_changed(&mut self, list: Vec<DeviceEntry>) {
         if !list.is_empty() || self.server_down.is_none() {
             self.have_list = true;
+        }
+        for (serial, text) in
+            crate::connlog::list_changes(&self.devices, &list, self.server_down.is_some())
+        {
+            let tid = list
+                .iter()
+                .chain(self.devices.iter())
+                .find(|e| e.serial == serial)
+                .and_then(|e| e.transport_id);
+            log::info!(
+                "device {} (transport {}): {text}",
+                crate::logfile::serial(&serial),
+                tid.map_or_else(|| "-".to_owned(), |t| t.to_string())
+            );
+            self.conn_log.push(Some(serial), text);
         }
         let mut seen = Vec::new();
         for e in &list {
@@ -836,8 +896,51 @@ impl App {
                 });
         });
         appearance::settings_window(&ui.ctx().clone(), self);
+        self.conn_log_window(&ui.ctx().clone());
         self.ask_dialog(ui.ctx());
         self.quit_dialog(&ui.ctx().clone());
+    }
+
+    /// The connection log: why phones were lost or the server went, newest
+    /// first (memory only; this run).
+    fn conn_log_window(&mut self, ctx: &egui::Context) {
+        if !self.conn_log_open {
+            return;
+        }
+        let mut open = true;
+        let mut clear = false;
+        egui::Window::new("Connection log")
+            .open(&mut open)
+            .default_size([640.0, 320.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(
+                            "Why phones were lost or the ADB server went away - this run only, never saved.",
+                        )
+                        .weak(),
+                    );
+                    if ui.small_button("Clear").clicked() {
+                        clear = true;
+                    }
+                });
+                ui.separator();
+                if self.conn_log.is_empty() {
+                    ui.label(RichText::new("Nothing yet.").weak());
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("conn-log")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for n in self.conn_log.notes().rev() {
+                            ui.add(egui::Label::new(crate::connlog::line(n)).wrap());
+                        }
+                    });
+            });
+        if clear {
+            self.conn_log.clear();
+        }
+        self.conn_log_open = open;
     }
 
     fn fastboot_event(&mut self, ev: crate::fb::FbEvent) {
@@ -1042,6 +1145,52 @@ impl App {
         });
         ui.separator();
         let identity = s.identity.clone();
+        // the companion missing or older: offered to install (SPEC 2.2: not
+        // on a phone whose serial another device shares)
+        let missing = match s.tab {
+            Tab::Screen => s.screen.companion.clone(),
+            Tab::Messages => s.messages.companion.clone(),
+            _ => None,
+        };
+        if let Some(why) = missing {
+            let twin = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
+            let choice = companion::card(
+                ui,
+                companion::Card {
+                    why: &why,
+                    bundled: self.companion_bundle.as_deref(),
+                    busy: self.companion_busy.as_ref() == Some(&key),
+                    result: self
+                        .companion_result
+                        .as_ref()
+                        .filter(|(k, _)| k == &key)
+                        .map(|(_, r)| r),
+                    twin,
+                },
+            );
+            match choice {
+                Some(companion::Choice::Install(from)) if !twin => {
+                    self.companion_busy = Some(key.clone());
+                    self.companion_result = None;
+                    ops::companion_install(&jobs, key.clone(), dev.clone(), from);
+                }
+                Some(companion::Choice::Again) => {
+                    self.companion_result = None;
+                    s.screen.companion = None;
+                    s.messages.companion = None;
+                    if s.screen.link.is_some() {
+                        s.screen.stop();
+                        s.screen.use_companion = true;
+                        s.screen.start(&jobs, &key, &dev);
+                    }
+                    if s.messages.handle.is_some() {
+                        s.messages.stop();
+                        s.messages.start(&jobs, &key, &dev);
+                    }
+                }
+                _ => {}
+            }
+        }
         match s.tab {
             Tab::Screen => s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),

@@ -30,6 +30,8 @@ pub struct AppsPane {
     /// The selected app's details (package, what dumpsys said).
     pub details: Option<(String, Result<Details, String>)>,
     details_for: Option<String>,
+    /// The selected app's part, as tall as it was the last frame.
+    details_h: Option<f32>,
 }
 
 impl AppsPane {
@@ -189,11 +191,30 @@ impl AppsPane {
             .map(|(i, _)| i)
             .collect();
         ui.label(RichText::new(format!("{} of {} apps", rows.len(), self.list.len())).weak());
-        let actions_h = 70.0;
+        // (the selected app's actions and details are as tall as their
+        // content was the last frame - the list gets the rest, at least a few
+        // rows; details taller than what is left make the window's scroll
+        // area scroll: every action is in reach at every size and scale)
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        let sep = ui.spacing().item_spacing.y * 2.0 + 2.0;
+        let avail = ui.available_height();
+        // (the list's few rows stay within what is seen of the window: a
+        // scroll area cut by the window's own can't bring a row into view)
+        let seen = (ui.clip_rect().bottom() - ui.cursor().top()).max(row_h * 2.0);
+        let min_list = (row_h * 4.0).min(avail * 0.5).min(seen);
+        let details_h = if self.selected.is_some() {
+            self.details_h.unwrap_or(row_h * 6.0)
+        } else {
+            row_h
+        };
+
         egui::ScrollArea::vertical()
             .id_salt("apps")
-            .max_height((ui.available_height() - actions_h).max(80.0))
+            .max_height(
+                (avail - details_h - sep)
+                    .max(min_list)
+                    .min(seen.max(min_list)),
+            )
             .auto_shrink([false, false])
             .show_rows(ui, row_h, rows.len(), |ui, range| {
                 for &i in &rows[range] {
@@ -222,6 +243,33 @@ impl AppsPane {
             ui.label(RichText::new("Choose an app for its actions.").weak());
             return;
         };
+        // (no scroll area of its own: one inside the window's own would
+        // keep "scroll to it" from reaching it - when it does not fit
+        // beside the list's few rows, the window's scroll area scrolls)
+        let want = ui
+            .scope(|ui| self.selected_ui(ui, jobs, key, dev, pc_folder, ask, &name))
+            .response
+            .rect
+            .height();
+        if self.details_h.is_none_or(|h| (h - want).abs() > 0.5) {
+            self.details_h = Some(want);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The selected app: its name, its actions and its details.
+    #[allow(clippy::too_many_arguments)]
+    fn selected_ui(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        pc_folder: &Path,
+        ask: &mut AskOut,
+        name: &str,
+    ) {
+        let name = name.to_owned();
         let pkg = self.list.iter().find(|p| p.name == name).cloned();
         ui.horizontal(|ui| {
             ui.strong(&name);
@@ -360,19 +408,15 @@ impl AppsPane {
                 if d.runtime.is_empty() {
                     ui.label(RichText::new("No runtime permissions.").weak());
                 }
+                // (in the details' own scroll area: each switch in reach)
                 let mut flip = None;
-                egui::ScrollArea::vertical()
-                    .id_salt("perms")
-                    .max_height(140.0)
-                    .show(ui, |ui| {
-                        for (perm, granted) in &d.runtime {
-                            let mut g = *granted;
-                            let short = perm.rsplit('.').next().unwrap_or(perm);
-                            if ui.checkbox(&mut g, short).on_hover_text(perm).changed() {
-                                flip = Some((perm.clone(), g));
-                            }
-                        }
-                    });
+                for (perm, granted) in &d.runtime {
+                    let mut g = *granted;
+                    let short = perm.rsplit('.').next().unwrap_or(perm);
+                    if ui.checkbox(&mut g, short).on_hover_text(perm).changed() {
+                        flip = Some((perm.clone(), g));
+                    }
+                }
                 if let Some((permission, grant)) = flip {
                     ops::change(
                         jobs,

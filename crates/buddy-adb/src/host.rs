@@ -152,9 +152,9 @@ impl RebootTarget {
 /// often ...
 pub const PROBE_EVERY: Duration = Duration::from_secs(5);
 /// ... answered within this ...
-pub const PROBE_DEADLINE: Duration = Duration::from_secs(2);
+pub const PROBE_DEADLINE: Duration = Duration::from_secs(5);
 /// ... or after this many misses in a row the server is down.
-pub const PROBE_MISSES: u32 = 2;
+pub const PROBE_MISSES: u32 = 3;
 
 /// Two lists that name the same devices in the same states.
 fn same_list(a: &[DeviceEntry], b: &[DeviceEntry]) -> bool {
@@ -209,7 +209,9 @@ impl Adb {
     ///
     /// A watchdog (chaos BUG-02; the design's ServerSupervisor) asks
     /// `host:version` every [`PROBE_EVERY`] on a connection of its own
-    /// with a [`PROBE_DEADLINE`]: [`PROBE_MISSES`] misses in a row end the
+    /// with a [`PROBE_DEADLINE`]: [`PROBE_MISSES`] misses in a row - with
+    /// nothing else heard from the server meanwhile ([`crate::live`]: a busy
+    /// server is slow, not gone) - end the
     /// list with [`AdbError::NoServer`] ("does not answer") - a hung server
     /// is said instead of its old list shown as live. So does a list the
     /// server, asked directly, contradicts on two probes in a row (the
@@ -259,10 +261,25 @@ impl Adb {
                                 _ => return,
                             }
                             let probe = Ctl::timeout(PROBE_DEADLINE).with_cancel(&cancel);
+                            let asked = std::time::Instant::now();
                             let why = match me.version(&probe) {
                                 Err(AdbError::Cancelled) => return,
-                                Err(_) => {
+                                // (a busy server - a screencap loop, a USB
+                                // transfer - is slow to answer a probe: any
+                                // other answer of it meanwhile, the list's
+                                // included, says it is alive)
+                                Err(e) if crate::live::heard_since(me.server.addr, asked) => {
+                                    log::debug!(
+                                        "adb watchdog: probe missed ({e}), but the server answered other connections meanwhile: alive"
+                                    );
+                                    misses = 0;
+                                    None
+                                }
+                                Err(e) => {
                                     misses += 1;
+                                    log::debug!(
+                                        "adb watchdog: probe missed ({e}), {misses} of {PROBE_MISSES} in a row"
+                                    );
                                     (misses >= PROBE_MISSES)
                                         .then(|| "no answer to its probes".to_owned())
                                 }
@@ -276,11 +293,17 @@ impl Adb {
                                         }
                                         _ => contradicted = 0,
                                     }
+                                    if contradicted > 0 {
+                                        log::debug!(
+                                            "adb watchdog: the server's list differs from the followed one ({contradicted} in a row)"
+                                        );
+                                    }
                                     (contradicted >= 2)
                                         .then(|| "its device list stopped following it".to_owned())
                                 }
                             };
                             if let Some(why) = why {
+                                log::warn!("adb watchdog: the server is down: {why}");
                                 *down.lock().unwrap() = Some(why);
                                 scope.cancel();
                                 return;

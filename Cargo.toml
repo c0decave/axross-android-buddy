@@ -14,7 +14,7 @@ members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", 
 [workspace.package]
 # (one version for the program and its crates: the release workflow checks
 # the tag, this and CHANGELOG.md name the same one)
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -30,15 +30,34 @@ buddy-rt = { path = "crates/buddy-rt" }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = "0.37.0"
-egui = "0.37"
+# (with egui's own symbol fonts - emoji-icon-font, MIT, and Noto Emoji, OFL;
+# part of epaint_default_fonts, already in the lock: the record/stop/pause
+# and folder/file glyphs, which a system without Noto Symbols has no font
+# for - src/fonts.rs; about 0.7 MB of the binary)
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
+# (the log facade, in the lock already through egui; the program's own file
+# logger is src/logfile.rs - no logger crate)
+log = "0.4.35"
 regex-lite = "0.1.9"
+# (in the lock already through the workspace's crates: the log's serial hash)
+ring = "0.17.14"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# (the companion's download from its GitHub release, on an explicit click
+# only - src/companion_get.rs; axross-amp's and files-matrix's reviewed
+# HTTP client, rustls with webpki-roots, no system TLS; off without the
+# default feature "net")
+ureq = { version = "3.5.1", default-features = false, features = ["rustls"], optional = true }
 # (custom themes: a TOML file in the config folder)
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde"] }
 
 [features]
+default = ["net"]
+# The companion's download from GitHub (the program's only network access,
+# on an explicit click). Off (--no-default-features) for a strictly offline
+# build: the companion is then installed from the APK beside the program.
+net = ["dep:ureq"]
 # A release build: refuses to compile while the companion release the live
 # view needs is not pinned (crates/buddy-companion/src/setup.rs).
 release = []
@@ -52,11 +71,6 @@ egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot", "eframe"] }
 # window falls back to, as eframe's default "system_fonts" feature adds
 # them - already in the lock through eframe)
 egui_system_font_provider = "0.37.0"
-# (and egui's own symbol fonts - emoji-icon-font, MIT, and Noto Emoji, OFL;
-# part of epaint_default_fonts already: the record/stop/pause and folder
-# glyphs, which a system without Noto Symbols has no font for; in the tests
-# and examples only, the program is unchanged)
-egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 
 [target.'cfg(unix)'.dependencies]
 # (in the lock already: buddy-fastboot's; O_NONBLOCK for reading the

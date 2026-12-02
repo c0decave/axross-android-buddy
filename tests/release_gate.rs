@@ -255,6 +255,266 @@ fn the_archives_carry_the_licences() {
     file("scripts/glibc_floor.py");
 }
 
+/// The README, SECURITY.md and CHANGELOG.md in every platform's archive
+/// (the Linux and macOS tarballs, the DMG, the Windows zip) go through
+/// scripts/release_docs.py: their links into the repository - the full
+/// README, the screenshots - become GitHub URLs at the release's tag, and
+/// a link to nothing fails the packing.
+#[test]
+fn every_archive_packs_the_documents_with_working_links() {
+    let pack = file("scripts/pack_release.sh");
+    let pack = code(&pack);
+    assert!(
+        pack.iter()
+            .any(|l| l.contains("scripts/release_docs.py\" \"$DIR\"")),
+        "pack_release.sh does not write the documents"
+    );
+    assert!(
+        pack.iter()
+            .any(|l| l.contains("scripts/release_docs.py\" --check \"$DIR\"")),
+        "pack_release.sh does not check their links"
+    );
+    let listed = pack
+        .iter()
+        .find(|l| l.starts_with("for f in"))
+        .expect("pack_release.sh's list of what the archive must hold");
+    let app = file("scripts/build_macos_app.sh");
+    let app = code(&app);
+    assert!(
+        app.iter()
+            .any(|l| l.contains("scripts/release_docs.py\" \"$STAGE\"")),
+        "the DMG gets no documents"
+    );
+    assert!(
+        app.iter()
+            .any(|l| l.contains("scripts/release_docs.py\" --check \"$STAGE\"")),
+        "the DMG's links are not checked"
+    );
+    let win = job(&file(".github/workflows/release.yml"), "windows");
+    let win = code(&win);
+    assert!(
+        win.iter()
+            .any(|l| l.trim() == "python scripts/release_docs.py \"pack/$name\""),
+        "the Windows zip does not write the documents"
+    );
+    assert!(
+        win.iter()
+            .any(|l| l.trim() == "python scripts/release_docs.py --check \"pack/$name\""),
+        "the Windows zip's links are not checked"
+    );
+    // (the README is not copied unchanged anywhere)
+    assert!(
+        !win.iter()
+            .any(|l| l.contains("Copy-Item") && l.contains("README.md")),
+        "the Windows zip copies the README with its repository links"
+    );
+    let win_list = win
+        .iter()
+        .find(|l| l.trim_start().starts_with("foreach ($f in"))
+        .expect("the Windows zip's list of what it must hold");
+    for doc in ["README.md", "SECURITY.md", "CHANGELOG.md"] {
+        assert!(
+            listed.contains(doc),
+            "pack_release.sh does not require {doc}"
+        );
+        assert!(
+            win_list.contains(&format!("\"{doc}\"")),
+            "the Windows zip does not require {doc}"
+        );
+    }
+}
+
+/// Every platform's archive carries the companion APK the program needs:
+/// downloaded by its tag and checked against the pinned SHA-256
+/// (scripts/fetch_companion.py - a mismatch fails the release) before any
+/// packing, then packed beside the program on Linux, macOS (the tarball,
+/// and the .app's Resources and the DMG) and Windows.
+#[test]
+fn every_archive_ships_the_pinned_companion() {
+    let fetch = file("scripts/fetch_companion.py");
+    assert!(
+        fetch.contains("releases/download/v{version}"),
+        "not by its tag"
+    );
+    assert!(!fetch.contains("latest"), "never 'latest'");
+    assert!(fetch.contains("hashlib.sha256") && fetch.contains("refused"));
+    let wf = file(".github/workflows/release.yml");
+    for name in ["linux", "macos", "windows"] {
+        let j = job(&wf, name);
+        let lines = code(&j);
+        let fetched = lines
+            .iter()
+            .position(|l| {
+                l.contains("scripts/fetch_companion.py companion") && l.contains("COMPANION_APK=")
+            })
+            .unwrap_or_else(|| panic!("{name}: the companion is not fetched"));
+        let packed = lines
+            .iter()
+            .position(|l| l.contains("pack_release.sh") || l.contains("Compress-Archive"))
+            .unwrap_or_else(|| panic!("{name}: no packing"));
+        assert!(
+            fetched < packed,
+            "{name}: packed before the companion was fetched"
+        );
+    }
+    let win = job(&wf, "windows");
+    assert!(win.contains("Copy-Item $env:COMPANION_APK"));
+    for script in ["scripts/pack_release.sh", "scripts/build_macos_app.sh"] {
+        let s = file(script);
+        assert!(
+            s.contains("APK=\"${COMPANION_APK:?"),
+            "{script} does not require the companion APK"
+        );
+    }
+    file("packaging/COMPANION.txt");
+}
+
+/// Every link of a packed document: a fragment, a file in `dir`, or a
+/// GitHub URL at `tag` of a file in this repository.
+#[cfg(unix)]
+fn links_work(dir: &std::path::Path, tag: &str) {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let md = regex_lite::Regex::new(r#"\]\(\s*<?([^)\s>]+)"#).unwrap();
+    let html = regex_lite::Regex::new(r#"(?i)\b(?:src|href)\s*=\s*"([^"]+)""#).unwrap();
+    let blob = format!("https://github.com/c0decave/axross-android-buddy/blob/{tag}/");
+    let raw = format!("https://raw.githubusercontent.com/c0decave/axross-android-buddy/{tag}/");
+    let mut checked = 0;
+    for doc in ["README.md", "SECURITY.md", "CHANGELOG.md"] {
+        let text = std::fs::read_to_string(dir.join(doc))
+            .unwrap_or_else(|e| panic!("{doc} is not in {}: {e}", dir.display()));
+        let mut fence = false;
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fence = !fence;
+            }
+            if fence {
+                continue;
+            }
+            let targets = md
+                .captures_iter(line)
+                .chain(html.captures_iter(line))
+                .map(|c| c[1].to_owned());
+            for t in targets {
+                checked += 1;
+                let path = t.split('#').next().unwrap_or_default();
+                if t.starts_with('#') || t.starts_with("mailto:") {
+                    continue;
+                }
+                if let Some(p) = t.strip_prefix(&blob).or_else(|| t.strip_prefix(&raw)) {
+                    let p = p.split('#').next().unwrap_or_default();
+                    assert!(
+                        root.join(p).exists(),
+                        "{doc}: {t} names no file of the repository"
+                    );
+                } else if t.contains("://") {
+                    assert!(
+                        !t.contains("github.com/c0decave/axross-android-buddy/blob/")
+                            && !t.contains(
+                                "raw.githubusercontent.com/c0decave/axross-android-buddy/"
+                            ),
+                        "{doc}: {t} is not at {tag}"
+                    );
+                } else {
+                    assert!(
+                        dir.join(path).is_file(),
+                        "{doc}: {t} is not in the archive ({})",
+                        dir.display()
+                    );
+                }
+            }
+        }
+    }
+    assert!(checked > 10, "only {checked} links found");
+    // the README's pictures and the full README: at the tag
+    let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
+    assert!(readme.contains(&format!("{raw}docs/screenshots/screen.png")));
+    assert!(readme.contains(&format!("{blob}docs/README-full.md")));
+}
+
+/// The real packing (Linux's tarball, the DMG's folder) gives documents
+/// whose every link works.
+#[cfg(unix)]
+#[test]
+fn a_packed_archive_and_the_dmg_have_working_links() {
+    use std::process::Command;
+    let root = env!("CARGO_MANIFEST_DIR");
+    let v = env!("CARGO_PKG_VERSION");
+    let tag = format!("v{v}");
+    let tmp = std::env::temp_dir().join(format!("buddy-pack-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+    let bin = tmp.join("axross-android-buddy");
+    std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+    // (a stand-in for the companion APK: fetch_companion.py checks the real
+    // one against its pin when the release downloads it)
+    let apk_name = format!(
+        "axross-android-companion-{}.apk",
+        buddy_companion::setup::NEEDED_RELEASE
+    );
+    let apk = tmp.join(&apk_name);
+    std::fs::write(&apk, b"PK stand-in").unwrap();
+    let name = format!("axross-android-buddy-{v}-linux-x86_64");
+    let out = tmp.join("dist");
+    let st = Command::new("bash")
+        .arg(format!("{root}/scripts/pack_release.sh"))
+        .arg(&bin)
+        .arg(&name)
+        .arg(&out)
+        .arg(format!("{root}/THIRD_PARTY_LICENSES.md"))
+        .arg("linux")
+        .env("COMPANION_APK", &apk)
+        .status()
+        .expect("bash");
+    assert!(st.success(), "pack_release.sh failed");
+    let x = tmp.join("x");
+    std::fs::create_dir_all(&x).unwrap();
+    let st = Command::new("tar")
+        .arg("-xzf")
+        .arg(out.join(format!("{name}.tar.gz")))
+        .arg("-C")
+        .arg(&x)
+        .status()
+        .expect("tar");
+    assert!(st.success());
+    links_work(&x.join(&name), &tag);
+    for f in [apk_name.as_str(), "COMPANION.txt"] {
+        assert!(x.join(&name).join(f).is_file(), "{f} is not in the tarball");
+    }
+    // the DMG's folder (hdiutil left out)
+    let mac = tmp.join("mac");
+    let st = Command::new("bash")
+        .arg(format!("{root}/scripts/build_macos_app.sh"))
+        .arg(&bin)
+        .arg(v)
+        .arg(&mac)
+        .arg(format!("{root}/THIRD_PARTY_LICENSES-macos.md"))
+        .arg("dmg")
+        .env("STAGE_ONLY", "1")
+        .env("COMPANION_APK", &apk)
+        .status()
+        .expect("bash");
+    assert!(st.success(), "build_macos_app.sh failed");
+    let stage = mac.join("dmg.dmg-folder");
+    for f in [
+        "LICENSE",
+        "THIRD_PARTY_LICENSES.md",
+        "axross-android-buddy.app",
+        "COMPANION.txt",
+        apk_name.as_str(),
+    ] {
+        assert!(stage.join(f).exists(), "{f} is not in the DMG");
+    }
+    // (where the program looks for it on macOS: the .app's Resources)
+    assert!(
+        stage
+            .join("axross-android-buddy.app/Contents/Resources")
+            .join(&apk_name)
+            .is_file()
+    );
+    links_work(&stage, &tag);
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// Review 5, N5-L12: a tag is refused while the CHANGELOG section is
 /// undated ("unreleased") or no signing key is pinned.
 #[test]

@@ -18,6 +18,7 @@ pub mod devices;
 pub mod error;
 pub mod guard;
 pub mod host;
+pub mod live;
 pub mod shell;
 pub mod sync;
 pub mod text;

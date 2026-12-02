@@ -3,10 +3,14 @@
 //! every change is measured against.
 
 pub mod backoff;
+pub mod companion_get;
+pub mod connlog;
 pub mod fb;
+pub mod fonts;
 pub mod hub;
 pub mod jobs;
 pub mod link;
+pub mod logfile;
 pub mod logfilter;
 pub mod messages;
 pub mod messenger;

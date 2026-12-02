@@ -66,6 +66,8 @@ struct State {
     generation: u64,
     /// Requests seen (service names, for the tests' checks).
     log: Vec<String>,
+    /// What `host:version` answers (adb 1.0.41: 0x29).
+    version: u32,
 }
 
 struct Shared {
@@ -96,6 +98,7 @@ impl FakeServer {
                 mode: Mode::Normal,
                 generation: 0,
                 log: Vec::new(),
+                version: 0x29,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -234,6 +237,11 @@ impl FakeServer {
         self.shared.changed.notify_all();
     }
 
+    /// What `host:version` answers from now on (as another adb's server).
+    pub fn set_version(&self, version: u32) {
+        self.shared.state.lock().unwrap().version = version;
+    }
+
     pub fn set_state(&self, transport_id: u64, state: &str) {
         let mut st = self.shared.state.lock().unwrap();
         for s in st.slots.iter_mut() {
@@ -357,8 +365,9 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
     shared.state.lock().unwrap().log.push(req.clone());
     match req.as_str() {
         "host:version" => {
+            let v = format!("{:04x}", shared.state.lock().unwrap().version);
             peer.okay()?;
-            peer.hex_block(b"0029")
+            peer.hex_block(v.as_bytes())
         }
         "host:devices-l" | "host:devices" => {
             let text = devices_text(&shared.state.lock().unwrap().slots);

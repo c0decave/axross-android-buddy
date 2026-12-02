@@ -227,6 +227,159 @@ fn default_window_at_90_percent() {
     check([1200.0, 780.0], 0.9, 0);
 }
 
+/// The Apps tab with an app chosen whose details are long (fourteen
+/// runtime permissions) in a long list: its name, every action (Force stop,
+/// Export APK, Clear data, Uninstall, Disable, Back up), its version and
+/// every permission switch are on the screen or brought there by scrolling
+/// to them - the details were cut off below the list before (a fixed 70
+/// points were left for them).
+fn check_apps(px: [f32; 2], scale: f32) {
+    let size = [px[0] / scale, px[1] / scale];
+    let f = FakeServer::start();
+    let mut phone = Phone::new("Pixel_9");
+    for i in 0..60 {
+        phone.packages.push(buddy_fake::FakePackage {
+            name: format!("org.example.app{i:02}"),
+            path: format!("/data/app/~~x==/org.example.app{i:02}-y==/base.apk"),
+            version_code: 1 + i,
+            uid: 10200 + i as u32,
+            system: false,
+            disabled: false,
+            version_name: "1.0".into(),
+            runtime: Vec::new(),
+        });
+    }
+    let perms: Vec<String> = (0..14)
+        .map(|i| format!("android.permission.TEST_PERMISSION_{i:02}"))
+        .collect();
+    phone
+        .packages
+        .iter_mut()
+        .find(|p| p.name == "org.example.notes")
+        .unwrap()
+        .runtime = perms.iter().map(|p| (p.clone(), false)).collect();
+    f.add_phone("LAY2", phone);
+    let mut h = harness(f.addr, size);
+    let t = Instant::now();
+    while !h.state().as_ref().is_some_and(|a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    }) {
+        h.step();
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "the phone never opened"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    {
+        let app = h.state_mut().as_mut().unwrap();
+        let key = app.selected.clone().unwrap();
+        let s = app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Apps;
+        s.apps.select("org.example.notes");
+    }
+    let t = Instant::now();
+    while !h.state().as_ref().is_some_and(|a| {
+        let s = &a.sessions[a.selected.as_ref().unwrap()];
+        s.apps.list.len() > 60
+            && s.apps
+                .details
+                .as_ref()
+                .is_some_and(|(_, r)| r.as_ref().is_ok_and(|d| d.runtime.len() == 14))
+    }) {
+        h.step();
+        assert!(t.elapsed() < Duration::from_secs(20), "no details");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    steps(&mut h, 6);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+    let mut bad: Vec<String> = unreachable(&mut h, screen);
+    let mut want: Vec<String> = [
+        "org.example.notes",
+        "Force stop",
+        "Export APK",
+        "Clear data…",
+        "Uninstall…",
+        "Disable",
+        "Back up",
+        "Version 4.2 (42)",
+    ]
+    .map(String::from)
+    .to_vec();
+    want.extend(
+        perms
+            .iter()
+            .map(|p| p.rsplit('.').next().unwrap().to_owned()),
+    );
+    for label in &want {
+        let found = h
+            .root()
+            .children_recursive()
+            .filter(|n| {
+                // (a button's text is its label, a text's its value)
+                let a = n.accesskit_node();
+                a.label().as_deref() == Some(label.as_str())
+                    || (a.role() == egui::accesskit::Role::Label
+                        && a.value().as_deref() == Some(label.as_str()))
+            })
+            .map(|n| format!("{:?}", n.accesskit_node().id()))
+            .last();
+        let Some(id) = found else {
+            bad.push(format!("{label}: not shown at all"));
+            continue;
+        };
+        let node = |h: &Harness<'_, State>| {
+            h.root()
+                .children_recursive()
+                .find(|n| format!("{:?}", n.accesskit_node().id()) == id)
+                .map(|n| n.rect())
+        };
+        if let Some(n) = h
+            .root()
+            .children_recursive()
+            .find(|n| format!("{:?}", n.accesskit_node().id()) == id)
+        {
+            n.scroll_to_me();
+        }
+        steps(&mut h, 3);
+        match node(&h) {
+            Some(r) if in_reach(r, screen) => {}
+            r => bad.push(format!("{label}: out of reach at {r:?}")),
+        }
+    }
+    drop(h);
+    f.close_streams(None);
+    assert!(
+        bad.is_empty(),
+        "{px:?} px at {:.0} %: the chosen app's part out of reach:\n{}",
+        scale * 100.0,
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn apps_details_in_reach_at_1400x900_at_90_percent() {
+    check_apps([1400.0, 900.0], 0.9);
+}
+
+#[test]
+fn apps_details_in_reach_at_1400x900_at_150_percent() {
+    check_apps([1400.0, 900.0], 1.5);
+}
+
+#[test]
+fn apps_details_in_reach_in_the_smallest_window_at_90_percent() {
+    check_apps([720.0, 480.0], 0.9);
+}
+
+#[test]
+fn apps_details_in_reach_in_the_smallest_window_at_150_percent() {
+    check_apps([720.0, 480.0], 1.5);
+}
+
 /// Ctrl+plus, Ctrl+minus and Ctrl+0 change the scale (and it is saved as
 /// the settings' value, not egui's own zoom); Reset appearance puts all back.
 #[test]

@@ -83,6 +83,10 @@ pub struct Faults {
     pub refuse: bool,
     /// New connections are accepted and never answered (a hung server).
     pub blackhole: bool,
+    /// The server's answers on links whose request contains `.0` come `.1`
+    /// late (a server slow to answer one kind of request - its probes -
+    /// while the rest flows).
+    pub slow: Option<(Vec<u8>, Duration)>,
 }
 
 const OPEN: u8 = 0;
@@ -449,6 +453,12 @@ fn reader(l: &Link, i: &Inner, d: Dir, mut src: TcpStream, tx: Sender<(Instant, 
                 }
                 let f = i.faults.lock().unwrap().clone();
                 let mut delay = f.latency;
+                if d == Dir::Down
+                    && let Some((needle, late)) = &f.slow
+                    && l.head_contains(needle)
+                {
+                    delay += *late;
+                }
                 if !f.jitter.is_zero() {
                     delay += Duration::from_micros(rand(i) % (f.jitter.as_micros() as u64 + 1));
                 }

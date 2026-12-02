@@ -102,7 +102,9 @@ jobs:
         run: python3 scripts/glibc_floor.py target/release/axross-android-buddy 2.34
       - name: The third-party licences as checked in are Cargo.lock's
         run: python3 scripts/third_party_licenses.py --target x86_64-unknown-linux-gnu --check THIRD_PARTY_LICENSES.md
-      - name: Packed (the program, LICENSE, the third-party licences, the desktop entry)
+      - name: The companion APK the release ships (its GitHub release by tag, checked against the pinned SHA-256 - a mismatch fails the release)
+        run: echo "COMPANION_APK=$(python3 scripts/fetch_companion.py companion)" >> "$GITHUB_ENV"
+      - name: Packed (the program, the companion APK, LICENSE, the third-party licences, the desktop entry)
         run: scripts/pack_release.sh target/release/axross-android-buddy "axross-android-buddy-$VERSION-linux-x86_64" dist THIRD_PARTY_LICENSES.md linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -140,7 +142,9 @@ jobs:
           lipo -info pack/axross-android-buddy
           lipo -info pack/axross-android-buddy | grep -q arm64
           lipo -info pack/axross-android-buddy | grep -q x86_64
-      - name: Packed (the binary, LICENSE, the third-party licences)
+      - name: The companion APK the release ships (its GitHub release by tag, checked against the pinned SHA-256 - a mismatch fails the release)
+        run: echo "COMPANION_APK=$(python3 scripts/fetch_companion.py companion)" >> "$GITHUB_ENV"
+      - name: Packed (the binary, the companion APK, LICENSE, the third-party licences)
         run: scripts/pack_release.sh pack/axross-android-buddy "axross-android-buddy-$VERSION-macos-universal" dist THIRD_PARTY_LICENSES-macos.md
       - name: axross-android-buddy.app in a DMG
         run: scripts/build_macos_app.sh pack/axross-android-buddy "$VERSION" dist THIRD_PARTY_LICENSES-macos.md "axross-android-buddy-$VERSION-macos-universal"
@@ -186,16 +190,28 @@ jobs:
           if ($deps -match '(?i)VCRUNTIME140') { Write-Error "linked against VCRUNTIME140.dll"; exit 1 }
       - name: The third-party licences as checked in are Cargo.lock's
         run: python scripts/third_party_licenses.py --target x86_64-pc-windows-msvc --check THIRD_PARTY_LICENSES-windows.md
-      - name: Zipped (the program, LICENSE, the third-party licences, the README)
+      - name: The companion APK the release ships (its GitHub release by tag, checked against the pinned SHA-256 - a mismatch fails the release)
+        shell: bash
+        run: echo "COMPANION_APK=$(python scripts/fetch_companion.py companion)" >> "$GITHUB_ENV"
+      # (the README, SECURITY.md and CHANGELOG.md with their links into the
+      # repository as GitHub URLs at the tag: scripts/release_docs.py, as
+      # for Linux and macOS)
+      - name: Zipped (the program, LICENSE, the third-party licences, the README, SECURITY.md, CHANGELOG.md)
         shell: pwsh
         run: |
           $name = "axross-android-buddy-$env:VERSION-windows-x64"
           New-Item -ItemType Directory -Force -Path dist, "pack/$name" | Out-Null
-          Copy-Item target/release/axross-android-buddy.exe, LICENSE, README.md, SECURITY.md, CHANGELOG.md "pack/$name/"
+          Copy-Item target/release/axross-android-buddy.exe, LICENSE, packaging/COMPANION.txt "pack/$name/"
+          Copy-Item $env:COMPANION_APK "pack/$name/"
+          $apk = Split-Path $env:COMPANION_APK -Leaf
           Copy-Item THIRD_PARTY_LICENSES-windows.md "pack/$name/THIRD_PARTY_LICENSES.md"
+          python scripts/release_docs.py "pack/$name"
+          if ($LASTEXITCODE -ne 0) { Write-Error "release_docs.py failed"; exit 1 }
+          python scripts/release_docs.py --check "pack/$name"
+          if ($LASTEXITCODE -ne 0) { Write-Error "a link of the packed documents points at nothing"; exit 1 }
           Compress-Archive -Path "pack/$name" -DestinationPath "dist/$name.zip"
           $files = (Get-ChildItem "pack/$name").Name
-          foreach ($f in "axross-android-buddy.exe", "LICENSE", "THIRD_PARTY_LICENSES.md") {
+          foreach ($f in "axross-android-buddy.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "SECURITY.md", "CHANGELOG.md", "COMPANION.txt", $apk) {
             if ($files -notcontains $f) { Write-Error "$f missing from the zip"; exit 1 }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 
 [dependencies]
+# (the log facade, in the lock already through egui: the watchdog's probes
+# and misses at debug level - the program's log file, src/logfile.rs)
+log = "0.4.35"
 
 [dev-dependencies]
 buddy-fake = { path = "../buddy-fake" }

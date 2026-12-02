@@ -34,14 +34,14 @@ building, the architecture: [the full README](docs/README-full.md).**
 
 ### 1. Download
 
-From the [0.1.0 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.0),
+From the [0.1.1 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.1),
 the file for your system and `SHA256SUMS` with `SHA256SUMS.sig`:
 
 | System | File |
 |---|---|
-| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.1.0-linux-x86_64.tar.gz` |
-| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.1.0-macos-universal.dmg` (or the `.tar.gz`) |
-| Windows 10/11 x64 | `axross-android-buddy-0.1.0-windows-x64.zip` |
+| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.1.1-linux-x86_64.tar.gz` |
+| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.1.1-macos-universal.dmg` (or the `.tar.gz`) |
+| Windows 10/11 x64 | `axross-android-buddy-0.1.1-windows-x64.zip` |
 
 You also need Android's [platform-tools](https://developer.android.com/tools/releases/platform-tools)
 (`adb`) on this computer.
@@ -59,7 +59,7 @@ sha256sum -c --ignore-missing SHA256SUMS                      # macOS: shasum -a
 ```
 
 On Windows: `python axross-android-buddy\scripts\sign_release.py verify SHA256SUMS`,
-then compare `(Get-FileHash axross-android-buddy-0.1.0-windows-x64.zip).Hash`
+then compare `(Get-FileHash axross-android-buddy-0.1.1-windows-x64.zip).Hash`
 with its line in `SHA256SUMS`. The script must say *signed by the pinned
 key*; anything else, don't run the file.
 
@@ -88,7 +88,13 @@ work from here on.
 
 The live screen, taps and typing, the clipboard and SMS go through the
 [axross companion 0.2.0](https://github.com/c0decave/axross-android-companion/releases/tag/v0.2.0).
-The program trusts only the released APK (its SHA-256 is pinned):
+Its APK is in the release archive beside the program: when a phone has no
+companion (or an older one), the **Screen** and **Messages** tabs offer
+**Install from this download**. The program trusts only the released APK
+(its SHA-256 is pinned) and checks it before it installs it. Without the
+bundled APK it offers **Download from GitHub and install** - on that click
+only, from the companion's release by its tag (the program's only network
+access; see [SECURITY](SECURITY.md#network-access)). By hand:
 
 ```sh
 sha256sum -c companion-SHA256SUMS      # the release's SHA256SUMS, saved under that name:
@@ -119,8 +125,11 @@ through `adb shell input`.
 
 - [The full README](docs/README-full.md): every feature and its limits,
   themes and custom themes, requirements, building, the workspace.
+- [Troubleshooting](docs/README-full.md#troubleshooting): a phone that
+  keeps disconnecting (try another USB cable or port first), the
+  connection log, and how to send a log.
 - [SECURITY](SECURITY.md): what goes where - messenger apps, the
-  clipboard, notifications, protected screens.
+  clipboard, notifications, protected screens, the log, network access.
 - [SPEC](docs/SPEC.md): the architecture, the ADB layer, the companion
   protocol, freeze safety. [CHANGELOG](CHANGELOG.md).
 - Licence: Apache-2.0 ([LICENSE](LICENSE)); third-party licences per

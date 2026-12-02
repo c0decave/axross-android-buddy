@@ -347,7 +347,7 @@ fn a_dead_or_hung_server_is_said_in_time() {
 /// shown ready, and every action times out one by one.
 #[test]
 fn a_hung_server_ends_the_device_list_in_bounded_time() {
-    chaos(Duration::from_secs(30), || {
+    chaos(Duration::from_secs(50), || {
         let f = FakeServer::start();
         f.add_phone("HUNG1", Phone::new("Pixel"));
         let px = ChaosProxy::start(f.addr);
@@ -371,7 +371,14 @@ fn a_hung_server_ends_the_device_list_in_bounded_time() {
         });
         px.cut_all(Cut::HalfOpen);
         let t0 = std::time::Instant::now();
-        let ended = eventually(Duration::from_secs(15), || h.is_finished());
+        // (the watchdog's bound: the next probe, then its misses - a second
+        // apart - each waiting out its deadline; and some room)
+        use buddy_adb::host::{PROBE_DEADLINE, PROBE_EVERY, PROBE_MISSES};
+        let bound = PROBE_EVERY
+            + PROBE_DEADLINE * PROBE_MISSES
+            + Duration::from_secs(PROBE_MISSES as u64 - 1)
+            + Duration::from_secs(3);
+        let ended = eventually(bound + Duration::from_secs(5), || h.is_finished());
         cancel.cancel();
         let r = h.join().unwrap();
         drop(px);
@@ -379,7 +386,7 @@ fn a_hung_server_ends_the_device_list_in_bounded_time() {
         assert!(ended, "the device list never noticed the hung server");
         // said as the server not answering, within the watchdog's bound
         assert!(matches!(r, Err(AdbError::NoServer(_))), "{r:?}");
-        assert!(t0.elapsed() < Duration::from_secs(13), "{:?}", t0.elapsed());
+        assert!(t0.elapsed() < bound, "{:?} (bound {bound:?})", t0.elapsed());
     });
 }
 

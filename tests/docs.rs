@@ -132,3 +132,47 @@ fn the_short_readme_links_the_full_one_and_its_pictures() {
     assert!(full.contains("](../README.md)"));
     assert!(full.contains("cargo run --example screenshots"));
 }
+
+/// A phone that keeps disconnecting: the full README's Troubleshooting,
+/// linked from the short one - the cable or port first, the causes, the
+/// commands to check, how to send a log; and the network access and the
+/// log in SECURITY.md.
+#[test]
+fn troubleshooting_the_log_and_the_network_are_documented() {
+    let short = file("README.md");
+    assert!(short.contains("](docs/README-full.md#troubleshooting)"));
+    let full = file(FULL);
+    let t = full
+        .split("## Troubleshooting")
+        .nth(1)
+        .and_then(|r| r.split("\n## ").next())
+        .expect("a Troubleshooting section");
+    let first = t
+        .find("another USB cable or port")
+        .expect("the cable or port");
+    for later in [
+        "Two adb versions",
+        "MTP/gvfs",
+        "KDE Connect",
+        "ModemManager",
+        "autosuspend",
+    ] {
+        let at = t.find(later).unwrap_or_else(|| panic!("{later}"));
+        assert!(first < at, "the cable or port comes after {later}");
+    }
+    for cmd in [
+        "adb track-devices -l",
+        "which -a adb",
+        "adb version",
+        "/tmp/adb.$UID.log",
+        "journalctl -f",
+        "How to send a log",
+        "Connection log",
+    ] {
+        assert!(t.contains(cmd), "{cmd}");
+    }
+    assert!(t.contains("kernel log") && t.contains("silent"));
+    let security = file("SECURITY.md");
+    assert!(security.contains("## Network access") && security.contains("## The log"));
+    assert!(security.contains("explicit click"));
+}

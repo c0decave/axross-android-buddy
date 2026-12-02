@@ -1,0 +1,103 @@
+{
+ "name": "rustls-webpki",
+ "versions": {
+  "0.103.17": {
+   "accepted_findings": [
+    "rs-include-bytes|src/alg_tests.rs|09e91f849bbdd8bf",
+    "rs-include-bytes|src/alg_tests.rs|16de28ee14b5a6b4",
+    "rs-include-bytes|src/alg_tests.rs|1d1b94f2e9d589c4",
+    "rs-include-bytes|src/alg_tests.rs|4c922a7e7f30be12",
+    "rs-include-bytes|src/alg_tests.rs|5dc2c37caf0dcabb",
+    "rs-include-bytes|src/alg_tests.rs|803974a199f63603",
+    "rs-include-bytes|src/alg_tests.rs|8e4663e1e8bf56cf",
+    "rs-include-bytes|src/alg_tests.rs|95e0997c0b23b216",
+    "rs-include-bytes|src/alg_tests.rs|c4d937bf39f13795",
+    "rs-include-bytes|src/alg_tests.rs|ff00e1c1514a6c37",
+    "rs-include-bytes|src/aws_lc_rs_algs.rs|095e0283877a0108",
+    "rs-include-bytes|src/cert.rs|011186b312a4237f",
+    "rs-include-bytes|src/cert.rs|1d64dc887593f0ce",
+    "rs-include-bytes|src/cert.rs|2d395c05bc0b9318",
+    "rs-include-bytes|src/cert.rs|5c87a7e01a0c73b3",
+    "rs-include-bytes|src/cert.rs|5e4c5dc9b4a0245a",
+    "rs-include-bytes|src/cert.rs|6f11c774f825adde",
+    "rs-include-bytes|src/cert.rs|740c6272fef741f5",
+    "rs-include-bytes|src/cert.rs|78899efbc395b3d8",
+    "rs-include-bytes|src/cert.rs|b6eacef85afb3325",
+    "rs-include-bytes|src/cert.rs|c39bc6b90f9ffdbe",
+    "rs-include-bytes|src/cert.rs|f6329b3c8a6853de",
+    "rs-include-bytes|src/cert.rs|fe71d1d773501b19",
+    "rs-include-bytes|src/crl/mod.rs|a84b94f6effa6186",
+    "rs-include-bytes|src/crl/types.rs|1677991aa5409b45",
+    "rs-include-bytes|src/crl/types.rs|17bb37ec38f66711",
+    "rs-include-bytes|src/crl/types.rs|23cab6bfe955c7e5",
+    "rs-include-bytes|src/crl/types.rs|2da4c836571d8e7d",
+    "rs-include-bytes|src/crl/types.rs|41b1e0fbbc9970a5",
+    "rs-include-bytes|src/crl/types.rs|4a3369ebc59868b3",
+    "rs-include-bytes|src/crl/types.rs|638614f1dfa54bd9",
+    "rs-include-bytes|src/crl/types.rs|65c3987c5e3dfdc2",
+    "rs-include-bytes|src/crl/types.rs|6ee730ab492d8f3b",
+    "rs-include-bytes|src/crl/types.rs|6f5dde2542e8514f",
+    "rs-include-bytes|src/crl/types.rs|80f42f9900cc0245",
+    "rs-include-bytes|src/crl/types.rs|8af0c41b36a10f18",
+    "rs-include-bytes|src/crl/types.rs|96b4aa895b883674",
+    "rs-include-bytes|src/crl/types.rs|a84b94f6effa6186",
+    "rs-include-bytes|src/crl/types.rs|accc6b625133b500",
+    "rs-include-bytes|src/crl/types.rs|bda867a1be6523e0",
+    "rs-include-bytes|src/crl/types.rs|d406ca301c52febe",
+    "rs-include-bytes|src/crl/types.rs|f02029c753ea05a5",
+    "rs-include-bytes|src/crl/types.rs|fb9954ab8c002df9",
+    "rs-include-bytes|src/end_entity.rs|2823723d10ee3eae",
+    "rs-include-bytes|src/ring_algs.rs|095e0283877a0108",
+    "rs-include-bytes|src/rpk_entity.rs|1fe959750c099c91",
+    "rs-include-bytes|src/rpk_entity.rs|2d395c05bc0b9318",
+    "rs-include-bytes|src/verify_cert.rs|39c2068cf74b5023",
+    "rs-include-bytes|src/verify_cert.rs|45f98615cc2df85a",
+    "rs-include-bytes|src/verify_cert.rs|67431de49a249948",
+    "rs-include-bytes|src/verify_cert.rs|74f6eb3945a2f9da",
+    "rs-include-bytes|src/verify_cert.rs|d4496de695912972",
+    "rs-include-bytes|src/verify_cert.rs|e5eac4a55afd172d",
+    "rs-include-bytes|src/verify_cert.rs|e8da640128ff49a1",
+    "rs-include-bytes|src/verify_cert.rs|f80d8e0d535e77fe"
+   ],
+   "archive": {
+    "build_scripts": {},
+    "files": 37,
+    "links": "",
+    "manifest": "f011cdf0da6d7af93623cc509d529fd5743eaa97317524026f8ddfd768a34424",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5",
+    "vcs": {
+     "git": {
+      "sha1": "7d4f8d83cc13d3f4169ef774aebb6319a376e000"
+     },
+     "path_in_vcs": ""
+    }
+   },
+   "crates_io": {
+    "checksum": "e3a0760a887c14823fca5a1c970b01d47c328c696c0c64829d1df50e8f853fd5",
+    "crate_size": 93433,
+    "created_at": "2026-11-12T17:39:47.642757Z",
+    "description": "Web PKI X.509 Certificate Verification.",
+    "license": "ISC",
+    "published_by": "cpu",
+    "repository": "https://github.com/rustls/webpki",
+    "rust_version": "1.71"
+   },
+   "name": "rustls-webpki",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-11-17",
+    "note": "Nothing flagged: no build-time code. No binary; checksum = crates.io's; published by cpu on 2026-11-12."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "0.103.17"
+  }
+ }
+}

@@ -53,6 +53,9 @@ pub struct ScreenPane {
     /// Where the picture was drawn (for the tests' clicks).
     pub view_rect: Option<Rect>,
     clip_text: String,
+    /// The companion is missing or older than needed (why): the tab
+    /// offers to install it (ui::companion).
+    pub companion: Option<String>,
     pub recording: Option<String>,
     pub phone_recording: bool,
     pub notice: Option<(String, bool)>,
@@ -106,6 +109,7 @@ impl Default for ScreenPane {
             scroll_acc: 0.0,
             view_rect: None,
             clip_text: String::new(),
+            companion: None,
             recording: None,
             phone_recording: false,
             notice: None,
@@ -189,6 +193,7 @@ impl ScreenPane {
             LinkEvent::Foreground(p) => self.foreground = p,
             LinkEvent::Secure(n) => self.secure = n,
             LinkEvent::PhoneClipboard(t) => self.copy_out = Some(t),
+            LinkEvent::Companion(c) => self.companion = c,
             LinkEvent::Notes(n) => {
                 if self
                     .reply_to
@@ -296,7 +301,7 @@ impl ScreenPane {
             ui.separator();
             for (label, action) in [
                 ("◀ Back", "back"),
-                ("⌂ Home", "home"),
+                ("🏠 Home", "home"),
                 ("▣ Apps", "recents"),
                 ("☰ Notifications", "notifications"),
             ] {

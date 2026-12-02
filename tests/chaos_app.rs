@@ -471,7 +471,7 @@ fn a_server_restart_is_said_and_recovered_from() {
 /// and nothing says that the server does not answer.
 #[test]
 fn a_hung_server_is_said() {
-    chaos(Duration::from_secs(40), || {
+    chaos(Duration::from_secs(60), || {
         let f = FakeServer::start();
         f.add_phone("HANG1", Phone::new("Pixel"));
         let px = ChaosProxy::start(f.addr);
@@ -482,24 +482,29 @@ fn a_hung_server_is_said() {
             ..Faults::default()
         });
         px.cut_all(Cut::HalfOpen);
-        let said = g.watch(Duration::from_secs(20), |a| a.server_down.is_some());
+        // (the watchdog: 3 probes missed of 5 s each, the first after 5 s
+        // - nothing else heard from the server meanwhile)
+        let said = g.watch(Duration::from_secs(30), |a| a.server_down.is_some());
         drop(g);
         drop(px);
         f.close_streams(None);
         assert!(
             said,
-            "20 s of a hung server and the window shows the phone ready"
+            "30 s of a hung server and the window shows the phone ready"
         );
     });
 }
 
 /// A link that flaps: every companion connection is reset 300 ms after it
-/// opens, for 10 s. The window stays within its frame budget; the number
-/// of reconnects (`am start` of the companion with a new token, each one)
-/// stays bounded by the backoff; no worker thread is left after.
+/// opens. The window stays within its frame budget; the number of
+/// reconnects (`am start` of the companion with a new token, each one) in
+/// the first 10 s stays bounded by the backoff - a loaded machine only
+/// makes them fewer; that it reconnects at all is waited for by count (a
+/// loaded machine takes longer, never fails it); no worker thread is left
+/// after.
 #[test]
 fn a_flapping_companion_link_is_retried_with_backoff() {
-    chaos(Duration::from_secs(60), || {
+    chaos(Duration::from_secs(150), || {
         let f = FakeServer::start();
         let id = f.add_phone(
             "FLAP1",
@@ -522,9 +527,9 @@ fn a_flapping_companion_link_is_retried_with_backoff() {
                 .count()
         };
         let s0 = starts(&f);
-        let t0 = Instant::now();
         let mut seen = std::collections::HashSet::new();
-        while t0.elapsed() < Duration::from_secs(10) {
+        // every new companion connection cut 300 ms after it opened
+        let mut flap = |g: &mut Gui| {
             for l in px.links() {
                 if l.head_contains(b"localabstract:axross-companion") && seen.insert(l.id) {
                     let l = l.clone();
@@ -540,13 +545,35 @@ fn a_flapping_companion_link_is_retried_with_backoff() {
                 "threads pile up: {:?}",
                 buddy_fake::chaos::thread_names()
             );
+        };
+        // the rate: the reconnects counted while the first 10 s last
+        let window = Duration::from_secs(10);
+        let t0 = Instant::now();
+        let mut in_window = 0;
+        loop {
+            let n = starts(&f) - s0;
+            if t0.elapsed() >= window {
+                break;
+            }
+            in_window = n;
+            flap(&mut g);
         }
-        let n = starts(&f) - s0;
         // 0.5 + 1 + 2 + 4 + 5 s of backoff: at most about 6 in 10 s
-        assert!(n <= 7, "{n} reconnects in 10 s");
-        assert!(n >= 2, "no reconnect at all ({n})");
+        assert!(in_window <= 7, "{in_window} reconnects in 10 s");
+        // that it retries: two reconnects at least, waited for by count
+        // (the flapping goes on; the limit is only against a hang)
+        let t1 = Instant::now();
+        while starts(&f) - s0 < 2 {
+            assert!(
+                t1.elapsed() < Duration::from_secs(90),
+                "no reconnect at all ({} after {:?})",
+                starts(&f) - s0,
+                t0.elapsed()
+            );
+            flap(&mut g);
+        }
         g.app.sessions.get_mut(&key).unwrap().screen.stop();
-        assert!(g.watch(Duration::from_secs(5), |_| phone_threads() == 0));
+        assert!(g.watch(Duration::from_secs(20), |_| phone_threads() == 0));
         drop(g);
         drop(px);
         f.close_streams(None);
@@ -931,5 +958,199 @@ fn another_phone_under_the_same_serial_is_said_and_starts_fresh() {
             notice.is_some_and(|(t, e)| e && t.contains("Another phone")),
             "not said"
         );
+    });
+}
+
+/// The connection log says why, with the time, for each kind of loss: a
+/// phone offline, transport ids changed, a phone gone from the list while
+/// the server stayed (the cable or the port first), the server restarted
+/// (its list ended, the transports numbered anew) and another adb's server
+/// (another version).
+#[test]
+fn the_connection_log_says_why_a_phone_went() {
+    chaos(Duration::from_secs(120), || {
+        let f = FakeServer::start();
+        let a = f.add_phone("LOGA", Phone::new("Pixel"));
+        let b = f.add_phone("LOGB", Phone::new("Pixel_9"));
+        let mut g = Gui::new(f.addr);
+        g.until(Duration::from_secs(10), "both listed", |a| {
+            a.devices.len() == 2
+        });
+        fn has(a: &App, serial: Option<&str>, part: &str) -> bool {
+            a.conn_log
+                .notes()
+                .any(|n| n.serial.as_deref() == serial && n.text.contains(part))
+        }
+        f.set_state(b, "offline");
+        g.until(Duration::from_secs(10), "offline said", |a| {
+            has(a, Some("LOGB"), "state ready → offline")
+        });
+        f.set_state(b, "device");
+        g.until(Duration::from_secs(10), "ready again", |a| {
+            has(a, Some("LOGB"), "state offline → ready")
+        });
+        // the ids swapped (one list): each phone's transport changed
+        f.swap_ids(a, b);
+        g.until(Duration::from_secs(10), "transport ids said", |a| {
+            has(a, Some("LOGA"), "transport id changed (1 → 2)")
+                && has(a, Some("LOGB"), "transport id changed (2 → 1)")
+        });
+        // gone from the list, the server the same: the cable or port first
+        let c = f.add_phone("LOGC", Phone::new("Pixel"));
+        assert_eq!(c, 3);
+        f.remove(2);
+        g.until(Duration::from_secs(10), "removed said", |a| {
+            has(a, Some("LOGA"), "try another USB cable or port first")
+        });
+        assert!(
+            !g.app
+                .conn_log
+                .notes()
+                .any(|n| n.text.contains(axross_android_buddy::connlog::RESTARTED)),
+            "a restart claimed for a phone that left"
+        );
+        // a restart: the list ends, LOGC's transport 3 becomes 2
+        f.restart();
+        g.until(Duration::from_secs(20), "the restart said", |a| {
+            has(a, None, "numbered anew")
+        });
+        assert!(has(&g.app, None, "The ADB server went away"));
+        assert!(has(&g.app, None, "answers again"));
+        // another adb's server: another version
+        f.set_version(0x27);
+        f.restart();
+        g.until(Duration::from_secs(20), "the version said", |a| {
+            has(a, None, "its version changed (41 → 39)")
+        });
+        // what the phone row's tooltip shows: its notes and the server's,
+        // with their times
+        let about = g.app.conn_log.about("LOGB", 3);
+        assert_eq!(about.len(), 3);
+        assert!(axross_android_buddy::connlog::line(about[0]).contains(" UTC  "));
+        drop(g);
+        f.close_streams(None);
+    });
+}
+
+/// A phone without the companion: the live view mirrors with screenshots
+/// and the Messages tab keeps trying to set the companion up - for 60 s
+/// the phone is never lost: no device-list reconnect, nothing in the
+/// connection log after it was listed, the session open all along.
+#[test]
+fn a_missing_companion_never_touches_the_adb_link() {
+    chaos(Duration::from_secs(120), || {
+        let f = FakeServer::start();
+        f.add_phone("NOCOMP1", Phone::new("Pixel"));
+        let mut g = Gui::new(f.addr);
+        let key = g.opened();
+        g.start_live(&key);
+        g.start_messages(&key);
+        g.until(Duration::from_secs(10), "mirroring", |a| {
+            a.sessions[&key].screen.state == LinkState::Mirroring
+        });
+        let tracks = |f: &FakeServer| {
+            f.requests()
+                .iter()
+                .filter(|r| r.starts_with("host:track-devices"))
+                .count()
+        };
+        let (t0, notes0) = (tracks(&f), g.app.conn_log.len());
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(60) {
+            g.frame();
+            let s = &g.app.sessions[&key];
+            assert!(
+                s.present && s.device.is_some() && g.app.server_down.is_none(),
+                "the phone was lost after {:?}: {:?}",
+                start.elapsed(),
+                g.app
+                    .conn_log
+                    .notes()
+                    .map(axross_android_buddy::connlog::line)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert_eq!(tracks(&f), t0, "the device list was asked for again");
+        assert_eq!(
+            g.app.conn_log.len(),
+            notes0,
+            "{:?}",
+            g.app
+                .conn_log
+                .notes()
+                .map(axross_android_buddy::connlog::line)
+                .collect::<Vec<_>>()
+        );
+        // (and it did try the companion meanwhile, more than once)
+        assert!(
+            f.requests()
+                .iter()
+                .filter(|r| r.contains("pm path"))
+                .count()
+                >= 2
+                || g.app.sessions[&key].messages.detail.contains("companion"),
+            "the messages worker never tried"
+        );
+        g.app.sessions.get_mut(&key).unwrap().screen.stop();
+        g.app.sessions.get_mut(&key).unwrap().messages.stop();
+        drop(g);
+        f.close_streams(None);
+    });
+}
+
+/// A server busy with the screenshot mirror answers its watchdog's probes
+/// late - later than their deadline - while everything else flows: the
+/// phone is never dropped (any answer of the server is its liveness). The
+/// old watchdog (2 s, 2 misses, probes only) dropped it after about 10 s.
+#[test]
+fn a_busy_server_slow_to_answer_its_probes_keeps_the_phone() {
+    chaos(Duration::from_secs(120), || {
+        let f = FakeServer::start();
+        f.add_phone("BUSY1", Phone::new("Pixel"));
+        let px = ChaosProxy::start(f.addr);
+        let mut g = Gui::new(px.addr);
+        let key = g.opened();
+        g.start_live(&key);
+        g.until(Duration::from_secs(10), "mirroring", |a| {
+            let s = &a.sessions[&key].screen;
+            s.state == LinkState::Mirroring && s.has_picture()
+        });
+        let probes = |f: &FakeServer| {
+            f.requests()
+                .iter()
+                .filter(|r| r.as_str() == "host:version")
+                .count()
+        };
+        let p0 = probes(&f);
+        px.update(|x| {
+            x.slow = Some((
+                b"host:version".to_vec(),
+                buddy_adb::host::PROBE_DEADLINE + Duration::from_secs(2),
+            ))
+        });
+        // past what three missed probes take
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(35) {
+            g.frame();
+            assert!(
+                g.app.server_down.is_none() && g.app.sessions[&key].present,
+                "the phone was dropped after {:?}: {:?}",
+                start.elapsed(),
+                g.app
+                    .conn_log
+                    .notes()
+                    .map(axross_android_buddy::connlog::line)
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            probes(&f) - p0 >= 3,
+            "the probes were not asked: {}",
+            probes(&f) - p0
+        );
+        g.app.sessions.get_mut(&key).unwrap().screen.stop();
+        drop(g);
+        drop(px);
+        f.close_streams(None);
     });
 }

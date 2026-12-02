@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
 # Pack a release archive: the program with its licence, the third-party
-# licences, the README and SECURITY.md and (Linux) its desktop entry, in a
-# folder of its own. (Taken from axross-amp's scripts/pack_release.sh.)
+# licences, the README, SECURITY.md and CHANGELOG.md and (Linux) its desktop
+# entry, in a folder of its own. (Taken from axross-amp's
+# scripts/pack_release.sh.) The documents' links into the repository
+# (docs/README-full.md, the screenshots) become GitHub URLs at the release's
+# tag (scripts/release_docs.py): every link of the packed README works.
 #
-# Usage: scripts/pack_release.sh BINARY NAME OUTDIR THIRD_PARTY [linux]
+# The companion APK the release ships (COMPANION_APK, checked against its
+# pin by scripts/fetch_companion.py when it was downloaded) goes beside the
+# program, with packaging/COMPANION.txt.
+#
+# Usage: COMPANION_APK=FILE scripts/pack_release.sh BINARY NAME OUTDIR THIRD_PARTY [linux]
 #   BINARY       the built program
 #   NAME         the archive's name without .tar.gz (and its folder's)
 #   OUTDIR       where NAME.tar.gz goes
@@ -17,6 +24,12 @@ OUTDIR="${3:?outdir}"
 THIRD="${4:?third-party licences}"
 KIND="${5:-}"
 HERE="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+APK="${COMPANION_APK:?COMPANION_APK: the companion APK the release ships (scripts/fetch_companion.py)}"
+APK_NAME="$(basename -- "$APK")"
+case "$APK_NAME" in
+    axross-android-companion-*.apk) ;;
+    *) echo "::error::$APK_NAME is not a companion APK's name" >&2; exit 1 ;;
+esac
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf -- "$STAGE"' EXIT
@@ -25,16 +38,19 @@ mkdir -p -- "$DIR" "$OUTDIR"
 install -m 0755 -- "$BINARY" "$DIR/$(basename -- "$BINARY")"
 install -m 0644 -- "$HERE/LICENSE" "$DIR/LICENSE"
 install -m 0644 -- "$THIRD" "$DIR/THIRD_PARTY_LICENSES.md"
-install -m 0644 -- "$HERE/README.md" "$DIR/README.md"
-install -m 0644 -- "$HERE/SECURITY.md" "$DIR/SECURITY.md"
-install -m 0644 -- "$HERE/CHANGELOG.md" "$DIR/CHANGELOG.md"
+install -m 0644 -- "$APK" "$DIR/$APK_NAME"
+install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$DIR/COMPANION.txt"
+PYTHON="$(command -v python3 || command -v python)"
+"$PYTHON" "$HERE/scripts/release_docs.py" "$DIR"
 if [ "$KIND" = linux ]; then
     install -m 0644 -- "$HERE/packaging/axross-android-buddy.desktop" "$DIR/axross-android-buddy.desktop"
 fi
+# (every relative link of the documents to a file in the archive)
+"$PYTHON" "$HERE/scripts/release_docs.py" --check "$DIR"
 tar -C "$STAGE" -czf "$OUTDIR/$NAME.tar.gz" "$NAME"
 echo ">>> $OUTDIR/$NAME.tar.gz"
 LISTED="$(tar -tzf "$OUTDIR/$NAME.tar.gz")"
 echo "$LISTED"
-for f in "$(basename -- "$BINARY")" LICENSE THIRD_PARTY_LICENSES.md; do
+for f in "$(basename -- "$BINARY")" LICENSE THIRD_PARTY_LICENSES.md README.md SECURITY.md CHANGELOG.md "$APK_NAME" COMPANION.txt; do
     grep -qx -- "$NAME/$f" <<<"$LISTED" || { echo "::error::$f missing from $NAME.tar.gz" >&2; exit 1; }
 done

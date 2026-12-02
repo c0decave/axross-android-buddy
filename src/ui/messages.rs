@@ -64,6 +64,8 @@ pub struct MessagesPane {
     pub untrusted: Option<String>,
     pub view: View,
     pub notice: Option<(String, bool)>,
+    /// The companion is missing or older than needed (why).
+    pub companion: Option<String>,
 }
 
 impl Default for MessagesPane {
@@ -90,6 +92,7 @@ impl Default for MessagesPane {
             untrusted: None,
             view: View::Threads,
             notice: None,
+            companion: None,
         }
     }
 }
@@ -157,6 +160,7 @@ impl MessagesPane {
                 }
             }
             MsgEvent::OutboxAt(d) => self.outbox_dir = Some(d),
+            MsgEvent::Companion(c) => self.companion = c,
             MsgEvent::Untrusted(d) => self.untrusted = Some(d),
             MsgEvent::SendEnded(client_ref) => {
                 if self.pending.as_deref() == Some(client_ref.as_str()) {
@@ -373,7 +377,10 @@ impl MessagesPane {
         let mut pick = None;
         let compose_h = 70.0;
         ui.columns(2, |cols| {
-            let row_h = cols[0].text_style_height(&egui::TextStyle::Body) * 2.0 + 6.0;
+            // (a row: the name and the unread count, then a line of the
+            // last message - each line cut to the width on its own)
+            let pad = cols[0].spacing().button_padding.y;
+            let row_h = cols[0].text_style_height(&egui::TextStyle::Body) * 2.0 + 2.0 * pad + 2.0;
             egui::ScrollArea::vertical()
                 .id_salt("threads")
                 .auto_shrink([false, false])
@@ -389,23 +396,16 @@ impl MessagesPane {
                         } else {
                             t.title.clone()
                         };
-                        let text = format!(
-                            "{}{}\n{}",
-                            title,
-                            if t.unread > 0 {
-                                format!("  ({} new)", t.unread)
-                            } else {
-                                String::new()
-                            },
-                            self.body(&t.snippet.chars().take(80).collect::<String>())
+                        // (privacy mode: no text of a message)
+                        let snippet = self.body(
+                            &t.snippet
+                                .chars()
+                                .take(200)
+                                .map(|c| if c.is_control() { ' ' } else { c })
+                                .collect::<String>(),
                         );
-                        if ui
-                            .add(
-                                egui::Button::selectable(self.selected == Some(t.id), text)
-                                    .truncate(),
-                            )
-                            .clicked()
-                        {
+                        let sel = self.selected == Some(t.id);
+                        if thread_row(ui, row_h, sel, &title, t.unread, &snippet).clicked() {
                             pick = Some(t.clone());
                         }
                     }
@@ -603,9 +603,193 @@ pub fn parse_recipients(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// A conversation in the list: the name (cut to fit) and, at the right,
+/// the unread count on the first line; a line of the last message below
+/// (cut to fit). Clicked as a whole; named for a screen reader.
+fn thread_row(
+    ui: &mut Ui,
+    row_h: f32,
+    selected: bool,
+    title: &str,
+    unread: u64,
+    snippet: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), row_h),
+        egui::Sense::click(),
+    );
+    let count = (unread > 0).then(|| format!("{unread} new"));
+    let name = match &count {
+        Some(c) => format!("{title}, {c}: {snippet}"),
+        None => format!("{title}: {snippet}"),
+    };
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::accesskit::Role::Button,
+            ui.is_enabled(),
+            selected,
+            &name,
+        )
+    });
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let visuals = ui.style().interact_selectable(&resp, selected);
+    if selected || resp.hovered() || resp.highlighted() || resp.has_focus() {
+        ui.painter().rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    let inner = rect.shrink2(ui.spacing().button_padding);
+    let color = visuals.text_color();
+    let body = egui::TextStyle::Body;
+    let gap = ui.spacing().item_spacing.x;
+    let count_galley = count.map(|c| {
+        egui::WidgetText::from(RichText::new(c).strong()).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Extend),
+            f32::INFINITY,
+            body.clone(),
+        )
+    });
+    let count_w = count_galley.as_ref().map_or(0.0, |g| g.size().x + gap);
+    let name_galley = egui::WidgetText::from(RichText::new(title).strong()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (inner.width() - count_w).max(0.0),
+        body.clone(),
+    );
+    let line2 = inner.top() + name_galley.size().y.max(ui.text_style_height(&body)) + 2.0;
+    let snippet_galley = egui::WidgetText::from(RichText::new(snippet).weak()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        inner.width(),
+        body,
+    );
+    let painter = ui.painter_at(rect);
+    painter.galley(inner.left_top(), name_galley, color);
+    if let Some(g) = count_galley {
+        painter.galley(
+            egui::pos2(inner.right() - g.size().x, inner.top()),
+            g,
+            color,
+        );
+    }
+    painter.galley(egui::pos2(inner.left(), line2), snippet_galley, color);
+    resp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The text a frame painted, one string per piece of text (only the
+    /// glyphs laid out: a cut line ends in "…").
+    fn painted(out: &egui::FullOutput) -> Vec<String> {
+        fn walk(s: &egui::Shape, out: &mut Vec<String>) {
+            match s {
+                egui::Shape::Text(t) => out.push(
+                    t.galley
+                        .rows
+                        .iter()
+                        .map(|r| r.row.glyphs.iter().map(|g| g.chr).collect::<String>())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut v = Vec::new();
+        for c in &out.shapes {
+            walk(&c.shape, &mut v);
+        }
+        v
+    }
+
+    fn pane(privacy: bool) -> MessagesPane {
+        MessagesPane {
+            privacy,
+            threads: vec![
+                Thread {
+                    id: 1,
+                    date: 0,
+                    unread: 2,
+                    snippet: "See you at the station at eight".into(),
+                    title: "Ada Lovelace".into(),
+                    addresses: vec!["+15555215554".into()],
+                },
+                Thread {
+                    id: 2,
+                    date: 0,
+                    unread: 0,
+                    snippet: "A very long message that goes on and on, far wider than the list of conversations is, and then some more\nwith a second line".into(),
+                    title: "Charles Babbage".into(),
+                    addresses: vec!["+15555215556".into()],
+                },
+            ],
+            ..MessagesPane::default()
+        }
+    }
+
+    /// A conversation row shows the name with the unread count, and below
+    /// it one line of the last message - not "Name…" alone (the two lines
+    /// were one button cut to one line).
+    #[test]
+    fn a_conversation_row_shows_the_name_the_count_and_a_line_of_the_text() {
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 500.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), pane(false));
+        h.run();
+        let p = painted(h.output());
+        assert!(p.iter().any(|t| t == "Ada Lovelace"), "{p:?}");
+        assert!(p.iter().any(|t| t == "2 new"), "{p:?}");
+        assert!(
+            p.iter().any(|t| t == "See you at the station at eight"),
+            "{p:?}"
+        );
+        assert!(p.iter().any(|t| t == "Charles Babbage"), "{p:?}");
+        // a long one: one line, cut to the width
+        let long = p
+            .iter()
+            .find(|t| t.starts_with("A very long message"))
+            .unwrap_or_else(|| panic!("{p:?}"));
+        assert!(!long.contains('\n') && long.ends_with('…'), "{long:?}");
+        // one button a conversation, named for a screen reader
+        use egui_kittest::kittest::Queryable as _;
+        h.get_by_label("Ada Lovelace, 2 new: See you at the station at eight")
+            .click();
+        h.run();
+        assert_eq!(h.state().selected, Some(1));
+    }
+
+    /// Privacy mode: the numbers masked, no text of a message - the
+    /// unread count stays.
+    #[test]
+    fn privacy_mode_hides_the_text_of_a_conversation_row() {
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 500.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), pane(true));
+        h.run();
+        let p = painted(h.output());
+        let all = p.join("\n");
+        for secret in ["See you", "A very long", "Ada", "Charles", "+15555215554"] {
+            assert!(
+                !all.contains(secret),
+                "{secret:?} shown in privacy mode: {p:?}"
+            );
+        }
+        assert!(p.iter().any(|t| t == "•••"), "{p:?}");
+        assert!(p.iter().any(|t| t == "2 new"), "{p:?}");
+        assert!(
+            p.iter().any(|t| t == &masked_number("+15555215554")),
+            "{p:?}"
+        );
+    }
 
     /// Review 1, L15: a command the worker can't take now is said, not
     /// dropped, and a send that did not reach it is not left pending.

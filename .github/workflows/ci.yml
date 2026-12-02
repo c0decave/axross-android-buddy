@@ -128,12 +128,15 @@ jobs:
           name: theme-snapshots
           path: target/theme-snapshots/
           if-no-files-found: ignore
+      # (all three lists on every runner: the script gives the same text on
+      # every OS - a release checks each list on its own platform)
       - name: The third-party licences as checked in are Cargo.lock's
-        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          python3 scripts/third_party_licenses.py --target x86_64-unknown-linux-gnu --check THIRD_PARTY_LICENSES.md
-          python3 scripts/third_party_licenses.py --target x86_64-pc-windows-msvc --check THIRD_PARTY_LICENSES-windows.md
-          python3 scripts/third_party_licenses.py --target aarch64-apple-darwin --check THIRD_PARTY_LICENSES-macos.md
+          PYTHON=$(command -v python3 || command -v python)
+          "$PYTHON" scripts/third_party_licenses.py --target x86_64-unknown-linux-gnu --check THIRD_PARTY_LICENSES.md
+          "$PYTHON" scripts/third_party_licenses.py --target x86_64-pc-windows-msvc --check THIRD_PARTY_LICENSES-windows.md
+          "$PYTHON" scripts/third_party_licenses.py --target aarch64-apple-darwin --check THIRD_PARTY_LICENSES-macos.md
       # a tag's binaries are release builds: never without the pinned
       # companion (the feature refuses to compile without it)
       - run: cargo build --release --locked ${{ startsWith(github.ref, 'refs/tags/') && '--features release' || '' }}

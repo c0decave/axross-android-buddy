@@ -31,6 +31,11 @@ pub struct Conn {
     last: Instant,
     /// The socket's shutdown, registered on the tokens of `ctl`.
     _hooks: Vec<HookGuard>,
+    /// The server, once it answered on this connection (OKAY or FAIL): its
+    /// bytes count as its liveness from then on (crate::live).
+    answered: Option<SocketAddr>,
+    peer: Option<SocketAddr>,
+    touched: Option<Instant>,
 }
 
 /// Shuts `stream` down when any token of `ctl` is cancelled.
@@ -67,7 +72,9 @@ impl Conn {
             .set_read_timeout(Some(SLICE))
             .and_then(|_| stream.set_write_timeout(Some(SLICE)))
             .map_err(|e| AdbError::Io(e.to_string()))?;
-        Ok(Conn::new(stream, ctl.clone()))
+        let mut c = Conn::new(stream, ctl.clone());
+        c.peer = Some(addr);
+        Ok(c)
     }
 
     fn new(stream: TcpStream, ctl: Ctl) -> Conn {
@@ -77,6 +84,19 @@ impl Conn {
             stream,
             ctl,
             last: Instant::now(),
+            answered: None,
+            peer: None,
+            touched: None,
+        }
+    }
+
+    /// The server is alive (said at most every 250 ms per connection).
+    fn alive(&mut self) {
+        if let Some(addr) = self.answered
+            && self.touched.is_none_or(|t| t.elapsed() >= SLICE)
+        {
+            self.touched = Some(Instant::now());
+            crate::live::touch(addr);
         }
     }
 
@@ -87,7 +107,10 @@ impl Conn {
             .stream
             .try_clone()
             .map_err(|e| AdbError::Io(e.to_string()))?;
-        Ok(Conn::new(stream, ctl))
+        let mut c = Conn::new(stream, ctl);
+        c.peer = self.peer;
+        c.answered = self.answered;
+        Ok(c)
     }
 
     /// Closes both directions (the other handle's reads end).
@@ -142,6 +165,7 @@ impl Conn {
                 Ok(n) => {
                     if n > 0 {
                         self.last = Instant::now();
+                        self.alive();
                         return Ok(n);
                     }
                     // (a socket shut down by a cancel reads as its end)
@@ -233,6 +257,11 @@ impl Conn {
     pub fn read_status(&mut self) -> Result<()> {
         let mut id = [0u8; 4];
         self.read_exact(&mut id)?;
+        if matches!(&id, b"OKAY" | b"FAIL") && self.answered.is_none() {
+            self.answered = self.peer;
+            self.touched = None;
+            self.alive();
+        }
         match &id {
             b"OKAY" => Ok(()),
             b"FAIL" => {

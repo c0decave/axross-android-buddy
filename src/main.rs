@@ -8,9 +8,32 @@ use buddy_adb::{Adb, Server};
 use buddy_rt::{Limits, Runtime};
 
 fn main() -> eframe::Result<()> {
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("axross-android-buddy {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "axross-android-buddy {}\n\n  --debug            log at debug level\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too\n  --log-paths        file paths in the log (at trace level only)\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does. The log: {}",
+            env!("CARGO_PKG_VERSION"),
+            axross_android_buddy::logfile::dir()
+                .join(axross_android_buddy::logfile::FILE_NAME)
+                .display()
+        );
+        return Ok(());
+    }
+    // (the log first: what follows is in it)
+    match axross_android_buddy::logfile::Options::from_args(&args) {
+        Ok(o) => {
+            if let Err(e) = axross_android_buddy::logfile::init(o) {
+                eprintln!("axross-android-buddy: no log ({e})");
+            }
+        }
+        Err(e) => {
+            eprintln!("axross-android-buddy: {e}");
+            std::process::exit(2);
+        }
     }
     // (before the window: where the ADB server is, the home folder - no
     // I/O is left for the first frame)
@@ -46,6 +69,7 @@ fn main() -> eframe::Result<()> {
             .with_drag_and_drop(true),
         ..Default::default()
     };
+    log::info!("the window opens");
     let result = eframe::run_native(
         "axross-android-buddy",
         native,
@@ -56,6 +80,7 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(Window { app }))
         }),
     );
+    log::info!("the window closed");
     if let Some(rt) = rt {
         // (the window's on_exit began the shutdown; a worker not done in
         // 2 s is left to the process exit)

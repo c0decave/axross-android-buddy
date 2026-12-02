@@ -235,6 +235,38 @@ pub fn view_menu(ui: &mut Ui, app: &mut super::App) {
             app.appearance.settings_open = true;
             ui.close();
         }
+        let mut debug = crate::logfile::debug_on();
+        if ui
+            .checkbox(&mut debug, "Debug log")
+            .on_hover_text("More detail in the log file (this run): connections, probes, reconnects - never texts, numbers or contents")
+            .changed()
+        {
+            crate::logfile::set_debug(debug);
+        }
+        if ui
+            .button("Open the log folder")
+            .on_hover_text(
+                crate::logfile::active_dir()
+                    .unwrap_or_else(crate::logfile::dir)
+                    .display()
+                    .to_string(),
+            )
+            .clicked()
+        {
+            crate::ops::open_folder(
+                &app.jobs,
+                crate::logfile::active_dir().unwrap_or_else(crate::logfile::dir),
+            );
+            ui.close();
+        }
+        if ui
+            .button("Connection log…")
+            .on_hover_text("Why phones were lost or the ADB server went away (this run only)")
+            .clicked()
+        {
+            app.conn_log_open = true;
+            ui.close();
+        }
         if ui
             .add_enabled(
                 !app.appearance.reloading,

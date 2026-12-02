@@ -51,6 +51,19 @@ pub enum Event {
     Devices(Vec<DeviceEntry>),
     /// The adb server does not answer (the text says why).
     ServerDown(String),
+    /// The companion's APK beside the program (checked), or none.
+    CompanionBundle(Option<PathBuf>),
+    /// The companion installed on a phone, or why not.
+    CompanionInstalled {
+        key: DeviceKey,
+        result: Result<String, String>,
+    },
+    /// A line for the connection log (src/connlog.rs): about a phone or
+    /// (None) the server.
+    ConnNote {
+        serial: Option<String>,
+        text: String,
+    },
     Opened {
         key: DeviceKey,
         result: Result<(Device, Identity), String>,
@@ -329,10 +342,15 @@ impl Jobs {
         self.sched.submit_fn(
             legacy_spec(name),
             move |_| {
+                log::trace!("job {name}: started");
                 f(&me);
                 Ok(())
             },
             move |_, outcome| {
+                match &outcome {
+                    Ok(()) => log::trace!("job {name}: ended"),
+                    Err(e) => log::debug!("job {name}: ended: {e}"),
+                }
                 let quiet = match &outcome {
                     Ok(()) | Err(JobError::Cancelled(_)) => true,
                     Err(JobError::Stopped) => sched.shutting_down(),

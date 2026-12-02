@@ -1,0 +1,8 @@
+# LF in every checkout, also on Windows: the tests and the release workflow
+# read Cargo.toml and CHANGELOG.md line by line.
+* text=auto eol=lf
+*.png binary
+*.jpg binary
+*.ico binary
+*.icns binary
+*.der binary

@@ -469,15 +469,17 @@ mod tests {
 
     #[test]
     fn args_are_checked() {
+        // an absolute path of the platform the tests run on
+        let img = if cfg!(windows) { r"C:\i.img" } else { "/i.img" };
         assert_eq!(
             Change::Flash {
                 partition: "boot".into(),
-                image: "/i.img".into(),
+                image: img.into(),
                 slot: Some(Slot::A)
             }
             .args()
             .unwrap(),
-            vec!["flash", "--slot=a", "boot", "/i.img"]
+            vec!["flash", "--slot=a", "boot", img]
         );
         assert!(Change::Erase("boot;reboot".into()).args().is_err());
         assert!(Change::Erase("-w".into()).args().is_err());

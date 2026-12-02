@@ -295,7 +295,9 @@ fn a_pool_of_stuck_jobs_says_busy_instead_of_starving() {
     assert!(rt.shutdown_and_join(Duration::from_secs(2)).clean());
 }
 
-/// CPU time (ms) of this process's threads whose name starts with `prefix`.
+/// CPU time (ms) of this process's threads whose name starts with `prefix`
+/// (Linux's /proc, like the one test that uses it).
+#[cfg(target_os = "linux")]
 fn cpu_ms(prefix: &str) -> u64 {
     let mut total = 0;
     for e in std::fs::read_dir("/proc/self/task").unwrap().flatten() {

@@ -5,6 +5,72 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## 0.1.1 - 2026-12-02
+
+The companion shipped with the program and offered for install, a log file
+and a connection log, and fixes found while making the README's pictures
+and in the first test on a real phone.
+
+- **The companion with the program:** every release archive carries the
+  companion APK the program needs (0.2.0, downloaded by its tag and checked
+  against its pinned SHA-256 when the release is made). When a phone has
+  none, or an older one, the Screen and Messages tabs offer **Install from
+  this download**; without a bundled APK, **Download from GitHub and
+  install** - the program's first and only network access, on that click
+  only: https to GitHub's hosts only, a size cap and time-outs, nothing
+  sent but the request. Either way the APK must match its pinned SHA-256
+  before anything touches the phone; one that does not is never installed.
+  A build without the default `net` feature has no network code.
+- **A log file:** `buddy.log` in the system's state or log folder (0600,
+  five files of 5 MB): the adb server's version, the device list's start
+  and end, each phone's state change (its serial hashed), the watchdog's
+  probes, reconnects with their reason and pause, companion sessions, the
+  live view's path (companion or screenshots) and rate, jobs and errors.
+  Never message, notification or clipboard text, contact names, numbers
+  or typed text; file paths only at trace level with `--log-paths` (a test
+  plants such texts and checks the file). Levels: `--debug`,
+  `--log-level`, `BUDDY_LOG`, **View → Debug log**; `--log-stderr`;
+  **View → Open the log folder**.
+- **The connection log** (**View → Connection log…**, memory only, and in
+  each phone's tooltip): why a phone was lost or the server went, with the
+  time - removed from the server's list (try another cable or port first),
+  offline or unauthorized, another transport id, the device list ended, the
+  watchdog, and a restarted server (another `host:version`, the transports
+  numbered anew: "maybe by another adb").
+- **The adb server's watchdog** waits longer before it calls a busy server
+  gone (probes of 5 s, three misses) and counts any answer of the server -
+  the screenshots of the live view, a transfer, the device list - as alive:
+  a slow probe alone no longer drops the phones.
+- A phone without the companion was checked to never lose its adb link
+  (60 s of the live view's screenshots and the Messages tab retrying).
+- **Troubleshooting** in the full README: a phone that keeps disconnecting
+  (another cable or port first; two adb versions, MTP/gvfs, KDE Connect,
+  ModemManager, USB autosuspend), what to check and how to send a log.
+
+- **Apps:** the chosen app's part - its actions, version, permission
+  switches, Disable and Back up - is as tall as its content and the list
+  takes the rest; when there is not room for all, it scrolls on its own.
+  Before, a fixed 70 points were left for it and most of it was cut off
+  below the list.
+- **Messages:** each conversation shows its name with the unread count,
+  and a line of its last message below (cut to the width) - not only
+  "Name…". In privacy mode the message's text stays hidden.
+- **Symbols on every system:** the program brings its own symbol fonts
+  (egui's emoji-icon-font, MIT, and Noto Emoji, OFL) and uses Hack's
+  arrows in all text, so the live view's ⏺ ⏹ ⏸, the folder and file
+  icons and the arrows no longer show as boxes on a Linux without Noto
+  Symbols; the live view's Home button is now 🏠 (no font had ⌂). The
+  fonts make the program about 0.7 MB larger (the companion's download,
+  rustls included, about 1.8 MB more). THIRD_PARTY_LICENSES names the fonts it
+  carries; CI checks all three lists on Linux, macOS and Windows.
+- **Release archives:** the README, SECURITY.md and CHANGELOG.md in every
+  archive (the Linux and macOS tarballs, the DMG - new there - and the
+  Windows zip) link to the full README, the pictures and the SPEC on
+  GitHub at the release's tag, instead of to files the archive does not
+  hold; a link to nothing fails the packing.
+- **Tests:** the flapping-link chaos test waits for the reconnects by
+  count, not for 10 s (it failed once on a fully loaded machine).
+
 ## 0.1.0 - 2026-12-02
 
 The first release: the Android part of axross, written fresh in Rust.

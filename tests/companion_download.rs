@@ -150,13 +150,49 @@ fn a_download_that_is_not_the_pinned_release_is_never_kept() {
             .exists(),
         "a wrong APK was kept"
     );
-    let p = download(
-        &web,
-        &a,
-        &format!("http://127.0.0.1:{port}/releases/download/v0.2.0/apk"),
-        "0.2.0",
-    )
-    .unwrap();
-    assert_eq!(std::fs::read(&p).unwrap(), APK);
+    // review 8, N8-L4: a part file under the old fixed name - here a
+    // symlink to someone's file - is never written through
+    let dir = cache.join("axross-android-buddy/companion");
+    std::fs::create_dir_all(&dir).unwrap();
+    let victim = cache.join("victim");
+    std::fs::write(&victim, b"someone's file").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&victim, dir.join(format!("{}.part", apk_name("0.2.0")))).unwrap();
+    let url = format!("http://127.0.0.1:{port}/releases/download/v0.2.0/apk");
+    let d = download(&web, &a, &url, "0.2.0").unwrap();
+    assert_eq!(d.bytes, APK);
+    let kept = d.kept.expect("kept in the cache folder");
+    assert_eq!(kept, dir.join(apk_name("0.2.0")));
+    assert_eq!(std::fs::read(&kept).unwrap(), APK);
+    assert_eq!(std::fs::read(&victim).unwrap(), b"someone's file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&kept).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+    }
+    // two downloads at once: each its own part file, both whole
+    let downloads: Vec<_> = (0..2)
+        .map(|_| {
+            let (a, url) = (a.clone(), url.clone());
+            std::thread::spawn(move || {
+                download(&Web::new(false, Duration::from_secs(2)), &a, &url, "0.2.0")
+            })
+        })
+        .collect();
+    for t in downloads {
+        let d = t.join().unwrap().unwrap();
+        assert_eq!(d.bytes, APK);
+        assert!(d.kept.is_some());
+    }
+    assert_eq!(std::fs::read(&kept).unwrap(), APK);
+    // no part file of ours is left (the planted one is not ours)
+    let parts: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".part-"))
+        .collect();
+    assert!(parts.is_empty(), "{parts:?}");
     let _ = std::fs::remove_dir_all(&cache);
 }

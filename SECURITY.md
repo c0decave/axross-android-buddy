@@ -139,6 +139,39 @@ It goes to github.com and GitHub's download hosts
 only, over https (redirects elsewhere are not followed), sends nothing but
 the request, stops at 64 MB and after its time-outs, and the APK's SHA-256
 must be the one pinned in the program before it touches the phone - one
-that is not is never installed, and there is no "install anyway". Offline,
-the APK in the release archive beside the program covers it; a build
-without the default `net` feature has no network code at all.
+that is not is never installed, and there is no "install anyway". The
+checked bytes are kept in memory and streamed to the phone from there (no
+file in between); a copy is kept in the user's cache folder (0600, never in
+a shared temporary folder). Offline, the APK in the release archive beside
+the program covers it; a build without the default `net` feature has no
+network code at all.
+
+### A proxy
+
+The download uses a proxy set in the environment, as many corporate
+networks need:
+
+- **Which variables:** the first of `ALL_PROXY`, `all_proxy`,
+  `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy` that holds a
+  proxy address is used (an address that cannot be read is skipped). Note
+  that `HTTP_PROXY` is used for this https download too. Hosts named in
+  `NO_PROXY` / `no_proxy` (comma-separated: a name, `.example.com` or
+  `*.example.com`, or `*` for all) go without it. Windows' system proxy
+  setting is not read: only the variables.
+- **What the proxy sees:** an `http://` or `https://` proxy is asked for a
+  tunnel, `CONNECT github.com:443` - and, after GitHub's redirect, one to
+  its download host. Every host is checked against the list above before
+  the request, so the proxy is never asked for any other host. TLS to
+  GitHub runs end to end through the tunnel and is checked against the
+  root certificates compiled into the program (Mozilla's, webpki-roots),
+  not the system's: a proxy that intercepts TLS with a certificate of its
+  own makes the download fail, and the pinned SHA-256 protects the APK
+  anyway. The proxy learns the host names and how much data passed, not
+  the paths asked for or the APK. A user name and password in the proxy's
+  address (`http://user:pass@proxy:3128`) are sent to the proxy (Basic) -
+  in clear text to an `http://` proxy.
+- **SOCKS** (`socks5://`, `socks4://` …) is not supported by this build:
+  with a SOCKS proxy set, the download is refused rather than made around
+  it.
+- **To turn it off:** start the program with `NO_PROXY=*` (for example
+  `NO_PROXY=* axross-android-buddy`), or without the proxy variables.

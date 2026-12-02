@@ -281,6 +281,45 @@ pub fn install(
         return Err(AdbError::Refused("not an APK (no ZIP header)".into()));
     }
     let mut f = fs::File::open(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+    install_stream(dev, &mut f, size, opts, cancel, progress)
+}
+
+/// Installs an APK held in memory: those very bytes are streamed to the
+/// phone (`pm install -S`), no file in between that anyone could change
+/// or remove (buddy review 8, N8-L4: the companion, checked against its
+/// pin, then installed).
+pub fn install_bytes(
+    dev: &Device,
+    apk: &[u8],
+    opts: InstallOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    let size = apk.len() as u64;
+    if !(4..=MAX_APK).contains(&size) {
+        return Err(AdbError::Refused("not an APK (size)".into()));
+    }
+    if !apk.starts_with(b"PK\x03\x04") {
+        return Err(AdbError::Refused("not an APK (no ZIP header)".into()));
+    }
+    install_stream(
+        dev,
+        &mut std::io::Cursor::new(apk),
+        size,
+        opts,
+        cancel,
+        progress,
+    )
+}
+
+fn install_stream(
+    dev: &Device,
+    input: &mut dyn std::io::Read,
+    size: u64,
+    opts: InstallOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
     let mut c = Cmd::new("cmd")
         .lit("package")
         .lit("install")
@@ -297,7 +336,7 @@ pub fn install(
     }
     let before = snapshot(dev);
     let ctl = Ctl::stall(files::STALL).with_cancel(cancel);
-    shell::exec_with_input(&dev.adb, &dev.t, c.bytes(), &ctl, &mut f, size, &mut |n| {
+    shell::exec_with_input(&dev.adb, &dev.t, c.bytes(), &ctl, input, size, &mut |n| {
         progress(n, size)
     })
     .and_then(|out| success(&out, false))

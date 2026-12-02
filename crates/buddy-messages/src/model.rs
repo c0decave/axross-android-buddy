@@ -139,6 +139,47 @@ pub fn masked_number(n: &str) -> String {
     format!("•••{tail}")
 }
 
+/// A free text (a reason the phone or the companion gave) with every
+/// number in it of five digits or more masked as [`masked_number`]: the
+/// privacy mode's view of a text that may name a recipient.
+pub fn masked_numbers_in(t: &str) -> String {
+    let cs: Vec<char> = t.chars().collect();
+    let mut out = String::with_capacity(t.len());
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        let starts =
+            c.is_ascii_digit() || (c == '+' && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit()));
+        if !starts {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // the run: digits and the separators a number is written with,
+        // ending at its last digit
+        let (mut j, mut end, mut digits) = (i + 1, i + 1, usize::from(c.is_ascii_digit()));
+        while let Some(&d) = cs.get(j) {
+            if d.is_ascii_digit() {
+                digits += 1;
+                j += 1;
+                end = j;
+            } else if matches!(d, ' ' | '-' | '.' | '(' | ')' | '/') {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let run: String = cs[i..end].iter().collect();
+        if digits >= 5 {
+            out.push_str(&masked_number(&run));
+        } else {
+            out.push_str(&run);
+        }
+        i = end;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,5 +197,23 @@ mod tests {
         assert_eq!(m.body, "a\nb\u{fffd}[2J");
         assert!(Message::parse(&json!({"id": 1})).is_none());
         assert_eq!(masked_number("+1 555-521-5554"), "•••54");
+    }
+
+    #[test]
+    fn numbers_in_a_text_are_masked() {
+        assert_eq!(
+            masked_numbers_in("invalid recipient +1 555-521-5554, try again"),
+            "invalid recipient •••54, try again"
+        );
+        assert_eq!(
+            masked_numbers_in("to 015555215554 and (555) 521 5556."),
+            "to •••54 and (•••56."
+        );
+        // short numbers stay: codes, versions, counts
+        assert_eq!(
+            masked_numbers_in("error 4 of 12 (companion 0.2.0)"),
+            "error 4 of 12 (companion 0.2.0)"
+        );
+        assert_eq!(masked_numbers_in(""), "");
     }
 }

@@ -176,3 +176,24 @@ fn troubleshooting_the_log_and_the_network_are_documented() {
     assert!(security.contains("## Network access") && security.contains("## The log"));
     assert!(security.contains("explicit click"));
 }
+
+/// Review 8, N8-L2: the download uses a proxy from the environment, and
+/// SECURITY.md and the full README say so exactly: which variables, what
+/// the proxy sees, how to turn it off - not "GitHub only" alone.
+#[test]
+fn the_proxy_is_documented() {
+    for f in ["SECURITY.md", FULL] {
+        let t = flat(&file(f));
+        for must in [
+            "`ALL_PROXY`",
+            "`HTTPS_PROXY`",
+            "`HTTP_PROXY`",
+            "`NO_PROXY=*`",
+            "`CONNECT github.com:443`",
+            "end to end",
+            "SOCKS",
+        ] {
+            assert!(t.contains(must), "{f}: {must}");
+        }
+    }
+}

@@ -140,8 +140,13 @@ pub fn read_regular(p: &std::path::Path, max: usize) -> std::io::Result<Option<V
 
 // gui-worker: read once in main(), before the window opens - never in a frame
 pub fn load() -> Settings {
-    let p = path();
-    let bytes = match read_regular(&p, MAX_SETTINGS) {
+    load_from(&path())
+}
+
+/// [`load`] from this file.
+// gui-worker: as load
+pub fn load_from(p: &std::path::Path) -> Settings {
+    let bytes = match read_regular(p, MAX_SETTINGS) {
         Ok(Some(b)) => b,
         Ok(None) => return Settings::default(),
         // (a special file, or too large: the defaults, the file left alone)
@@ -150,7 +155,7 @@ pub fn load() -> Settings {
     match serde_json::from_slice(&bytes) {
         Ok(s) => s,
         Err(_) => {
-            let _ = fs::rename(&p, p.with_extension("json.corrupt"));
+            let _ = fs::rename(p, p.with_extension("json.corrupt"));
             Settings::default()
         }
     }
@@ -158,8 +163,15 @@ pub fn load() -> Settings {
 
 // gui-worker: the settings saver's thread (ui/mod.rs keep_settings)
 pub fn save(s: &Settings) -> std::io::Result<()> {
-    let p = path();
-    let dir = p.parent().unwrap();
+    save_to(&path(), s)
+}
+
+/// [`save`] to this file (an App's own: `App::settings_file`).
+// gui-worker: the settings saver's thread (ui/mod.rs keep_settings)
+pub fn save_to(p: &std::path::Path, s: &Settings) -> std::io::Result<()> {
+    let dir = p
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no folder"))?;
     fs::create_dir_all(dir)?;
     // a part file of its own per save: two saves in flight never write
     // into one file (buddy review 1, L8)
@@ -180,7 +192,7 @@ pub fn save(s: &Settings) -> std::io::Result<()> {
     f.write_all(&serde_json::to_vec_pretty(s).map_err(std::io::Error::other)?)?;
     f.sync_all()?;
     drop(f);
-    let r = fs::rename(&part, &p);
+    let r = fs::rename(&part, p);
     if r.is_err() {
         let _ = fs::remove_file(&part);
     }

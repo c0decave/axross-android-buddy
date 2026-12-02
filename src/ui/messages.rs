@@ -3,10 +3,13 @@
 //! compose box is cleared only once the send is on disk; a send that may
 //! have gone shows "?" with its text kept until the phone says or the user
 //! forgets it; "Send again" only for a send proven not sent, and it asks.
-//! Privacy mode hides numbers and texts everywhere in this tab.
+//! Privacy mode hides numbers, names and texts everywhere in this tab: the
+//! lists, the conversation, the To: field (shown masked, the real numbers
+//! kept for the send), the text typed, the contacts, the outbox and the
+//! notices (review 8, N8-L1).
 
 use buddy_device::Device;
-use buddy_messages::model::masked_number;
+use buddy_messages::model::{masked_number, masked_numbers_in};
 use buddy_messages::{Contact, Entry, Message, Summary, Thread};
 use egui::{RichText, Ui};
 
@@ -243,6 +246,20 @@ impl MessagesPane {
         }
     }
 
+    /// A contact's name: hidden in privacy mode.
+    fn name(&self, n: &str) -> String {
+        self.body(n)
+    }
+
+    /// A free text that may name a number (a notice, a note, a reason).
+    fn said(&self, t: &str) -> String {
+        if self.privacy {
+            masked_numbers_in(t)
+        } else {
+            t.to_owned()
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         if let Some(d) = self.untrusted.clone()
             && self.accept != buddy_companion::setup::digest_bytes(&d)
@@ -277,7 +294,7 @@ impl MessagesPane {
                     "not connected"
                 });
                 if !self.detail.is_empty() {
-                    ui.label(RichText::new(&self.detail).weak());
+                    ui.label(RichText::new(self.said(&self.detail)).weak());
                 }
             }
             ui.separator();
@@ -290,15 +307,9 @@ impl MessagesPane {
             }
             ui.separator();
             ui.checkbox(&mut self.privacy, "Privacy mode")
-                .on_hover_text("Hides numbers and texts in this tab");
+                .on_hover_text("Hides numbers, names and texts in this tab");
         });
-        if let Some((t, err)) = &self.notice {
-            if *err {
-                error_label(ui, t)
-            } else {
-                ui.label(RichText::new(t).weak());
-            }
-        }
+        self.notice_line(ui);
         if !self.corrupt.is_empty() {
             error_label(
                 ui,
@@ -314,6 +325,18 @@ impl MessagesPane {
             View::Contacts => self.contacts_view(ui),
         }
         self.dialogs(ui.ctx());
+    }
+
+    /// The last notice (a number in it masked in privacy mode).
+    fn notice_line(&self, ui: &mut Ui) {
+        if let Some((t, err)) = &self.notice {
+            let t = self.said(t);
+            if *err {
+                error_label(ui, &t)
+            } else {
+                ui.label(RichText::new(t).weak());
+            }
+        }
     }
 
     /// Sends that are not done, and those not sent: never silently gone.
@@ -347,7 +370,7 @@ impl MessagesPane {
                             .weak(),
                     );
                     if !e.note.is_empty() {
-                        ui.label(RichText::new(&e.note).small().weak());
+                        ui.label(RichText::new(self.said(&e.note)).small().weak());
                     }
                     match e.summary() {
                         Summary::Uncertain | Summary::Sending => {
@@ -461,16 +484,39 @@ impl MessagesPane {
         }
         ui.horizontal(|ui| {
             let to = ui.label("To:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.to)
-                    .desired_width(220.0)
-                    .hint_text("+49 …, several with commas"),
-            )
-            .labelled_by(to.id);
+            if self.privacy {
+                // (review 8, N8-L1: the numbers masked, the real ones kept
+                // in self.to for the send; changed with privacy mode off)
+                let masked = parse_recipients(&self.to)
+                    .iter()
+                    .map(|n| masked_number(n))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.add_sized(
+                    [220.0, ui.spacing().interact_size.y],
+                    egui::Label::new(if masked.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        masked
+                    })
+                    .truncate(),
+                )
+                .labelled_by(to.id)
+                .on_hover_text("Privacy mode hides the numbers: turn it off to change them");
+            } else {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.to)
+                        .desired_width(220.0)
+                        .hint_text("+49 …, several with commas"),
+                )
+                .labelled_by(to.id);
+            }
             ui.add(
                 egui::TextEdit::multiline(&mut self.text)
                     .desired_rows(2)
-                    .desired_width(ui.available_width() - 90.0),
+                    .desired_width(ui.available_width() - 90.0)
+                    // (privacy mode: what is typed is masked too)
+                    .password(self.privacy),
             )
             .on_hover_text("The message");
             let pending = self.pending.is_some();
@@ -499,7 +545,7 @@ impl MessagesPane {
                             RichText::new(format!(
                                 "{}{}",
                                 if c.starred { "★ " } else { "" },
-                                c.name
+                                self.name(&c.name)
                             ))
                             .strong(),
                         );
@@ -789,6 +835,144 @@ mod tests {
             p.iter().any(|t| t == &masked_number("+15555215554")),
             "{p:?}"
         );
+    }
+
+    /// Every piece of text a frame shows: painted, and in the a11y tree
+    /// (labels and values).
+    fn shown(h: &egui_kittest::Harness<'_, MessagesPane>) -> String {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        let mut all = painted(h.output());
+        for n in h.query_all_by(|_| true) {
+            let n = n.accesskit_node();
+            all.extend(n.label());
+            all.extend(n.value());
+        }
+        all.join("\n")
+    }
+
+    /// Review 8, N8-L1: in privacy mode a picked conversation's number goes
+    /// to the To: field masked (the real one kept for the send); the text
+    /// typed is masked too.
+    #[test]
+    fn privacy_mode_masks_the_to_field_after_a_pick_and_the_compose_text() {
+        use egui_kittest::kittest::Queryable as _;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 500.0])
+            .build_ui_state(
+                |ui, m: &mut MessagesPane| m.threads_view(ui),
+                MessagesPane {
+                    text: "meet me at the harbour".into(),
+                    ..pane(true)
+                },
+            );
+        h.run();
+        h.get_by_label_contains(&masked_number("+15555215554"))
+            .click();
+        h.run();
+        h.run();
+        // the real number is kept for the send
+        assert_eq!(h.state().to, "+15555215554");
+        let all = shown(&h);
+        for secret in ["5555215554", "harbour"] {
+            assert!(
+                !all.contains(secret),
+                "{secret:?} shown in privacy mode: {all}"
+            );
+        }
+        assert!(all.contains(&masked_number("+15555215554")), "{all}");
+        // privacy off: the field is the number again, editable
+        h.state_mut().privacy = false;
+        h.run();
+        assert!(shown(&h).contains("+15555215554"));
+    }
+
+    /// Review 8, N8-L1: the Contacts view in privacy mode: no name, no
+    /// number - and a number picked goes to To: masked.
+    #[test]
+    fn privacy_mode_masks_the_contacts_names_and_numbers() {
+        use egui_kittest::kittest::Queryable as _;
+        let m = MessagesPane {
+            privacy: true,
+            view: View::Contacts,
+            contacts: vec![Contact {
+                id: 1,
+                name: "Ada Lovelace".into(),
+                starred: true,
+                numbers: vec![(
+                    "+1 555-521-5554".into(),
+                    "+15555215554".into(),
+                    "mobile".into(),
+                )],
+            }],
+            ..MessagesPane::default()
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 500.0])
+            .build_ui_state(
+                |ui, m: &mut MessagesPane| match m.view {
+                    View::Threads => m.threads_view(ui),
+                    View::Contacts => m.contacts_view(ui),
+                },
+                m,
+            );
+        h.run();
+        let all = shown(&h);
+        for secret in ["Ada", "Lovelace", "555-521", "5215554"] {
+            assert!(
+                !all.contains(secret),
+                "{secret:?} shown in privacy mode: {all}"
+            );
+        }
+        h.get_by_label_contains("•••54").click();
+        h.run();
+        h.run();
+        assert_eq!(h.state().view, View::Threads);
+        assert_eq!(h.state().to, "+15555215554");
+        let all = shown(&h);
+        assert!(!all.contains("5215554"), "{all}");
+    }
+
+    /// Review 8, N8-L1 (the audit): the outbox's note and the notice - a
+    /// reason the phone gave, which can name a number - are masked in
+    /// privacy mode too.
+    #[test]
+    fn privacy_mode_masks_numbers_in_the_outbox_notes() {
+        let mut e = Entry::with_ref(
+            "r1".into(),
+            vec!["+15555215554".into()],
+            "see you".into(),
+            -1,
+            String::new(),
+            0,
+        );
+        e.note = "invalid recipient +1 555 521 5554".into();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 300.0])
+            .build_ui_state(
+                |ui, m: &mut MessagesPane| {
+                    m.notice_line(ui);
+                    m.outbox_strip(ui)
+                },
+                MessagesPane {
+                    privacy: true,
+                    outbox: vec![e],
+                    notice: Some((
+                        "Send: not sent: +1 555 521 5554 is no valid number".into(),
+                        true,
+                    )),
+                    ..MessagesPane::default()
+                },
+            );
+        h.run();
+        let all = shown(&h);
+        for secret in ["5554", "521", "see you"] {
+            assert!(
+                !all.contains(secret),
+                "{secret:?} shown in privacy mode: {all}"
+            );
+        }
+        assert!(all.contains("invalid recipient"), "{all}");
+        assert!(all.contains("is no valid number"), "{all}");
     }
 
     /// Review 1, L15: a command the worker can't take now is said, not

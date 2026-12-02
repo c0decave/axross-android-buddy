@@ -215,6 +215,15 @@ the **Screen** and **Messages** tabs show a card:
 - **Download from GitHub and install** - only when there is no bundled APK,
   and only on that click: the companion's release by its tag, never
   "latest" (see [SECURITY: network access](../SECURITY.md#network-access)).
+  A proxy from the environment is used: the first of `ALL_PROXY`,
+  `HTTPS_PROXY`, `HTTP_PROXY` (or their lower-case forms) that is set;
+  hosts in `NO_PROXY` go without it. The proxy is only asked for
+  `CONNECT github.com:443` (and GitHub's download host after the
+  redirect), every host checked against the program's list first, and TLS
+  runs end to end through it, checked against the root certificates built
+  into the program. SOCKS is not supported: the download is then refused.
+  To go without the proxy, start the program with `NO_PROXY=*`
+  ([SECURITY: a proxy](../SECURITY.md#a-proxy)).
 
 Either way the APK's SHA-256 must be the one pinned in the program before
 anything touches the phone; it is installed with `pm install -r` (never a

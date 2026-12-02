@@ -1654,9 +1654,16 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
 
 // --- settings kept between runs ---
 
+/// (review 8, N8-L5: this app saves to a file of its own - the other
+/// tests' apps of this binary save theirs to the shared config folder, and
+/// one of them saving last made this test wait for a file it never got)
 #[test]
 fn settings_go_to_new_phones_and_are_saved() {
     state_dir_for_tests();
+    let own = std::env::temp_dir()
+        .join(format!("buddy-gui-settings-{}", std::process::id()))
+        .join("settings.json");
+    let _ = std::fs::remove_dir_all(own.parent().unwrap());
     let f = FakeServer::start();
     f.add_phone("SET1", Phone::default());
     let ctx = egui::Context::default();
@@ -1672,6 +1679,7 @@ fn settings_go_to_new_phones_and_are_saved() {
         std::env::temp_dir(),
         st,
     );
+    app.settings_file = own.clone();
     let t = Instant::now();
     let frame = |app: &mut App| {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1692,7 +1700,7 @@ fn settings_go_to_new_phones_and_are_saved() {
     assert_eq!(s.files.conflict, buddy_device::files::Conflict::Newer);
     // a change is saved a second later
     app.sessions.get_mut(&key).unwrap().messages.privacy = false;
-    let path = axross_android_buddy::settings::path();
+    let path = own.clone();
     let t = Instant::now();
     loop {
         frame(&mut app);
@@ -1705,7 +1713,11 @@ fn settings_go_to_new_phones_and_are_saved() {
         }
         assert!(t.elapsed() < Duration::from_secs(10), "not saved");
     }
-    assert_eq!(axross_android_buddy::settings::load().conflict, "newer");
+    assert_eq!(
+        axross_android_buddy::settings::load_from(&own).conflict,
+        "newer"
+    );
+    let _ = std::fs::remove_dir_all(own.parent().unwrap());
 }
 
 /// Review 3, N3-M1 (the reviewer's repro): the phone's user turns "control"

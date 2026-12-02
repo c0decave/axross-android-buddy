@@ -198,9 +198,11 @@ pub struct App {
     pub conn_log_open: bool,
     /// The companion's APK beside the program (checked against its pin).
     pub companion_bundle: Option<PathBuf>,
-    /// A companion install running for this phone, and the last outcome.
-    pub companion_busy: Option<DeviceKey>,
-    pub companion_result: Option<(DeviceKey, Result<String, String>)>,
+    /// The phones a companion install runs for, and each phone's last
+    /// outcome (review 8, N8-L4: one phone's install never frees or
+    /// hides another's).
+    pub companion_busy: std::collections::BTreeSet<DeviceKey>,
+    pub companion_results: BTreeMap<DeviceKey, Result<String, String>>,
     /// A thread that could not be started (said until dismissed).
     pub spawn_error: Option<String>,
     /// The number of the last question asked.
@@ -227,6 +229,9 @@ pub struct App {
     allow_quit: bool,
     /// Kept between runs (crate::settings).
     pub settings: crate::settings::Settings,
+    /// The file they are saved to: `settings::path()` (a test sets one of
+    /// its own - review 8, N8-L5).
+    pub settings_file: PathBuf,
     saved: crate::settings::Settings,
     save_due: Option<Instant>,
     /// Earlier fastboot changes (their journals), newest first.
@@ -279,8 +284,8 @@ impl App {
             conn_log: Default::default(),
             conn_log_open: false,
             companion_bundle: None,
-            companion_busy: None,
-            companion_result: None,
+            companion_busy: Default::default(),
+            companion_results: Default::default(),
             spawn_error: None,
             ask_seq: 0,
             appearance: appearance::Appearance::default(),
@@ -302,6 +307,7 @@ impl App {
             allow_quit: false,
             saved: settings.clone(),
             settings,
+            settings_file: crate::settings::path(),
             save_due: None,
             journals: Vec::new(),
             overlay_pending: Vec::new(),
@@ -393,10 +399,8 @@ impl App {
             Event::ConnNote { serial, text } => self.conn_log.push(serial, text),
             Event::CompanionBundle(p) => self.companion_bundle = p,
             Event::CompanionInstalled { key, result } => {
-                if self.companion_busy.as_ref() == Some(&key) {
-                    self.companion_busy = None;
-                }
-                self.companion_result = Some((key, result));
+                self.companion_busy.remove(&key);
+                self.companion_results.insert(key, result);
             }
             Event::Opened { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
@@ -1028,8 +1032,9 @@ impl App {
                 self.save_due = None;
                 self.saved = self.settings.clone();
                 let s = self.settings.clone();
+                let file = self.settings_file.clone();
                 self.jobs.spawn("settings", move |_| {
-                    let _ = crate::settings::save(&s);
+                    let _ = crate::settings::save_to(&file, &s);
                 });
             }
         }
@@ -1159,23 +1164,21 @@ impl App {
                 companion::Card {
                     why: &why,
                     bundled: self.companion_bundle.as_deref(),
-                    busy: self.companion_busy.as_ref() == Some(&key),
-                    result: self
-                        .companion_result
-                        .as_ref()
-                        .filter(|(k, _)| k == &key)
-                        .map(|(_, r)| r),
+                    busy: self.companion_busy.contains(&key),
+                    result: self.companion_results.get(&key),
                     twin,
                 },
             );
             match choice {
-                Some(companion::Choice::Install(from)) if !twin => {
-                    self.companion_busy = Some(key.clone());
-                    self.companion_result = None;
+                Some(companion::Choice::Install(from))
+                    if !twin && !self.companion_busy.contains(&key) =>
+                {
+                    self.companion_busy.insert(key.clone());
+                    self.companion_results.remove(&key);
                     ops::companion_install(&jobs, key.clone(), dev.clone(), from);
                 }
                 Some(companion::Choice::Again) => {
-                    self.companion_result = None;
+                    self.companion_results.remove(&key);
                     s.screen.companion = None;
                     s.messages.companion = None;
                     if s.screen.link.is_some() {

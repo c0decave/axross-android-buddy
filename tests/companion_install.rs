@@ -118,9 +118,9 @@ fn a_phone_without_the_companion_gets_it_from_the_bundled_apk_only_if_pinned() {
     );
     h.get_by_label("Install from this download").click();
     until(&mut h, "installed", |a| {
-        a.companion_result
-            .as_ref()
-            .is_some_and(|(_, r)| r.as_ref().is_ok_and(|t| t.contains("is installed")))
+        a.companion_results
+            .values()
+            .any(|r| r.as_ref().is_ok_and(|t| t.contains("is installed")))
     });
     for _ in 0..3 {
         h.step();
@@ -140,7 +140,7 @@ fn a_phone_without_the_companion_gets_it_from_the_bundled_apk_only_if_pinned() {
         let app = h.state_mut().as_mut().unwrap();
         let key = app.selected.clone().unwrap();
         let dev = app.sessions[&key].device.clone().unwrap();
-        app.companion_result = None;
+        app.companion_results.clear();
         axross_android_buddy::ops::companion_install(
             &app.jobs,
             key,
@@ -149,7 +149,7 @@ fn a_phone_without_the_companion_gets_it_from_the_bundled_apk_only_if_pinned() {
         );
     }
     until(&mut h, "refused", |a| {
-        a.companion_result.as_ref().is_some_and(|(_, r)| {
+        a.companion_results.values().any(|r| {
             r.as_ref()
                 .is_err_and(|e| e.contains("is not the companion"))
         })

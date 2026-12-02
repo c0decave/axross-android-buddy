@@ -996,36 +996,30 @@ pub fn companion_bundle(jobs: &Jobs) {
     });
 }
 
-/// Installs the companion on a phone: its bytes read (or downloaded),
-/// checked against the pinned SHA-256 before anything touches the phone,
-/// installed from a copy of those very bytes (`pm install -r`, never a
-/// downgrade).
+/// Installs the companion on a phone: its bytes read once (or
+/// downloaded), checked against the pinned SHA-256 before anything
+/// touches the phone, and those very bytes streamed to it from memory
+/// (`pm install -r`, never a downgrade) - no copy file between the check
+/// and the phone, none shared by two installs at once (review 8, N8-L4).
 pub fn companion_install(jobs: &Jobs, key: DeviceKey, dev: Device, from: CompanionFrom) {
     jobs.spawn("companion-install", move |jobs| {
+        use crate::companion_get as get;
         use buddy_companion::setup::NEEDED_RELEASE;
         let r = (|| -> Result<String, String> {
-            let source = match &from {
-                CompanionFrom::Bundled(p) => p.clone(),
-                CompanionFrom::Download => crate::companion_get::download_release()?,
+            let bytes = match &from {
+                CompanionFrom::Bundled(p) => {
+                    get::read_apk(p, get::READ_TIMEOUT)?.ok_or("the APK file is gone")?
+                }
+                CompanionFrom::Download => get::download_release()?.bytes,
             };
-            let bytes = std::fs::read(&source).map_err(|e| format!("the APK: {e}"))?;
-            crate::companion_get::verify(&bytes, NEEDED_RELEASE)?;
-            let dir = crate::companion_get::cache_dir();
-            std::fs::create_dir_all(&dir).map_err(|e| format!("the cache folder: {e}"))?;
-            let copy = dir.join(format!(
-                "install-{}-{}",
-                std::process::id(),
-                crate::companion_get::apk_name(NEEDED_RELEASE)
-            ));
-            std::fs::write(&copy, &bytes).map_err(|e| format!("the cache folder: {e}"))?;
+            get::verify(&bytes, NEEDED_RELEASE)?;
             let opts = packages::InstallOptions {
                 replace: true,
                 downgrade: false,
                 grant: false,
             };
-            let r = packages::install(&dev, &copy, opts, &Cancel::new(), &mut |_, _| {});
-            let _ = std::fs::remove_file(&copy);
-            r.map_err(s)?;
+            packages::install_bytes(&dev, &bytes, opts, &Cancel::new(), &mut |_, _| {})
+                .map_err(s)?;
             log::info!("companion: release {NEEDED_RELEASE} installed");
             Ok(format!("the companion {NEEDED_RELEASE} is installed"))
         })();

@@ -18,9 +18,13 @@ and in the first test on a real phone.
   this download**; without a bundled APK, **Download from GitHub and
   install** - the program's first and only network access, on that click
   only: https to GitHub's hosts only, a size cap and time-outs, nothing
-  sent but the request. Either way the APK must match its pinned SHA-256
-  before anything touches the phone; one that does not is never installed.
-  A build without the default `net` feature has no network code.
+  sent but the request; a proxy from `ALL_PROXY`, `HTTPS_PROXY` or
+  `HTTP_PROXY` is used (it is asked only for a `CONNECT` to those hosts,
+  TLS stays end to end; `NO_PROXY=*` turns it off, SOCKS is refused - see
+  SECURITY.md). Either way the APK must match its pinned SHA-256 before
+  anything touches the phone; one that does not is never installed, and
+  the very bytes checked are streamed to the phone from memory. A build
+  without the default `net` feature has no network code.
 - **A log file:** `buddy.log` in the system's state or log folder (0600,
   five files of 5 MB): the adb server's version, the device list's start
   and end, each phone's state change (its serial hashed), the watchdog's
@@ -68,8 +72,28 @@ and in the first test on a real phone.
   Windows zip) link to the full README, the pictures and the SPEC on
   GitHub at the release's tag, instead of to files the archive does not
   hold; a link to nothing fails the packing.
+- **Review 8's fixes:**
+  - **Privacy mode** now hides everything in the Messages tab: a picked
+    conversation's or contact's number shows masked in **To:** (the real
+    one is kept for the send; turn privacy mode off to change it), the
+    text being typed is masked, contact names are hidden, and a number in
+    a notice or an outbox note is masked. Before, the To: field and the
+    Contacts view showed them in clear.
+  - **The companion on two phones at once:** each install streams its own
+    checked bytes from memory - no copy file that a second install could
+    rewrite or remove (it failed both, or hung one for a minute) - each
+    phone has its own "Installing…" and its own result, and each download
+    writes its own part file (made new, 0600) in the user's cache folder,
+    never in a shared temporary folder.
+  - **The bundled APK** is read only as a regular file (no symlink
+    followed, no FIFO or device - a FIFO under its name blocked the lookup
+    for good, a link to `/dev/zero` would have filled the memory), at most
+    64 MiB and within 20 s.
+  - The proxy is documented (above, and in SECURITY.md).
 - **Tests:** the flapping-link chaos test waits for the reconnects by
-  count, not for 10 s (it failed once on a fully loaded machine).
+  count, not for 10 s (it failed once on a fully loaded machine); the
+  settings test saves to a file of its own (another test's app saving to
+  the shared one made it fail now and then).
 
 ## 0.1.0 - 2026-12-02
 

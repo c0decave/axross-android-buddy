@@ -33,6 +33,8 @@ pub struct ScreenPane {
     /// The picture shown: its sequence number (only ever grows).
     pub shown_seq: u64,
     pub frames_shown: u64,
+    /// The picture shown (the benchmark reads it: examples/bench_stream.rs).
+    pub shown_image: Option<Arc<egui::ColorImage>>,
     pub size: [u32; 2],
     last_jpeg: Option<Arc<Vec<u8>>>,
     pub state: LinkState,
@@ -95,6 +97,7 @@ impl Default for ScreenPane {
             texture: None,
             shown_seq: 0,
             frames_shown: 0,
+            shown_image: None,
             size: [0, 0],
             last_jpeg: None,
             state: LinkState::Stopped,
@@ -232,6 +235,7 @@ impl ScreenPane {
             // (a picture the GPU can't take: skipped, never a panic)
             return;
         }
+        self.shown_image = Some(image.clone());
         match &mut self.texture {
             Some(t) => t.set(image, egui::TextureOptions::LINEAR),
             None => {

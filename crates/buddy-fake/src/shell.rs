@@ -251,6 +251,12 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         .commands
         .push(words.iter().map(|w| s(w)).collect::<Vec<_>>().join(" "));
     let ph = &slot.phone;
+    if let Some(cp) = name.strip_prefix("CLASSPATH=")
+        && args.first().is_some_and(|a| a == b"app_process")
+    {
+        // (the ADB fast mode's helper: crate::mirror)
+        return crate::mirror::app_process(slot, cp, &args[1..], &mut |b| sink.out(b));
+    }
     match name.as_str() {
         "sh" if args.first().map(|a| a.as_slice()) == Some(b"-c") && args.len() >= 2 => {
             run_script(slot, &args[1], sink)
@@ -382,7 +388,13 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         // (the phone's input: recorded in `commands`, nothing more)
-        "input" => Ok(0),
+        "input" => {
+            // (a bench screen shows the touch: tap-to-photon)
+            if let Some(b) = ph.lock().unwrap().bench.clone() {
+                b.touch();
+            }
+            Ok(0)
+        }
         "pkill" => Ok(0),
         "screenrecord" => {
             let path = operands(args).into_iter().last();
@@ -685,8 +697,34 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         "screencap" => {
-            let png = ph.lock().unwrap().screencap.clone();
-            sink.out(&png)?;
+            let png = args.iter().any(|a| a == b"-p");
+            let bench = ph.lock().unwrap().bench.clone();
+            if let Some(b) = bench {
+                // (the bench screen's next picture, stamped as it leaves)
+                let i = b.next_index();
+                let out = if png {
+                    b.encoded(1, b.width, b.height, |p| {
+                        buddy_media::encode_png(p).unwrap()
+                    })[i]
+                        .clone()
+                } else {
+                    crate::screen::screencap_raw(&b.picture(i, b.width, b.height))
+                };
+                b.stamp(i);
+                sink.out(&out)?;
+                return Ok(0);
+            }
+            if png {
+                let png = ph.lock().unwrap().screencap.clone();
+                sink.out(&png)?;
+            } else {
+                // (raw: a 1x1 picture, as the PNG)
+                sink.out(&crate::screen::screencap_raw(&buddy_media::Rgba {
+                    width: 1,
+                    height: 1,
+                    pixels: vec![255, 255, 255, 255],
+                }))?;
+            }
             Ok(0)
         }
         "logcat" => logcat(slot, args, sink),

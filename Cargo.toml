@@ -46,7 +46,17 @@ release = []
 [dev-dependencies]
 buddy-fake = { path = "crates/buddy-fake" }
 # (the themes' pictures: the main screens rendered in each theme)
-egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot"] }
+# ("eframe": examples/screenshots.rs runs the real window's eframe app)
+egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot", "eframe"] }
+# (the README's pictures, examples/screenshots.rs: the system fonts the real
+# window falls back to, as eframe's default "system_fonts" feature adds
+# them - already in the lock through eframe)
+egui_system_font_provider = "0.37.0"
+# (and egui's own symbol fonts - emoji-icon-font, MIT, and Noto Emoji, OFL;
+# part of epaint_default_fonts already: the record/stop/pause and folder
+# glyphs, which a system without Noto Symbols has no font for; in the tests
+# and examples only, the program is unchanged)
+egui = { version = "0.37", features = ["monochrome_emoji_fonts"] }
 
 [target.'cfg(unix)'.dependencies]
 # (in the lock already: buddy-fastboot's; O_NONBLOCK for reading the

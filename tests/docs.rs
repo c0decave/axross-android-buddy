@@ -1,6 +1,10 @@
 //! The documents say what the program does (review 4, N4-L7): claims that
 //! were once true, or never were, are kept out.
 
+/// The long README: every feature and its limits (README.md is the short
+/// one: what it is, pictures, a quickstart).
+const FULL: &str = "docs/README-full.md";
+
 fn file(rel: &str) -> String {
     std::fs::read_to_string(format!("{}/{rel}", env!("CARGO_MANIFEST_DIR")))
         .unwrap_or_else(|e| panic!("{rel}: {e}"))
@@ -13,7 +17,8 @@ fn flat(s: &str) -> String {
 
 #[test]
 fn the_readme_makes_no_stale_or_false_claims() {
-    let readme = flat(&file("README.md"));
+    let readme = flat(&file(FULL));
+    let short = flat(&file("README.md"));
     for wrong in [
         // since review 2 (N-M1) input never falls back to ADB by itself
         "fall back to `adb shell input` when a switch is off",
@@ -27,7 +32,8 @@ fn the_readme_makes_no_stale_or_false_claims() {
         "never lands in another chat",
         "it never goes into another chat",
     ] {
-        assert!(!readme.contains(wrong), "README: {wrong:?}");
+        assert!(!readme.contains(wrong), "README-full: {wrong:?}");
+        assert!(!short.contains(wrong), "README: {wrong:?}");
     }
     assert!(readme.contains("never fall back to `adb shell input` by themselves"));
 }
@@ -35,7 +41,7 @@ fn the_readme_makes_no_stale_or_false_claims() {
 /// Every crate of the workspace is in the README's table and the SPEC's.
 #[test]
 fn every_crate_is_in_the_workspace_tables() {
-    let readme = file("README.md");
+    let readme = file(FULL);
     let spec = file("docs/SPEC.md");
     for c in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/crates")).unwrap() {
         let name = c.unwrap().file_name().into_string().unwrap();
@@ -66,7 +72,7 @@ fn the_spec_describes_the_clipboard_as_built() {
 /// claim says "marked sensitive", and an unsigned macOS app is explained.
 #[test]
 fn the_claims_say_their_limits() {
-    let readme = flat(&file("README.md"));
+    let readme = flat(&file(FULL));
     let security = flat(&file("SECURITY.md"));
     for d in [&readme, &security] {
         assert!(d.contains("same title"), "the same-title limit");
@@ -85,7 +91,7 @@ fn the_claims_say_their_limits() {
 /// the gap is said per path; a failed piece holds the run.
 #[test]
 fn the_typing_claims_hold_for_failures_too() {
-    let readme = flat(&file("README.md"));
+    let readme = flat(&file(FULL));
     let security = flat(&file("SECURITY.md"));
     for d in [&readme, &security] {
         assert!(!d.contains("never mangled"));
@@ -96,4 +102,33 @@ fn the_typing_claims_hold_for_failures_too() {
     assert!(readme.contains("at the cursor"));
     assert!(security.contains("Companion with `input.key`"));
     assert!(security.contains("one `adb shell input` call"));
+}
+
+/// The short README links the long one, and every picture it shows is
+/// there and small (docs/screenshots, made by examples/screenshots.rs).
+#[test]
+fn the_short_readme_links_the_full_one_and_its_pictures() {
+    let short = file("README.md");
+    assert!(short.contains("](docs/README-full.md)"));
+    assert!(short.contains("sign_release.py verify"));
+    assert!(short.contains("axross-android-companion/releases/tag/v0.2.0"));
+    let mut n = 0;
+    for part in short.split("docs/screenshots/").skip(1) {
+        let name: String = part
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+            .collect();
+        assert!(name.ends_with(".png"), "{name}");
+        let path = format!("{}/docs/screenshots/{name}", env!("CARGO_MANIFEST_DIR"));
+        let len = std::fs::metadata(&path)
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .len();
+        assert!(len < 400 * 1024, "{name}: {len} bytes");
+        n += 1;
+    }
+    assert!(n >= 5, "only {n} pictures");
+    // the long README keeps its way back and says how the pictures are made
+    let full = file(FULL);
+    assert!(full.contains("](../README.md)"));
+    assert!(full.contains("cargo run --example screenshots"));
 }

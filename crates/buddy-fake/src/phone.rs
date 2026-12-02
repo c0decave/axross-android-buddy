@@ -98,6 +98,9 @@ pub struct Phone {
     pub sessions: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
     /// The axross companion, installed (revision 3).
     pub companion: Option<crate::FakeCompanion>,
+    /// `dumpsys <service>`'s text, where a phone has its own (else the
+    /// fake's built-in answer).
+    pub dumpsys: BTreeMap<String, String>,
 }
 
 impl Default for Phone {
@@ -227,6 +230,7 @@ impl Phone {
             su: false,
             sessions: Default::default(),
             companion: None,
+            dumpsys: BTreeMap::new(),
         }
     }
 

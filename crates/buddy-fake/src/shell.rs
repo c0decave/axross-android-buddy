@@ -307,7 +307,14 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         "cat" => {
             let mut status = 0;
             for a in operands(args) {
+                // (a file the phone was given wins: the README's demo phone
+                // has sockets of its own)
+                let given = match ph.lock().unwrap().resolve(&a) {
+                    Some((_, Node::File { data, .. })) => Some(data.clone()),
+                    _ => None,
+                };
                 let special: Option<Vec<u8>> = match a.as_slice() {
+                    _ if given.is_some() => given,
                     b"/proc/meminfo" => Some(
                         b"MemTotal:        7864320 kB\nMemFree:          524288 kB\nMemAvailable:    3145728 kB\n"
                             .to_vec(),
@@ -571,6 +578,18 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 return Ok(0);
             }
             sink.out(b"0\n")?;
+            Ok(0)
+        }
+        "dumpsys"
+            if args.len() == 1
+                && ph
+                    .lock()
+                    .unwrap()
+                    .dumpsys
+                    .contains_key(s(&args[0]).as_str()) =>
+        {
+            let t = ph.lock().unwrap().dumpsys[s(&args[0]).as_str()].clone();
+            sink.out(t.as_bytes())?;
             Ok(0)
         }
         "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"connectivity") => {

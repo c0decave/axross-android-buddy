@@ -1,338 +1,128 @@
 # axross-android-buddy
 
-Full control of Android phones from the desktop, in Rust: files, apps,
-Logcat, a shell and device info over ADB. With the axross companion app it
-adds the screen, remote control, screen reading, the clipboard, messages and
-more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
-written fresh, and goes further.
+Full control of an Android phone from the desktop: its live screen with
+mouse and keyboard, files both ways, apps, messages, Logcat, a shell, the
+network, certificates and device info - over USB debugging, for Linux,
+macOS and Windows. Written in Rust (egui); the window never hangs.
 
-> **Status: 0.1.0, about to be released** ([CHANGELOG](CHANGELOG.md),
-> [RELEASING](docs/RELEASING.md)). The ADB layer, the device list, the
-> screen and remote control, messenger apps, messages and contacts, the
-> file manager, the network view, certificates, apps, fastboot, Logcat,
-> the shell and device info work. Still to come: the DNS observer app, H.264
-> pictures and the rest of the [phase plan](docs/SPEC.md#7-phase-plan).
+![The live screen with remote control](docs/screenshots/screen.png)
 
-## What it does now
+<table>
+  <tr>
+    <td><img src="docs/screenshots/files.png" alt="Files: this computer and the phone side by side, with a preview"></td>
+    <td><img src="docs/screenshots/apps.png" alt="Apps: the installed apps, their versions and actions (Neon Dusk theme)"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/messages.png" alt="Messages: SMS conversations through the companion"></td>
+    <td><img src="docs/screenshots/network.png" alt="Network: every socket with its app (Light theme)"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/certificates.png" alt="Certificates: the phone's CA store (Neon Dusk theme)"></td>
+    <td><img src="docs/screenshots/settings.png" alt="Settings: the themes with a preview each"></td>
+  </tr>
+</table>
 
-- **Several phones at once.** Each one is kept apart by its ADB transport,
-  not by its serial alone, so two phones that report the same serial stay
-  two phones. Labels are shortened to the shortest prefix that tells the
-  serials apart.
-- **Screen.** The phone's screen live, through the axross companion
-  (0.2.0: protocol 2, revisions 3 and 4):
-  - JPEG pictures from the companion's screen stream, each one a whole
-    picture, decoded off the GUI thread. The newest wins, and the last one
-    stays until a new one has decoded, so reconnects never blank the view.
-  - Click for a tap, hold for a long press, drag for a swipe, the wheel to
-    scroll. Typing and keys go into the phone. Back, Home, Apps,
-    Notifications, Power and volume are buttons.
-  - Paste types the text into the focused field through the companion,
-    with the same field check as typing; without the companion's text
-    path it goes through the phone's clipboard and the paste key.
-  - Save a picture. Record the view as an MJPEG AVI, or record on the phone
-    with `screenrecord`.
-  - Each part needs its switch in the companion app on the phone, plus
-    Android's consent for the screen. With the companion's "control"
-    switch off, taps, keys and typing are refused - they never fall back
-    to `adb shell input` by themselves. Only **Control over ADB…**, your
-    own choice in the view (said in red while it is on), steers the phone
-    through `adb shell input` with the switch off.
-  - Without the companion, the screen is mirrored slowly with `screencap`,
-    and taps and typing go through `adb shell input`.
-- **Messenger apps on the phone** (WhatsApp, Signal, Telegram, Threema,
-  Element, the SMS app), used from the live view (companion revision 4;
-  an older companion falls back where it can and says what needs it):
-  - Typing goes into the focused field as it is - umlauts, emoji, CJK,
-    right-to-left, line breaks - through accessibility, so no keyboard or
-    autocorrect changes it. A typing run is bound to the field it began
-    in (with companion revision 4): the companion checks every piece, its
-    Enter, a paste and every editing key (Backspace, Delete, the arrows,
-    Home/End - made by the companion itself, right after its check)
-    against that field's node, app and conversation (the chat title above
-    the field, without its "online"/"typing…" subtitle; the window's
-    title). Text goes in at the cursor. A held-down key is one command
-    with a count. If the phone shows another field, dialog, app or chat,
-    nothing more is typed, no key goes, Enter is held, and the program
-    says so - until you act on the view (a click, a swipe or a scroll, an
-    app, Back/Home/Recents or Tab); an editing key never lets a held Enter
-    go. A piece of text that fails - refused, an error, or dropped because
-    the phone did not answer within a second - holds the run the same way,
-    with or without the companion: the rest and its Enter don't go. Limits:
-    two chats with the same title (two contacts named "Mama") shown in the
-    same reused view can't be told apart, nor chats in an app that shows
-    no title the companion can read - there the view says so when the
-    typing begins; the title is found by its place on the screen, so a bar
-    the companion doesn't recognise may be taken for it. Typed text is
-    sent in short batches; no key repeat, nothing doubled. Without the
-    companion's text path (no companion, or "control over ADB" chosen),
-    plain ASCII goes as `adb shell input text` and every other character
-    through the clipboard (cleared after the paste); a piece that can't go
-    whole this way is refused whole - none of it is typed - and holds the
-    run; there is no field check then. Password fields are only ever set by the companion, never typed
-    as keys or pasted; Backspace there takes the last character off and
-    sets the field again.
-  - Enter sends and Shift+Enter is a new line where the app sends on
-    Enter (WhatsApp, Telegram); the other way round elsewhere - a
-    checkbox per app, kept in the settings. Esc is Back, Ctrl+Shift+H
-    Home, Ctrl+Shift+R Recents.
-  - **Files and media into a chat:** drop files on the live view (or use
-    **Send to app…**) and pick the app; the file goes into the phone's
-    Download and the app's own share screen opens, where you pick the
-    chat. Shared files are removed again after an hour or when the view
-    stops.
-  - **Clipboard both ways:** Paste sends text to the phone; **Phone
-    clipboard → here** brings the phone's text into this computer's
-    clipboard, or saves an image into the folder on the left. A clip the
-    phone marks sensitive (Android 13's flag, set by password managers
-    that use it) is never sent; a clip from an app that doesn't mark it
-    is sent like any other.
-  - **Protected screens:** Signal's screen security, Telegram's secret
-    chats and WhatsApp's view-once media are black to every screen
-    capture. The view says which app and how to turn it off there if the
-    app allows it. It never works around it. Taps and typing still work.
-  - **Notification mirror** (off by default): the notifications of the
-    apps ticked in the companion app - title and text only - shown while
-    the view runs. Opening a chat or a quick reply acts as you on the
-    phone, so it also needs the companion's remote-control switch; with it
-    off the mirror only shows. Kept in memory only.
-  - A row of the installed messengers to open; the wheel scrolls; a held
-    click is a long press (reactions, menus), a right click too if
-    chosen; the screen can be kept on while the view runs - only with the
-    companion's "Keep the screen on" switch (off by default, asked again
-    after a reconnect, let go at once when unticked) and the
-    checkbox here; it ends with the connection, also after an unplug or a
-    crash. Calls are answered or hung up with a
-    tap; their audio stays on the phone.
-  - Every part has its switch in the companion app on the phone. See
-    [SECURITY](SECURITY.md).
-- **Messages and contacts**, through the companion:
-  - Conversations, contacts (a number starts a message) and a privacy
-    mode that hides numbers and texts.
-  - Every send asks first, in one question for every path.
-  - A send is written to disk before it goes, and kept until the phone
-    says how it went. A send whose answer was lost shows **?** and keeps
-    its text until the phone is asked again; it is never sent twice, as
-    every send has its own name (`client_ref`).
-  - "Not sent" only with proof: an error answer, nothing written, or the
-    phone's send store showing it was never accepted (with no clock
-    involved). Only then is "Send again" offered, and it asks.
-  - A process killed mid-send and two windows on one phone are tested.
-- **Files.** Two panes, this computer and the phone:
-  - copy both ways with the buttons, F5, or by dragging rows between the
-    panes; files dropped from the desktop go to the phone's folder;
-  - new folder, rename and delete. A delete is asked first, names the
-    phone, and checks it is still the same phone.
-  - Names with spaces, quotes, newlines or invalid UTF-8 round-trip,
-    because listings use ADB's sync protocol, never `ls`.
-  - Uploads land under a temporary name and are renamed when complete.
-  - Big trees go on four lanes, each with a connection of its own: about
-    3.4 times faster than one with 2 ms per round trip. Folders are made
-    in one command, renames batched, and modification times kept both
-    ways.
-  - If a file exists: skip, overwrite, or copy only if newer.
-  - **Sync** compares a folder of this computer with one on the phone by
-    size and time, shows what it will copy (one way or both, newer wins),
-    then copies. It never deletes.
-  - **Preview** of the selected file: pictures (JPEG, PNG, BMP, known by
-    their bytes, never by their name), text (its start, cleaned), or a hex
-    view. The last preview stays until the next is ready.
-- **Apps.**
-  - Details of the selected app: its version, and its runtime permissions,
-    each one a switch (granted or revoked, then read back). The dumpsys
-    output is refused when a section shows up twice, because a version
-    name can imitate dumpsys lines.
-  - Disable or enable. Back up: the APKs with a `meta.json` (version,
-    SHA-256 of each APK). Several APKs dropped together (a base and its
-    splits) are installed in one session.
-  - The list with versions, uids, and system and disabled flags.
-  - Install: drop an `.apk` on the window. It is streamed to
-    `cmd package install`, with no copy left on the phone.
-  - Force stop and APK export.
-  - Clear data and uninstall, each asked first, with the identity check.
-- **Logcat.**
-  - Follows the phone's log in its binary format, so a message cannot fake
-    entries.
-  - Keeps 200,000 lines.
-  - Filters by level, tag, text, or a regular expression in linear time, so
-    no pattern can freeze the window.
-- **Network.** The phone's sockets (`/proc/net` over ADB) with the app
-  each belongs to, the active network, VPN and Private DNS. Addresses are
-  shown as they are: no names are looked up from this computer. The DNS
-  observer (which shows the queries themselves) is a separate app,
-  designed in [`android/dns-observer/SPEC.md`](android/dns-observer/SPEC.md)
-  and not built yet.
-- **Certificates.**
-  - The phone's system CA store, and with root the user store, with
-    subject, issuer, validity, key and SHA-256.
-  - Adding a user CA: copied to the phone's Download folder, Settings
-    opened, and the user installs it there (Android 11+ allows it only
-    there). Removing one: Trusted credentials opened.
-  - With root, a CA into the system store until the next restart, behind
-    the typed serial, strong warnings and the identity check.
-- **Fastboot.** Phones in bootloader mode appear in the list, through the
-  platform's `fastboot`, which is taken from an absolute path only (never
-  the current folder).
-  - Restart, active slot, flash (image checked: not a ZIP, a valid sparse
-    header, not larger than the partition, boot/vbmeta headers), boot an
-    image once, erase, format, lock and unlock.
-  - Every change is asked first. Erase, format, lock/unlock, flashing
-    outside the safe list, both slots, or an image with warnings need the
-    phone's **serial typed**. Right before the run the phone is read again:
-    the same product, serial, lock state and slot, the only phone with its
-    serial, on the same USB port, the image file unchanged. Otherwise
-    nothing runs.
-  - Each change is journaled (its last line says how it ended, with a
-    random token). Closing the window during a write asks first, "Keep
-    waiting" being the default; a flash left running keeps its journal.
-- **Shell.** Commands with stdout and stderr apart, the exit status, cancel
-  and history.
-- **Device info** (and **Root?**: whether `su` gives root).
-  - Model, Android version, patch level, fingerprint, boot state, battery,
-    storage, memory, display and uptime.
-  - A screenshot, which can be saved.
-  - Restart into the system, the bootloader, recovery, fastbootd or
-    sideload, asked first.
+<sub>The phone in the pictures is invented: a demo phone of the test suite's
+fake ADB server, rendered by the program's real window
+(`cargo run --example screenshots`, see
+[the full README](docs/README-full.md#the-readmes-pictures)).</sub>
 
-Settings (the trust switch, privacy mode, previews, the conflict rule,
-the PC folder, the window's size) are kept between runs, in the user's
-config folder. Earlier fastboot changes are listed at start-up, and one
-that never said how it ended is flagged.
+**Everything in detail - every feature, the themes, security and privacy,
+building, the architecture: [the full README](docs/README-full.md).**
 
-## Themes and designs
+## Quickstart
 
-**View → Theme** (or **View → Settings…**, with a preview of every theme)
-changes the look at once, no restart: **Follow system** (dark or light as
-the system is, switched live when it switches), **Dark**, **Light**, **High
-contrast** (every text at least 7:1, WCAG AAA), and three designs of our
-own: **Neon Dusk** (a violet night with a sunset's orange and pink),
-**Slate** (calm grey-blue) and **Paper** (warm light). Next to the colours:
-the **scale** (90–150 %), the **density** (comfortable or compact) and the
-**corner rounding** (0–12 pt). All of it is kept in the settings file; a
-value the program does not know falls back to Follow system (or the
-default) and says so. **Ctrl+plus** and **Ctrl+minus** change the scale,
-**Ctrl+0** puts it back to 100 %, and **View → Reset appearance** puts
-everything back; a window too small for a tab at a large scale scrolls,
-so no control is ever out of reach.
+### 1. Download
 
-The colours that warn - destructive fastboot changes, root, the system CA,
-"same serial twice" - are a clear red in every theme, and every text pair
-reaches WCAG AA (4.5:1); tests check both for each built-in theme.
+From the [0.1.0 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.0),
+the file for your system and `SHA256SUMS` with `SHA256SUMS.sig`:
 
-### Custom themes
+| System | File |
+|---|---|
+| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.1.0-linux-x86_64.tar.gz` |
+| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.1.0-macos-universal.dmg` (or the `.tar.gz`) |
+| Windows 10/11 x64 | `axross-android-buddy-0.1.0-windows-x64.zip` |
 
-Put them in `themes.toml` next to the settings file (Linux
-`~/.config/axross-android-buddy/themes.toml`, macOS `~/Library/Application
-Support/axross-android-buddy/themes.toml`, Windows
-`%APPDATA%\axross-android-buddy\themes.toml`). The file is read when the
-program starts and by **View → Reload custom themes**:
+You also need Android's [platform-tools](https://developer.android.com/tools/releases/platform-tools)
+(`adb`) on this computer.
 
-```toml
-[themes.harbour]          # the id: a-z, 0-9 and -, at most 32
-name = "Harbour"          # shown in the menus (1-40 characters)
-base = "dark"             # dark, light, high-contrast, neon-dusk, slate or paper
-# dark = true             # optional: egui's dark or light widgets (else the base's)
+### 2. Check it
 
-[themes.harbour.colors]   # any of the tokens below, as "#rrggbb"
-bg = "#10202a"
-window = "#132631"
-text = "#e8f0f4"
-accent = "#2f7fa8"
-```
-
-Every colour not given is the base theme's. The tokens: surfaces `bg`,
-`window`, `extreme`, `faint`, `code`; text `text`, `text_weak`,
-`text_strong`; widgets `widget`, `widget_hover`, `widget_active`,
-`widget_stroke`; `accent`, `accent_text`, `hyperlink`; states `ok`, `warn`,
-`error`, `info`, `muted`; danger `danger`, `danger_bg`, `danger_text`; the
-live view `view_frame`, `overlay_bg`, `overlay_text`; SMS `bubble_in`,
-`bubble_out`, `bubble_text`; files `row_dir`, `row_file`, `row_stripe`; the
-shell `shell_bg`, `shell_text`, `shell_err`, `shell_cmd`; bars `notice_bg`,
-`notice_text`, `alert_bg`, `alert_text`; Logcat `log_verbose`, `log_debug`,
-`log_info`, `log_warn`, `log_error`.
-
-Every value is checked, and every problem is named in a notice at the top
-of the window - one bad value never stops the rest: a value that is not
-`#rrggbb`, or a name not known, is left out (the base's is used); a theme
-whose text could not be read on its background is left out; a `danger`
-colour that is not a clear red readable on the background is replaced by
-the base's (the warnings must stay unmistakable); pairs below WCAG AA are
-named. At most 32 themes, 256 KiB.
-
-## The rule: the window never hangs
-
-All ADB, file and network work runs on worker threads with deadlines and a
-cancel. The GUI thread only draws and reads state. This is enforced in three
-ways:
-- `scripts/check_gui_thread.py` in CI;
-- a debug-build guard that panics when a frame reaches a blocking call;
-- time-budget tests against a hostile fake ADB server that never answers,
-  trickles a byte at a time, or floods the log.
-
-See [SPEC section 9](docs/SPEC.md#9-freeze-safety-a-strict-project-rule).
-
-## Requirements
-
-- Android **platform-tools** (the `adb` server, and `fastboot` for phones
-  in bootloader mode, found at an absolute path only). The
-  program talks to the adb server on `127.0.0.1:5037`. It honours
-  `ADB_SERVER_SOCKET` / `ANDROID_ADB_SERVER_PORT`, but only on loopback.
-- USB debugging on the phone, and this computer allowed on it.
-- A GPU with Vulkan, Metal or DirectX 12 (egui on wgpu).
-
-## Install
-
-Each release on GitHub has the program for Linux, macOS and Windows, each
-packed with its licences, and a `SHA256SUMS` signed by the maintainer -
-check them first: [RELEASING](docs/RELEASING.md#checking-a-release-anyone).
-
-- **Linux x86_64** (glibc 2.34 or later: RHEL/AlmaLinux 9, Ubuntu 22.04,
-  Debian 12 and newer): unpack `axross-android-buddy-X.Y.Z-linux-x86_64.tar.gz`
-  and start `axross-android-buddy` (a desktop entry is beside it).
-- **macOS 11 or later** (Apple silicon and Intel): open the DMG and drag
-  `axross-android-buddy.app` to Applications. The app is **not signed or
-  notarised**, so the first start is refused: open it once with a right
-  click → Open, or allow it in System Settings → Privacy & Security →
-  Open Anyway (or `xattr -d com.apple.quarantine
-  /Applications/axross-android-buddy.app`).
-- **Windows 10/11 x64**: unpack the zip and start
-  `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
-  may warn about an unknown publisher: More info → Run anyway.
-
-## Building
+The signature on `SHA256SUMS` is checked against the release key pinned in
+this repository; then the file against `SHA256SUMS`:
 
 ```sh
-cargo build --release          # target/release/axross-android-buddy
-cargo test --workspace         # the fake ADB server; no phone needed
-python3 scripts/check_gui_thread.py
+git clone https://github.com/c0decave/axross-android-buddy   # the script and the pinned key
+pip install cryptography                                      # what the script needs
+python3 axross-android-buddy/scripts/sign_release.py verify SHA256SUMS   # SHA256SUMS.sig beside it
+sha256sum -c --ignore-missing SHA256SUMS                      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
 ```
 
-The workspace:
+On Windows: `python axross-android-buddy\scripts\sign_release.py verify SHA256SUMS`,
+then compare `(Get-FileHash axross-android-buddy-0.1.0-windows-x64.zip).Hash`
+with its line in `SHA256SUMS`. The script must say *signed by the pinned
+key*; anything else, don't run the file.
 
-| crate | what |
-|---|---|
-| `crates/buddy-adb` | The adb server's host protocol: devices, transports by id, shell v2, exec, sync, `localabstract:` streams. Deadlines and cancel on every call. |
-| `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
-| `crates/buddy-companion` | The companion's protocol 2 client (revisions 3 and 4): the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen, input, the field token, the clipboard, the notification mirror. |
-| `crates/buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. |
-| `crates/buddy-cert` | A minimal, fuzzed DER/X.509 reader for display, PEM, Android's CA file names; the phone's CA stores. |
-| `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
-| `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |
-| `crates/buddy-rt` | The job runtime on std threads: hierarchical cancel, deadlines, the scheduler (classes, per-phone limits, an Interactive reserve) and its worker pool. |
-| `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
-| `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |
+### 3. Install
 
-## Documentation
+- **Linux:** unpack the archive and start `axross-android-buddy` (a desktop
+  entry is beside it).
+- **macOS:** open the DMG and drag `axross-android-buddy.app` to
+  Applications. It is not notarised: the first time, System Settings →
+  Privacy & Security → Open Anyway.
+- **Windows:** unpack the zip and start `axross-android-buddy.exe`.
+  SmartScreen may ask once (More info → Run anyway).
 
-- [SPEC](docs/SPEC.md): the architecture, the ADB layer, the companion
-  protocol extension, the security model, freeze safety and the phase plan.
+### 4. The phone: USB debugging
+
+1. Settings → About phone → tap **Build number** seven times (developer
+   options are on).
+2. Settings → System → Developer options → **USB debugging** on.
+3. Connect the phone by USB and run `adb devices`; allow this computer on
+   the phone ("Always allow from this computer").
+
+Files, apps, Logcat, the shell, the network, certificates and device info
+work from here on.
+
+### 5. The companion app (for the screen, remote control and messages)
+
+The live screen, taps and typing, the clipboard and SMS go through the
+[axross companion 0.2.0](https://github.com/c0decave/axross-android-companion/releases/tag/v0.2.0).
+The program trusts only the released APK (its SHA-256 is pinned):
+
+```sh
+sha256sum -c companion-SHA256SUMS      # the release's SHA256SUMS, saved under that name:
+                                       # 37f2b3c3…cd992f9  axross-android-companion-0.2.0.apk
+adb install -r axross-android-companion-0.2.0.apk
+```
+
+Then open **axross companion** on the phone and turn on what you want,
+under *Computer control*: *Share the screen with the computer*, *Let the
+computer tap, swipe and type* (it also needs "axross companion" turned on
+in Settings → Accessibility; the app has a button for it), and the
+clipboard, sharing, notification and keep-awake switches. Every switch is
+off until you turn it on.
+
+### 6. First run
+
+Start axross-android-buddy. The phone appears on the left; pick it, and
+the tabs are its **Screen**, **Messages**, **Files**, **Network**,
+**Certificates**, **Apps**, **Logcat**, **Shell** and **Device info**. On
+**Screen**, click **▶ Show the screen** and allow the screen sharing on the
+phone: click to tap, drag to swipe, type to type. **View → Settings…**
+picks the theme.
+
+Without the companion the screen is mirrored slowly over ADB, and taps go
+through `adb shell input`.
+
+## More
+
+- [The full README](docs/README-full.md): every feature and its limits,
+  themes and custom themes, requirements, building, the workspace.
 - [SECURITY](SECURITY.md): what goes where - messenger apps, the
   clipboard, notifications, protected screens.
-
-## Licence
-
-Apache-2.0, see [LICENSE](LICENSE). Third-party crates and their licences
-are listed per platform - [Linux](THIRD_PARTY_LICENSES.md),
-[Windows](THIRD_PARTY_LICENSES-windows.md), [macOS](THIRD_PARTY_LICENSES-macos.md)
-(the same crates for Apple silicon and Intel) - made from `Cargo.lock` by
-`scripts/third_party_licenses.py`, checked in CI.
+- [SPEC](docs/SPEC.md): the architecture, the ADB layer, the companion
+  protocol, freeze safety. [CHANGELOG](CHANGELOG.md).
+- Licence: Apache-2.0 ([LICENSE](LICENSE)); third-party licences per
+  platform in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and its
+  Windows and macOS siblings.

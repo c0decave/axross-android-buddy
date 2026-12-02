@@ -33,7 +33,7 @@ def metadata(target, offline):
     args = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
     if offline:
         args.append("--offline")
-    out = subprocess.run(args, cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    out = subprocess.run(args, cwd=ROOT, check=True, capture_output=True, text=True, encoding="utf-8").stdout
     return json.loads(out)
 
 
@@ -153,10 +153,17 @@ def main():
         print("no licence text for: " + "; ".join(missing), file=sys.stderr)
         sys.exit(1)
     if a.check:
-        if Path(a.check).read_text(encoding="utf-8") != text:
+        have = Path(a.check).read_text(encoding="utf-8")
+        if have != text:
             print(f"{a.check} is not what Cargo.lock gives for {a.target}: make it again with\n"
                   f"  python3 scripts/third_party_licenses.py --target {a.target} --output {a.check}",
                   file=sys.stderr)
+            # where it differs, as an annotation (the job's log is not always at hand)
+            import difflib
+            diff = list(difflib.unified_diff(have.splitlines(), text.splitlines(),
+                                             a.check, "Cargo.lock", n=1, lineterm=""))[:30]
+            msg = "\n".join(diff)[:3000].replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+            print(f"::error title=licences differ ({a.target})::{msg}")
             sys.exit(1)
         print(f"{a.check}: up to date")
         return

@@ -1,0 +1,28 @@
+[package]
+name = "buddy-modem"
+version.workspace = true
+description = "The modem: AT transports (a Pixel's /dev/umts_router through su, serial ports), the embedded AT catalog with its risk classes, response parsers, SMS PDUs and USSD, telephony facts without root"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+buddy-adb = { path = "../buddy-adb" }
+buddy-device = { path = "../buddy-device" }
+# (the embedded AT catalog is a raw-deflate resource: already in the lock
+# through png; no new crate)
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+serde_json = "1.0.154"
+
+[target.'cfg(unix)'.dependencies]
+# (termios for serial ports; already in the lock)
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+# (COM ports: CreateFileW, SetCommState, SetCommTimeouts, the SERIALCOMM
+# registry key; this version is already in the lock through the window
+# crates - only more of its modules)
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_Devices_Communication", "Win32_System_IO", "Win32_System_Registry", "Win32_Security"] }
+
+[dev-dependencies]
+buddy-fake = { path = "../buddy-fake" }

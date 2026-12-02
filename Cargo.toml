@@ -9,7 +9,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake", "crates/buddy-rt"]
+members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake", "crates/buddy-rt", "crates/buddy-modem"]
 
 [workspace.package]
 # (one version for the program and its crates: the release workflow checks
@@ -26,6 +26,7 @@ buddy-device = { path = "crates/buddy-device" }
 buddy-fastboot = { path = "crates/buddy-fastboot" }
 buddy-media = { path = "crates/buddy-media" }
 buddy-messages = { path = "crates/buddy-messages" }
+buddy-modem = { path = "crates/buddy-modem" }
 buddy-rt = { path = "crates/buddy-rt" }
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"

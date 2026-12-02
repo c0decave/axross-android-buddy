@@ -101,6 +101,10 @@ pub struct Phone {
     /// `dumpsys <service>`'s text, where a phone has its own (else the
     /// fake's built-in answer).
     pub dumpsys: BTreeMap<String, String>,
+    /// The modem behind `/dev/umts_router` (crate::modem), when it has one.
+    pub modem: Option<crate::FakeModem>,
+    /// The devinfo partition's 8192 bytes, read by `su` (crate::modem).
+    pub devinfo: Option<Vec<u8>>,
 }
 
 impl Default for Phone {
@@ -231,10 +235,19 @@ impl Phone {
             sessions: Default::default(),
             companion: None,
             dumpsys: BTreeMap::new(),
+            modem: None,
+            devinfo: None,
         }
     }
 
     /// The companion installed (its APK, its package), not running yet.
+    /// A Pixel with a modem behind `/dev/umts_router` and root.
+    pub fn with_modem(mut self, m: crate::FakeModem) -> Phone {
+        self.modem = Some(m);
+        self.su = true;
+        self
+    }
+
     pub fn with_companion(mut self, c: crate::FakeCompanion) -> Phone {
         self.files.insert(
             crate::companion::APK_PATH.to_vec(),

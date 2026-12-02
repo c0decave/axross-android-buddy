@@ -431,6 +431,7 @@ dependencies = [
  "buddy-fastboot",
  "buddy-media",
  "buddy-messages",
+ "buddy-modem",
  "buddy-rt",
  "crossbeam-channel",
  "dirs",
@@ -580,6 +581,19 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "buddy-modem"
+version = "0.1.0"
+dependencies = [
+ "buddy-adb",
+ "buddy-device",
+ "buddy-fake",
+ "libc",
+ "miniz_oxide 0.8.9",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

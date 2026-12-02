@@ -17,6 +17,7 @@ own = [
     "buddy-fastboot",
     "buddy-media",
     "buddy-messages",
+    "buddy-modem",
     "buddy-rt",
 ]
 baseline_dir = "cargo_baseline"

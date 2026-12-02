@@ -1,0 +1,13 @@
+at-catalog.tsv.deflate: the research tool's AT catalog, raw deflate (level 10,
+miniz_oxide 0.8.9) of pixel-at-tool data/at-catalog.tsv - the user's own
+research project (Pixel 6-8 modem firmware analysis).
+
+  source   pixel-at-tool/data/at-catalog.tsv
+  sha256   fe9df829df8c1f985d04935fbf79e9a77b4f45c09dc9100960346cce5e737dc5
+  size     2001941 bytes, 1270 lines (a header and 1269 entries), 14 fields
+
+Regenerate (deterministic; a test checks the resource is exactly what the
+generator makes of its content):
+
+  BUDDY_MODEM_CATALOG_SRC=/path/to/pixel-at-tool/data/at-catalog.tsv \
+    cargo test -p buddy-modem --lib regenerate -- --ignored

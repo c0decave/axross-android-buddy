@@ -284,6 +284,16 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.out(b"2000\n")?;
             Ok(0)
         }
+        // the modem's channel, as `ls -l` shows a character device
+        "ls" if args.len() == 2 && s(&args[0]) == "-l" && s(&args[1]) == "/dev/umts_router" => {
+            if ph.lock().unwrap().modem.is_some() {
+                sink.out(b"crw-rw---- 1 radio radio 234,   1 2026-12-01 10:00 /dev/umts_router\n")?;
+                Ok(0)
+            } else {
+                sink.err(b"ls: /dev/umts_router: No such file or directory\n")?;
+                Ok(1)
+            }
+        }
         "getprop" => {
             let p = ph.lock().unwrap();
             match args.first() {
@@ -562,6 +572,20 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             // `su -c "ls <dir>"`: a listing as root (a missing folder fails,
             // as there); anything else answers "0" (`id -u`)
             let cmd = args.get(1).map(|a| s(a)).unwrap_or_default();
+            // the devinfo partition read (buddy_modem::devinfo): base64
+            if cmd.contains("by-name/devinfo") {
+                let img = ph.lock().unwrap().devinfo.clone();
+                return match img {
+                    Some(b) => {
+                        sink.out(base64(&b).as_bytes())?;
+                        Ok(0)
+                    }
+                    None => {
+                        sink.err(b"devinfo: no such block device\n")?;
+                        Ok(2)
+                    }
+                };
+            }
             if let Some(dir) = cmd.strip_prefix("ls ") {
                 let p = ph.lock().unwrap();
                 if !p.files.contains_key(dir.as_bytes()) {
@@ -935,4 +959,30 @@ fn logcat(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32>
     }
     sink.wait_closed();
     Ok(0)
+}
+
+/// Base64 as toybox's `base64` writes it (lines of 76).
+fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    let mut line = 0;
+    for c in b.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        for i in 0..4 {
+            if i <= c.len() {
+                out.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        line += 4;
+        if line == 76 {
+            out.push('\n');
+            line = 0;
+        }
+    }
+    out.push('\n');
+    out
 }

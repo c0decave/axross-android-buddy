@@ -16,12 +16,15 @@ pub const DEBUG_PACKAGE: &str = "io.github.c0decave.axross.companion.debug";
 /// The classes keep the release's names in the debug build too.
 pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 
-/// Released companion APKs (their SHA256SUMS), newest first. 0.2.0
-/// (revisions 3 and 4) is not released yet: its digest goes here when it is (a release
-/// step: docs/SPEC.md, "APK pin"); until then a phone with a development build is
-/// trusted only by the user's explicit, per-phone, per-run acceptance of
-/// that one digest ([`Trust::accept`]).
+/// Released companion APKs (their SHA256SUMS), newest first. A phone with
+/// any other build (a development build) is trusted only by the user's
+/// explicit, per-phone, per-run acceptance of that one digest
+/// ([`Trust::accept`]).
 pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.2.0",
+        "37f2b3c3f44d72d987f307e29465ec3ea1e5f2191e0ef6461212b9417cd992f9",
+    ),
     (
         "0.1.3",
         "e8c52d166c996033ddad355e4a9ff7f029a6a4a8fb3ac1cc862f614815177812",

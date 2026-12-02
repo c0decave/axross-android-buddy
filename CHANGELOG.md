@@ -5,7 +5,7 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.1.0 - unreleased
+## 0.1.0 - 2026-12-02
 
 The first release: the Android part of axross, written fresh in Rust.
 

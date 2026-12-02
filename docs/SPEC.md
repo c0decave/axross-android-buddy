@@ -762,7 +762,7 @@ Media sessions are ordinary sessions, so the same check applies.
   (its SHA-256 shown in full, with a warning) **for that phone, until the program ends**: never
   saved, never for another phone or another digest. Release step: a new companion release's
   digest goes into `PINNED` (`crates/buddy-companion/src/setup.rs`) before the buddy's release
-  (0.2.0, revisions 3 and 4, is not pinned yet). **Release gate (review 2, N-M4):**
+  (0.2.0, revisions 3 and 4, is pinned: 2026-12-02). **Release gate (review 2, N-M4):**
   `setup::NEEDED_RELEASE` names the release the live view needs; a build with
   `--features release` does not compile while it has no pin, `tests/release_gate.rs` fails with
   `BUDDY_RELEASE_GATE=1`, and CI's `release-gate` job blocks a tag. The tests' "any companion"

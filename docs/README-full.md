@@ -43,6 +43,18 @@ written fresh, and goes further.
     through `adb shell input` with the switch off.
   - Without the companion, the screen is mirrored slowly with `screencap`,
     and taps and typing go through `adb shell input`.
+- **Modem.** The phone's radio without root - operator, 2G to 5G, roaming,
+  SIM state, signal (RSRP, RSRQ, SINR, RSSI) with a history graph, the
+  serving and neighbour cells - and, as root on a Pixel 6-8, an AT terminal
+  to its modem (`/dev/umts_router`; nothing is installed on the phone), or
+  to a serial modem on this computer. The research catalog of 1,269 modem
+  commands with risk classes and evidence levels, profiles, SMS PDUs and
+  USSD. Read-only commands run; sensitive answers stay hidden until you
+  reveal them; anything that changes state asks for the phone's serial
+  first and is journaled, destructive commands always. Research Mode (one
+  session, never saved) unmasks and skips those questions except for
+  destructive ones. Commands that write a device identity (IMEI, serial,
+  MAC) are never sent, in any mode.
 - **Messenger apps on the phone** (WhatsApp, Signal, Telegram, Threema,
   Element, the SMS app), used from the live view (companion revision 4;
   an older companion falls back where it can and says what needs it):
@@ -342,6 +354,7 @@ symbols. Look at every picture before committing one.
 | `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
 | `crates/buddy-companion` | The companion's protocol 2 client (revisions 3 and 4): the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen, input, the field token, the clipboard, the notification mirror. |
 | `crates/buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. |
+| `crates/buddy-modem` | The modem: the AT channel (a Pixel's `/dev/umts_router` through a shell relay as root; serial ports), one command at a time with its final codes, the embedded research catalog with the risk gate (identity writers never sent), masking, response parsers, `dumpsys telephony.registry`, SMS PDUs, USSD, a read-only devinfo report. |
 | `crates/buddy-cert` | A minimal, fuzzed DER/X.509 reader for display, PEM, Android's CA file names; the phone's CA stores. |
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
 | `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |

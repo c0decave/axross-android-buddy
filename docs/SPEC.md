@@ -74,6 +74,7 @@ requirement here (section 12).
 | `buddy-media` (P1) | Stream decode: H.264 (openh264, bundled source), JPEG (zune-jpeg through image), YUV→RGBA, MP4 writer for recordings. | openh264, image |
 | `buddy-fastboot` (P3) | Fastboot through the platform `fastboot` binary (argv only, process group, journal). | std |
 | `buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. | buddy-adb, buddy-companion, ring, serde_json |
+| `buddy-modem` | The modem (4.7): AT links (the phone's `/dev/umts_router` through a shell relay as root, serial ports by termios/Win32), framing, the embedded research catalog and the risk gate, masking, parsers, telephony facts without root, SMS PDUs, USSD, a read-only devinfo report. | buddy-adb, buddy-device, miniz_oxide, serde_json, libc, windows-sys |
 | `buddy-cert` | A minimal DER/X.509 reader for display, PEM, Android's CA file names, the phone's CA stores. | buddy-adb, buddy-device, ring |
 | `buddy-rt` | The job runtime on std threads: hierarchical cancel and scopes (from buddy-adb), deadlines, the scheduler (classes, per-phone limits, an Interactive reserve, idempotency keys) and its worker pool. | buddy-adb, crossbeam-channel |
 | `axross-android-buddy` | The program: egui shell, Hub, DeviceWorkers, job runtime, settings, all panes. | everything above, eframe |
@@ -483,6 +484,46 @@ Two sources, chosen for safety (decision D5 in section 14):
 
 ---
 
+### 4.7 Modem and AT commands (`buddy-modem`, the Modem tab)
+
+From the user's own research project (pixel-at-tool and its firmware analysis of the Pixel 6-8
+Shannon modems):
+
+- **Without root:** operator, technology (2G-5G NR, NSA), roaming, SIM state, signal (RSRP, RSRQ,
+  SINR, RSSI, the NR SS values), serving and neighbour cells (cell id, TAC/LAC, PCI, EARFCN/
+  NR-ARFCN, band) from `dumpsys telephony.registry` and `gsm.*` properties, and the companion's
+  `telephony.info` (protocol 2 revision 5, TelephonyManager; no location permission, so no cell
+  identities from there). Read every 2 s while the tab is shown; a signal history graph in the
+  theme's tokens.
+- **The AT channel on the phone:** `/dev/umts_router` only (IPC_RAW, EXYNOS_CH_ID_BT_DUN), as
+  root. **Decision:** no prebuilt `atctl` is pushed (no reproducible build the supply-chain gate
+  could check, and root code left on the phone); the phone runs a fixed relay of its own shell
+  (mksh, toybox `cat`) over one `exec:` stream - it checks the node, refuses when another process
+  has it open (one receive queue per channel), opens it once and copies both ways. Framing,
+  final result codes, total and idle deadlines, one command at a time and unsolicited codes are
+  `buddy_modem::frame` on the PC, by the research tool's rules. Never `/dev/umts_ipc*`,
+  `/dev/umts_dm0`, `/dev/oem_ipc*`. The support matrix (Pixel 6-8, Android 10-17) decides; another
+  phone with the node is "unverified" and tried only when asked.
+- **Serial modems on this computer:** `/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/cu.*`, `COMn`, raw
+  termios / Win32 (libc and windows-sys, already in the lock), exclusive; vendor presets
+  (3GPP 27.007/27.005, Quectel, Sierra, Huawei, MediaTek, Google) - reads only.
+- **The catalog:** the research tool's 1,269 commands embedded as a deterministic raw-deflate
+  resource (`crates/buddy-modem/data/`), searched on a worker; risk classes, evidence levels
+  A/B/C/D/T, arguments, firmware syntax, long descriptions, code references; the profiles
+  overview, radio, hardware, privacy; a user's catalog file in the research tool's TSV format.
+- **The gate:** read-only runs; sensitive runs with its answer hidden until revealed; active,
+  dangerous and unknown need gate A (typed serial, identity re-checked on the worker) and are
+  journaled; destructive always needs gate A. **Research Mode** is a switch of one session, never
+  saved, with a banner: it unmasks and skips gate A for active, dangerous and unknown - never for
+  destructive. **Not offered, in any mode:** commands that write a device identity (IMEI,
+  IMEI-SHA/CPSHA, MEID, serial number, MAC), raw NV writes that can do the same, and switching the
+  modem's factory mode; also no devinfo writes and no boot-mode switching (a read-only devinfo
+  report and its TXT/JSON export are offered). Reading identities is fine.
+- **Privacy:** IMEI, IMSI, ICCID, EID and the IMEI-SHA are masked on screen and in a copy unless
+  revealed or in Research Mode; never in a log; the journal holds the command masked and how it
+  ended, never the answer; only an explicit export may hold them unmasked.
+- SMS PDUs (encode, decode, AT+CMGS after the prompt) and USSD (always asks).
+
 ## 5. Companion protocol extension: protocol 2, revision 3
 
 Everything below is an **addition old clients ignore**. The new frame kind is sent only on a
@@ -811,7 +852,7 @@ The same gate as amp: `security/supply-chain-cargo.toml`, a reviewed `cargo_base
 crate, crates at least 14 days old, RustSec and OSV, YARA. Actions are pinned by commit.
 `Cargo.lock` is committed. The gate **blocks** CI (review 1): the baseline is axross-amp's
 reviewed one for exactly the versions in this lock (every one of them was reviewed there); a
-new crate or version fails until it is reviewed. `own` lists all nine workspace crates.
+new crate or version fails until it is reviewed. `own` lists all ten workspace crates.
 Licence lists are made and checked for each platform: `THIRD_PARTY_LICENSES.md` (Linux),
 `-windows.md`, `-macos.md` (the same crates for Apple silicon and Intel).
 

@@ -1,0 +1,665 @@
+//! The Modem tab against the fake phone and its fake modem: the AT channel
+//! through the relay, the gate (read-only runs, sensitive is hidden until
+//! revealed, active/dangerous/unknown ask unless Research Mode, destructive
+//! always asks, identity writers are never sent), the journal, masking,
+//! the support matrix - and the tab drawn by kittest, within the frame
+//! budget while unsolicited codes flood in.
+#![cfg(unix)]
+
+use std::time::{Duration, Instant};
+
+use axross_android_buddy::App;
+use axross_android_buddy::ui::Tab;
+use axross_android_buddy::ui::modem::{Link, ModemPane, View};
+use buddy_adb::{Adb, Server};
+use buddy_fake::{FakeModem, FakeServer, Phone};
+use buddy_modem::support::Verdict;
+
+fn state_dir() -> std::path::PathBuf {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    let d = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("buddy-modem-state-{}", std::process::id()));
+    ONCE.call_once(|| {
+        // SAFETY: once, before this binary's workers read them
+        unsafe {
+            std::env::set_var("BUDDY_STATE_DIR", d.join("state"));
+            std::env::set_var("BUDDY_CONFIG_DIR", d.join("config"));
+        }
+    });
+    d
+}
+
+struct Gui {
+    ctx: egui::Context,
+    app: App,
+}
+
+impl Gui {
+    fn new(f: &FakeServer) -> Gui {
+        state_dir();
+        let ctx = egui::Context::default();
+        let app = App::new(
+            &ctx,
+            Adb::new(Server::new(f.addr).unwrap()),
+            std::env::temp_dir(),
+        );
+        let mut g = Gui { ctx, app };
+        for _ in 0..3 {
+            g.frame();
+        }
+        g
+    }
+
+    /// One frame; its wall time.
+    fn frame(&mut self) -> Duration {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        let took = t.elapsed();
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(10));
+        took
+    }
+
+    fn until(&mut self, limit: Duration, what: &str, mut done: impl FnMut(&App) -> bool) {
+        let t = Instant::now();
+        while !done(&self.app) {
+            assert!(t.elapsed() < limit, "not within {limit:?}: {what}");
+            self.frame();
+        }
+    }
+
+    fn pane(&mut self) -> &mut ModemPane {
+        let k = self.app.selected.clone().unwrap();
+        &mut self.app.sessions.get_mut(&k).unwrap().modem
+    }
+
+    fn serial(&self) -> String {
+        self.app.selected.clone().unwrap().serial
+    }
+}
+
+/// A Pixel 7 with root and a modem behind /dev/umts_router.
+fn pixel(m: FakeModem) -> Phone {
+    let mut p = Phone::new("Pixel_7").with_modem(m);
+    p.props.insert("ro.product.device".into(), "panther".into());
+    p.props.insert(
+        "gsm.version.baseband".into(),
+        "g5300q-241205-250127-B-12973597".into(),
+    );
+    p
+}
+
+/// The phone open, the Modem tab shown, the catalog loaded, the AT channel
+/// connected.
+fn connected(f: &FakeServer, m: FakeModem) -> Gui {
+    f.add_phone("PIXEL7SER", pixel(m));
+    let mut g = Gui::new(f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let k = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&k).unwrap().tab = Tab::Modem;
+    g.until(Duration::from_secs(20), "catalog and matrix", |a| {
+        let m = &a.sessions[a.selected.as_ref().unwrap()].modem;
+        m.catalog.is_some() && m.support.is_some()
+    });
+    assert!(matches!(
+        g.pane().support.as_ref().unwrap().as_ref().unwrap().verdict,
+        Verdict::Supported
+    ));
+    let (jobs, dev) = {
+        let s = &g.app.sessions[&k];
+        (g.app.jobs.clone(), s.device.clone().unwrap())
+    };
+    g.pane().view = View::Terminal;
+    g.pane().connect(
+        &jobs,
+        Some(k.clone()),
+        axross_android_buddy::modem::Kind::Phone(dev),
+    );
+    g.until(Duration::from_secs(10), "AT channel ready", |a| {
+        matches!(
+            a.sessions[a.selected.as_ref().unwrap()].modem.link,
+            Link::Ready(_)
+        )
+    });
+    g
+}
+
+fn answered(g: &mut Gui, command: &str) {
+    let c = command.to_owned();
+    g.until(Duration::from_secs(10), command, move |a| {
+        a.sessions[a.selected.as_ref().unwrap()]
+            .modem
+            .entries
+            .iter()
+            .any(|e| e.command == c && e.response.is_some())
+    });
+}
+
+fn last_text(g: &mut Gui, command: &str) -> String {
+    let p = g.pane();
+    let i = p
+        .entries
+        .iter()
+        .rposition(|e| e.command == command)
+        .unwrap();
+    p.entry_text(i)
+}
+
+#[test]
+fn read_only_runs_and_sensitive_is_hidden_until_revealed() {
+    let f = FakeServer::start();
+    let m = FakeModem::pixel();
+    let mut g = connected(&f, m.clone());
+    g.pane().submit("AT+CSQ", "typed", false, false);
+    answered(&mut g, "AT+CSQ");
+    assert!(last_text(&mut g, "AT+CSQ").contains("+CSQ: 18,99"));
+    assert!(g.pane().ask.is_none(), "read-only never asks");
+    // sensitive: sent, its answer hidden
+    g.pane().submit("AT+CGSN", "typed", false, false);
+    answered(&mut g, "AT+CGSN");
+    let hidden = last_text(&mut g, "AT+CGSN");
+    assert!(!hidden.contains(buddy_fake::modem::IMEI), "{hidden}");
+    assert!(hidden.contains("hidden"));
+    let i = g
+        .pane()
+        .entries
+        .iter()
+        .rposition(|e| e.command == "AT+CGSN")
+        .unwrap();
+    g.pane().entries[i].revealed = true;
+    assert!(last_text(&mut g, "AT+CGSN").contains(buddy_fake::modem::IMEI));
+    // a profile: the privacy one runs (sensitive), everything hidden
+    g.pane().submit_many(
+        &buddy_modem::catalog::profile("privacy")
+            .iter()
+            .map(|c| (c.to_string(), None))
+            .collect::<Vec<_>>(),
+        "profile privacy",
+        false,
+        false,
+    );
+    answered(&mut g, "AT+GOOGVERIFYIMEISHA");
+    let all = g.pane().export_jsonl(false);
+    for secret in [buddy_fake::modem::IMEI, buddy_fake::modem::IMSI, "3b4c3b4c"] {
+        assert!(!all.contains(secret), "masked export holds {secret}");
+    }
+    assert!(
+        g.pane()
+            .export_jsonl(true)
+            .contains(buddy_fake::modem::IMEI)
+    );
+    // the response's debug print has no content either
+    let e = g
+        .pane()
+        .entries
+        .iter()
+        .find(|e| e.command == "AT+CGSN")
+        .unwrap();
+    assert!(!format!("{:?}", e.response).contains("3569"));
+    assert!(m.got().contains(&"AT+CGSN".to_owned()));
+}
+
+#[test]
+fn identity_writers_are_never_sent_in_any_mode() {
+    let f = FakeServer::start();
+    let m = FakeModem::pixel();
+    let mut g = connected(&f, m.clone());
+    for research in [false, true] {
+        g.pane().research = research;
+        for c in [
+            "AT+SNWRITE=0123456789",
+            "AT+EGMR=1,7,\"356938035643809\"",
+            "AT+GOOGSETNV=\"CAL.Common.Imei\",\"1\"",
+            "AT^PHYNUM=IMEI,356938035643809",
+            "AT+GOOGSETFTM=1",
+            "AT+CSQ;+SNWRITE=1",
+        ] {
+            g.pane().submit(c, "typed", false, false);
+            assert!(g.pane().ask.is_none(), "{c}: refused, not asked");
+            let p = g.pane();
+            let e = p.entries.iter().rev().find(|e| e.command == c).unwrap();
+            assert!(e.lines[0].starts_with("not offered"), "{c}");
+            assert_eq!(e.job, 0, "{c} never queued");
+        }
+    }
+    for _ in 0..30 {
+        g.frame();
+    }
+    let got = m.got();
+    assert!(
+        got.iter().all(|c| !c.contains("SNWRITE")
+            && !c.contains("EGMR")
+            && !c.contains("SETNV")
+            && !c.contains("PHYNUM")
+            && !c.contains("SETFTM")),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn destructive_always_asks_even_in_research_mode_and_is_journaled() {
+    let f = FakeServer::start();
+    let m = FakeModem::pixel();
+    let mut g = connected(&f, m.clone());
+    g.pane().research = true;
+    g.pane().submit("AT+NVFLUSH", "typed", false, false);
+    assert!(g.pane().ask.is_some(), "destructive asks in Research Mode");
+    for _ in 0..20 {
+        g.frame();
+    }
+    assert!(
+        !m.got().contains(&"AT+NVFLUSH".to_owned()),
+        "not before the answer"
+    );
+    // the wrong serial: nothing
+    g.until(Duration::from_secs(10), "identity read", |a| {
+        a.sessions[a.selected.as_ref().unwrap()]
+            .modem
+            .ask
+            .as_ref()
+            .is_some_and(|q| q.identity.is_some())
+    });
+    g.pane().ask.as_mut().unwrap().typed = "WRONG".into();
+    g.pane().ask_yes();
+    assert!(g.pane().ask.is_none());
+    for _ in 0..20 {
+        g.frame();
+    }
+    assert!(!m.got().contains(&"AT+NVFLUSH".to_owned()));
+    // asked again, the right serial: sent, journaled
+    g.pane().submit("AT+NVFLUSH", "typed", false, false);
+    g.until(Duration::from_secs(10), "identity read", |a| {
+        a.sessions[a.selected.as_ref().unwrap()]
+            .modem
+            .ask
+            .as_ref()
+            .is_some_and(|q| q.identity.is_some())
+    });
+    let serial = g.serial();
+    g.pane().ask.as_mut().unwrap().typed = serial.clone();
+    g.pane().ask_yes();
+    answered(&mut g, "AT+NVFLUSH");
+    assert!(m.got().contains(&"AT+NVFLUSH".to_owned()));
+    let dir = axross_android_buddy::modem::journal_dir();
+    let journals: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| std::fs::read_to_string(e.ok()?.path()).ok())
+        .collect();
+    let j = journals
+        .iter()
+        .find(|t| t.contains("AT+NVFLUSH"))
+        .expect("a journal");
+    assert!(j.starts_with("BUDDY-JOURNAL "));
+    assert!(j.contains(&serial) || j.contains("umts_router"));
+    assert!(j.contains("destructive research"));
+    assert!(buddy_fastboot::run::journal::outcome(j) == Some(0), "{j}");
+}
+
+#[test]
+fn active_asks_without_research_and_runs_with_it() {
+    let f = FakeServer::start();
+    let m = FakeModem::pixel();
+    let mut g = connected(&f, m.clone());
+    g.pane().submit("AT+CFUN=0", "typed", false, false);
+    assert!(g.pane().ask.is_some());
+    g.pane().ask = None; // cancelled
+    // twins: nothing that asks
+    g.pane().submit("AT+CFUN=0", "typed", true, false);
+    assert!(g.pane().ask.is_none());
+    for _ in 0..20 {
+        g.frame();
+    }
+    assert!(!m.got().contains(&"AT+CFUN=0".to_owned()));
+    // Research Mode: it runs at once, and is journaled
+    g.pane().research = true;
+    g.pane().submit("AT+CFUN=0", "typed", false, false);
+    assert!(g.pane().ask.is_none());
+    answered(&mut g, "AT+CFUN=0");
+    assert!(m.got().contains(&"AT+CFUN=0".to_owned()));
+    // a USSD code always asks, Research Mode or not
+    g.pane()
+        .submit("AT+CUSD=1,\"*100#\",15", "USSD", false, true);
+    assert!(g.pane().ask.is_some());
+}
+
+#[test]
+fn research_mode_is_per_session_and_never_saved() {
+    let p = ModemPane::new(axross_android_buddy::ui::modem::Side::Phone);
+    assert!(!p.research, "off at every start");
+    let f = FakeServer::start();
+    let mut g = connected(&f, FakeModem::pixel());
+    g.pane().research = true;
+    for _ in 0..5 {
+        g.frame();
+    }
+    let saved = serde_json::to_string(&g.app.settings).unwrap();
+    assert!(!saved.to_lowercase().contains("research"), "{saved}");
+    let mut back = ModemPane::new(axross_android_buddy::ui::modem::Side::Phone);
+    back.carry_view(g.pane());
+    assert!(!back.research, "a phone that came back starts without it");
+}
+
+#[test]
+fn a_phone_outside_the_matrix_is_told_so() {
+    let f = FakeServer::start();
+    let mut p = Phone::new("Galaxy");
+    p.props.insert("ro.product.device".into(), "a54x".into());
+    f.add_phone("GALAXY", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let k = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&k).unwrap().tab = Tab::Modem;
+    g.until(Duration::from_secs(20), "matrix", |a| {
+        a.sessions[a.selected.as_ref().unwrap()]
+            .modem
+            .support
+            .is_some()
+    });
+    let v = g.pane().support.clone().unwrap().unwrap().verdict;
+    assert!(matches!(v, Verdict::Unsupported(w) if w.contains("Pixel 6-8")));
+}
+
+#[test]
+fn a_flood_of_unsolicited_codes_stays_within_the_frame_budget() {
+    let f = FakeServer::start();
+    let mut m = FakeModem::pixel();
+    m.urc = Some((1, "+CREG: 1,\"00C3\",\"0000A1B2\",7".into()));
+    let mut g = connected(&f, m);
+    let t = Instant::now();
+    let mut worst = Duration::ZERO;
+    while t.elapsed() < Duration::from_secs(4) {
+        worst = worst.max(g.frame());
+    }
+    assert!(g.pane().entries.len() > 3, "the codes came in");
+    assert!(worst < Duration::from_millis(250), "a frame took {worst:?}");
+}
+
+// --- kittest: the tab as the user sees it ---
+
+mod kittest {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    type State = Option<App>;
+
+    #[test]
+    fn the_tab_shows_the_gate_and_the_research_banner() {
+        state_dir();
+        let f = FakeServer::start();
+        f.add_phone("KT7", pixel(FakeModem::pixel()));
+        let addr = f.addr;
+        let mut h: Harness<'static, State> = Harness::builder()
+            .with_size([1300.0, 900.0])
+            .allow_missing_glyphs()
+            .build_ui_state(
+                move |ui, app: &mut State| {
+                    let app = app.get_or_insert_with(|| {
+                        App::with_settings(
+                            ui.ctx(),
+                            Adb::new(Server::new(addr).unwrap()),
+                            std::env::temp_dir(),
+                            Default::default(),
+                        )
+                    });
+                    app.logic(ui.ctx());
+                    app.ui(ui);
+                },
+                None,
+            );
+        let t = Instant::now();
+        loop {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+            if let Some(a) = h.state().as_ref()
+                && a.sessions
+                    .values()
+                    .next()
+                    .is_some_and(|s| s.device.is_some())
+            {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "opened");
+        }
+        h.get_by_label("Modem").click();
+        let t = Instant::now();
+        loop {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+            if h.query_by_label("Connect the AT channel (root)").is_some()
+                && h.state()
+                    .as_ref()
+                    .unwrap()
+                    .sessions
+                    .values()
+                    .next()
+                    .unwrap()
+                    .modem
+                    .support
+                    .is_some()
+            {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "the tab");
+        }
+        assert!(
+            h.query_by_label_contains("supported (research tool's matrix)")
+                .is_some()
+        );
+        // Research Mode: the banner says what it does
+        assert!(h.query_by_label_contains("RESEARCH MODE is on").is_none());
+        h.get_by_label("Research Mode (this session)").click();
+        h.step();
+        h.step();
+        assert!(h.query_by_label_contains("RESEARCH MODE is on").is_some());
+        // the catalog: every command, with its class and evidence
+        h.get_by_label("Catalog").click();
+        let t = Instant::now();
+        loop {
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+            if h.query_by_label("1269 of 1269 commands").is_some() {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(20), "the catalog listed");
+        }
+    }
+}
+
+/// `dumpsys telephony.registry` of an Android 14 Pixel on LTE (AOSP's
+/// toStrings, cut to what the Radio view reads).
+const REGISTRY: &str = "last known state:
+  Phone Id=0
+  mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mChannelNumber=1300, mOperatorAlphaLong=Test Network, mOperatorAlphaShort=Test, getRilVoiceRadioTechnology=14(LTE), getRilDataRadioTechnology=14(LTE), isUsingCarrierAggregation=false, mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME roamingType=NOT_ROAMING accessNetworkTechnology=LTE rejectCause=0 emergencyEnabled=false availableServices=[DATA] cellIdentity=CellIdentityLte:{ mCi=*** mPci=*** mTac=*** mEarfcn=1300 mBands=[3] mBandwidth=20000 mMcc=001 mMnc=01 mAlphaLong=Test Network mAlphaShort=Test mAdditionalPlmns={} mCsgInfo=null} nrState=NONE rRplmn=00101 isUsingCarrierAggregation=false}], mNrFrequencyRange=0}
+  mSignalStrength=SignalStrength:{mCdma=CellSignalStrengthCdma: cdmaDbm=2147483647 cdmaEcio=2147483647 evdoDbm=2147483647 evdoEcio=2147483647 evdoSnr=2147483647 level=0,mGsm=CellSignalStrengthGsm: rssi=2147483647 ber=2147483647 mTa=2147483647 mLevel=0,mWcdma=CellSignalStrengthWcdma: ss=2147483647 ber=2147483647 rscp=2147483647 ecno=2147483647 level=0,mTdscdma=CellSignalStrengthTdscdma: rssi=2147483647 ber=2147483647 rscp=2147483647 level=0,mLte=CellSignalStrengthLte: rssi=-65 rsrp=-96 rsrq=-11 rssnr=14 cqiTableIndex=2147483647 cqi=2147483647 ta=2147483647 level=3 parametersUseForLevel=0,mNr=CellSignalStrengthNr:{ csiRsrp = 2147483647 csiRsrq = 2147483647 csiCqiTableIndex = 2147483647 csiCqiReport = [] ssRsrp = 2147483647 ssRsrq = 2147483647 ssSinr = 2147483647 level = 0 parametersUseForLevel = 0 timingAdvance = 2147483647 },primary=CellSignalStrengthLte,voice RAT=13,data RAT=13}
+  mCellInfo=[CellInfoLte:{mRegistered=YES mTimeStamp=1234567890ns mCellConnectionStatus=1 CellIdentityLte:{ mCi=26893313 mPci=287 mTac=48003 mEarfcn=1300 mBands=[3] mBandwidth=20000 mMcc=001 mMnc=01 mAlphaLong=Test Network mAlphaShort=Test mAdditionalPlmns={} mCsgInfo=null} CellSignalStrengthLte: rssi=-65 rsrp=-96 rsrq=-11 rssnr=14 cqiTableIndex=2147483647 cqi=2147483647 ta=2147483647 level=3 parametersUseForLevel=0}, CellInfoLte:{mRegistered=NO mTimeStamp=1234567890ns mCellConnectionStatus=0 CellIdentityLte:{ mCi=2147483647 mPci=101 mTac=2147483647 mEarfcn=6300 mBands=[] mBandwidth=2147483647 mMcc=null mMnc=null mAlphaLong= mAlphaShort= mAdditionalPlmns={} mCsgInfo=null} CellSignalStrengthLte: rssi=2147483647 rsrp=-110 rsrq=-14 rssnr=2147483647 cqiTableIndex=2147483647 cqi=2147483647 ta=2147483647 level=1 parametersUseForLevel=0}]
+  mTelephonyDisplayInfo=TelephonyDisplayInfo {network=LTE, overrideNetwork=NONE, isRoaming=false}
+";
+
+#[test]
+fn the_radio_without_root_and_its_signal_history() {
+    let f = FakeServer::start();
+    let mut p = pixel(FakeModem::pixel());
+    p.su = false;
+    p.dumpsys
+        .insert("telephony.registry".into(), REGISTRY.into());
+    p.props
+        .insert("gsm.operator.alpha".into(), "Test Network".into());
+    p.props
+        .insert("gsm.operator.numeric".into(), "00101".into());
+    p.props.insert("gsm.network.type".into(), "LTE".into());
+    p.props.insert("gsm.sim.state".into(), "READY".into());
+    f.add_phone("RADIO", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let k = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&k).unwrap().tab = Tab::Modem;
+    g.until(Duration::from_secs(20), "two samples", |a| {
+        a.sessions[a.selected.as_ref().unwrap()].modem.history.len() >= 2
+    });
+    let info = g.pane().info.clone().unwrap();
+    let sim = &info.sims[0];
+    assert_eq!(sim.operator.as_deref(), Some("Test Network"));
+    assert_eq!(sim.signal.rsrp, Some(-96));
+    assert_eq!(sim.signal.sinr, Some(14));
+    assert!(
+        info.cells
+            .iter()
+            .any(|c| c.registered && c.pci == Some(287) && c.arfcn == Some(1300))
+    );
+    assert!(
+        info.cells
+            .iter()
+            .any(|c| !c.registered && c.pci == Some(101))
+    );
+    assert!(g.pane().reading());
+    // another tab: the reads stop
+    g.app.sessions.get_mut(&k).unwrap().tab = Tab::Files;
+    g.frame();
+    assert!(!g.pane().reading());
+}
+
+/// A devinfo image: an IMEI and the boot mode among its PS tags.
+fn devinfo_image() -> Vec<u8> {
+    let mut img = vec![0u8; 8192];
+    img[..4].copy_from_slice(b"DEVI");
+    let mut off = 128;
+    for (name, value) in [("imei1", "356938035643809"), ("bootmode", "normal")] {
+        let mut n = name.as_bytes().to_vec();
+        n.push(0);
+        let len = n.len() + value.len();
+        img[off..off + 4].copy_from_slice(b"DIUS");
+        img[off + 4..off + 8].copy_from_slice(&(len as u32).to_le_bytes());
+        img[off + 8..off + 12].copy_from_slice(&(n.len() as u32).to_le_bytes());
+        img[off + 12..off + 12 + n.len()].copy_from_slice(&n);
+        img[off + 12 + n.len()..off + 12 + len].copy_from_slice(value.as_bytes());
+        off += 12 + len;
+    }
+    let pad = 4096 - off - 12;
+    img[off..off + 4].copy_from_slice(b"DIFR");
+    img[off + 4..off + 8].copy_from_slice(&(pad as u32).to_le_bytes());
+    img
+}
+
+#[test]
+fn devinfo_is_read_masked_and_never_written() {
+    let f = FakeServer::start();
+    let mut p = pixel(FakeModem::pixel());
+    p.devinfo = Some(devinfo_image());
+    let id = f.add_phone("DEVINFO", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let k = g.app.selected.clone().unwrap();
+    let (jobs, dev) = (
+        g.app.jobs.clone(),
+        g.app.sessions[&k].device.clone().unwrap(),
+    );
+    axross_android_buddy::modem::devinfo(&jobs, k.clone(), dev);
+    g.until(Duration::from_secs(10), "devinfo", |a| {
+        a.sessions[a.selected.as_ref().unwrap()]
+            .modem
+            .devinfo
+            .is_some()
+    });
+    let r = g.pane().devinfo.clone().unwrap().unwrap();
+    let shown = buddy_modem::devinfo::to_txt(&buddy_modem::devinfo::masked(&r));
+    assert!(!shown.contains("356938035643809"), "{shown}");
+    assert!(shown.contains("bootmode"));
+    assert!(
+        buddy_modem::devinfo::to_txt(&r).contains("356938035643809"),
+        "an export is unmasked"
+    );
+    // only read: no write, no dd of=, no boot mode change
+    let ph = f.phone(id);
+    for c in &ph.lock().unwrap().commands {
+        assert!(
+            !c.contains("of=") && !c.contains("setpsval") && !c.contains("bootmode"),
+            "{c}"
+        );
+    }
+}
+
+#[test]
+fn the_companions_telephony_info_is_merged() {
+    let f = FakeServer::start();
+    let c = buddy_fake::FakeCompanion {
+        telephony: Some(serde_json::json!({
+            "subscriptions": [{
+                "sub_id": 1, "slot_index": 0, "operator_name": "Companion Net",
+                "operator_numeric": "00101", "sim_state": "ready", "roaming": false,
+                "data_network_type": "lte", "voice_network_type": "lte",
+                "override_network_type": null,
+                "signal": {"level": 4, "lte": {"rsrp": -80, "rsrq": -9, "rssnr": 20, "rssi": -60},
+                           "nr": null, "gsm": null, "wcdma": null}
+            }],
+            "cells": null, "cells_reason": "no_location_permission"
+        })),
+        ..buddy_fake::FakeCompanion::default()
+    };
+    let mut p = pixel(FakeModem::pixel()).with_companion(c);
+    p.dumpsys
+        .insert("telephony.registry".into(), REGISTRY.into());
+    f.add_phone("COMP", p);
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let k = g.app.selected.clone().unwrap();
+    {
+        let s = g.app.sessions.get_mut(&k).unwrap();
+        s.screen.use_companion = true;
+        s.screen.allow_unpinned = true;
+        s.tab = Tab::Modem;
+    }
+    g.until(Duration::from_secs(30), "the companion's values", |a| {
+        a.sessions[a.selected.as_ref().unwrap()]
+            .modem
+            .info
+            .as_ref()
+            .is_some_and(|i| i.sources.iter().any(|s| s.contains("companion")))
+    });
+    let info = g.pane().info.clone().unwrap();
+    assert_eq!(
+        info.sims[0].signal.rsrp,
+        Some(-80),
+        "the companion's value wins"
+    );
+    // the cells still come from dumpsys
+    assert!(info.cells.iter().any(|c| c.pci == Some(287)));
+}

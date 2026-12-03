@@ -101,6 +101,13 @@ pub struct Phone {
     /// `dumpsys <service>`'s text, where a phone has its own (else the
     /// fake's built-in answer).
     pub dumpsys: BTreeMap<String, String>,
+    /// Every file written on the phone (`cp`, a sync SEND) gets its first
+    /// byte changed: a copy that a verification must catch.
+    pub corrupt: bool,
+    /// `pm install <path>` and `install-write <path>` read only files under
+    /// /data/local/tmp (SELinux keeps system_server out of the shared
+    /// storage on many phones).
+    pub pm_reads_tmp_only: bool,
 }
 
 impl Default for Phone {
@@ -231,6 +238,8 @@ impl Phone {
             sessions: Default::default(),
             companion: None,
             dumpsys: BTreeMap::new(),
+            corrupt: false,
+            pm_reads_tmp_only: false,
         }
     }
 
@@ -294,6 +303,29 @@ impl Phone {
         let mut prefix = p.clone();
         prefix.push(b'/');
         self.files.retain(|k, _| *k != p && !k.starts_with(&prefix));
+    }
+}
+
+impl Phone {
+    /// The file system a path is on, as `stat -c %d` says: /data and what
+    /// is under it is one, everything else (the storage) another.
+    pub fn fs_id(&self, path: &[u8]) -> u32 {
+        let p = normalize(path);
+        if p == b"/data" || p.starts_with(b"/data/") {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// `data` as the phone writes it (see [`Phone::corrupt`]).
+    pub fn written(&self, mut data: Vec<u8>) -> Vec<u8> {
+        if self.corrupt
+            && let Some(b) = data.first_mut()
+        {
+            *b ^= 0x5a;
+        }
+        data
     }
 }
 

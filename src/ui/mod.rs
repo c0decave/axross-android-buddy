@@ -1028,6 +1028,7 @@ impl App {
                 buddy_device::files::Conflict::Skip => "skip",
                 buddy_device::files::Conflict::Overwrite => "overwrite",
                 buddy_device::files::Conflict::Newer => "newer",
+                buddy_device::files::Conflict::Rename => "rename",
             }
             .into();
             st.pc_folder = Some(s.files.local_path.clone());
@@ -1468,6 +1469,7 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.files.conflict = match st.conflict.as_str() {
         "overwrite" => buddy_device::files::Conflict::Overwrite,
         "newer" => buddy_device::files::Conflict::Newer,
+        "rename" => buddy_device::files::Conflict::Rename,
         _ => buddy_device::files::Conflict::Skip,
     };
 }

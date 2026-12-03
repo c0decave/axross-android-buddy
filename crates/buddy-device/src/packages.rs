@@ -660,6 +660,180 @@ pub fn install_split(
     .or_else(|e| settle_install(dev, before, e))
 }
 
+/// The staging folder for an APK the package manager can't read where it
+/// is (the shell user's own folder; system_server reads it).
+pub const STAGE_DIR: &[u8] = b"/data/local/tmp";
+
+/// Whether a failed install from a path failed because the package
+/// manager could not read the file there (SELinux keeps system_server out
+/// of the shared storage on many phones).
+fn unreadable(e: &AdbError) -> bool {
+    let t = e.to_string().to_ascii_lowercase();
+    [
+        "unable to open",
+        "permission denied",
+        "no such file",
+        "failed to stat",
+        "install_failed_invalid_uri",
+        "can't open",
+        "could not access",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// The APK files on the phone checked: regular files of an APK's size.
+fn phone_sizes(dev: &Device, apks: &[Vec<u8>]) -> Result<Vec<u64>> {
+    let mut out = Vec::with_capacity(apks.len());
+    for a in apks {
+        let st = files::stat(dev, a, &Ctl::timeout(SHORT))?
+            .ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(a, 200)))?;
+        if !st.is_file() || !(4..=MAX_APK).contains(&st.size) {
+            return Err(AdbError::Refused(format!(
+                "{} is not an APK",
+                buddy_adb::text::show_bytes(a, 200)
+            )));
+        }
+        out.push(st.size);
+    }
+    Ok(out)
+}
+
+/// Installs APKs that are on the phone already: one with `pm install
+/// <path>`, several (a base and its splits) in one session with
+/// `install-write <path>`. Where the package manager can't read them
+/// (shared storage), they are copied to a folder of their own under
+/// /data/local/tmp first and that copy is installed and removed after.
+pub fn install_phone(
+    dev: &Device,
+    apks: &[Vec<u8>],
+    opts: InstallOptions,
+    cancel: &Cancel,
+) -> Result<()> {
+    if apks.is_empty() {
+        return Err(AdbError::Refused("no APK".into()));
+    }
+    let sizes = phone_sizes(dev, apks)?;
+    match install_paths(dev, apks, &sizes, opts, cancel) {
+        Err(e) if unreadable(&e) => {}
+        other => return other,
+    }
+    // staged: a folder of its own, the APKs copied in, installed, removed
+    let dir = files::join(
+        STAGE_DIR,
+        format!(".buddy-install-{}", &buddy_adb::shell::marker()[..12]).as_bytes(),
+    );
+    let mut staged = Vec::with_capacity(apks.len());
+    let mut cp = vec![Cmd::new("mkdir").lit("-p").lit("--").path(&dir)?];
+    for (i, a) in apks.iter().enumerate() {
+        let to = files::join(&dir, format!("{i}.apk").as_bytes());
+        cp.push(Cmd::new("cp").lit("--").path(a)?.path(&to)?);
+        staged.push(to);
+    }
+    let r = (|| -> Result<()> {
+        for c in dev.joined(cp) {
+            dev.run_ok(
+                &c,
+                &Ctl::timeout(Duration::from_secs(300)).with_cancel(cancel),
+            )?;
+        }
+        let got = phone_sizes(dev, &staged)?;
+        if got != sizes {
+            return Err(AdbError::Fail(
+                "the APK could not be copied for the install".into(),
+            ));
+        }
+        install_paths(dev, &staged, &sizes, opts, cancel)
+    })();
+    let _ = dev.run(
+        &Cmd::new("rm").lit("-rf").lit("--").path(&dir)?,
+        &Ctl::timeout(SHORT),
+    );
+    r
+}
+
+fn install_paths(
+    dev: &Device,
+    apks: &[Vec<u8>],
+    sizes: &[u64],
+    opts: InstallOptions,
+    cancel: &Cancel,
+) -> Result<()> {
+    let flags = |mut c: Cmd| {
+        if opts.replace {
+            c = c.lit("-r");
+        }
+        if opts.downgrade {
+            c = c.lit("-d");
+        }
+        if opts.grant {
+            c = c.lit("-g");
+        }
+        c
+    };
+    let long = Ctl::timeout(Duration::from_secs(300)).with_cancel(cancel);
+    if apks.len() == 1 {
+        let c = flags(Cmd::new("pm").lit("install"))
+            .lit("--")
+            .path(&apks[0])?;
+        let before = snapshot(dev);
+        return dev
+            .run(&c, &long)
+            .and_then(|o| {
+                let mut all = o.stdout.clone();
+                all.extend_from_slice(&o.stderr);
+                success(&all, true)
+            })
+            .or_else(|e| settle_install(dev, before, e));
+    }
+    let total: u64 = sizes.iter().sum();
+    let create = flags(
+        Cmd::new("pm")
+            .lit("install-create")
+            .lit("-S")
+            .arg(&total.to_string())?,
+    );
+    let out = dev.run(&create, &Ctl::timeout(SHORT))?.stdout_text();
+    let session: u64 = out
+        .split('[')
+        .nth(1)
+        .and_then(|r| r.split(']').next())
+        .and_then(|n| n.trim().parse().ok())
+        .ok_or_else(|| AdbError::Fail(buddy_adb::text::clean_line(out.trim(), 200)))?;
+    for (i, (apk, size)) in apks.iter().zip(sizes).enumerate() {
+        let c = Cmd::new("pm")
+            .lit("install-write")
+            .lit("-S")
+            .arg(&size.to_string())?
+            .arg(&session.to_string())?
+            .arg(&format!("{i}.apk"))?
+            .path(apk)?;
+        let r = dev.run(&c, &long).and_then(|o| {
+            let mut all = o.stdout.clone();
+            all.extend_from_slice(&o.stderr);
+            success(&all, true)
+        });
+        if let Err(e) = r {
+            let _ = dev.run(
+                &Cmd::new("pm")
+                    .lit("install-abandon")
+                    .arg(&session.to_string())?,
+                &Ctl::timeout(SHORT),
+            );
+            return Err(e);
+        }
+    }
+    let before = snapshot(dev);
+    dev.run(
+        &Cmd::new("pm")
+            .lit("install-commit")
+            .arg(&session.to_string())?,
+        &Ctl::timeout(Duration::from_secs(300)),
+    )
+    .and_then(|out| success(&out.stdout, true))
+    .or_else(|e| settle_install(dev, before, e))
+}
+
 /// An app's backup: its APKs and a `meta.json` (version, SHA-256 of each
 /// APK as the phone computed it).
 pub fn backup(

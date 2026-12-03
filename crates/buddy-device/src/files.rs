@@ -261,7 +261,9 @@ pub fn rename(dev: &Device, from: &[u8], to: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub use crate::transfer::{Conflict, Progress, Report, pull, push};
+pub use crate::transfer::{
+    Conflict, Copied, FileError, Opts, Progress, Report, pull, pull_with, push, push_with,
+};
 
 pub(crate) fn mtime_secs(m: &fs::Metadata) -> i64 {
     m.modified()

@@ -531,6 +531,89 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
+        "cp" => {
+            let ops = operands(args);
+            let tree = args.iter().any(|a| a == b"-R" || a == b"-r" || a == b"-a");
+            if ops.len() != 2 {
+                sink.err(b"cp: needs 2 arguments\n")?;
+                return Ok(1);
+            }
+            let mut p = ph.lock().unwrap();
+            let Some((from, node)) = p.resolve(&ops[0]).map(|(k, n)| (k, n.clone())) else {
+                drop(p);
+                sink.err(b"cp: No such file or directory\n")?;
+                return Ok(1);
+            };
+            let mut to = normalize(&ops[1]);
+            if let Some(Node::Dir { .. }) = p.files.get(&to) {
+                let base = from.rsplit(|&c| c == b'/').next().unwrap().to_vec();
+                to.push(b'/');
+                to.extend_from_slice(&base);
+            }
+            let parent = match to.iter().rposition(|&c| c == b'/') {
+                Some(0) | None => b"/".to_vec(),
+                Some(i) => to[..i].to_vec(),
+            };
+            if !matches!(p.files.get(&parent), Some(Node::Dir { .. })) {
+                drop(p);
+                sink.err(b"cp: No such file or directory\n")?;
+                return Ok(1);
+            }
+            match node {
+                Node::File { data, mode, mtime } => {
+                    let data = p.written(data);
+                    p.files.insert(to, Node::File { data, mode, mtime });
+                    Ok(0)
+                }
+                Node::Dir { .. } if tree => {
+                    let mut prefix = from.clone();
+                    prefix.push(b'/');
+                    let all: Vec<(Vec<u8>, Node)> = p
+                        .files
+                        .iter()
+                        .filter(|(k, _)| **k == from || k.starts_with(&prefix))
+                        .map(|(k, n)| (k.clone(), n.clone()))
+                        .collect();
+                    for (k, n) in all {
+                        let mut nk = to.clone();
+                        nk.extend_from_slice(&k[from.len()..]);
+                        let n = match n {
+                            Node::File { data, mode, mtime } => Node::File {
+                                data: p.written(data),
+                                mode,
+                                mtime,
+                            },
+                            n => n,
+                        };
+                        p.files.insert(nk, n);
+                    }
+                    Ok(0)
+                }
+                _ => {
+                    drop(p);
+                    sink.err(b"cp: omitting directory\n")?;
+                    Ok(1)
+                }
+            }
+        }
+        "stat" if args.iter().any(|a| a == b"-c") => {
+            let p = ph.lock().unwrap();
+            let mut out = Vec::new();
+            let mut status = 0;
+            for t in operands(args) {
+                if p.resolve(&t).is_some() {
+                    out.extend_from_slice(format!("{}\n", p.fs_id(&t)).as_bytes());
+                } else {
+                    status = 1;
+                }
+            }
+            drop(p);
+            sink.out(&out)?;
+            if status != 0 {
+                sink.err(b"stat: No such file or directory\n")?;
+            }
+            Ok(status)
+        }
         "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"package") && args.len() == 2 => {
             let name = s(&args[1]);
             let p = ph.lock().unwrap();
@@ -807,7 +890,20 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 .and_then(|a| s(a).parse::<usize>().ok())
                 .unwrap_or(0);
             let sid: u64 = args.get(3).and_then(|a| s(a).parse().ok()).unwrap_or(0);
-            let data = sink.input(size)?;
+            let data = match args.get(5) {
+                Some(path) if path != b"-" => match pm_read(ph, path) {
+                    Ok(d) if d.len() == size => d,
+                    Ok(_) => {
+                        sink.out(b"Failure [size]\n")?;
+                        return Ok(1);
+                    }
+                    Err(m) => {
+                        sink.err(m.as_bytes())?;
+                        return Ok(1);
+                    }
+                },
+                _ => sink.input(size)?,
+            };
             let mut p = ph.lock().unwrap();
             match p.sessions.get_mut(&sid) {
                 Some(v) => {
@@ -855,8 +951,26 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 .and_then(|i| args.get(i + 1))
                 .and_then(|a| s(a).parse::<usize>().ok());
             let Some(size) = size else {
-                sink.out(b"Failure [no size]\n")?;
-                return Ok(1);
+                // a path on the phone (`pm install [-r] [-d] -- <path>`)
+                let Some(path) = operands(&args[1..]).into_iter().last() else {
+                    sink.out(b"Failure [no size]\n")?;
+                    return Ok(1);
+                };
+                return match pm_read(ph, &path) {
+                    Ok(data) if data.starts_with(b"PK\x03\x04") => {
+                        ph.lock().unwrap().installed.push(data);
+                        sink.out(b"Success\n")?;
+                        Ok(0)
+                    }
+                    Ok(_) => {
+                        sink.out(b"Failure [INSTALL_PARSE_FAILED_NOT_APK]\n")?;
+                        Ok(1)
+                    }
+                    Err(m) => {
+                        sink.err(m.as_bytes())?;
+                        Ok(1)
+                    }
+                };
             };
             let data = sink.input(size)?;
             if !data.starts_with(b"PK\x03\x04") {
@@ -871,6 +985,23 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             sink.err(b"pm: unknown command\n")?;
             Ok(1)
         }
+    }
+}
+
+/// A file the package manager reads from the phone's storage (see
+/// [`crate::Phone::pm_reads_tmp_only`]).
+fn pm_read(ph: &std::sync::Mutex<crate::Phone>, path: &[u8]) -> Result<Vec<u8>, String> {
+    let p = ph.lock().unwrap();
+    let n = normalize(path);
+    if p.pm_reads_tmp_only && !n.starts_with(b"/data/local/tmp/") {
+        return Err(format!(
+            "Error: Unable to open file: {}\nConsider using a file under /data/local/tmp/\n",
+            s(path)
+        ));
+    }
+    match p.resolve(&n) {
+        Some((_, Node::File { data, .. })) => Ok(data.clone()),
+        _ => Err(format!("Error: Unable to open file: {}\n", s(path))),
     }
 }
 

@@ -186,6 +186,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     send_fail(peer, "Permission denied")?;
                     return Ok(());
                 }
+                let content = p.written(content);
                 p.files.insert(
                     path,
                     Node::File {

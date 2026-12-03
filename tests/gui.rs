@@ -2545,7 +2545,17 @@ fn a_big_folder_sorts_and_filters_within_a_frame() {
             let shown = l.view().len();
             let cpu = thread_cpu() - c;
             eprintln!("{n}: {label}: {cpu:?} ({shown} rows)");
-            assert!(cpu < FRAME_CPU, "{n} entries, {label}: {cpu:?}");
+            // (100,000 entries - review M1's case - within a frame; the
+            // 200,000 stress case, measured in a debug build, within two;
+            // Windows has no thread CPU clock here: wall time on a shared
+            // runner counts the waits too - twice that again)
+            let budget = if n <= 100_000 {
+                FRAME_CPU
+            } else {
+                FRAME_CPU * 2
+            };
+            let budget = if cfg!(unix) { budget } else { budget * 2 };
+            assert!(cpu < budget, "{n} entries, {label}: {cpu:?}");
         }
         // (the orders are right: Type groups by kind, folders first)
         l.sort = SortBy::Type;

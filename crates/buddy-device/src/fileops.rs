@@ -606,8 +606,25 @@ pub fn remove_sources(
     folders: &[Vec<u8>],
     cancel: &Cancel,
 ) -> Result<u64> {
-    if !files_done.is_empty() {
-        files::delete(dev, files_done, cancel)?;
+    // the files: `rm -f`, never recursive (a folder that took a copied
+    // file's place since is not removed), each checked against the roots
+    for p in files_done {
+        if !files::may_delete(p) {
+            return Err(AdbError::Refused(format!(
+                "{} is never deleted",
+                buddy_adb::text::show_bytes(p, 200)
+            )));
+        }
+    }
+    for c in dev.with_paths(&Cmd::new("rm").lit("-f").lit("--"), files_done)? {
+        if cancel.is_cancelled() {
+            return Err(AdbError::Cancelled);
+        }
+        dev.still_same(cancel)?;
+        dev.run_ok(
+            &c,
+            &Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel),
+        )?;
     }
     let mut dirs: Vec<Vec<u8>> = folders
         .iter()

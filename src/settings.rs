@@ -54,6 +54,12 @@ pub struct Settings {
     pub update_checked: Option<u64>,
     /// A version the user skipped: not offered by the automatic check.
     pub update_skip: Option<String>,
+    /// Files: hidden files (a dot first) shown.
+    pub show_hidden: bool,
+    /// Apps' "Install APK…": the last folder on this computer ...
+    pub apk_pc_folder: Option<PathBuf>,
+    /// ... and on the phone (as text; a path that is not UTF-8 is not kept).
+    pub apk_phone_folder: Option<String>,
 }
 
 /// A value read whatever it is: a string as it is, anything else as an
@@ -99,6 +105,9 @@ impl Default for Settings {
             update_check: None,
             update_checked: None,
             update_skip: None,
+            show_hidden: false,
+            apk_pc_folder: None,
+            apk_phone_folder: None,
         }
     }
 }

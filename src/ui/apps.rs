@@ -1,6 +1,8 @@
 //! Apps: the list with a search, and what can be done to one - install
-//! (drop an APK on the window, or pick it in the Files tab's PC side),
-//! force stop, export the APK, clear data and uninstall (both asked first).
+//! (drop an APK on the window, "Install APK…" - a browser of this
+//! computer's or the phone's folders - or a right click on an APK in the
+//! Files tab), force stop, export the APK, clear data and uninstall (both
+//! asked first).
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -9,9 +11,11 @@ use buddy_device::Device;
 use buddy_device::packages::{Details, InstallOptions, Package};
 use egui::{RichText, Ui};
 
+use super::filelist::{self, Listing};
 use super::{AskAction, AskOut, delayed_spinner, error_label};
-use crate::jobs::{DeviceKey, Jobs};
-use crate::ops;
+use crate::jobs::{DeviceKey, Jobs, ListTo};
+use crate::ops::{self, ApkSource, LocalEntry};
+use buddy_device::files::RemoteEntry;
 
 #[derive(Default)]
 pub struct AppsPane {
@@ -32,6 +36,120 @@ pub struct AppsPane {
     details_for: Option<String>,
     /// The selected app's part, as tall as it was the last frame.
     details_h: Option<f32>,
+    /// "Install APK…": the browser, while open.
+    pub picker: Option<ApkPicker>,
+    /// The browser's last folder on this computer and on the phone (kept
+    /// in the settings).
+    pub last_pc_dir: Option<PathBuf>,
+    pub last_phone_dir: Option<Vec<u8>>,
+}
+
+/// Where the browser looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickFrom {
+    Pc,
+    Phone,
+}
+
+/// "Install APK…": this computer's or the phone's folders, an APK (or a
+/// base and its splits) picked and installed.
+pub struct ApkPicker {
+    pub from: PickFrom,
+    pub pc_path: PathBuf,
+    pc_edit: String,
+    pub pc: Listing<LocalEntry>,
+    pub phone_path: Vec<u8>,
+    phone_edit: String,
+    pub phone: Listing<RemoteEntry>,
+    listed_pc: bool,
+    listed_phone: bool,
+}
+
+impl ApkPicker {
+    fn new(pc: PathBuf, phone: Vec<u8>) -> ApkPicker {
+        ApkPicker {
+            from: PickFrom::Pc,
+            pc_edit: pc.display().to_string(),
+            pc_path: pc,
+            pc: Listing::default(),
+            phone_edit: String::from_utf8_lossy(&phone).into_owned(),
+            phone_path: phone,
+            phone: Listing::default(),
+            listed_pc: false,
+            listed_phone: false,
+        }
+    }
+
+    fn go_pc(&mut self, jobs: &Jobs, key: &DeviceKey, p: PathBuf) {
+        self.pc_edit = p.display().to_string();
+        self.pc_path = p.clone();
+        self.pc.loading_since = Some(Instant::now());
+        self.listed_pc = true;
+        ops::list_local(jobs, key.clone(), p, ListTo::Picker);
+    }
+
+    fn go_phone(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, p: Vec<u8>) {
+        self.phone_edit = String::from_utf8_lossy(&p).into_owned();
+        self.phone_path = p.clone();
+        self.phone.loading_since = Some(Instant::now());
+        self.listed_phone = true;
+        ops::list_remote(jobs, key.clone(), dev.clone(), p, ListTo::Picker);
+    }
+
+    /// How many APKs are selected in the source shown (0 when anything
+    /// else is selected too).
+    fn apks_selected(&self) -> usize {
+        let (sel, ok): (usize, usize) = match self.from {
+            PickFrom::Pc => (
+                self.pc.selected.len(),
+                self.pc
+                    .selected
+                    .iter()
+                    .filter_map(|&i| self.pc.items.get(i))
+                    .filter(|e| !e.is_dir && filelist::is_apk(e.name.as_bytes()))
+                    .count(),
+            ),
+            PickFrom::Phone => (
+                self.phone.selected.len(),
+                self.phone
+                    .selected
+                    .iter()
+                    .filter_map(|&i| self.phone.items.get(i))
+                    .filter(|e| !e.is_dir() && filelist::is_apk(&e.name))
+                    .count(),
+            ),
+        };
+        if sel == ok { ok } else { 0 }
+    }
+
+    /// The APKs selected in the source shown.
+    fn chosen(&mut self) -> Option<ApkSource> {
+        match self.from {
+            PickFrom::Pc => {
+                let sel = self.pc.selection();
+                let v: Vec<PathBuf> = sel
+                    .iter()
+                    .filter_map(|&i| self.pc.items.get(i))
+                    .filter(|e| !e.is_dir && filelist::is_apk(e.name.as_bytes()))
+                    .map(|e| e.path.clone())
+                    .collect();
+                (!v.is_empty() && v.len() == sel.len()).then_some(ApkSource::Pc(v))
+            }
+            PickFrom::Phone => {
+                let sel = self.phone.selection();
+                let v: Vec<Vec<u8>> = sel
+                    .iter()
+                    .filter_map(|&i| self.phone.items.get(i))
+                    .filter(|e| !e.is_dir() && filelist::is_apk(&e.name))
+                    .map(|e| buddy_device::files::join(&self.phone_path, &e.name))
+                    .collect();
+                (!v.is_empty() && v.len() == sel.len()).then_some(ApkSource::Phone {
+                    paths: v,
+                    from: None,
+                })
+            }
+        }
+    }
 }
 
 impl AppsPane {
@@ -77,25 +195,18 @@ impl AppsPane {
         self.downgrade = on;
     }
 
-    /// An install that may downgrade: asked first (gate B).
-    fn ask_downgrade(&mut self, apks: Vec<PathBuf>) {
-        let names: Vec<String> = apks
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            })
-            .collect();
-        self.pending_ask = Some((
+    /// An install that may downgrade: the question (gate B).
+    fn downgrade_question(src: ApkSource) -> (String, String, String, AskAction) {
+        let names = src.names();
+        (
             "Install an older version".into(),
             format!(
                 "Install {} with \"allow older version\" on? An older version over a newer one can lose the app's data or bring back fixed security problems.",
                 names.join(", ")
             ),
             "Install".into(),
-            AskAction::InstallDowngrade(apks),
-        ));
+            AskAction::InstallDowngrade(src),
+        )
     }
 
     pub fn install_split(
@@ -105,29 +216,257 @@ impl AppsPane {
         dev: &Device,
         apks: Vec<PathBuf>,
     ) {
-        if self.downgrade {
-            self.ask_downgrade(apks);
-            return;
+        if let Some(a) = self.install_src(jobs, key, dev, ApkSource::Pc(apks)) {
+            self.pending_ask = Some(a);
         }
-        let opts = InstallOptions {
-            replace: self.replace,
-            downgrade: self.downgrade,
-            grant: false,
-        };
-        ops::install_split(jobs, key.clone(), dev.clone(), apks, opts);
     }
 
     pub fn install(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, apk: PathBuf) {
+        if let Some(a) = self.install_src(jobs, key, dev, ApkSource::Pc(vec![apk])) {
+            self.pending_ask = Some(a);
+        }
+    }
+
+    /// The install path every install takes: this pane's "replace", and
+    /// "allow older version" asked first (the question is returned, gate B).
+    pub fn install_src(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        src: ApkSource,
+    ) -> Option<(String, String, String, AskAction)> {
         if self.downgrade {
-            self.ask_downgrade(vec![apk]);
-            return;
+            return Some(Self::downgrade_question(src));
         }
         let opts = InstallOptions {
             replace: self.replace,
-            downgrade: self.downgrade,
+            downgrade: false,
             grant: false,
         };
-        ops::install(jobs, key.clone(), dev.clone(), apk, opts);
+        ops::install_apks(jobs, key.clone(), dev.clone(), src, opts);
+        None
+    }
+
+    /// The browser's listing of this computer.
+    pub fn picker_local_listed(&mut self, path: PathBuf, result: Result<Vec<LocalEntry>, String>) {
+        if let Some(p) = &mut self.picker
+            && p.pc_path == path
+        {
+            p.pc.loading_since = None;
+            match result {
+                Ok(v) => {
+                    p.pc.set_items(v);
+                    p.pc.error = None;
+                }
+                Err(e) => p.pc.error = Some(e),
+            }
+        }
+    }
+
+    /// The browser's listing of the phone.
+    pub fn picker_remote_listed(
+        &mut self,
+        path: Vec<u8>,
+        result: Result<Vec<RemoteEntry>, String>,
+    ) {
+        if let Some(p) = &mut self.picker
+            && p.phone_path == path
+        {
+            p.phone.loading_since = None;
+            match result {
+                Ok(v) => {
+                    p.phone.set_items(v);
+                    p.phone.error = None;
+                }
+                Err(e) => p.phone.error = Some(e),
+            }
+        }
+    }
+
+    /// Opens "Install APK…" (in the folders it was last in).
+    pub fn open_picker(&mut self, pc_folder: &Path) {
+        if self.picker.is_none() {
+            self.picker = Some(ApkPicker::new(
+                self.last_pc_dir
+                    .clone()
+                    .unwrap_or_else(|| pc_folder.to_path_buf()),
+                self.last_phone_dir
+                    .clone()
+                    .unwrap_or_else(|| b"/sdcard/Download".to_vec()),
+            ));
+        }
+    }
+
+    /// The browser's window.
+    fn picker_ui(&mut self, ctx: &egui::Context, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let Some(p) = &mut self.picker else { return };
+        // (each source listed when first shown)
+        match p.from {
+            PickFrom::Pc if !p.listed_pc => {
+                let at = p.pc_path.clone();
+                p.go_pc(jobs, key, at);
+            }
+            PickFrom::Phone if !p.listed_phone => {
+                let at = p.phone_path.clone();
+                p.go_phone(jobs, key, dev, at);
+            }
+            _ => {}
+        }
+        let mut open = true;
+        let mut install: Option<ApkSource> = None;
+        let mut close = false;
+        egui::Window::new("Install APK")
+            .id(egui::Id::unique("apk-picker"))
+            .open(&mut open)
+            .default_size([620.0, 440.0])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut p.from, PickFrom::Pc, "This computer");
+                    ui.selectable_value(&mut p.from, PickFrom::Phone, "Phone");
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("⬆").on_hover_text("Up").clicked() {
+                        match p.from {
+                            PickFrom::Pc => {
+                                if let Some(up) = p.pc_path.parent().map(Path::to_path_buf) {
+                                    p.go_pc(jobs, key, up);
+                                }
+                            }
+                            PickFrom::Phone => {
+                                let up = buddy_device::files::parent(&p.phone_path);
+                                p.go_phone(jobs, key, dev, up);
+                            }
+                        }
+                    }
+                    let l = ui.label("Folder:");
+                    let edit = match p.from {
+                        PickFrom::Pc => &mut p.pc_edit,
+                        PickFrom::Phone => &mut p.phone_edit,
+                    };
+                    let r = ui
+                        .add(egui::TextEdit::singleline(edit).desired_width(f32::INFINITY))
+                        .labelled_by(l.id);
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        match p.from {
+                            PickFrom::Pc => {
+                                let to = PathBuf::from(p.pc_edit.clone());
+                                p.go_pc(jobs, key, to);
+                            }
+                            PickFrom::Phone => {
+                                let to = p.phone_edit.clone().into_bytes();
+                                if to.starts_with(b"/") {
+                                    p.go_phone(jobs, key, dev, to);
+                                }
+                            }
+                        }
+                    }
+                });
+                let (loading, err) = match p.from {
+                    PickFrom::Pc => (p.pc.loading_since, p.pc.error.clone()),
+                    PickFrom::Phone => (p.phone.loading_since, p.phone.error.clone()),
+                };
+                delayed_spinner(ui, loading);
+                if let Some(e) = err {
+                    error_label(ui, &e);
+                }
+                ui.label(
+                    RichText::new("Pick an .apk - or a base and its splits (Ctrl-click) - and Install. A double click opens a folder or installs an APK.")
+                        .weak()
+                        .small(),
+                );
+                // (a window's room is the screen's: the table a fixed height,
+                // its buttons below it in the window)
+                let h = (ui.available_height() - 48.0).clamp(160.0, 300.0);
+                let mut none = |_: &mut Ui, _: Option<filelist::MenuRow>| {};
+                let open_row = match p.from {
+                    PickFrom::Pc => {
+                        filelist::table::<_, ()>(ui, &mut p.pc, "pick-pc", h, true, &mut none, false).open
+                    }
+                    PickFrom::Phone => {
+                        filelist::table::<_, ()>(ui, &mut p.phone, "pick-phone", h, true, &mut none, false)
+                            .open
+                    }
+                };
+                if let Some(i) = open_row {
+                    match p.from {
+                        PickFrom::Pc => {
+                            if let Some(e) = p.pc.items.get(i) {
+                                if e.is_dir {
+                                    let to = e.path.clone();
+                                    p.go_pc(jobs, key, to);
+                                } else if filelist::is_apk(e.name.as_bytes()) {
+                                    install = Some(ApkSource::Pc(vec![e.path.clone()]));
+                                }
+                            }
+                        }
+                        PickFrom::Phone => {
+                            if let Some(e) = p.phone.items.get(i) {
+                                let path = buddy_device::files::join(&p.phone_path, &e.name);
+                                if e.is_dir() {
+                                    p.go_phone(jobs, key, dev, path);
+                                } else if filelist::is_apk(&e.name) {
+                                    install = Some(ApkSource::Phone {
+                                        paths: vec![path],
+                                        from: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    // (the selection only: no pass over the folder a frame)
+                    let n = p.apks_selected();
+                    let label = if n > 1 {
+                        format!("Install {n} APKs (one app)")
+                    } else {
+                        "Install the APK".to_owned()
+                    };
+                    if ui
+                        .add_enabled(n > 0, egui::Button::new(label))
+                        .on_disabled_hover_text("Select .apk files only")
+                        .clicked()
+                    {
+                        install = p.chosen();
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if let Some(src) = install {
+            self.last_pc_dir = Some(p.pc_path.clone());
+            self.last_phone_dir = Some(p.phone_path.clone());
+            self.picker = None;
+            if let Some(a) = self.install_src(jobs, key, dev, src) {
+                self.pending_ask = Some(a);
+            }
+            return;
+        }
+        if !open || close {
+            self.last_pc_dir = Some(p.pc_path.clone());
+            self.last_phone_dir = Some(p.phone_path.clone());
+            self.picker = None;
+        }
+    }
+
+    /// The browser's Install (as its button; for the tests): the APKs
+    /// selected in the source shown.
+    pub fn picker_install(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) -> bool {
+        let Some(src) = self.picker.as_mut().and_then(ApkPicker::chosen) else {
+            return false;
+        };
+        if let Some(p) = &self.picker {
+            self.last_pc_dir = Some(p.pc_path.clone());
+            self.last_phone_dir = Some(p.phone_path.clone());
+        }
+        self.picker = None;
+        if let Some(a) = self.install_src(jobs, key, dev, src) {
+            self.pending_ask = Some(a);
+        }
+        true
     }
 
     pub fn ui(
@@ -143,6 +482,7 @@ impl AppsPane {
             self.started = true;
             self.load(jobs, key, dev);
         }
+        self.picker_ui(&ui.ctx().clone(), jobs, key, dev);
         if let Some(a) = self.pending_ask.take() {
             *ask = Some(a);
         }
@@ -156,13 +496,21 @@ impl AppsPane {
                 .labelled_by(l.id);
             ui.checkbox(&mut self.show_system, "System apps");
         });
-        ui.horizontal(|ui| {
-            ui.label("Install APK:");
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Install APK…")
+                .on_hover_text("Pick an APK on this computer or on the phone")
+                .clicked()
+            {
+                self.open_picker(pc_folder);
+            }
+            let l = ui.label("or its path:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.install_path)
                     .hint_text("path of an .apk on this computer - or drop one on the window")
                     .desired_width(320.0),
-            );
+            )
+            .labelled_by(l.id);
             ui.checkbox(&mut self.replace, "replace");
             ui.checkbox(&mut self.downgrade, "allow older version")
                 .on_hover_text("Installs a lower version over a newer one (pm install -d).");

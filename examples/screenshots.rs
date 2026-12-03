@@ -311,6 +311,52 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             };
             session_mut(&mut h.state_mut().app).files.select(true, i);
             steps_until(h, "the preview", |a| session(a).files.preview.is_some());
+            // (0.1.2) a copy to this computer done, in the job list, and a
+            // second photo Ctrl-clicked: the status line's count and size
+            {
+                let app = &mut h.state_mut().app;
+                let jobs = app.jobs.clone();
+                let s = session_mut(app);
+                let (key, dev) = (s.key.clone(), s.device.clone().unwrap());
+                let job = axross_android_buddy::fileops::FileJob {
+                    srcs: axross_android_buddy::fileops::Srcs::Phone(vec![
+                        b"/sdcard/DCIM/Camera/IMG_20261124_190533.jpg".to_vec(),
+                    ]),
+                    dest: axross_android_buddy::fileops::Dest::Pc(s.files.local_path.clone()),
+                    moving: false,
+                    conflict: buddy_device::files::Conflict::Skip,
+                };
+                s.files.start_job(&jobs, &key, Some(&dev), job, None);
+            }
+            steps_until(h, "the copy done", |a| {
+                session(a)
+                    .files
+                    .transfers
+                    .iter()
+                    .all(|t| t.result.is_some())
+                    && session(a)
+                        .files
+                        .local
+                        .items
+                        .iter()
+                        .any(|e| e.name == "IMG_20261124_190533.jpg")
+                    && session(a).files.local.loading_since.is_none()
+                    && session(a).files.remote.loading_since.is_none()
+            });
+            let j = {
+                let a = &h.state().app;
+                session(a)
+                    .files
+                    .remote
+                    .items
+                    .iter()
+                    .position(|e| e.name == b"IMG_20261124_190533.jpg")
+                    .expect("the second photo listed")
+            };
+            session_mut(&mut h.state_mut().app)
+                .files
+                .remote
+                .click(j, egui::Modifiers::COMMAND);
         }
         Shot::Apps => {
             until_label(h, "com.fernweh.trails");

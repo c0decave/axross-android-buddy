@@ -1,0 +1,45 @@
+{
+ "name": "qrcodegen",
+ "versions": {
+  "1.8.0": {
+   "accepted_findings": [],
+   "archive": {
+    "build_scripts": {},
+    "files": 6,
+    "links": "",
+    "manifest": "b41137a7118e86526dddd7e22b3bb3073b38b581d3631ec782def3413780eb2e",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142",
+    "vcs": {
+     "git": {
+      "sha1": "720f62bddb7226106071d4728c292cb1df519ceb"
+     }
+    }
+   },
+   "crates_io": {
+    "checksum": "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142",
+    "crate_size": 15014,
+    "created_at": "2022-04-17T04:30:08.593991Z",
+    "description": "High-quality QR Code generator library",
+    "license": "MIT",
+    "published_by": "nayuki",
+    "repository": "https://github.com/nayuki/QR-Code-generator"
+   },
+   "name": "qrcodegen",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-03",
+    "note": "New for buddy 0.2.0 (the Wi-Fi pairing QR code, src/wifi.rs). Read in full: one file src/lib.rs (1302 lines), #![forbid(unsafe_code)], no build script, no proc macro, no dependencies, no binary, no features; uses only std::cmp/convert/fmt/error - no I/O, no env, no threads, no network, no fs. Pure QR encoding (segments, Reed-Solomon, masks, penalty). Checksum = crates.io's; .cargo_vcs_info sha1 720f62bd = upstream tag v1.8.0 (git ls-remote), and src/lib.rs is byte-identical to github.com/nayuki/QR-Code-generator at that commit (rust/src/lib.rs). Published by nayuki 2022-04-17 (well past 14 days); MIT. Chosen over an own encoder: Project Nayuki's reference implementation, dependency-free and small."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "1.8.0"
+  }
+ }
+}

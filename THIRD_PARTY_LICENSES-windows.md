@@ -126,6 +126,7 @@ LICENSE (Apache-2.0).
 | proc-macro2 | 1.0.107 | MIT OR Apache-2.0 |
 | profiling | 1.0.18 | MIT OR Apache-2.0 |
 | pxfm | 0.1.30 | BSD-3-Clause OR Apache-2.0 |
+| qrcodegen | 1.8.0 | MIT |
 | quick-error | 2.0.1 | MIT/Apache-2.0 |
 | quote | 1.0.47 | MIT OR Apache-2.0 |
 | range-alloc | 0.1.5 | MIT OR Apache-2.0 |
@@ -450,7 +451,7 @@ Apache License
    limitations under the License.
 ```
 
-### accesskit 0.25.2 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_windows 0.35.2 (standard text: MIT), color 0.3.3 (LICENSE-MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), profiling 1.0.18 (standard text: MIT)
+### accesskit 0.25.2 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_windows 0.35.2 (standard text: MIT), color 0.3.3 (LICENSE-MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), profiling 1.0.18 (standard text: MIT), qrcodegen 1.8.0 (standard text: MIT)
 
 ```text
 MIT License

@@ -241,3 +241,69 @@ fn the_help_and_version_stay_and_say_so() {
     assert!(out.contains("axross-android-buddy "), "{out:?}");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Review 9, L1: the detached child's marker leaves its environment when
+/// it is taken - a pipe or not - so nothing the program starts (adb,
+/// `xdg-open`, the browser, a terminal from a file manager and a buddy
+/// from that) inherits it. In a process of its own: the environment is
+/// changed there.
+#[test]
+fn the_marker_is_not_passed_on() {
+    if std::env::var_os("BUDDY_TEST_MARKER_CHILD").is_some() {
+        marker_child();
+        return;
+    }
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "the_marker_is_not_passed_on",
+            "--exact",
+            "--test-threads=1",
+            "--nocapture",
+        ])
+        .env("BUDDY_TEST_MARKER_CHILD", "1")
+        .env_remove("BUDDY_DETACHED")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("the marker child: done"), "{said}");
+}
+
+fn marker_child() {
+    use axross_android_buddy::detach::{MARKER, report_started, take_marker};
+    // what a program it starts sees
+    let inherited = || {
+        let out = Command::new("sh")
+            .args(["-c", "printf %s \"${BUDDY_DETACHED-none}\""])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // a number that is no pipe of this process: not taken, still removed
+    // SAFETY: this process runs this one test, on one thread
+    unsafe { std::env::set_var(MARKER, "987") };
+    assert!(!take_marker());
+    assert_eq!(std::env::var_os(MARKER), None);
+    assert_eq!(inherited(), "none");
+    // the parent's pipe: taken, removed, and the word reaches it
+    let mut fds = [0; 2];
+    // SAFETY: pipe() fills the two numbers, owned here from now on
+    assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: as above
+    unsafe { std::env::set_var(MARKER, fds[1].to_string()) };
+    assert!(take_marker());
+    assert_eq!(std::env::var_os(MARKER), None);
+    assert_eq!(inherited(), "none");
+    report_started();
+    // SAFETY: the read end, owned here
+    let mut r = unsafe { File::from_raw_fd(fds[0]) };
+    let mut word = String::new();
+    r.read_to_string(&mut word).unwrap();
+    assert_eq!(word, "started\n");
+    println!("the marker child: done");
+}

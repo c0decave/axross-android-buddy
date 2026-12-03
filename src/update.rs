@@ -31,8 +31,12 @@
 //! must name the new version), written beside the old one and synced, then
 //! one rename replaces it - Windows, which does not let a running program be
 //! overwritten, renames the old one to `<name>.old` first (removed at the
-//! next start, [`cleanup`]). A companion APK beside the program is replaced
-//! by the archive's. A folder that cannot be written (`/usr/bin`, a
+//! next start, [`cleanup`]; on other systems a `.old` is the user's and
+//! stays). The companion APK this program's release put beside it
+//! ([`shipped_apk`]) is replaced by the archive's; no other APK there is
+//! touched. The archive's download ends when no data came for [`STALL`],
+//! or after [`archive_time_limit`], which grows with its size so a slow
+//! link can update. A folder that cannot be written (`/usr/bin`, a
 //! read-only or quarantined macOS app) is not touched: the window says to
 //! update with the package manager, or links the release. A failure or a
 //! cancel at any step before the rename leaves the program as it was.
@@ -1153,9 +1157,15 @@ fn create_new(path: &Path) -> std::io::Result<File> {
 
 // gui-worker: the update's worker only
 /// *bytes* into a new temporary file in *folder*, synced (mode: *like*'s
-/// read and run bits, the owner's always; None: 0644).
-fn write_temp(folder: &Path, bytes: &[u8], like: Option<&Path>) -> Result<PathBuf, String> {
-    let path = folder.join(format!("{TEMP_PREFIX}{}", unique()));
+/// read and run bits, the owner's always; None: 0644), its name ending in
+/// *suffix* (".exe": Windows runs a program by that name only).
+fn write_temp(
+    folder: &Path,
+    bytes: &[u8],
+    like: Option<&Path>,
+    suffix: &str,
+) -> Result<PathBuf, String> {
+    let path = folder.join(format!("{TEMP_PREFIX}{}{suffix}", unique()));
     let written = create_new(&path).and_then(|mut f| {
         f.write_all(bytes)?;
         f.sync_all()
@@ -1227,9 +1237,11 @@ fn replace(new: &Path, target: &Path) -> std::io::Result<()> {
 // gui-worker: main() before the window
 /// At the start: the old program Windows' update left (`<name>.old`), and
 /// an update's temporary files an hour old (a crash, a closed window).
+/// Only Windows' update makes a `.old`: on other systems one is the user's
+/// (a backup copy) and stays (review 9, L3).
 pub fn cleanup(exe: &Path) {
     let old = old_of(exe);
-    if fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
+    if cfg!(windows) && fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
         let _ = fs::remove_file(&old);
     }
     let Some(folder) = exe.parent() else { return };
@@ -1307,17 +1319,40 @@ pub fn version_test(path: &Path, version: Version) -> Result<(), String> {
     }
 }
 
-/// A program file another thread's spawn holds for a moment (ETXTBSY).
+/// A program file held for a moment: another thread's spawn between its
+/// fork and exec (ETXTBSY); on Windows a virus scanner reading the new
+/// file (ERROR_SHARING_VIOLATION).
 fn busy(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
         e.raw_os_error() == Some(libc::ETXTBSY)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        // (ERROR_SHARING_VIOLATION)
+        e.raw_os_error() == Some(32)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = e;
         false
     }
+}
+
+/// The archive's download: no data for this long ends it (and the
+/// connection and the answer wait as long at most).
+pub const STALL: Duration = Duration::from_secs(30);
+/// The slowest rate the archive's overall limit allows for: 32 KiB/s,
+/// about 256 kbit/s - a quarter of a 1 Mbit/s link.
+pub const SLOWEST_RATE: u64 = 32 << 10;
+
+/// The archive's overall time limit (review 9, L4): the four *stall*s
+/// every other request gets, plus its *size* at [`SLOWEST_RATE`] - a 15 MB
+/// archive about 10 minutes, the largest allowed ([`MAX_ARCHIVE_BYTES`])
+/// a little over 2 hours. A link that stops ends it after one *stall*;
+/// Cancel ends it at any time.
+pub fn archive_time_limit(stall: Duration, size: u64) -> Duration {
+    stall * 4 + Duration::from_secs(size.min(MAX_ARCHIVE_BYTES) / SLOWEST_RATE)
 }
 
 /// The progress of a download: bytes done and the total.
@@ -1392,29 +1427,23 @@ pub fn install(
     }
     let unpacked = unpack(name, &bytes, install.program_name())?;
     drop(bytes);
-    let program = write_temp(&folder, &unpacked.program, Some(&install.exe))?;
+    // (Windows: an .exe, the name it runs - review 9, L5)
+    let suffix = if install.os == "windows" { ".exe" } else { "" };
+    let program = write_temp(&folder, &unpacked.program, Some(&install.exe), suffix)?;
     temps.0.push(program.clone());
     drop(unpacked.program);
     test(&program, offer.release.version)?;
-    // the companion APK of the archive, when one lies beside the program
+    // the companion APK of the archive, in place of the one this
+    // program's release put beside it - no other: an APK of another name
+    // there is the user's (review 9, L3)
     let mut apk_plan = None;
     if let (Some((apk_name, apk)), Some(dir)) = (&unpacked.apk, install.apk_dir()) {
-        let beside: Vec<PathBuf> = fs::read_dir(&dir)
-            .map(|d| {
-                d.flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.file_name()
-                            .is_some_and(|n| companion_apk_name(&n.to_string_lossy()))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        if !beside.is_empty() {
-            match write_temp(&dir, apk, None) {
+        let shipped = dir.join(shipped_apk());
+        if fs::symlink_metadata(&shipped).is_ok_and(|m| m.is_file()) {
+            match write_temp(&dir, apk, None, "") {
                 Ok(t) => {
                     temps.0.push(t.clone());
-                    apk_plan = Some((t, dir.join(apk_name), beside));
+                    apk_plan = Some((t, dir.join(apk_name), shipped));
                 }
                 Err(e) => log::warn!("update: the companion APK is not replaced: {e}"),
             }
@@ -1432,12 +1461,12 @@ pub fn install(
     })?;
     temps.remove(&program);
     let mut note = None;
-    if let Some((temp, target, old)) = apk_plan {
+    if let Some((temp, target, shipped)) = apk_plan {
         match fs::rename(&temp, &target) {
             Ok(()) => {
                 temps.remove(&temp);
-                for o in old.iter().filter(|o| **o != target) {
-                    let _ = fs::remove_file(o);
+                if shipped != target {
+                    let _ = fs::remove_file(&shipped);
                 }
             }
             Err(e) => {
@@ -1456,6 +1485,12 @@ pub fn install(
         exe: install.exe.clone(),
         note,
     })
+}
+
+/// The companion APK this program's release put beside it (the one it
+/// needs): the one an update replaces.
+pub fn shipped_apk() -> String {
+    crate::companion_get::apk_name(buddy_companion::setup::NEEDED_RELEASE)
 }
 
 /// Temporary files removed when dropped (a failure on the way).
@@ -1483,7 +1518,8 @@ impl Drop for Temps {
 static RESTART: OnceLock<PathBuf> = OnceLock::new();
 
 /// "Restart now": the program at *exe* is started once this one's window
-/// has closed (main).
+/// has closed (main). Called as the window closes (`Window::on_exit`),
+/// never before: a close that is taken back arms nothing.
 pub fn request_restart(exe: PathBuf) {
     let _ = RESTART.set(exe);
 }
@@ -1680,9 +1716,11 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"new");
         assert_eq!(fs::read(old_of(&target)).unwrap(), b"old");
         assert!(!new.exists());
-        // the next start removes it
+        // the next start removes it - on Windows, whose update made it;
+        // elsewhere a `.old` is the user's and stays (review 9, L3)
         cleanup(&target);
-        assert!(!old_of(&target).exists());
+        assert_eq!(old_of(&target).exists(), !cfg!(windows));
+        let _ = fs::remove_file(old_of(&target));
         assert_eq!(fs::read(&target).unwrap(), b"new");
         // a new program that is not there: the old one stays in place
         let e = replace_by_renaming(&dir.join("missing"), &target);

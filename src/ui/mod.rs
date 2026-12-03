@@ -1087,7 +1087,14 @@ impl App {
                 self.allow_quit = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Some(false) => self.quit_ask = false,
+            Some(false) => {
+                self.quit_ask = false;
+                // (the window stays: a "Restart now" behind this close is
+                // taken back - review 9, L2)
+                if self.update.restart.take().is_some() {
+                    log::info!("update: the restart was taken back (keep waiting)");
+                }
+            }
             None => {}
         }
     }
@@ -1512,6 +1519,11 @@ impl eframe::App for Window {
     }
 
     fn on_exit(&mut self) {
+        // the window really closes: "Restart now" starts the new program
+        // once main is done with this one
+        if let Some(exe) = self.app.update.restart.take() {
+            crate::update::request_restart(exe);
+        }
         self.app.shutdown();
     }
 }

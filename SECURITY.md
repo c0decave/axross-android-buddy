@@ -156,7 +156,8 @@ asks `api.github.com/repos/c0decave/axross-android-buddy/releases/latest`
 and fetches the release's `SHA256SUMS.sig` and `SHA256SUMS`: only these
 hosts and GitHub's download hosts above, over https, redirects followed
 one by one to those hosts only, every answer bounded (an archive at most
-256 MB), time-outs on every step. Nothing is sent but the requests: no
+256 MB), time-outs on every step (the archive: no data for 30 s, or a
+limit that grows with its size). Nothing is sent but the requests: no
 identifier, no settings, nothing about the phones. The proxy rules below
 apply as they do to the companion's download.
 

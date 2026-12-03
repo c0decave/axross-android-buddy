@@ -92,7 +92,7 @@ and in the first test on a real phone.
   it in the terminal; a start from a desktop entry or the Finder is as
   before, and Windows' GUI program needed nothing.
 - **crates.io:** `cargo install --locked axross-android-buddy` builds the
-  program from crates.io (Rust 1.100 or later). Its library crates are
+  program from crates.io (Rust 1.99 or later). Its library crates are
   published beside it as `axross-buddy-<x>` (in Rust still `buddy_<x>`);
   the tests' fake phones stay unpublished. A cargo install is updated
   with cargo: the updater tells it (built from crates.io or git, or in
@@ -119,6 +119,28 @@ and in the first test on a real phone.
   count, not for 10 s (it failed once on a fully loaded machine); the
   settings test saves to a file of its own (another test's app saving to
   the shared one made it fail now and then).
+- **Review 9's fixes** (the updater and leaving the terminal):
+  - **Restart now** followed by **Keep waiting** at the question that
+    closing a busy window asks takes the restart back: a later close no
+    longer starts the program again.
+  - **Your files beside the program stay:** an update replaces only the
+    companion APK its release put there (other `axross-android-companion-*.apk`
+    files are left alone), and the start removes a `<program>.old` on
+    Windows only (where the update makes one) - on Linux and macOS it is
+    yours, a backup copy, say.
+  - **Slow links update:** the archive's download ends only when no data
+    came for 30 s, or after a limit that grows with its size (about
+    10 minutes for 15 MB), not after a fixed 2 minutes; at about 1 Mbit/s
+    every update failed before. A failure still changes nothing.
+  - **Windows:** the new program is written and run under an `.exe` name,
+    a file a virus scanner holds for a moment is tried again, and CI's
+    Windows runner runs the whole update, the running program renamed
+    away included.
+  - The detached program removes its marker (`BUDDY_DETACHED`) from its
+    environment, so nothing it starts - adb, the browser, a terminal and
+    a buddy started from that - inherits it.
+  - **crates.io:** `cargo install` needs Rust 1.99 or later (it said
+    1.100, the release builds' Rust; 1.99 builds it too).
 
 ## 0.1.0 - 2026-12-02
 

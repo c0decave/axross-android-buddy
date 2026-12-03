@@ -437,17 +437,27 @@ pub struct Web {
 
 #[cfg(feature = "net")]
 impl Web {
+    /// Each step at most *timeout*, a whole request at most 4 times that.
     pub fn new(https_only: bool, timeout: Duration) -> Web {
+        Web::with_limits(https_only, timeout, timeout * 4)
+    }
+
+    /// A large download's limits (the update's archive, review 9, L4):
+    /// *stall* - the longest wait for the connection, the answer and each
+    /// next piece of the body, so a link that stops ends it; *overall* -
+    /// the whole request, its body included (ureq's global time-out),
+    /// generous enough for a slow link that keeps coming.
+    pub fn with_limits(https_only: bool, stall: Duration, overall: Duration) -> Web {
         let proxy = ureq::Proxy::try_from_env();
         let config = ureq::Agent::config_builder()
             .https_only(https_only)
             .max_redirects(0)
             .http_status_as_error(false)
             .proxy(proxy.clone())
-            .timeout_connect(Some(timeout.min(Duration::from_secs(15))))
-            .timeout_recv_response(Some(timeout))
-            .timeout_per_read(Some(timeout))
-            .timeout_global(Some(timeout * 4))
+            .timeout_connect(Some(stall.min(Duration::from_secs(15))))
+            .timeout_recv_response(Some(stall))
+            .timeout_per_read(Some(stall))
+            .timeout_global(Some(overall))
             .user_agent(concat!("axross-android-buddy/", env!("CARGO_PKG_VERSION")))
             .build();
         Web {

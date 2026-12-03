@@ -387,7 +387,7 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
 - **Windows 10/11 x64**: unpack the zip and start
   `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
   may warn about an unknown publisher: More info → Run anyway.
-- **From crates.io**, built on this computer (Rust 1.100 or later and a
+- **From crates.io**, built on this computer (Rust 1.99 or later and a
   C compiler, for `ring`; the window's system libraries are loaded at
   run time, no development packages are needed):
 
@@ -427,20 +427,33 @@ downloads the archive for this system beside the program, with a progress
 bar and **Cancel**; its SHA-256 must be the signed one, the new program
 must answer `--version` with its version, and only then one rename puts it
 in place (Linux and macOS; Windows renames the running program to
-`axross-android-buddy.exe.old` first and removes it at the next start). A
-companion APK beside the program is replaced by the archive's. A failure
-or a cancel before that rename leaves the program as it was. **Restart
-now** closes the window and starts the new version with the same
-arguments (from a terminal it leaves it again, as any start does).
+`axross-android-buddy.exe.old` first and removes it at the next start - on
+Linux and macOS a `.old` file is yours and is never touched). The
+companion APK the release put beside the program is replaced by the new
+archive's; any other companion APK there is yours and is left alone. A
+slow link is fine: the download ends only when no data came for 30 s, or
+after a limit that grows with the archive's size (about 10 minutes for
+15 MB, room for a link of about 250 kbit/s). A failure or a cancel before
+that rename leaves the program as it was. **Restart now** closes the
+window and starts the new version with the same arguments (from a
+terminal it leaves it again, as any start does); while a change runs the
+close is asked first, and **Keep waiting** there takes the restart back.
 
 Not updated by themselves: a program installed by a distribution's package
 (the package installs `/etc/axross-android-buddy/no-update-check`, or
 builds without the default feature `updater`) - the package manager
 updates it; a program in a folder you cannot write (`/usr/bin`) or a
-quarantined macOS app (see Install: `xattr -d com.apple.quarantine`) - the
-notice links the release page instead; a program installed with `cargo
-install` (built from crates.io or git, or in cargo's `bin` folder) - the
-notice says to update it with cargo; and a build from source.
+quarantined macOS app - the notice links the release page instead; a
+program installed with `cargo install` (built from crates.io or git, or in
+cargo's `bin` folder) - the notice says to update it with cargo; and a
+build from source.
+
+**macOS:** the system keeps the quarantine mark on an app copied from the
+DMG even after you allowed it (right click → Open, or Open Anyway), so
+such an app is usually **not** updated by itself - the notice links the
+release page. Replace the app with the new release's from the DMG, or
+remove the mark once (`xattr -d com.apple.quarantine
+/Applications/axross-android-buddy.app`): it then updates itself.
 
 ### Starting from a terminal
 

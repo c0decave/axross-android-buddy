@@ -4,6 +4,7 @@
 //! and Help → Check for updates…. The checks and the download run on
 //! workers; a frame only reads their messages.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -53,6 +54,11 @@ pub struct UpdateUi {
     pub state: State,
     /// The release notes' window.
     pub notes_open: bool,
+    /// "Restart now" was clicked: the new program, started once the window
+    /// really closes (`Window::on_exit` arms it for main). "Keep waiting"
+    /// at the question a busy window's close asks takes it back (review 9,
+    /// L2).
+    pub restart: Option<PathBuf>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -65,6 +71,7 @@ impl Default for UpdateUi {
             ask: false,
             state: State::Idle,
             notes_open: false,
+            restart: None,
             tx,
             rx,
         }
@@ -165,10 +172,13 @@ fn install_now(
     progress: &Progress,
     cancel: &AtomicBool,
 ) -> Result<Installed, String> {
+    // (no data for 30 s ends it; overall a limit that grows with the
+    // archive's size, so a slow link can update - review 9, L4)
+    let limit = update::archive_time_limit(update::STALL, offer.asset.size);
     update::install(
         offer,
         install,
-        &crate::companion_get::Web::new(true, std::time::Duration::from_secs(30)),
+        &crate::companion_get::Web::with_limits(true, update::STALL, limit),
         &update::Source::github(),
         progress,
         cancel,
@@ -255,6 +265,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
         });
     }
     let mut next: Option<State> = None;
+    let mut restart = None;
     match &app.update.state {
         State::Idle => {}
         State::Checking { manual } => {
@@ -373,7 +384,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                     .on_hover_text("Closes this window and starts the new version")
                     .clicked()
                 {
-                    update::request_restart(i.exe.clone());
+                    restart = Some(i.exe.clone());
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
                 if ui.small_button("Later").clicked() {
@@ -397,6 +408,10 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
     if let Some(n) = next {
         app.update.state = n;
         app.update.notes_open = false;
+    }
+    // (armed for main only when the window closes: Window::on_exit)
+    if restart.is_some() {
+        app.update.restart = restart;
     }
 }
 

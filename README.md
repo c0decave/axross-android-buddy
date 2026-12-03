@@ -72,7 +72,7 @@ key*; anything else, don't run the file.
   Privacy & Security → Open Anyway.
 - **Windows:** unpack the zip and start `axross-android-buddy.exe`.
   SmartScreen may ask once (More info → Run anyway).
-- **Or from crates.io**, built here (Rust 1.100+):
+- **Or from crates.io**, built here (Rust 1.99+):
   `cargo install --locked axross-android-buddy` - updated the same way
   ([more](docs/README-full.md#install)).
 

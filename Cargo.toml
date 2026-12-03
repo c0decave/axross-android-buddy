@@ -37,9 +37,15 @@ version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/c0decave/axross-android-buddy"
-# (the Rust release builds and CI use, rust-toolchain.toml: the one the
-# program is built and tested with)
-rust-version = "1.100"
+# (the oldest Rust that builds the program and its crates - `cargo install`
+# refuses an older one. The dependencies need 1.95 (egui); 1.99.1 was
+# checked (buddy review 9, I5: `cargo build --workspace --all-targets
+# --locked` - the libraries, the program, the examples and every test
+# but the three that read CARGO_BIN_EXE_*, which that cargo does not set
+# when compiling them). Release builds and CI use rust-toolchain.toml's;
+# clippy's incompatible_msrv lint refuses std APIs newer than this.
+# tests/release_gate.rs: not newer than the toolchain, named in the READMEs)
+rust-version = "1.99"
 
 # The workspace's crates go to crates.io as axross-buddy-<x> (the generic
 # buddy-<x> names are left free); each keeps its Rust name buddy_<x> by its

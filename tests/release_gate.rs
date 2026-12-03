@@ -323,11 +323,30 @@ fn the_crates_are_ready_for_crates_io() {
         script.contains("\n    axross-android-buddy\n)"),
         "the program comes last"
     );
-    // (the Rust it needs is the Rust it is built and tested with)
+    // (the oldest Rust it builds with - review 9, I5: not newer than the
+    // Rust it is built and tested with, and the READMEs name it)
     let msrv = ws["package"]["rust-version"].as_str().unwrap();
+    let minor = |v: &str| -> (u32, u32) {
+        let mut p = v.split('.').map(|n| n.parse::<u32>().unwrap());
+        (p.next().unwrap(), p.next().unwrap())
+    };
+    let toolchain = file("rust-toolchain.toml");
+    let channel = toolchain
+        .lines()
+        .find_map(|l| l.strip_prefix("channel = \""))
+        .and_then(|l| l.strip_suffix('"'))
+        .unwrap();
     assert!(
-        file("rust-toolchain.toml").contains(&format!("channel = \"{msrv}.")),
-        "rust-version {msrv} is not rust-toolchain.toml's"
+        minor(msrv) <= minor(channel),
+        "rust-version {msrv} is newer than rust-toolchain.toml's {channel}"
+    );
+    assert!(
+        file("README.md").contains(&format!("(Rust {msrv}+)")),
+        "README.md: Rust {msrv}+"
+    );
+    assert!(
+        file("docs/README-full.md").contains(&format!("(Rust {msrv} or later")),
+        "README-full: Rust {msrv} or later"
     );
 }
 

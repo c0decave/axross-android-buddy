@@ -344,9 +344,17 @@ mod unix {
     /// [`MARKER`]) - close-on-exec again, so nothing the program starts
     /// holds it, and non-blocking, so the word never waits. True: this is
     /// the detached child.
+    ///
+    /// [`MARKER`] leaves the environment here, whatever it held (review 9,
+    /// L1): nothing the program starts - adb, `xdg-open`, the browser, a
+    /// terminal from a file manager and a buddy from that - inherits it.
+    /// Called before any thread is started (the environment is changed).
     pub fn take_marker() -> bool {
-        let Some(fd) = std::env::var(MARKER)
-            .ok()
+        let value = std::env::var(MARKER).ok();
+        // SAFETY: main() calls this before it starts any thread, so no
+        // other thread reads the environment meanwhile
+        unsafe { std::env::remove_var(MARKER) };
+        let Some(fd) = value
             .and_then(|v| v.parse::<RawFd>().ok())
             .filter(|&fd| fd > 2)
         else {

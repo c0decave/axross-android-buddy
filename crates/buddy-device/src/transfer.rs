@@ -7,7 +7,12 @@
 //! - uploads land under a part name and are renamed in batches (one shell
 //!   command for up to 64 files), then checked with STAT;
 //! - modification times kept both ways, so a later sync sees them equal;
-//! - the first error stops the other lanes; cancel is looked at per chunk.
+//! - the first error stops the other lanes; cancel is looked at per chunk -
+//!   or, for the file manager ([`Opts::keep_going`]), an error of one file
+//!   (refused by the phone, a local file that can't be written) is noted in
+//!   the report and the others go on; only the connection's end stops all;
+//! - [`Opts::record`] lists every file copied whole (for a move: only those
+//!   sources are deleted, after they are verified).
 
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
@@ -31,7 +36,61 @@ pub enum Conflict {
     Overwrite,
     /// Overwrite only when the source is newer (by more than 2 s).
     Newer,
+    /// Copy under a free name: `name (2).ext`, `name (3).ext`, ... (the
+    /// top item of a copy; inside a folder made under a new name nothing
+    /// clashes - a file that does anyway is left alone).
+    Rename,
 }
+
+/// How a transfer runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Opts {
+    pub conflict: Conflict,
+    pub lanes: usize,
+    /// An error of one file is noted and the others go on.
+    pub keep_going: bool,
+    /// The files copied whole are listed ([`Copied`]).
+    pub record: bool,
+}
+
+impl Opts {
+    pub fn new(conflict: Conflict) -> Opts {
+        Opts {
+            conflict,
+            lanes: LANES,
+            keep_going: false,
+            record: false,
+        }
+    }
+
+    /// The file manager's: errors per file, copies listed.
+    pub fn manager(conflict: Conflict) -> Opts {
+        Opts {
+            keep_going: true,
+            record: true,
+            ..Opts::new(conflict)
+        }
+    }
+}
+
+/// A file copied whole: its two places and its size.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Copied {
+    pub pc: PathBuf,
+    pub phone: Vec<u8>,
+    pub size: u64,
+}
+
+/// One file's error in a transfer that went on ([`Opts::keep_going`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileError {
+    /// The file (for display: cleaned).
+    pub path: String,
+    pub why: String,
+}
+
+/// The most file errors a report keeps (the rest are counted).
+pub const MAX_ERRORS: usize = 1000;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
@@ -49,8 +108,17 @@ pub struct Report {
     pub folders: u64,
     pub bytes: u64,
     pub skipped: u64,
-    /// Names that had to change on this computer (not valid here).
+    /// Names that had to change on this computer (not valid here), or
+    /// were given a free name ([`Conflict::Rename`]).
     pub renamed: u64,
+    /// The files that failed, each with why (at most [`MAX_ERRORS`]).
+    pub errors: Vec<FileError>,
+    /// Errors beyond [`MAX_ERRORS`].
+    pub errors_more: u64,
+    /// Sources a move removed (after their copies were verified).
+    pub deleted: u64,
+    /// Files whose copy was checked by SHA-256 as well as by size.
+    pub hashed: u64,
 }
 
 impl Report {
@@ -60,6 +128,26 @@ impl Report {
         self.bytes += o.bytes;
         self.skipped += o.skipped;
         self.renamed += o.renamed;
+        self.deleted += o.deleted;
+        self.hashed += o.hashed;
+        self.errors_more += o.errors_more;
+        for e in &o.errors {
+            self.error(e.path.clone(), e.why.clone());
+        }
+    }
+
+    /// Notes one file's error.
+    pub fn error(&mut self, path: String, why: String) {
+        if self.errors.len() < MAX_ERRORS {
+            self.errors.push(FileError { path, why });
+        } else {
+            self.errors_more += 1;
+        }
+    }
+
+    /// The files that failed, all told.
+    pub fn failed(&self) -> u64 {
+        self.errors.len() as u64 + self.errors_more
     }
 }
 
@@ -103,8 +191,41 @@ impl FileItem {
 /// What the lanes tell the caller's thread.
 enum Msg {
     Bytes(u64),
-    File { skipped: bool, bytes: u64 },
+    File {
+        skipped: bool,
+        bytes: u64,
+        copied: Option<Copied>,
+    },
     Current(String),
+    /// One file failed (the transfer goes on).
+    Error {
+        path: String,
+        why: String,
+        bytes: u64,
+    },
+}
+
+/// Why a lane stopped working on an item.
+enum Stop {
+    /// This file only: noted, the next one goes ([`Opts::keep_going`]).
+    File(AdbError),
+    /// The connection or a cancel: everything stops.
+    All(AdbError),
+}
+
+impl From<AdbError> for Stop {
+    fn from(e: AdbError) -> Stop {
+        Stop::All(e)
+    }
+}
+
+/// A sync answer's error: a file's own (refused, not there) or the
+/// connection's.
+fn sync_err(e: AdbError) -> Stop {
+    match e {
+        AdbError::Fail(_) | AdbError::NotFound(_) | AdbError::Refused(_) => Stop::File(e),
+        e => Stop::All(e),
+    }
 }
 
 /// Makes folders on the phone, many in one `mkdir -p`.
@@ -137,10 +258,10 @@ fn local_mtime(path: &Path) -> Option<i64> {
 }
 
 /// Whether a copy to a target with `target_mtime` goes ahead.
-fn goes(conflict: Conflict, src_mtime: i64, target_mtime: Option<i64>) -> bool {
+pub fn goes(conflict: Conflict, src_mtime: i64, target_mtime: Option<i64>) -> bool {
     match (conflict, target_mtime) {
         (_, None) => true,
-        (Conflict::Skip, Some(_)) => false,
+        (Conflict::Skip | Conflict::Rename, Some(_)) => false,
         (Conflict::Overwrite, Some(_)) => true,
         (Conflict::Newer, Some(t)) => src_mtime > t + SAME_TIME,
     }
@@ -150,17 +271,17 @@ fn goes(conflict: Conflict, src_mtime: i64, target_mtime: Option<i64>) -> bool {
 pub(crate) fn run_lanes(
     dev: &Device,
     items: Vec<FileItem>,
-    conflict: Conflict,
-    lanes: usize,
+    opts: &Opts,
     cancel: &Cancel,
     progress: &mut Progress,
     on_progress: &mut dyn FnMut(&Progress),
+    copied: &mut Vec<Copied>,
 ) -> Result<Report> {
     let mut report = Report::default();
     if items.is_empty() {
         return Ok(report);
     }
-    let lanes = lanes.clamp(1, 16).min(items.len());
+    let lanes = opts.lanes.clamp(1, 16).min(items.len());
     let (qtx, qrx) = unbounded();
     for it in items {
         let _ = qtx.send(it);
@@ -172,7 +293,7 @@ pub(crate) fn run_lanes(
             .map(|_| {
                 let (q, m) = (qrx.clone(), mtx.clone());
                 scope.spawn(move || {
-                    let r = lane(dev, &q, &m, conflict, cancel);
+                    let r = lane(dev, &q, &m, opts, cancel);
                     if r.is_err() {
                         // the first error stops the others
                         cancel.cancel();
@@ -186,7 +307,11 @@ pub(crate) fn run_lanes(
         for msg in mrx.iter() {
             match msg {
                 Msg::Bytes(n) => progress.bytes_done += n,
-                Msg::File { skipped, bytes } => {
+                Msg::File {
+                    skipped,
+                    bytes,
+                    copied: c,
+                } => {
                     progress.files_done += 1;
                     if skipped {
                         report.skipped += 1;
@@ -195,8 +320,17 @@ pub(crate) fn run_lanes(
                         report.files += 1;
                         report.bytes += bytes;
                     }
+                    if let Some(c) = c {
+                        copied.push(c);
+                    }
                 }
                 Msg::Current(c) => progress.current = c,
+                Msg::Error { path, why, bytes } => {
+                    progress.files_done += 1;
+                    // (its bytes counted as done: the bar still ends full)
+                    progress.bytes_done += bytes;
+                    report.error(path, why);
+                }
             }
             on_progress(progress);
         }
@@ -220,18 +354,22 @@ pub(crate) fn run_lanes(
     Ok(report)
 }
 
+/// A renamed part waiting to be put in place: (part, target, size, the
+/// local source).
+type Pending = (Vec<u8>, Vec<u8>, u64, PathBuf);
+
 fn lane(
     dev: &Device,
     q: &Receiver<FileItem>,
     m: &Sender<Msg>,
-    conflict: Conflict,
+    opts: &Opts,
     cancel: &Cancel,
 ) -> Result<()> {
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     // (each new connection of a transfer: still this phone? M6)
     dev.still_same(cancel)?;
     let mut sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-    let mut renames: Vec<(Vec<u8>, Vec<u8>, u64)> = Vec::new();
+    let mut renames: Vec<Pending> = Vec::new();
     let r = (|| -> Result<()> {
         while let Ok(item) = q.recv() {
             if cancel.is_cancelled() {
@@ -241,111 +379,40 @@ fn lane(
                 dev.still_same(cancel)?;
                 sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
             }
-            match item {
-                FileItem::Pull {
-                    src,
-                    dst,
-                    size,
-                    mtime,
-                } => {
-                    let _ = m.send(Msg::Current(buddy_adb::text::show_bytes(&src, 200)));
-                    if !goes(conflict, mtime, local_mtime(&dst)) {
-                        let _ = m.send(Msg::File {
-                            skipped: true,
-                            bytes: size,
-                        });
-                        continue;
-                    }
-                    let part = part_path(&dst);
-                    let file = fs::File::create(&part).map_err(|e| local_err(&part, e))?;
-                    let mut w = BufWriter::new(file);
-                    let mut last = 0;
-                    let got = sync.recv(&src, &mut w, &mut |n| {
-                        let _ = m.send(Msg::Bytes(n - last));
-                        last = n;
+            let (shown, size) = match &item {
+                FileItem::Pull { src, size, .. } => (buddy_adb::text::show_bytes(src, 200), *size),
+                FileItem::Push { src, size, .. } => (src.display().to_string(), *size),
+            };
+            let _ = m.send(Msg::Current(shown.clone()));
+            let mut sent = 0u64;
+            let r = one(
+                dev,
+                &mut sync,
+                item,
+                m,
+                opts,
+                cancel,
+                &ctl,
+                &mut renames,
+                &mut sent,
+            );
+            match r {
+                Ok(()) => {}
+                Err(Stop::File(e)) if opts.keep_going => {
+                    let _ = m.send(Msg::Error {
+                        path: shown,
+                        why: e.to_string(),
+                        bytes: size.saturating_sub(sent),
                     });
-                    let got = got.and_then(|n| {
-                        w.flush().map_err(|e| local_err(&part, e))?;
-                        Ok(n)
-                    });
-                    drop(w);
-                    match got {
-                        Ok(n) => {
-                            fs::rename(&part, &dst).map_err(|e| {
-                                let _ = fs::remove_file(&part);
-                                local_err(&dst, e)
-                            })?;
-                            set_mtime(&dst, mtime);
-                            // (the bytes were counted as they came)
-                            let _ = m.send(Msg::File {
-                                skipped: false,
-                                bytes: n,
-                            });
-                            let _ = m.send(Msg::Bytes(0));
-                        }
-                        Err(e) => {
-                            let _ = fs::remove_file(&part);
-                            return Err(e);
-                        }
-                    }
                 }
-                FileItem::Push {
-                    src,
-                    dst,
-                    size,
-                    mtime,
-                } => {
-                    let _ = m.send(Msg::Current(src.display().to_string()));
-                    let target = sync.stat(&dst)?;
-                    if let Some(st) = target
-                        && st.is_dir()
-                    {
-                        return Err(AdbError::Refused(format!(
-                            "a folder is in the place of {}",
-                            buddy_adb::text::show_bytes(&dst, 200)
-                        )));
-                    }
-                    if !goes(conflict, mtime, target.map(|t| t.mtime)) {
-                        let _ = m.send(Msg::File {
-                            skipped: true,
-                            bytes: size,
-                        });
-                        continue;
-                    }
-                    let stamp = mtime.clamp(0, u32::MAX as i64);
-                    let part = remote_part(&dst, size, stamp);
-                    // a part of this very file uploaded whole by an earlier
-                    // run (the cable went before its rename): put in place,
-                    // not uploaded again (chaos BUG-05)
-                    let whole = sync
-                        .stat(&part)?
-                        .is_some_and(|st| !st.is_dir() && st.size == size && st.mtime == stamp);
-                    let sent = if whole {
-                        let _ = m.send(Msg::Bytes(size));
-                        size
-                    } else {
-                        let file = fs::File::open(&src).map_err(|e| local_err(&src, e))?;
-                        let mut r = BufReader::new(file);
-                        let mut last = 0;
-                        sync.send(&part, 0o644, stamp as u32, &mut r, &mut |n| {
-                            let _ = m.send(Msg::Bytes(n - last));
-                            last = n;
-                        })?
-                    };
-                    renames.push((part, dst, sent));
-                    // (put in place soon: by count, and by bytes)
-                    let pending: u64 = renames.iter().map(|(_, _, n)| *n).sum();
-                    if renames.len() >= RENAME_BATCH || pending >= RENAME_BYTES {
-                        finish_renames(dev, &mut sync, &mut renames, m, cancel, &ctl)?;
-                    }
-                }
+                Err(Stop::File(e) | Stop::All(e)) => return Err(e),
             }
         }
-        finish_renames(dev, &mut sync, &mut renames, m, cancel, &ctl)
+        finish_renames(dev, &mut sync, &mut renames, m, opts, cancel, &ctl)
     })();
     if r.is_err() && !renames.is_empty() && dev.still_same(&Cancel::new()).is_ok() {
         // (part files of this lane are removed again)
-        let parts: Vec<Vec<u8>> = renames.iter().map(|(p, _, _)| p.clone()).collect();
+        let parts: Vec<Vec<u8>> = renames.iter().map(|(p, ..)| p.clone()).collect();
         let head = Cmd::new("rm").lit("-f").lit("--");
         if let Ok(cmds) = dev.with_paths(&head, &parts) {
             for c in cmds {
@@ -359,12 +426,144 @@ fn lane(
     r
 }
 
+/// One file of a lane. `sent`: its bytes counted so far (a failed file's
+/// rest is counted by the caller).
+#[allow(clippy::too_many_arguments)]
+fn one(
+    dev: &Device,
+    sync: &mut Sync,
+    item: FileItem,
+    m: &Sender<Msg>,
+    opts: &Opts,
+    cancel: &Cancel,
+    ctl: &Ctl,
+    renames: &mut Vec<Pending>,
+    sent: &mut u64,
+) -> std::result::Result<(), Stop> {
+    let conflict = opts.conflict;
+    match item {
+        FileItem::Pull {
+            src,
+            dst,
+            size,
+            mtime,
+        } => {
+            if !goes(conflict, mtime, local_mtime(&dst)) {
+                let _ = m.send(Msg::File {
+                    skipped: true,
+                    bytes: size,
+                    copied: None,
+                });
+                return Ok(());
+            }
+            let part = part_path(&dst);
+            let file = fs::File::create(&part).map_err(|e| Stop::File(local_err(&part, e)))?;
+            let mut w = BufWriter::new(file);
+            let mut last = 0;
+            let got = sync.recv(&src, &mut w, &mut |n| {
+                let _ = m.send(Msg::Bytes(n - last));
+                last = n;
+            });
+            *sent = last;
+            let got = got.map_err(sync_err).and_then(|n| {
+                w.flush().map_err(|e| Stop::File(local_err(&part, e)))?;
+                Ok(n)
+            });
+            drop(w);
+            match got {
+                Ok(n) => {
+                    fs::rename(&part, &dst).map_err(|e| {
+                        let _ = fs::remove_file(&part);
+                        Stop::File(local_err(&dst, e))
+                    })?;
+                    set_mtime(&dst, mtime);
+                    // (the bytes were counted as they came)
+                    let _ = m.send(Msg::File {
+                        skipped: false,
+                        bytes: n,
+                        copied: opts.record.then(|| Copied {
+                            pc: dst.clone(),
+                            phone: src.clone(),
+                            size: n,
+                        }),
+                    });
+                    *sent = size;
+                    let _ = m.send(Msg::Bytes(0));
+                    Ok(())
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&part);
+                    Err(e)
+                }
+            }
+        }
+        FileItem::Push {
+            src,
+            dst,
+            size,
+            mtime,
+        } => {
+            let target = sync.stat(&dst).map_err(sync_err)?;
+            if let Some(st) = target
+                && st.is_dir()
+            {
+                return Err(Stop::File(AdbError::Refused(format!(
+                    "a folder is in the place of {}",
+                    buddy_adb::text::show_bytes(&dst, 200)
+                ))));
+            }
+            if !goes(conflict, mtime, target.map(|t| t.mtime)) {
+                let _ = m.send(Msg::File {
+                    skipped: true,
+                    bytes: size,
+                    copied: None,
+                });
+                return Ok(());
+            }
+            let stamp = mtime.clamp(0, u32::MAX as i64);
+            let part = remote_part(&dst, size, stamp);
+            // a part of this very file uploaded whole by an earlier run (the
+            // cable went before its rename): put in place, not uploaded
+            // again (chaos BUG-05)
+            let whole = sync
+                .stat(&part)
+                .map_err(sync_err)?
+                .is_some_and(|st| !st.is_dir() && st.size == size && st.mtime == stamp);
+            let n = if whole {
+                let _ = m.send(Msg::Bytes(size));
+                *sent = size;
+                size
+            } else {
+                let file = fs::File::open(&src).map_err(|e| Stop::File(local_err(&src, e)))?;
+                let mut r = BufReader::new(file);
+                let mut last = 0;
+                let n = sync.send(&part, 0o644, stamp as u32, &mut r, &mut |n| {
+                    let _ = m.send(Msg::Bytes(n - last));
+                    last = n;
+                });
+                *sent = last;
+                n.map_err(sync_err)?
+            };
+            // (counted again by its rename: what is left of it is told then)
+            *sent = size;
+            renames.push((part, dst, n, src));
+            // (put in place soon: by count, and by bytes)
+            let pending: u64 = renames.iter().map(|(_, _, n, _)| *n).sum();
+            if renames.len() >= RENAME_BATCH || pending >= RENAME_BYTES {
+                finish_renames(dev, sync, renames, m, opts, cancel, ctl)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// The part files renamed to their names in one command, then checked.
 fn finish_renames(
     dev: &Device,
     sync: &mut Sync,
-    renames: &mut Vec<(Vec<u8>, Vec<u8>, u64)>,
+    renames: &mut Vec<Pending>,
     m: &Sender<Msg>,
+    opts: &Opts,
     cancel: &Cancel,
     ctl: &Ctl,
 ) -> Result<()> {
@@ -374,7 +573,7 @@ fn finish_renames(
     // one `mv` per file, as many per command as fit (counted in bytes:
     // long names made the old 64-at-once command longer than adb takes)
     let mut parts = Vec::with_capacity(renames.len());
-    for (part, dst, _) in renames.iter() {
+    for (part, dst, ..) in renames.iter() {
         parts.push(Cmd::new("mv").lit("-f").lit("--").path(part)?.path(dst)?);
     }
     for c in dev.joined(parts) {
@@ -391,19 +590,39 @@ fn finish_renames(
         dev.still_same(cancel)?;
         *sync = Sync::open(&dev.adb, &dev.t, &dev.features, ctl)?;
     }
-    for (part, dst, size) in renames.drain(..) {
+    let mut left = Vec::new();
+    for (part, dst, size, src) in renames.drain(..) {
         let done =
             sync.stat(&dst)?.is_some_and(|st| st.size == size) && sync.stat(&part)?.is_none();
         if !done {
-            return Err(AdbError::Fail(format!(
-                "{} could not be put in place",
-                buddy_adb::text::show_bytes(&dst, 200)
-            )));
+            let shown = buddy_adb::text::show_bytes(&dst, 200);
+            if !opts.keep_going {
+                return Err(AdbError::Fail(format!("{shown} could not be put in place")));
+            }
+            left.push(part);
+            let _ = m.send(Msg::Error {
+                path: shown,
+                why: "could not be put in place".into(),
+                bytes: 0,
+            });
+            continue;
         }
         let _ = m.send(Msg::File {
             skipped: false,
             bytes: size,
+            copied: opts.record.then_some(Copied {
+                pc: src,
+                phone: dst,
+                size,
+            }),
         });
+    }
+    if !left.is_empty() {
+        // (a part that was not put in place is not left behind)
+        let head = Cmd::new("rm").lit("-f").lit("--");
+        for c in dev.with_paths(&head, &left)? {
+            let _ = dev.run(&c, &Ctl::timeout(SHORT));
+        }
     }
     Ok(())
 }
@@ -429,6 +648,23 @@ pub fn pull_lanes(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
+    let opts = Opts {
+        lanes,
+        ..Opts::new(conflict)
+    };
+    pull_with(dev, remote, local_dir, &opts, cancel, on_progress).map(|(r, _)| r)
+}
+
+/// As [`pull`], run as `opts` says; with the files copied whole when
+/// [`Opts::record`] asks for them.
+pub fn pull_with(
+    dev: &Device,
+    remote: &[u8],
+    local_dir: &Path,
+    opts: &Opts,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<(Report, Vec<Copied>)> {
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let mut report = Report::default();
@@ -439,7 +675,11 @@ pub fn pull_lanes(
         .ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(remote, 200)))?;
     let (name, renamed) = local_name(base_name(remote));
     report.renamed += renamed as u64;
-    let top = local_dir.join(name);
+    let mut top = local_dir.join(&name);
+    if opts.conflict == Conflict::Rename && fs::symlink_metadata(&top).is_ok() {
+        top = local_dir.join(free_local_name(local_dir, &name));
+        report.renamed += 1;
+    }
     if st.is_dir() {
         let mut stack = vec![(remote.to_vec(), top)];
         while let Some((rdir, ldir)) = stack.pop() {
@@ -498,9 +738,60 @@ pub fn pull_lanes(
         ..Default::default()
     };
     on_progress(&p);
-    let r = run_lanes(dev, items, conflict, lanes, cancel, &mut p, on_progress)?;
+    let mut copied = Vec::new();
+    let r = run_lanes(dev, items, opts, cancel, &mut p, on_progress, &mut copied)?;
     report.add(&r);
-    Ok(report)
+    Ok((report, copied))
+}
+
+/// `name`, or `name (2)`, `name (3)`, ... - the first that is not in
+/// `dir` on this computer.
+// (worker only: buddy-device is never called by the GUI thread)
+pub fn free_local_name(dir: &Path, name: &std::ffi::OsStr) -> std::ffi::OsString {
+    let s = name.to_string_lossy().into_owned();
+    let (stem, ext) = split_ext(&s);
+    for k in 2..10_000 {
+        let c = std::ffi::OsString::from(format!("{stem} ({k}){ext}"));
+        if fs::symlink_metadata(dir.join(&c)).is_err() {
+            return c;
+        }
+    }
+    std::ffi::OsString::from(format!(
+        "{stem} ({}){ext}",
+        &buddy_adb::shell::marker()[..8]
+    ))
+}
+
+/// A name's stem and extension (`.tar.gz` counts as `.gz`; a leading dot
+/// is part of the stem: `.profile`).
+pub fn split_ext(s: &str) -> (&str, &str) {
+    match s.rfind('.') {
+        Some(i) if i > 0 => (&s[..i], &s[i..]),
+        _ => (s, ""),
+    }
+}
+
+/// The same name with ` (k)` before its extension, as bytes.
+pub fn numbered(name: &[u8], k: u32) -> Vec<u8> {
+    let (stem, ext) = match name.iter().rposition(|&c| c == b'.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, &b""[..]),
+    };
+    let mut out = stem.to_vec();
+    out.extend_from_slice(format!(" ({k})").as_bytes());
+    out.extend_from_slice(ext);
+    out
+}
+
+/// A free name for `name` in the phone's folder `dir` (asked with STAT).
+pub fn free_remote_name(s: &mut Sync, dir: &[u8], name: &[u8]) -> Result<Vec<u8>> {
+    for k in 2..10_000 {
+        let c = numbered(name, k);
+        if s.stat(&join(dir, &c))?.is_none() {
+            return Ok(c);
+        }
+    }
+    Err(AdbError::Refused("no free name".into()))
 }
 
 /// Whether names differing only in case are one name on this computer.
@@ -535,10 +826,7 @@ pub fn unique_name(
         return (n, false);
     }
     let s = n.to_string_lossy().into_owned();
-    let (stem, ext) = match s.rfind('.') {
-        Some(i) if i > 0 => (&s[..i], &s[i..]),
-        _ => (s.as_str(), ""),
-    };
+    let (stem, ext) = split_ext(&s);
     for k in 2.. {
         let c = std::ffi::OsString::from(format!("{stem} ({k}){ext}"));
         if taken.insert(fold(&c)) {
@@ -569,11 +857,42 @@ pub fn push_lanes(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
+    let opts = Opts {
+        lanes,
+        ..Opts::new(conflict)
+    };
+    push_with(dev, local, remote_dir, &opts, cancel, on_progress).map(|(r, _)| r)
+}
+
+/// As [`push`], run as `opts` says; with the files copied whole when
+/// [`Opts::record`] asks for them.
+pub fn push_with(
+    dev: &Device,
+    local: &Path,
+    remote_dir: &[u8],
+    opts: &Opts,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<(Report, Vec<Copied>)> {
     let mut report = Report::default();
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let mut items = Vec::new();
     let meta = fs::symlink_metadata(local).map_err(|e| local_err(local, e))?;
-    let top = join(remote_dir, &remote_name(local)?);
+    let mut top = join(remote_dir, &remote_name(local)?);
+    if opts.conflict == Conflict::Rename {
+        let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+        let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+        if s.stat(&top)?.is_some() {
+            top = join(
+                remote_dir,
+                &free_remote_name(&mut s, remote_dir, &remote_name(local)?)?,
+            );
+            report.renamed += 1;
+        }
+        if s.usable() {
+            s.quit();
+        }
+    }
     if meta.is_dir() {
         let mut stack = vec![(local.to_path_buf(), top)];
         while let Some((ldir, rdir)) = stack.pop() {
@@ -622,9 +941,10 @@ pub fn push_lanes(
         ..Default::default()
     };
     on_progress(&p);
-    let r = run_lanes(dev, items, conflict, lanes, cancel, &mut p, on_progress)?;
+    let mut copied = Vec::new();
+    let r = run_lanes(dev, items, opts, cancel, &mut p, on_progress, &mut copied)?;
     report.add(&r);
-    Ok(report)
+    Ok((report, copied))
 }
 
 /// Seconds since the epoch of a time (0 before it).

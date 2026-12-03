@@ -3,6 +3,7 @@
 //! names checked against strict patterns - never from spliced text.
 
 pub mod cmd;
+pub mod fileops;
 pub mod files;
 pub mod foldersync;
 pub mod identity;

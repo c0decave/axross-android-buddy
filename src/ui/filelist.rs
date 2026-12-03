@@ -1,0 +1,777 @@
+//! A folder's listing as a table: columns that sort (name, size, date,
+//! type), hidden files shown or not, a filter, a selection by mouse
+//! (click, Ctrl-click, Shift-click) and keyboard, and rows that take a
+//! drop. The Files tab's two panes and the Apps tab's APK browser use it.
+//!
+//! The view (the rows' order after the filter and the sort) is made again
+//! only when the listing, the sort or the filter changed - never per frame
+//! (a folder of 20,000 entries stays fast); the worker sends a listing in
+//! the default order already (`ops::name_order`), so that one costs a pass.
+
+use std::collections::BTreeSet;
+use std::ops::Range;
+use std::sync::Arc;
+use std::time::Instant;
+
+use buddy_adb::text::show_bytes;
+use buddy_device::files::RemoteEntry;
+use buddy_device::info::human_bytes;
+use egui::{Align2, Modifiers, Rect, Sense, Ui, vec2};
+
+use crate::ops::LocalEntry;
+
+/// What a table shows of an entry.
+pub trait Entry {
+    /// The name as bytes (sorting, the filter, hidden files).
+    fn name_bytes(&self) -> &[u8];
+    /// The name as shown (cleaned).
+    fn shown(&self) -> String;
+    fn is_dir(&self) -> bool;
+    fn size(&self) -> u64;
+    /// Seconds since 1970 (0: not known).
+    fn mtime(&self) -> i64;
+    fn is_link(&self) -> bool;
+}
+
+impl Entry for LocalEntry {
+    fn name_bytes(&self) -> &[u8] {
+        self.name.as_bytes()
+    }
+    fn shown(&self) -> String {
+        self.name.clone()
+    }
+    fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+    fn size(&self) -> u64 {
+        self.size
+    }
+    fn mtime(&self) -> i64 {
+        self.modified.map(buddy_device::transfer::secs).unwrap_or(0)
+    }
+    fn is_link(&self) -> bool {
+        self.link
+    }
+}
+
+impl Entry for RemoteEntry {
+    fn name_bytes(&self) -> &[u8] {
+        &self.name
+    }
+    fn shown(&self) -> String {
+        show_bytes(&self.name, 300)
+    }
+    fn is_dir(&self) -> bool {
+        RemoteEntry::is_dir(self)
+    }
+    fn size(&self) -> u64 {
+        self.stat.size
+    }
+    fn mtime(&self) -> i64 {
+        self.stat.mtime
+    }
+    fn is_link(&self) -> bool {
+        self.stat.is_symlink()
+    }
+}
+
+/// A file's type as the Type column shows it: its extension, lower case.
+pub fn kind_of(name: &[u8], dir: bool) -> String {
+    if dir {
+        return "folder".into();
+    }
+    match name.iter().rposition(|&c| c == b'.') {
+        Some(i) if i > 0 && i + 1 < name.len() && name.len() - i <= 12 => {
+            String::from_utf8_lossy(&name[i + 1..]).to_lowercase()
+        }
+        _ => String::new(),
+    }
+}
+
+/// Whether a name is an APK's.
+pub fn is_apk(name: &[u8]) -> bool {
+    name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".apk")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortBy {
+    Name,
+    Size,
+    Date,
+    Type,
+}
+
+pub struct Listing<T> {
+    pub items: Vec<T>,
+    pub loading_since: Option<Instant>,
+    pub error: Option<String>,
+    /// Selected entries (indices into `items`).
+    pub selected: BTreeSet<usize>,
+    /// The row a Shift-click or Shift-arrow extends from.
+    pub anchor: Option<usize>,
+    /// The keyboard's row.
+    pub cursor: Option<usize>,
+    pub sort: SortBy,
+    pub desc: bool,
+    pub filter: String,
+    pub show_hidden: bool,
+    view: Vec<usize>,
+    view_key: Option<(u64, SortBy, bool, String, bool)>,
+    generation: u64,
+    /// The rows seen the last frame (positions in the view).
+    seen: Range<usize>,
+    /// Scroll so the cursor is seen (the keyboard moved it).
+    scroll_to_cursor: bool,
+}
+
+impl<T> Default for Listing<T> {
+    fn default() -> Self {
+        Listing {
+            items: Vec::new(),
+            loading_since: None,
+            error: None,
+            selected: BTreeSet::new(),
+            anchor: None,
+            cursor: None,
+            sort: SortBy::Name,
+            desc: false,
+            filter: String::new(),
+            show_hidden: false,
+            view: Vec::new(),
+            view_key: None,
+            generation: 0,
+            seen: 0..0,
+            scroll_to_cursor: false,
+        }
+    }
+}
+
+/// `a` before `b` by `sort` (folders first always).
+fn order<T: Entry>(a: &T, b: &T, sort: SortBy) -> std::cmp::Ordering {
+    let name = || crate::ops::name_cmp(a.name_bytes(), b.name_bytes());
+    b.is_dir().cmp(&a.is_dir()).then_with(|| match sort {
+        SortBy::Name => name(),
+        SortBy::Size => a.size().cmp(&b.size()).then_with(name),
+        SortBy::Date => a.mtime().cmp(&b.mtime()).then_with(name),
+        SortBy::Type => kind_of(a.name_bytes(), a.is_dir())
+            .cmp(&kind_of(b.name_bytes(), b.is_dir()))
+            .then_with(name),
+    })
+}
+
+impl<T: Entry> Listing<T> {
+    /// A new listing (the selection starts empty).
+    pub fn set_items(&mut self, items: Vec<T>) {
+        self.items = items;
+        self.generation += 1;
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+    }
+
+    /// The same folder listed again: the selection, the anchor and the
+    /// cursor kept by name (one pass over the new listing).
+    pub fn refresh_items(&mut self, items: Vec<T>) {
+        let name = |l: &Self, i: Option<usize>| {
+            i.and_then(|i| l.items.get(i))
+                .map(|e| e.name_bytes().to_vec())
+        };
+        let picked: std::collections::HashSet<Vec<u8>> = self
+            .selected
+            .iter()
+            .filter_map(|&i| self.items.get(i))
+            .map(|e| e.name_bytes().to_vec())
+            .collect();
+        let (anchor, cursor) = (name(self, self.anchor), name(self, self.cursor));
+        self.set_items(items);
+        if picked.is_empty() && anchor.is_none() && cursor.is_none() {
+            return;
+        }
+        for (i, e) in self.items.iter().enumerate() {
+            let n = e.name_bytes();
+            if picked.contains(n) {
+                self.selected.insert(i);
+            }
+            if anchor.as_deref() == Some(n) {
+                self.anchor = Some(i);
+            }
+            if cursor.as_deref() == Some(n) {
+                self.cursor = Some(i);
+            }
+        }
+    }
+
+    /// The rows shown, in order (indices into `items`).
+    pub fn view(&mut self) -> &[usize] {
+        let key = (
+            self.generation,
+            self.sort,
+            self.desc,
+            self.filter.clone(),
+            self.show_hidden,
+        );
+        if self.view_key.as_ref() != Some(&key) {
+            let needle = self.filter.trim().to_lowercase();
+            let mut v: Vec<usize> = (0..self.items.len())
+                .filter(|&i| {
+                    let e = &self.items[i];
+                    let n = e.name_bytes();
+                    (self.show_hidden || !n.starts_with(b"."))
+                        && (needle.is_empty()
+                            || String::from_utf8_lossy(n).to_lowercase().contains(&needle))
+                })
+                .collect();
+            // (the worker's order is Name ascending: then one pass finds
+            // nothing to sort)
+            let items = &self.items;
+            let sorted = self.sort == SortBy::Name
+                && !self.desc
+                && v.windows(2)
+                    .all(|w| order(&items[w[0]], &items[w[1]], SortBy::Name).is_le());
+            if !sorted {
+                v.sort_by(|&a, &b| {
+                    let o = order(&items[a], &items[b], self.sort);
+                    // (descending: folders stay first)
+                    if self.desc && items[a].is_dir() == items[b].is_dir() {
+                        o.reverse()
+                    } else {
+                        o
+                    }
+                });
+            }
+            // (what the filter hides is no longer selected)
+            let shown: BTreeSet<usize> = v.iter().copied().collect();
+            self.selected.retain(|i| shown.contains(i));
+            self.view = v;
+            self.view_key = Some(key);
+        }
+        &self.view
+    }
+
+    fn pos_of(&mut self, item: usize) -> Option<usize> {
+        self.view().iter().position(|&i| i == item)
+    }
+
+    /// A click on a row: this one; Ctrl/Cmd: toggled; Shift: a range.
+    pub fn click(&mut self, item: usize, m: Modifiers) {
+        if m.shift
+            && let Some(a) = self.anchor
+            && let (Some(pa), Some(pi)) = (self.pos_of(a), self.pos_of(item))
+        {
+            let (lo, hi) = if pa <= pi { (pa, pi) } else { (pi, pa) };
+            let range: Vec<usize> = self.view()[lo..=hi].to_vec();
+            if !m.command {
+                self.selected.clear();
+            }
+            self.selected.extend(range);
+        } else if m.command {
+            if !self.selected.remove(&item) {
+                self.selected.insert(item);
+            }
+            self.anchor = Some(item);
+        } else {
+            self.selected = [item].into();
+            self.anchor = Some(item);
+        }
+        self.cursor = Some(item);
+    }
+
+    pub fn select_all(&mut self) {
+        let all: Vec<usize> = self.view().to_vec();
+        self.selected = all.into_iter().collect();
+    }
+
+    /// The keyboard: the cursor `delta` rows on (Shift: the selection
+    /// grows from the anchor).
+    pub fn step(&mut self, delta: isize, shift: bool) {
+        let n = self.view().len();
+        if n == 0 {
+            return;
+        }
+        let here = self.cursor.and_then(|c| self.pos_of(c));
+        let to = match here {
+            None if delta < 0 => n - 1,
+            None => 0,
+            Some(p) => (p as isize + delta).clamp(0, n as isize - 1) as usize,
+        };
+        let item = self.view()[to];
+        if shift {
+            if self.anchor.is_none() {
+                self.anchor = here.map(|p| self.view[p]).or(Some(item));
+            }
+            self.click(item, Modifiers::SHIFT);
+        } else {
+            self.click(item, Modifiers::NONE);
+        }
+        self.scroll_to_cursor = true;
+    }
+
+    /// How many rows a page is (the last frame's).
+    pub fn page(&self) -> isize {
+        (self.seen.len() as isize - 1).max(1)
+    }
+
+    /// The selected entries, in the view's order.
+    pub fn selection(&mut self) -> Vec<usize> {
+        let sel = self.selected.clone();
+        self.view()
+            .iter()
+            .copied()
+            .filter(|i| sel.contains(i))
+            .collect()
+    }
+
+    /// (shown, all, selected, the selected files' bytes)
+    pub fn stats(&mut self) -> (usize, usize, usize, u64) {
+        let shown = self.view().len();
+        let bytes = self
+            .selected
+            .iter()
+            .filter_map(|&i| self.items.get(i))
+            .filter(|e| !e.is_dir())
+            .map(Entry::size)
+            .sum();
+        (shown, self.items.len(), self.selected.len(), bytes)
+    }
+}
+
+/// A date as the Date column shows it (UTC): `2026-11-29 16:35`.
+pub fn when(secs: i64) -> String {
+    if secs <= 0 {
+        return String::new();
+    }
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // (Howard Hinnant's days-to-civil)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rest / 3600,
+        rest % 3600 / 60
+    )
+}
+
+/// Permission bits as `rwxr-x---` (with the octal after).
+pub fn perms(mode: u32) -> String {
+    let mut s = String::with_capacity(9);
+    for shift in [6, 3, 0] {
+        let b = (mode >> shift) & 7;
+        s.push(if b & 4 != 0 { 'r' } else { '-' });
+        s.push(if b & 2 != 0 { 'w' } else { '-' });
+        s.push(if b & 1 != 0 { 'x' } else { '-' });
+    }
+    format!("{s} ({:o})", mode & 0o7777)
+}
+
+/// What a table reports of a frame.
+pub struct TableOut<P> {
+    /// A row double-clicked (an entry of `items`).
+    pub open: Option<usize>,
+    /// A drag started on this row (the selection holds it now): the
+    /// caller sets the payload.
+    pub drag_from: Option<usize>,
+    /// Something dropped: onto a folder's row (Some) or the table's free
+    /// space (None), with the keys held.
+    pub dropped: Option<(Option<usize>, Arc<P>, Modifiers)>,
+    /// A drop is held over the table (a row: Some(folder)).
+    pub drop_hover: Option<Option<usize>>,
+    /// The table or a row was clicked (the pane takes the focus).
+    pub clicked: bool,
+    /// The rows seen: (rect, entry) - for drops from the desktop.
+    pub rows: Vec<(Rect, usize)>,
+    /// The table's area.
+    pub rect: Rect,
+}
+
+/// A row a right click's menu is for: its entry, a folder, an APK.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuRow {
+    pub item: usize,
+    pub dir: bool,
+    pub apk: bool,
+}
+
+/// The menu a right click opens: on a row or the free space (None).
+pub type Menu<'a> = &'a mut dyn FnMut(&mut Ui, Option<MenuRow>);
+
+/// The table: a header that sorts, the rows, the free space below.
+/// `menu`: a right click's menu; `drops`: whether rows and the free space
+/// take a dragged `P`.
+pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
+    ui: &mut Ui,
+    l: &mut Listing<T>,
+    id: &str,
+    height: f32,
+    focused: bool,
+    menu: Menu<'_>,
+    drops: bool,
+) -> TableOut<P> {
+    let pal = crate::theme::palette(ui.ctx());
+    let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+    let width = ui.available_width();
+    let (size_w, date_w, type_w) = if width < 420.0 {
+        (70.0, 0.0, 0.0)
+    } else {
+        (80.0, 124.0, 56.0)
+    };
+    let name_w = (width - size_w - date_w - type_w - 12.0).max(60.0);
+    let mut out = TableOut {
+        open: None,
+        drag_from: None,
+        dropped: None,
+        drop_hover: None,
+        clicked: false,
+        rows: Vec::new(),
+        rect: Rect::NOTHING,
+    };
+    // the header: a click sorts, again turns the order round
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (by, label, w, tip) in [
+            (SortBy::Name, "Name", name_w, "Sort by name"),
+            (SortBy::Size, "Size", size_w, "Sort by size"),
+            (
+                SortBy::Date,
+                "Date",
+                date_w,
+                "Sort by the time of the last change (UTC)",
+            ),
+            (SortBy::Type, "Type", type_w, "Sort by type (the extension)"),
+        ] {
+            if w <= 0.0 {
+                continue;
+            }
+            let arrow = match (l.sort == by, l.desc) {
+                (true, false) => " ⏶",
+                (true, true) => " ⏷",
+                _ => "",
+            };
+            let b = egui::Button::new(egui::RichText::new(format!("{label}{arrow}")).strong())
+                .frame(false)
+                .min_size(vec2(w, row_h));
+            if ui.add_sized([w, row_h], b).on_hover_text(tip).clicked() {
+                if l.sort == by {
+                    l.desc = !l.desc;
+                } else {
+                    l.sort = by;
+                    l.desc = false;
+                }
+            }
+        }
+    });
+    let n = l.view().len();
+    let area = Rect::from_min_size(ui.cursor().min, vec2(width, height.max(row_h * 2.0)));
+    out.rect = area;
+    // the free space: behind the rows (they take what they cover)
+    let bg = ui.interact(area, ui.scope_id().with((id, "free")), Sense::click());
+    let modifiers = ui.input(|i| i.modifiers);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(area.height())
+        .auto_shrink([false, false]);
+    if l.scroll_to_cursor {
+        l.scroll_to_cursor = false;
+        if let Some(p) = l.cursor.and_then(|c| l.pos_of(c)) {
+            let (top, bottom) = (l.seen.start, l.seen.end.max(l.seen.start + 1));
+            if p <= top {
+                scroll =
+                    scroll.vertical_scroll_offset(p as f32 * (row_h + ui.spacing().item_spacing.y));
+            } else if p + 1 >= bottom {
+                let rows_seen = (area.height() / (row_h + ui.spacing().item_spacing.y))
+                    .floor()
+                    .max(1.0);
+                let first = (p as f32 + 1.0 - rows_seen).max(0.0);
+                scroll =
+                    scroll.vertical_scroll_offset(first * (row_h + ui.spacing().item_spacing.y));
+            }
+        }
+    }
+    let mut seen = 0..0;
+    scroll.show_rows(ui, row_h, n, |ui, range| {
+        seen = range.clone();
+        // (the rows seen only: a copy of the view's part on the screen)
+        let shown: Vec<usize> = l.view()[range.clone()].to_vec();
+        for (pos, i) in range.zip(shown) {
+            let e = &l.items[i];
+            let sel = l.selected.contains(&i);
+            let dir = e.is_dir();
+            let name = e.shown();
+            let apk = !dir && is_apk(e.name_bytes());
+            let (rect, resp) =
+                ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, sel, &name));
+            out.rows.push((rect, i));
+            // the row's ground: selected, the drop's target, a stripe
+            let hovering = drops && dir && resp.dnd_hover_payload::<P>().is_some();
+            if sel {
+                ui.painter()
+                    .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
+            } else if pos % 2 == 1 {
+                ui.painter().rect_filled(rect, 0.0, pal.row_stripe);
+            }
+            if hovering {
+                out.drop_hover = Some(Some(i));
+                ui.painter().rect_stroke(
+                    rect,
+                    2.0,
+                    egui::Stroke::new(2.0, pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+            } else if resp.hovered() && !sel {
+                ui.painter().rect_stroke(
+                    rect,
+                    2.0,
+                    egui::Stroke::new(1.0, pal.widget_stroke),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if focused && l.cursor == Some(i) {
+                ui.painter().rect_stroke(
+                    rect.shrink(1.0),
+                    2.0,
+                    egui::Stroke::new(1.0, pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let color = if sel {
+                pal.accent_text
+            } else if dir {
+                pal.row_dir
+            } else {
+                pal.row_file
+            };
+            // (on the selection every column in its text colour)
+            let weak = if sel { color } else { pal.text_weak };
+            let font = egui::TextStyle::Body.resolve(ui.style());
+            let icon = if e.is_link() {
+                "⮫"
+            } else if dir {
+                "🗀"
+            } else {
+                "🗋"
+            };
+            let mut x = rect.left() + 4.0;
+            let y = rect.center().y;
+            let cell = |x: f32, w: f32| {
+                Rect::from_min_max(
+                    egui::pos2(x, rect.top()),
+                    egui::pos2(x + w - 4.0, rect.bottom()),
+                )
+            };
+            ui.painter().with_clip_rect(cell(x, name_w)).text(
+                egui::pos2(x, y),
+                Align2::LEFT_CENTER,
+                format!("{icon} {name}"),
+                font.clone(),
+                color,
+            );
+            x += name_w + 4.0;
+            if !dir {
+                ui.painter().with_clip_rect(cell(x, size_w)).text(
+                    egui::pos2(x + size_w - 8.0, y),
+                    Align2::RIGHT_CENTER,
+                    human_bytes(e.size()),
+                    font.clone(),
+                    color,
+                );
+            }
+            x += size_w + 4.0;
+            if date_w > 0.0 {
+                ui.painter().with_clip_rect(cell(x, date_w)).text(
+                    egui::pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    when(e.mtime()),
+                    font.clone(),
+                    weak,
+                );
+                x += date_w + 4.0;
+                ui.painter().with_clip_rect(cell(x, type_w)).text(
+                    egui::pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    kind_of(e.name_bytes(), dir),
+                    font,
+                    weak,
+                );
+            }
+            // the mouse
+            if resp.drag_started() {
+                if !sel {
+                    l.selected = [i].into();
+                    l.anchor = Some(i);
+                    l.cursor = Some(i);
+                }
+                out.drag_from = Some(i);
+            }
+            if resp.double_clicked() {
+                out.open = Some(i);
+                out.clicked = true;
+            } else if resp.clicked() {
+                out.clicked = true;
+                l.click(i, modifiers);
+            }
+            if resp.secondary_clicked() {
+                out.clicked = true;
+                if !sel {
+                    l.click(i, Modifiers::NONE);
+                }
+            }
+            let facts = MenuRow { item: i, dir, apk };
+            resp.context_menu(|ui| menu(ui, Some(facts)));
+            if drops
+                && dir
+                && let Some(p) = resp.dnd_release_payload::<P>()
+            {
+                out.dropped = Some((Some(i), p, modifiers));
+            }
+        }
+    });
+    l.seen = seen;
+    if drops {
+        if bg.dnd_hover_payload::<P>().is_some() && out.drop_hover.is_none() {
+            out.drop_hover = Some(None);
+        }
+        if out.dropped.is_none()
+            && let Some(p) = bg.dnd_release_payload::<P>()
+        {
+            out.dropped = Some((None, p, modifiers));
+        }
+    }
+    if bg.clicked() {
+        out.clicked = true;
+        if !modifiers.command && !modifiers.shift {
+            l.selected.clear();
+        }
+    }
+    if bg.secondary_clicked() {
+        out.clicked = true;
+    }
+    bg.context_menu(|ui| menu(ui, None));
+    if out.drop_hover == Some(None) {
+        ui.painter().rect_stroke(
+            area,
+            3.0,
+            egui::Stroke::new(2.0, pal.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_and_modes() {
+        assert_eq!(when(0), "");
+        assert_eq!(when(1_700_000_000), "2023-11-14 22:13");
+        assert_eq!(when(951_782_400), "2000-02-29 00:00");
+        assert_eq!(perms(0o100644), "rw-r--r-- (644)");
+        assert_eq!(perms(0o40771), "rwxrwx--x (771)");
+        assert_eq!(kind_of(b"a.TXT", false), "txt");
+        assert_eq!(kind_of(b".profile", false), "");
+        assert_eq!(kind_of(b"x", true), "folder");
+        assert!(is_apk(b"base.APK"));
+        assert!(!is_apk(b".apk"));
+    }
+
+    fn entry(name: &str, dir: bool, size: u64, secs: u64) -> LocalEntry {
+        LocalEntry {
+            name: name.into(),
+            path: std::path::PathBuf::from("/x").join(name),
+            is_dir: dir,
+            size,
+            modified: Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)),
+            mode: None,
+            link: false,
+        }
+    }
+
+    fn names(l: &mut Listing<LocalEntry>) -> Vec<String> {
+        let v = l.view().to_vec();
+        v.iter().map(|&i| l.items[i].name.clone()).collect()
+    }
+
+    #[test]
+    fn sort_filter_hidden_and_the_keyboard() {
+        let mut l = Listing::<LocalEntry>::default();
+        l.set_items(vec![
+            entry("b.txt", false, 30, 3),
+            entry("A.jpg", false, 10, 9),
+            entry(".hidden", false, 1, 1),
+            entry("zdir", true, 0, 5),
+            entry("c.apk", false, 20, 7),
+        ]);
+        // folders first, names without case; hidden left out
+        assert_eq!(names(&mut l), ["zdir", "A.jpg", "b.txt", "c.apk"]);
+        l.show_hidden = true;
+        assert_eq!(
+            names(&mut l),
+            ["zdir", ".hidden", "A.jpg", "b.txt", "c.apk"]
+        );
+        l.show_hidden = false;
+        l.sort = SortBy::Size;
+        assert_eq!(names(&mut l), ["zdir", "A.jpg", "c.apk", "b.txt"]);
+        l.desc = true;
+        assert_eq!(names(&mut l), ["zdir", "b.txt", "c.apk", "A.jpg"]);
+        l.sort = SortBy::Date;
+        l.desc = false;
+        assert_eq!(names(&mut l), ["zdir", "b.txt", "c.apk", "A.jpg"]);
+        l.sort = SortBy::Type;
+        assert_eq!(names(&mut l), ["zdir", "c.apk", "A.jpg", "b.txt"]);
+        l.sort = SortBy::Name;
+        // the filter (case blind); the selection follows what is shown
+        l.select_all();
+        assert_eq!(l.selected.len(), 4);
+        l.filter = "B.T".into();
+        assert_eq!(names(&mut l), ["b.txt"]);
+        assert_eq!(l.selected.len(), 1);
+        l.filter.clear();
+        // the keyboard: down, shift+down, home, end
+        l.selected.clear();
+        l.cursor = None;
+        l.step(1, false);
+        assert_eq!(l.selection(), vec![3]); // zdir
+        l.step(1, true);
+        l.step(1, true);
+        assert_eq!(l.selection().len(), 3);
+        l.step(isize::MAX / 4, false);
+        assert_eq!(l.selection(), vec![4]); // c.apk, the last
+        l.step(-(isize::MAX / 4), false);
+        assert_eq!(l.selection(), vec![3]);
+        // clicks: ctrl toggles, shift takes a range
+        l.click(1, Modifiers::NONE); // A.jpg
+        l.click(4, Modifiers::SHIFT); // .. c.apk
+        assert_eq!(l.selection(), vec![1, 0, 4]);
+        l.click(0, Modifiers::COMMAND);
+        assert_eq!(l.selection(), vec![1, 4]);
+        let (shown, all, sel, bytes) = l.stats();
+        assert_eq!((shown, all, sel, bytes), (4, 5, 2, 30));
+    }
+
+    /// The same folder listed again (after a job): the selection stays on
+    /// the same names, wherever they are now.
+    #[test]
+    fn a_refresh_keeps_the_selection_by_name() {
+        let mut l = Listing::<LocalEntry>::default();
+        l.set_items(vec![entry("a", false, 1, 1), entry("b", false, 1, 1)]);
+        l.click(1, Modifiers::NONE);
+        l.refresh_items(vec![
+            entry("0new", false, 1, 1),
+            entry("a", false, 1, 1),
+            entry("b", false, 1, 1),
+        ]);
+        assert_eq!(l.selection(), vec![2]);
+        assert_eq!(l.cursor, Some(2));
+        l.refresh_items(vec![entry("a", false, 1, 1)]);
+        assert!(l.selected.is_empty());
+    }
+}

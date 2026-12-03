@@ -10,6 +10,7 @@ pub mod certs;
 pub mod companion;
 pub mod devices;
 pub mod fastboot;
+pub mod filelist;
 pub mod files;
 pub mod info;
 pub mod keys_lock;
@@ -176,7 +177,10 @@ pub enum AskAction {
     /// The package, and the user it goes for.
     Uninstall(String, u32),
     /// APKs installed with "allow older version".
-    InstallDowngrade(Vec<PathBuf>),
+    InstallDowngrade(ops::ApkSource),
+    /// A move between this computer and the phone (its sources removed
+    /// once the copies are verified).
+    Move(crate::fileops::FileJob),
     ClearData(String),
     Reboot(RebootTarget),
     /// Gate A: a CA into the system store until the next restart (root).
@@ -447,14 +451,35 @@ impl App {
                     self.overlay_pending.push((identity, pending));
                 }
             }
-            Event::LocalList { key, path, result } => {
+            Event::LocalList {
+                key,
+                path,
+                to,
+                result,
+            } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    s.files.local_listed(path, result);
+                    match to {
+                        crate::jobs::ListTo::Files => s.files.local_listed(path, result),
+                        crate::jobs::ListTo::Picker => s.apps.picker_local_listed(path, result),
+                    }
                 }
             }
-            Event::RemoteList { key, path, result } => {
+            Event::RemoteList {
+                key,
+                path,
+                to,
+                result,
+            } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    s.files.remote_listed(path, result);
+                    match to {
+                        crate::jobs::ListTo::Files => s.files.remote_listed(path, result),
+                        crate::jobs::ListTo::Picker => s.apps.picker_remote_listed(path, result),
+                    }
+                }
+            }
+            Event::FolderSize { key, id, result } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files.folder_sized(id, result);
                 }
             }
             Event::Transfer { key, id, progress } => {
@@ -813,6 +838,10 @@ impl App {
                     _ => s.apps.install_split(&self.jobs, &key, &dev, apks),
                 }
             }
+            Tab::Files => {
+                let pos = ctx.input(|i| i.pointer.hover_pos());
+                s.files.os_drop(&self.jobs, &key, &dev, dropped, pos);
+            }
             _ => s.files.push_paths(&self.jobs, &key, &dev, dropped),
         }
     }
@@ -1028,9 +1057,19 @@ impl App {
                 buddy_device::files::Conflict::Skip => "skip",
                 buddy_device::files::Conflict::Overwrite => "overwrite",
                 buddy_device::files::Conflict::Newer => "newer",
+                buddy_device::files::Conflict::Rename => "rename",
             }
             .into();
             st.pc_folder = Some(s.files.local_path.clone());
+            st.show_hidden = s.files.show_hidden;
+            if let Some(p) = &s.apps.last_pc_dir {
+                st.apk_pc_folder = Some(p.clone());
+            }
+            if let Some(p) = &s.apps.last_phone_dir
+                && let Ok(t) = std::str::from_utf8(p)
+            {
+                st.apk_phone_folder = Some(t.to_owned());
+            }
         }
         if self.settings != self.saved {
             if self.save_due.is_none() {
@@ -1123,6 +1162,21 @@ impl App {
         };
         let jobs = self.jobs.clone();
         let mut ask = None;
+        // (the phones an install can go to: the usable ones, named)
+        let phones: Vec<(DeviceKey, String)> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.ready().is_some())
+            .map(|(k, s)| {
+                let name = if s.entry.model.is_empty() {
+                    k.serial.clone()
+                } else {
+                    format!("{} ({})", s.entry.model.replace('_', " "), k.serial)
+                };
+                (k.clone(), name)
+            })
+            .collect();
+        let mut outs: Vec<files::FilesOut> = Vec::new();
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1214,7 +1268,9 @@ impl App {
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
-            Tab::Files => s.files.ui(ui, &jobs, &key, &dev, &mut ask),
+            Tab::Files => s
+                .files
+                .ui(ui, &jobs, &key, &dev, &mut ask, &phones, &mut outs),
             Tab::Apps => s
                 .apps
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
@@ -1224,42 +1280,100 @@ impl App {
                 .info
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
         }
-        // (SPEC 2.2, review 2 N-L2: a phone whose serial another device
-        // shares gets no destructive action - a reboot is not one)
+        let _ = identity;
+        if let Some(parts) = ask {
+            self.open_ask(&key, parts);
+        }
+        for o in outs {
+            match o {
+                files::FilesOut::Install { target, src } => self.install_on(&key, &target, src),
+            }
+        }
+    }
+
+    /// A question about the phone `key` (gate B): its identity read now.
+    /// (SPEC 2.2, review 2 N-L2: a phone whose serial another device
+    /// shares gets no destructive action - a reboot is not one.)
+    pub fn open_ask(&mut self, key: &DeviceKey, parts: (String, String, String, AskAction)) {
+        let (title, body, confirm, action) = parts;
         let twin = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
-        let ask = match ask {
-            Some((_, _, _, action)) if twin && !matches!(action, AskAction::Reboot(_)) => {
+        let Some(s) = self.sessions.get_mut(key) else {
+            return;
+        };
+        if twin && !matches!(action, AskAction::Reboot(_)) {
+            s.notice = Some((
+                "Another device has this phone's serial: changes that lose data are off until only one is attached.".into(),
+                true,
+            ));
+            return;
+        }
+        let Some(dev) = s.ready().cloned() else {
+            s.notice = Some(("The phone is not ready: nothing was done.".into(), true));
+            return;
+        };
+        if s.identity.is_none() {
+            return;
+        }
+        let typed_needed = matches!(action, AskAction::SystemCa(_));
+        self.ask_seq += 1;
+        let seq = self.ask_seq;
+        // the phone as it is now, not as it was when it was opened
+        let needs_identity = !matches!(action, AskAction::Reboot(_));
+        if needs_identity {
+            ops::ask_identity(&self.jobs, key.clone(), dev, seq);
+        }
+        self.ask = Some(Ask {
+            key: key.clone(),
+            generation: s.generation,
+            title,
+            body,
+            confirm,
+            action,
+            typed_needed,
+            typed: String::new(),
+            identity: None,
+            seq,
+        });
+    }
+
+    /// Installs APKs on the phone `target` (the Files tab's "Install on
+    /// Android"): as that phone's Apps tab does - its "replace" and its
+    /// "allow older version" (asked first, gate B).
+    pub fn install_on(&mut self, from: &DeviceKey, target: &DeviceKey, src: ops::ApkSource) {
+        let jobs = self.jobs.clone();
+        let Some(t) = self.sessions.get_mut(target) else {
+            return;
+        };
+        let Some(dev) = t.ready().cloned() else {
+            if let Some(s) = self.sessions.get_mut(from) {
                 s.notice = Some((
-                    "Another device has this phone's serial: changes that lose data are off until only one is attached.".into(),
+                    "That phone is not ready: nothing was installed.".into(),
                     true,
                 ));
-                None
             }
-            other => other,
+            return;
         };
-        if let Some((title, body, confirm, action)) = ask
-            && identity.is_some()
-        {
-            let typed_needed = matches!(action, AskAction::SystemCa(_));
-            self.ask_seq += 1;
-            let seq = self.ask_seq;
-            // the phone as it is now, not as it was when it was opened
-            let needs_identity = !matches!(action, AskAction::Reboot(_));
-            if needs_identity {
-                ops::ask_identity(&self.jobs, key.clone(), dev.clone(), seq);
+        let n = src.count();
+        match t.apps.install_src(&jobs, target, &dev, src) {
+            Some(parts) => self.open_ask(target, parts),
+            None => {
+                let name = if t.entry.model.is_empty() {
+                    target.serial.clone()
+                } else {
+                    t.entry.model.replace('_', " ")
+                };
+                t.notice = Some((format!("Installing {n} APK(s)…"), false));
+                if from != target
+                    && let Some(s) = self.sessions.get_mut(from)
+                {
+                    s.notice = Some((
+                        format!(
+                            "Installing {n} APK(s) on {name}: its result is shown with that phone."
+                        ),
+                        false,
+                    ));
+                }
             }
-            self.ask = Some(Ask {
-                key: key.clone(),
-                generation: s.generation,
-                title,
-                body,
-                confirm,
-                action,
-                typed_needed,
-                typed: String::new(),
-                identity: None,
-                seq,
-            });
         }
     }
 
@@ -1393,8 +1507,15 @@ impl App {
                 (Pane::Apps, ops::Change::ClearData { package, identity })
             }
             AskAction::Reboot(target) => (Pane::Info, ops::Change::Reboot { target }),
-            AskAction::InstallDowngrade(apks) => {
-                (Pane::Apps, ops::Change::InstallDowngrade { apks, identity })
+            AskAction::InstallDowngrade(src) => {
+                (Pane::Apps, ops::Change::InstallDowngrade { src, identity })
+            }
+            AskAction::Move(job) => {
+                s.notice = Some(("Moving… (the job list shows its progress)".into(), false));
+                let jobs = self.jobs.clone();
+                s.files
+                    .start_job(&jobs, &ask.key, Some(&dev), job, Some(identity));
+                return;
             }
             AskAction::SystemCa(der) => {
                 if ask.typed_needed && ask.typed != s.entry.serial {
@@ -1465,9 +1586,17 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.screen.keep_awake = st.keep_awake;
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
+    s.files.show_hidden = st.show_hidden;
+    s.apps.last_pc_dir = st.apk_pc_folder.clone().filter(|p| p.is_absolute());
+    s.apps.last_phone_dir = st
+        .apk_phone_folder
+        .clone()
+        .filter(|p| p.starts_with('/'))
+        .map(String::into_bytes);
     s.files.conflict = match st.conflict.as_str() {
         "overwrite" => buddy_device::files::Conflict::Overwrite,
         "newer" => buddy_device::files::Conflict::Newer,
+        "rename" => buddy_device::files::Conflict::Rename,
         _ => buddy_device::files::Conflict::Skip,
     };
 }

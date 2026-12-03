@@ -56,6 +56,13 @@ impl Cmd {
         self
     }
 
+    /// `&&` and the next command (it runs only when this one succeeded).
+    pub fn and(mut self, next: Cmd) -> Cmd {
+        self.0.extend_from_slice(b" && ");
+        self.0.extend_from_slice(&next.0);
+        self
+    }
+
     pub fn bytes(&self) -> &[u8] {
         &self.0
     }

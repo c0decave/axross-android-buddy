@@ -13,7 +13,7 @@ use buddy_device::identity::{self, Identity};
 use buddy_device::logcat::{self, LogEntry};
 use buddy_device::{Device, info, packages};
 
-use crate::jobs::{DeviceKey, Event, Jobs, Pane};
+use crate::jobs::{DeviceKey, Event, Jobs, ListTo, Pane};
 use crate::logfilter::Filter;
 
 /// An entry of a folder on this computer.
@@ -24,6 +24,24 @@ pub struct LocalEntry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: Option<std::time::SystemTime>,
+    /// The permission bits (unix), when read.
+    pub mode: Option<u32>,
+    /// A symbolic link (its target's kind in `is_dir`).
+    pub link: bool,
+}
+
+/// The order of a listing as the worker sends it: folders first, then by
+/// name - letters compared without case (ASCII), then as bytes.
+pub fn name_order(a_dir: bool, a: &[u8], b_dir: bool, b: &[u8]) -> std::cmp::Ordering {
+    b_dir.cmp(&a_dir).then_with(|| name_cmp(a, b))
+}
+
+/// Names compared without ASCII case, then as bytes (a stable order).
+pub fn name_cmp(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    a.iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.iter().map(u8::to_ascii_lowercase))
+        .then_with(|| a.cmp(b))
 }
 
 pub const MAX_LOCAL: usize = 200_000;
@@ -46,10 +64,18 @@ pub fn open_device(jobs: &Jobs, adb: Adb, key: DeviceKey) {
 }
 
 /// Lists a folder of this computer (on a worker: a network mount can hang).
-pub fn list_local(jobs: &Jobs, key: DeviceKey, path: PathBuf) {
+pub fn list_local(jobs: &Jobs, key: DeviceKey, path: PathBuf, to: ListTo) {
     jobs.spawn("local-list", move |jobs| {
         let result = read_local(&path);
-        jobs.send(Event::LocalList { key, path, result }, None);
+        jobs.send(
+            Event::LocalList {
+                key,
+                path,
+                to,
+                result,
+            },
+            None,
+        );
     });
 }
 
@@ -62,10 +88,11 @@ pub fn read_local(path: &Path) -> Result<Vec<LocalEntry>, String> {
             break;
         }
         let p = e.path();
+        let link = fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
         let meta = fs::metadata(&p).or_else(|_| fs::symlink_metadata(&p));
-        let (is_dir, size, modified) = match meta {
-            Ok(m) => (m.is_dir(), m.len(), m.modified().ok()),
-            Err(_) => (false, 0, None),
+        let (is_dir, size, modified, mode) = match meta {
+            Ok(m) => (m.is_dir(), m.len(), m.modified().ok(), mode_of(&m)),
+            Err(_) => (false, 0, None, None),
         };
         out.push(LocalEntry {
             name: buddy_adb::text::clean_line(&e.file_name().to_string_lossy(), 500),
@@ -73,20 +100,43 @@ pub fn read_local(path: &Path) -> Result<Vec<LocalEntry>, String> {
             is_dir,
             size,
             modified,
+            mode,
+            link,
         });
     }
-    out.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    out.sort_by(|a, b| name_order(a.is_dir, a.name.as_bytes(), b.is_dir, b.name.as_bytes()));
     Ok(out)
 }
 
-pub fn list_remote(jobs: &Jobs, key: DeviceKey, dev: Device, path: Vec<u8>) {
+#[cfg(unix)]
+fn mode_of(m: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(m.permissions().mode())
+}
+
+#[cfg(not(unix))]
+fn mode_of(_: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+pub fn list_remote(jobs: &Jobs, key: DeviceKey, dev: Device, path: Vec<u8>, to: ListTo) {
     jobs.spawn("remote-list", move |jobs| {
-        let result = files::list(&dev, &path, &Ctl::timeout(Duration::from_secs(30))).map_err(s);
-        jobs.send(Event::RemoteList { key, path, result }, None);
+        let result = files::list(&dev, &path, &Ctl::timeout(Duration::from_secs(30)))
+            .map(|mut v| {
+                // (the order the panes show first: no sort on the GUI thread)
+                v.sort_by(|a, b| name_order(a.is_dir(), &a.name, b.is_dir(), &b.name));
+                v
+            })
+            .map_err(s);
+        jobs.send(
+            Event::RemoteList {
+                key,
+                path,
+                to,
+                result,
+            },
+            None,
+        );
     });
 }
 
@@ -229,9 +279,187 @@ pub enum Change {
     /// Gate B (review 1, L13): an install that may put an older version
     /// over a newer one, checked against the identity first.
     InstallDowngrade {
-        apks: Vec<PathBuf>,
+        src: ApkSource,
         identity: Identity,
     },
+    /// A file or folder on this computer renamed (refused when the new
+    /// name exists).
+    RenameLocal {
+        from: PathBuf,
+        to: PathBuf,
+    },
+}
+
+/// Where the APKs of an install are.
+#[derive(Clone, Debug)]
+pub enum ApkSource {
+    /// On this computer: one APK, or a base and its splits.
+    Pc(Vec<PathBuf>),
+    /// On a phone: the target itself (`from` None), or another phone
+    /// (`from`: that one - copied to this computer first).
+    Phone {
+        paths: Vec<Vec<u8>>,
+        from: Option<Device>,
+    },
+}
+
+impl ApkSource {
+    pub fn count(&self) -> usize {
+        match self {
+            ApkSource::Pc(v) => v.len(),
+            ApkSource::Phone { paths, .. } => paths.len(),
+        }
+    }
+
+    /// The files' names, for a question or a notice.
+    pub fn names(&self) -> Vec<String> {
+        match self {
+            ApkSource::Pc(v) => v
+                .iter()
+                .map(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                })
+                .collect(),
+            ApkSource::Phone { paths, .. } => paths
+                .iter()
+                .map(|p| buddy_adb::text::show_bytes(files::base_name(p), 80))
+                .collect(),
+        }
+    }
+}
+
+/// A base APK first, then its splits by name (the order `pm` takes them in).
+fn apk_order(a: &[u8], b: &[u8]) -> std::cmp::Ordering {
+    let base = |n: &[u8]| !n.eq_ignore_ascii_case(b"base.apk");
+    base(a).cmp(&base(b)).then_with(|| name_cmp(a, b))
+}
+
+fn is_apk_name(n: &[u8]) -> bool {
+    n.len() > 4 && n[n.len() - 4..].eq_ignore_ascii_case(b".apk")
+}
+
+// gui-worker: a folder given as an install's source: its APKs (a base and
+// its splits), none below it
+fn expand_folder(dev: &Device, src: &ApkSource) -> buddy_adb::Result<Option<ApkSource>> {
+    let none = || buddy_adb::AdbError::Refused("no APK in the folder".into());
+    match src {
+        ApkSource::Pc(v) if v.len() == 1 && fs::metadata(&v[0]).is_ok_and(|m| m.is_dir()) => {
+            let mut apks: Vec<(Vec<u8>, PathBuf)> = fs::read_dir(&v[0])
+                .map_err(|e| buddy_adb::AdbError::Io(e.to_string()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+                .filter_map(|p| {
+                    let n = p.file_name()?.to_string_lossy().into_owned().into_bytes();
+                    is_apk_name(&n).then_some((n, p))
+                })
+                .collect();
+            apks.sort_by(|a, b| apk_order(&a.0, &b.0));
+            if apks.is_empty() {
+                return Err(none());
+            }
+            Ok(Some(ApkSource::Pc(
+                apks.into_iter().map(|(_, p)| p).collect(),
+            )))
+        }
+        ApkSource::Phone { paths, from } if paths.len() == 1 => {
+            let on = from.as_ref().unwrap_or(dev);
+            let ctl = Ctl::timeout(Duration::from_secs(30));
+            if !files::stat(on, &paths[0], &ctl)?.is_some_and(|st| st.is_dir()) {
+                return Ok(None);
+            }
+            let mut names: Vec<Vec<u8>> = files::list(on, &paths[0], &ctl)?
+                .into_iter()
+                .filter(|e| e.stat.is_file() && is_apk_name(&e.name))
+                .map(|e| e.name)
+                .collect();
+            names.sort_by(|a, b| apk_order(a, b));
+            if names.is_empty() {
+                return Err(none());
+            }
+            Ok(Some(ApkSource::Phone {
+                paths: names.iter().map(|n| files::join(&paths[0], n)).collect(),
+                from: from.clone(),
+            }))
+        }
+        _ => Ok(None),
+    }
+}
+
+// gui-worker: an install of APKs from anywhere (install_apks' and the
+// downgrade's workers)
+fn install_from(
+    dev: &Device,
+    src: &ApkSource,
+    opts: packages::InstallOptions,
+) -> buddy_adb::Result<()> {
+    let cancel = Cancel::new();
+    // (a folder: the APKs in it, as one app)
+    if let Some(inner) = expand_folder(dev, src)? {
+        return install_from(dev, &inner, opts);
+    }
+    match src {
+        ApkSource::Pc(apks) if apks.len() == 1 => {
+            packages::install(dev, &apks[0], opts, &cancel, &mut |_, _| {})
+        }
+        ApkSource::Pc(apks) => packages::install_split(dev, apks, opts, &cancel, &mut |_, _| {}),
+        ApkSource::Phone { paths, from: None } => {
+            packages::install_phone(dev, paths, opts, &cancel)
+        }
+        ApkSource::Phone {
+            paths,
+            from: Some(other),
+        } => {
+            // another phone's APKs: through a folder of this computer's
+            // own, removed after
+            let dir = std::env::temp_dir()
+                .join(format!("buddy-apk-{}", &buddy_adb::shell::marker()[..12]));
+            fs::create_dir_all(&dir).map_err(|e| buddy_adb::AdbError::Io(e.to_string()))?;
+            let r = (|| {
+                let mut local = Vec::new();
+                for (i, p) in paths.iter().enumerate() {
+                    let sub = dir.join(i.to_string());
+                    fs::create_dir_all(&sub).map_err(|e| buddy_adb::AdbError::Io(e.to_string()))?;
+                    files::pull(other, p, &sub, Conflict::Overwrite, &cancel, &mut |_| {})?;
+                    let (name, _) = files::local_name(files::base_name(p));
+                    local.push(sub.join(name));
+                }
+                install_from(dev, &ApkSource::Pc(local), opts)
+            })();
+            let _ = fs::remove_dir_all(&dir);
+            r
+        }
+    }
+}
+
+/// Installs APKs from this computer or a phone (Apps: "Install APK…", the
+/// Files tab's "Install on Android").
+pub fn install_apks(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    src: ApkSource,
+    opts: packages::InstallOptions,
+) {
+    let name = if src.count() == 1 {
+        "install"
+    } else {
+        "install-split"
+    };
+    jobs.spawn(name, move |jobs| {
+        let names = src.names();
+        let what = if names.len() == 1 {
+            format!("Install {}", names[0])
+        } else {
+            format!("Install {} APKs", names.len())
+        };
+        let r = install_from(&dev, &src, opts)
+            .map(|_| "installed".to_owned())
+            .map_err(s);
+        done(jobs, key, Pane::Apps, what, r);
+    });
 }
 
 pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Change) {
@@ -321,22 +549,20 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                     }
                 }),
             ),
-            Change::InstallDowngrade { apks, identity } => (
-                format!("Install {} APK(s) (older version allowed)", apks.len()),
+            Change::InstallDowngrade { src, identity } => (
+                format!("Install {} APK(s) (older version allowed)", src.count()),
                 identity::verify(&dev, &identity).and_then(|_| {
                     let opts = packages::InstallOptions {
                         replace: true,
                         downgrade: true,
                         grant: false,
                     };
-                    if apks.len() == 1 {
-                        packages::install(&dev, &apks[0], opts, &cancel, &mut |_, _| {})
-                            .map(|_| "installed".to_owned())
-                    } else {
-                        packages::install_split(&dev, &apks, opts, &cancel, &mut |_, _| {})
-                            .map(|_| "installed".to_owned())
-                    }
+                    install_from(&dev, &src, opts).map(|_| "installed".to_owned())
                 }),
+            ),
+            Change::RenameLocal { from, to } => (
+                "Rename".to_owned(),
+                crate::fileops::rename_local(&from, &to).map(|_| "renamed".to_owned()),
             ),
             Change::MkdirLocal(p) => (
                 "New folder".to_owned(),
@@ -783,6 +1009,79 @@ pub fn sync_run(
         })
         .map_err(s);
         jobs.send(Event::TransferDone { key, id, result }, None);
+    });
+}
+
+// --- the file manager (0.1.2) ---
+
+/// A copy or move of the file manager, as a transfer (its progress and
+/// result as one). `identity`: the phone as asked about (a move across the
+/// cable); `dev`: None for work on this computer only.
+#[allow(clippy::too_many_arguments)]
+pub fn file_job(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Option<Device>,
+    id: u64,
+    job: crate::fileops::FileJob,
+    identity: Option<Identity>,
+    cancel: Cancel,
+) {
+    jobs.spawn("transfer", move |jobs| {
+        let mut throttle = Throttle(Instant::now() - Duration::from_secs(1));
+        let result =
+            crate::fileops::run(dev.as_ref(), &job, identity.as_ref(), &cancel, &mut |p| {
+                if throttle.ready() || p.files_done == p.files_total {
+                    jobs.send(
+                        Event::Transfer {
+                            key: key.clone(),
+                            id,
+                            progress: p.clone(),
+                        },
+                        Some(&cancel),
+                    );
+                }
+            })
+            .map_err(s);
+        if let Ok(r) = &result
+            && r.failed() > 0
+        {
+            log::warn!(
+                "Files on {}: a job ended with {} file error(s)",
+                crate::logfile::serial(&key.serial),
+                r.failed()
+            );
+        }
+        jobs.send(Event::TransferDone { key, id, result }, None);
+    });
+}
+
+/// Where a size is asked for.
+#[derive(Clone, Debug)]
+pub enum Place {
+    Pc(PathBuf),
+    Phone(Device, Vec<u8>),
+}
+
+/// A file's or folder's size, all told (Properties).
+pub fn folder_size(jobs: &Jobs, key: DeviceKey, id: u64, place: Place, cancel: Cancel) {
+    jobs.spawn("folder-size", move |jobs| {
+        let result = match &place {
+            Place::Pc(p) => crate::fileops::local_size(p, &cancel),
+            Place::Phone(dev, p) => buddy_device::fileops::tree_size(dev, p, &cancel),
+        }
+        .map_err(s);
+        jobs.send(Event::FolderSize { key, id, result }, Some(&cancel));
+    });
+}
+
+/// Deletes files and folders on this computer (asked first).
+pub fn delete_local(jobs: &Jobs, key: DeviceKey, paths: Vec<PathBuf>) {
+    jobs.spawn("local-delete", move |jobs| {
+        let r = crate::fileops::delete_local(&paths, &Cancel::new())
+            .map(|n| format!("{n} deleted"))
+            .map_err(s);
+        done(jobs, key, Pane::Files, "Delete".into(), r);
     });
 }
 

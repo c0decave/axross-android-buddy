@@ -77,12 +77,20 @@ pub enum Event {
     LocalList {
         key: DeviceKey,
         path: PathBuf,
+        to: ListTo,
         result: Result<Vec<LocalEntry>, String>,
     },
     RemoteList {
         key: DeviceKey,
         path: Vec<u8>,
+        to: ListTo,
         result: Result<Vec<RemoteEntry>, String>,
+    },
+    /// A file's or folder's size, all told (Properties).
+    FolderSize {
+        key: DeviceKey,
+        id: u64,
+        result: Result<buddy_device::fileops::Size, String>,
     },
     Transfer {
         key: DeviceKey,
@@ -178,6 +186,15 @@ pub enum Event {
         seq: u64,
         result: Result<buddy_device::identity::Identity, String>,
     },
+}
+
+/// Who asked for a listing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListTo {
+    /// The Files tab's panes.
+    Files,
+    /// The Apps tab's "Install APK…" browser.
+    Picker,
 }
 
 /// Which pane an action belongs to.

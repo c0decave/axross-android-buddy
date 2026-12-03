@@ -290,11 +290,14 @@ pub fn run(
     let mut report = transfer::run_lanes(
         dev,
         plan.items,
-        Conflict::Overwrite,
-        LANES,
+        &transfer::Opts {
+            lanes: LANES,
+            ..transfer::Opts::new(Conflict::Overwrite)
+        },
         cancel,
         &mut progress,
         on_progress,
+        &mut Vec::new(),
     )?;
     report.folders += (plan.dirs_pc.len() + plan.dirs_phone.len()) as u64;
     Ok(report)

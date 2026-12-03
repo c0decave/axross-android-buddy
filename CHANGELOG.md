@@ -72,6 +72,13 @@ and in the first test on a real phone.
   Windows zip) link to the full README, the pictures and the SPEC on
   GitHub at the release's tag, instead of to files the archive does not
   hold; a link to nothing fails the packing.
+- **Started from a terminal, the program leaves it** (Linux, the BSDs,
+  macOS): the prompt comes back at once, and closing the terminal does not
+  end it. A start that fails before the window opens (no display, no GPU)
+  is still printed there, and the command ends with 1. `-f` /
+  `--foreground`, `--log-stderr`, `--debug` and `BUDDY_FOREGROUND=1` keep
+  it in the terminal; a start from a desktop entry or the Finder is as
+  before, and Windows' GUI program needed nothing.
 - **Review 8's fixes:**
   - **Privacy mode** now hides everything in the Messages tab: a picked
     conversation's or contact's number shows masked in **To:** (the real

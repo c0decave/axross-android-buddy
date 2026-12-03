@@ -5,6 +5,7 @@
 pub mod backoff;
 pub mod companion_get;
 pub mod connlog;
+pub mod detach;
 pub mod fb;
 pub mod fonts;
 pub mod hub;

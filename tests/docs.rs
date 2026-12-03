@@ -197,3 +197,22 @@ fn the_proxy_is_documented() {
         }
     }
 }
+
+/// Leaving the terminal (src/detach.rs) is documented where it is used:
+/// the quickstart, the full README, `--help` and the CHANGELOG.
+#[test]
+fn leaving_the_terminal_is_documented() {
+    let full = flat(&file(FULL));
+    assert!(full.contains("### Starting from a terminal"));
+    for w in [
+        "`--foreground`",
+        "`BUDDY_FOREGROUND=1`",
+        "`--log-stderr`",
+        "GUI program",
+    ] {
+        assert!(full.contains(w), "README-full: {w}");
+    }
+    assert!(flat(&file("README.md")).contains("`--foreground` keeps it there"));
+    assert!(file("src/main.rs").contains("-f, --foreground"));
+    assert!(flat(&file("CHANGELOG.md")).contains("Started from a terminal, the program leaves it"));
+}

@@ -111,7 +111,9 @@ off until you turn it on.
 
 ### 6. First run
 
-Start axross-android-buddy. The phone appears on the left; pick it, and
+Start axross-android-buddy. Started from a terminal, it leaves it and the
+prompt comes back at once (`--foreground` keeps it there; an error at the
+start, such as no display, is still printed). The phone appears on the left; pick it, and
 the tabs are its **Screen**, **Messages**, **Files**, **Network**,
 **Certificates**, **Apps**, **Logcat**, **Shell** and **Device info**. On
 **Screen**, click **▶ Show the screen** and allow the screen sharing on the

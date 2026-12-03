@@ -387,6 +387,23 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
   `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
   may warn about an unknown publisher: More info → Run anyway.
 
+### Starting from a terminal
+
+Started from a terminal on Linux, the BSDs or macOS, the program leaves it:
+it starts itself again in a session of its own (no terminal; standard
+input, output and error on `/dev/null` - what it says is in its log), and
+the shell's prompt comes back at once. Closing the terminal does not end
+it. The first start waits up to 1.5 s for the window: a start that fails
+before it opens (no display, no GPU) is printed on the terminal, and the
+command ends with 1.
+
+It stays in the terminal with `-f` / `--foreground`, with `--log-stderr`
+or `--debug` (their output is wanted there), with `BUDDY_FOREGROUND=1`,
+for `--help` and `--version`, and when it was not started from a terminal
+at all (a desktop entry, the macOS Finder: nothing changes there). On
+Windows the release program is a GUI program (no console window), which
+cmd and PowerShell do not wait for: it needs nothing of this.
+
 ## Building
 
 ```sh

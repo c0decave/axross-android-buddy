@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use axross_android_buddy::detach;
 use axross_android_buddy::{App, Window};
 use buddy_adb::{Adb, Server};
 use buddy_rt::{Limits, Runtime};
@@ -15,7 +16,7 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "axross-android-buddy {}\n\n  --debug            log at debug level\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too\n  --log-paths        file paths in the log (at trace level only)\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does. The log: {}",
+            "axross-android-buddy {}\n\n  -f, --foreground   stay in the terminal (started from one, the program\n                     leaves it and the prompt comes back at once)\n  --debug            log at debug level (stays in the terminal)\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too (stays in the terminal)\n  --log-paths        file paths in the log (at trace level only)\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does; BUDDY_FOREGROUND=1\nas --foreground. The log: {}",
             env!("CARGO_PKG_VERSION"),
             axross_android_buddy::logfile::dir()
                 .join(axross_android_buddy::logfile::FILE_NAME)
@@ -23,17 +24,39 @@ fn main() -> eframe::Result<()> {
         );
         return Ok(());
     }
-    // (the log first: what follows is in it)
-    match axross_android_buddy::logfile::Options::from_args(&args) {
-        Ok(o) => {
-            if let Err(e) = axross_android_buddy::logfile::init(o) {
-                eprintln!("axross-android-buddy: no log ({e})");
-            }
-        }
+    // (the options checked in the terminal, before it is left)
+    let log_options = match axross_android_buddy::logfile::Options::from_args(&args) {
+        Ok(o) => o,
         Err(e) => {
             eprintln!("axross-android-buddy: {e}");
             std::process::exit(2);
         }
+    };
+    // started from a terminal: the program leaves it (src/detach.rs) - the
+    // parent waits for the child's first word only
+    #[cfg(unix)]
+    if detach::decide(&args, &detach::Context::current()) == detach::Decision::Detach {
+        match detach::spawn_and_wait(&args, detach::WAIT) {
+            Ok(outcome) => match detach::message(&outcome) {
+                None => return Ok(()),
+                Some(m) => {
+                    eprintln!("axross-android-buddy: {m}");
+                    std::process::exit(1);
+                }
+            },
+            Err(e) => {
+                eprintln!("axross-android-buddy: could not leave the terminal ({e}); running in it")
+            }
+        }
+    }
+    // (the detached child: the pipe its parent waits on)
+    let detached = detach::take_marker();
+    // (the log first: what follows is in it)
+    if let Err(e) = axross_android_buddy::logfile::init(log_options) {
+        eprintln!("axross-android-buddy: no log ({e})");
+    }
+    if detached {
+        log::info!("detached from the terminal");
     }
     // (before the window: where the ADB server is, the home folder - no
     // I/O is left for the first frame)
@@ -41,6 +64,7 @@ fn main() -> eframe::Result<()> {
         Ok(s) => s,
         Err(e) => {
             eprintln!("axross-android-buddy: {e}; using 127.0.0.1:5037");
+            log::warn!("{e}; using 127.0.0.1:5037");
             Server::default()
         }
     };
@@ -55,6 +79,7 @@ fn main() -> eframe::Result<()> {
         Err(e) => {
             // (each window then starts its own, or says that work fails)
             eprintln!("axross-android-buddy: the job runtime did not start: {e}");
+            log::error!("the job runtime did not start: {e}");
             None
         }
     };
@@ -74,13 +99,22 @@ fn main() -> eframe::Result<()> {
         "axross-android-buddy",
         native,
         Box::new(move |cc| {
+            // (the window is made: a parent waiting in the terminal ends)
+            detach::report_started();
             let mut app = App::with_settings(&cc.egui_ctx, Adb::new(server), home, settings);
             // the custom themes are read by a worker (review 3, N3-L6)
             axross_android_buddy::ui::appearance::reload(&mut app);
             Ok(Box::new(Window { app }))
         }),
     );
-    log::info!("the window closed");
+    match &result {
+        Ok(()) => log::info!("the window closed"),
+        Err(e) => {
+            log::error!("the window did not open: {e}");
+            // (a parent waiting in the terminal prints it)
+            detach::report_failed(&e.to_string());
+        }
+    }
     if let Some(rt) = rt {
         // (the window's on_exit began the shutdown; a worker not done in
         // 2 s is left to the process exit)

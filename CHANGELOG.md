@@ -54,6 +54,18 @@ Apps tab; one tap on the phone for a remote-control switch that is off.
   once on the same connection; the live view refused for the screen switch
   goes on by itself. What was refused is never done later. An older
   companion: the card says which switch to turn on in the app.
+- **The companion 0.2.1** (with `optins.show`, for the one tap above)
+  is the one the program needs and ships: its APK is pinned by SHA-256
+  (d66ccee8…8bd40f0); 0.2.0 stays pinned as an earlier release. A phone
+  with 0.2.0 is offered the update on the Screen and Messages tabs.
+- **Telegram's protected screens explained right:** a black live view in
+  Telegram (or a fork such as Plus Messenger, Nekogram, exteraGram) names
+  the three causes - *Settings → Privacy and Security → Passcode Lock →
+  "Show App Content in Task Switcher"* off makes every screen protected
+  (turn it on); channels and groups with "Restrict saving content", set
+  by their admins; secret chats, always protected. (0.1.1 pointed to an
+  "Allow Screen Capture" entry Telegram does not have.) Other apps keep
+  the generic notice; FLAG_SECURE is still never worked around.
 
 ## 0.1.1 - 2026-12-02
 

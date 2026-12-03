@@ -45,13 +45,13 @@ pub const KNOWN: &[Messenger] = &[
         package: "org.telegram.messenger",
         name: "Telegram",
         enter_sends: true,
-        secure_help: "Telegram protects secret chats (and chats with a passcode's screen capture blocked): they stay black on the computer. Secret chats can't be shown; for the passcode lock see Telegram → Settings → Privacy and Security → Passcode Lock → Allow Screen Capture.",
+        secure_help: TELEGRAM_HELP,
     },
     Messenger {
         package: "org.telegram.messenger.web",
         name: "Telegram",
         enter_sends: true,
-        secure_help: "Telegram protects secret chats (and chats with a passcode's screen capture blocked): they stay black on the computer. Secret chats can't be shown; for the passcode lock see Telegram → Settings → Privacy and Security → Passcode Lock → Allow Screen Capture.",
+        secure_help: TELEGRAM_HELP,
     },
     Messenger {
         package: "ch.threema.app",
@@ -89,9 +89,56 @@ pub fn known(package: &str) -> Option<&'static Messenger> {
     KNOWN.iter().find(|m| m.package == package)
 }
 
+/// Why Telegram (and the forks built on its Android code, which keep its
+/// menus) shows a protected screen: the three causes, with what the user
+/// can do about each. Never a way around it.
+const TELEGRAM_HELP: &str = "Telegram protects a screen for one of three reasons: \
+(1) Settings → Privacy and Security → Passcode Lock → \"Show App Content in Task Switcher\" is off - that makes every screen protected; turn it on to see Telegram here. \
+(2) Channels and groups with \"Restrict saving content\", set by their admins - only they can change it. \
+(3) Secret chats are always protected - open them on the phone.";
+
+/// Telegram's own packages and the known forks of Telegram for Android
+/// (same settings, same protected screens), with the name they go by.
+/// Telegram X (another client, other menus) is not one of them.
+const TELEGRAM_FAMILY: &[(&str, &str)] = &[
+    ("org.telegram.messenger", "Telegram"),
+    ("org.telegram.messenger.web", "Telegram"),
+    ("org.telegram.messenger.beta", "Telegram Beta"),
+    ("org.telegram.plus", "Plus Messenger"),
+    ("tw.nekomimi.nekogram", "Nekogram"),
+    ("nekox.messenger", "NekoX"),
+    ("xyz.nextalone.nagram", "Nagram"),
+    ("com.exteragram.messenger", "exteraGram"),
+    ("org.forkgram.messenger", "Forkgram"),
+    ("it.octogram.android", "OctoGram"),
+    ("uz.unnarsx.cherrygram", "Cherrygram"),
+];
+
+/// Telegram or a fork of it: the name it goes by.
+fn telegram(package: &str) -> Option<&'static str> {
+    TELEGRAM_FAMILY
+        .iter()
+        .find(|(p, _)| *p == package)
+        .map(|(_, name)| *name)
+}
+
 /// Why the picture is black (FLAG_SECURE), for the app in front: never a
 /// way around it.
 pub fn secure_notice(package: &str) -> String {
+    if let Some(name) = telegram(package) {
+        let help = if name == "Telegram" {
+            TELEGRAM_HELP.to_owned()
+        } else {
+            TELEGRAM_HELP.replacen(
+                "Telegram protects",
+                &format!("{name} (a Telegram fork) protects"),
+                1,
+            )
+        };
+        return format!(
+            "The picture is black: {name} protects this screen from capture (Android's FLAG_SECURE). {help} Taps and typing still work. The program never works around it."
+        );
+    }
     match known(package).filter(|m| !m.secure_help.is_empty()) {
         Some(m) => format!(
             "The picture is black: {} protects this screen from capture (Android's FLAG_SECURE). {} Taps and typing still work. The program never works around it.",
@@ -353,6 +400,55 @@ mod tests {
         assert!(n.contains("never works around"), "{n}");
         let g = secure_notice("com.example.bank");
         assert!(g.contains("com.example.bank"), "{g}");
+    }
+
+    #[test]
+    fn the_secure_notice_names_telegrams_three_causes() {
+        for (pkg, name) in [
+            ("org.telegram.messenger", "Telegram"),
+            ("org.telegram.messenger.web", "Telegram"),
+            ("org.telegram.plus", "Plus Messenger"),
+            ("tw.nekomimi.nekogram", "Nekogram"),
+        ] {
+            let n = secure_notice(pkg);
+            assert!(n.contains(&format!("{name} protects this screen")), "{n}");
+            // (1) the passcode lock's task-switcher switch, its exact path
+            assert!(
+                n.contains("(1) Settings → Privacy and Security → Passcode Lock → \"Show App Content in Task Switcher\" is off"),
+                "{n}"
+            );
+            assert!(n.contains("every screen protected; turn it on"), "{n}");
+            // (2) restricted channels and groups, (3) secret chats
+            assert!(
+                n.contains(
+                    "(2) Channels and groups with \"Restrict saving content\", set by their admins"
+                ),
+                "{n}"
+            );
+            assert!(n.contains("(3) Secret chats are always protected"), "{n}");
+            assert!(
+                n.contains("FLAG_SECURE") && n.contains("never works around"),
+                "{n}"
+            );
+            // the old, wrong menu entry is gone
+            assert!(!n.contains("Allow Screen Capture"), "{n}");
+        }
+        assert!(secure_notice("tw.nekomimi.nekogram").contains("(a Telegram fork)"));
+        assert!(!secure_notice("org.telegram.messenger").contains("fork"));
+        // other apps stay generic: no Telegram causes
+        for pkg in [
+            "com.example.bank",
+            "org.thoughtcrime.securesms",
+            "org.thunderdog.challegram",
+            "",
+        ] {
+            let n = secure_notice(pkg);
+            assert!(
+                !n.contains("Passcode Lock") && !n.contains("Restrict saving content"),
+                "{n}"
+            );
+            assert!(n.contains("never works around"), "{n}");
+        }
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 /// ([`Trust::accept`]).
 pub const PINNED: &[(&str, &str)] = &[
     (
+        "0.2.1",
+        "d66ccee8439594c6f1ec503477e4c537f3869d1104ef8c3bc04b8f55d8bd40f0",
+    ),
+    (
         "0.2.0",
         "37f2b3c3f44d72d987f307e29465ec3ea1e5f2191e0ef6461212b9417cd992f9",
     ),
@@ -40,11 +44,12 @@ pub const PINNED: &[(&str, &str)] = &[
 ];
 
 /// The companion release the live view needs (protocol 2, revisions 3 and
-/// 4: the screen, input and the messenger apps). A
+/// 4: the screen, input and the messenger apps; 0.2.1 adds `optins.show`,
+/// the one tap that opens a switch that is off). A
 /// release of the buddy is refused while it is not in [`PINNED`] (review 2,
 /// N-M4): `cargo build --release --features release` fails then, and so
 /// does CI's release gate.
-pub const NEEDED_RELEASE: &str = "0.2.0";
+pub const NEEDED_RELEASE: &str = "0.2.1";
 
 const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());

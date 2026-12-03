@@ -90,7 +90,7 @@ work from here on.
 ### 5. The companion app (for the screen, remote control and messages)
 
 The live screen, taps and typing, the clipboard and SMS go through the
-[axross companion 0.2.0](https://github.com/c0decave/axross-android-companion/releases/tag/v0.2.0).
+[axross companion 0.2.1](https://github.com/c0decave/axross-android-companion/releases/tag/v0.2.1).
 Its APK is in the release archive beside the program: when a phone has no
 companion (or an older one), the **Screen** and **Messages** tabs offer
 **Install from this download**. The program trusts only the released APK
@@ -102,8 +102,8 @@ you allow, the program's only network access; see
 
 ```sh
 sha256sum -c companion-SHA256SUMS      # the release's SHA256SUMS, saved under that name:
-                                       # 37f2b3c3…cd992f9  axross-android-companion-0.2.0.apk
-adb install -r axross-android-companion-0.2.0.apk
+                                       # d66ccee8…8bd40f0  axross-android-companion-0.2.1.apk
+adb install -r axross-android-companion-0.2.1.apk
 ```
 
 Then open **axross companion** on the phone and turn on what you want,

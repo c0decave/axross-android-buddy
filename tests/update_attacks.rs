@@ -671,7 +671,8 @@ fn a13_cleanup_keeps_a_users_old_copy_on_unix() {
 }
 
 /// Review 9, L3: an update replaces the companion APK the old program's
-/// release shipped (0.2.0 here, `NEEDED_RELEASE`) and no other.
+/// release shipped (`NEEDED_RELEASE`) and no other - not the earlier
+/// release beside it (0.2.0), nor a build of the user's own.
 #[test]
 fn a14_update_replaces_only_the_shipped_companion_apk() {
     let p = format!("{FOLDER}/{PROG}");
@@ -690,9 +691,13 @@ fn a14_update_replaces_only_the_shipped_companion_apk() {
         archive: g,
     });
     let (d, inst) = folder("apks", 0o755);
+    let shipped =
+        axross_android_buddy::companion_get::apk_name(buddy_companion::setup::NEEDED_RELEASE);
     for v in ["0.1.0", "0.2.0", "0.2.0-mine"] {
         std::fs::write(d.join(format!("axross-android-companion-{v}.apk")), b"PK").unwrap();
     }
+    // (the shipped one is there too: the update must take it away)
+    std::fs::write(d.join(&shipped), b"PK").unwrap();
     let offer = check(&web(), &source, Version::current(), &inst)
         .unwrap()
         .unwrap();
@@ -713,8 +718,6 @@ fn a14_update_replaces_only_the_shipped_companion_apk() {
         .collect();
     left.sort();
     eprintln!("left: {left:?}");
-    let shipped =
-        axross_android_buddy::companion_get::apk_name(buddy_companion::setup::NEEDED_RELEASE);
     let mut want: Vec<String> = [
         PROG,
         "axross-android-companion-0.1.0.apk",

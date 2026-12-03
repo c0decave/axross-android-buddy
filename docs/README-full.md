@@ -23,7 +23,7 @@ written fresh, and goes further.
   two phones. Labels are shortened to the shortest prefix that tells the
   serials apart.
 - **Screen.** The phone's screen live, through the axross companion
-  (0.2.0: protocol 2, revisions 3 and 4):
+  (0.2.1: protocol 2, revisions 3 and 4, and `optins.show`):
   - JPEG pictures from the companion's screen stream, each one a whole
     picture, decoded off the GUI thread. The newest wins, and the last one
     stays until a new one has decoded, so reconnects never blank the view.
@@ -93,7 +93,12 @@ written fresh, and goes further.
   - **Protected screens:** Signal's screen security, Telegram's secret
     chats and WhatsApp's view-once media are black to every screen
     capture. The view says which app and how to turn it off there if the
-    app allows it. It never works around it. Taps and typing still work.
+    app allows it. For Telegram (and its forks) it names the three
+    causes: *Settings → Privacy and Security → Passcode Lock → "Show App
+    Content in Task Switcher"* off makes every screen protected (turn it
+    on); channels and groups with "Restrict saving content", set by their
+    admins; and secret chats, always protected. It never works around it.
+    Taps and typing still work.
   - **Notification mirror** (off by default): the notifications of the
     apps ticked in the companion app - title and text only - shown while
     the view runs. Opening a chat or a quick reply acts as you on the
@@ -237,7 +242,7 @@ that never said how it ended is flagged.
 ## The companion app
 
 The live view with input, messages, the clipboard and notifications need
-the axross companion app (0.2.0) on the phone. When it is missing or older,
+the axross companion app (0.2.1) on the phone. When it is missing or older,
 the **Screen** and **Messages** tabs show a card:
 
 - **Install from this download** - the APK beside the program (the

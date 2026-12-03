@@ -215,3 +215,57 @@ fn a_protected_screen_is_explained() {
             .any(|(m, _)| m == "input.tap")
     });
 }
+
+/// Telegram in front with a black picture: the notice names Telegram's
+/// three causes with the exact menu path - the passcode lock's "Show App
+/// Content in Task Switcher" (off makes every screen protected), channels
+/// and groups with "Restrict saving content", and secret chats - and the
+/// view still only explains: no capture is attempted another way.
+#[test]
+fn a_protected_telegram_screen_names_the_three_causes() {
+    let f = FakeServer::start();
+    let (w, hgt) = (90u32, 160u32);
+    let black = buddy_media::encode_jpeg(
+        &buddy_media::Rgba {
+            width: w,
+            height: hgt,
+            pixels: [0u8, 0, 0, 255].repeat((w * hgt) as usize),
+        },
+        80,
+    )
+    .unwrap();
+    let c = FakeCompanion {
+        frames: Arc::new(vec![black]),
+        foreground: "org.telegram.messenger".into(),
+        ..FakeCompanion::new()
+    };
+    let (mut h, _id) = live(&f, c);
+    until(&mut h, Duration::from_secs(10), "the notice", |h| {
+        h.query_all_by_label_contains("Show App Content in Task Switcher")
+            .next()
+            .is_some()
+    });
+    let notice = {
+        let a = h.state().as_ref().unwrap();
+        a.sessions[a.selected.as_ref().unwrap()]
+            .screen
+            .secure
+            .clone()
+            .unwrap()
+    };
+    assert!(notice.contains("Telegram protects this screen"), "{notice}");
+    assert!(
+        notice.contains(
+            "Settings → Privacy and Security → Passcode Lock → \"Show App Content in Task Switcher\" is off"
+        ),
+        "{notice}"
+    );
+    assert!(notice.contains("turn it on"), "{notice}");
+    assert!(notice.contains("\"Restrict saving content\""), "{notice}");
+    assert!(
+        notice.contains("Secret chats are always protected"),
+        "{notice}"
+    );
+    assert!(notice.contains("never works around"), "{notice}");
+    assert!(!notice.contains("Screen security"), "{notice}");
+}

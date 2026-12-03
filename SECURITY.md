@@ -139,7 +139,7 @@ network - with two exceptions: the update check, only once you allowed it
 ([Updates](#updates)), and, on an explicit click only, **Download from
 GitHub and install** on the companion card fetches the companion APK from
 its GitHub release by its tag
-(`https://github.com/c0decave/axross-android-companion/releases/download/v0.2.0/axross-android-companion-0.2.0.apk`).
+(`https://github.com/c0decave/axross-android-companion/releases/download/v0.2.1/axross-android-companion-0.2.1.apk`).
 It goes to github.com and GitHub's download hosts
 (`objects.githubusercontent.com`, `release-assets.githubusercontent.com`)
 only, over https (redirects elsewhere are not followed), sends nothing but

@@ -111,7 +111,10 @@ fn the_short_readme_links_the_full_one_and_its_pictures() {
     let short = file("README.md");
     assert!(short.contains("](docs/README-full.md)"));
     assert!(short.contains("sign_release.py verify"));
-    assert!(short.contains("axross-android-companion/releases/tag/v0.2.0"));
+    assert!(short.contains(&format!(
+        "axross-android-companion/releases/tag/v{}",
+        buddy_companion::setup::NEEDED_RELEASE
+    )));
     let mut n = 0;
     for part in short.split("docs/screenshots/").skip(1) {
         let name: String = part

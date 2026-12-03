@@ -5,6 +5,46 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## 0.1.2 - unreleased
+
+The file manager reworked: copy and move every way, drag and drop, a
+right-click menu with "Install on Android", and an APK browser in the
+Apps tab.
+
+- **Copy and move** inside this computer, inside the phone and across,
+  with F5 / F6 to the other pane, Ctrl+C / Ctrl+X / Ctrl+V between panes
+  and folders, or drag and drop. A move across the cable is asked first;
+  each file is copied, verified (size, and SHA-256 on both sides while
+  the job is at most 512 MiB), and only then is its source removed -
+  only if the whole copy went without an error. Inside the phone a move
+  is a rename on one file system, else the same verified copy. Nothing
+  moves into itself; a root is never moved.
+- **If it exists:** skip, overwrite, rename (keep both, "a (2).txt"), or
+  if newer. Each job has its progress and cancel; an error of one file is
+  listed with the file and the others go on.
+- **Drag and drop** between the panes and onto folders: Ctrl copies,
+  Shift moves; without them a drop inside a pane moves and one across
+  copies. The target is outlined while a drop is held over it. Files from
+  the desktop land where they are let go (the phone's folder or one of
+  its folders, or this computer's). Dragging out to the desktop is not
+  possible with winit 0.30.
+- **A right click:** open/preview, copy, cut, paste, rename, delete, new
+  folder, properties (size, permissions, time; a folder counted in the
+  background), copy path, and **Install on Android** for APKs - a base and
+  its splits selected together go in one session; with several phones a
+  submenu picks the one. An APK on the phone is installed from its path,
+  or from a copy in /data/local/tmp where the package manager can't read
+  it.
+- **Usability:** columns that sort (name, size, date, type), hidden files,
+  a breadcrumb, back/forward/up, refresh, a filter, a double click opens
+  or previews, the keyboard (arrows, Shift for ranges, Enter, Backspace,
+  Alt+arrows, Ctrl+A, F2, F7, Del/F8, Ctrl+R), a status line with the
+  selection's count and size. Rename and delete on this computer too
+  (asked first).
+- **Apps: Install APK…** opens a browser of this computer's folders or
+  the phone's (buddy's own; no new crate), for one APK or a base and its
+  splits. It remembers its last folder on each side.
+
 ## 0.1.1 - 2026-12-02
 
 The companion shipped with the program and offered for install, a log file

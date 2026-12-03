@@ -9,7 +9,7 @@ macOS and Windows. Written in Rust (egui); the window never hangs.
 
 <table>
   <tr>
-    <td><img src="docs/screenshots/files.png" alt="Files: this computer and the phone side by side, with a preview"></td>
+    <td><img src="docs/screenshots/files.png" alt="Files: this computer and the phone side by side - sortable columns, two photos selected, a preview and a finished copy"></td>
     <td><img src="docs/screenshots/apps.png" alt="Apps: the installed apps, their versions and actions (Neon Dusk theme)"></td>
   </tr>
   <tr>

@@ -122,10 +122,38 @@ written fresh, and goes further.
     involved). Only then is "Send again" offered, and it asks.
   - A process killed mid-send and two windows on one phone are tested.
 - **Files.** Two panes, this computer and the phone:
-  - copy both ways with the buttons, F5, or by dragging rows between the
-    panes; files dropped from the desktop go to the phone's folder;
-  - new folder, rename and delete. A delete is asked first, names the
-    phone, and checks it is still the same phone.
+  - copy and move inside each side and across: the buttons, F5 (copy) and
+    F6 (move) to the other pane, Ctrl+C / Ctrl+X / Ctrl+V between panes
+    and folders, or drag and drop between the panes and onto folders
+    (Ctrl copies, Shift moves; without them a drop inside a pane moves and
+    one across copies). Files dropped from the desktop go where they are
+    let go: the phone's folder or one of its folders, or this computer's.
+    Dragging out of the window to the desktop is not possible (winit 0.30
+    has no drag source): copy to the PC pane instead;
+  - a move across the cable is asked first. Each file is copied and
+    verified (its size, and its SHA-256 on both sides while the job is at
+    most 512 MiB); only then is its source removed, and only if the whole
+    copy went without an error - otherwise every source is kept. Inside
+    the phone a move is a rename when it stays on one file system, else
+    the same verified copy. Nothing moves into itself, and a root is
+    never moved;
+  - a right click: open or preview, copy, cut, paste, rename, delete, new
+    folder, properties (size, permissions, time; a folder's size counted
+    in the background), copy the path - and **Install on Android** for
+    APKs (several selected: one app's base and splits), on this phone or,
+    with several connected, the one chosen. An APK on the phone is
+    installed from its path, or from a copy in `/data/local/tmp` where the
+    package manager can't read it;
+  - columns that sort (name, size, date, type), hidden files on or off, a
+    breadcrumb, back, forward, up, refresh, a filter, a double click opens
+    or previews, and the keyboard: arrows (Shift for a range), Home, End,
+    Page Up/Down, Enter, Backspace, Alt+arrows, Ctrl+A, F2 rename, F7 new
+    folder, Del/F8 delete, Ctrl+R refresh, Ctrl+Left/Right for the side;
+  - each job has its progress, a cancel and its result; errors are listed
+    per file, and the others go on;
+  - new folder, rename and delete. A delete on the phone is asked first,
+    names the phone, and checks it is still the same phone; a delete on
+    this computer is asked too (it does not use the trash).
   - Names with spaces, quotes, newlines or invalid UTF-8 round-trip,
     because listings use ADB's sync protocol, never `ls`.
   - Uploads land under a temporary name and are renamed when complete.
@@ -133,7 +161,8 @@ written fresh, and goes further.
     3.4 times faster than one with 2 ms per round trip. Folders are made
     in one command, renames batched, and modification times kept both
     ways.
-  - If a file exists: skip, overwrite, or copy only if newer.
+  - If a file exists: skip, overwrite, rename (keep both: "a (2).txt"), or
+    copy only if newer.
   - **Sync** compares a folder of this computer with one on the phone by
     size and time, shows what it will copy (one way or both, newer wins),
     then copies. It never deletes.
@@ -149,8 +178,11 @@ written fresh, and goes further.
     SHA-256 of each APK). Several APKs dropped together (a base and its
     splits) are installed in one session.
   - The list with versions, uids, and system and disabled flags.
-  - Install: drop an `.apk` on the window. It is streamed to
-    `cmd package install`, with no copy left on the phone.
+  - Install: drop an `.apk` on the window, or **Install APK…**: a browser
+    of this computer's folders or the phone's, where one APK (or a base
+    and its splits) is picked. One from this computer is streamed to
+    `cmd package install`, with no copy left on the phone. The browser
+    remembers its last folder on each side.
   - Force stop and APK export.
   - Clear data and uninstall, each asked first, with the identity check.
 - **Logcat.**

@@ -39,6 +39,9 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 # (the log facade, in the lock already through egui; the program's own file
 # logger is src/logfile.rs - no logger crate)
 log = "0.4.35"
+# (in the lock and in all three licence lists already, through png and
+# image: the update's archives - gzip and zip's deflate, src/update.rs)
+miniz_oxide = "0.9.1"
 regex-lite = "0.1.9"
 # (in the lock already through the workspace's crates: the log's serial hash)
 ring = "0.17.14"
@@ -53,11 +56,16 @@ ureq = { version = "3.5.1", default-features = false, features = ["rustls"], opt
 toml = { version = "1.1.8", default-features = false, features = ["parse", "serde"] }
 
 [features]
-default = ["net"]
+default = ["net", "updater"]
 # The companion's download from GitHub (the program's only network access,
 # on an explicit click). Off (--no-default-features) for a strictly offline
 # build: the companion is then installed from the APK beside the program.
 net = ["dep:ureq"]
+# Updates from the program's own GitHub releases (Help → Check for updates…;
+# the daily check only with consent - src/update.rs). A distribution's
+# package builds without it (--no-default-features --features net), or
+# installs /etc/axross-android-buddy/no-update-check.
+updater = ["net"]
 # A release build: refuses to compile while the companion release the live
 # view needs is not pinned (crates/buddy-companion/src/setup.rs).
 release = []

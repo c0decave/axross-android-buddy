@@ -93,8 +93,9 @@ companion (or an older one), the **Screen** and **Messages** tabs offer
 **Install from this download**. The program trusts only the released APK
 (its SHA-256 is pinned) and checks it before it installs it. Without the
 bundled APK it offers **Download from GitHub and install** - on that click
-only, from the companion's release by its tag (the program's only network
-access; see [SECURITY](SECURITY.md#network-access)). By hand:
+only, from the companion's release by its tag (besides the update check
+you allow, the program's only network access; see
+[SECURITY](SECURITY.md#network-access)). By hand:
 
 ```sh
 sha256sum -c companion-SHA256SUMS      # the release's SHA256SUMS, saved under that name:
@@ -122,6 +123,18 @@ picks the theme.
 
 Without the companion the screen is mirrored slowly over ADB, and taps go
 through `adb shell input`.
+
+### 7. Updates
+
+At the first start a line at the top asks whether to check GitHub for new
+versions once a day (nothing is checked until you say yes; **Help → Check
+for updates…** asks by hand). A new version is offered with its release
+notes - **Update**, **Later** or **Skip this version** - and only when its
+`SHA256SUMS` carries the maintainer's signature; the program then replaces
+itself and offers **Restart now**. A program installed by a package, or in
+a folder you cannot write (`/usr/bin`), is updated by the package manager
+or by hand from the release page instead
+([details](docs/README-full.md#updates)).
 
 ## More
 

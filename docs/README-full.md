@@ -362,7 +362,8 @@ level.
 - USB debugging on the phone, and this computer allowed on it.
 - A GPU with Vulkan, Metal or DirectX 12 (egui on wgpu).
 - No network: the program talks to the adb server on this computer only.
-  The one exception is the companion's download, on an explicit click
+  The exceptions are the update check, once you allowed it or ask by hand
+  ([Updates](#updates)), and the companion's download, on an explicit click
   ([SECURITY](../SECURITY.md#network-access)); offline, the APK in the
   release archive covers it.
 
@@ -386,6 +387,41 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
 - **Windows 10/11 x64**: unpack the zip and start
   `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
   may warn about an unknown publisher: More info → Run anyway.
+
+### Updates
+
+The program updates itself from its GitHub releases - only with your
+consent. At the first start a line at the top asks *Check GitHub for new
+axross-android-buddy versions once a day?*; until you answer yes, nothing
+is checked (the answer is kept in the settings; **Help → Check once a
+day** changes it). **Help → Check for updates…** checks by hand at any
+time. A check asks `api.github.com` for the latest release and fetches its
+`SHA256SUMS` and `SHA256SUMS.sig`: nothing is sent but the requests (no
+identifier), through the proxy from the environment as for the companion's
+download ([SECURITY](../SECURITY.md#updates)).
+
+A release is offered only when it is newer than the running program (never
+a downgrade), no pre-release, and its `SHA256SUMS` is signed with a key
+pinned in the program (`security/release-keys.txt`): an unsigned or wrongly
+signed release is never shown. The notice names the version, shows the
+release notes and offers **Update**, **Later** and **Skip this version**
+(the daily check does not offer a skipped version again). **Update**
+downloads the archive for this system beside the program, with a progress
+bar and **Cancel**; its SHA-256 must be the signed one, the new program
+must answer `--version` with its version, and only then one rename puts it
+in place (Linux and macOS; Windows renames the running program to
+`axross-android-buddy.exe.old` first and removes it at the next start). A
+companion APK beside the program is replaced by the archive's. A failure
+or a cancel before that rename leaves the program as it was. **Restart
+now** closes the window and starts the new version with the same
+arguments (from a terminal it leaves it again, as any start does).
+
+Not updated by themselves: a program installed by a distribution's package
+(the package installs `/etc/axross-android-buddy/no-update-check`, or
+builds without the default feature `updater`) - the package manager
+updates it; a program in a folder you cannot write (`/usr/bin`) or a
+quarantined macOS app (see Install: `xattr -d com.apple.quarantine`) - the
+notice links the release page instead; and a build from source.
 
 ### Starting from a terminal
 

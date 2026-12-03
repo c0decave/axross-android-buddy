@@ -46,6 +46,14 @@ pub struct Settings {
     pub right_click_long_press: bool,
     /// The phone's screen stays on while the live view runs (restored after).
     pub keep_awake: bool,
+    /// The check for a new version once a day, at the start (src/update.rs):
+    /// None until the user answered the question at the first start - no
+    /// check without that yes.
+    pub update_check: Option<bool>,
+    /// When the last automatic check began (seconds since 1970).
+    pub update_checked: Option<u64>,
+    /// A version the user skipped: not offered by the automatic check.
+    pub update_skip: Option<String>,
 }
 
 /// A value read whatever it is: a string as it is, anything else as an
@@ -88,6 +96,9 @@ impl Default for Settings {
             enter_sends: std::collections::BTreeMap::new(),
             right_click_long_press: false,
             keep_awake: false,
+            update_check: None,
+            update_checked: None,
+            update_skip: None,
         }
     }
 }

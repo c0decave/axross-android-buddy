@@ -58,6 +58,11 @@ fn main() -> eframe::Result<()> {
     if detached {
         log::info!("detached from the terminal");
     }
+    // (this program as it was found, for the update; what an update left)
+    let install = axross_android_buddy::update::Install::current();
+    if install.why_not().is_none() {
+        axross_android_buddy::update::cleanup(&install.exe);
+    }
     // (before the window: where the ADB server is, the home folder - no
     // I/O is left for the first frame)
     let server = match Server::from_env() {
@@ -104,6 +109,9 @@ fn main() -> eframe::Result<()> {
             let mut app = App::with_settings(&cc.egui_ctx, Adb::new(server), home, settings);
             // the custom themes are read by a worker (review 3, N3-L6)
             axross_android_buddy::ui::appearance::reload(&mut app);
+            // the question at the first start, or the daily check (with
+            // consent only)
+            axross_android_buddy::ui::update::at_start(&mut app, install);
             Ok(Box::new(Window { app }))
         }),
     );
@@ -125,6 +133,13 @@ fn main() -> eframe::Result<()> {
                 report.left
             );
         }
+    }
+    // "Restart now" after an update: the new program, with these arguments
+    if let Some(exe) = axross_android_buddy::update::restart_requested()
+        && let Err(e) = axross_android_buddy::update::restart(exe, &args)
+    {
+        log::error!("update: the new program did not start: {e}");
+        eprintln!("axross-android-buddy: the new program did not start: {e}");
     }
     result
 }

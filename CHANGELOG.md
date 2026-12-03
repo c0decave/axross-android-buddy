@@ -72,6 +72,18 @@ and in the first test on a real phone.
   Windows zip) link to the full README, the pictures and the SPEC on
   GitHub at the release's tag, instead of to files the archive does not
   hold; a link to nothing fails the packing.
+- **Updates from GitHub, with consent:** **Help → Check for updates…**,
+  and once a day at the start when the user said yes to the question at
+  the first start (off until then). A new version is offered only when its
+  `SHA256SUMS` is signed with the pinned release key, it is newer (never a
+  downgrade) and no pre-release; the notice shows its release notes with
+  Update, Later and Skip this version. Update fetches the archive, checks
+  its signed SHA-256, runs the new program once and puts it in place with
+  one rename (Windows: the old one renamed to `.old` first), the companion
+  APK beside it too; Restart now. Packaged programs
+  (`/etc/axross-android-buddy/no-update-check`, or built without the new
+  default feature `updater`) and folders that cannot be written are
+  updated by the package manager or from the release page.
 - **Started from a terminal, the program leaves it** (Linux, the BSDs,
   macOS): the prompt comes back at once, and closing the terminal does not
   end it. A start that fails before the window opens (no display, no GPU)

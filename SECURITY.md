@@ -130,7 +130,8 @@ the companion sessions and the jobs (labels only), never what was in them
 ## Network access
 
 The program talks to the adb server on this computer and to nothing on the
-network - with one exception, on an explicit click only: **Download from
+network - with two exceptions: the update check, only once you allowed it
+([Updates](#updates)), and, on an explicit click only, **Download from
 GitHub and install** on the companion card fetches the companion APK from
 its GitHub release by its tag
 (`https://github.com/c0decave/axross-android-companion/releases/download/v0.2.0/axross-android-companion-0.2.0.apk`).
@@ -145,6 +146,28 @@ file in between); a copy is kept in the user's cache folder (0600, never in
 a shared temporary folder). Offline, the APK in the release archive beside
 the program covers it; a build without the default `net` feature has no
 network code at all.
+
+### Updates
+
+The update check (src/update.rs) is off until the user says yes to the
+question at the first start, or asks by hand (**Help → Check for
+updates…**); then at most once a day, at the start, in the background. It
+asks `api.github.com/repos/c0decave/axross-android-buddy/releases/latest`
+and fetches the release's `SHA256SUMS.sig` and `SHA256SUMS`: only these
+hosts and GitHub's download hosts above, over https, redirects followed
+one by one to those hosts only, every answer bounded (an archive at most
+256 MB), time-outs on every step. Nothing is sent but the requests: no
+identifier, no settings, nothing about the phones. The proxy rules below
+apply as they do to the companion's download.
+
+A release is offered only when its `SHA256SUMS` is signed (Ed25519) with a
+key pinned in the program (`security/release-keys.txt`, compiled in), it is
+strictly newer than the running program and no pre-release or draft. Its
+archive's SHA-256 must be the signed one before anything is unpacked; the
+new program must run (`--version`) before one rename puts it in place - a
+failure leaves the old program as it was. Packaged programs
+(`/etc/axross-android-buddy/no-update-check`, or a build without the
+feature `updater`) never update themselves.
 
 ### A proxy
 

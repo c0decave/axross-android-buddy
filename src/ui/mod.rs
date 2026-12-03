@@ -18,6 +18,7 @@ pub mod messages;
 pub mod network;
 pub mod screen;
 pub mod shell;
+pub mod update;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -246,6 +247,8 @@ pub struct App {
     /// selected (chaos BUG-10); once opened, its identity decides whether
     /// the old view state carries over. (old key)
     following: Option<DeviceKey>,
+    /// The update (src/update.rs): set up by main only (`update::at_start`).
+    pub update: update::UpdateUi,
 }
 
 impl App {
@@ -312,6 +315,7 @@ impl App {
             journals: Vec::new(),
             overlay_pending: Vec::new(),
             following: None,
+            update: Default::default(),
         }
     }
 
@@ -358,6 +362,7 @@ impl App {
             }
         }
         self.dropped_files(ctx);
+        update::poll(self);
         if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
             let size = [r.width().round(), r.height().round()];
             if size[0] >= 400.0 && size[1] >= 300.0 {
@@ -827,8 +832,10 @@ impl App {
                 });
             }
             appearance::notice_bar(ui, self);
+            update::bar(ui, self);
             ui.horizontal_wrapped(|ui| {
                 appearance::view_menu(ui, self);
+                update::help_menu(ui, self);
                 ui.separator();
                 ui.heading("axross-android-buddy");
                 ui.separator();
@@ -901,6 +908,7 @@ impl App {
         });
         appearance::settings_window(&ui.ctx().clone(), self);
         self.conn_log_window(&ui.ctx().clone());
+        update::notes_window(&ui.ctx().clone(), self);
         self.ask_dialog(ui.ctx());
         self.quit_dialog(&ui.ctx().clone());
     }

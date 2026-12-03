@@ -88,6 +88,16 @@ skopeo inspect --raw docker://docker.io/library/almalinux:9 | sha256sum
    `scripts/check_gui_thread.py`, the supply-chain gate and the three
    licence lists pass; the not-public check of the tree to be pushed
    passes.
+   The README's pictures made again from this tree and committed:
+
+   ```sh
+   cargo run --example screenshots     # into docs/screenshots
+   # (Linux without a GPU: VK_ICD_FILENAMES=<Mesa's lvp_icd json>)
+   ```
+
+   They show buddy-fake's demo phone only (invented names, a 555 number,
+   a demo folder as `~/Pictures`); look at each picture before the commit
+   - the window as this release draws it, nothing of this computer.
 2. Tag `vX.Y.Z` and push the tag: the workflow runs the gates and tests
    again, builds, writes `SHA256SUMS` and the attestation, and makes the
    **draft** release.

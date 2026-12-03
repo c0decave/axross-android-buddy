@@ -61,6 +61,10 @@ pub struct ScreenPane {
     pub recording: Option<String>,
     pub phone_recording: bool,
     pub notice: Option<(String, bool)>,
+    /// Privacy mode (global, the Messages tab's switch): the notification
+    /// mirror's titles and texts masked, the text fields as passwords
+    /// (012-privacy L2, SPEC 4.4).
+    pub privacy: bool,
     // --- messenger apps ---
     /// The known messengers installed on the phone (packages).
     pub messengers: Vec<String>,
@@ -120,6 +124,7 @@ impl Default for ScreenPane {
             recording: None,
             phone_recording: false,
             notice: None,
+            privacy: false,
             messengers: Vec::new(),
             foreground: String::new(),
             secure: None,
@@ -324,8 +329,15 @@ impl ScreenPane {
             let can_open = self.info.as_ref().is_some_and(|i| i.show_optin);
             match switch_card::card(ui, sw, can_open, self.switch_opened) {
                 Some(switch_card::Choice::Open) => {
-                    self.send(Cmd2::ShowSwitch(sw));
-                    self.switch_opened = true;
+                    // ("opened" only when it went: 012-robustness I4)
+                    let sent = self.link.as_ref().is_some_and(|l| l.send(Cmd2::ShowSwitch(sw)));
+                    self.switch_opened = sent;
+                    if !sent {
+                        self.notice = Some((
+                            "Not sent: the live view is busy or stopped - try again".into(),
+                            true,
+                        ));
+                    }
                 }
                 Some(switch_card::Choice::Hide) => self.switch_card = None,
                 None => {}
@@ -374,7 +386,7 @@ impl ScreenPane {
                         key.clone(),
                         Pane::Screen,
                         pc.to_path_buf(),
-                        format!("screen-{}", key.serial),
+                        ops::file_stem("screen", key),
                         "jpg",
                         j.as_ref().clone(),
                     );
@@ -391,7 +403,7 @@ impl ScreenPane {
                     {
                         self.send(Cmd2::StartRecording(
                             pc.to_path_buf(),
-                            format!("screen-{}", key.serial),
+                            ops::file_stem("screen", key),
                         ));
                     }
                 }
@@ -430,6 +442,7 @@ impl ScreenPane {
             ui.label("Text:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.clip_text)
+                    .password(self.privacy)
                     .desired_width(260.0)
                     .hint_text("to the phone"),
             );
@@ -914,8 +927,15 @@ impl ScreenPane {
                                         .map(|m| m.name.to_owned())
                                         .unwrap_or_else(|| n.package.clone());
                                     ui.label(RichText::new(app).weak());
-                                    ui.strong(&n.title);
-                                    ui.label(&n.text);
+                                    // (privacy mode covers the mirror too:
+                                    // the app's name stays - 012-privacy L2)
+                                    if self.privacy {
+                                        ui.strong("•••");
+                                        ui.label("•••");
+                                    } else {
+                                        ui.strong(&n.title);
+                                        ui.label(&n.text);
+                                    }
                                     if ui.small_button("Open").clicked() {
                                         self.send(Cmd2::NoteOpen(n.key.clone()));
                                     }
@@ -931,6 +951,7 @@ impl ScreenPane {
                             let l = ui.label("Reply:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.reply_text)
+                                    .password(self.privacy)
                                     .desired_width(320.0),
                             )
                             .labelled_by(l.id);

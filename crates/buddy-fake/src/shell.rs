@@ -384,6 +384,14 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         // (the phone's input: recorded in `commands`, nothing more)
         "input" => Ok(0),
         "pkill" => Ok(0),
+        "date" if args.first().map(|a| a.as_slice()) == Some(b"+%s") => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            sink.out(format!("{now}\n").as_bytes())?;
+            Ok(0)
+        }
         "screenrecord" => {
             let path = operands(args).into_iter().last();
             std::thread::sleep(Duration::from_millis(300));

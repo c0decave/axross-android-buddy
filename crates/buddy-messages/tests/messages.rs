@@ -385,7 +385,12 @@ fn a_not_sent_send_is_asked_about_again_and_corrected() {
         "{:?}",
         e.summary()
     );
-    assert_eq!(ob.get(&e.client_ref).unwrap().unwrap(), e);
+    let mut kept = buddy_messages::outbox::kept_form(&e);
+    let disk = ob.get(&e.client_ref).unwrap().unwrap();
+    kept.done_ms = disk.done_ms;
+    assert_eq!(disk, kept);
+    // (sent: its text and number are not kept on this computer)
+    assert!(disk.text.is_empty() && disk.recipients.iter().all(|r| r == "•••"));
     // asked again: nothing more to correct
     assert!(!buddy_messages::recheck_not_sent(&s, &ob, &mut e));
     assert_eq!(transmitted(&f, id, &e.client_ref), 1);

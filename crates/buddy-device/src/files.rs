@@ -172,6 +172,47 @@ pub fn stat(dev: &Device, path: &[u8], ctl: &Ctl) -> Result<Option<FileStat>> {
     r
 }
 
+/// What a cut cable or a quit left in /data/local/tmp, removed: the live
+/// view's phone recordings (`buddy-rec-*.mp4`, older than 10 minutes) and
+/// staged installs (`.buddy-install-*`, older than an hour) - never kept
+/// for whoever has ADB on the phone next (012-privacy L3, 012-robustness
+/// L3). Ages by the phone's own clock. Returns how many went.
+pub fn sweep_tmp(dev: &Device, cancel: &Cancel) -> Result<usize> {
+    let now = dev
+        .run_ok(&Cmd::new("date").lit("+%s"), &Ctl::timeout(SHORT))?
+        .stdout_text()
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| AdbError::Fail("the phone did not say its time".into()))?;
+    let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+    let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+    let list = s.list(b"/data/local/tmp", MAX_ENTRIES);
+    if s.usable() {
+        s.quit();
+    }
+    let mut files = Vec::new();
+    let mut dirs = Vec::new();
+    for e in list? {
+        let age = now - e.stat.mtime;
+        let n = &e.name;
+        if n.starts_with(b"buddy-rec-") && n.ends_with(b".mp4") && e.stat.is_file() && age > 600 {
+            files.push(join(b"/data/local/tmp", n));
+        } else if n.starts_with(b".buddy-install-") && age > 3600 {
+            dirs.push(join(b"/data/local/tmp", n));
+        }
+    }
+    let gone = files.len() + dirs.len();
+    for (head, paths) in [
+        (Cmd::new("rm").lit("-f").lit("--"), &files),
+        (Cmd::new("rm").lit("-rf").lit("--"), &dirs),
+    ] {
+        for c in dev.with_paths(&head, paths)? {
+            dev.run_ok(&c, &Ctl::timeout(SHORT).with_cancel(cancel))?;
+        }
+    }
+    Ok(gone)
+}
+
 /// The entry itself (a link as a link); None when it is not there.
 pub fn lstat(dev: &Device, path: &[u8], cancel: &Cancel) -> Result<Option<FileStat>> {
     let ctl = Ctl::timeout(SHORT).with_cancel(cancel);

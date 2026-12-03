@@ -233,15 +233,13 @@ fn done(jobs: &Jobs, key: DeviceKey, pane: Pane, what: String, result: Result<St
     // into the log - never `what`, which can name a file)
     match &result {
         Ok(_) => log::debug!("{pane:?} on {}: done", crate::logfile::serial(&key.serial)),
-        // (a file's error names the file: its text at trace level only)
-        Err(e) if pane == Pane::Files => {
-            log::warn!("Files on {}: failed", crate::logfile::serial(&key.serial));
-            log::trace!("Files: {e}");
+        // (an error's text can name a file - an APK refused names its path,
+        // spaces and all, which the log's scrubber cuts after the first
+        // word only: at trace level only, for every pane - 012-privacy L1)
+        Err(e) => {
+            log::warn!("{pane:?} on {}: failed", crate::logfile::serial(&key.serial));
+            log::trace!("{pane:?}: {e}");
         }
-        Err(e) => log::warn!(
-            "{pane:?} on {}: failed: {e}",
-            crate::logfile::serial(&key.serial)
-        ),
     }
     jobs.send(
         Event::Done {
@@ -419,6 +417,57 @@ fn install_from(
     if let Some(inner) = expand_folder(dev, src)? {
         return install_from(dev, &inner, opts);
     }
+    // several APKs that are not one app's base and splits (none named
+    // base.apk or split_*): each installed on its own - one session for
+    // two apps fails in pm (012-correctness F12)
+    let names: Vec<Vec<u8>> = match src {
+        ApkSource::Pc(v) => v
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned().into_bytes())
+                    .unwrap_or_default()
+            })
+            .collect(),
+        ApkSource::Phone { paths, .. } => paths
+            .iter()
+            .map(|p| files::base_name(p).to_vec())
+            .collect(),
+    };
+    if names.len() > 1 && !one_app(&names) {
+        let singles: Vec<ApkSource> = match src {
+            ApkSource::Pc(v) => v.iter().map(|p| ApkSource::Pc(vec![p.clone()])).collect(),
+            ApkSource::Phone { paths, from } => paths
+                .iter()
+                .map(|p| ApkSource::Phone {
+                    paths: vec![p.clone()],
+                    from: from.clone(),
+                })
+                .collect(),
+        };
+        let mut failed = Vec::new();
+        for (one, name) in singles.iter().zip(&names) {
+            if let Err(e) = install_from(dev, one, opts) {
+                if e == buddy_adb::AdbError::Cancelled || e.is_connection() {
+                    return Err(e);
+                }
+                failed.push(format!(
+                    "{}: {e}",
+                    buddy_adb::text::show_bytes(name, 80)
+                ));
+            }
+        }
+        return if failed.is_empty() {
+            Ok(())
+        } else {
+            Err(buddy_adb::AdbError::Fail(format!(
+                "{} of {} not installed - {}",
+                failed.len(),
+                names.len(),
+                failed.join("; ")
+            )))
+        };
+    }
     match src {
         ApkSource::Pc(apks) if apks.len() == 1 => {
             packages::install(dev, &apks[0], opts, &cancel, &mut |_, _| {})
@@ -433,9 +482,10 @@ fn install_from(
         } => {
             // another phone's APKs: through a folder of this computer's
             // own, removed after
-            let dir = std::env::temp_dir()
-                .join(format!("buddy-apk-{}", &buddy_adb::shell::marker()[..12]));
-            fs::create_dir_all(&dir).map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?;
+            // (the program's own cache folder, made 0700 and new - never a
+            // folder that was there, never the shared /tmp: 012-security
+            // I3, 012-privacy L6; left by a quit, swept at the next start)
+            let dir = apk_staging()?;
             let r = (|| {
                 let mut local = Vec::new();
                 for (i, p) in paths.iter().enumerate() {
@@ -451,6 +501,93 @@ fn install_from(
             r
         }
     }
+}
+
+/// Whether several APKs are one app's base and splits (one install
+/// session): one is `base.apk`, or they are named as splits are
+/// (`split_*.apk`, `*.split.*`, `config.*.apk`).
+pub fn one_app(names: &[Vec<u8>]) -> bool {
+    names.iter().any(|n| {
+        let l = n.to_ascii_lowercase();
+        l == b"base.apk"
+            || l.starts_with(b"split_")
+            || l.starts_with(b"config.")
+            || l.windows(7).any(|w| w == b".split.")
+    })
+}
+
+/// The folder where another phone's APKs wait for their install: under the
+/// program's cache folder, new and 0700 on Unix.
+// gui-worker: install_from's
+fn apk_staging() -> buddy_adb::Result<PathBuf> {
+    let base = crate::companion_get::cache_dir()
+        .and_then(|d| d.parent().map(|p| p.join("apk-staging")))
+        .ok_or_else(|| {
+            buddy_adb::AdbError::Refused(
+                "no private cache folder (no home folder): another phone's APKs are not staged in a shared one".into(),
+            )
+        })?;
+    fs::create_dir_all(&base).map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?;
+    let dir = base.join(format!("buddy-apk-{}", &buddy_adb::shell::marker()[..12]));
+    private_dir(&dir).map_err(|e| buddy_adb::AdbError::Local(format!("{}: {e}", dir.display())))?;
+    Ok(dir)
+}
+
+/// The staging folders a run that was quit left behind, removed (at start).
+// gui-worker: the start's sweep
+pub fn sweep_apk_staging() {
+    let Some(base) = crate::companion_get::cache_dir()
+        .and_then(|d| d.parent().map(|p| p.join("apk-staging")))
+    else {
+        return;
+    };
+    let Ok(rd) = fs::read_dir(&base) else { return };
+    for e in rd.flatten() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|d| d > Duration::from_secs(3600));
+        if old && e.file_name().to_string_lossy().starts_with("buddy-apk-") {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// A new folder, 0700 on Unix; an error when it is there already.
+// gui-worker: apk_staging
+pub fn private_dir(p: &Path) -> std::io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(p)
+}
+
+/// A new file (never over one there), 0600 on Unix: screenshots,
+/// recordings and the phone's clipboard images are the user's alone
+/// (012-privacy L5, SPEC 8.6).
+// gui-worker: the saves
+pub fn private_create_new(p: &Path) -> std::io::Result<fs::File> {
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(p)
+}
+
+/// What a saved picture's or recording's name starts with: the phone by
+/// its hashed serial, as the log names it - never the full serial (a
+/// wireless one, `192.168.1.5:5555`, is not even a valid name on Windows:
+/// 012-privacy L5).
+pub fn file_stem(what: &str, key: &DeviceKey) -> String {
+    format!("{what}-{}", crate::logfile::serial(&key.serial))
 }
 
 /// Installs APKs from this computer or a phone (Apps: "Install APK…", the
@@ -816,7 +953,7 @@ pub fn screenshot_to(jobs: &Jobs, key: DeviceKey, dev: Device, dir: PathBuf) {
                 key.clone(),
                 Pane::Screen,
                 dir,
-                format!("screen-{}", key.serial),
+                file_stem("screen", &key),
                 "png",
                 png,
             ),
@@ -872,7 +1009,7 @@ pub fn save_new_for(
                 format!("{stem}-{n}.{ext}")
             };
             let p = dir.join(name);
-            match fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            match private_create_new(&p) {
                 Ok(mut f) => {
                     use std::io::Write;
                     r = f

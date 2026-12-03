@@ -115,8 +115,11 @@ fn r1_stale_queued_copy_never_proves_a_sent_send_not_sent() {
         "{:?}",
         disk.summary()
     );
-    // and B's copy is the one on disk now
-    assert_eq!(stale, disk);
+    // and B's copy is the one on disk now (as it is kept: a sent send's
+    // text and number are not - 012-privacy L4)
+    let mut kept = buddy_messages::outbox::kept_form(&stale);
+    kept.done_ms = disk.done_ms;
+    assert_eq!(kept, disk);
 }
 
 /// R2: both saw a refusal; A sends again (sent). B's stale "not sent"
@@ -338,6 +341,8 @@ fn the_outbox_is_tidied_up() {
     old.phase = Phase::Done;
     old.set_all(State::Sent);
     old.created_ms = 1_000;
+    // (done long ago: kept 30 days from when it was done)
+    old.done_ms = 2_000;
     ob.put(&old).unwrap();
     let mut open = Entry::new(vec!["+1".into()], "open".into(), -1, "s".into(), 1);
     open.phase = Phase::Handed;

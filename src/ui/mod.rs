@@ -278,6 +278,8 @@ impl App {
         let (jobs, rx) = Jobs::new(ctx);
         // (the companion's APK beside the program, for the install card)
         ops::companion_bundle(&jobs);
+        // (another phone's APKs a quit left in the staging folder)
+        jobs.spawn("sweep", |_| ops::sweep_apk_staging());
         let hub_cancel = Cancel::new();
         hub::start(&jobs, adb.clone(), hub_cancel.clone());
         crate::fb::start(&jobs, hub_cancel.clone(), settings.fastboot.clone());
@@ -1302,7 +1304,10 @@ impl App {
             }
         }
         match s.tab {
-            Tab::Screen => s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path),
+            Tab::Screen => {
+                s.screen.privacy = s.messages.privacy;
+                s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path)
+            }
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),

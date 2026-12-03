@@ -99,7 +99,7 @@ impl InfoPane {
                     jobs,
                     key.clone(),
                     pc.to_path_buf(),
-                    format!("screenshot-{}", key.serial),
+                    ops::file_stem("screenshot", key),
                     "png",
                     png.clone(),
                 );

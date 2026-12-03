@@ -87,6 +87,10 @@ pub struct Entry {
     /// send made before, or over a companion that does not say.
     #[serde(default)]
     pub session: String,
+    /// When it was done (ms since 1970; 0: not done, or a send from
+    /// before this field): what [`KEEP_DONE`] counts from.
+    #[serde(default)]
+    pub done_ms: u64,
 }
 
 pub fn now_ms() -> u64 {
@@ -138,6 +142,7 @@ impl Entry {
             send_id: None,
             note: String::new(),
             session: String::new(),
+            done_ms: 0,
         }
     }
 
@@ -204,8 +209,28 @@ pub struct Claim {
     _file: fs::File,
 }
 
-/// Done sends are kept this long, then forgotten.
+/// Done sends are kept this long after they were done, then forgotten.
 pub const KEEP_DONE: Duration = Duration::from_secs(30 * 86_400);
+
+/// A send as it is kept once it went: what it said and to whom are not
+/// kept on this computer after the phone reported it sent or delivered -
+/// the client_ref, the states and the phase are all that the dedupe and
+/// the outbox need (012-privacy L4). A send not sent, failed or uncertain
+/// keeps both: it is shown, and may be sent again.
+pub fn kept_form(e: &Entry) -> Entry {
+    let mut k = e.clone();
+    if k.phase == Phase::Done && k.done_ms == 0 {
+        k.done_ms = now_ms();
+    }
+    if k.phase == Phase::Done && matches!(k.summary(), Summary::Sent | Summary::Delivered) {
+        k.text.clear();
+        for r in &mut k.recipients {
+            // (the count stays: one state per recipient)
+            *r = "•••".into();
+        }
+    }
+    k
+}
 /// Tombstones are kept this long (an older write comes within a session).
 pub const KEEP_ENDED: Duration = Duration::from_secs(7 * 86_400);
 
@@ -366,7 +391,7 @@ impl Outbox {
         let part = self
             .dir
             .join(format!(".{}.json.part-{}", e.client_ref, now_ms()));
-        let bytes = serde_json::to_vec_pretty(e).map_err(io::Error::other)?;
+        let bytes = serde_json::to_vec_pretty(&kept_form(e)).map_err(io::Error::other)?;
         let r = (|| {
             let mut f = private_open(&part)?;
             f.write_all(&bytes)?;
@@ -487,7 +512,11 @@ impl Outbox {
         let mut forgotten = 0;
         let (entries, _) = self.load()?;
         for e in &entries {
-            let age = now.saturating_sub(e.created_ms);
+            // (a done send from its end: 012-correctness Info 5; an open
+            // one - "?", it may have gone - never: it stays until the user
+            // forgets it, review L15)
+            let since = if e.done_ms > 0 { e.done_ms } else { e.created_ms };
+            let age = now.saturating_sub(since);
             if e.phase == Phase::Done && age > KEEP_DONE.as_millis() as u64 {
                 // (under its lease: never while another process checks it)
                 if let Ok(Some(l)) = self.lease(&e.client_ref) {

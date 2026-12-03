@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use log::{LevelFilter, Log, Metadata, Record};
+use log::{Level, LevelFilter, Log, Metadata, Record};
 
 /// One file's size limit, and how many are kept.
 pub const FILE_MAX: u64 = 5 * 1024 * 1024;
@@ -118,7 +118,7 @@ pub fn dir() -> PathBuf {
         dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local").join("state")))
     };
     let d = base
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(crate::settings::fallback_dir)
         .join("axross-android-buddy");
     if cfg!(windows) { d.join("logs") } else { d }
 }
@@ -216,6 +216,13 @@ pub fn path(p: &Path) -> String {
     }
 }
 
+/// Whether a log line is the program's own (its crates): other crates'
+/// lines (egui, ureq, rustls, ...) reach the file at warn and above only -
+/// "never content" holds whatever a dependency logs (012-privacy I1).
+pub fn own_target(target: &str) -> bool {
+    target.starts_with("axross_android_buddy") || target.starts_with("buddy_")
+}
+
 /// A line made safe for the file: control characters out, cut to a
 /// length; what looks like a file path (unless allowed) or a phone number
 /// (six digits or more in a run, with + or spaces) replaced.
@@ -244,7 +251,11 @@ pub fn scrub(line: &str) -> String {
         if numberish && (core.starts_with('+') || digits >= 7) {
             out.push_str("<number>");
         } else if pathish {
-            out.push_str("<path>");
+            // (a path may go on after a space - "Bank Statements/2026
+            // tax.apk": the rest of the line goes with it, never a word
+            // of a name - 012-privacy L1)
+            out.push_str("<path …>");
+            break;
         } else {
             out.push_str(word);
         }
@@ -295,7 +306,7 @@ struct Logger {
 
 impl Log for Logger {
     fn enabled(&self, m: &Metadata<'_>) -> bool {
-        m.level() <= log::max_level()
+        m.level() <= log::max_level() && (m.level() <= Level::Warn || own_target(m.target()))
     }
 
     fn log(&self, r: &Record<'_>) {
@@ -325,7 +336,9 @@ fn open(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        o.mode(0o600);
+        // (a link planted where the log goes is never followed:
+        // 012-privacy L6)
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
     let f = o.open(path)?;
     #[cfg(unix)]
@@ -443,7 +456,11 @@ mod tests {
     fn numbers_and_paths_are_scrubbed() {
         let s = scrub("send to +49 1512 3456789 failed: /home/ada/notes.txt (C:\\Users\\ada) ~/x");
         assert!(!s.contains("3456789") && !s.contains("ada"), "{s}");
-        assert!(s.contains("<path>"), "{s}");
+        assert!(s.contains("<path"), "{s}");
+        // (a name with spaces: nothing of it after the path's first word)
+        let s = scrub("not sent: /sdcard/Download/Bank Statements/2026 tax secret.apk is not an APK");
+        assert!(!s.contains("Statements") && !s.contains("secret"), "{s}");
+        assert!(s.starts_with("not sent: <path"), "{s}");
         let s = scrub("adb server version 41, transport 7, 12 frames in 10 s, at 127.0.0.1:5037");
         assert_eq!(
             s,

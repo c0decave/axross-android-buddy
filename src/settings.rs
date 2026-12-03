@@ -2,7 +2,8 @@
 //! folder (`BUDDY_CONFIG_DIR` overrides it), 0600, written whole (a part
 //! file renamed). Read before the window opens; written by a worker a
 //! second after a change. A file that cannot be read is set aside
-//! (`.corrupt`) and the defaults used.
+//! (`.corrupt`) and the defaults used; a field of the wrong type costs
+//! that field only.
 
 use std::fs;
 use std::io::Write;
@@ -112,11 +113,45 @@ impl Default for Settings {
     }
 }
 
+/// Where state goes when the user has no home folder (a service account,
+/// a sandbox): on Unix a folder of this run's own - a new name, made 0700,
+/// never a shared `/tmp/axross-android-buddy` that another local user
+/// could have made first and read or redirect (012-security I4,
+/// 012-privacy L6); its content lasts this run. On Windows the temporary
+/// folder is the user's own.
+pub fn fallback_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let tmp = std::env::temp_dir();
+        if !cfg!(unix) {
+            return tmp;
+        }
+        for _ in 0..16 {
+            let d = tmp.join(format!(
+                "axross-android-buddy-run-{}",
+                &buddy_adb::shell::marker()[..16]
+            ));
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            if b.create(&d).is_ok() {
+                return d;
+            }
+        }
+        // (no folder of its own: nothing is written - the opens fail)
+        PathBuf::from("/nonexistent/axross-android-buddy")
+    })
+    .clone()
+}
+
 pub fn path() -> PathBuf {
     std::env::var_os("BUDDY_CONFIG_DIR")
         .map(PathBuf::from)
         .or_else(dirs::config_dir)
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(fallback_dir)
         .join("axross-android-buddy")
         .join("settings.json")
 }
@@ -158,6 +193,27 @@ pub fn read_regular(p: &std::path::Path, max: usize) -> std::io::Result<Option<V
     Ok(Some(b))
 }
 
+/// The settings from a JSON object field by field: each field that reads
+/// on its own is taken, the others keep their defaults. None when it is
+/// not a JSON object.
+pub fn lenient(bytes: &[u8]) -> Option<Settings> {
+    let serde_json::Value::Object(file) = serde_json::from_slice(bytes).ok()? else {
+        return None;
+    };
+    let serde_json::Value::Object(mut good) = serde_json::to_value(Settings::default()).ok()?
+    else {
+        return None;
+    };
+    for (k, v) in file {
+        let mut one = good.clone();
+        one.insert(k.clone(), v.clone());
+        if serde_json::from_value::<Settings>(serde_json::Value::Object(one)).is_ok() {
+            good.insert(k, v);
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(good)).ok()
+}
+
 // gui-worker: read once in main(), before the window opens - never in a frame
 pub fn load() -> Settings {
     load_from(&path())
@@ -174,10 +230,16 @@ pub fn load_from(p: &std::path::Path) -> Settings {
     };
     match serde_json::from_slice(&bytes) {
         Ok(s) => s,
-        Err(_) => {
-            let _ = fs::rename(p, p.with_extension("json.corrupt"));
-            Settings::default()
-        }
+        // (a field of the wrong type costs that field only - its default -
+        // never the whole file: the others are kept; a file that is not a
+        // JSON object at all is set aside - 012-correctness Info 7)
+        Err(_) => match lenient(&bytes) {
+            Some(s) => s,
+            None => {
+                let _ = fs::rename(p, p.with_extension("json.corrupt"));
+                Settings::default()
+            }
+        },
     }
 }
 
@@ -241,6 +303,18 @@ mod tests {
         let (d, notes) = crate::theme::design_of(s.ui_scale, &s.density, s.rounding);
         assert_eq!(d, crate::theme::Design::default());
         assert_eq!(notes.len(), 3);
+    }
+
+    /// Review 012-correctness Info 7: a field of the wrong type costs that
+    /// field only - the others are kept, nothing is set aside.
+    #[test]
+    fn a_field_of_the_wrong_type_spoils_nothing_else() {
+        let s = lenient(br#"{"privacy": "yes", "show_hidden": true, "pc_folder": 5}"#).unwrap();
+        assert!(!s.privacy, "the bad field's default");
+        assert!(s.show_hidden, "a good field kept");
+        assert!(s.pc_folder.is_none());
+        assert!(lenient(b"[1, 2]").is_none());
+        assert!(lenient(b"not json").is_none());
     }
 
     /// Review 1, L8: saves at the same time never mix their texts.

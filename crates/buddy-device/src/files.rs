@@ -421,7 +421,11 @@ pub fn case_only(a: &[u8], b: &[u8]) -> bool {
 /// Renames `from` to `to`; refused when `to` exists - unless `to` is
 /// `from` itself under a name that differs only in case (the shared
 /// storage ignores case: `photo.JPG` -> `photo.jpg` finds the file
-/// itself), which goes through a temporary name (012-correctness F9).
+/// itself), which goes through a temporary name in two steps
+/// (012-correctness F9). Each step is checked: a step `mv -n` skipped
+/// (toybox says 0) puts the file back under its old name; a cut between
+/// them names the temporary file in the error, and the folder's next
+/// listing gives it its new name ([`list_finishing`]: 012-confirmation N4).
 pub fn rename(dev: &Device, from: &[u8], to: &[u8]) -> Result<()> {
     let ctl = Ctl::timeout(SHORT);
     if stat(dev, to, &ctl)?.is_some() {
@@ -433,26 +437,133 @@ pub fn rename(dev: &Device, from: &[u8], to: &[u8]) -> Result<()> {
         if !itself {
             return Err(AdbError::Refused("the new name exists already".into()));
         }
-        let tmp = join(
-            &parent(from),
-            format!(".buddy-rename-{}", &buddy_adb::shell::marker()[..12]).as_bytes(),
-        );
-        dev.run_ok(
-            &Cmd::new("mv")
-                .lit("-n")
-                .lit("--")
-                .path(from)?
-                .path(&tmp)?
-                .and(Cmd::new("mv").lit("-n").lit("--").path(&tmp)?.path(to)?),
-            &ctl,
-        )?;
-        return Ok(());
+        return rename_in_two(dev, from, to, &ctl);
     }
     dev.run_ok(
         &Cmd::new("mv").lit("-n").lit("--").path(from)?.path(to)?,
         &ctl,
     )?;
     Ok(())
+}
+
+/// The start of a case-only rename's temporary name.
+const RENAME_TAG: &[u8] = b".buddy-rename-";
+
+/// A case-only rename's temporary name beside `from`:
+/// `.buddy-rename-<12 hex>.<new name>` (the new name only while the whole
+/// fits a name's 255 bytes): a rename cut half-way is finished from it.
+fn rename_tmp(from: &[u8], to: &[u8]) -> Vec<u8> {
+    let mut n = RENAME_TAG.to_vec();
+    n.extend_from_slice(&buddy_adb::shell::marker().as_bytes()[..12]);
+    let new = base_name(to);
+    if n.len() + 1 + new.len() <= 255 {
+        n.push(b'.');
+        n.extend_from_slice(new);
+    }
+    join(&parent(from), &n)
+}
+
+/// The new name a case-only rename's temporary name carries (None: not
+/// one, or one without it).
+pub fn rename_left(name: &[u8]) -> Option<&[u8]> {
+    let rest = name.strip_prefix(RENAME_TAG)?;
+    let (hex, rest) = (rest.get(..12)?, rest.get(12..)?);
+    if !hex.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let new = rest.strip_prefix(b".")?;
+    (!new.is_empty() && !new.contains(&b'/') && new != b"." && new != b"..").then_some(new)
+}
+
+/// `mv -n from tmp`, then `mv -n tmp to`, each checked.
+fn rename_in_two(dev: &Device, from: &[u8], to: &[u8], ctl: &Ctl) -> Result<()> {
+    let tmp = rename_tmp(from, to);
+    let shown = buddy_adb::text::show_bytes(&tmp, 200);
+    let half = |e: Option<AdbError>| {
+        let why = e.as_ref().map(|e| format!("{e}; ")).unwrap_or_default();
+        let msg = format!(
+            "{why}the rename stopped half-way: the file may be left as {shown} - \
+             it gets its new name when this folder is listed again"
+        );
+        match e {
+            Some(e) if e.is_connection() => AdbError::Lost(msg),
+            _ => AdbError::Fail(msg),
+        }
+    };
+    let mv = |a: &[u8], b: &[u8]| -> Result<()> {
+        dev.run_ok(&Cmd::new("mv").lit("-n").lit("--").path(a)?.path(b)?, ctl)?;
+        Ok(())
+    };
+    match mv(from, &tmp) {
+        Ok(()) => {}
+        // (whether it moved is unknown)
+        Err(e) if e.is_connection() || e == AdbError::Timeout => return Err(half(Some(e))),
+        Err(e) => return Err(e),
+    }
+    match stat(dev, &tmp, ctl) {
+        Ok(Some(_)) => {}
+        // (skipped: the file is where it was)
+        Ok(None) => return Err(AdbError::Fail("not renamed".into())),
+        Err(e) => return Err(half(Some(e))),
+    }
+    if let Err(e) = mv(&tmp, to)
+        && (e.is_connection() || e == AdbError::Timeout)
+    {
+        return Err(half(Some(e)));
+    }
+    match stat(dev, &tmp, ctl) {
+        Ok(None) => Ok(()),
+        Err(e) => Err(half(Some(e))),
+        // (the second step skipped or refused - something took the new
+        // name meanwhile: back to the old one)
+        Ok(Some(_)) => {
+            let _ = mv(&tmp, from);
+            match stat(dev, &tmp, ctl) {
+                Ok(None) => Err(AdbError::Refused(
+                    "the new name was taken meanwhile: the old name is kept".into(),
+                )),
+                Ok(Some(_)) => Err(half(None)),
+                Err(e) => Err(half(Some(e))),
+            }
+        }
+    }
+}
+
+/// A folder's entries as [`list`], after case-only renames cut half-way
+/// in it are finished: each `.buddy-rename-<hex>.<name>` whose new name is
+/// free there (as the folder compares names) goes to it with `mv -n`
+/// (012-confirmation N4). Where one can't, it stays and is listed.
+pub fn list_finishing(dev: &Device, dir: &[u8], ctl: &Ctl) -> Result<Vec<RemoteEntry>> {
+    let entries = list(dev, dir, ctl)?;
+    if !entries.iter().any(|e| rename_left(&e.name).is_some()) {
+        return Ok(entries);
+    }
+    let fold = crate::transfer::phone_fold(dir);
+    let taken: std::collections::HashSet<Vec<u8>> =
+        entries.iter().map(|e| fold.key_bytes(&e.name)).collect();
+    let mut finished = 0;
+    for e in &entries {
+        let Some(new) = rename_left(&e.name) else {
+            continue;
+        };
+        if taken.contains(&fold.key_bytes(new)) {
+            continue;
+        }
+        let c = Cmd::new("mv")
+            .lit("-n")
+            .lit("--")
+            .path(&join(dir, &e.name))?
+            .path(&join(dir, new))?;
+        match dev.run_ok(&c, ctl) {
+            Ok(_) => finished += 1,
+            Err(e) if e.is_connection() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    if finished == 0 {
+        return Ok(entries);
+    }
+    list(dev, dir, ctl)
 }
 
 pub use crate::transfer::{

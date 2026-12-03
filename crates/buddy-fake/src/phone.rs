@@ -327,6 +327,36 @@ impl Phone {
         if out.is_empty() {
             out.push(b'/');
         }
+        if self.casefold && !self.files.contains_key(&out) {
+            return self.in_its_case(out);
+        }
+        out
+    }
+
+    /// A path as it is kept, where it is there in another case (each part
+    /// looked up among its folder's entries, ASCII case ignored).
+    fn in_its_case(&self, path: Vec<u8>) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::new();
+        for part in path.split(|&c| c == b'/').filter(|x| !x.is_empty()) {
+            let dir = if out.is_empty() {
+                b"/".to_vec()
+            } else {
+                out.clone()
+            };
+            let found = self
+                .children(&dir)
+                .into_iter()
+                .map(|(n, _)| n)
+                .find(|n| n.eq_ignore_ascii_case(part));
+            out.push(b'/');
+            match found {
+                Some(n) => out.extend_from_slice(&n),
+                None => out.extend_from_slice(part),
+            }
+        }
+        if out.is_empty() {
+            out.push(b'/');
+        }
         out
     }
 
@@ -395,7 +425,11 @@ impl Phone {
     /// Which file a path is, as `stat -L -c %d:%i` says: its device and an
     /// inode made from where its links and bind mounts lead.
     pub fn file_id(&self, path: &[u8]) -> (u32, u64) {
-        let mut n = self.real_path(path);
+        let mut n = if self.casefold {
+            self.real_path(&self.through_links(path))
+        } else {
+            self.real_path(path)
+        };
         for (from, to) in &self.binds {
             let from = normalize(from);
             if n == from || (n.starts_with(&from) && n.get(from.len()) == Some(&b'/')) {

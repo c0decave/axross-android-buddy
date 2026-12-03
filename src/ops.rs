@@ -139,7 +139,9 @@ fn mode_of(_: &fs::Metadata) -> Option<u32> {
 
 pub fn list_remote(jobs: &Jobs, key: DeviceKey, dev: Device, path: Vec<u8>, to: ListTo) {
     jobs.spawn("remote-list", move |jobs| {
-        let result = files::list(&dev, &path, &Ctl::timeout(Duration::from_secs(30)))
+        // (a case-only rename cut half-way in it finished first:
+        // 012-confirmation N4)
+        let result = files::list_finishing(&dev, &path, &Ctl::timeout(Duration::from_secs(30)))
             .map(|mut v| {
                 // (the order the panes show first, and every sort's: no
                 // sort on the GUI thread - 012-ui M1)

@@ -507,7 +507,9 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 to.push(b'/');
                 to.extend_from_slice(&base);
             }
-            if no_clobber && p.files.contains_key(&to) {
+            let there = p.files.contains_key(&to)
+                || (p.casefold && p.through_links(&to) != from && p.resolve(&to).is_some());
+            if no_clobber && there {
                 return Ok(0);
             }
             let mut prefix = from.clone();

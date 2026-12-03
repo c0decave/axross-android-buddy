@@ -495,3 +495,131 @@ fn cancel_is_heard_at_once_on_a_hung_server() {
         assert!(took < Duration::from_secs(2), "Cancel took {took:?}");
     });
 }
+
+/// A phone whose storage ignores case, with `photo.JPG` in Download.
+fn casefold_phone() -> Phone {
+    let mut p = Phone::new("Pixel");
+    p.casefold = true;
+    p.files = tree(&[(b"/sdcard/Download/photo.JPG", b"the photo")]);
+    p
+}
+
+fn names_in(ph: &std::sync::Mutex<Phone>, dir: &[u8]) -> Vec<String> {
+    phone_files(ph, dir).into_iter().map(|(n, _)| n).collect()
+}
+
+/// 012-correctness F9 / confirmation N4: a case-only rename goes through a
+/// temporary name in two steps; whole, it leaves nothing behind.
+#[test]
+fn a_case_only_rename_on_the_storage_leaves_no_temporary_name() {
+    let f = FakeServer::start();
+    let id = f.add_phone("REN0", casefold_phone());
+    let dev = device(f.addr, "REN0", id);
+    files::rename(
+        &dev,
+        b"/sdcard/Download/photo.JPG",
+        b"/sdcard/Download/photo.jpg",
+    )
+    .unwrap();
+    let ph = f.phone(id);
+    assert_eq!(
+        phone_files(&ph, b"/sdcard/Download"),
+        vec![("photo.jpg".to_owned(), b"the photo".to_vec())]
+    );
+    // (it went in two steps through `.buddy-rename-<hex>.photo.jpg`)
+    let cmds = ph.lock().unwrap().commands.clone();
+    assert!(
+        cmds.iter().any(
+            |c| c.starts_with("mv -n -- /sdcard/Download/.buddy-rename-")
+                && c.ends_with(".photo.jpg /sdcard/Download/photo.jpg")
+        ),
+        "{cmds:?}"
+    );
+}
+
+/// N4: the cable pulled between the rename's two steps. The error names
+/// the temporary file; the folder's next listing (plugged in again) gives
+/// it its new name - nothing stays hidden.
+#[test]
+fn a_case_only_rename_cut_between_its_steps_is_finished_at_the_next_listing() {
+    chaos(Duration::from_secs(60), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone("REN1", casefold_phone());
+        let ph = f.phone(id);
+        // (slow commands: the unplug lands before the second step)
+        ph.lock().unwrap().shell_delay_ms = 80;
+        let dev = device(f.addr, "REN1", id);
+        let (f2, ph2) = (f.clone(), ph.clone());
+        let watcher = std::thread::spawn(move || {
+            let t = std::time::Instant::now();
+            while t.elapsed() < Duration::from_secs(20) {
+                let first = ph2.lock().unwrap().commands.iter().any(|c| {
+                    c.starts_with(
+                        "mv -n -- /sdcard/Download/photo.JPG /sdcard/Download/.buddy-rename-",
+                    )
+                });
+                if first {
+                    f2.unplug(id);
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        });
+        let r = files::rename(
+            &dev,
+            b"/sdcard/Download/photo.JPG",
+            b"/sdcard/Download/photo.jpg",
+        );
+        assert!(watcher.join().unwrap(), "the cable was never pulled");
+        let e = r
+            .expect_err("a rename cut half-way reported done")
+            .to_string();
+        let names = names_in(&ph, b"/sdcard/Download");
+        assert_eq!(names.len(), 1, "{names:?}");
+        let tmp = &names[0];
+        assert!(
+            tmp.starts_with(".buddy-rename-") && tmp.ends_with(".photo.jpg"),
+            "{names:?}"
+        );
+        assert!(
+            e.contains(tmp.as_str()),
+            "the error does not name {tmp}: {e}"
+        );
+        // plugged in again: the listing finishes the rename
+        let id2 = f.add("REN1", "device", ph.clone());
+        let dev2 = device(f.addr, "REN1", id2);
+        ph.lock().unwrap().shell_delay_ms = 0;
+        let listed = files::list_finishing(
+            &dev2,
+            b"/sdcard/Download",
+            &Ctl::timeout(Duration::from_secs(10)),
+        )
+        .unwrap();
+        let listed: Vec<&[u8]> = listed.iter().map(|e| e.name.as_slice()).collect();
+        assert_eq!(listed, vec![&b"photo.jpg"[..]]);
+        assert_eq!(
+            phone_files(&ph, b"/sdcard/Download"),
+            vec![("photo.jpg".to_owned(), b"the photo".to_vec())]
+        );
+        // a leftover whose new name was taken meanwhile stays listed
+        ph.lock().unwrap().files.extend(tree(&[(
+            b"/sdcard/Download/.buddy-rename-0123456789ab.photo.jpg",
+            b"old",
+        )]));
+        let listed = files::list_finishing(
+            &dev2,
+            b"/sdcard/Download",
+            &Ctl::timeout(Duration::from_secs(10)),
+        )
+        .unwrap();
+        assert_eq!(listed.len(), 2, "{listed:?}");
+        assert_eq!(
+            files::rename_left(b".buddy-rename-0123456789ab.photo.jpg"),
+            Some(&b"photo.jpg"[..])
+        );
+        assert_eq!(files::rename_left(b".buddy-rename-0123456789ab"), None);
+        assert_eq!(files::rename_left(b".buddy-rename-zz23456789ab.x"), None);
+        close(f);
+    });
+}

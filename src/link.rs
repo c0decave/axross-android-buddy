@@ -1357,11 +1357,16 @@ impl Supervisor {
         // (the window in front, never input.focus: that is the typing
         // run's own binding to its field)
         let p = match self.control.as_ref().filter(|c| c.is_open()) {
-            Some(c) if self.info.foreground => {
-                remote::foreground(c).unwrap_or_else(|_| self.foreground.clone())
-            }
-            _ => self.foreground.clone(),
+            Some(c) if self.info.foreground => remote::foreground(c).ok(),
+            _ => None,
         };
+        // (no companion session that says it - ADB input, a companion
+        // without window.foreground, an answer that did not come: the
+        // window in front as `dumpsys window windows` says, read on the
+        // link's thread - 012-confirmation N3)
+        let p = p
+            .or_else(|| adb_foreground(&self.dev))
+            .unwrap_or_else(|| self.foreground.clone());
         let own = p == setup::PACKAGE || p == setup::DEBUG_PACKAGE;
         self.own_checked = Some((Instant::now(), own));
         own
@@ -2631,6 +2636,37 @@ fn wm_size(dev: &Device) -> Option<(u32, u32)> {
     let line = t.lines().rev().find(|l| l.contains("size:"))?;
     let (w, h) = line.rsplit(':').next()?.trim().split_once('x')?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// The package of the window in front as `dumpsys window windows` says it, for
+/// the own-screen guard where no companion session says it
+/// (012-confirmation N3). None where the phone does not say.
+// gui-worker: the link's thread (own_screen, at most every 300 ms)
+fn adb_foreground(dev: &Device) -> Option<String> {
+    // (input is never done late - INPUT_QUEUE_EXPIRY counts this look
+    // too: a phone slower than this keeps the last app seen)
+    let c = Cmd::new("dumpsys").lit("window").lit("windows");
+    let o = dev
+        .run_ok(&c, &Ctl::timeout(Duration::from_millis(700)))
+        .ok()?;
+    window_focus(&o.stdout_text())
+}
+
+/// `mCurrentFocus=Window{4f2a1b3 u0 com.app/com.app.Main}`'s package (a
+/// window without an activity: its name), else `mFocusedApp=`'s
+/// (`ActivityRecord{1c2d u0 com.app/.Main t42}`) - the first of each.
+pub fn window_focus(dumpsys: &str) -> Option<String> {
+    let of = |key: &str| -> Option<String> {
+        let line = dumpsys.lines().find(|l| l.trim_start().starts_with(key))?;
+        let inner = line.split_once('{')?.1.split('}').next()?;
+        let word = inner
+            .split_whitespace()
+            .find(|w| w.contains('/'))
+            .or_else(|| inner.split_whitespace().last())?;
+        let p = word.split('/').next()?.trim();
+        (!p.is_empty()).then(|| p.to_owned())
+    };
+    of("mCurrentFocus=").or_else(|| of("mFocusedApp="))
 }
 
 /// `input <args>` through ADB (keys always; taps where the companion

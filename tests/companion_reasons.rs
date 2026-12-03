@@ -187,6 +187,60 @@ fn the_computer_never_taps_the_companions_own_screen() {
     });
 }
 
+/// N3 (confirmation review 0.1.2): without the companion's session - taps
+/// over ADB `input` - the window in front is read over ADB (`dumpsys
+/// window windows`, on the link's thread): a tap on the companion's own
+/// screen is refused the same way; another app in front, it goes.
+#[test]
+fn adb_taps_never_reach_the_companions_own_screen() {
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    let own = format!(
+        "  mCurrentFocus=Window{{4f2a1b3 u0 {0}/{0}.MainActivity}}\n  mFocusedApp=ActivityRecord{{1c2d u0 {0}/.MainActivity t42}}\n",
+        buddy_companion::setup::PACKAGE
+    );
+    p.dumpsys.insert("window windows".into(), own);
+    let id = f.add_phone("N3", p);
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx);
+    live(&mut app, &key, true);
+    until(&ctx, &mut app, "a picture (screenshots)", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    app.sessions[&key].screen.send(Cmd2::Tap(0.5, 0.5));
+    until(&ctx, &mut app, "the refusal", |a| {
+        notice(a, &key).contains("companion's own screen")
+    });
+    let taps = |f: &FakeServer| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("input "))
+            .count()
+    };
+    assert_eq!(taps(&f), 0);
+    // another app in front: the tap goes
+    f.phone(id).lock().unwrap().dumpsys.insert(
+        "window windows".into(),
+        "  mCurrentFocus=Window{9 u0 com.whatsapp/com.whatsapp.Main}\n".into(),
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    app.sessions[&key].screen.send(Cmd2::Tap(0.5, 0.5));
+    until(&ctx, &mut app, "the tap", |_| taps(&f) == 1);
+    assert!(
+        axross_android_buddy::link::window_focus(
+            "  mCurrentFocus=null\n  mFocusedApp=ActivityRecord{1 u0 com.a.b/.M t3}\n"
+        ) == Some("com.a.b".into())
+    );
+    assert_eq!(
+        axross_android_buddy::link::window_focus("mCurrentFocus=Window{2 u0 NotificationShade}"),
+        Some("NotificationShade".into())
+    );
+    assert_eq!(axross_android_buddy::link::window_focus("nothing"), None);
+}
+
 /// U2: the companion lacks READ_SMS - the Messages tab names it, says how
 /// to grant it, and "Grant over ADB" grants it on the click (only then);
 /// where Android refuses it as hard restricted, it says to install the

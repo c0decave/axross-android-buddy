@@ -704,14 +704,15 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         "dumpsys"
-            if args.len() == 1
+            if (1..=2).contains(&args.len())
                 && ph
                     .lock()
                     .unwrap()
                     .dumpsys
-                    .contains_key(s(&args[0]).as_str()) =>
+                    .contains_key(&args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ")) =>
         {
-            let t = ph.lock().unwrap().dumpsys[s(&args[0]).as_str()].clone();
+            let k = args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ");
+            let t = ph.lock().unwrap().dumpsys[&k].clone();
             sink.out(t.as_bytes())?;
             Ok(0)
         }

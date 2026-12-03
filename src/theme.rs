@@ -896,3 +896,37 @@ mod tests {
         assert_eq!(TOKENS.len(), 45);
     }
 }
+
+/// The window's icon (the title bar, the task bar, the Dock) as RGBA, its
+/// width and height: a phone on a dark tile - eframe's egui logo was shown
+/// before (012-ui L5). Its colours are the program's mark, the same in
+/// every theme.
+pub fn app_icon() -> (Vec<u8>, u32, u32) {
+    const N: u32 = 64;
+    let mut rgba = Vec::with_capacity((N * N * 4) as usize);
+    for y in 0..N {
+        for x in 0..N {
+            let (fx, fy) = (x as f32, y as f32);
+            // the tile: rounded corners
+            let r = 12.0;
+            let cx = fx.clamp(r, N as f32 - 1.0 - r);
+            let cy = fy.clamp(r, N as f32 - 1.0 - r);
+            let inside = (fx - cx).powi(2) + (fy - cy).powi(2) <= r * r;
+            // the phone: a light outline, its screen inside
+            let body = (20..=43).contains(&x) && (10..=53).contains(&y);
+            let screen = (24..=39).contains(&x) && (15..=45).contains(&y);
+            let button = (29..=34).contains(&x) && (48..=50).contains(&y);
+            let px: [u8; 4] = if !inside {
+                [0, 0, 0, 0]
+            } else if button || (body && !screen) {
+                [235, 240, 245, 255]
+            } else if screen {
+                [61, 152, 120, 255]
+            } else {
+                [32, 40, 52, 255]
+            };
+            rgba.extend_from_slice(&px);
+        }
+    }
+    (rgba, N, N)
+}

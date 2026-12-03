@@ -100,7 +100,7 @@ pub fn journal_dir() -> PathBuf {
         .map(PathBuf::from)
         .or_else(dirs::state_dir)
         .or_else(dirs::data_local_dir)
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(crate::settings::fallback_dir)
         .join("axross-android-buddy")
         .join("changes")
 }
@@ -108,7 +108,9 @@ pub fn journal_dir() -> PathBuf {
 /// Finds fastboot, then follows its device list until `cancel`.
 pub fn start(jobs: &Jobs, cancel: Cancel, setting: Option<PathBuf>) {
     jobs.spawn("fastboot-hub", move |jobs| {
-        // (how earlier changes ended: said at the start)
+        // (how earlier changes ended: said at the start; those that ended
+        // over 30 days ago are removed first)
+        buddy_fastboot::run::journal::prune(&journal_dir());
         send(jobs, FbEvent::Journals(journals(&journal_dir())));
         let fb = Fastboot::find(setting.as_deref());
         send(jobs, FbEvent::Found(fb.clone()));
@@ -150,7 +152,17 @@ pub fn partition_size(
     partition: &str,
     slot: Option<buddy_fastboot::Slot>,
 ) -> Option<u64> {
+    // (a logical partition in fastbootd is resized by the flash: its size
+    // now is no limit - "not known", as image.rs says, with the typed
+    // serial then: 012-correctness F5)
+    let logical = |p: &str| {
+        vars.get(&format!("is-logical:{p}"))
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"))
+    };
     let size = |p: &str| {
+        if logical(p) {
+            return None;
+        }
         let v = vars.get(&format!("partition-size:{p}"))?;
         u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()
     };

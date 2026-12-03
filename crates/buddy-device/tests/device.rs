@@ -345,6 +345,7 @@ fn a_big_tree_on_four_lanes_is_faster_than_on_one() {
     let cancel = Cancel::new();
     let one = tmpdir("lanes1");
     let t = std::time::Instant::now();
+    // (the pull of one lane: one sync connection at a time for its files)
     let r1 = transfer::pull_lanes(
         &d,
         b"/sdcard/big",
@@ -370,6 +371,7 @@ fn a_big_tree_on_four_lanes_is_faster_than_on_one() {
     )
     .unwrap();
     let t4 = t.elapsed();
+    let peak4 = f.phone(id).lock().unwrap().sync_peak;
     assert_eq!(r1.files, 400);
     assert_eq!(r4.files, 400);
     assert_eq!(last.files_done, 400);
@@ -378,8 +380,10 @@ fn a_big_tree_on_four_lanes_is_faster_than_on_one() {
         std::fs::read(four.join("big/d3/f00123.txt")).unwrap(),
         b"file 123\n"
     );
-    eprintln!("1 lane {t1:?}, 4 lanes {t4:?}");
-    assert!(t4 * 2 < t1, "4 lanes {t4:?} vs 1 lane {t1:?}");
+    eprintln!("1 lane {t1:?}, 4 lanes {t4:?}, at most {peak4} sync connections at once");
+    // (counted, not timed: a shared CI runner's clock made "4 lanes in
+    // half the time" flaky - 012-ui I4; the lanes ran side by side)
+    assert!(peak4 >= 3, "4 lanes: at most {peak4} sync connections at once");
     let _ = std::fs::remove_dir_all(&one);
     let _ = std::fs::remove_dir_all(&four);
 }

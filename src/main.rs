@@ -8,15 +8,62 @@ use axross_android_buddy::{App, Window};
 use buddy_adb::{Adb, Server};
 use buddy_rt::{Limits, Runtime};
 
+/// On Windows the program is a GUI program: its output reaches the
+/// terminal it was started from only once it is attached to that
+/// terminal's console (`--help`, `--version`, an option's error printed
+/// nothing in cmd or PowerShell: 012-ui L4). kernel32 is linked by std.
+#[cfg(windows)]
+fn attach_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+    }
+    // (ATTACH_PARENT_PROCESS: (DWORD)-1)
+    // SAFETY: a plain Win32 call with a constant argument; a failure (no
+    // parent console) changes nothing
+    let _ = unsafe { AttachConsole(u32::MAX) };
+}
+
+#[cfg(not(windows))]
+fn attach_console() {}
+
+/// An option the program does not know (a typo, `--forground`): said and
+/// refused, never ignored (012-ui I9). macOS's old `-psn_...` is let be.
+fn unknown_option(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-f" | "--foreground" | "--debug" | "--log-stderr" | "--log-paths" | "-V"
+            | "--version" | "-h" | "--help" => {}
+            "--log-level" => i += 1,
+            a if a.starts_with("--log-level=") || a.starts_with("-psn_") => {}
+            a => return Some(a),
+        }
+        i += 1;
+    }
+    None
+}
+
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| {
+        matches!(a.as_str(), "--version" | "-V" | "--help" | "-h")
+    }) || unknown_option(&args).is_some()
+    {
+        attach_console();
+    }
+    if let Some(a) = unknown_option(&args) {
+        eprintln!("axross-android-buddy: {a}: not an option (see --help)");
+        std::process::exit(2);
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("axross-android-buddy {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "axross-android-buddy {}\n\n  -f, --foreground   stay in the terminal (started from one, the program\n                     leaves it and the prompt comes back at once)\n  --debug            log at debug level (stays in the terminal)\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too (stays in the terminal)\n  --log-paths        file paths in the log (at trace level only)\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does; BUDDY_FOREGROUND=1\nas --foreground. The log: {}",
+            "axross-android-buddy {}\n\nUsage: axross-android-buddy [OPTIONS]\n\n  -f, --foreground   stay in the terminal (started from one, the program\n                     leaves it and the prompt comes back at once)\n  --debug            log at debug level (stays in the terminal)\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too (stays in the terminal)\n  --log-paths        file paths in the log (at trace level only)\n  -h, --help         this text\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does; BUDDY_FOREGROUND=1\nas --foreground. The log: {}",
             env!("CARGO_PKG_VERSION"),
             axross_android_buddy::logfile::dir()
                 .join(axross_android_buddy::logfile::FILE_NAME)
@@ -94,6 +141,14 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("axross-android-buddy")
             .with_app_id("axross-android-buddy")
+            .with_icon(std::sync::Arc::new({
+                let (rgba, width, height) = axross_android_buddy::theme::app_icon();
+                egui::IconData {
+                    rgba,
+                    width,
+                    height,
+                }
+            }))
             .with_inner_size(settings.window.unwrap_or([1200.0, 780.0]))
             .with_min_inner_size([720.0, 480.0])
             .with_drag_and_drop(true),

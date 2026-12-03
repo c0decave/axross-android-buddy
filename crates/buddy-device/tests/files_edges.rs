@@ -187,3 +187,39 @@ fn a_local_write_error_fails_one_file_not_the_job() {
     assert!(!AdbError::Local("x".into()).is_connection());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// F6: Android 6 and older have no `cmd`: an APK from this computer goes
+/// through /data/local/tmp and `pm install` there - never "cmd: not found"
+/// - and nothing is left behind.
+#[test]
+fn an_install_works_without_cmd() {
+    let mut ph = Phone::default();
+    ph.features = "shell_v2".into();
+    let f = FakeServer::start();
+    let id = f.add_phone("F6", ph);
+    let dev = device(&f, "F6", id);
+    let dir = tmpdir("f6");
+    let apk = dir.join("app.apk");
+    std::fs::write(&apk, b"PK\x03\x04 an apk of its own").unwrap();
+    buddy_device::packages::install(
+        &dev,
+        &apk,
+        buddy_device::packages::InstallOptions {
+            replace: true,
+            downgrade: false,
+            grant: false,
+        },
+        &Cancel::new(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert_eq!(p.installed, vec![b"PK\x03\x04 an apk of its own".to_vec()]);
+    assert!(!p.commands.iter().any(|c| c.starts_with("cmd ")), "{:?}", p.commands);
+    assert!(
+        !p.files.keys().any(|k| k.windows(15).any(|w| w == b".buddy-install-")),
+        "left behind"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

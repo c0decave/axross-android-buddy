@@ -139,8 +139,18 @@ pub fn parse_vars(text: &str) -> BTreeMap<String, String> {
             .strip_prefix("(bootloader)")
             .unwrap_or(line.trim())
             .trim();
-        let Some((k, v)) = l.split_once(':') else {
-            continue;
+        // (`key: value` - the key may hold ':' itself, never a space
+        // (`partition-size:boot`); a value may hold ':' (`date: 12:34`):
+        // split at the first ": " - 012-correctness Info 3)
+        let (k, v) = match l.find(": ") {
+            Some(i) => (&l[..i], &l[i + 2..]),
+            None => match l.strip_suffix(':') {
+                Some(k) => (k, ""),
+                None => match l.split_once(':') {
+                    Some(kv) => kv,
+                    None => continue,
+                },
+            },
         };
         let k = k.trim();
         if k.is_empty()
@@ -152,14 +162,7 @@ pub fn parse_vars(text: &str) -> BTreeMap<String, String> {
         {
             continue;
         }
-        // (`partition-size:boot: 0x4000000` - the key goes up to the last ':')
-        let (k, v) = match v.rsplit_once(':') {
-            Some((more, value)) if !more.trim().contains(' ') && !more.trim().is_empty() => {
-                (format!("{k}:{}", more.trim()), value.trim())
-            }
-            _ => (k.to_owned(), v.trim()),
-        };
-        out.entry(k).or_insert_with(|| clean(v, 200));
+        out.entry(k.to_owned()).or_insert_with(|| clean(v.trim(), 200));
     }
     out
 }

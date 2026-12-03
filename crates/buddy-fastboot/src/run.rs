@@ -74,6 +74,12 @@ fn candidates(setting: Option<&Path>) -> Vec<PathBuf> {
             out.push(PathBuf::from(sdk).join("platform-tools").join(&name));
         }
     }
+    // (started from the Finder, PATH is /usr/bin:/bin:/usr/sbin:/sbin:
+    // Homebrew's folders are looked at by name - 012-ui L8)
+    if cfg!(target_os = "macos") {
+        out.push(PathBuf::from("/opt/homebrew/bin").join(&name));
+        out.push(PathBuf::from("/usr/local/bin").join(&name));
+    }
     if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         let home = PathBuf::from(home);
         out.push(home.join("Android/Sdk/platform-tools").join(&name));
@@ -434,6 +440,37 @@ pub mod journal {
             s.push_str(&format!("{:016x}", h.finish()));
         }
         s
+    }
+
+    /// How long a journal of a change that ended is kept: they name a
+    /// serial and the image paths (012-privacy I3). One that never ended
+    /// (the cable, a crash) stays until the user has seen it.
+    pub const KEEP: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
+
+    /// Journals of changes that ended, older than [`KEEP`], removed.
+    /// Returns how many went.
+    pub fn prune(dir: &Path) -> usize {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return 0;
+        };
+        let mut gone = 0;
+        for e in rd.flatten() {
+            let p = e.path();
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|d| d > KEEP);
+            if old
+                && e.file_type().is_ok_and(|t| t.is_file())
+                && outcome(&read(&p)).is_some()
+                && fs::remove_file(&p).is_ok()
+            {
+                gone += 1;
+            }
+        }
+        gone
     }
 
     pub fn create(dir: &Path, serial: &str, args: &[String]) -> Result<(PathBuf, String)> {

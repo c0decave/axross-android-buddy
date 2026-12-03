@@ -425,6 +425,41 @@ pub fn settings_window(ctx: &egui::Context, app: &mut super::App) {
             {
                 reload(app);
             }
+            ui.separator();
+            // (fastboot: where it was found, or why not - and a path of its
+            // own, as started from the Finder PATH has no Homebrew: 012-ui L8)
+            ui.heading("fastboot");
+            match &app.fastboot {
+                Some(f) => ui.label(format!("Found: {}", f.path.display())),
+                None => ui.label(
+                    "Not found (not on PATH, not in the Android SDK's platform-tools, not in Homebrew's folders): bootloader phones are not shown. Give its path:",
+                ),
+            };
+            ui.horizontal(|ui| {
+                let l = ui.label("fastboot program:");
+                let mut text = app
+                    .settings
+                    .fastboot
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text("found by itself")
+                            .desired_width(360.0),
+                    )
+                    .labelled_by(l.id);
+                if r.changed() {
+                    let t = text.trim();
+                    app.settings.fastboot = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+                }
+            });
+            ui.label(
+                RichText::new("Used from the next start (BUDDY_FASTBOOT also names it).")
+                    .weak()
+                    .small(),
+            );
         });
     app.appearance.settings_open = open;
 }

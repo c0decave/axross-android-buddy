@@ -30,7 +30,8 @@ On a tag `vX.Y.Z`, `.github/workflows/release.yml`:
    - **Windows x64**, checked to be a GUI program
      (`scripts/pe_subsystem.py`) with the C runtime linked in
      (`.cargo/config.toml`; checked: no `VCRUNTIME140.dll`):
-     `…-windows-x64.zip` (no bare `.exe`: there is no updater, and the
+     `…-windows-x64.zip` (no bare `.exe`: the updater takes the archive,
+     whose signed sum it checks, and the
      program goes with its licences);
 
    every archive with `LICENSE`, its platform's third-party licences as
@@ -79,7 +80,9 @@ skopeo inspect --raw docker://docker.io/library/almalinux:9 | sha256sum
 
 1. The version in `Cargo.toml` (`[workspace.package]`), a
    `## X.Y.Z - YYYY-MM-DD` section in `CHANGELOG.md` (replace "unreleased"
-   with the date: a tag is refused otherwise); the companion release the live view needs pinned
+   with the date: a tag is refused otherwise); the README's download table
+   and the full README's status name X.Y.Z (`tests/release_gate.rs`
+   checks both); the companion release the live view needs pinned
    (`BUDDY_RELEASE_GATE=1 cargo test --test release_gate` and
    `cargo check --release --features release` pass); the tests, clippy,
    `scripts/check_gui_thread.py`, the supply-chain gate and the three

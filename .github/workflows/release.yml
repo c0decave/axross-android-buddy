@@ -103,7 +103,13 @@ jobs:
       - name: The third-party licences as checked in are Cargo.lock's
         run: python3 scripts/third_party_licenses.py --target x86_64-unknown-linux-gnu --check THIRD_PARTY_LICENSES.md
       - name: The companion APK the release ships (its GitHub release by tag, checked against the pinned SHA-256 - a mismatch fails the release)
-        run: echo "COMPANION_APK=$(python3 scripts/fetch_companion.py companion)" >> "$GITHUB_ENV"
+        # (the fetch's own failure fails the step: a command substitution
+        # inside echo hid it - 012-security I5)
+        run: |
+          set -euo pipefail
+          apk=$(python3 scripts/fetch_companion.py companion)
+          test -s "$apk"
+          echo "COMPANION_APK=$apk" >> "$GITHUB_ENV"
       - name: Packed (the program, the companion APK, LICENSE, the third-party licences, the desktop entry)
         run: scripts/pack_release.sh target/release/axross-android-buddy "axross-android-buddy-$VERSION-linux-x86_64" dist THIRD_PARTY_LICENSES.md linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -143,7 +149,13 @@ jobs:
           lipo -info pack/axross-android-buddy | grep -q arm64
           lipo -info pack/axross-android-buddy | grep -q x86_64
       - name: The companion APK the release ships (its GitHub release by tag, checked against the pinned SHA-256 - a mismatch fails the release)
-        run: echo "COMPANION_APK=$(python3 scripts/fetch_companion.py companion)" >> "$GITHUB_ENV"
+        # (the fetch's own failure fails the step: a command substitution
+        # inside echo hid it - 012-security I5)
+        run: |
+          set -euo pipefail
+          apk=$(python3 scripts/fetch_companion.py companion)
+          test -s "$apk"
+          echo "COMPANION_APK=$apk" >> "$GITHUB_ENV"
       - name: Packed (the binary, the companion APK, LICENSE, the third-party licences)
         run: scripts/pack_release.sh pack/axross-android-buddy "axross-android-buddy-$VERSION-macos-universal" dist THIRD_PARTY_LICENSES-macos.md
       - name: axross-android-buddy.app in a DMG
@@ -192,7 +204,11 @@ jobs:
         run: python scripts/third_party_licenses.py --target x86_64-pc-windows-msvc --check THIRD_PARTY_LICENSES-windows.md
       - name: The companion APK the release ships (its GitHub release by tag, checked against the pinned SHA-256 - a mismatch fails the release)
         shell: bash
-        run: echo "COMPANION_APK=$(python scripts/fetch_companion.py companion)" >> "$GITHUB_ENV"
+        run: |
+          set -euo pipefail
+          apk=$(python scripts/fetch_companion.py companion)
+          test -s "$apk"
+          echo "COMPANION_APK=$apk" >> "$GITHUB_ENV"
       # (the README, SECURITY.md and CHANGELOG.md with their links into the
       # repository as GitHub URLs at the tag: scripts/release_docs.py, as
       # for Linux and macOS)

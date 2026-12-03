@@ -320,6 +320,12 @@ fn install_stream(
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    // (Android 6 and older have no `cmd`: the APK is sent to
+    // /data/local/tmp and `pm install` reads it there, as adb does -
+    // 012-correctness F6)
+    if !dev.features.cmd {
+        return install_staged(dev, input, size, opts, cancel, progress);
+    }
     let mut c = Cmd::new("cmd")
         .lit("package")
         .lit("install")
@@ -341,6 +347,56 @@ fn install_stream(
     })
     .and_then(|out| success(&out, false))
     .or_else(|e| settle_install(dev, before, e))
+}
+
+/// An install through a file in /data/local/tmp (a phone without `cmd`):
+/// sent, `pm install <file>`, removed.
+fn install_staged(
+    dev: &Device,
+    input: &mut dyn std::io::Read,
+    size: u64,
+    opts: InstallOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    let path = format!(
+        "/data/local/tmp/.buddy-install-{}.apk",
+        &buddy_adb::shell::marker()[..12]
+    )
+    .into_bytes();
+    let ctl = Ctl::stall(files::STALL).with_cancel(cancel);
+    let mut s = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+    let sent = s.send(
+        &path,
+        0o644,
+        buddy_adb::sync::now_mtime(),
+        input,
+        &mut |n| progress(n, size),
+    );
+    if s.usable() {
+        s.quit();
+    }
+    let r = sent.and_then(|_| {
+        let mut c = Cmd::new("pm").lit("install");
+        if opts.replace {
+            c = c.lit("-r");
+        }
+        if opts.downgrade {
+            c = c.lit("-d");
+        }
+        if opts.grant {
+            c = c.lit("-g");
+        }
+        let c = c.path(&path)?;
+        let before = snapshot(dev);
+        dev.run(&c, &Ctl::timeout(Duration::from_secs(300)).with_cancel(cancel))
+            .and_then(|o| success(&o.stdout, false))
+            .or_else(|e| settle_install(dev, before, e))
+    });
+    if let Ok(rm) = Cmd::new("rm").lit("-f").lit("--").path(&path) {
+        let _ = dev.run(&rm, &Ctl::timeout(SHORT));
+    }
+    r
 }
 
 /// The APK files of a package (base and splits), from `pm path`.

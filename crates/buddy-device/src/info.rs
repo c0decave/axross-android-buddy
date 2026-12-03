@@ -119,11 +119,11 @@ pub fn read(dev: &Device) -> Result<Info> {
                 .nth(1)
                 .map(|l| {
                     let w: Vec<&str> = l.split_whitespace().collect();
-                    match (w.get(1), w.get(3)) {
+                    match (w.get(1).and_then(|t| df_kib(t)), w.get(3).and_then(|f| df_kib(f))) {
                         (Some(total), Some(free)) => format!(
                             "{} free of {}",
-                            human_kib(free.parse().unwrap_or(0)),
-                            human_kib(total.parse().unwrap_or(0))
+                            human_kib(free),
+                            human_kib(total)
                         ),
                         _ => l.to_owned(),
                     }
@@ -175,6 +175,23 @@ pub fn human_kib(kib: u64) -> String {
     human_bytes(kib.saturating_mul(1024))
 }
 
+/// A size as `df` prints it, in KiB: a number of 1K blocks (toybox's
+/// `df -k`), or Android 5 toolbox's own sizes, which ignore `-k`
+/// (`12.5G`, `512M`, `980K`: 012-correctness Info 8).
+pub fn df_kib(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mul) = match s.chars().last()? {
+        'K' | 'k' => (&s[..s.len() - 1], 1.0),
+        'M' | 'm' => (&s[..s.len() - 1], 1024.0),
+        'G' | 'g' => (&s[..s.len() - 1], 1024.0 * 1024.0),
+        'T' | 't' => (&s[..s.len() - 1], 1024.0 * 1024.0 * 1024.0),
+        c if c.is_ascii_digit() => return s.parse().ok(),
+        _ => return None,
+    };
+    let v: f64 = num.parse().ok()?;
+    (v.is_finite() && v >= 0.0).then(|| (v * mul) as u64)
+}
+
 pub fn human_bytes(b: u64) -> String {
     const U: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut v = b as f64;
@@ -216,5 +233,11 @@ mod tests {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");
         assert_eq!(human_kib(1024 * 1024), "1.0 GiB");
+        // (toybox's df -k, and Android 5 toolbox's own sizes)
+        assert_eq!(df_kib("123456"), Some(123_456));
+        assert_eq!(df_kib("12.5G"), Some(13_107_200));
+        assert_eq!(df_kib("512M"), Some(524_288));
+        assert_eq!(df_kib("980K"), Some(980));
+        assert_eq!(df_kib("x"), None);
     }
 }

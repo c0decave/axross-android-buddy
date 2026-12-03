@@ -49,6 +49,17 @@ fn lookup<'a>(p: &'a Phone, path: &[u8], follow: bool) -> Option<&'a Node> {
 }
 
 pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
+    {
+        let mut p = slot.phone.lock().unwrap();
+        p.sync_open += 1;
+        p.sync_peak = p.sync_peak.max(p.sync_open);
+    }
+    let r = serve_open(peer, slot);
+    slot.phone.lock().unwrap().sync_open -= 1;
+    r
+}
+
+fn serve_open(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     loop {
         let mut head = [0u8; 8];
         if peer.read_exact(&mut head).is_err() {

@@ -242,6 +242,30 @@ fn one_version_and_its_changelog_section() {
     );
 }
 
+/// Review 012-ui L6: the README's download table and the full README's
+/// status name this version - the README packed into a release never
+/// sends people to the one before.
+#[test]
+fn the_readmes_name_this_version() {
+    let v = env!("CARGO_PKG_VERSION");
+    let readme = file("README.md");
+    assert!(
+        readme.contains(&format!("[{v} release](https://github.com/c0decave/axross-android-buddy/releases/tag/v{v})")),
+        "README.md's download names another release than {v}"
+    );
+    for kind in ["linux-x86_64.tar.gz", "macos-universal.dmg", "windows-x64.zip"] {
+        assert!(
+            readme.contains(&format!("axross-android-buddy-{v}-{kind}")),
+            "README.md: no {v} {kind}"
+        );
+    }
+    let full = file("docs/README-full.md");
+    assert!(
+        full.contains(&format!("**Status: {v}")) && full.contains(&format!("releases/tag/v{v})")),
+        "docs/README-full.md's status names another version than {v}"
+    );
+}
+
 /// crates.io (docs/RELEASING.md, "crates.io"): the workspace's crates are
 /// axross-buddy-<x>, buddy_<x> in Rust, each named in
 /// [workspace.dependencies] with "=" + the workspace's version; every

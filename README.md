@@ -34,14 +34,14 @@ building, the architecture: [the full README](docs/README-full.md).**
 
 ### 1. Download
 
-From the [0.1.1 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.1),
+From the [0.1.2 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.2),
 the file for your system and `SHA256SUMS` with `SHA256SUMS.sig`:
 
 | System | File |
 |---|---|
-| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.1.1-linux-x86_64.tar.gz` |
-| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.1.1-macos-universal.dmg` (or the `.tar.gz`) |
-| Windows 10/11 x64 | `axross-android-buddy-0.1.1-windows-x64.zip` |
+| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.1.2-linux-x86_64.tar.gz` |
+| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.1.2-macos-universal.dmg` (or the `.tar.gz`) |
+| Windows 10/11 x64 | `axross-android-buddy-0.1.2-windows-x64.zip` |
 
 You also need Android's [platform-tools](https://developer.android.com/tools/releases/platform-tools)
 (`adb`) on this computer.
@@ -59,14 +59,15 @@ sha256sum -c --ignore-missing SHA256SUMS                      # macOS: shasum -a
 ```
 
 On Windows: `python axross-android-buddy\scripts\sign_release.py verify SHA256SUMS`,
-then compare `(Get-FileHash axross-android-buddy-0.1.1-windows-x64.zip).Hash`
+then compare `(Get-FileHash axross-android-buddy-0.1.2-windows-x64.zip).Hash`
 with its line in `SHA256SUMS`. The script must say *signed by the pinned
 key*; anything else, don't run the file.
 
 ### 3. Install
 
-- **Linux:** unpack the archive and start `axross-android-buddy` (a desktop
-  entry is beside it).
+- **Linux:** unpack the archive and start `axross-android-buddy`. A desktop
+  entry is beside it: copy it to `~/.local/share/applications/` and set its
+  `Exec=` to the program's full path (it is not on your `PATH`).
 - **macOS:** open the DMG and drag `axross-android-buddy.app` to
   Applications. It is not notarised: the first time, System Settings →
   Privacy & Security → Open Anyway.
@@ -83,6 +84,10 @@ key*; anything else, don't run the file.
 2. Settings → System → Developer options → **USB debugging** on.
 3. Connect the phone by USB and run `adb devices`; allow this computer on
    the phone ("Always allow from this computer").
+   On Linux, a phone shown as "no permissions" needs udev rules for
+   Android: `sudo apt install android-sdk-platform-tools-common` (Debian,
+   Ubuntu), `sudo dnf install android-tools` (Fedora), `sudo pacman -S
+   android-udev` (Arch); then plug the phone in again.
 
 Files, apps, Logcat, the shell, the network, certificates and device info
 work from here on.

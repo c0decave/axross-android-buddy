@@ -146,7 +146,10 @@ def main():
     outdir.mkdir(parents=True, exist_ok=True)
     for doc in DOCS:
         text = (ROOT / doc).read_text(encoding="utf-8")
-        (outdir / doc).write_text(rewrite(text, tag), encoding="utf-8", newline="\n")
+        # (open with newline=: Path.write_text has no newline argument before
+        # Python 3.10, and the Linux release builds on AlmaLinux 9's 3.9)
+        with open(outdir / doc, "w", encoding="utf-8", newline="\n") as f:
+            f.write(rewrite(text, tag))
     bad = check(outdir, packed_too=True)
     if bad:
         print("\n".join(bad), file=sys.stderr)

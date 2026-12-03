@@ -21,6 +21,7 @@ pub mod settings;
 pub mod texture;
 pub mod theme;
 pub mod update;
+pub mod wifi;
 
 // The release gate (review 2, N-M4): a release build (`--features release`)
 // does not compile while the companion release the live view needs has no

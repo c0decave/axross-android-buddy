@@ -190,6 +190,11 @@ pub type Colour = Color32;
 /// The tint a picture is drawn with: as it is.
 pub const IMAGE_TINT: Color32 = Color32::WHITE;
 
+/// A QR code's modules (ui::wifi): black on white in every theme - a
+/// scanner needs that contrast, and an inverted code is not read by all.
+pub const QR_DARK: Color32 = Color32::BLACK;
+pub const QR_LIGHT: Color32 = Color32::WHITE;
+
 const fn rgb(h: u32) -> Color32 {
     Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
 }

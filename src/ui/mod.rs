@@ -20,6 +20,7 @@ pub mod network;
 pub mod screen;
 pub mod shell;
 pub mod update;
+pub mod wifi;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -255,6 +256,8 @@ pub struct App {
     following: Option<DeviceKey>,
     /// The update (src/update.rs): set up by main only (`update::at_start`).
     pub update: update::UpdateUi,
+    /// "Connect over Wi-Fi…" and the Wi-Fi phones' state (ui::wifi).
+    pub wifi: wifi::WifiPanel,
 }
 
 impl App {
@@ -324,6 +327,7 @@ impl App {
             overlay_pending: Vec::new(),
             following: None,
             update: Default::default(),
+            wifi: Default::default(),
         }
     }
 
@@ -371,6 +375,7 @@ impl App {
         }
         self.dropped_files(ctx);
         update::poll(self);
+        wifi::logic(self);
         if let Some(size) = ctx
             .input(|i| i.viewport().inner_rect)
             .and_then(|r| window_to_save(r, ctx.zoom_factor()))
@@ -608,6 +613,7 @@ impl App {
                 }
             }
             Event::Themes(list, notes) => self.appearance.set_custom(list, notes),
+            Event::Wifi(ev) => wifi::event(self, ev),
             Event::AskIdentity { key, seq, result } => {
                 if let Some(ask) = &mut self.ask
                     && ask.key == key
@@ -670,7 +676,12 @@ impl App {
         let Some(old_key) = self.following.clone() else {
             return;
         };
-        if old_key.serial != key.serial || self.selected.as_ref() != Some(key) {
+        // (the same serial back, or - a Wi-Fi phone at a new address - the
+        // same phone's: its identity below decides either way)
+        if (old_key.serial != key.serial
+            && !wifi::same_wireless_phone(self, &old_key.serial, &key.serial))
+            || self.selected.as_ref() != Some(key)
+        {
             return;
         }
         self.following = None;
@@ -782,11 +793,15 @@ impl App {
         // (chaos BUG-10) the selected phone left and its serial is back
         // under a new transport: follow it (its identity is checked once
         // it is opened)
+        // (a Wi-Fi phone is followed to its new address too: the same
+        // phone's serial behind both - ui::wifi::same_wireless_phone)
         if let Some(sel) = self.selected.clone()
             && self.sessions.get(&sel).is_some_and(|s| !s.present)
-            && let Some(e) = list
-                .iter()
-                .find(|e| e.serial == sel.serial && DeviceKey::of(e) != sel && e.state.usable())
+            && let Some(e) = list.iter().find(|e| {
+                (e.serial == sel.serial || wifi::same_wireless_phone(self, &sel.serial, &e.serial))
+                    && DeviceKey::of(e) != sel
+                    && e.state.usable()
+            })
         {
             self.following = Some(sel);
             self.selected = Some(DeviceKey::of(e));
@@ -992,6 +1007,7 @@ impl App {
         });
         appearance::settings_window(&ui.ctx().clone(), self);
         self.conn_log_window(&ui.ctx().clone());
+        wifi::window(self, &ui.ctx().clone());
         update::notes_window(&ui.ctx().clone(), self);
         self.ask_dialog(ui.ctx());
         self.quit_dialog(&ui.ctx().clone());
@@ -1640,6 +1656,7 @@ impl App {
         for s in self.sessions.values_mut() {
             s.stop_streams();
         }
+        wifi::close(self, &self.ctx.clone());
         // (never waits: queued jobs end, running ones are cancelled - their
         // sockets shut at once; main joins the runtime after the window)
         self.jobs.begin_shutdown();

@@ -185,6 +185,8 @@ pub enum Event {
     },
     /// The custom themes read again (crate::theme::load_custom).
     Themes(Vec<crate::theme::Palette>, Vec<String>),
+    /// Wireless debugging's workers (crate::wifi).
+    Wifi(crate::wifi::WifiEvent),
     /// The identity read for the question `seq`.
     AskIdentity {
         key: DeviceKey,
@@ -224,7 +226,15 @@ pub fn worker_id() -> u64 {
 
 /// Work that does not end by itself: a thread of its own, outside the
 /// pool's limit (S5-S7 make them supervised children).
-const STREAMS: &[&str] = &["hub", "fastboot-hub", "logcat", "link", "messages", "shell"];
+const STREAMS: &[&str] = &[
+    "hub",
+    "fastboot-hub",
+    "logcat",
+    "link",
+    "messages",
+    "shell",
+    "wifi-mdns",
+];
 
 /// Changes the user asked for: closing the program does not cancel them -
 /// the process exit ends them, as before the runtime (the quit dialog asks

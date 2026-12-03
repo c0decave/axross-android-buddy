@@ -75,10 +75,16 @@ written fresh, and goes further.
     run; there is no field check then. Password fields are only ever set by the companion, never typed
     as keys or pasted; Backspace there takes the last character off and
     sets the field again.
-  - Enter sends and Shift+Enter is a new line where the app sends on
-    Enter (WhatsApp, Telegram); the other way round elsewhere - a
-    checkbox per app, kept in the settings. Esc is Back, Ctrl+Shift+H
-    Home, Ctrl+Shift+R Recents.
+  - Enter is a new line and Shift+Enter sends, as the apps ship
+    (WhatsApp's "Enter is send" and Telegram's "Send by Enter" are off by
+    default); a checkbox per app turns it round, kept in the settings -
+    turn on the app's own setting with it. With the companion, Enter
+    presses the field's keyboard action, which some apps take as "done"
+    (the keyboard closes, nothing is sent): when the field loses the
+    focus after it, the view says the app did not send; otherwise it says
+    once per app that the phone can't confirm the send - check the field
+    and use the app's send button if the text is still there. Esc is
+    Back, Ctrl+Shift+H Home, Ctrl+Shift+R Recents.
   - **Files and media into a chat:** drop files on the live view (or use
     **Send to app…**) and pick the app; the file goes into the phone's
     Download and the app's own share screen opens, where you pick the
@@ -115,8 +121,35 @@ written fresh, and goes further.
   - Every part has its switch in the companion app on the phone. See
     [SECURITY](../SECURITY.md).
 - **Messages and contacts**, through the companion:
-  - Conversations, contacts (a number starts a message) and a privacy
-    mode that hides numbers and texts.
+  - **Conversations and contacts** load when the tab connects, page by
+    page on the worker (the window never waits for them): up to 5,000
+    conversations, 10,000 contacts and 5,000 messages of a conversation
+    ("Load older messages" at its top); past that the tab says how many
+    it shows of how many. **Reload** reads everything again (while not
+    connected: **Connect now**), and so does a permission granted with
+    **Grant … over ADB** - every permission the companion lacks has its
+    card, named at connect, with **Grant all** when there are several.
+  - Every list says when it is loading or empty. A conversation without
+    SMS or MMS says why: on a phone with RCS ("Chat" messages in Google
+    Messages) those chats are kept by the Messages app itself, not in
+    Android's SMS store the companion reads - they can't be shown here.
+    MMS pictures and files show as `[picture]` / `[attachment: name]`,
+    each message with its time (UTC). The companion lists what Android
+    lets a non-default SMS app read: drafts, queued and failed messages
+    are not in it.
+  - **Contacts:** a name or a number opens the conversation with that
+    number (compared as Android does: `+49 151 …` and `0151 …` are one),
+    else starts a new message to it; a number several accounts added is
+    listed once; a contact without a number says so. A group
+    conversation's reply goes as one SMS to each member, never as a group
+    MMS (the question says how many).
+  - **Privacy mode** hides numbers, names and texts; while it is on, a
+    strip says so ("Privacy mode is on: names, numbers and texts are
+    hidden") with **Show them** to turn it off - in the Messages tab and
+    above the Screen tab's notification mirror. It is kept in the
+    settings.
+  - An error stays until the same request works or you hide it (×); a
+    request while not connected is answered, never dropped.
   - Every send asks first, in one question for every path.
   - A send is written to disk before it goes, and kept until the phone
     says how it went; once it is sent or delivered, its text and numbers

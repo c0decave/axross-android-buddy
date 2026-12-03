@@ -153,6 +153,41 @@ Platforms and the release:
 What is not changed, and why, is listed in the fixes table of this
 release's review round.
 
+### Review "messages and messengers" (what a real phone showed: "only dots, and clicking does nothing")
+
+- **The lists load by themselves:** at connect, after **Grant … over
+  ADB** (no more "connect to the companion again" - there was no button
+  for it), and on the new **Reload** (**Connect now** while not
+  connected). Every permission the companion lacks is named at connect,
+  each with its card and **Grant all**; the grant's answer is shown in
+  the card, and the old "may not read the SMS" error goes once the
+  conversations load.
+- **Every page:** conversations past 500, contacts past 1,000 and
+  messages past 500 were silently missing. They are read page by page on
+  the worker (a click is served between pages) up to 5,000 / 10,000 /
+  5,000 ("Load older messages"); past a cap the tab says "showing N of
+  M". Reloads after new messages: one every 3 s at most.
+- **Nothing is a silent blank:** "Loading…", "No conversations", and in
+  a conversation without SMS/MMS why (RCS chats live in Google Messages,
+  not in Android's SMS store); a request while not connected is
+  answered; errors stay until their request works or are hidden.
+- **Privacy mode says so:** a strip with **Show them** in the Messages
+  tab and above the notification mirror; a conversation with no readable
+  number is "(no number)", not dots alone.
+- **Contacts:** the name acts too; a name or number opens that number's
+  conversation (compared as Android does), else a new message; numbers
+  listed once; a contact without a number says so. MMS pictures and
+  files are named in the bubble; each message has its time.
+- **Enter in messengers:** WhatsApp and Telegram ship with "Enter is
+  send" off, and so does the live view now (Shift+Enter sends; a choice
+  you saved is kept). With the companion, an Enter is never reported as
+  sent when the phone can't say: a field that lost the focus after it is
+  said as "did not send - press its send button", else once per app that
+  the phone can't confirm it. A later companion's `sent` answer is read
+  already.
+- Molly, Element X and Threema Work are known messengers; Signal's help
+  no longer says screen security is on by default.
+
 ## 0.1.1 - 2026-12-02
 
 The companion shipped with the program and offered for install, a log file

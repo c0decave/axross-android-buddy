@@ -273,27 +273,27 @@ pub(crate) fn mtime_secs(m: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
+/// A file of this computer that could not be read or written: that
+/// file's error, never the connection's (012-correctness F4).
 pub(crate) fn local_err(p: &Path, e: std::io::Error) -> AdbError {
-    AdbError::Io(format!("{}: {e}", p.display()))
+    AdbError::Local(format!("{}: {e}", p.display()))
 }
 
-/// `.name.buddy-part-<hex>` beside the target on this computer.
+/// `.buddy-part-<hex>` beside the target on this computer: a short name of
+/// its own (a part named after a file of 231-255 bytes was longer than a
+/// name may be: 012-correctness F4).
 pub(crate) fn part_path(dst: &Path) -> PathBuf {
-    let name = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
     dst.with_file_name(format!(
-        ".{name}.buddy-part-{}",
-        &buddy_adb::shell::marker()[..12]
+        ".buddy-part-{}",
+        &buddy_adb::shell::marker()[..16]
     ))
 }
 
-/// `.name.buddy-part-<hex>` beside the target on the phone, the same for
-/// the same file (target, size, time) in every run (chaos BUG-05): a rerun
+/// `.buddy-part-<hex>` beside the target on the phone, the same for the
+/// same file (target, size, time) in every run (chaos BUG-05): a rerun
 /// after an unplug finds a part uploaded whole and puts it in place instead
 /// of leaving it behind and uploading it again; a partial one it writes
-/// over.
+/// over. A short name of its own, whatever the target's length (F4).
 pub(crate) fn remote_part(dst: &[u8], size: u64, mtime: i64) -> Vec<u8> {
     // FNV-1a 64: stable across runs and versions (no secret involved)
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -306,11 +306,10 @@ pub(crate) fn remote_part(dst: &[u8], size: u64, mtime: i64) -> Vec<u8> {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    let dir = parent(dst);
-    let mut name = b".".to_vec();
-    name.extend_from_slice(base_name(dst));
-    name.extend_from_slice(format!(".buddy-part-{:012x}", h & 0xffff_ffff_ffff).as_bytes());
-    join(&dir, &name)
+    join(
+        &parent(dst),
+        format!(".buddy-part-{h:016x}").as_bytes(),
+    )
 }
 
 /// The phone's name for a local path (its last component as bytes).
@@ -404,8 +403,12 @@ mod tests {
     fn part_names_are_stable_per_file() {
         let a = remote_part(b"/sdcard/Music/a.mp3", 10, 1_700_000_000);
         assert_eq!(a, remote_part(b"/sdcard/Music/a.mp3", 10, 1_700_000_000));
-        assert!(a.starts_with(b"/sdcard/Music/.a.mp3.buddy-part-"), "{a:?}");
-        assert_eq!(a.len(), b"/sdcard/Music/.a.mp3.buddy-part-".len() + 12);
+        assert!(a.starts_with(b"/sdcard/Music/.buddy-part-"), "{a:?}");
+        assert_eq!(a.len(), b"/sdcard/Music/.buddy-part-".len() + 16);
+        // (a name of 255 bytes: the part's stays short - 012-correctness F4)
+        let long = [b'x'; 255];
+        let p = remote_part(&join(b"/sdcard", &long), 1, 1);
+        assert!(base_name(&p).len() < 40);
         assert_ne!(a, remote_part(b"/sdcard/Music/a.mp3", 11, 1_700_000_000));
         assert_ne!(a, remote_part(b"/sdcard/Music/a.mp3", 10, 1_700_000_001));
         assert_ne!(a, remote_part(b"/sdcard/Music/b.mp3", 10, 1_700_000_000));

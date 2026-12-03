@@ -44,7 +44,7 @@ fn lookup<'a>(p: &'a Phone, path: &[u8], follow: bool) -> Option<&'a Node> {
     if follow {
         p.resolve(path).map(|(_, n)| n)
     } else {
-        p.files.get(&normalize(path))
+        p.entry(path)
     }
 }
 
@@ -69,8 +69,16 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
             b"QUIT" => return Ok(()),
             b"STAT" => {
                 let p = slot.phone.lock().unwrap();
-                let (mode, size, mtime) =
-                    lookup(&p, &data, false).map(stat_of).unwrap_or((0, 0, 0));
+                // (an lstat - but a path that ends in `/` is followed by the
+                // kernel, to a folder only)
+                let (mode, size, mtime) = if data.ends_with(b"/") && data.len() > 1 {
+                    match lookup(&p, &data, true) {
+                        Some(n @ Node::Dir { .. }) => stat_of(n),
+                        _ => (0, 0, 0),
+                    }
+                } else {
+                    lookup(&p, &data, false).map(stat_of).unwrap_or((0, 0, 0))
+                };
                 drop(p);
                 let mut r = b"STAT".to_vec();
                 r.extend_from_slice(&le32(mode));

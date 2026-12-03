@@ -25,6 +25,10 @@ pub enum AdbError {
     NotFound(String),
     /// A command ran and ended with a non-zero status.
     Exit { status: i32, stderr: String },
+    /// A file on this computer could not be read or written (a full disk,
+    /// a name too long, a file over 4 GiB on FAT32): that file's error,
+    /// never the connection's (012-correctness F4, F8).
+    Local(String),
     /// The connection ended before the answer's end (a shell without its
     /// exit status, a cut reply): whether the command took effect is
     /// unknown - never read as a status or a refusal (chaos BUG-01).
@@ -46,6 +50,7 @@ impl fmt::Display for AdbError {
             AdbError::Refused(m) => write!(f, "not sent: {m}"),
             AdbError::NotFound(m) => write!(f, "not found: {m}"),
             AdbError::Lost(m) => write!(f, "unknown - the answer was lost: {m}"),
+            AdbError::Local(m) => write!(f, "on this computer: {m}"),
             AdbError::Exit { status, stderr } if stderr.is_empty() => {
                 write!(f, "the command ended with status {status}")
             }

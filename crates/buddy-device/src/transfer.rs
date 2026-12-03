@@ -219,11 +219,15 @@ impl From<AdbError> for Stop {
     }
 }
 
-/// A sync answer's error: a file's own (refused, not there) or the
-/// connection's.
+/// A sync answer's error: a file's own (refused, not there, this
+/// computer's file that can't be written) or the connection's. (After a
+/// local write error the connection is out of step: the sync layer marks
+/// it broken, and the lane opens another - 012-correctness F8.)
 fn sync_err(e: AdbError) -> Stop {
     match e {
-        AdbError::Fail(_) | AdbError::NotFound(_) | AdbError::Refused(_) => Stop::File(e),
+        AdbError::Fail(_) | AdbError::NotFound(_) | AdbError::Refused(_) | AdbError::Local(_) => {
+            Stop::File(e)
+        }
         e => Stop::All(e),
     }
 }
@@ -525,10 +529,10 @@ fn one(
             // a part of this very file uploaded whole by an earlier run (the
             // cable went before its rename): put in place, not uploaded
             // again (chaos BUG-05)
-            let whole = sync
-                .stat(&part)
-                .map_err(sync_err)?
-                .is_some_and(|st| !st.is_dir() && st.size == size && st.mtime == stamp);
+            let whole = match sync.stat(&part).map_err(sync_err)? {
+                Some(st) => !st.is_dir() && sync.size_is(st.size, size) && st.mtime == stamp,
+                None => false,
+            };
             let n = if whole {
                 let _ = m.send(Msg::Bytes(size));
                 *sent = size;
@@ -592,8 +596,12 @@ fn finish_renames(
     }
     let mut left = Vec::new();
     for (part, dst, size, src) in renames.drain(..) {
-        let done =
-            sync.stat(&dst)?.is_some_and(|st| st.size == size) && sync.stat(&part)?.is_none();
+        // (a v1 server's sizes are 32 bits: compared so - 012-correctness F7)
+        let placed = match sync.stat(&dst)? {
+            Some(st) => sync.size_is(st.size, size),
+            None => false,
+        };
+        let done = placed && sync.stat(&part)?.is_none();
         if !done {
             let shown = buddy_adb::text::show_bytes(&dst, 200);
             if !opts.keep_going {

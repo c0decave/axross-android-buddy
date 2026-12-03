@@ -432,12 +432,10 @@ fn copy_items(
             on_progress(&p);
             continue;
         }
-        let mut part_name = b".".to_vec();
-        part_name.extend_from_slice(base_name(&item.dst));
-        part_name.extend_from_slice(
-            format!(".buddy-part-{}", &buddy_adb::shell::marker()[..12]).as_bytes(),
-        );
-        let part = join(&parent(&item.dst), &part_name);
+        // (a short part name of its own, the same for the same file in
+        // every run: a rerun after an unplug writes over what a cut copy
+        // left - 012-correctness F4, 012-robustness L3)
+        let part = crate::files::remote_part(&item.dst, item.size, item.mtime);
         let c = Cmd::new("cp")
             .lit("-p")
             .lit("--")
@@ -542,8 +540,11 @@ fn run_batch(
     for (item, part) in batch {
         p.files_done += 1;
         p.bytes_done += item.size;
-        let done =
-            s.stat(&item.dst)?.is_some_and(|st| st.size == item.size) && s.stat(&part)?.is_none();
+        let placed = match s.stat(&item.dst)? {
+            Some(st) => s.size_is(st.size, item.size),
+            None => false,
+        };
+        let done = placed && s.stat(&part)?.is_none();
         if done {
             report.files += 1;
             report.bytes += item.size;

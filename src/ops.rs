@@ -347,7 +347,7 @@ fn expand_folder(dev: &Device, src: &ApkSource) -> buddy_adb::Result<Option<ApkS
     match src {
         ApkSource::Pc(v) if v.len() == 1 && fs::metadata(&v[0]).is_ok_and(|m| m.is_dir()) => {
             let mut apks: Vec<(Vec<u8>, PathBuf)> = fs::read_dir(&v[0])
-                .map_err(|e| buddy_adb::AdbError::Io(e.to_string()))?
+                .map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
@@ -416,12 +416,12 @@ fn install_from(
             // own, removed after
             let dir = std::env::temp_dir()
                 .join(format!("buddy-apk-{}", &buddy_adb::shell::marker()[..12]));
-            fs::create_dir_all(&dir).map_err(|e| buddy_adb::AdbError::Io(e.to_string()))?;
+            fs::create_dir_all(&dir).map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?;
             let r = (|| {
                 let mut local = Vec::new();
                 for (i, p) in paths.iter().enumerate() {
                     let sub = dir.join(i.to_string());
-                    fs::create_dir_all(&sub).map_err(|e| buddy_adb::AdbError::Io(e.to_string()))?;
+                    fs::create_dir_all(&sub).map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?;
                     files::pull(other, p, &sub, Conflict::Overwrite, &cancel, &mut |_| {})?;
                     let (name, _) = files::local_name(files::base_name(p));
                     local.push(sub.join(name));
@@ -568,7 +568,7 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                 "New folder".to_owned(),
                 fs::create_dir(&p)
                     .map(|_| "made".to_owned())
-                    .map_err(|e| buddy_adb::AdbError::Io(e.to_string())),
+                    .map_err(|e| buddy_adb::AdbError::Local(e.to_string())),
             ),
         };
         done(&jobs.clone(), key, pane, what, result.map_err(s));

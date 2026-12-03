@@ -275,14 +275,40 @@ impl Phone {
 
     /// The node a path leads to, symlinks followed (one level is enough).
     pub fn resolve(&self, path: &[u8]) -> Option<(Vec<u8>, &Node)> {
-        let p = normalize(path);
+        let p = self.through_links(path);
         match self.files.get(&p)? {
             Node::Symlink { target } => {
-                let t = normalize(target);
+                let t = self.through_links(target);
                 self.files.get(&t).map(|n| (t, n))
             }
             n => Some((p, n)),
         }
+    }
+
+    /// A path whose folders that are symlink nodes are followed (as the
+    /// kernel walks a path); the last part is left as it is.
+    pub fn through_links(&self, path: &[u8]) -> Vec<u8> {
+        let p = normalize(path);
+        let mut out: Vec<u8> = Vec::new();
+        let parts: Vec<&[u8]> = p.split(|&c| c == b'/').filter(|x| !x.is_empty()).collect();
+        for (k, part) in parts.iter().enumerate() {
+            out.push(b'/');
+            out.extend_from_slice(part);
+            if k + 1 < parts.len()
+                && let Some(Node::Symlink { target }) = self.files.get(&out)
+            {
+                out = normalize(target);
+            }
+        }
+        if out.is_empty() {
+            out.push(b'/');
+        }
+        out
+    }
+
+    /// The entry itself (a symlink as a symlink), its folders followed.
+    pub fn entry(&self, path: &[u8]) -> Option<&Node> {
+        self.files.get(&self.through_links(path))
     }
 
     pub fn children(&self, dir: &[u8]) -> Vec<(Vec<u8>, &Node)> {

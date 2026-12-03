@@ -649,13 +649,11 @@ fn plan_local(
 
 // gui-worker: one file copied through a part file, its time kept
 fn copy_file(src: &Path, dst: &Path, mtime: i64, cancel: &Cancel) -> Result<u64, AdbError> {
-    let name = dst
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    // (a short name of its own: a name of 231-255 bytes leaves no room
+    // for more - 012-correctness F4)
     let part = dst.with_file_name(format!(
-        ".{name}.buddy-part-{}",
-        &buddy_adb::shell::marker()[..12]
+        ".buddy-part-{}",
+        &buddy_adb::shell::marker()[..16]
     ));
     let r = (|| -> Result<u64, AdbError> {
         let mut from = fs::File::open(src).map_err(|e| io_err(src, e))?;

@@ -266,7 +266,7 @@ pub fn install(
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
-    let meta = fs::symlink_metadata(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+    let meta = fs::symlink_metadata(apk).map_err(|e| AdbError::Local(e.to_string()))?;
     if !meta.is_file() {
         return Err(AdbError::Refused("not a regular file".into()));
     }
@@ -274,13 +274,13 @@ pub fn install(
     if !(4..=MAX_APK).contains(&size) {
         return Err(AdbError::Refused("not an APK (size)".into()));
     }
-    let mut f = fs::File::open(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+    let mut f = fs::File::open(apk).map_err(|e| AdbError::Local(e.to_string()))?;
     let mut magic = [0u8; 4];
-    std::io::Read::read_exact(&mut f, &mut magic).map_err(|e| AdbError::Io(e.to_string()))?;
+    std::io::Read::read_exact(&mut f, &mut magic).map_err(|e| AdbError::Local(e.to_string()))?;
     if &magic != b"PK\x03\x04" {
         return Err(AdbError::Refused("not an APK (no ZIP header)".into()));
     }
-    let mut f = fs::File::open(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+    let mut f = fs::File::open(apk).map_err(|e| AdbError::Local(e.to_string()))?;
     install_stream(dev, &mut f, size, opts, cancel, progress)
 }
 
@@ -372,7 +372,7 @@ pub fn export(
 ) -> Result<PathBuf> {
     let paths = apk_paths(dev, package)?;
     let dir = into.join(cmd::package(package)?);
-    fs::create_dir_all(&dir).map_err(|e| AdbError::Io(e.to_string()))?;
+    fs::create_dir_all(&dir).map_err(|e| AdbError::Local(e.to_string()))?;
     for p in paths {
         files::pull(
             dev,
@@ -580,7 +580,7 @@ pub fn install_split(
     }
     let mut sizes = Vec::new();
     for apk in apks {
-        let meta = fs::symlink_metadata(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+        let meta = fs::symlink_metadata(apk).map_err(|e| AdbError::Local(e.to_string()))?;
         if !meta.is_file() || meta.len() < 4 || meta.len() > MAX_APK {
             return Err(AdbError::Refused(format!(
                 "{} is not an APK",
@@ -589,10 +589,10 @@ pub fn install_split(
         }
         let mut magic = [0u8; 4];
         std::io::Read::read_exact(
-            &mut fs::File::open(apk).map_err(|e| AdbError::Io(e.to_string()))?,
+            &mut fs::File::open(apk).map_err(|e| AdbError::Local(e.to_string()))?,
             &mut magic,
         )
-        .map_err(|e| AdbError::Io(e.to_string()))?;
+        .map_err(|e| AdbError::Local(e.to_string()))?;
         if &magic != b"PK\x03\x04" {
             return Err(AdbError::Refused(format!(
                 "{} is not an APK (no ZIP header)",
@@ -625,7 +625,7 @@ pub fn install_split(
     let ctl = Ctl::stall(files::STALL).with_cancel(cancel);
     let mut done = 0u64;
     for (i, (apk, size)) in apks.iter().zip(&sizes).enumerate() {
-        let mut f = fs::File::open(apk).map_err(|e| AdbError::Io(e.to_string()))?;
+        let mut f = fs::File::open(apk).map_err(|e| AdbError::Local(e.to_string()))?;
         let c = Cmd::new("pm")
             .lit("install-write")
             .lit("-S")
@@ -852,7 +852,7 @@ pub fn backup(
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unknown".into())
     ));
-    fs::create_dir_all(&dir).map_err(|e| AdbError::Io(e.to_string()))?;
+    fs::create_dir_all(&dir).map_err(|e| AdbError::Local(e.to_string()))?;
     let mut sums = Vec::new();
     for p in &paths {
         files::pull(
@@ -894,7 +894,7 @@ pub fn backup(
             .collect::<Vec<_>>()
             .join(",\n")
     );
-    fs::write(dir.join("meta.json"), json).map_err(|e| AdbError::Io(e.to_string()))?;
+    fs::write(dir.join("meta.json"), json).map_err(|e| AdbError::Local(e.to_string()))?;
     Ok(dir)
 }
 

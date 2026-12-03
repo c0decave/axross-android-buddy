@@ -140,15 +140,41 @@ impl Sync {
         self.guard(r)
     }
 
-    /// What the path leads to (symlinks followed; v1 servers cannot).
+    /// What the path leads to, symlinks followed. A v1 server's STAT is an
+    /// `lstat`: for a link it is asked again with a `/` after the path,
+    /// which the kernel follows to a folder (`/sdcard` on Android 7.1 and
+    /// older: 012-correctness F3); a link to a file stays a link there.
     pub fn stat(&mut self, path: &[u8]) -> Result<Option<FileStat>> {
         check_path(path)?;
         let r = if self.v2 {
             self.stat_v2(b"STA2", path)
         } else {
-            self.stat_v1(path)
+            match self.stat_v1(path) {
+                Ok(Some(st)) if st.is_symlink() && !path.ends_with(b"/") && path.len() < MAX_PATH => {
+                    let mut dir = path.to_vec();
+                    dir.push(b'/');
+                    match self.stat_v1(&dir) {
+                        Ok(Some(d)) if d.is_dir() => Ok(Some(d)),
+                        Ok(_) => Ok(Some(st)),
+                        Err(e) => Err(e),
+                    }
+                }
+                r => r,
+            }
         };
         self.guard(r)
+    }
+
+    /// Whether this server gives 64-bit sizes (STA2/LIS2). A v1 server's
+    /// sizes are the low 32 bits of the real ones.
+    pub fn is_v2(&self) -> bool {
+        self.v2
+    }
+
+    /// Whether a size this server gave is `want`: with v1, compared in the
+    /// low 32 bits it keeps (a file of 4 GiB and more: 012-correctness F7).
+    pub fn size_is(&self, given: u64, want: u64) -> bool {
+        size_is(self.v2, given, want)
     }
 
     fn stat_v1(&mut self, path: &[u8]) -> Result<Option<FileStat>> {
@@ -234,10 +260,10 @@ impl Sync {
                 let (error, stat) = parse_stat2(&b[4..4 + STAT2_LEN]);
                 let namelen = u32::from_le_bytes(b[4 + STAT2_LEN..].try_into().unwrap()) as usize;
                 let name = self.read_name(namelen)?;
-                if out.len() >= max {
-                    return Err(AdbError::TooLarge("the folder"));
-                }
                 if error == 0 && name != b"." && name != b".." {
+                    if out.len() >= max {
+                        return Err(AdbError::TooLarge("the folder"));
+                    }
                     budget(&name)?;
                     out.push(DirEntry { name, stat });
                 }
@@ -259,10 +285,10 @@ impl Sync {
                     mtime: le(12..16) as i64,
                 };
                 let name = self.read_name(le(16..20) as usize)?;
-                if out.len() >= max {
-                    return Err(AdbError::TooLarge("the folder"));
-                }
                 if name != b"." && name != b".." {
+                    if out.len() >= max {
+                        return Err(AdbError::TooLarge("the folder"));
+                    }
                     budget(&name)?;
                     out.push(DirEntry { name, stat });
                 }
@@ -318,8 +344,11 @@ impl Sync {
                         return Err(AdbError::Protocol("an empty DATA block".into()));
                     }
                     self.conn.read_exact(&mut buf[..len])?;
+                    // (this computer's failure, not the connection's: the
+                    // file fails, the stream is out of step - the guard
+                    // marks the connection broken: 012-correctness F8)
                     out.write_all(&buf[..len])
-                        .map_err(|e| AdbError::Io(format!("writing on this computer: {e}")))?;
+                        .map_err(|e| AdbError::Local(format!("writing: {e}")))?;
                     total += len as u64;
                     progress(total);
                 }
@@ -414,7 +443,7 @@ impl Sync {
         let mut total = 0u64;
         loop {
             let n = read_full(input, &mut buf)
-                .map_err(|e| AdbError::Io(format!("reading on this computer: {e}")))?;
+                .map_err(|e| AdbError::Local(format!("reading: {e}")))?;
             if n == 0 {
                 break;
             }
@@ -446,6 +475,16 @@ impl Sync {
         if !self.broken {
             let _ = self.request(b"QUIT", &[]);
         }
+    }
+}
+
+/// Whether a size a server gave is `want` (`v2`: 64-bit sizes; else the
+/// low 32 bits are compared).
+pub fn size_is(v2: bool, given: u64, want: u64) -> bool {
+    if v2 {
+        given == want
+    } else {
+        given & 0xffff_ffff == want & 0xffff_ffff
     }
 }
 

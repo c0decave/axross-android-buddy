@@ -139,6 +139,7 @@ pub fn fallback_dir() -> PathBuf {
                 h.finish()
             };
             let d = tmp.join(format!("axross-android-buddy-run-{tag:016x}"));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut b = std::fs::DirBuilder::new(); // gui-ok: as above, once, before the window
             #[cfg(unix)]
             {

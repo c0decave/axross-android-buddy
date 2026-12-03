@@ -564,6 +564,7 @@ pub fn sweep_apk_staging() {
 /// A new folder, 0700 on Unix; an error when it is there already.
 // gui-worker: apk_staging
 pub fn private_dir(p: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = fs::DirBuilder::new();
     #[cfg(unix)]
     {

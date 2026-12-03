@@ -22,7 +22,12 @@ until the user turns it on there - the program never taps a switch:
 | keep_awake | keeping the screen on while the computer controls the phone (a wake lock for the session) |
 
 A switch is the user's consent, shown on the phone; it is not a boundary
-against a computer the user allowed ADB to (ADB itself is that).
+against a computer the user allowed ADB to (ADB itself is that). When
+something is refused because a switch is off, the program offers **Open
+the switch on the phone**: the companion app opens at that switch (the
+shell's `am start ... --es show_optin <switch>`, which the companion takes
+from the shell only and which changes nothing); the user's tap there turns
+it on. What was refused is not done later - the user does it again.
 
 ## What is never kept or logged
 

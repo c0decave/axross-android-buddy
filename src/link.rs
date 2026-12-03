@@ -304,6 +304,9 @@ pub struct LinkInfo {
     /// Review 6: input.key - the companion makes an editing key's edit in
     /// the run's field itself, after its check, in one call.
     pub key: bool,
+    /// optins.show: the companion opens its screen at a switch for the
+    /// phone's user to tap ([`Cmd2::ShowSwitch`]); older ones can't.
+    pub show_optin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -334,6 +337,10 @@ pub enum LinkEvent {
     /// The companion is missing or older than needed (why), or (None) it
     /// is the one needed: the view offers to install it.
     Companion(Option<String>),
+    /// Something was refused because this switch is off on the phone (a
+    /// name of `setup::SWITCHES`): the view offers to open it there. What
+    /// was refused is not done later - the user repeats it.
+    SwitchOff(&'static str),
 }
 
 /// Points are fractions (0..1) of the picture; the worker maps them to
@@ -381,6 +388,9 @@ pub enum Cmd2 {
     NoteReply(String, String),
     /// An app started from the launcher row.
     Launch(String),
+    /// The companion's screen opened on the phone at this switch, marked,
+    /// for the phone's user to tap (it changes nothing itself).
+    ShowSwitch(&'static str),
 }
 
 impl Cmd2 {
@@ -704,8 +714,12 @@ impl Supervisor {
                     log::info!("live view: declined on the phone: {why}");
                     // (the control session stays: taps go through it when
                     // its own switch is on, never through ADB)
+                    let screen_switch = !self.info.screen;
                     self.state(LinkState::Declined, why);
-                    self.idle();
+                    if self.wait_declined(screen_switch) {
+                        log::info!("live view: screen sharing turned on on the phone");
+                        continue;
+                    }
                     return;
                 }
                 Outcome::Again(why) => {
@@ -799,6 +813,7 @@ impl Supervisor {
             keep_awake: h.optins.keep_awake,
             check: h.has("input.check"),
             key: h.has("input.key"),
+            show_optin: h.has("optins.show"),
         };
         self.display = h.display.map(|d| (d.width, d.height));
         self.emit(LinkEvent::Info(self.info.clone()));
@@ -812,6 +827,7 @@ impl Supervisor {
             );
         }
         if !h.optins.screen {
+            self.switch_off("screen");
             return Outcome::Declined(
                 "screen sharing is off in the companion app on the phone".into(),
             );
@@ -876,37 +892,7 @@ impl Supervisor {
                 log::info!("live view: the companion session closed: {why}");
                 return Outcome::Again(why);
             }
-            // (review 3, N3-M1) the phone's switches as the companion says
-            // them on its own: its event, or the heartbeat's answer
-            let mut said: Vec<serde_json::Value> = Vec::new();
-            let mut notes_said: Vec<(String, serde_json::Value)> = Vec::new();
-            if let Some(c) = self.control.as_ref() {
-                for e in c.events().try_iter() {
-                    match e.name.as_str() {
-                        "optins.changed" => said.push(e.data.clone()),
-                        "notification.posted" | "notification.removed" => {
-                            notes_said.push((e.name.clone(), e.data.clone()))
-                        }
-                        _ => {}
-                    }
-                }
-                // (a ping answer once, when a new one came: an older one
-                // never undoes a later read)
-                if let Some(p) = c.last_ping()
-                    && Some(&p) != self.ping_seen.as_ref()
-                {
-                    if let Some(o) = p.get("optins") {
-                        said.insert(0, o.clone());
-                    }
-                    self.ping_seen = Some(p);
-                }
-            }
-            for (name, data) in notes_said {
-                self.note_event(&name, &data);
-            }
-            for o in said {
-                self.apply_optins(Some(&o));
-            }
+            self.read_events();
             // (chaos BUG-06) the heartbeat asks after PING_AFTER of
             // silence; unanswered a moment later, the picture is stale:
             // never "Streaming" over it (it stays, marked), input paused
@@ -934,6 +920,57 @@ impl Supervisor {
         }
     }
 
+    /// (review 3, N3-M1) the phone's switches as the companion says them on
+    /// its own - its event, or the heartbeat's answer - and the mirrored
+    /// notifications, from the control session.
+    fn read_events(&mut self) {
+        let mut said: Vec<serde_json::Value> = Vec::new();
+        let mut notes_said: Vec<(String, serde_json::Value)> = Vec::new();
+        if let Some(c) = self.control.as_ref() {
+            for e in c.events().try_iter() {
+                match e.name.as_str() {
+                    "optins.changed" => said.push(e.data.clone()),
+                    "notification.posted" | "notification.removed" => {
+                        notes_said.push((e.name.clone(), e.data.clone()))
+                    }
+                    _ => {}
+                }
+            }
+            // (a ping answer once, when a new one came: an older one
+            // never undoes a later read)
+            if let Some(p) = c.last_ping()
+                && Some(&p) != self.ping_seen.as_ref()
+            {
+                if let Some(o) = p.get("optins") {
+                    said.insert(0, o.clone());
+                }
+                self.ping_seen = Some(p);
+            }
+        }
+        for (name, data) in notes_said {
+            self.note_event(&name, &data);
+        }
+        for o in said {
+            self.apply_optins(Some(&o));
+        }
+    }
+
+    /// Declined on the phone: commands are taken (input goes through the
+    /// control session where its switch is on) and the switches followed,
+    /// until the view ends (false) - or, when it was the screen switch
+    /// (`screen_switch`), until the phone's user turns it on (true: the
+    /// view goes on, and Android's capture dialog asks as always).
+    fn wait_declined(&mut self, screen_switch: bool) -> bool {
+        while !self.cancel.is_cancelled() {
+            self.take_cmds(Duration::from_millis(100));
+            self.read_events();
+            if screen_switch && self.info.screen {
+                return true;
+            }
+        }
+        false
+    }
+
     /// screen.state from the control session: Some(Ok) ready, Some(Err) why
     /// not, None when cancelled.
     fn wait_consent(&mut self) -> Option<Result<(), String>> {
@@ -954,6 +991,14 @@ impl Supervisor {
                 match ev.data.get("state").and_then(|s| s.as_str()) {
                     Some("ready") => return Some(Ok(())),
                     Some("denied") => {
+                        if ev.data.get("reason").and_then(|r| r.as_str()) == Some("opt_in_required")
+                        {
+                            self.apply_optins(Some(&serde_json::json!({"screen": false})));
+                            self.switch_off("screen");
+                            return Some(Err(
+                                "screen sharing is off in the companion app on the phone".into(),
+                            ));
+                        }
                         return Some(Err("the screen capture was not allowed on the phone".into()));
                     }
                     _ => {}
@@ -1156,12 +1201,41 @@ impl Supervisor {
             && let Some(name) = data.get("optin").and_then(|v| v.as_str())
         {
             self.apply_optins(Some(&serde_json::json!({ name: false })));
+            if let Some(known) = setup::SWITCHES.iter().find(|s| **s == name) {
+                self.switch_off(known);
+            }
         }
     }
 
+    /// Said to the view: refused because `switch` is off on the phone (it
+    /// offers to open the switch there). Only with the companion: without
+    /// it there is no switch.
+    fn switch_off(&mut self, switch: &'static str) {
+        if self.info.companion {
+            self.emit(LinkEvent::SwitchOff(switch));
+        }
+    }
+
+    /// The companion's screen at `switch`, for the phone's user to tap.
+    fn show_switch(&mut self, switch: &'static str) -> Result<String, String> {
+        let Some(inst) = self.inst.clone().filter(|_| self.info.companion) else {
+            return Err(
+                "the phone's switches are in the companion app, which is not connected".into(),
+            );
+        };
+        if !self.info.show_optin {
+            return Err(
+                "this companion can't open its switches: open the companion app on the phone and turn the switch on there".into(),
+            );
+        }
+        setup::show_optin(&self.dev, &inst, switch).map_err(|e| e.to_string())?;
+        Ok("opened in the companion app on the phone: turn the switch on there (what was refused is not done by itself - do it again then)".into())
+    }
+
     /// Why a tap can't go: the companion is there, its control is not.
-    fn no_control(&self) -> String {
+    fn no_control(&mut self) -> String {
         if !self.info.control {
+            self.switch_off("control");
             "remote control is off in the companion app on the phone".into()
         } else if !self.info.accessibility {
             "remote control needs the companion's accessibility service on the phone".into()
@@ -1327,6 +1401,7 @@ impl Supervisor {
             Cmd2::NoteOpen(key) => ("Open".into(), self.note_open(&key)),
             Cmd2::NoteReply(key, text) => ("Reply".into(), self.note_reply(&key, &text)),
             Cmd2::Launch(package) => ("Open app".into(), self.launch(&package)),
+            Cmd2::ShowSwitch(switch) => ("Companion switch".into(), self.show_switch(switch)),
             Cmd2::OpenAccessibility => (
                 "Accessibility settings".into(),
                 setup::open_accessibility_settings(&self.dev)
@@ -1769,6 +1844,7 @@ impl Supervisor {
             );
         }
         if !self.info.share {
+            self.switch_off("share");
             return Err("sharing is off on the phone: turn on \"Let the computer share files into apps\" in the companion app".into());
         }
         if files.is_empty() {
@@ -1827,6 +1903,7 @@ impl Supervisor {
             return Err("this companion can't read the clipboard (revision 4 needed)".into());
         }
         if !self.info.clipboard_read {
+            self.switch_off("clipboard_read");
             return Err("reading the clipboard is off on the phone: turn on \"Let the computer read the clipboard\" in the companion app".into());
         }
         // (only the app in front may read it: the shell puts the
@@ -1892,6 +1969,7 @@ impl Supervisor {
             return Err("this companion has no notification mirror (revision 4 needed)".into());
         }
         if !self.info.notifications {
+            self.switch_off("notifications");
             return Err("the notification mirror is off on the phone: turn on \"Show these apps' notifications on the computer\" in the companion app (and tick the apps)".into());
         }
         c.call(
@@ -1937,6 +2015,9 @@ impl Supervisor {
         self.switches_at = None;
         self.read_switches();
         if !self.info.control || self.switches_at.is_none() {
+            if !self.info.control {
+                self.switch_off("control");
+            }
             return Err("answering or opening a notification is remote control: turn on \"Let the computer tap, swipe and type\" in the companion app (the mirror only shows otherwise)".into());
         }
         Ok(())
@@ -2055,13 +2136,17 @@ impl Supervisor {
         }
     }
 
-    fn clipboard(&self, t: &str) -> Result<String, String> {
+    fn clipboard(&mut self, t: &str) -> Result<String, String> {
+        if !self.info.clipboard {
+            self.switch_off("clipboard");
+        }
         let s = self
             .control
             .as_ref()
             .filter(|s| s.is_open() && self.info.clipboard)
             .ok_or("the phone's clipboard needs the companion with \"Let the computer set the clipboard\" on")?;
-        remote::clipboard_set(s, t).map_err(|e| e.to_string())?;
+        let r = remote::clipboard_set(s, t);
+        self.via_companion(r)?;
         Ok("set on the phone".into())
     }
 
@@ -2080,6 +2165,9 @@ impl Supervisor {
             self.clipboard(t)?;
             // (the paste key steers the phone: only where keys may go)
             if !self.keys_allowed() {
+                if !self.info.control {
+                    self.switch_off("control");
+                }
                 return Ok(
                     "set in the phone's clipboard: paste it there (remote control is off)".into(),
                 );

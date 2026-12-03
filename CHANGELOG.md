@@ -9,7 +9,7 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 The file manager reworked: copy and move every way, drag and drop, a
 right-click menu with "Install on Android", and an APK browser in the
-Apps tab.
+Apps tab; one tap on the phone for a remote-control switch that is off.
 
 - **Copy and move** inside this computer, inside the phone and across,
   with F5 / F6 to the other pane, Ctrl+C / Ctrl+X / Ctrl+V between panes
@@ -44,6 +44,16 @@ Apps tab.
 - **Apps: Install APK…** opens a browser of this computer's folders or
   the phone's (buddy's own; no new crate), for one APK or a base and its
   splits. It remembers its last folder on each side.
+- **One tap for a switch that is off:** when a tap, a swipe, typing, a
+  paste, the clipboard, a share, the notification mirror or the screen
+  itself is refused because its switch is off on the phone, the Screen tab
+  shows one card ("Remote control is off on the phone") with **Open the
+  switch on the phone**. It opens the companion app there at that switch,
+  marked (`ShellStartActivity --es show_optin <switch>`, a companion with
+  `optins.show`, 0.2.1); only the user's tap turns it on. Input works at
+  once on the same connection; the live view refused for the screen switch
+  goes on by itself. What was refused is never done later. An older
+  companion: the card says which switch to turn on in the app.
 
 ## 0.1.1 - 2026-12-02
 

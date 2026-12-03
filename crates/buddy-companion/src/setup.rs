@@ -272,6 +272,42 @@ pub fn ask_clipboard_read(dev: &Device, i: &Installed) -> Result<(), SetupError>
     Ok(())
 }
 
+/// The phone-side switches, by their names in `optins` (PROTOCOL.md,
+/// section 11).
+pub const SWITCHES: &[&str] = &[
+    "screen",
+    "control",
+    "clipboard",
+    "clipboard_read",
+    "share",
+    "notifications",
+    "keep_awake",
+];
+
+/// The companion's own screen, opened at one of its switches and that
+/// switch marked, for the phone's user to tap (`ShellStartActivity --es
+/// show_optin <switch>`; the capability `optins.show` - an older companion
+/// ignores the extra). It never changes a switch: the user taps it, or
+/// not. No token goes with it, so it starts nothing else.
+pub fn show_optin(dev: &Device, i: &Installed, switch: &str) -> Result<(), SetupError> {
+    if !SWITCHES.contains(&switch) {
+        return Err(SetupError::Companion(Error::Protocol(format!(
+            "{switch:?} is not a switch of the companion"
+        ))));
+    }
+    dev.run_ok(
+        &Cmd::new("am")
+            .lit("start")
+            .lit("-n")
+            .arg(&component(i, "ShellStartActivity"))?
+            .lit("--es")
+            .lit("show_optin")
+            .arg(switch)?,
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(())
+}
+
 /// Opens Settings → Accessibility for the user (never changes it).
 pub fn open_accessibility_settings(dev: &Device) -> Result<(), SetupError> {
     dev.run_ok(

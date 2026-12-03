@@ -138,6 +138,10 @@ pub struct FakeCompanion {
     /// The next this many input.text calls answer gesture_failed (the
     /// field did not take the text).
     pub fail_text: u32,
+    /// optins.show: the shell may open the app at a switch (an older
+    /// companion: false). Which switch was opened, the test reads from the
+    /// phone's `commands` (the `am start`).
+    pub can_show_optin: bool,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -179,6 +183,25 @@ impl FakeCompanion {
         json!({"screen": self.screen, "control": self.control, "clipboard": self.clipboard_optin,
                "clipboard_read": self.clipboard_read, "share": self.share,
                "notifications": self.notifications_optin, "keep_awake": self.keep_awake_optin})
+    }
+
+    /// The phone's user tapped a switch in the app: it is set, and every
+    /// authenticated session is told at once (`optins.changed`).
+    pub fn set_optin(&mut self, name: &str, on: bool) {
+        match name {
+            "screen" => self.screen = on,
+            "control" => self.control = on,
+            "clipboard" => self.clipboard_optin = on,
+            "clipboard_read" => self.clipboard_read = on,
+            "share" => self.share = on,
+            "notifications" => self.notifications_optin = on,
+            "keep_awake" => self.keep_awake_optin = on,
+            _ => return,
+        }
+        let f = json_frame(&json!({"event": "optins.changed", "data": self.optins()}));
+        for tx in self.hub.lock().unwrap().iter() {
+            let _ = tx.try_send(f.clone());
+        }
     }
 
     /// A notification of `package` mirrored now (and pushed to the sessions).
@@ -264,6 +287,7 @@ impl FakeCompanion {
             can_key: true,
             cursor: std::collections::BTreeMap::new(),
             fail_text: 0,
+            can_show_optin: true,
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -542,6 +566,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         }
                         if c.can_key {
                             caps.push("input.key");
+                        }
+                        if c.can_show_optin {
+                            caps.push("optins.show");
                         }
                     }
                     let name = {

@@ -257,12 +257,15 @@ current rotation.
 - Copy both ways with buttons, keys (F5 copy, F6 move, F7 mkdir, F8 delete, as in axross and
   commanders) and **drag and drop**:
   - between the panes inside the window, with egui's drag-and-drop payloads;
-  - from the OS into the window, with `RawInput::dropped_files`. That works on Linux X11 and
-    Wayland, Windows and macOS.
+  - from the OS into the window, with `RawInput::dropped_files`, on Linux X11, Windows and
+    macOS. winit 0.30 gives no position for such a drop, so the pane asks where the files
+    go (the phone's folder or this computer's); under Wayland winit takes no drop from the
+    desktop at all (the pane says so: use the PC pane, or X11).
   - Dragging out to the OS is not possible with winit 0.30. Document it and offer "Save to…"
     instead (open decision D7).
-- A transfer queue: per-job progress, speed and ETA, cancel per job, a result report, and a
-  conflict question (overwrite, skip, rename, newer only; "for all").
+- A transfer queue: per-job progress, speed and ETA, cancel per job, a result report. The
+  conflict rule is chosen in the toolbar (skip, overwrite, rename, newer only) and holds for the
+  whole job; "overwrite" lasts the session only, each start is back at "skip".
 - Previews on a worker:
   - images by sniffed magic only (jpeg, png, gif, webp, bmp; ≤ 12 MP, ≤ 32 MiB read);
   - text up to 256 KiB, with long lines cut for layout;
@@ -271,8 +274,12 @@ current rotation.
 - Delete on the phone: a confirmation that names the phone, the count and the total size (gate
   class B, section 8.5). Never `rm -rf /`-like targets: the paths `/`, `/sdcard`, `/data` and
   `/system`, every storage root and its aliases (`/storage/self/primary`, `/mnt/sdcard`,
-  `/storage/<sd card>`, `/data/media/0`, ...) are refused as delete roots - checked on the path
-  as given and on the phone's own `readlink -f` of it (L6).
+  `/storage/<sd card>`, `/data/media/0`, the mount views `/mnt/user/<n>/emulated/<n>`,
+  `/mnt/runtime/*/emulated/<n>`, ...) are refused as delete roots - checked on the path as
+  given, on the phone's own `readlink -f` of it (L6), and by identity (`stat -L -c %d:%i`
+  against the storage's and the system's roots: 012-security L2). Every copy, move and delete
+  goes through one resolve-and-guard step (`files::check_removable`, `files::resolve`; on this
+  computer dev+inode, on Windows the canonical path).
 - A phone listed without a usable serial (`(no serial number)`, a serial with spaces) is shown
   as such and never opened (L7).
 
@@ -385,8 +392,10 @@ These are taken over from axross with its fixes built in from the start:
     device has the same serial. The not-found gap is measured on the monotonic clock in memory
     only. Done sends older than 30 days, old tombstones and orphaned lease files are tidied.
 - One reconnect supervisor per phone. "Connected" is shown only while a reader runs.
-- A privacy mode (global, persisted) masks numbers, names and text in every view, notification,
-  tooltip and accessible name.
+- A privacy mode (global, persisted) masks numbers, names and text in the Messages tab and the
+  live view's notification mirror (and makes the live view's text fields password fields),
+  their tooltips and accessible names included. The device's model and serial elsewhere are
+  not masked.
 
 ### 4.5 Network and DNS
 

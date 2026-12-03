@@ -37,11 +37,52 @@ it on. What was refused is not done later - the user does it again.
 - The program's log file (`buddy.log`, see [the log](#the-log)) never
   holds message, notification or clipboard text, contact names, phone
   numbers or typed text; serials are hashed; file paths only at trace
-  level with `--log-paths`. A test plants such texts and checks the file.
-- The settings file holds package names and flags only (whether Enter
-  sends per app, right click as long press, keep the screen on).
+  level with `--log-paths` (an error that names a file - an APK refused,
+  a file that could not be copied - is written at trace level, the path
+  and the rest of its line replaced unless `--log-paths`); other crates'
+  lines (egui, ureq, rustls) only at warn and above. A test plants such
+  texts, at trace level, and checks every file the program writes.
+- The settings file (`settings.json`, 0600) holds: the window's size, the
+  theme and the design, the PC folder of the Files tab and of the APK
+  browser, the last phone folder the APK browser took an APK from (as
+  text), the conflict choice (never "overwrite": that is for a session),
+  whether hidden files and the preview are shown, privacy mode, per
+  messenger app whether Enter sends, right click as long press, keep the
+  screen on, the fastboot program's path, and the update check's answer
+  and dates. No message, number, name, clipboard or typed text.
+- The outbox (`outbox/<phone>/<send>.json`, 0600 in a 0700 folder under
+  the state folder) holds a send's text and numbers while it is not done
+  - written before it goes, so a send is never lost or sent twice. Once
+  the phone reports it sent or delivered, the file keeps only its states
+  (the text emptied, the numbers masked); a send not sent, failed or
+  uncertain keeps its text (it is shown, and may be sent again). Done
+  sends are forgotten 30 days after they were done, sends the phone never
+  reported on after 90 days.
+- Screenshots, recordings and the phone's clipboard images are saved
+  only into the folder the user chose, 0600, named by the phone's hashed
+  serial (`screen-phone-1a2b3c4d.png`), never the serial itself. A
+  recording made on the phone (`/data/local/tmp/buddy-rec-*.mp4`) is
+  pulled and removed when it ends or the view stops; one a cut cable
+  left is removed at the next connect (with staged installs,
+  `.buddy-install-*`).
+- Without a home folder (a service account, a sandbox), the log, the
+  settings, the outbox and the fastboot journals go into a folder of
+  this run's own (a new random name, 0700) - never a shared
+  `/tmp/axross-android-buddy` another user could make first; the log is
+  never written through a link planted where it goes. Another phone's
+  APKs, on their way to an install, wait in the program's cache folder
+  (a new 0700 folder), never in the shared temporary folder.
+- The fastboot journals (one per change: the serial and the image's
+  path, 0600 in a 0700 folder) of changes that ended are removed after
+  30 days.
 - The notification mirror is off by default, held in memory while the
   live view runs, cleared when it is turned off or the view stops.
+- Privacy mode (the Messages tab's switch, kept) masks numbers, names
+  and texts in the Messages tab and the live view's notification mirror,
+  and makes the live view's text fields password fields.
+- **Copy path** and Ctrl+C in the file manager put full paths on this
+  computer's clipboard, as the user asked; clipboard managers and cloud
+  clipboard sync may keep them.
 - The phone's clipboard is read only when the user clicks **Phone
   clipboard → here** (the phone shows a notification for each read): text
   goes into this computer's clipboard, an image into the folder the user
@@ -131,6 +172,29 @@ setting is changed.
 the companion sessions and the jobs (labels only), never what was in them
 (see above). **View → Open the log folder** opens it; **View → Debug log**,
 `--debug`, `--log-level LEVEL` or `BUDDY_LOG=LEVEL` add detail.
+
+## The ADB connection
+
+- The adb server must listen on this computer (loopback). If your own
+  server is not running, another local user could start one on
+  127.0.0.1:5037 first, and the program cannot tell whose server answers:
+  file transfers and shell output would go through it. The companion's
+  sessions stay safe (the token proves both sides). On a shared computer,
+  start your adb server before the program.
+- Over Wi-Fi with legacy `adb tcpip` / `adb connect`, everything - the
+  screen, SMS, typed text, the clipboard - crosses the network
+  unencrypted (the companion's protocol authenticates, it does not
+  encrypt). Wireless debugging with pairing (Android 11+) is TLS; USB
+  never leaves the cable.
+- An APK installed from the phone's shared storage is checked by its
+  size, then read by Android's installer: an app with storage access
+  could swap the file in between. Android's signature rules limit what a
+  swapped APK can be (an update must be signed as the installed app);
+  install from a folder only other apps can't write when that matters.
+- The computer never taps, types or presses keys on the companion's own
+  screen (its switches): those are turned on by the phone's user, on the
+  phone. Over raw `adb shell input` this is no boundary against the ADB
+  host itself (the companion's docs/SECURITY.md says so).
 
 ## Network access
 

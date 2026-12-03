@@ -8,8 +8,8 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: 0.1.1, released**
-> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.1),
+> **Status: 0.1.2**
+> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.2),
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer, the device list, the
 > screen and remote control, messenger apps, messages and contacts, the
 > file manager, the network view, certificates, apps, fastboot, Logcat,
@@ -119,7 +119,8 @@ written fresh, and goes further.
     mode that hides numbers and texts.
   - Every send asks first, in one question for every path.
   - A send is written to disk before it goes, and kept until the phone
-    says how it went. A send whose answer was lost shows **?** and keeps
+    says how it went; once it is sent or delivered, its text and numbers
+    are no longer kept (see SECURITY.md). A send whose answer was lost shows **?** and keeps
     its text until the phone is asked again; it is never sent twice, as
     every send has its own name (`client_ref`).
   - "Not sent" only with proof: an error answer, nothing written, or the
@@ -131,17 +132,33 @@ written fresh, and goes further.
     F6 (move) to the other pane, Ctrl+C / Ctrl+X / Ctrl+V between panes
     and folders, or drag and drop between the panes and onto folders
     (Ctrl copies, Shift moves; without them a drop inside a pane moves and
-    one across copies). Files dropped from the desktop go where they are
-    let go: the phone's folder or one of its folders, or this computer's.
-    Dragging out of the window to the desktop is not possible (winit 0.30
-    has no drag source): copy to the PC pane instead;
+    one across copies). Files dropped from the desktop on the Files tab
+    ask where they go - "the phone: <its folder>" or "this computer:
+    <its folder>" - as winit 0.30 tells no position for a drag from the
+    desktop (X11, Windows, macOS); under Wayland winit takes no drop from
+    the desktop at all (use the PC pane and "Copy to phone", or start with
+    `WAYLAND_DISPLAY=` for X11). Files dropped on a tab that takes none
+    are said, never copied out of sight. Dragging out of the window to
+    the desktop is not possible (winit 0.30 has no drag source): copy to
+    the PC pane instead;
   - a move across the cable is asked first. Each file is copied and
     verified (its size, and its SHA-256 on both sides while the job is at
     most 512 MiB); only then is its source removed, and only if the whole
     copy went without an error - otherwise every source is kept. Inside
     the phone a move is a rename when it stays on one file system, else
     the same verified copy. Nothing moves into itself, and a root is
-    never moved;
+    never moved - by any name: paths are compared as the phone and this
+    computer resolve them (links, `/sdcard` and `/storage/emulated/0`,
+    the storage's mount views such as `/mnt/user/0/emulated/0`), and by
+    identity (device and inode), so a move into the folder a source is in
+    already, under another name, is left. A source still written to (its
+    size or time changed since its copy) is kept, and said. A link is
+    moved as the link, never what it leads to. A move or a copy that is
+    stopped (a cancel, the cable) says what it had done by then;
+  - names that are one name on the target - the phone's shared storage,
+    Windows and macOS ignore case - get a number ("readme (2)"), also
+    across the sources of one job: `README` and `readme` never overwrite
+    each other. A rename that only changes case works there too;
   - a right click: open or preview, copy, cut, paste, rename, delete, new
     folder, properties (size, permissions, time; a folder's size counted
     in the background), copy the path - and **Install on Android** for
@@ -153,9 +170,15 @@ written fresh, and goes further.
     breadcrumb, back, forward, up, refresh, a filter, a double click opens
     or previews, and the keyboard: arrows (Shift for a range), Home, End,
     Page Up/Down, Enter, Backspace, Alt+arrows, Ctrl+A, F2 rename, F7 new
-    folder, Del/F8 delete, Ctrl+R refresh, Ctrl+Left/Right for the side;
+    folder, Del/F8 delete, Ctrl+R refresh, Tab or Ctrl+Left/Right for the
+    other side, Alt+Enter properties, Ctrl+Shift+C the path, Ctrl+I
+    install. The side with the keyboard has a ▶, "(keyboard)" and a
+    frame. Folders of 200,000 entries sort and filter within a frame;
   - each job has its progress, a cancel and its result; errors are listed
-    per file, and the others go on;
+    per file, and the others go on. Deletes are jobs too. The 50 newest
+    ended jobs are kept. A job of a phone that went away (or came back
+    under another connection) is kept to its end; a copy on this computer
+    alone goes on through a hiccup of the phone's connection;
   - new folder, rename and delete. A delete on the phone is asked first,
     names the phone, and checks it is still the same phone; a delete on
     this computer is asked too (it does not use the trash).
@@ -167,7 +190,9 @@ written fresh, and goes further.
     in one command, renames batched, and modification times kept both
     ways.
   - If a file exists: skip, overwrite, rename (keep both: "a (2).txt"), or
-    copy only if newer.
+    copy only if newer. "Overwrite" holds for the session only: each start
+    is back at "skip". A folder moved onto a folder of that name is merged
+    file by file.
   - **Sync** compares a folder of this computer with one on the phone by
     size and time, shows what it will copy (one way or both, newer wins),
     then copies. It never deletes.
@@ -428,16 +453,27 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
 
 - **Linux x86_64** (glibc 2.34 or later: RHEL/AlmaLinux 9, Ubuntu 22.04,
   Debian 12 and newer): unpack `axross-android-buddy-X.Y.Z-linux-x86_64.tar.gz`
-  and start `axross-android-buddy` (a desktop entry is beside it).
+  and start `axross-android-buddy`. A desktop entry is beside it: copy it
+  to `~/.local/share/applications/` and give its `Exec=` the program's
+  full path. A phone shown as "no permissions" needs Android's udev
+  rules (`android-sdk-platform-tools-common` on Debian and Ubuntu,
+  `android-tools` on Fedora, `android-udev` on Arch).
 - **macOS 11 or later** (Apple silicon and Intel): open the DMG and drag
   `axross-android-buddy.app` to Applications. The app is **not signed or
   notarised**, so the first start is refused: open it once with a right
   click → Open, or allow it in System Settings → Privacy & Security →
   Open Anyway (or `xattr -d com.apple.quarantine
-  /Applications/axross-android-buddy.app`).
+  /Applications/axross-android-buddy.app`). The bundle is not signed as
+  a bundle (each binary carries only the linker's ad-hoc signature): on
+  Apple silicon a quarantined copy may be called "damaged" instead -
+  the `xattr` line above is the way then. fastboot is looked for on
+  `PATH`, in the SDK's platform-tools and in Homebrew's folders
+  (`/opt/homebrew/bin`, `/usr/local/bin`); View → Settings names it
+  otherwise.
 - **Windows 10/11 x64**: unpack the zip and start
   `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
   may warn about an unknown publisher: More info → Run anyway.
+  `--help` and `--version` print in the terminal it was started from.
 - **From crates.io**, built on this computer (Rust 1.99 or later and a
   C compiler, for `ring`; the window's system libraries are loaded at
   run time, no development packages are needed):

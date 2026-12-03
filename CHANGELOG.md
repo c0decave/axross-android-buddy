@@ -25,9 +25,10 @@ Apps tab; one tap on the phone for a remote-control switch that is off.
 - **Drag and drop** between the panes and onto folders: Ctrl copies,
   Shift moves; without them a drop inside a pane moves and one across
   copies. The target is outlined while a drop is held over it. Files from
-  the desktop land where they are let go (the phone's folder or one of
-  its folders, or this computer's). Dragging out to the desktop is not
-  possible with winit 0.30.
+  the desktop ask where they go - the phone's folder or this computer's -
+  as winit 0.30 gives no position for them (X11, Windows, macOS); under
+  Wayland winit takes no drop from the desktop (the pane says so).
+  Dragging out to the desktop is not possible with winit 0.30.
 - **A right click:** open/preview, copy, cut, paste, rename, delete, new
   folder, properties (size, permissions, time; a folder counted in the
   background), copy path, and **Install on Android** for APKs - a base and
@@ -66,6 +67,91 @@ Apps tab; one tap on the phone for a remote-control switch that is off.
   by their admins; secret chats, always protected. (0.1.1 pointed to an
   "Allow Screen Capture" entry Telegram does not have.) Other apps keep
   the generic notice; FLAG_SECURE is still never worked around.
+
+### Review 012 (five independent reviews of this release) and two reports from a real phone
+
+The file manager:
+
+- **One file under two names is one file:** paths are compared as the
+  phone and this computer resolve them, and by identity (device and
+  inode): a move into the folder a source is in already, under another
+  name (`/sdcard/DCIM/Camera` into `/storage/emulated/0/DCIM`, a folder
+  into a link to its own folder), is left - it copied the files onto
+  themselves and then removed the only copy. A target folder that is a
+  source folder under another name refuses the job before anything is
+  copied. A storage root is never moved or deleted by any name, its mount
+  views (`/mnt/user/0/emulated/0`, ...) and identity included. A link is
+  moved as the link, never what it leads to.
+- **A source that changed after its copy is kept:** a download or a
+  recording still written is never removed after an older copy of it.
+- **Names that are one name on the target** (the phone's storage,
+  Windows and macOS ignore case) get a number, also across a job's
+  sources: `README` and `readme` no longer overwrite each other; a move
+  hashes them whatever its size. A rename that only changes case works.
+- A stopped job says what it had done (copies made, sources removed); two
+  jobs that meet never claim one name; parts have short names of their
+  own (names of 231-255 bytes copy); a local file that can't be written
+  fails alone, not as a connection error; a move that became a copy
+  shows its progress; links left in a moved folder are counted.
+- A stale selection never names a file of another folder (the listing
+  keeps its folder; a failed listing clears its rows); a right click's
+  menu acts on its entry by name. Folders of 200,000 entries sort and
+  filter within a frame (the orders made on the worker).
+- The keyboard: Tab switches the panes, the file keys stay alive after
+  it, Alt+Enter, Ctrl+Shift+C and Ctrl+I reach Properties, the path and
+  Install; the APK browser takes the keyboard; the pane with the
+  keyboard is marked by more than a colour. Deletes have a row and
+  Cancel; jobs show their speed and the time left; the 50 newest ended
+  jobs are kept. "Overwrite" holds for a session. Windows: the drive's
+  root in the breadcrumb, a Drives menu.
+- Android 7.1 and older (no `stat_v2`): `/sdcard` and other linked
+  folders list; files of 4 GiB and more are compared as such a phone
+  gives their size. Android 6 and older (no `cmd`): APKs install from
+  this computer. Several unrelated APKs install one by one.
+
+The live view, messages and the companion:
+
+- **Why the companion is not used** is said with everything that needs
+  it ("the companion 0.2.1 on the phone is not a release this buddy knows
+  - update buddy", "not installed", ...); a trusted companion without the
+  screen stream keeps its session for the clipboard and the rest.
+- **A permission the companion lacks** (`permission_denied`) is named
+  with how to grant it on the phone (Android 13+: "Allow restricted
+  settings" first for an app installed outside ADB), and **Grant over
+  ADB** grants it on that click only; Android's hard restriction is said
+  with the way out (install the companion from here).
+- The computer never taps, types or presses keys on the companion's own
+  switches. A declined view comes back by itself when the companion
+  restarted. A protected screen is recognised with the status bar in the
+  picture; the Telegram notice leads with what to do.
+
+Privacy:
+
+- An error that names a file is logged at trace level only, the path and
+  the rest of its line replaced; other crates log at warn and above.
+- Privacy mode covers the notification mirror and the live view's text
+  fields. Screenshots and recordings are 0600 and named by the hashed
+  serial. A phone recording is removed from the phone when the view
+  ends; leftovers are removed at the next connect.
+- A sent message's text and number are not kept in the outbox once the
+  phone reported it sent. Without a home folder nothing goes into a
+  shared /tmp folder; the log never follows a planted link; another
+  phone's APKs are staged in a private folder. SECURITY.md lists what
+  the settings file holds, and what Wi-Fi ADB and a foreign adb server
+  mean.
+
+Platforms and the release:
+
+- At a UI scale other than 100 % the window keeps its size; a setting
+  changed just before closing is kept. The window has an icon.
+  `--help` and `--version` print on Windows; unknown options are refused.
+  fastboot is found in Homebrew's folders and can be named in Settings;
+  fastbootd's logical partitions take larger images. The README names
+  this release and says how to install the desktop entry and the udev
+  rules; a failed companion fetch fails the release.
+
+What is not changed, and why, is listed in the fixes table of this
+release's review round.
 
 ## 0.1.1 - 2026-12-02
 

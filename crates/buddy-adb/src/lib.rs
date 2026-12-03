@@ -22,6 +22,7 @@ pub mod live;
 pub mod shell;
 pub mod sync;
 pub mod text;
+pub mod wifi;
 
 pub use conn::Conn;
 pub use ctl::{Cancel, Ctl};

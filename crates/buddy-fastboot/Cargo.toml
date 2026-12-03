@@ -1,10 +1,23 @@
 [package]
-name = "buddy-fastboot"
+name = "axross-buddy-fastboot"
 version.workspace = true
 description = "Fastboot through the platform's fastboot program: argv only, a process group, a journal; image checks, the typed-serial rules and identity checks before a change"
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["android", "fastboot", "bootloader", "flashing"]
+categories = ["development-tools", "hardware-support"]
+# (the code and its licence: the tests need the workspace's fake phones,
+# buddy-fake, which is not published. The fake fastboot below goes with
+# the package - serde_json is its - but is never installed with the
+# program)
+include = ["/src/**/*.rs", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-fastboot, named buddy_fastboot in Rust)
+[lib]
+name = "buddy_fastboot"
 
 [dependencies]
 serde_json = "1.0.154"

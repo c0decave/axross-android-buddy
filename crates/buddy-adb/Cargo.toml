@@ -1,10 +1,21 @@
 [package]
-name = "buddy-adb"
+name = "axross-buddy-adb"
 version.workspace = true
 description = "The ADB server's host protocol (smart sockets, shell v2, exec, sync), with deadlines and cancellation on every call"
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["android", "adb", "protocol", "sync", "shell"]
+categories = ["development-tools", "hardware-support", "network-programming"]
+# (the code and its licence: the tests need the workspace's fake phones,
+# buddy-fake, which is not published)
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-adb, named buddy_adb in Rust)
+[lib]
+name = "buddy_adb"
 
 [dependencies]
 # (the log facade, in the lock already through egui: the watchdog's probes
@@ -12,4 +23,4 @@ publish = false
 log = "0.4.35"
 
 [dev-dependencies]
-buddy-fake = { path = "../buddy-fake" }
+buddy-fake.workspace = true

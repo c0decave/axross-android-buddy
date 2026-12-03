@@ -52,7 +52,7 @@ def linked(meta):
                 seen.add(dep["pkg"])
                 todo.append(dep["pkg"])
     packages = {p["id"]: p for p in meta["packages"]}
-    # (the workspace's own crates - buddy-adb, buddy-device - are this
+    # (the workspace's own crates - axross-buddy-adb, axross-buddy-device - are this
     # program, under its LICENSE: only crates from a registry are listed)
     return sorted(
         (packages[i] for i in seen if packages[i].get("source")),

@@ -1,14 +1,25 @@
 [package]
-name = "buddy-device"
+name = "axross-buddy-device"
 version.workspace = true
 description = "Typed operations on one Android device bound to its ADB transport: files, packages, logcat, properties, device info"
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["android", "adb", "logcat", "packages", "device"]
+categories = ["development-tools", "hardware-support"]
+# (the code and its licence: the tests need the workspace's fake phones,
+# buddy-fake, which is not published)
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-device, named buddy_device in Rust)
+[lib]
+name = "buddy_device"
 
 [dependencies]
-buddy-adb = { path = "../buddy-adb" }
+axross-buddy-adb.workspace = true
 crossbeam-channel = "0.5.17"
 
 [dev-dependencies]
-buddy-fake = { path = "../buddy-fake" }
+buddy-fake.workspace = true

@@ -101,9 +101,120 @@ skopeo inspect --raw docker://docker.io/library/almalinux:9 | sha256sum
 4. Look at the draft (the files, the notes), then publish it:
    `scripts/sign_release.py release vX.Y.Z --key … --publish` does steps 3
    and 4 in one, or `gh release edit vX.Y.Z --draft=false --latest`.
+5. Once the GitHub release is out, crates.io, from the tag
+   ([crates.io](#cratesio)):
+
+   ```sh
+   git checkout vX.Y.Z
+   scripts/publish_crates.sh --dry-run     # packs and builds all nine, uploads nothing
+   scripts/publish_crates.sh               # publishes them, leaves first
+   ```
 
 `scripts/sign_release.py self-test` checks the signing code with keys
 made in memory (no key file is read).
+
+## crates.io
+
+`cargo install --locked axross-android-buddy` builds the program from
+crates.io. It needs the workspace's library crates there too, so each
+release publishes nine crates of one version:
+
+| crate on crates.io | in Rust | folder |
+|---|---|---|
+| `axross-buddy-adb` | `buddy_adb` | `crates/buddy-adb` |
+| `axross-buddy-media` | `buddy_media` | `crates/buddy-media` |
+| `axross-buddy-fastboot` | `buddy_fastboot` | `crates/buddy-fastboot` |
+| `axross-buddy-rt` | `buddy_rt` | `crates/buddy-rt` |
+| `axross-buddy-device` | `buddy_device` | `crates/buddy-device` |
+| `axross-buddy-companion` | `buddy_companion` | `crates/buddy-companion` |
+| `axross-buddy-cert` | `buddy_cert` | `crates/buddy-cert` |
+| `axross-buddy-messages` | `buddy_messages` | `crates/buddy-messages` |
+| `axross-android-buddy` | (the program) | the repository's root |
+
+- **Names.** The generic `buddy-<x>` names are left to others: the
+  packages are `axross-buddy-<x>`, and each keeps its Rust name by
+  `[lib] name = "buddy_<x>"`, so no code (and no test) names a package.
+  `buddy-fake`, the tests' fake phones, is a dev-dependency only and
+  `publish = false`; cargo leaves a path-only dev-dependency out of a
+  package.
+- **Versions.** The workspace's crates are `[workspace.dependencies]` in
+  the root `Cargo.toml`: a path for the workspace and `version =
+  "=X.Y.Z"` for crates.io. A new version changes `[workspace.package]`
+  and these eight lines (`tests/release_gate.rs` checks they agree).
+- **What a package holds** (`include` in each `Cargo.toml`): the code,
+  `README.md` and `LICENSE` (a copy of the root's - a symlink would be a
+  text file in a Windows checkout; `tests/release_gate.rs` checks the
+  copies are the same); the program adds the three third-party licence
+  lists (cargo install builds on every platform), CHANGELOG.md and
+  SECURITY.md. No tests, examples, pictures, docs, CI or packaging: cargo
+  says so for each test it leaves out ("ignoring test ..."). The tests'
+  fake fastboot program goes with `axross-buddy-fastboot` (a `[[bin]]` of
+  that crate; `cargo install axross-android-buddy` installs only the
+  program). No `homepage`: it would be the repository, which cargo calls
+  redundant. Nothing a build reads lies outside a package (no build script;
+  buddy-cert's `include_str!` file is in its `src/`, and the program's
+  package carries `security/release-keys.txt`, the keys the updater
+  compiles in - `tests/release_gate.rs` checks every `include_str!` /
+  `include_bytes!` path is packed). Each package is well
+  under 1 MB (the limit is 10 MB): `scripts/publish_crates.sh --dry-run`
+  prints the sizes.
+- **Features.** `cargo install` takes the default features: `net` (the
+  companion's download on a click; the package carries no companion APK,
+  so that is how a cargo install gets it) and `updater` (which tells a
+  cargo install and does not replace it, below). `release` stays off: it
+  only adds the compile-time check that the companion release the live
+  view needs is pinned - the same program - and that check runs before
+  every publish (step 1). `cargo install axross-android-buddy --features
+  release` runs it too; `--no-default-features` builds it offline-only.
+- **Order and waiting.** `scripts/publish_crates.sh` publishes the
+  crates in the order above (each after the crates it depends on; it
+  checks the order against `cargo metadata`), runs `cargo publish
+  --locked -p NAME` for each - verified: cargo builds the packed crate,
+  with its dependencies from crates.io - and waits until crates.io's
+  index has the version before the next one. A crate already in the index
+  is skipped: after a failed or unapproved upload, run it again. It
+  refuses a dirty tree and a HEAD that is not the tag `vX.Y.Z`. Cargo's
+  own token is used (`cargo login`, or `CARGO_REGISTRY_TOKEN`); the
+  script reads no credentials.
+- **Verified, not `--no-verify`.** axross-amp's first publishes used
+  `--no-verify` because static.crates.io (where cargo downloads the
+  dependencies of the packed crate) could not be reached from the
+  sandbox. It can now, so every crate is verified. Before the first
+  publish of a version its crates are not on crates.io yet; the dry run
+  is `cargo publish --workspace --dry-run --locked` (cargo 1.90 and
+  later), which packs all nine and builds each against the others'
+  packed `.crate` files (a local overlay of the registry) - so the dry
+  run, too, builds every crate from its package.
+- **In the sandbox** each upload to crates.io needs the host's approval
+  (the Approvals click); the script waits on the index and can be run
+  again.
+
+### Updates of a cargo install
+
+A program installed with `cargo install` is updated with cargo, never by
+itself: the updater must not replace a binary in `~/.cargo/bin` (cargo's
+own records, `.crates.toml`/`.crates2.json`, would no longer match it).
+`src/update.rs` tells such an install apart (`Kind::Cargo`, as in
+axross-amp) and its notice says "installed with cargo: update with
+`cargo install --locked axross-android-buddy`" instead of offering
+**Update**; a check by hand or the daily one still says a release is
+out. `Install::detect_as` decides it after a distribution's marker and a
+source tree (`target/debug`, `target/release`, a `CARGO_TARGET_DIR` with
+cargo's `.cargo-lock`), before the release archives' kinds:
+
+- **at build time** (`from_cargo_source`): a crate built from crates.io
+  is compiled in cargo's registry folder, so `env!("CARGO_MANIFEST_DIR")`
+  contains `/registry/src/` (`\registry\src\` on Windows); a `cargo
+  install --git` build `/git/checkouts/`. A release build (the release
+  workflow), a checkout and a distribution's build never do. This holds
+  wherever the binary is put (`--root`, `CARGO_INSTALL_ROOT`, copied).
+- **at run time** (`in_cargo_bin`): the program lies in `<…>/.cargo/bin`,
+  `$CARGO_HOME/bin` or `$CARGO_INSTALL_ROOT/bin` - a `cargo install
+  --path` from a checkout.
+
+The `updater` feature stays a default feature for crates.io: this check,
+not the feature, keeps a cargo install from replacing itself
+(`a_cargo_install_is_updated_with_cargo` in `src/update.rs`).
 
 ## Checking a release (anyone)
 

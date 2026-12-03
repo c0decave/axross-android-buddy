@@ -1,10 +1,21 @@
 [package]
-name = "buddy-media"
+name = "axross-buddy-media"
 version.workspace = true
 description = "The screen stream's pictures: decoders behind one trait (JPEG now, H.264 later) and an MJPEG AVI writer for recordings"
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["mjpeg", "avi", "jpeg", "decoder", "recording"]
+categories = ["multimedia::video", "multimedia::images", "encoding"]
+# (the code and its licence: the tests need the workspace's fake phones,
+# buddy-fake, which is not published)
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-media, named buddy_media in Rust)
+[lib]
+name = "buddy_media"
 
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp"] }

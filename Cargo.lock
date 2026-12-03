@@ -423,15 +423,15 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "axross-android-buddy"
 version = "0.1.1"
 dependencies = [
- "buddy-adb",
- "buddy-cert",
- "buddy-companion",
- "buddy-device",
+ "axross-buddy-adb",
+ "axross-buddy-cert",
+ "axross-buddy-companion",
+ "axross-buddy-device",
+ "axross-buddy-fastboot",
+ "axross-buddy-media",
+ "axross-buddy-messages",
+ "axross-buddy-rt",
  "buddy-fake",
- "buddy-fastboot",
- "buddy-media",
- "buddy-messages",
- "buddy-rt",
  "crossbeam-channel",
  "dirs",
  "eframe",
@@ -448,6 +448,83 @@ dependencies = [
  "serde_json",
  "toml",
  "ureq",
+]
+
+[[package]]
+name = "axross-buddy-adb"
+version = "0.1.1"
+dependencies = [
+ "buddy-fake",
+ "log",
+]
+
+[[package]]
+name = "axross-buddy-cert"
+version = "0.1.1"
+dependencies = [
+ "axross-buddy-adb",
+ "axross-buddy-device",
+ "buddy-fake",
+ "ring",
+]
+
+[[package]]
+name = "axross-buddy-companion"
+version = "0.1.1"
+dependencies = [
+ "axross-buddy-adb",
+ "axross-buddy-device",
+ "axross-buddy-media",
+ "buddy-fake",
+ "crossbeam-channel",
+ "log",
+ "ring",
+ "serde_json",
+]
+
+[[package]]
+name = "axross-buddy-device"
+version = "0.1.1"
+dependencies = [
+ "axross-buddy-adb",
+ "buddy-fake",
+ "crossbeam-channel",
+]
+
+[[package]]
+name = "axross-buddy-fastboot"
+version = "0.1.1"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
+name = "axross-buddy-media"
+version = "0.1.1"
+dependencies = [
+ "image",
+]
+
+[[package]]
+name = "axross-buddy-messages"
+version = "0.1.1"
+dependencies = [
+ "axross-buddy-adb",
+ "axross-buddy-companion",
+ "axross-buddy-device",
+ "buddy-fake",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "axross-buddy-rt"
+version = "0.1.1"
+dependencies = [
+ "axross-buddy-adb",
+ "crossbeam-channel",
 ]
 
 [[package]]
@@ -515,91 +592,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "buddy-adb"
-version = "0.1.1"
-dependencies = [
- "buddy-fake",
- "log",
-]
-
-[[package]]
-name = "buddy-cert"
-version = "0.1.1"
-dependencies = [
- "buddy-adb",
- "buddy-device",
- "buddy-fake",
- "ring",
-]
-
-[[package]]
-name = "buddy-companion"
-version = "0.1.1"
-dependencies = [
- "buddy-adb",
- "buddy-device",
- "buddy-fake",
- "buddy-media",
- "crossbeam-channel",
- "log",
- "ring",
- "serde_json",
-]
-
-[[package]]
-name = "buddy-device"
-version = "0.1.1"
-dependencies = [
- "buddy-adb",
- "buddy-fake",
- "crossbeam-channel",
-]
-
-[[package]]
 name = "buddy-fake"
 version = "0.1.1"
 dependencies = [
- "buddy-media",
+ "axross-buddy-media",
  "crossbeam-channel",
  "libc",
  "ring",
  "serde_json",
-]
-
-[[package]]
-name = "buddy-fastboot"
-version = "0.1.1"
-dependencies = [
- "libc",
- "serde_json",
-]
-
-[[package]]
-name = "buddy-media"
-version = "0.1.1"
-dependencies = [
- "image",
-]
-
-[[package]]
-name = "buddy-messages"
-version = "0.1.1"
-dependencies = [
- "buddy-adb",
- "buddy-companion",
- "buddy-device",
- "buddy-fake",
- "ring",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "buddy-rt"
-version = "0.1.1"
-dependencies = [
- "buddy-adb",
- "crossbeam-channel",
 ]
 
 [[package]]

@@ -387,6 +387,23 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
 - **Windows 10/11 x64**: unpack the zip and start
   `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
   may warn about an unknown publisher: More info → Run anyway.
+- **From crates.io**, built on this computer (Rust 1.100 or later and a
+  C compiler, for `ring`; the window's system libraries are loaded at
+  run time, no development packages are needed):
+
+  ```sh
+  cargo install --locked axross-android-buddy
+  ```
+
+  The same program with the default features (`net`: the companion's
+  download on a click; `updater`: the check for new versions); there is
+  no companion APK beside it, so the companion comes from that download.
+  Update it the same way (`cargo install --locked axross-android-buddy`
+  again): the program tells a cargo install and does not replace itself,
+  its update notice says to use cargo.
+  `--features release` adds the release builds' compile-time check of the
+  companion pin (checked before every publish anyway);
+  `--no-default-features` builds it without any network access.
 
 ### Updates
 
@@ -421,7 +438,9 @@ Not updated by themselves: a program installed by a distribution's package
 builds without the default feature `updater`) - the package manager
 updates it; a program in a folder you cannot write (`/usr/bin`) or a
 quarantined macOS app (see Install: `xattr -d com.apple.quarantine`) - the
-notice links the release page instead; and a build from source.
+notice links the release page instead; a program installed with `cargo
+install` (built from crates.io or git, or in cargo's `bin` folder) - the
+notice says to update it with cargo; and a build from source.
 
 ### Starting from a terminal
 
@@ -485,6 +504,10 @@ committing one.
 | `crates/buddy-rt` | The job runtime on std threads: hierarchical cancel, deadlines, the scheduler (classes, per-phone limits, an Interactive reserve) and its worker pool. |
 | `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
 | `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |
+
+On crates.io the crates are `axross-buddy-<x>` (`crates/buddy-adb` is
+`axross-buddy-adb`), each still `buddy_<x>` in Rust; `buddy-fake` is the
+tests' only and is not published ([RELEASING](RELEASING.md#cratesio)).
 
 ## Documentation
 

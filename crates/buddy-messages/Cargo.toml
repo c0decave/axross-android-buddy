@@ -1,18 +1,29 @@
 [package]
-name = "buddy-messages"
+name = "axross-buddy-messages"
 version.workspace = true
 description = "Messages and contacts through the axross companion: the durable outbox (written before a send, leased per send), client_ref dedupe, \"?\" for uncertain sends, \"not sent\" only on proof"
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["android", "sms", "messages", "outbox", "contacts"]
+categories = ["hardware-support", "network-programming"]
+# (the code and its licence: the tests need the workspace's fake phones,
+# buddy-fake, which is not published)
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-messages, named buddy_messages in Rust)
+[lib]
+name = "buddy_messages"
 
 [dependencies]
-buddy-adb = { path = "../buddy-adb" }
-buddy-companion = { path = "../buddy-companion" }
+axross-buddy-adb.workspace = true
+axross-buddy-companion.workspace = true
 ring = "0.17.14"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 
 [dev-dependencies]
-buddy-device = { path = "../buddy-device" }
-buddy-fake = { path = "../buddy-fake" }
+axross-buddy-device.workspace = true
+buddy-fake.workspace = true

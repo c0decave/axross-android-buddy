@@ -1,13 +1,24 @@
 [package]
-name = "buddy-rt"
+name = "axross-buddy-rt"
 version.workspace = true
 description = "The program's small runtime on std threads: hierarchical cancel, an injectable clock, latest-value cells, bounded pipes, ordered locks, registered threads, the job scheduler and its worker pool"
 edition.workspace = true
 license.workspace = true
-publish = false
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["cancellation", "scheduler", "threads", "runtime", "channels"]
+categories = ["concurrency"]
+# (the code and its licence: the tests need the workspace's fake phones,
+# buddy-fake, which is not published)
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-rt, named buddy_rt in Rust)
+[lib]
+name = "buddy_rt"
 
 [dependencies]
 # (the cancel token and the ambient scope live in buddy-adb, which is std
 # only; crossbeam-channel is in the lock and reviewed: no new crate)
-buddy-adb = { path = "../buddy-adb" }
+axross-buddy-adb.workspace = true
 crossbeam-channel = "0.5.17"

@@ -9,15 +9,15 @@
 lock = "../Cargo.lock"
 own = [
     "axross-android-buddy",
-    "buddy-adb",
-    "buddy-cert",
-    "buddy-companion",
-    "buddy-device",
+    "axross-buddy-adb",
+    "axross-buddy-cert",
+    "axross-buddy-companion",
+    "axross-buddy-device",
+    "axross-buddy-fastboot",
+    "axross-buddy-media",
+    "axross-buddy-messages",
+    "axross-buddy-rt",
     "buddy-fake",
-    "buddy-fastboot",
-    "buddy-media",
-    "buddy-messages",
-    "buddy-rt",
 ]
 baseline_dir = "cargo_baseline"
 cache_dir = "../target/supply-chain-cache"

@@ -91,6 +91,12 @@ and in the first test on a real phone.
   `--foreground`, `--log-stderr`, `--debug` and `BUDDY_FOREGROUND=1` keep
   it in the terminal; a start from a desktop entry or the Finder is as
   before, and Windows' GUI program needed nothing.
+- **crates.io:** `cargo install --locked axross-android-buddy` builds the
+  program from crates.io (Rust 1.100 or later). Its library crates are
+  published beside it as `axross-buddy-<x>` (in Rust still `buddy_<x>`);
+  the tests' fake phones stay unpublished. A cargo install is updated
+  with cargo: the updater tells it (built from crates.io or git, or in
+  cargo's `bin` folder) and does not replace it.
 - **Review 8's fixes:**
   - **Privacy mode** now hides everything in the Messages tab: a picked
     conversation's or contact's number shows masked in **To:** (the real

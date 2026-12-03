@@ -39,7 +39,9 @@
 //!
 //! Packaged builds never update themselves: a distribution's package
 //! installs `/etc/axross-android-buddy/no-update-check` ([`DISTRO_MARKER`]),
-//! or builds without the default feature `updater`.
+//! or builds without the default feature `updater`. Nor does a `cargo
+//! install` ([`Kind::Cargo`]): it is updated with cargo (docs/RELEASING.md,
+//! "Updates of a cargo install").
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -331,6 +333,9 @@ pub enum Kind {
     Packaged,
     /// Built from source (a cargo build folder).
     Source,
+    /// Installed with `cargo install`: built from crates.io or a git
+    /// source ([`from_cargo_source`]), or in cargo's `bin` folder.
+    Cargo,
     /// No release for this system.
     Unsupported,
 }
@@ -369,6 +374,31 @@ fn built_by_cargo(exe: &Path) -> bool {
         })
 }
 
+/// Whether a crate whose folder was *manifest_dir* when it was compiled
+/// came from cargo's registry (crates.io) or a git source - what `cargo
+/// install NAME` and `cargo install --git` build from; a release build, a
+/// checkout and a distribution's build never do.
+pub fn from_cargo_source(manifest_dir: &str) -> bool {
+    [
+        "/registry/src/",
+        "\\registry\\src\\",
+        "/git/checkouts/",
+        "\\git\\checkouts\\",
+    ]
+    .iter()
+    .any(|p| manifest_dir.contains(p))
+}
+
+/// Whether *exe* lies in cargo's `bin` folder: `<…>/.cargo/bin`, or one of
+/// *bins* (`$CARGO_HOME/bin`, `$CARGO_INSTALL_ROOT/bin`) - `cargo install
+/// --path` from a checkout.
+fn in_cargo_bin(exe: &Path, bins: &[PathBuf]) -> bool {
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    dir.ends_with(Path::new(".cargo").join("bin")) || bins.iter().any(|b| dir == b)
+}
+
 impl Install {
     // gui-worker: main() before the window
     /// This program.
@@ -376,17 +406,41 @@ impl Install {
         let exe = std::env::current_exe().unwrap_or_default();
         let exe = fs::canonicalize(&exe).unwrap_or(exe);
         let packaged = cfg!(unix) && Path::new(DISTRO_MARKER).exists();
-        Install::detect(std::env::consts::OS, std::env::consts::ARCH, &exe, packaged)
+        let bins: Vec<PathBuf> = ["CARGO_HOME", "CARGO_INSTALL_ROOT"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .map(|d| {
+                let b = PathBuf::from(d).join("bin");
+                fs::canonicalize(&b).unwrap_or(b)
+            })
+            .collect();
+        let cargo = from_cargo_source(env!("CARGO_MANIFEST_DIR")) || in_cargo_bin(&exe, &bins);
+        let os = std::env::consts::OS;
+        Install::detect_as(os, std::env::consts::ARCH, &exe, packaged, cargo)
     }
 
     // gui-worker: main() before the window (current), and the tests
     /// How the program at *exe* runs (*packaged*: the distribution's
     /// marker is there).
     pub fn detect(os: &'static str, arch: &'static str, exe: &Path, packaged: bool) -> Install {
+        let cargo = in_cargo_bin(exe, &[]);
+        Install::detect_as(os, arch, exe, packaged, cargo)
+    }
+
+    /// [`Install::detect`], *cargo*: installed with `cargo install`.
+    pub fn detect_as(
+        os: &'static str,
+        arch: &'static str,
+        exe: &Path,
+        packaged: bool,
+        cargo: bool,
+    ) -> Install {
         let kind = if packaged {
             Kind::Packaged
         } else if built_by_cargo(exe) {
             Kind::Source
+        } else if cargo {
+            Kind::Cargo
         } else if !matches!(
             (os, arch),
             ("linux", "x86_64") | ("macos", _) | ("windows", "x86_64")
@@ -455,6 +509,10 @@ impl Install {
             Kind::Source => {
                 Some("a build from source: update the checkout and build it again".into())
             }
+            Kind::Cargo => Some(
+                "installed with cargo: update with \"cargo install --locked axross-android-buddy\""
+                    .into(),
+            ),
             Kind::Unsupported => Some(format!(
                 "the releases have no program for {} on {}",
                 self.os, self.arch
@@ -1521,6 +1579,82 @@ mod tests {
         assert_eq!(packaged.kind, Kind::Packaged);
         assert!(!packaged.may_check());
         assert!(packaged.why_not().unwrap().contains("package manager"));
+    }
+
+    /// A `cargo install` is updated with cargo, never by itself
+    /// (docs/RELEASING.md, "Updates of a cargo install").
+    #[test]
+    fn a_cargo_install_is_updated_with_cargo() {
+        // (cargo's bin folder, on every system)
+        for (os, arch, exe) in [
+            ("linux", "x86_64", "/home/u/.cargo/bin/axross-android-buddy"),
+            (
+                "macos",
+                "aarch64",
+                "/Users/u/.cargo/bin/axross-android-buddy",
+            ),
+            (
+                "linux",
+                "aarch64",
+                "/home/u/.cargo/bin/axross-android-buddy",
+            ),
+        ] {
+            let i = Install::detect(os, arch, Path::new(exe), false);
+            assert_eq!(i.kind, Kind::Cargo, "{exe}");
+            assert!(i.may_check(), "it may still say a release is out");
+            assert!(i.why_not().unwrap().contains("cargo install"));
+        }
+        // ($CARGO_INSTALL_ROOT/bin, $CARGO_HOME/bin)
+        let bins = [PathBuf::from("/opt/rust/bin")];
+        assert!(in_cargo_bin(
+            Path::new("/opt/rust/bin/axross-android-buddy"),
+            &bins
+        ));
+        assert!(!in_cargo_bin(
+            Path::new("/opt/buddy/axross-android-buddy"),
+            &bins
+        ));
+        assert!(!in_cargo_bin(
+            Path::new("/home/u/bin/axross-android-buddy"),
+            &[]
+        ));
+        // (built from crates.io or git: wherever the binary is)
+        let built = Install::detect_as(
+            "linux",
+            "x86_64",
+            Path::new("/opt/x/axross-android-buddy"),
+            false,
+            true,
+        );
+        assert_eq!(built.kind, Kind::Cargo);
+        assert!(from_cargo_source(
+            "/home/u/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/axross-android-buddy-0.1.1"
+        ));
+        assert!(from_cargo_source(
+            "C:\\Users\\u\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\axross-android-buddy-0.1.1"
+        ));
+        assert!(from_cargo_source(
+            "/home/u/.cargo/git/checkouts/axross-android-buddy-1a2b/3c4d"
+        ));
+        assert!(!from_cargo_source("/src/axross-android-buddy"));
+        // (this test binary: built in the workspace, not from crates.io)
+        assert!(!from_cargo_source(env!("CARGO_MANIFEST_DIR")));
+        // (a package's marker and a source build still come first)
+        assert_eq!(
+            Install::detect_as("linux", "x86_64", Path::new("/usr/bin/x"), true, true).kind,
+            Kind::Packaged
+        );
+        assert_eq!(
+            Install::detect_as(
+                "linux",
+                "x86_64",
+                Path::new("/src/buddy/target/release/axross-android-buddy"),
+                false,
+                true
+            )
+            .kind,
+            Kind::Source
+        );
     }
 
     #[test]

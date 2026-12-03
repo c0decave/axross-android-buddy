@@ -72,6 +72,9 @@ key*; anything else, don't run the file.
   Privacy & Security → Open Anyway.
 - **Windows:** unpack the zip and start `axross-android-buddy.exe`.
   SmartScreen may ask once (More info → Run anyway).
+- **Or from crates.io**, built here (Rust 1.100+):
+  `cargo install --locked axross-android-buddy` - updated the same way
+  ([more](docs/README-full.md#install)).
 
 ### 4. The phone: USB debugging
 
@@ -133,8 +136,8 @@ notes - **Update**, **Later** or **Skip this version** - and only when its
 `SHA256SUMS` carries the maintainer's signature; the program then replaces
 itself and offers **Restart now**. A program installed by a package, or in
 a folder you cannot write (`/usr/bin`), is updated by the package manager
-or by hand from the release page instead
-([details](docs/README-full.md#updates)).
+or by hand from the release page instead, one from `cargo install` with
+cargo ([details](docs/README-full.md#updates)).
 
 ## More
 

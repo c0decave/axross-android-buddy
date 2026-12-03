@@ -2,11 +2,30 @@
 name = "axross-android-buddy"
 version.workspace = true
 description = "Full control of Android phones from the desktop: files, apps, Logcat, shell, device info - and, with the axross companion, the screen, input and messages"
-license = "Apache-2.0"
-repository = "https://github.com/c0decave/axross-android-buddy"
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
-edition = "2024"
-publish = false
+keywords = ["android", "adb", "fastboot", "phone", "gui"]
+categories = ["gui", "development-tools::debugging", "hardware-support"]
+edition.workspace = true
+rust-version.workspace = true
+# (what goes to crates.io: the program's code, its licence and the three
+# platforms' third-party licence lists - `cargo install` builds on each -
+# and the release keys the updater compiles in (src/update.rs). Not the
+# tests, examples, pictures, docs, CI or packaging - docs/RELEASING.md,
+# "crates.io"; tests/release_gate.rs checks every file the code
+# include_str!s is in this list)
+include = [
+    "/src/**/*.rs",
+    "/security/release-keys.txt",
+    "/LICENSE",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/SECURITY.md",
+    "/THIRD_PARTY_LICENSES.md",
+    "/THIRD_PARTY_LICENSES-macos.md",
+    "/THIRD_PARTY_LICENSES-windows.md",
+]
 
 [workspace]
 members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake", "crates/buddy-rt"]
@@ -17,16 +36,37 @@ members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", 
 version = "0.1.1"
 edition = "2024"
 license = "Apache-2.0"
+repository = "https://github.com/c0decave/axross-android-buddy"
+# (the Rust release builds and CI use, rust-toolchain.toml: the one the
+# program is built and tested with)
+rust-version = "1.100"
+
+# The workspace's crates go to crates.io as axross-buddy-<x> (the generic
+# buddy-<x> names are left free); each keeps its Rust name buddy_<x> by its
+# [lib] name, so no code names the package. A path for the workspace, an
+# exact version for crates.io: "=" + the version above (tests/release_gate.rs
+# checks they agree; scripts/publish_crates.sh publishes them leaves first).
+[workspace.dependencies]
+axross-buddy-adb = { path = "crates/buddy-adb", version = "=0.1.1" }
+axross-buddy-cert = { path = "crates/buddy-cert", version = "=0.1.1" }
+axross-buddy-companion = { path = "crates/buddy-companion", version = "=0.1.1" }
+axross-buddy-device = { path = "crates/buddy-device", version = "=0.1.1" }
+axross-buddy-fastboot = { path = "crates/buddy-fastboot", version = "=0.1.1" }
+axross-buddy-media = { path = "crates/buddy-media", version = "=0.1.1" }
+axross-buddy-messages = { path = "crates/buddy-messages", version = "=0.1.1" }
+axross-buddy-rt = { path = "crates/buddy-rt", version = "=0.1.1" }
+# (the tests' fake phones: a dev-dependency only, never published)
+buddy-fake = { path = "crates/buddy-fake" }
 
 [dependencies]
-buddy-adb = { path = "crates/buddy-adb" }
-buddy-cert = { path = "crates/buddy-cert" }
-buddy-companion = { path = "crates/buddy-companion" }
-buddy-device = { path = "crates/buddy-device" }
-buddy-fastboot = { path = "crates/buddy-fastboot" }
-buddy-media = { path = "crates/buddy-media" }
-buddy-messages = { path = "crates/buddy-messages" }
-buddy-rt = { path = "crates/buddy-rt" }
+axross-buddy-adb.workspace = true
+axross-buddy-cert.workspace = true
+axross-buddy-companion.workspace = true
+axross-buddy-device.workspace = true
+axross-buddy-fastboot.workspace = true
+axross-buddy-media.workspace = true
+axross-buddy-messages.workspace = true
+axross-buddy-rt.workspace = true
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = "0.37.0"
@@ -67,11 +107,14 @@ net = ["dep:ureq"]
 # installs /etc/axross-android-buddy/no-update-check.
 updater = ["net"]
 # A release build: refuses to compile while the companion release the live
-# view needs is not pinned (crates/buddy-companion/src/setup.rs).
+# view needs is not pinned (crates/buddy-companion/src/setup.rs). Off for
+# `cargo install` (the pin is checked before every publish: it is a
+# compile-time check only, the program is the same); `cargo install
+# axross-android-buddy --features release` runs it too.
 release = []
 
 [dev-dependencies]
-buddy-fake = { path = "crates/buddy-fake" }
+buddy-fake.workspace = true
 # (the themes' pictures: the main screens rendered in each theme)
 # ("eframe": examples/screenshots.rs runs the real window's eframe app)
 egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot", "eframe"] }

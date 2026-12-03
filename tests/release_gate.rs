@@ -242,6 +242,183 @@ fn one_version_and_its_changelog_section() {
     );
 }
 
+/// crates.io (docs/RELEASING.md, "crates.io"): the workspace's crates are
+/// axross-buddy-<x>, buddy_<x> in Rust, each named in
+/// [workspace.dependencies] with "=" + the workspace's version; every
+/// published crate has the metadata crates.io shows and its LICENSE;
+/// buddy-fake stays unpublished; scripts/publish_crates.sh names them all.
+#[test]
+fn the_crates_are_ready_for_crates_io() {
+    let v = env!("CARGO_PKG_VERSION");
+    let root: toml::Table = file("Cargo.toml").parse().unwrap();
+    let ws = root["workspace"].as_table().unwrap();
+    let deps = ws["dependencies"].as_table().unwrap();
+    let script = file("scripts/publish_crates.sh");
+    let licence = file("LICENSE");
+    assert!(
+        root["package"].get("publish").is_none(),
+        "the program is published"
+    );
+    for c in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/crates")).unwrap() {
+        let dir = c.unwrap().path();
+        let folder = dir.file_name().unwrap().to_str().unwrap().to_owned();
+        let m: toml::Table = std::fs::read_to_string(dir.join("Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let p = m["package"].as_table().unwrap();
+        let name = p["name"].as_str().unwrap();
+        if folder == "buddy-fake" {
+            assert_eq!(name, "buddy-fake");
+            assert_eq!(
+                p["publish"].as_bool(),
+                Some(false),
+                "buddy-fake is the tests' only"
+            );
+            continue;
+        }
+        let x = folder.strip_prefix("buddy-").unwrap();
+        assert_eq!(name, format!("axross-buddy-{x}"), "{folder}");
+        assert_eq!(
+            m["lib"]["name"].as_str(),
+            Some(format!("buddy_{x}").as_str()),
+            "{folder}"
+        );
+        assert!(p.get("publish").is_none(), "{folder} is published");
+        let dep = deps[name].as_table().unwrap();
+        assert_eq!(
+            dep["path"].as_str(),
+            Some(format!("crates/{folder}").as_str())
+        );
+        assert_eq!(
+            dep["version"].as_str(),
+            Some(format!("={v}").as_str()),
+            "{name}"
+        );
+        for key in ["description", "readme", "keywords", "categories", "include"] {
+            assert!(p.contains_key(key), "{folder}: {key}");
+        }
+        for key in ["license", "repository", "rust-version"] {
+            assert!(
+                p[key]["workspace"].as_bool() == Some(true),
+                "{folder}: {key}"
+            );
+        }
+        assert!(
+            p["keywords"].as_array().unwrap().len() <= 5,
+            "{folder}: crates.io takes 5 keywords"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("LICENSE")).unwrap(),
+            licence,
+            "{folder}"
+        );
+        assert!(dir.join("README.md").is_file(), "{folder}");
+        assert!(
+            script.contains(&format!("\n    {name}\n")),
+            "publish_crates.sh: {name}"
+        );
+    }
+    assert!(
+        script.contains("\n    axross-android-buddy\n)"),
+        "the program comes last"
+    );
+    // (the Rust it needs is the Rust it is built and tested with)
+    let msrv = ws["package"]["rust-version"].as_str().unwrap();
+    assert!(
+        file("rust-toolchain.toml").contains(&format!("channel = \"{msrv}.")),
+        "rust-version {msrv} is not rust-toolchain.toml's"
+    );
+}
+
+/// A package's `include` patterns ("/LICENSE", "/src/**/*", "/src/**/*.rs",
+/// "/src/*.rs") take *rel* (a path in the package, with "/").
+fn packed(include: &[toml::Value], rel: &str) -> bool {
+    include.iter().filter_map(|p| p.as_str()).any(|p| {
+        let p = p.trim_start_matches('/');
+        if let Some((dir, tail)) = p.split_once("/**/") {
+            let ext = tail.strip_prefix('*').unwrap_or(tail);
+            rel.starts_with(&format!("{dir}/")) && rel.ends_with(ext)
+        } else if let Some((dir, ext)) = p.split_once("/*") {
+            rel.strip_prefix(&format!("{dir}/"))
+                .is_some_and(|r| !r.contains('/') && r.ends_with(ext))
+        } else {
+            rel == p
+        }
+    })
+}
+
+/// Every file the code compiles in (`include_str!`, `include_bytes!`) is
+/// in its crate's package: `cargo install` builds from the packages only.
+#[test]
+fn what_the_code_compiles_in_is_packed() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut dirs = vec![root.to_path_buf()];
+    for c in std::fs::read_dir(root.join("crates")).unwrap() {
+        dirs.push(c.unwrap().path());
+    }
+    let mut seen = 0;
+    for dir in dirs {
+        let m: toml::Table = std::fs::read_to_string(dir.join("Cargo.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        if m["package"].get("publish").and_then(|p| p.as_bool()) == Some(false) {
+            continue;
+        }
+        let include = m["package"]["include"].as_array().unwrap().clone();
+        let mut todo = vec![dir.join("src")];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    todo.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                for mac in ["include_str!(\"", "include_bytes!(\""] {
+                    for (i, _) in text.match_indices(mac) {
+                        let arg = &text[i + mac.len()..];
+                        let arg = &arg[..arg.find('"').unwrap()];
+                        // (relative to the file, as the macro takes it)
+                        let mut abs = path.parent().unwrap().to_path_buf();
+                        for part in arg.split('/') {
+                            match part {
+                                ".." => assert!(abs.pop()),
+                                "." => {}
+                                p => abs.push(p),
+                            }
+                        }
+                        let rel = abs
+                            .strip_prefix(&dir)
+                            .unwrap_or_else(|_| panic!("{path:?}: {arg} lies outside its crate"))
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        assert!(abs.is_file(), "{path:?}: {arg}");
+                        assert!(
+                            packed(&include, &rel),
+                            "{path:?}: {rel} is not in the package"
+                        );
+                        seen += 1;
+                    }
+                }
+            }
+        }
+    }
+    // (the release keys, buddy-cert's overlay script)
+    assert!(seen >= 2, "{seen}");
+    // (and the matcher itself)
+    let inc = [
+        toml::Value::from("/src/**/*.rs"),
+        toml::Value::from("/LICENSE"),
+    ];
+    assert!(packed(&inc, "src/ui/mod.rs") && packed(&inc, "LICENSE"));
+    assert!(!packed(&inc, "src/x.sh") && !packed(&inc, "security/k.txt"));
+}
+
 /// The packing scripts put LICENSE and the platform's licences in.
 #[test]
 fn the_archives_carry_the_licences() {

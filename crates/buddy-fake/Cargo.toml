@@ -4,10 +4,11 @@ version.workspace = true
 description = "A fake ADB server and fake phones for the tests: threaded, byte-exact, with hostile modes"
 edition.workspace = true
 license.workspace = true
+# (the tests' fake phones: a dev-dependency only, never published)
 publish = false
 
 [dependencies]
-buddy-media = { path = "../buddy-media" }
+axross-buddy-media.workspace = true
 crossbeam-channel = "0.5.17"
 ring = "0.17.14"
 serde_json = "1.0.154"

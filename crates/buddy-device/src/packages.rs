@@ -349,6 +349,16 @@ fn install_stream(
     .or_else(|e| settle_install(dev, before, e))
 }
 
+/// The phone's API level (`ro.build.version.sdk`); None where it does not
+/// say.
+fn sdk(dev: &Device) -> Option<u32> {
+    dev.text(&Cmd::new("getprop").lit("ro.build.version.sdk"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// An install through a file in /data/local/tmp (a phone without `cmd`):
 /// sent, `pm install <file>`, removed.
 fn install_staged(
@@ -384,7 +394,10 @@ fn install_staged(
         if opts.downgrade {
             c = c.lit("-d");
         }
-        if opts.grant {
+        // (`pm install -g` came with Android 6, API 23: Android 5's `pm`
+        // refuses the whole install with "Unknown option" - and has no
+        // runtime permissions to grant: 012-confirmation N-I7)
+        if opts.grant && sdk(dev).is_some_and(|v| v >= 23) {
             c = c.lit("-g");
         }
         let c = c.path(&path)?;

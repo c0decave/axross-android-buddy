@@ -104,11 +104,18 @@ pub fn sha256_many(
         .collect())
 }
 
-/// Whether two paths are on one file system (`stat -c %d`); None when
+/// Whether two paths are on one file system (`stat -L -c %d`); None when
 /// the phone does not say.
 pub fn same_fs(dev: &Device, a: &[u8], b: &[u8], cancel: &Cancel) -> Result<Option<bool>> {
     let out = files::sections(dev, &[a.to_vec(), b.to_vec()], cancel, |p| {
-        Cmd::new("stat").lit("-c").lit("%d").lit("--").path(p)
+        // (-L: a folder that is a link - /sdcard - is on the file system it
+        // leads to: 012-confirmation N-I3)
+        Cmd::new("stat")
+            .lit("-L")
+            .lit("-c")
+            .lit("%d")
+            .lit("--")
+            .path(p)
     })?;
     let num = |o: &[u8]| -> Option<u64> { String::from_utf8_lossy(o).trim().parse().ok() };
     Ok(match (num(&out[0]), num(&out[1])) {

@@ -189,6 +189,49 @@ fn a_local_write_error_fails_one_file_not_the_job() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Confirmation N-I7: `pm install -g` came with Android 6 - an Android 5
+/// phone gets the staged install without it (its `pm` refuses an unknown
+/// option); Android 6 and later keep it.
+#[test]
+fn a_staged_install_passes_grant_only_from_android_6() {
+    let f = FakeServer::start();
+    let dir = tmpdir("ni7");
+    let apk = dir.join("app.apk");
+    std::fs::write(&apk, b"PK\x03\x04 an apk").unwrap();
+    for (sdk, with_g) in [("21", false), ("23", true)] {
+        let mut ph = Phone {
+            features: "shell_v2".into(),
+            ..Phone::default()
+        };
+        ph.props.insert("ro.build.version.sdk".into(), sdk.into());
+        let serial = format!("NI7-{sdk}");
+        let id = f.add_phone(&serial, ph);
+        let dev = device(&f, &serial, id);
+        buddy_device::packages::install(
+            &dev,
+            &apk,
+            buddy_device::packages::InstallOptions {
+                replace: true,
+                downgrade: false,
+                grant: true,
+            },
+            &Cancel::new(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        let pm: Vec<&String> = p
+            .commands
+            .iter()
+            .filter(|c| c.starts_with("pm install"))
+            .collect();
+        assert_eq!(pm.len(), 1, "{:?}", p.commands);
+        assert_eq!(pm[0].contains(" -g "), with_g, "sdk {sdk}: {pm:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// F6: Android 6 and older have no `cmd`: an APK from this computer goes
 /// through /data/local/tmp and `pm install` there - never "cmd: not found"
 /// - and nothing is left behind.

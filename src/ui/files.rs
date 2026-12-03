@@ -132,7 +132,6 @@ pub struct FilesPane {
     hist_local: History<PathBuf>,
     hist_remote: History<Vec<u8>>,
     pub transfers: Vec<TransferRow>,
-    next_id: u64,
     pub conflict: Conflict,
     new_folder: Option<(Side, String)>,
     rename: Option<(Side, Target, String)>,
@@ -170,6 +169,8 @@ pub struct FilesPane {
     pub drop_choice: Option<Vec<PathBuf>>,
     /// This computer's drives (Windows), for the breadcrumb (012-ui L4).
     pub drives: Vec<PathBuf>,
+    /// When the drives were last asked for.
+    drives_at: Option<Instant>,
     /// A local listing asked for while one of that folder runs.
     local_again: bool,
     /// What a listing again needs (kept from the last frame).
@@ -270,6 +271,14 @@ fn name_problem(n: &str, side: Side) -> Option<String> {
     None
 }
 
+/// A job row's id: one counter for the whole window, so the rows of a
+/// phone's old and new session (carried over after a replug) and of two
+/// phones with one serial never share one (012-confirmation N-I1).
+fn row_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl FilesPane {
     pub fn new(home: &Path) -> FilesPane {
         FilesPane {
@@ -282,7 +291,6 @@ impl FilesPane {
             hist_local: History::default(),
             hist_remote: History::default(),
             transfers: Vec::new(),
-            next_id: 1,
             conflict: Conflict::Skip,
             new_folder: None,
             rename: None,
@@ -308,6 +316,7 @@ impl FilesPane {
             remote_fresh: true,
             drop_choice: None,
             drives: Vec::new(),
+            drives_at: None,
             local_again: false,
             again_with: None,
             // (winit 0.30 has no drag and drop on Wayland; eframe uses
@@ -333,9 +342,6 @@ impl FilesPane {
             self.started = true;
             self.list_local(jobs, key, self.local_path.clone());
             self.list_remote(jobs, key, dev, self.remote_path.clone());
-            if cfg!(windows) {
-                ops::drives(jobs, key.clone());
-            }
         }
     }
 
@@ -351,6 +357,17 @@ impl FilesPane {
         if path == self.local_path && self.local.loading_since.is_some() {
             self.local_again = true;
             return;
+        }
+        // (Windows: the drives read again with a listing, at most every
+        // 10 s - a USB stick plugged in later is offered: 012-confirmation
+        // N-I4)
+        if cfg!(windows)
+            && self
+                .drives_at
+                .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(10))
+        {
+            self.drives_at = Some(Instant::now());
+            ops::drives(jobs, key.clone());
         }
         self.local_fresh |= path != self.local_path;
         self.local_edit = path.display().to_string();
@@ -567,7 +584,6 @@ impl FilesPane {
     /// The job rows of a session that was followed (its phone came back
     /// under another transport): kept, their numbers too.
     pub fn carry_rows(&mut self, old: FilesPane) {
-        self.next_id = self.next_id.max(old.next_id);
         let mut rows = old.transfers;
         rows.append(&mut self.transfers);
         self.transfers = rows;
@@ -616,8 +632,7 @@ impl FilesPane {
                 }
             });
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = row_id();
         let cancel = Cancel::new();
         self.transfers.push(TransferRow {
             id,
@@ -2348,8 +2363,7 @@ impl FilesPane {
         if let Some(p) = self.props.take() {
             p.cancel.cancel();
         }
-        let id = self.next_id;
-        self.next_id += 1;
+        let id = row_id();
         let cancel = Cancel::new();
         let (props, place) = match side {
             Side::Pc => {

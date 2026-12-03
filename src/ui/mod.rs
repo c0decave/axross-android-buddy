@@ -1152,8 +1152,21 @@ impl App {
     pub fn flush_settings(&mut self) {
         if self.settings != self.saved {
             self.saved = self.settings.clone();
-            // gui-ok: called once from on_exit, after the last frame
-            let _ = crate::settings::save_to(&self.settings_file, &self.settings);
+            // (on a worker: a home folder on a hung network mount never
+            // holds the close for more than half a second -
+            // 012-confirmation N-I2)
+            let (file, settings) = (self.settings_file.clone(), self.settings.clone());
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let spawned = std::thread::Builder::new()
+                .name("settings-save".into())
+                .spawn(move || {
+                    let _ = crate::settings::save_to(&file, &settings);
+                    let _ = tx.send(());
+                });
+            if spawned.is_ok() {
+                let half = std::time::Duration::from_millis(500);
+                let _ = rx.recv_timeout(half); // gui-ok: once, from on_exit after the last frame
+            }
         }
     }
 

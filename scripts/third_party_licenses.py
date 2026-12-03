@@ -215,7 +215,8 @@ def main():
         print(f"{a.check}: up to date")
         return
     if a.output:
-        Pathopen(a.output, "w", encoding="utf-8", newline="\n").write(text)
+        with open(a.output, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
     else:
         sys.stdout.buffer.write(text.encode("utf-8"))
 

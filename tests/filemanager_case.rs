@@ -54,6 +54,19 @@ fn phone_files(f: &FakeServer, id: u64, under: &[u8]) -> Vec<(String, Vec<u8>)> 
         .collect()
 }
 
+/// Whether this computer's folder `dir` takes names in another case as
+/// one name (Windows' NTFS, macOS's APFS as installed): there `README` and
+/// `readme` can't both be made in one folder - a test makes its pairs
+/// across two folders instead (CI on Windows, 0.1.2).
+fn case_blind_here(dir: &std::path::Path) -> bool {
+    let p = dir.join("case-probe");
+    std::fs::write(&p, b"x").unwrap();
+    let blind = dir.join("CASE-PROBE").exists();
+    std::fs::remove_file(&p).unwrap();
+    // (BUDDY_TEST_CASE_BLIND=1: the Windows and macOS way, on Linux)
+    blind || std::env::var_os("BUDDY_TEST_CASE_BLIND").is_some()
+}
+
 #[test]
 fn which_phone_folders_ignore_case() {
     assert!(phone_case_blind(b"/sdcard/Download"));
@@ -93,17 +106,22 @@ fn which_phone_folders_ignore_case() {
 
 /// A Linux folder with README and readme, pushed to the phone's storage
 /// with "skip": both arrive (one as "readme (2)"); into /data/local/tmp
-/// (case-sensitive) both keep their names.
+/// (case-sensitive) both keep their names. (Where this computer can't hold
+/// both in one folder - Windows, macOS - the folder has README only, and
+/// the pair across two sources is the case tested.)
 #[test]
 fn case_pairs_pushed_to_the_storage_both_arrive() {
     let f = FakeServer::start();
     let id = f.add_phone("CASE1", Phone::default());
     let dev = device(&f, "CASE1", id);
     let dir = tmpdir("push");
+    let pair_here = !case_blind_here(&dir);
     let src = dir.join("kernel");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("README"), b"upper").unwrap();
-    std::fs::write(src.join("readme"), b"lower").unwrap();
+    if pair_here {
+        std::fs::write(src.join("readme"), b"lower").unwrap();
+    }
     // two of the job's sources that meet in one folder
     std::fs::create_dir_all(dir.join("a")).unwrap();
     std::fs::create_dir_all(dir.join("b")).unwrap();
@@ -120,11 +138,15 @@ fn case_pairs_pushed_to_the_storage_both_arrive() {
         conflict: Conflict::Skip,
     };
     let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {}).unwrap();
-    assert_eq!(r.files, 4, "{r:?}");
-    assert!(r.renamed >= 2, "{r:?}");
+    let in_folder = 1 + pair_here as u64;
+    assert_eq!(r.files, in_folder + 2, "{r:?}");
+    assert!(r.renamed >= in_folder, "{r:?}");
     let got = phone_files(&f, id, b"/sdcard/Download/");
     let bodies: Vec<&[u8]> = got.iter().map(|(_, d)| d.as_slice()).collect();
     for want in [&b"upper"[..], b"lower", b"from a", b"from b"] {
+        if want == b"lower" && !pair_here {
+            continue;
+        }
         assert!(bodies.contains(&want), "{want:?} lost: {got:?}");
     }
     // no two names on the phone that are one name there
@@ -141,13 +163,15 @@ fn case_pairs_pushed_to_the_storage_both_arrive() {
         conflict: Conflict::Skip,
     };
     let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {}).unwrap();
-    assert_eq!((r.files, r.renamed), (2, 0), "{r:?}");
+    assert_eq!((r.files, r.renamed), (in_folder, 0), "{r:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A move of case pairs to the storage above the hash limit: the files
 /// whose names collided are hashed anyway, and every source's content is
-/// somewhere when the job ends.
+/// somewhere when the job ends. (A folder with Makefile and makefile where
+/// this computer can hold both; else the pair comes from two folders, as
+/// two of the job's sources.)
 #[test]
 fn a_big_move_of_case_pairs_hashes_them_and_loses_nothing() {
     let f = FakeServer::start();
@@ -155,13 +179,34 @@ fn a_big_move_of_case_pairs_hashes_them_and_loses_nothing() {
     let dev = device(&f, "CASE2", id);
     let me = identity::read(&dev).unwrap();
     let dir = tmpdir("move");
+    let pair_here = !case_blind_here(&dir);
     let src = dir.join("tree");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("Makefile"), vec![b'M'; 3000]).unwrap();
-    std::fs::write(src.join("makefile"), vec![b'm'; 3000]).unwrap();
-    std::fs::write(src.join("other"), vec![b'o'; 3000]).unwrap();
+    let (srcs, landed): (Vec<PathBuf>, &[u8]) = if pair_here {
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("Makefile"), vec![b'M'; 3000]).unwrap();
+        std::fs::write(src.join("makefile"), vec![b'm'; 3000]).unwrap();
+        std::fs::write(src.join("other"), vec![b'o'; 3000]).unwrap();
+        (vec![src.clone()], b"/sdcard/Download/tree/")
+    } else {
+        for (d, n, b) in [
+            ("a", "Makefile", b'M'),
+            ("b", "makefile", b'm'),
+            ("a", "other", b'o'),
+        ] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+            std::fs::write(dir.join(d).join(n), vec![b; 3000]).unwrap();
+        }
+        (
+            vec![
+                dir.join("a/Makefile"),
+                dir.join("b/makefile"),
+                dir.join("a/other"),
+            ],
+            b"/sdcard/Download/",
+        )
+    };
     let job = FileJob {
-        srcs: Srcs::Pc(vec![src.clone()]),
+        srcs: Srcs::Pc(srcs),
         dest: Dest::Phone(b"/sdcard/Download".to_vec()),
         moving: true,
         conflict: Conflict::Skip,
@@ -173,7 +218,7 @@ fn a_big_move_of_case_pairs_hashes_them_and_loses_nothing() {
     assert_eq!(r.failed(), 0, "{r:?}");
     assert_eq!(r.hashed, 1, "only the renumbered one: {r:?}");
     assert_eq!(r.deleted, 3, "{r:?}");
-    let got = phone_files(&f, id, b"/sdcard/Download/tree/");
+    let got = phone_files(&f, id, landed);
     for b in *b"Mmo" {
         assert!(
             got.iter().any(|(_, d)| d == &vec![b; 3000]),
@@ -267,10 +312,59 @@ fn names_one_name_under_full_folding_or_normalisation() {
     assert_eq!(phone_fold(b"/data/local/tmp"), Fold::Exact);
 }
 
-/// N1 end to end: such pairs pushed to the storage both arrive (one with a
+/// N1 end to end, on every computer: such pairs as two of a job's sources
+/// (from two folders - one folder can't hold both on macOS) moved to the
+/// storage above the hash limit: both arrive, one with a number, and are
+/// hashed - every content is somewhere at the end.
+#[test]
+fn unicode_pairs_from_two_folders_moved_to_the_storage_both_arrive() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CASEV", Phone::default());
+    let dev = device(&f, "CASEV", id);
+    let me = identity::read(&dev).unwrap();
+    let dir = tmpdir("unicode2");
+    let files: [(&str, &str, u8); 6] = [
+        ("a", "Straße.txt", b'1'),
+        ("b", "STRASSE.txt", b'2'),
+        ("a", "café.txt", b'3'),
+        ("b", "cafe\u{301}.txt", b'4'),
+        ("a", "ﬁle.txt", b'5'),
+        ("b", "FILE.txt", b'6'),
+    ];
+    let mut srcs = Vec::new();
+    for (d, n, b) in files {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+        std::fs::write(dir.join(d).join(n), vec![b; 3000]).unwrap();
+        srcs.push(dir.join(d).join(n));
+    }
+    let job = FileJob {
+        srcs: Srcs::Pc(srcs),
+        dest: Dest::Phone(b"/sdcard/Download".to_vec()),
+        moving: true,
+        conflict: Conflict::Skip,
+    };
+    let r = buddy_device::fileops::with_hash_limit(1024, || {
+        fileops::run(Some(&dev), &job, Some(&me), &Cancel::new(), &mut |_| {})
+    })
+    .unwrap();
+    assert_eq!((r.files, r.failed(), r.renamed), (6, 0, 3), "{r:?}");
+    assert_eq!((r.hashed, r.deleted), (3, 6), "{r:?}");
+    let got = phone_files(&f, id, b"/sdcard/Download/");
+    for (_, _, b) in files {
+        assert!(
+            got.iter().any(|(_, d)| d == &vec![b; 3000]),
+            "{} lost: {got:?}",
+            b as char
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// N1 end to end where one folder holds every such pair (Linux's file
+/// systems compare bytes): pushed to the storage, both arrive (one with a
 /// number); a big move hashes them, and a name that is not UTF-8 too (the
 /// fold can't be sure of it) - every content is somewhere at the end.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn unicode_pairs_pushed_to_the_storage_both_arrive_and_a_move_hashes_them() {
     use std::os::unix::ffi::OsStrExt;

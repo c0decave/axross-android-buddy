@@ -515,7 +515,11 @@ impl Outbox {
             // (a done send from its end: 012-correctness Info 5; an open
             // one - "?", it may have gone - never: it stays until the user
             // forgets it, review L15)
-            let since = if e.done_ms > 0 { e.done_ms } else { e.created_ms };
+            let since = if e.done_ms > 0 {
+                e.done_ms
+            } else {
+                e.created_ms
+            };
             let age = now.saturating_sub(since);
             if e.phase == Phase::Done && age > KEEP_DONE.as_millis() as u64 {
                 // (under its lease: never while another process checks it)

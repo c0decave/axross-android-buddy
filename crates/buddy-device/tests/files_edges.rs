@@ -109,8 +109,7 @@ fn a_long_name_is_copied_every_way() {
     let dev = device(&f, "COR8", id);
     let dir = tmpdir("long");
     let opts = files::Opts::manager(Conflict::Skip);
-    let (rep, _) =
-        files::pull_with(&dev, &path, &dir, &opts, &Cancel::new(), &mut |_| {}).unwrap();
+    let (rep, _) = files::pull_with(&dev, &path, &dir, &opts, &Cancel::new(), &mut |_| {}).unwrap();
     assert_eq!(rep.failed(), 0, "{:?}", rep.errors);
     let local = dir.join(String::from_utf8(name.clone()).unwrap());
     assert_eq!(std::fs::read(&local).unwrap(), b"long name");
@@ -216,9 +215,15 @@ fn an_install_works_without_cmd() {
     let p = f.phone(id);
     let p = p.lock().unwrap();
     assert_eq!(p.installed, vec![b"PK\x03\x04 an apk of its own".to_vec()]);
-    assert!(!p.commands.iter().any(|c| c.starts_with("cmd ")), "{:?}", p.commands);
     assert!(
-        !p.files.keys().any(|k| k.windows(15).any(|w| w == b".buddy-install-")),
+        !p.commands.iter().any(|c| c.starts_with("cmd ")),
+        "{:?}",
+        p.commands
+    );
+    assert!(
+        !p.files
+            .keys()
+            .any(|k| k.windows(15).any(|w| w == b".buddy-install-")),
         "left behind"
     );
     let _ = std::fs::remove_dir_all(&dir);

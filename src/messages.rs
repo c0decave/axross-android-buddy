@@ -488,21 +488,25 @@ impl Worker {
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        let r = self
-            .session
-            .as_ref()
-            .ok_or("not connected")?
-            .call(method, params, Duration::from_secs(30));
+        let r = self.session.as_ref().ok_or("not connected")?.call(
+            method,
+            params,
+            Duration::from_secs(30),
+        );
         match r {
             Ok(v) => Ok(v),
             // a permission the companion lacks: which, and how to grant it
             // (the user's U2: "the companion answered permission_denied")
-            Err(buddy_companion::Error::Remote { code, data, .. }) if code == "permission_denied" => {
+            Err(buddy_companion::Error::Remote { code, data, .. })
+                if code == "permission_denied" =>
+            {
                 let permission = data
                     .get("permission")
                     .and_then(Value::as_str)
                     .map(|p| p.trim_start_matches("android.permission."))
-                    .filter(|p| p.len() <= 64 && p.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+                    .filter(|p| {
+                        p.len() <= 64 && p.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                    })
                     .unwrap_or("")
                     .to_owned();
                 if let Some(package) = self.package.clone()

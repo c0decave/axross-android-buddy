@@ -1041,10 +1041,14 @@ impl Supervisor {
             if pinged.elapsed() >= Duration::from_secs(5) {
                 pinged = Instant::now();
                 let alive = self.control.as_ref().is_some_and(|c| {
-                    c.is_open() && c.call("ping", serde_json::json!({}), Duration::from_secs(3)).is_ok()
+                    c.is_open()
+                        && c.call("ping", serde_json::json!({}), Duration::from_secs(3))
+                            .is_ok()
                 });
                 if !alive {
-                    log::info!("live view: the companion went away while declined: connecting again");
+                    log::info!(
+                        "live view: the companion went away while declined: connecting again"
+                    );
                     return true;
                 }
             }
@@ -1322,7 +1326,9 @@ impl Supervisor {
                 "the connection to the companion ended - stop and start the live view".to_owned()
             }
             (_, Some(why)) => why.clone(),
-            (None, None) => "it is not connected yet - wait a moment, or start the live view".into(),
+            (None, None) => {
+                "it is not connected yet - wait a moment, or start the live view".into()
+            }
             (Some(_), None) => "it does not answer".into(),
         };
         format!("{what} needs the companion: {why}")
@@ -1379,10 +1385,7 @@ impl Supervisor {
             if c.is_typing() {
                 self.hold_run();
             }
-            self.emit(LinkEvent::Done(
-                what.into(),
-                Err(OWN_SCREEN.into()),
-            ));
+            self.emit(LinkEvent::Done(what.into(), Err(OWN_SCREEN.into())));
             return;
         }
         if let Some(what) = c.input_name() {

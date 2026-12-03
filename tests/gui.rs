@@ -2509,9 +2509,9 @@ fn camera(n: usize) -> Vec<axross_android_buddy::ops::LocalEntry> {
         })
         .collect();
     v.sort_by(|a, b| {
-        b.is_dir.cmp(&a.is_dir).then_with(|| {
-            axross_android_buddy::ops::name_cmp(a.name.as_bytes(), b.name.as_bytes())
-        })
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| axross_android_buddy::ops::name_cmp(a.name.as_bytes(), b.name.as_bytes()))
     });
     v
 }
@@ -2552,7 +2552,9 @@ fn a_big_folder_sorts_and_filters_within_a_frame() {
         let kinds: Vec<String> = v
             .iter()
             .filter(|&&i| !l.items[i].is_dir)
-            .map(|&i| axross_android_buddy::ui::filelist::kind_of(l.items[i].name.as_bytes(), false))
+            .map(|&i| {
+                axross_android_buddy::ui::filelist::kind_of(l.items[i].name.as_bytes(), false)
+            })
             .collect();
         assert!(kinds.windows(2).all(|w| w[0] <= w[1]));
         assert!(l.items[v[0]].is_dir);
@@ -2584,7 +2586,11 @@ fn a_big_phone_folder_sorts_and_filters_within_a_frame() {
     }
     f.add_phone("MANY", p);
     let ctx = egui::Context::default();
-    let mut app = App::new(&ctx, Adb::new(Server::new(f.addr).unwrap()), std::env::temp_dir());
+    let mut app = App::new(
+        &ctx,
+        Adb::new(Server::new(f.addr).unwrap()),
+        std::env::temp_dir(),
+    );
     let frame = |app: &mut App| {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -2602,7 +2608,12 @@ fn a_big_phone_folder_sorts_and_filters_within_a_frame() {
         thread_cpu() - c
     };
     let t = Instant::now();
-    while !app.sessions.values().next().is_some_and(|s| s.device.is_some()) {
+    while !app
+        .sessions
+        .values()
+        .next()
+        .is_some_and(|s| s.device.is_some())
+    {
         assert!(t.elapsed() < Duration::from_secs(20));
         frame(&mut app);
         std::thread::sleep(Duration::from_millis(10));
@@ -2613,7 +2624,8 @@ fn a_big_phone_folder_sorts_and_filters_within_a_frame() {
         let s = app.sessions.get_mut(&key).unwrap();
         s.tab = Tab::Files;
         let dev = s.device.clone().unwrap();
-        s.files.open_phone_folder(&jobs, &key, &dev, b"/sdcard/many");
+        s.files
+            .open_phone_folder(&jobs, &key, &dev, b"/sdcard/many");
     }
     let t = Instant::now();
     while app.sessions[&key].files.remote.items.len() != n {

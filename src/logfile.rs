@@ -458,7 +458,8 @@ mod tests {
         assert!(!s.contains("3456789") && !s.contains("ada"), "{s}");
         assert!(s.contains("<path"), "{s}");
         // (a name with spaces: nothing of it after the path's first word)
-        let s = scrub("not sent: /sdcard/Download/Bank Statements/2026 tax secret.apk is not an APK");
+        let s =
+            scrub("not sent: /sdcard/Download/Bank Statements/2026 tax secret.apk is not an APK");
         assert!(!s.contains("Statements") && !s.contains("secret"), "{s}");
         assert!(s.starts_with("not sent: <path"), "{s}");
         let s = scrub("adb server version 41, transport 7, 12 frames in 10 s, at 127.0.0.1:5037");

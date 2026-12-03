@@ -426,12 +426,10 @@ pub fn rename(dev: &Device, from: &[u8], to: &[u8]) -> Result<()> {
     let ctl = Ctl::timeout(SHORT);
     if stat(dev, to, &ctl)?.is_some() {
         let same_folder = normalize(&parent(from)) == normalize(&parent(to));
-        let itself = same_folder
-            && case_only(base_name(from), base_name(to))
-            && {
-                let r = resolve(dev, &[from.to_vec(), to.to_vec()], &Cancel::new())?;
-                r[0].id.is_some() && r[0].same(&r[1])
-            };
+        let itself = same_folder && case_only(base_name(from), base_name(to)) && {
+            let r = resolve(dev, &[from.to_vec(), to.to_vec()], &Cancel::new())?;
+            r[0].id.is_some() && r[0].same(&r[1])
+        };
         if !itself {
             return Err(AdbError::Refused("the new name exists already".into()));
         }
@@ -480,10 +478,7 @@ pub(crate) fn local_err(p: &Path, e: std::io::Error) -> AdbError {
 /// its own (a part named after a file of 231-255 bytes was longer than a
 /// name may be: 012-correctness F4).
 pub(crate) fn part_path(dst: &Path) -> PathBuf {
-    dst.with_file_name(format!(
-        ".buddy-part-{}",
-        &buddy_adb::shell::marker()[..16]
-    ))
+    dst.with_file_name(format!(".buddy-part-{}", &buddy_adb::shell::marker()[..16]))
 }
 
 /// `.buddy-part-<hex>` beside the target on the phone, the same for the
@@ -503,10 +498,7 @@ pub(crate) fn remote_part(dst: &[u8], size: u64, mtime: i64) -> Vec<u8> {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    join(
-        &parent(dst),
-        format!(".buddy-part-{h:016x}").as_bytes(),
-    )
+    join(&parent(dst), format!(".buddy-part-{h:016x}").as_bytes())
 }
 
 /// The phone's name for a local path (its last component as bytes).

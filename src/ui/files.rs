@@ -203,7 +203,13 @@ pub struct SyncDialog {
 
 /// A button whose face is a glyph, with a name for screen readers (the
 /// glyph alone was its accessible name: 012-ui L1).
-pub(crate) fn icon_button(ui: &mut Ui, enabled: bool, glyph: &str, name: &str, hint: &str) -> egui::Response {
+pub(crate) fn icon_button(
+    ui: &mut Ui,
+    enabled: bool,
+    glyph: &str,
+    name: &str,
+    hint: &str,
+) -> egui::Response {
     let r = ui.add_enabled(enabled, egui::Button::new(glyph));
     let name = name.to_owned();
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
@@ -363,7 +369,12 @@ impl FilesPane {
         {
             self.local.loading_since = None;
             self.local_again = false;
-            let dir = self.local_path.as_os_str().to_string_lossy().into_owned().into_bytes();
+            let dir = self
+                .local_path
+                .as_os_str()
+                .to_string_lossy()
+                .into_owned()
+                .into_bytes();
             self.local.failed(
                 dir,
                 "this folder does not answer (a network share that is gone?) - choose another, or Refresh".into(),
@@ -743,10 +754,7 @@ impl FilesPane {
                 let phone = format!("the phone: {}", shown_path(&self.remote_path, 60));
                 let pc = format!(
                     "this computer: {}",
-                    shown_path(
-                        self.local_path.as_os_str().to_string_lossy().as_bytes(),
-                        60
-                    )
+                    shown_path(self.local_path.as_os_str().to_string_lossy().as_bytes(), 60)
                 );
                 if ui.button(phone).clicked() {
                     go = Some(Some(Side::Phone));
@@ -1798,8 +1806,7 @@ impl FilesPane {
                                 acc.push(c);
                                 let label = match c {
                                     std::path::Component::Prefix(p) => {
-                                        prefix =
-                                            Some(p.as_os_str().to_string_lossy().into_owned());
+                                        prefix = Some(p.as_os_str().to_string_lossy().into_owned());
                                         continue;
                                     }
                                     std::path::Component::RootDir => match prefix.take() {
@@ -2767,8 +2774,20 @@ fn menu_ui(
             pick(ui, "Delete…", "Del", Act::Delete, true);
             pick(ui, "New folder", "F7", Act::NewFolder, true);
             ui.separator();
-            pick(ui, "Properties", "Alt+Enter", Act::Properties(i.clone()), true);
-            pick(ui, "Copy path", "Ctrl+Shift+C", Act::CopyPath(i.clone()), true);
+            pick(
+                ui,
+                "Properties",
+                "Alt+Enter",
+                Act::Properties(i.clone()),
+                true,
+            );
+            pick(
+                ui,
+                "Copy path",
+                "Ctrl+Shift+C",
+                Act::CopyPath(i.clone()),
+                true,
+            );
             if f.apk || f.dir {
                 ui.separator();
                 let label = if f.apk {

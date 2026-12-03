@@ -138,14 +138,12 @@ fn ready(h: &mut Harness<'_, State>) {
     until(h, "the phone's Download listed", |h| has(h, "app.apk"));
 }
 
-
 fn phone_has(f: &FakeServer, id: u64, path: &[u8]) -> Option<Vec<u8>> {
     match f.phone(id).lock().unwrap().files.get(path) {
         Some(Node::File { data, .. }) => Some(data.clone()),
         _ => None,
     }
 }
-
 
 fn session<'a>(h: &'a Harness<'_, State>) -> &'a axross_android_buddy::ui::Session {
     let a = app(h);
@@ -248,7 +246,9 @@ fn a_selection_never_names_a_file_of_another_folder() {
     assert!(
         got.is_empty() || got == vec![b"/sdcard/Download/inbox/note.txt".to_vec()],
         "cut {:?} - not the selected file",
-        got.iter().map(|p| String::from_utf8_lossy(p).into_owned()).collect::<Vec<_>>()
+        got.iter()
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect::<Vec<_>>()
     );
 }
 
@@ -374,13 +374,25 @@ fn a_menu_acts_on_its_entry_after_the_rows_moved() {
         s.files.refresh_both(&jobs, &key, dev.as_ref());
     }
     until(&mut h, "listed again", |h| {
-        session(h).files.remote.items.iter().any(|e| e.name == b"aaa")
+        session(h)
+            .files
+            .remote
+            .items
+            .iter()
+            .any(|e| e.name == b"aaa")
     });
-    h.get_by_label(&axross_android_buddy::ui::files::shortcut("Properties Alt+Enter")).click();
+    h.get_by_label(&axross_android_buddy::ui::files::shortcut(
+        "Properties Alt+Enter",
+    ))
+    .click();
     steps(&mut h, 3);
     let props = session(&h).files.props.as_ref().map(|p| p.name.clone());
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(props.as_deref(), Some("inbox"), "the menu acted on another row");
+    assert_eq!(
+        props.as_deref(),
+        Some("inbox"),
+        "the menu acted on another row"
+    );
 }
 
 /// UI L1 (the review's u3): Tab switches the panes - and the file keys
@@ -393,13 +405,22 @@ fn tab_switches_the_panes_and_the_keys_stay_alive() {
     let mut h = harness(f.addr, dir.clone());
     ready(&mut h);
     click_row(&mut h, "pc.txt", false);
-    assert_eq!(session(&h).files.focus, axross_android_buddy::ui::files::Side::Pc);
+    assert_eq!(
+        session(&h).files.focus,
+        axross_android_buddy::ui::files::Side::Pc
+    );
     h.key_press(egui::Key::Tab);
     steps(&mut h, 2);
-    assert_eq!(session(&h).files.focus, axross_android_buddy::ui::files::Side::Phone);
+    assert_eq!(
+        session(&h).files.focus,
+        axross_android_buddy::ui::files::Side::Phone
+    );
     h.key_press(egui::Key::Tab);
     steps(&mut h, 2);
-    assert_eq!(session(&h).files.focus, axross_android_buddy::ui::files::Side::Pc);
+    assert_eq!(
+        session(&h).files.focus,
+        axross_android_buddy::ui::files::Side::Pc
+    );
     assert!(h.ctx.memory(|m| m.focused()).is_none(), "egui kept a focus");
     h.key_press(egui::Key::F5);
     until(&mut h, "F5 copied after Tab", |_| {

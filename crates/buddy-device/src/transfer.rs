@@ -889,7 +889,16 @@ pub fn pull_many(
         ..Default::default()
     };
     on_progress(&p);
-    run_lanes(dev, items, opts, cancel, &mut p, on_progress, copied, report)
+    run_lanes(
+        dev,
+        items,
+        opts,
+        cancel,
+        &mut p,
+        on_progress,
+        copied,
+        report,
+    )
 }
 
 /// `name`, or `name (2)`, `name (3)`, ... - the first that is not in
@@ -952,7 +961,8 @@ pub const CASE_BLIND: bool = cfg!(any(windows, target_os = "macos"));
 /// as case-blind: a name given a number there costs less than a file lost.
 pub fn phone_case_blind(dir: &[u8]) -> bool {
     let n = crate::files::normalize(dir);
-    let under = |root: &[u8]| n == root || (n.starts_with(root) && n.get(root.len()) == Some(&b'/'));
+    let under =
+        |root: &[u8]| n == root || (n.starts_with(root) && n.get(root.len()) == Some(&b'/'));
     !(under(b"/data") && !under(b"/data/media"))
 }
 
@@ -1181,7 +1191,16 @@ pub fn push_many(
         ..Default::default()
     };
     on_progress(&p);
-    run_lanes(dev, items, opts, cancel, &mut p, on_progress, copied, report)
+    run_lanes(
+        dev,
+        items,
+        opts,
+        cancel,
+        &mut p,
+        on_progress,
+        copied,
+        report,
+    )
 }
 
 /// Seconds since the epoch of a time (0 before it).

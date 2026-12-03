@@ -121,6 +121,7 @@ pub fn run(
 /// What a job had done when it stopped (a cancel, the cable, an error):
 /// "3 copied, 0 removed - every source kept" (012-robustness L1); None
 /// when it had done nothing.
+// gui-worker: ops::file_job's worker (text only)
 pub fn partial_note(job: &FileJob, r: &Report) -> Option<String> {
     if r.files == 0 && r.deleted == 0 && r.skipped == 0 {
         return None;
@@ -137,7 +138,10 @@ pub fn partial_note(job: &FileJob, r: &Report) -> Option<String> {
         parts.push(if r.deleted == 0 {
             "no source removed (the copies made stay beside them)".into()
         } else {
-            format!("{} source(s) removed after their copies were verified", r.deleted)
+            format!(
+                "{} source(s) removed after their copies were verified",
+                r.deleted
+            )
         });
     }
     Some(format!("by then: {}", parts.join(", ")))
@@ -183,7 +187,15 @@ pub fn run_into(
         (Srcs::Phone(srcs), Dest::Phone(dest)) => {
             let dev = phone()?;
             if job.moving {
-                fileops::move_within_into(dev, srcs, dest, job.conflict, cancel, on_progress, report)
+                fileops::move_within_into(
+                    dev,
+                    srcs,
+                    dest,
+                    job.conflict,
+                    cancel,
+                    on_progress,
+                    report,
+                )
             } else {
                 fileops::copy_within_into(
                     dev,
@@ -200,9 +212,16 @@ pub fn run_into(
         (Srcs::Pc(srcs), Dest::Phone(dest)) => {
             push_job(phone()?, srcs, dest, job, cancel, on_progress, report)
         }
-        (Srcs::Phone(srcs), Dest::Pc(dest)) => {
-            pull_job(phone()?, srcs, dest, job, identity, cancel, on_progress, report)
-        }
+        (Srcs::Phone(srcs), Dest::Pc(dest)) => pull_job(
+            phone()?,
+            srcs,
+            dest,
+            job,
+            identity,
+            cancel,
+            on_progress,
+            report,
+        ),
     }
 }
 
@@ -627,7 +646,15 @@ pub fn copy_local(
 ) -> Result<(Report, Vec<LocalPair>), AdbError> {
     let mut report = Report::default();
     let mut done = Vec::new();
-    copy_local_into(srcs, dest, opts, cancel, on_progress, &mut report, &mut done)?;
+    copy_local_into(
+        srcs,
+        dest,
+        opts,
+        cancel,
+        on_progress,
+        &mut report,
+        &mut done,
+    )?;
     Ok((report, done))
 }
 
@@ -710,7 +737,16 @@ pub fn copy_local_into(
         ..Default::default()
     };
     on_progress(&p);
-    copy_items_local(items, opts.conflict, opts.keep_going, cancel, &mut p, on_progress, report, done)
+    copy_items_local(
+        items,
+        opts.conflict,
+        opts.keep_going,
+        cancel,
+        &mut p,
+        on_progress,
+        report,
+        done,
+    )
 }
 
 // gui-worker: the planned files copied (copy_local's and move_local's)
@@ -870,10 +906,7 @@ fn copy_file(
 ) -> Result<u64, AdbError> {
     // (a short name of its own: a name of 231-255 bytes leaves no room
     // for more - 012-correctness F4)
-    let part = dst.with_file_name(format!(
-        ".buddy-part-{}",
-        &buddy_adb::shell::marker()[..16]
-    ));
+    let part = dst.with_file_name(format!(".buddy-part-{}", &buddy_adb::shell::marker()[..16]));
     let r = (|| -> Result<u64, AdbError> {
         let mut from = fs::File::open(src).map_err(|e| io_err(src, e))?;
         let mut to = fs::File::create(&part).map_err(|e| io_err(&part, e))?;

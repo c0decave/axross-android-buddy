@@ -663,7 +663,11 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                     2.0,
                     egui::Stroke::new(
                         2.0,
-                        if sel { pal.accent_text } else { pal.text_strong },
+                        if sel {
+                            pal.accent_text
+                        } else {
+                            pal.text_strong
+                        },
                     ),
                     egui::StrokeKind::Inside,
                 );

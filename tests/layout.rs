@@ -545,5 +545,11 @@ fn the_window_size_round_trips_at_any_scale() {
         assert_eq!(size, logical, "zoom {zoom}");
     }
     // a size too small to be a real one is not kept
-    assert!(window_to_save(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 80.0)), 1.0).is_none());
+    assert!(
+        window_to_save(
+            egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 80.0)),
+            1.0
+        )
+        .is_none()
+    );
 }

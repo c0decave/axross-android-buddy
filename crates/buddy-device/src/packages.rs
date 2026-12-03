@@ -389,9 +389,12 @@ fn install_staged(
         }
         let c = c.path(&path)?;
         let before = snapshot(dev);
-        dev.run(&c, &Ctl::timeout(Duration::from_secs(300)).with_cancel(cancel))
-            .and_then(|o| success(&o.stdout, false))
-            .or_else(|e| settle_install(dev, before, e))
+        dev.run(
+            &c,
+            &Ctl::timeout(Duration::from_secs(300)).with_cancel(cancel),
+        )
+        .and_then(|o| success(&o.stdout, false))
+        .or_else(|e| settle_install(dev, before, e))
     });
     if let Ok(rm) = Cmd::new("rm").lit("-f").lit("--").path(&path) {
         let _ = dev.run(&rm, &Ctl::timeout(SHORT));

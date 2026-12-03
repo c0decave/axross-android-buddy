@@ -330,7 +330,10 @@ impl ScreenPane {
             match switch_card::card(ui, sw, can_open, self.switch_opened) {
                 Some(switch_card::Choice::Open) => {
                     // ("opened" only when it went: 012-robustness I4)
-                    let sent = self.link.as_ref().is_some_and(|l| l.send(Cmd2::ShowSwitch(sw)));
+                    let sent = self
+                        .link
+                        .as_ref()
+                        .is_some_and(|l| l.send(Cmd2::ShowSwitch(sw)));
                     self.switch_opened = sent;
                     if !sent {
                         self.notice = Some((

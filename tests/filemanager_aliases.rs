@@ -132,7 +132,10 @@ fn a_phone_move_into_its_own_folder_by_an_alias_is_left() {
             p.files
                 .contains_key(&b"/sdcard/DCIM/Camera/IMG_0001.jpg".to_vec())
         );
-        assert!(!p.commands.iter().any(|c| c.starts_with("rm ")), "{conflict:?}");
+        assert!(
+            !p.commands.iter().any(|c| c.starts_with("rm ")),
+            "{conflict:?}"
+        );
     }
     // a copy there goes under a free name (it is its own folder)
     let r = buddy_device::fileops::copy_within(
@@ -284,8 +287,10 @@ fn the_storage_under_its_mount_views_is_never_deleted() {
         (b"/data/local/tmp/v/x", b"x"),
     ]);
     // a view of another shape: refused by its identity
-    p.binds
-        .push((b"/data/local/tmp/v".to_vec(), b"/storage/emulated/0".to_vec()));
+    p.binds.push((
+        b"/data/local/tmp/v".to_vec(),
+        b"/storage/emulated/0".to_vec(),
+    ));
     let id = f.add_phone("S2", p);
     let d = device(&f, "S2", id);
     let r = files::delete(&d, &[b"/mnt/user/0/emulated/0".to_vec()], &Cancel::new());
@@ -334,8 +339,14 @@ fn a_link_is_moved_as_a_link_never_what_it_leads_to() {
     {
         let ph = f.phone(id);
         let ph = ph.lock().unwrap();
-        assert!(ph.files.contains_key(&b"/sdcard/DCIM/a.jpg".to_vec()), "{r:?}");
-        assert!(ph.files.contains_key(&b"/sdcard/DCIM/b.jpg".to_vec()), "{r:?}");
+        assert!(
+            ph.files.contains_key(&b"/sdcard/DCIM/a.jpg".to_vec()),
+            "{r:?}"
+        );
+        assert!(
+            ph.files.contains_key(&b"/sdcard/DCIM/b.jpg".to_vec()),
+            "{r:?}"
+        );
         assert!(
             !ph.commands.iter().any(|c| c.starts_with("cp ")),
             "what the link leads to was copied: {:?}",

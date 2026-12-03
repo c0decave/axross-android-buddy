@@ -30,7 +30,10 @@ fn a_logical_partition_is_not_held_to_its_current_size() {
     std::fs::write(&img, &data).unwrap();
     let r = buddy_fastboot::check_image(&img, "system", size);
     let _ = std::fs::remove_dir_all(&d);
-    assert!(r.is_ok(), "a larger image for a logical partition is refused: {r:?}");
+    assert!(
+        r.is_ok(),
+        "a larger image for a logical partition is refused: {r:?}"
+    );
 }
 
 #[test]
@@ -42,8 +45,14 @@ fn a_value_with_a_colon_stays_whole() {
          (bootloader) version-baseband:\n\
          all: Done!\n",
     );
-    assert_eq!(v.get("partition-size:boot_a").map(String::as_str), Some("0x4000000"));
+    assert_eq!(
+        v.get("partition-size:boot_a").map(String::as_str),
+        Some("0x4000000")
+    );
     assert_eq!(v.get("date").map(String::as_str), Some("12:34"));
-    assert_eq!(v.get("is-logical:system_a").map(String::as_str), Some("yes"));
+    assert_eq!(
+        v.get("is-logical:system_a").map(String::as_str),
+        Some("yes")
+    );
     assert!(!v.contains_key("date:12"));
 }

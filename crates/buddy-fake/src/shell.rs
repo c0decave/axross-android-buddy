@@ -607,9 +607,7 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 None => args
                     .iter()
                     .enumerate()
-                    .filter(|(k, a)| {
-                        !a.starts_with(b"-") && !(*k > 0 && args[*k - 1] == b"-c")
-                    })
+                    .filter(|(k, a)| !a.starts_with(b"-") && !(*k > 0 && args[*k - 1] == b"-c"))
                     .map(|(_, a)| a.clone())
                     .collect(),
             };

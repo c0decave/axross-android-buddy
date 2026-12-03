@@ -11,7 +11,8 @@ use buddy_fake::{FakeServer, Phone};
 
 #[test]
 fn which_apks_are_one_app() {
-    let v = |names: &[&str]| -> Vec<Vec<u8>> { names.iter().map(|n| n.as_bytes().to_vec()).collect() };
+    let v =
+        |names: &[&str]| -> Vec<Vec<u8>> { names.iter().map(|n| n.as_bytes().to_vec()).collect() };
     assert!(one_app(&v(&["base.apk", "split_config.arm64_v8a.apk"])));
     assert!(one_app(&v(&["app.apk", "split_de.apk"])));
     assert!(one_app(&v(&["Base.APK", "x.apk"])));

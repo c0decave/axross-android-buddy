@@ -633,9 +633,11 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 "threads.list" | "messages.list" if c.denied.iter().any(|d| d == "READ_SMS") => {
                     err(&id, "permission_denied", json!({"permission": "READ_SMS"}))
                 }
-                "contacts.list" if c.denied.iter().any(|d| d == "READ_CONTACTS") => {
-                    err(&id, "permission_denied", json!({"permission": "READ_CONTACTS"}))
-                }
+                "contacts.list" if c.denied.iter().any(|d| d == "READ_CONTACTS") => err(
+                    &id,
+                    "permission_denied",
+                    json!({"permission": "READ_CONTACTS"}),
+                ),
                 "threads.list" => ok(&id, json!({"threads": c.threads, "next_offset": null})),
                 "contacts.list" => ok(
                     &id,

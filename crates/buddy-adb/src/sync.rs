@@ -150,7 +150,9 @@ impl Sync {
             self.stat_v2(b"STA2", path)
         } else {
             match self.stat_v1(path) {
-                Ok(Some(st)) if st.is_symlink() && !path.ends_with(b"/") && path.len() < MAX_PATH => {
+                Ok(Some(st))
+                    if st.is_symlink() && !path.ends_with(b"/") && path.len() < MAX_PATH =>
+                {
                     let mut dir = path.to_vec();
                     dir.push(b'/');
                     match self.stat_v1(&dir) {
@@ -442,8 +444,8 @@ impl Sync {
         let mut buf = vec![0u8; MAX_DATA];
         let mut total = 0u64;
         loop {
-            let n = read_full(input, &mut buf)
-                .map_err(|e| AdbError::Local(format!("reading: {e}")))?;
+            let n =
+                read_full(input, &mut buf).map_err(|e| AdbError::Local(format!("reading: {e}")))?;
             if n == 0 {
                 break;
             }

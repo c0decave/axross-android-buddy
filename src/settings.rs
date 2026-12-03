@@ -127,11 +127,19 @@ pub fn fallback_dir() -> PathBuf {
             return tmp;
         }
         for _ in 0..16 {
-            let d = tmp.join(format!(
-                "axross-android-buddy-run-{}",
-                &buddy_adb::shell::marker()[..16]
-            ));
-            let mut b = std::fs::DirBuilder::new();
+            let tag = {
+                use std::hash::{BuildHasher, Hasher};
+                let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+                h.write_u128(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_nanos())
+                        .unwrap_or(0),
+                );
+                h.finish()
+            };
+            let d = tmp.join(format!("axross-android-buddy-run-{tag:016x}"));
+            let mut b = std::fs::DirBuilder::new(); // gui-ok: as above, once, before the window
             #[cfg(unix)]
             {
                 use std::os::unix::fs::DirBuilderExt;

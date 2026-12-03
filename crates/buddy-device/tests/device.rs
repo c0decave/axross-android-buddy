@@ -383,7 +383,10 @@ fn a_big_tree_on_four_lanes_is_faster_than_on_one() {
     eprintln!("1 lane {t1:?}, 4 lanes {t4:?}, at most {peak4} sync connections at once");
     // (counted, not timed: a shared CI runner's clock made "4 lanes in
     // half the time" flaky - 012-ui I4; the lanes ran side by side)
-    assert!(peak4 >= 3, "4 lanes: at most {peak4} sync connections at once");
+    assert!(
+        peak4 >= 3,
+        "4 lanes: at most {peak4} sync connections at once"
+    );
     let _ = std::fs::remove_dir_all(&one);
     let _ = std::fs::remove_dir_all(&four);
 }

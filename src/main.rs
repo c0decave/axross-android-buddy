@@ -47,9 +47,10 @@ fn unknown_option(args: &[String]) -> Option<&str> {
 
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| {
-        matches!(a.as_str(), "--version" | "-V" | "--help" | "-h")
-    }) || unknown_option(&args).is_some()
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--version" | "-V" | "--help" | "-h"))
+        || unknown_option(&args).is_some()
     {
         attach_console();
     }

@@ -237,7 +237,10 @@ fn done(jobs: &Jobs, key: DeviceKey, pane: Pane, what: String, result: Result<St
         // spaces and all, which the log's scrubber cuts after the first
         // word only: at trace level only, for every pane - 012-privacy L1)
         Err(e) => {
-            log::warn!("{pane:?} on {}: failed", crate::logfile::serial(&key.serial));
+            log::warn!(
+                "{pane:?} on {}: failed",
+                crate::logfile::serial(&key.serial)
+            );
             log::trace!("{pane:?}: {e}");
         }
     }
@@ -435,10 +438,9 @@ fn install_from(
                     .unwrap_or_default()
             })
             .collect(),
-        ApkSource::Phone { paths, .. } => paths
-            .iter()
-            .map(|p| files::base_name(p).to_vec())
-            .collect(),
+        ApkSource::Phone { paths, .. } => {
+            paths.iter().map(|p| files::base_name(p).to_vec()).collect()
+        }
     };
     if names.len() > 1 && !one_app(&names) {
         let singles: Vec<ApkSource> = match src {
@@ -457,10 +459,7 @@ fn install_from(
                 if e == buddy_adb::AdbError::Cancelled || e.is_connection() {
                     return Err(e);
                 }
-                failed.push(format!(
-                    "{}: {e}",
-                    buddy_adb::text::show_bytes(name, 80)
-                ));
+                failed.push(format!("{}: {e}", buddy_adb::text::show_bytes(name, 80)));
             }
         }
         return if failed.is_empty() {
@@ -496,7 +495,8 @@ fn install_from(
                 let mut local = Vec::new();
                 for (i, p) in paths.iter().enumerate() {
                     let sub = dir.join(i.to_string());
-                    fs::create_dir_all(&sub).map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?;
+                    fs::create_dir_all(&sub)
+                        .map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?;
                     files::pull(other, p, &sub, Conflict::Overwrite, &cancel, &mut |_| {})?;
                     let (name, _) = files::local_name(files::base_name(p));
                     local.push(sub.join(name));
@@ -542,8 +542,8 @@ fn apk_staging() -> buddy_adb::Result<PathBuf> {
 /// The staging folders a run that was quit left behind, removed (at start).
 // gui-worker: the start's sweep
 pub fn sweep_apk_staging() {
-    let Some(base) = crate::companion_get::cache_dir()
-        .and_then(|d| d.parent().map(|p| p.join("apk-staging")))
+    let Some(base) =
+        crate::companion_get::cache_dir().and_then(|d| d.parent().map(|p| p.join("apk-staging")))
     else {
         return;
     };
@@ -1295,7 +1295,10 @@ fn grant_companion(
         Ok(_) => Ok("granted - connect to the companion again".into()),
         Err(e) => {
             let t = e.to_string();
-            if t.contains("restricted") || t.contains("SecurityException") || t.contains("not allowed") {
+            if t.contains("restricted")
+                || t.contains("SecurityException")
+                || t.contains("not allowed")
+            {
                 Err(buddy_adb::AdbError::Fail(format!(
                     "Android refused {permission}: it is hard-restricted for an app installed outside ADB. Install the companion from the Companion pane (an install over ADB allows it), or on the phone: App info → ⋮ → \"Allow restricted settings\", then grant it there"
                 )))

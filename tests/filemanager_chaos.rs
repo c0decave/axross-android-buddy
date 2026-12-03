@@ -61,7 +61,9 @@ fn keep(f: &FakeServer, id: u64) {
 }
 
 fn parts_left(f: &FakeServer, id: u64) -> Vec<String> {
-    PHONES.with(|m| m.borrow().get(&(f.addr.port(), id)).cloned()).unwrap_or_else(|| f.phone(id))
+    PHONES
+        .with(|m| m.borrow().get(&(f.addr.port(), id)).cloned())
+        .unwrap_or_else(|| f.phone(id))
         .lock()
         .unwrap()
         .files
@@ -143,8 +145,16 @@ fn r1_an_unplug_in_each_phase_of_an_in_phone_move_loses_nothing() {
         eprintln!("R1 {phase}: {r:?}");
         for i in 0..40 {
             let want = format!("track {i} ").repeat(50).into_bytes();
-            let src = data(&f, id, format!("/sdcard/Music/album/t{i:02}.mp3").as_bytes());
-            let dst = data(&f, id, format!("/data/local/tmp/album/t{i:02}.mp3").as_bytes());
+            let src = data(
+                &f,
+                id,
+                format!("/sdcard/Music/album/t{i:02}.mp3").as_bytes(),
+            );
+            let dst = data(
+                &f,
+                id,
+                format!("/data/local/tmp/album/t{i:02}.mp3").as_bytes(),
+            );
             assert!(
                 src.as_ref() == Some(&want) || dst.as_ref() == Some(&want),
                 "{phase}: track {i} lost (src {:?}, dst {:?})",
@@ -155,7 +165,10 @@ fn r1_an_unplug_in_each_phase_of_an_in_phone_move_loses_nothing() {
                 assert_eq!(dd, want, "{phase}: a short copy under the real name");
             }
         }
-        eprintln!("R1 {phase}: part files left: {:?}", parts_left(&f, id).len());
+        eprintln!(
+            "R1 {phase}: part files left: {:?}",
+            parts_left(&f, id).len()
+        );
     }
 }
 
@@ -236,7 +249,10 @@ fn r2_a_phone_file_written_after_its_copy_is_not_deleted() {
         "{r:?}"
     );
     // the movie, unchanged, went
-    assert!(data(&f, id, b"/sdcard/Download/movie.mkv").is_none(), "{r:?}");
+    assert!(
+        data(&f, id, b"/sdcard/Download/movie.mkv").is_none(),
+        "{r:?}"
+    );
 }
 
 /// M2, directly: a source whose time or size is not what was copied is
@@ -245,7 +261,10 @@ fn r2_a_phone_file_written_after_its_copy_is_not_deleted() {
 fn r2b_a_source_changed_since_its_copy_is_kept() {
     let f = FakeServer::start();
     let mut p = Phone::new("Pixel");
-    p.files = tree(&[(&b"/sdcard/a.txt"[..], &b"aaaa"[..]), (b"/sdcard/b.txt", b"bb")]);
+    p.files = tree(&[
+        (&b"/sdcard/a.txt"[..], &b"aaaa"[..]),
+        (b"/sdcard/b.txt", b"bb"),
+    ]);
     let id = f.add_phone("R2B", p);
     let d = device(&f, "R2B", id);
     let mtime = |path: &[u8]| match f.phone(id).lock().unwrap().files.get(path) {
@@ -319,11 +338,23 @@ fn r3_a_cancel_between_copy_and_removal_tells_what_was_done() {
         &mut report,
     );
     let srcs = (0..40)
-        .filter(|i| data(&f, id, format!("/sdcard/Music/album/t{i:02}.mp3").as_bytes()).is_some())
+        .filter(|i| {
+            data(
+                &f,
+                id,
+                format!("/sdcard/Music/album/t{i:02}.mp3").as_bytes(),
+            )
+            .is_some()
+        })
         .count();
     let dsts = (0..40)
         .filter(|i| {
-            data(&f, id, format!("/data/local/tmp/album/t{i:02}.mp3").as_bytes()).is_some()
+            data(
+                &f,
+                id,
+                format!("/data/local/tmp/album/t{i:02}.mp3").as_bytes(),
+            )
+            .is_some()
         })
         .count();
     eprintln!("R3: {r:?}; sources {srcs}/40, copies {dsts}/40; {report:?}");
@@ -339,7 +370,10 @@ fn r3_a_cancel_between_copy_and_removal_tells_what_was_done() {
         conflict: Conflict::Skip,
     };
     let note = fileops::partial_note(&job, &report).unwrap();
-    assert!(note.contains("40 file(s) copied") && note.contains("no source removed"), "{note}");
+    assert!(
+        note.contains("40 file(s) copied") && note.contains("no source removed"),
+        "{note}"
+    );
 }
 
 /// R4 (L2): the same paste twice (a double Ctrl+V, two windows' drags)
@@ -481,8 +515,7 @@ fn r6_closing_with_moves_running_ends_within_2s_and_keeps_the_sources() {
     let dir = tmpdir("close");
     let rt = buddy_rt::Runtime::start(buddy_rt::Limits::default(), None).unwrap();
     let ctx = egui::Context::default();
-    let (jobs, rx) =
-        axross_android_buddy::jobs::Jobs::with_scheduler(&ctx, rt.scheduler());
+    let (jobs, rx) = axross_android_buddy::jobs::Jobs::with_scheduler(&ctx, rt.scheduler());
     let key = |s: &str, id| axross_android_buddy::jobs::DeviceKey {
         serial: s.into(),
         transport_id: Some(id),
@@ -533,11 +566,19 @@ fn r6_closing_with_moves_running_ends_within_2s_and_keeps_the_sources() {
         let mut kept = 0;
         for i in 0..40 {
             let want = format!("track {i} ").repeat(50).into_bytes();
-            let src = data(&f, id, format!("/sdcard/Music/album/t{i:02}.mp3").as_bytes());
+            let src = data(
+                &f,
+                id,
+                format!("/sdcard/Music/album/t{i:02}.mp3").as_bytes(),
+            );
             let copy = if id == a {
                 std::fs::read(dir.join(format!("album/t{i:02}.mp3"))).ok()
             } else {
-                data(&f, id, format!("/data/local/tmp/album/t{i:02}.mp3").as_bytes())
+                data(
+                    &f,
+                    id,
+                    format!("/data/local/tmp/album/t{i:02}.mp3").as_bytes(),
+                )
             };
             kept += src.is_some() as u32;
             assert!(

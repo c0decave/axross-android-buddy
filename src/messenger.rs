@@ -455,7 +455,10 @@ mod tests {
         assert!(!secure_notice("org.telegram.messenger").contains("fork"));
         // Telegram's own beta is Telegram, not a fork (012-correctness Info 4)
         let b = secure_notice("org.telegram.messenger.beta");
-        assert!(b.contains("Telegram Beta protects") && !b.contains("fork"), "{b}");
+        assert!(
+            b.contains("Telegram Beta protects") && !b.contains("fork"),
+            "{b}"
+        );
         // other apps stay generic: no Telegram causes
         for pkg in [
             "com.example.bank",

@@ -42,7 +42,11 @@ fn until(ctx: &egui::Context, app: &mut App, what: &str, done: impl Fn(&App) -> 
 }
 
 fn opened(f: &FakeServer, ctx: &egui::Context) -> (App, DeviceKey) {
-    let mut app = App::new(ctx, Adb::new(Server::new(f.addr).unwrap()), std::env::temp_dir());
+    let mut app = App::new(
+        ctx,
+        Adb::new(Server::new(f.addr).unwrap()),
+        std::env::temp_dir(),
+    );
     until(ctx, &mut app, "opened", |a| {
         a.sessions
             .values()
@@ -76,7 +80,10 @@ fn notice(app: &App, key: &DeviceKey) -> String {
 #[test]
 fn the_clipboard_says_why_the_companion_is_not_used() {
     let f = FakeServer::start();
-    f.add_phone("U1A", Phone::new("Pixel_9").with_companion(FakeCompanion::new()));
+    f.add_phone(
+        "U1A",
+        Phone::new("Pixel_9").with_companion(FakeCompanion::new()),
+    );
     let ctx = egui::Context::default();
     let (mut app, key) = opened(&f, &ctx);
     live(&mut app, &key, false);
@@ -143,7 +150,13 @@ fn the_computer_never_taps_the_companions_own_screen() {
     until(&ctx, &mut app, "the refusal", |a| {
         notice(a, &key).contains("companion's own screen")
     });
-    let taps: Vec<String> = f.phone(id).lock().unwrap().companion.as_ref().unwrap()
+    let taps: Vec<String> = f
+        .phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_ref()
+        .unwrap()
         .inputs
         .iter()
         .map(|(m, _)| m.clone())
@@ -152,11 +165,22 @@ fn the_computer_never_taps_the_companions_own_screen() {
         .collect();
     assert!(taps.is_empty(), "{taps:?}");
     // another app in front: the tap goes
-    f.phone(id).lock().unwrap().companion.as_mut().unwrap().foreground = "com.whatsapp".into();
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .foreground = "com.whatsapp".into();
     std::thread::sleep(Duration::from_millis(400));
     app.sessions[&key].screen.send(Cmd2::Tap(0.5, 0.5));
     until(&ctx, &mut app, "the tap", |_| {
-        f.phone(id).lock().unwrap().companion.as_ref().unwrap()
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
             .inputs
             .iter()
             .any(|(m, _)| m == "input.tap")
@@ -202,14 +226,28 @@ fn a_missing_permission_is_named_and_granted_on_a_click() {
             "READ_SMS".to_owned()
         ))
     );
-    let n = m.notice.as_ref().map(|(t, _)| t.clone()).unwrap_or_default();
-    assert!(n.contains("READ_SMS") && n.contains("Permissions") && n.contains("Allow restricted settings"), "{n}");
+    let n = m
+        .notice
+        .as_ref()
+        .map(|(t, _)| t.clone())
+        .unwrap_or_default();
+    assert!(
+        n.contains("READ_SMS")
+            && n.contains("Permissions")
+            && n.contains("Allow restricted settings"),
+        "{n}"
+    );
     // nothing granted by itself
     for _ in 0..20 {
         frame(&ctx, &mut app);
     }
     assert!(
-        !f.phone(id).lock().unwrap().commands.iter().any(|c| c.starts_with("pm grant")),
+        !f.phone(id)
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| c.starts_with("pm grant")),
         "granted without a click"
     );
     // the click: granted
@@ -230,7 +268,9 @@ fn a_missing_permission_is_named_and_granted_on_a_click() {
     until(&ctx, &mut app, "granted", |_| {
         f.phone(id).lock().unwrap().packages.iter().any(|p| {
             p.name == buddy_companion::setup::PACKAGE
-                && p.runtime.iter().any(|(n, g)| n == "android.permission.READ_SMS" && *g)
+                && p.runtime
+                    .iter()
+                    .any(|(n, g)| n == "android.permission.READ_SMS" && *g)
         })
     });
     // hard restricted: said, with the way out
@@ -254,10 +294,9 @@ fn a_missing_permission_is_named_and_granted_on_a_click() {
         );
     }
     until(&ctx, &mut app, "the refusal said", |a| {
-        a.sessions[&key]
-            .notice
-            .as_ref()
-            .is_some_and(|(t, err)| *err && t.contains("hard-restricted") && t.contains("Companion pane"))
+        a.sessions[&key].notice.as_ref().is_some_and(|(t, err)| {
+            *err && t.contains("hard-restricted") && t.contains("Companion pane")
+        })
     });
     // never another permission
     assert!(!axross_android_buddy::messages::GRANTABLE.contains(&"CAMERA"));

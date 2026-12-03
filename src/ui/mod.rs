@@ -1696,10 +1696,7 @@ pub fn window_to_save(inner: egui::Rect, zoom: f32) -> Option<[f32; 2]> {
     } else {
         1.0
     };
-    let size = [
-        (inner.width() * z).round(),
-        (inner.height() * z).round(),
-    ];
+    let size = [(inner.width() * z).round(), (inner.height() * z).round()];
     (size[0] >= 400.0 && size[1] >= 300.0).then_some(size)
 }
 

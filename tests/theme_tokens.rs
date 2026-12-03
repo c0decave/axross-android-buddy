@@ -418,7 +418,10 @@ fn the_focus_lock_writes_nothing_else() {
 #[test]
 fn the_accent_is_never_a_text_colour() {
     let mut files = Vec::new();
-    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    sources(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+        &mut files,
+    );
     let mut hits = Vec::new();
     for f in &files {
         let text = std::fs::read_to_string(f).unwrap();
@@ -434,5 +437,9 @@ fn the_accent_is_never_a_text_colour() {
             }
         }
     }
-    assert!(hits.is_empty(), "the accent as a text colour:\n{}", hits.join("\n"));
+    assert!(
+        hits.is_empty(),
+        "the accent as a text colour:\n{}",
+        hits.join("\n")
+    );
 }

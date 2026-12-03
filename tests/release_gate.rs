@@ -250,10 +250,16 @@ fn the_readmes_name_this_version() {
     let v = env!("CARGO_PKG_VERSION");
     let readme = file("README.md");
     assert!(
-        readme.contains(&format!("[{v} release](https://github.com/c0decave/axross-android-buddy/releases/tag/v{v})")),
+        readme.contains(&format!(
+            "[{v} release](https://github.com/c0decave/axross-android-buddy/releases/tag/v{v})"
+        )),
         "README.md's download names another release than {v}"
     );
-    for kind in ["linux-x86_64.tar.gz", "macos-universal.dmg", "windows-x64.zip"] {
+    for kind in [
+        "linux-x86_64.tar.gz",
+        "macos-universal.dmg",
+        "windows-x64.zip",
+    ] {
         assert!(
             readme.contains(&format!("axross-android-buddy-{v}-{kind}")),
             "README.md: no {v} {kind}"

@@ -377,7 +377,17 @@ pub fn copy_within_into(
             blind,
             collided: renumbered,
         };
-        plan(&mut s, src, &st, into, &mut dirs, &mut src_dirs, &mut items, report, cancel)?;
+        plan(
+            &mut s,
+            src,
+            &st,
+            into,
+            &mut dirs,
+            &mut src_dirs,
+            &mut items,
+            report,
+            cancel,
+        )?;
     }
     if s.usable() {
         s.quit();
@@ -938,7 +948,11 @@ pub fn move_within_into(
                         report.renamed += 1;
                     }
                     dev.still_same(cancel)?;
-                    let c = Cmd::new("mv").lit("-n").lit("--").path(src)?.path(&target)?;
+                    let c = Cmd::new("mv")
+                        .lit("-n")
+                        .lit("--")
+                        .path(src)?
+                        .path(&target)?;
                     let r = dev.run(
                         &c,
                         &Ctl::timeout(Duration::from_secs(120)).with_cancel(cancel),

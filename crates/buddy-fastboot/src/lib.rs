@@ -162,7 +162,8 @@ pub fn parse_vars(text: &str) -> BTreeMap<String, String> {
         {
             continue;
         }
-        out.entry(k.to_owned()).or_insert_with(|| clean(v.trim(), 200));
+        out.entry(k.to_owned())
+            .or_insert_with(|| clean(v.trim(), 200));
     }
     out
 }

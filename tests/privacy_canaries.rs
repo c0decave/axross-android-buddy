@@ -126,11 +126,15 @@ fn rev012_canaries_in_every_path() {
     let f = FakeServer::start();
     let mut c = FakeCompanion::new();
     c.phone_clip = Some(CLIP.into());
-    c.contacts = vec![json!({"id": 7, "lookup_key": "k7", "name": NAME, "starred": false,
-        "has_photo": false, "numbers": [{"number": NUMBER, "normalized": NUMBER, "type": "mobile", "label": null}]})];
-    c.threads = vec![json!({"id": 9, "date": 1_764_150_000_000u64, "message_count": 1, "unread_count": 1,
+    c.contacts = vec![
+        json!({"id": 7, "lookup_key": "k7", "name": NAME, "starred": false,
+        "has_photo": false, "numbers": [{"number": NUMBER, "normalized": NUMBER, "type": "mobile", "label": null}]}),
+    ];
+    c.threads = vec![
+        json!({"id": 9, "date": 1_764_150_000_000u64, "message_count": 1, "unread_count": 1,
         "snippet": SMS, "read": false, "has_attachment": false, "error": false, "archived": false,
-        "recipients": [{"address": NUMBER, "contact_id": 7, "name": NAME}]})];
+        "recipients": [{"address": NUMBER, "contact_id": 7, "name": NAME}]}),
+    ];
     c.messages = [(
         9u64,
         vec![json!({"kind": "sms", "id": 1, "thread_id": 9, "address": NUMBER,
@@ -234,7 +238,8 @@ fn rev012_canaries_in_every_path() {
         s.screen.send(Cmd2::Text(TYPED.into()));
         s.screen.send(Cmd2::Text(TYPED_UNI.into()));
         s.screen.send(Cmd2::ClipboardSet(CLIP.into()));
-        s.screen.send(Cmd2::StartRecording(pc.clone(), "rec".into()));
+        s.screen
+            .send(Cmd2::StartRecording(pc.clone(), "rec".into()));
     }
     until(&ctx, &mut app, "the note mirrored", |a| {
         !a.sessions[&key].screen.notes.is_empty()
@@ -336,7 +341,10 @@ fn rev012_canaries_in_every_path() {
         }
     }
     report.push_str("\n--- log lines (warn+) ---\n");
-    for l in log.lines().filter(|l| l.contains(" WARN ") || l.contains(" ERROR")) {
+    for l in log
+        .lines()
+        .filter(|l| l.contains(" WARN ") || l.contains(" ERROR"))
+    {
         report.push_str(l);
         report.push('\n');
     }
@@ -366,8 +374,22 @@ fn rev012_canaries_in_every_path() {
     // L1: no phone file name, message, number or typed text in the log
     // (at trace level even), the serial hashed
     let in_log: Vec<&str> = [
-        SMS, NAME, NUMBER, SENT, CLIP, NOTE_TITLE, NOTE_TEXT, REPLY, TYPED, "CANARYumlaut",
-        "secretapk", "bank statement", FILE_BODY, "pc fileK1", "CANARYphoneFile", SERIAL,
+        SMS,
+        NAME,
+        NUMBER,
+        SENT,
+        CLIP,
+        NOTE_TITLE,
+        NOTE_TEXT,
+        REPLY,
+        TYPED,
+        "CANARYumlaut",
+        "secretapk",
+        "bank statement",
+        FILE_BODY,
+        "pc fileK1",
+        "CANARYphoneFile",
+        SERIAL,
     ]
     .into_iter()
     .filter(|c| log.contains(c))
@@ -379,7 +401,10 @@ fn rev012_canaries_in_every_path() {
         assert!(!seen.contains(&c), "painted with privacy mode on: {c}");
     }
     // L3: nothing of the view left on the phone
-    assert!(left_on_phone.is_empty(), "left on the phone: {left_on_phone:?}");
+    assert!(
+        left_on_phone.is_empty(),
+        "left on the phone: {left_on_phone:?}"
+    );
     // L4: a sent message's text and number are not kept on this computer
     // L5: pictures and recordings 0600, named without the serial
     for p in &files {

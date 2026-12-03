@@ -119,12 +119,13 @@ pub fn read(dev: &Device) -> Result<Info> {
                 .nth(1)
                 .map(|l| {
                     let w: Vec<&str> = l.split_whitespace().collect();
-                    match (w.get(1).and_then(|t| df_kib(t)), w.get(3).and_then(|f| df_kib(f))) {
-                        (Some(total), Some(free)) => format!(
-                            "{} free of {}",
-                            human_kib(free),
-                            human_kib(total)
-                        ),
+                    match (
+                        w.get(1).and_then(|t| df_kib(t)),
+                        w.get(3).and_then(|f| df_kib(f)),
+                    ) {
+                        (Some(total), Some(free)) => {
+                            format!("{} free of {}", human_kib(free), human_kib(total))
+                        }
                         _ => l.to_owned(),
                     }
                 })

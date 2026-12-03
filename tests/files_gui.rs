@@ -328,7 +328,8 @@ fn the_right_click_menu_and_install_on_android() {
     assert!(has(&h, "Open Enter"));
     assert!(has(&h, &k("Paste into folder Ctrl+V")));
     assert!(!has(&h, &k("Install on Android Ctrl+I")));
-    h.get_by_label(&k("Install the APKs in it on Android Ctrl+I")).click();
+    h.get_by_label(&k("Install the APKs in it on Android Ctrl+I"))
+        .click();
     until(&mut h, "the folder's APKs installed in one session", |_| {
         installed(&f, id).len() == 2
     });
@@ -609,7 +610,10 @@ fn files_from_the_desktop_go_where_the_user_says() {
         }];
         steps(h, 2);
         assert!(
-            has(h, "Let go: you are asked where the files go (the phone or this computer)"),
+            has(
+                h,
+                "Let go: you are asked where the files go (the phone or this computer)"
+            ),
             "no hint while held over the window"
         );
         h.input_mut().hovered_files.clear();
@@ -670,7 +674,10 @@ fn properties_count_a_folder_on_a_worker() {
     ready(&mut h);
     menu_on(&mut h, "inbox", true);
     steps(&mut h, 3);
-    h.get_by_label(&axross_android_buddy::ui::files::shortcut("Properties Alt+Enter")).click();
+    h.get_by_label(&axross_android_buddy::ui::files::shortcut(
+        "Properties Alt+Enter",
+    ))
+    .click();
     until(&mut h, "the folder's size", |h| {
         session(h)
             .files

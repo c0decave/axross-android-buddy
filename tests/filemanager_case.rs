@@ -46,7 +46,9 @@ fn phone_files(f: &FakeServer, id: u64, under: &[u8]) -> Vec<(String, Vec<u8>)> 
         .iter()
         .filter(|(k, _)| k.starts_with(under))
         .filter_map(|(k, n)| match n {
-            Node::File { data, .. } => Some((String::from_utf8_lossy(k).into_owned(), data.clone())),
+            Node::File { data, .. } => {
+                Some((String::from_utf8_lossy(k).into_owned(), data.clone()))
+            }
             _ => None,
         })
         .collect()
@@ -61,7 +63,10 @@ fn which_phone_folders_ignore_case() {
     assert!(!phone_case_blind(b"/data/local/tmp"));
     assert!(!phone_case_blind(b"/data"));
     let mut taken = Default::default();
-    assert_eq!(unique_bytes(&mut taken, b"README", true), (b"README".to_vec(), false));
+    assert_eq!(
+        unique_bytes(&mut taken, b"README", true),
+        (b"README".to_vec(), false)
+    );
     assert_eq!(
         unique_bytes(&mut taken, b"readme", true),
         (b"readme (2)".to_vec(), true)

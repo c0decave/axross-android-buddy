@@ -568,7 +568,7 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                 "New folder".to_owned(),
                 fs::create_dir(&p)
                     .map(|_| "made".to_owned())
-                    .map_err(|e| buddy_adb::AdbError::Local(e.to_string())),
+                    .map_err(|e| buddy_adb::AdbError::Local(format!("{}: {e}", p.display()))),
             ),
         };
         done(&jobs.clone(), key, pane, what, result.map_err(s));
@@ -1029,8 +1029,13 @@ pub fn file_job(
 ) {
     jobs.spawn("transfer", move |jobs| {
         let mut throttle = Throttle(Instant::now() - Duration::from_secs(1));
-        let result =
-            crate::fileops::run(dev.as_ref(), &job, identity.as_ref(), &cancel, &mut |p| {
+        let mut report = files::Report::default();
+        let result = crate::fileops::run_into(
+            dev.as_ref(),
+            &job,
+            identity.as_ref(),
+            &cancel,
+            &mut |p| {
                 if throttle.ready() || p.files_done == p.files_total {
                     jobs.send(
                         Event::Transfer {
@@ -1041,8 +1046,18 @@ pub fn file_job(
                         Some(&cancel),
                     );
                 }
-            })
-            .map_err(s);
+            },
+            &mut report,
+        );
+        // (a job that stopped says what it had done by then: copies made,
+        // sources removed - 012-robustness L1)
+        let result = match result {
+            Ok(()) => Ok(report),
+            Err(e) => Err(match crate::fileops::partial_note(&job, &report) {
+                Some(n) => format!("{e} - {n}"),
+                None => e.to_string(),
+            }),
+        };
         if let Ok(r) = &result
             && r.failed() > 0
         {

@@ -7,7 +7,7 @@
 //!
 //! - a source is removed only after its copy is verified - the size, and
 //!   the SHA-256 of both sides while the job is at most
-//!   [`fileops::HASH_LIMIT`] - and only when the whole copy went without
+//!   [`fileops::hash_limit`] - and only when the whole copy went without
 //!   an error: otherwise every source is kept and the report says why;
 //! - only the files that were copied are removed (a file skipped because
 //!   it exists in the target stays), then their folders where empty;
@@ -23,10 +23,12 @@ use std::path::{Path, PathBuf};
 
 use buddy_adb::{AdbError, Cancel};
 use buddy_device::Device;
-use buddy_device::fileops::{self, HASH_LIMIT, Size};
+use buddy_device::fileops::{self, Size};
 use buddy_device::files::{self, Conflict, Copied, Opts, Progress, Report};
 use buddy_device::identity::Identity;
-use buddy_device::transfer::{MAX_ITEMS, SAME_TIME, free_local_name, goes, split_ext};
+use buddy_device::transfer::{
+    CASE_BLIND, MAX_ITEMS, SAME_TIME, free_local_name, goes, split_ext, unique_name,
+};
 
 /// Where the sources of a job are.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,6 +113,46 @@ pub fn run(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report, AdbError> {
+    let mut report = Report::default();
+    run_into(dev, job, identity, cancel, on_progress, &mut report)?;
+    Ok(report)
+}
+
+/// What a job had done when it stopped (a cancel, the cable, an error):
+/// "3 copied, 0 removed - every source kept" (012-robustness L1); None
+/// when it had done nothing.
+pub fn partial_note(job: &FileJob, r: &Report) -> Option<String> {
+    if r.files == 0 && r.deleted == 0 && r.skipped == 0 {
+        return None;
+    }
+    let mut parts = vec![format!(
+        "{} file(s) copied ({})",
+        r.files,
+        buddy_device::info::human_bytes(r.bytes)
+    )];
+    if r.skipped > 0 {
+        parts.push(format!("{} skipped", r.skipped));
+    }
+    if job.moving {
+        parts.push(if r.deleted == 0 {
+            "no source removed (the copies made stay beside them)".into()
+        } else {
+            format!("{} source(s) removed after their copies were verified", r.deleted)
+        });
+    }
+    Some(format!("by then: {}", parts.join(", ")))
+}
+
+// gui-worker: as run; what was done so far stays in `report` when the job
+// ends with an error (012-robustness L1)
+pub fn run_into(
+    dev: Option<&Device>,
+    job: &FileJob,
+    identity: Option<&Identity>,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+) -> Result<(), AdbError> {
     let phone = || dev.ok_or_else(|| AdbError::Refused("no phone".into()));
     // (a move across the cable acts on the phone that was asked about)
     if job.moving && job.crosses() {
@@ -125,57 +167,54 @@ pub fn run(
     match (&job.srcs, &job.dest) {
         (Srcs::Pc(srcs), Dest::Pc(dest)) => {
             if job.moving {
-                move_local(srcs, dest, job.conflict, cancel, on_progress)
+                move_local(srcs, dest, job.conflict, cancel, on_progress, report)
             } else {
-                copy_local(
+                copy_local_into(
                     srcs,
                     dest,
                     &Opts::manager(job.conflict),
                     cancel,
                     on_progress,
+                    report,
+                    &mut Vec::new(),
                 )
-                .map(|(r, _)| r)
             }
         }
         (Srcs::Phone(srcs), Dest::Phone(dest)) => {
             let dev = phone()?;
             if job.moving {
-                fileops::move_within(dev, srcs, dest, job.conflict, cancel, on_progress)
+                fileops::move_within_into(dev, srcs, dest, job.conflict, cancel, on_progress, report)
             } else {
-                fileops::copy_within(
+                fileops::copy_within_into(
                     dev,
                     srcs,
                     dest,
                     &Opts::manager(job.conflict),
                     cancel,
                     on_progress,
+                    report,
+                    &mut Vec::new(),
                 )
-                .map(|(r, _)| r)
             }
         }
         (Srcs::Pc(srcs), Dest::Phone(dest)) => {
-            push_job(phone()?, srcs, dest, job, cancel, on_progress)
+            push_job(phone()?, srcs, dest, job, cancel, on_progress, report)
         }
         (Srcs::Phone(srcs), Dest::Pc(dest)) => {
-            pull_job(phone()?, srcs, dest, job, identity, cancel, on_progress)
+            pull_job(phone()?, srcs, dest, job, identity, cancel, on_progress, report)
         }
     }
 }
 
-/// Progress over several sources: each one's own added to the ones before.
-struct Sum {
-    base: Progress,
-}
-
-impl Sum {
-    fn feed(&self, p: &Progress) -> Progress {
-        Progress {
-            bytes_done: self.base.bytes_done + p.bytes_done,
-            bytes_total: self.base.bytes_total + p.bytes_total,
-            files_done: self.base.files_done + p.files_done,
-            files_total: self.base.files_total + p.files_total,
-            current: p.current.clone(),
-        }
+/// The copies to hash: all while the job is at most the hash limit, else
+/// only those whose names were given a number - one name with another of
+/// the job's on the target (012-robustness M3).
+fn to_hash(copied: &[Copied]) -> Vec<&Copied> {
+    let total: u64 = copied.iter().map(|c| c.size).sum();
+    if total <= fileops::hash_limit() {
+        copied.iter().collect()
+    } else {
+        copied.iter().filter(|c| c.collided).collect()
     }
 }
 
@@ -187,8 +226,8 @@ fn push_job(
     job: &FileJob,
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
-) -> Result<Report, AdbError> {
-    let mut report = Report::default();
+    report: &mut Report,
+) -> Result<(), AdbError> {
     let mut copied: Vec<Copied> = Vec::new();
     let mut folders: Vec<PathBuf> = Vec::new();
     if job.moving {
@@ -197,43 +236,36 @@ fn push_job(
             folders.extend(local_folders(s, cancel)?);
         }
     }
-    let mut sum = Sum {
-        base: Progress::default(),
-    };
-    for s in srcs {
-        let mut last = Progress::default();
-        let (r, c) = files::push_with(
-            dev,
-            s,
-            dest,
-            &Opts::manager(job.conflict),
-            cancel,
-            &mut |p| {
-                last = p.clone();
-                on_progress(&sum.feed(p));
-            },
-        )?;
-        sum.base = sum.feed(&last);
-        report.add(&r);
-        copied.extend(c);
-    }
+    // (one plan for every source: names that are one name on the phone's
+    // storage get a number across all of them - 012-robustness M3)
+    files::push_many(
+        dev,
+        srcs,
+        dest,
+        &Opts::manager(job.conflict),
+        cancel,
+        on_progress,
+        report,
+        &mut copied,
+    )?;
     if !job.moving {
-        return Ok(report);
+        return Ok(());
     }
     if report.failed() > 0 {
         report.error(
             "(the move)".into(),
             "not every file was copied: no source was removed".into(),
         );
-        return Ok(report);
+        return Ok(());
     }
-    // verified: the sizes by STAT (the lanes), the SHA-256 when cheap
-    let total: u64 = copied.iter().map(|c| c.size).sum();
-    if total <= HASH_LIMIT && !copied.is_empty() {
-        let paths: Vec<Vec<u8>> = copied.iter().map(|c| c.phone.clone()).collect();
+    // verified: the sizes by STAT (the lanes), the SHA-256 when cheap (and
+    // always for a name that collided)
+    let check = to_hash(&copied);
+    if !check.is_empty() {
+        let paths: Vec<Vec<u8>> = check.iter().map(|c| c.phone.clone()).collect();
         let sums = fileops::sha256_many(dev, &paths, cancel)?;
         let mut bad = 0;
-        for (c, phone_sum) in copied.iter().zip(&sums) {
+        for (c, phone_sum) in check.iter().zip(&sums) {
             let mine = sha256_local(&c.pc, cancel)?;
             if phone_sum.as_deref() != Some(mine.as_str()) {
                 bad += 1;
@@ -248,19 +280,26 @@ fn push_job(
                 "(the move)".into(),
                 "a copy did not verify: no source was removed".into(),
             );
-            return Ok(report);
+            return Ok(());
         }
-        report.hashed += copied.len() as u64;
+        report.hashed += check.len() as u64;
     }
-    let gone: Vec<(PathBuf, u64, Option<PathBuf>)> =
-        copied.iter().map(|c| (c.pc.clone(), c.size, None)).collect();
-    let mut notes = Report::default();
-    report.deleted += remove_local(&gone, &folders, &mut notes, cancel)?;
-    report.add(&notes);
-    Ok(report)
+    let gone: Vec<Gone> = copied
+        .iter()
+        .map(|c| Gone {
+            path: c.pc.clone(),
+            size: c.size,
+            mtime: c.mtime,
+            copy: None,
+        })
+        .collect();
+    let n = remove_local(&gone, &folders, report, cancel)?;
+    report.deleted += n;
+    Ok(())
 }
 
 // gui-worker: phone -> PC (ops::file_job's worker)
+#[allow(clippy::too_many_arguments)]
 fn pull_job(
     dev: &Device,
     srcs: &[Vec<u8>],
@@ -269,8 +308,8 @@ fn pull_job(
     identity: Option<&Identity>,
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
-) -> Result<Report, AdbError> {
-    let mut report = Report::default();
+    report: &mut Report,
+) -> Result<(), AdbError> {
     let mut copied: Vec<Copied> = Vec::new();
     let mut folders: Vec<Vec<u8>> = Vec::new();
     if job.moving {
@@ -289,35 +328,27 @@ fn pull_job(
             folders.extend(fileops::folders_of(dev, s, cancel)?);
         }
     }
-    let mut sum = Sum {
-        base: Progress::default(),
-    };
-    for s in srcs {
-        let mut last = Progress::default();
-        let (r, c) = files::pull_with(
-            dev,
-            s,
-            dest,
-            &Opts::manager(job.conflict),
-            cancel,
-            &mut |p| {
-                last = p.clone();
-                on_progress(&sum.feed(p));
-            },
-        )?;
-        sum.base = sum.feed(&last);
-        report.add(&r);
-        copied.extend(c);
-    }
+    // (one plan for every source: names that are one name here get a
+    // number across all of them - 012-robustness M3, 012-correctness F2)
+    files::pull_many(
+        dev,
+        srcs,
+        dest,
+        &Opts::manager(job.conflict),
+        cancel,
+        on_progress,
+        report,
+        &mut copied,
+    )?;
     if !job.moving {
-        return Ok(report);
+        return Ok(());
     }
     if report.failed() > 0 {
         report.error(
             "(the move)".into(),
             "not every file was copied: no source was removed".into(),
         );
-        return Ok(report);
+        return Ok(());
     }
     let mut bad = 0;
     for c in &copied {
@@ -327,11 +358,11 @@ fn pull_job(
             report.error(c.pc.display().to_string(), "the copy's size differs".into());
         }
     }
-    let total: u64 = copied.iter().map(|c| c.size).sum();
-    if bad == 0 && total <= HASH_LIMIT && !copied.is_empty() {
-        let paths: Vec<Vec<u8>> = copied.iter().map(|c| c.phone.clone()).collect();
+    let check = to_hash(&copied);
+    if bad == 0 && !check.is_empty() {
+        let paths: Vec<Vec<u8>> = check.iter().map(|c| c.phone.clone()).collect();
         let sums = fileops::sha256_many(dev, &paths, cancel)?;
-        for (c, phone_sum) in copied.iter().zip(&sums) {
+        for (c, phone_sum) in check.iter().zip(&sums) {
             let mine = sha256_local(&c.pc, cancel)?;
             if phone_sum.as_deref() != Some(mine.as_str()) {
                 bad += 1;
@@ -342,7 +373,7 @@ fn pull_job(
             }
         }
         if bad == 0 {
-            report.hashed += copied.len() as u64;
+            report.hashed += check.len() as u64;
         }
     }
     if bad > 0 {
@@ -350,15 +381,24 @@ fn pull_job(
             "(the move)".into(),
             "a copy did not verify: no source was removed".into(),
         );
-        return Ok(report);
+        return Ok(());
     }
-    // (the phone asked about, still: then its files go)
+    // (the phone asked about, still: then its files go - each looked at
+    // again first, a file changed since its copy kept: 012-robustness M2)
     if let Some(i) = identity {
         buddy_device::identity::verify(dev, i)?;
     }
-    let done: Vec<Vec<u8>> = copied.iter().map(|c| c.phone.clone()).collect();
-    report.deleted += fileops::remove_sources(dev, &done, &folders, cancel)?;
-    Ok(report)
+    let done: Vec<fileops::Source> = copied
+        .iter()
+        .map(|c| fileops::Source {
+            path: c.phone.clone(),
+            size: c.size,
+            mtime: c.mtime,
+        })
+        .collect();
+    let n = fileops::remove_sources(dev, &done, &folders, report, cancel)?;
+    report.deleted += n;
+    Ok(())
 }
 
 /// A root of this computer, or the home folder itself: never moved or
@@ -408,22 +448,33 @@ fn local_folders(p: &Path, cancel: &Cancel) -> Result<Vec<PathBuf>, AdbError> {
     Ok(out)
 }
 
-// gui-worker: a move's sources on this computer removed (only files whose
-// size is still the copied one, and never one that is its own copy under
-// another name), then their folders where empty. `copy`: where each was
-// copied on this computer (None: on the phone).
+/// A source on this computer a move removes once its copy is verified.
+struct Gone {
+    path: PathBuf,
+    size: u64,
+    /// Its time when it was copied.
+    mtime: i64,
+    /// Where it was copied on this computer (None: on the phone).
+    copy: Option<PathBuf>,
+}
+
+// gui-worker: a move's sources on this computer removed - only files whose
+// size and time are still the copied ones (012-robustness M2), and never
+// one that is its own copy under another name (012-correctness F1) - then
+// their folders where empty
 fn remove_local(
-    files_done: &[(PathBuf, u64, Option<PathBuf>)],
+    files_done: &[Gone],
     folders: &[PathBuf],
     report: &mut Report,
     cancel: &Cancel,
 ) -> Result<u64, AdbError> {
     let mut n = 0;
-    for (p, size, copy) in files_done {
+    for g in files_done {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
-        if copy.as_deref().is_some_and(|c| same_file(p, c)) {
+        let p = &g.path;
+        if g.copy.as_deref().is_some_and(|c| same_file(p, c)) {
             report.error(
                 p.display().to_string(),
                 "its copy is this file under another name: kept".into(),
@@ -431,10 +482,12 @@ fn remove_local(
             continue;
         }
         match fs::symlink_metadata(p) {
-            Ok(m) if m.is_file() && m.len() == *size => match fs::remove_file(p) {
-                Ok(()) => n += 1,
-                Err(e) => report.error(p.display().to_string(), format!("not removed: {e}")),
-            },
+            Ok(m) if m.is_file() && m.len() == g.size && mtime(&m) == g.mtime => {
+                match fs::remove_file(p) {
+                    Ok(()) => n += 1,
+                    Err(e) => report.error(p.display().to_string(), format!("not removed: {e}")),
+                }
+            }
             Ok(_) => report.error(
                 p.display().to_string(),
                 "changed since it was copied: kept".into(),
@@ -543,8 +596,17 @@ fn mtime(m: &fs::Metadata) -> i64 {
         .unwrap_or(0)
 }
 
-/// A file copied on this computer: (source, copy, size).
-pub type LocalPair = (PathBuf, PathBuf, u64);
+/// A file copied on this computer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalPair {
+    pub src: PathBuf,
+    pub dst: PathBuf,
+    pub size: u64,
+    /// The source's time when it was copied.
+    pub mtime: i64,
+    /// Its name was given a number (one name with another on the target).
+    pub collided: bool,
+}
 
 /// One local file to copy.
 struct LocalItem {
@@ -552,9 +614,10 @@ struct LocalItem {
     dst: PathBuf,
     size: u64,
     mtime: i64,
+    collided: bool,
 }
 
-// gui-worker: copies on this computer (ops::file_job's worker)
+// gui-worker: copies on this computer (ops::file_job's worker; the tests)
 pub fn copy_local(
     srcs: &[PathBuf],
     dest: &Path,
@@ -562,6 +625,23 @@ pub fn copy_local(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<(Report, Vec<LocalPair>), AdbError> {
+    let mut report = Report::default();
+    let mut done = Vec::new();
+    copy_local_into(srcs, dest, opts, cancel, on_progress, &mut report, &mut done)?;
+    Ok((report, done))
+}
+
+// gui-worker: as copy_local; what was done stays in `report` and `done`
+// when it ends with an error
+pub fn copy_local_into(
+    srcs: &[PathBuf],
+    dest: &Path,
+    opts: &Opts,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+    done: &mut Vec<LocalPair>,
+) -> Result<(), AdbError> {
     for s in srcs {
         if local_into_itself(s, dest) {
             return Err(AdbError::Refused(format!(
@@ -570,10 +650,11 @@ pub fn copy_local(
             )));
         }
     }
-    let mut report = Report::default();
     let mut dirs = Vec::new();
     let mut src_dirs = Vec::new();
     let mut items = Vec::new();
+    // (two of the job's names that are one name here: a number)
+    let mut top_taken = std::collections::HashSet::new();
     for s in srcs {
         let Some(name) = s.file_name() else {
             report.error(s.display().to_string(), "a path without a name".into());
@@ -593,13 +674,24 @@ pub fn copy_local(
                 continue;
             }
         };
-        let mut top = dest.join(name);
+        let (name, renumbered) = unique_name(&mut top_taken, name.to_os_string(), CASE_BLIND);
+        report.renamed += renumbered as u64;
+        let mut top = dest.join(&name);
         let here = in_dest_already(s, dest);
         if (here || opts.conflict == Conflict::Rename) && fs::symlink_metadata(&top).is_ok() {
-            top = dest.join(free_local_name(dest, name));
+            top = dest.join(free_local_name(dest, &name));
             report.renamed += 1;
         }
-        plan_local(s, &meta, top, &mut dirs, &mut src_dirs, &mut items, cancel)?;
+        plan_local(
+            s,
+            &meta,
+            (top, renumbered),
+            &mut dirs,
+            &mut src_dirs,
+            &mut items,
+            report,
+            cancel,
+        )?;
     }
     if local_onto_itself(&src_dirs, &dirs) {
         return Err(AdbError::Refused(
@@ -618,7 +710,21 @@ pub fn copy_local(
         ..Default::default()
     };
     on_progress(&p);
-    let mut done = Vec::new();
+    copy_items_local(items, opts.conflict, opts.keep_going, cancel, &mut p, on_progress, report, done)
+}
+
+// gui-worker: the planned files copied (copy_local's and move_local's)
+#[allow(clippy::too_many_arguments)]
+fn copy_items_local(
+    items: Vec<LocalItem>,
+    conflict: Conflict,
+    keep_going: bool,
+    cancel: &Cancel,
+    p: &mut Progress,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+    done: &mut Vec<LocalPair>,
+) -> Result<(), AdbError> {
     for it in items {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
@@ -634,7 +740,7 @@ pub fn copy_local(
                 true
             }
             Some(t) => {
-                let go = goes(opts.conflict, it.mtime, Some(mtime(t)));
+                let go = goes(conflict, it.mtime, Some(mtime(t)));
                 if !go {
                     report.skipped += 1;
                 }
@@ -643,14 +749,30 @@ pub fn copy_local(
             None => false,
         };
         if !skip {
-            match copy_file(&it.src, &it.dst, it.mtime, cancel) {
+            match copy_file(&it.src, &it.dst, it.mtime, target.is_some(), cancel) {
+                // (a file that changed while it was copied - still written -
+                // is copied as it was, but never counted whole: a move
+                // keeps it; 012-robustness M2)
+                Ok(n) if n != it.size => report.error(
+                    it.src.display().to_string(),
+                    format!(
+                        "changed while it was copied ({n} bytes, listed {}): the source is kept",
+                        it.size
+                    ),
+                ),
                 Ok(n) => {
                     report.files += 1;
                     report.bytes += n;
-                    done.push((it.src.clone(), it.dst.clone(), n));
+                    done.push(LocalPair {
+                        src: it.src.clone(),
+                        dst: it.dst.clone(),
+                        size: n,
+                        mtime: it.mtime,
+                        collided: it.collided,
+                    });
                 }
                 Err(AdbError::Cancelled) => return Err(AdbError::Cancelled),
-                Err(e) if opts.keep_going => {
+                Err(e) if keep_going => {
                     report.error(it.src.display().to_string(), e.to_string());
                 }
                 Err(e) => return Err(e),
@@ -658,20 +780,23 @@ pub fn copy_local(
         }
         p.files_done += 1;
         p.bytes_done += it.size;
-        on_progress(&p);
+        on_progress(p);
     }
-    Ok((report, done))
+    Ok(())
 }
 
-// gui-worker: a local source's plan (copy_local's; `dirs`: the target's
-// folders, `src_dirs`: the source's)
+// gui-worker: a local source's plan (copy_local's and move_local's;
+// `dirs`: the target's folders, `src_dirs`: the source's; names that are
+// one name here get a number - 012-robustness M3)
+#[allow(clippy::too_many_arguments)]
 fn plan_local(
     src: &Path,
     meta: &fs::Metadata,
-    top: PathBuf,
+    (top, collided): (PathBuf, bool),
     dirs: &mut Vec<PathBuf>,
     src_dirs: &mut Vec<PathBuf>,
     items: &mut Vec<LocalItem>,
+    report: &mut Report,
     cancel: &Cancel,
 ) -> Result<(), AdbError> {
     if meta.is_file() {
@@ -680,6 +805,7 @@ fn plan_local(
             dst: top,
             size: meta.len(),
             mtime: mtime(meta),
+            collided,
         });
         return Ok(());
     }
@@ -696,6 +822,7 @@ fn plan_local(
         }
         dirs.push(ddir.clone());
         src_dirs.push(sdir.clone());
+        let mut taken = std::collections::HashSet::new();
         for e in fs::read_dir(&sdir).map_err(|e| io_err(&sdir, e))? {
             if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
                 return Err(AdbError::TooLarge(
@@ -708,15 +835,22 @@ fn plan_local(
             let Ok(m) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let to = ddir.join(e.file_name());
+            if !m.is_dir() && !m.is_file() {
+                report.left += 1;
+                continue;
+            }
+            let (n, renumbered) = unique_name(&mut taken, e.file_name(), CASE_BLIND);
+            report.renamed += renumbered as u64;
+            let to = ddir.join(n);
             if m.is_dir() {
                 stack.push((path, to));
-            } else if m.is_file() {
+            } else {
                 items.push(LocalItem {
                     src: path,
                     dst: to,
                     size: m.len(),
                     mtime: mtime(&m),
+                    collided: renumbered,
                 });
             }
         }
@@ -724,8 +858,16 @@ fn plan_local(
     Ok(())
 }
 
-// gui-worker: one file copied through a part file, its time kept
-fn copy_file(src: &Path, dst: &Path, mtime: i64, cancel: &Cancel) -> Result<u64, AdbError> {
+// gui-worker: one file copied through a part file, its time kept; `over`:
+// the target was there and may be replaced (else its name is claimed only
+// while free: 012-robustness L2)
+fn copy_file(
+    src: &Path,
+    dst: &Path,
+    mtime: i64,
+    over: bool,
+    cancel: &Cancel,
+) -> Result<u64, AdbError> {
     // (a short name of its own: a name of 231-255 bytes leaves no room
     // for more - 012-correctness F4)
     let part = dst.with_file_name(format!(
@@ -756,7 +898,7 @@ fn copy_file(src: &Path, dst: &Path, mtime: i64, cancel: &Cancel) -> Result<u64,
             let _ = f
                 .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(mtime as u64));
         }
-        fs::rename(&part, dst).map_err(|e| io_err(dst, e))?;
+        buddy_device::transfer::place_local(&part, dst, over).map_err(|e| io_err(dst, e))?;
         Ok(n)
     })();
     if r.is_err() {
@@ -765,14 +907,16 @@ fn copy_file(src: &Path, dst: &Path, mtime: i64, cancel: &Cancel) -> Result<u64,
     r
 }
 
-// gui-worker: moves on this computer (ops::file_job's worker)
+// gui-worker: moves on this computer (ops::file_job's worker); what was
+// done so far stays in `report` when it ends with an error
 fn move_local(
     srcs: &[PathBuf],
     dest: &Path,
     conflict: Conflict,
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
-) -> Result<Report, AdbError> {
+    report: &mut Report,
+) -> Result<(), AdbError> {
     for s in srcs {
         refuse_local_root(s)?;
         if local_into_itself(s, dest) {
@@ -782,12 +926,12 @@ fn move_local(
             )));
         }
     }
-    let mut report = Report::default();
     let mut p = Progress {
         files_total: srcs.len() as u64,
         ..Default::default()
     };
     on_progress(&p);
+    let mut top_taken = std::collections::HashSet::new();
     for s in srcs {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
@@ -804,7 +948,10 @@ fn move_local(
             continue;
         }
         let Some(name) = s.file_name() else { continue };
-        let mut target = dest.join(name);
+        // (two of the job's names that are one name here: a number)
+        let (name, renumbered) = unique_name(&mut top_taken, name.to_os_string(), CASE_BLIND);
+        report.renamed += renumbered as u64;
+        let mut target = dest.join(&name);
         let existing = fs::symlink_metadata(&target).ok();
         let plan = match (&existing, conflict) {
             (None, _) => Some(false),
@@ -813,7 +960,7 @@ fn move_local(
             (Some(t), Conflict::Skip) if t.is_dir() && meta.is_dir() => Some(false),
             (Some(_), Conflict::Skip) => None,
             (Some(_), Conflict::Rename) => {
-                target = dest.join(free_local_name(dest, name));
+                target = dest.join(free_local_name(dest, &name));
                 report.renamed += 1;
                 Some(false)
             }
@@ -829,9 +976,11 @@ fn move_local(
             on_progress(&p);
             continue;
         };
-        let clash = existing.is_some() && !over && target == dest.join(name);
-        // a rename first: the same file system, nothing in the way
-        if !clash && fs::rename(s, &target).is_ok() {
+        let clash = existing.is_some() && !over && target == dest.join(&name);
+        // a rename first: the same file system, nothing in the way (a name
+        // that is free is claimed only while free: a hard link of a file,
+        // a folder's rename refuses a non-empty target)
+        if !clash && rename_into(s, &target, over, meta.is_dir()) {
             report.files += 1;
             report.bytes += if meta.is_file() { meta.len() } else { 0 };
             p.files_done += 1;
@@ -857,10 +1006,11 @@ fn move_local(
         plan_local(
             s,
             &meta,
-            target.clone(),
+            (target.clone(), renumbered),
             &mut dirs,
             &mut src_dirs,
             &mut items,
+            report,
             cancel,
         )?;
         if local_onto_itself(&src_dirs, &dirs) {
@@ -873,77 +1023,89 @@ fn move_local(
             on_progress(&p);
             continue;
         }
-        let mut r = Report::default();
+        let failed_before = report.failed();
         for d in &dirs {
             if let Err(e) = fs::create_dir_all(d) {
-                r.error(d.display().to_string(), e.to_string());
+                report.error(d.display().to_string(), e.to_string());
             }
         }
+        report.folders += dirs.len() as u64;
+        // (this source's files and bytes in the job's progress: a move that
+        // became a copy shows how far it is - 012-correctness F10)
+        p.files_total = p.files_total - 1 + items.len() as u64;
+        p.bytes_total += items.iter().map(|i| i.size).sum::<u64>();
         let mut done = Vec::new();
-        for it in items {
-            if cancel.is_cancelled() {
-                return Err(AdbError::Cancelled);
-            }
-            let go = match fs::symlink_metadata(&it.dst) {
-                Ok(t) if t.is_dir() => {
-                    r.error(
-                        it.dst.display().to_string(),
-                        "a folder is in its place".into(),
-                    );
-                    false
-                }
-                Ok(t) => {
-                    let g = goes(conflict, it.mtime, Some(mtime(&t)));
-                    if !g {
-                        r.skipped += 1;
-                    }
-                    g
-                }
-                Err(_) => true,
+        copy_items_local(
+            items,
+            conflict,
+            true,
+            cancel,
+            &mut p,
+            on_progress,
+            report,
+            &mut done,
+        )?;
+        if report.failed() > failed_before {
+            continue;
+        }
+        let total: u64 = done.iter().map(|d| d.size).sum();
+        let hash_all = total <= fileops::hash_limit();
+        let mut hashed = 0;
+        for d in &done {
+            let size_ok = fs::metadata(&d.dst).is_ok_and(|m| m.len() == d.size);
+            let hash_ok = if hash_all || d.collided {
+                hashed += 1;
+                sha256_local(&d.src, cancel)? == sha256_local(&d.dst, cancel)?
+            } else {
+                true
             };
-            if go {
-                match copy_file(&it.src, &it.dst, it.mtime, cancel) {
-                    Ok(n) => {
-                        r.files += 1;
-                        r.bytes += n;
-                        done.push((it.src, it.dst, n));
-                    }
-                    Err(AdbError::Cancelled) => return Err(AdbError::Cancelled),
-                    Err(e) => r.error(it.src.display().to_string(), e.to_string()),
-                }
+            if !size_ok || !hash_ok {
+                report.error(
+                    d.src.display().to_string(),
+                    "the copy differs from the source: the source is kept".into(),
+                );
             }
         }
-        if r.failed() == 0 {
-            let total: u64 = done.iter().map(|d| d.2).sum();
-            for (a, b, n) in &done {
-                let size_ok = fs::metadata(b).is_ok_and(|m| m.len() == *n);
-                let hash_ok =
-                    total > HASH_LIMIT || sha256_local(a, cancel)? == sha256_local(b, cancel)?;
-                if !size_ok || !hash_ok {
-                    r.error(
-                        a.display().to_string(),
-                        "the copy differs from the source: the source is kept".into(),
-                    );
-                }
-            }
-            if r.failed() == 0 {
-                if total <= HASH_LIMIT {
-                    r.hashed += done.len() as u64;
-                }
-                let gone: Vec<(PathBuf, u64, Option<PathBuf>)> = done
-                    .iter()
-                    .map(|(a, b, n)| (a.clone(), *n, Some(b.clone())))
-                    .collect();
-                let mut notes = Report::default();
-                r.deleted += remove_local(&gone, &folders, &mut notes, cancel)?;
-                r.add(&notes);
-            }
+        if report.failed() == failed_before {
+            report.hashed += hashed;
+            let gone: Vec<Gone> = done
+                .iter()
+                .map(|d| Gone {
+                    path: d.src.clone(),
+                    size: d.size,
+                    mtime: d.mtime,
+                    copy: Some(d.dst.clone()),
+                })
+                .collect();
+            let n = remove_local(&gone, &folders, report, cancel)?;
+            report.deleted += n;
         }
-        report.add(&r);
-        p.files_done += 1;
-        on_progress(&p);
     }
-    Ok(report)
+    Ok(())
+}
+
+/// A move on one file system: a rename. A file onto a free name is a hard
+/// link and then the source's removal, so a name taken meanwhile (another
+/// job) is never replaced; a folder's rename refuses a non-empty target
+/// itself. Where hard links are not there (FAT), a free name is checked
+/// and then renamed onto.
+// gui-worker: rename / hard_link
+fn rename_into(src: &Path, target: &Path, over: bool, dir: bool) -> bool {
+    if over || dir {
+        return fs::rename(src, target).is_ok();
+    }
+    match fs::hard_link(src, target) {
+        Ok(()) => {
+            if fs::remove_file(src).is_ok() {
+                true
+            } else {
+                let _ = fs::remove_file(target);
+                false
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => fs::symlink_metadata(target).is_err() && fs::rename(src, target).is_ok(),
+    }
 }
 
 // gui-worker: the pane's Delete on this computer (asked first; ops::delete_local)
@@ -969,9 +1131,22 @@ pub fn delete_local(paths: &[PathBuf], cancel: &Cancel) -> Result<u64, AdbError>
 }
 
 // gui-worker: the pane's Rename on this computer (ops::change)
+//
+// A name that differs only in case and finds the file itself (macOS,
+// Windows: case-blind) is renamed - never refused as "exists already"
+// (012-correctness F9, 012-ui L2).
 pub fn rename_local(from: &Path, to: &Path) -> Result<(), AdbError> {
     if fs::symlink_metadata(to).is_ok() {
-        return Err(AdbError::Refused("the new name exists already".into()));
+        let case_only = match (from.file_name(), to.file_name()) {
+            (Some(a), Some(b)) => {
+                let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
+                a != b && a.to_lowercase() == b.to_lowercase()
+            }
+            _ => false,
+        };
+        if !(case_only && from.parent() == to.parent() && same_file(from, to)) {
+            return Err(AdbError::Refused("the new name exists already".into()));
+        }
     }
     fs::rename(from, to).map_err(|e| io_err(from, e))
 }

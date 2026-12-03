@@ -368,20 +368,57 @@ pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
     Ok(())
 }
 
-/// Renames `from` to `to`; refused when `to` exists.
+/// Whether two names differ only in case (`photo.JPG`, `photo.jpg`).
+pub fn case_only(a: &[u8], b: &[u8]) -> bool {
+    a != b
+        && match (std::str::from_utf8(a), std::str::from_utf8(b)) {
+            (Ok(x), Ok(y)) => x.to_lowercase() == y.to_lowercase(),
+            _ => a.eq_ignore_ascii_case(b),
+        }
+}
+
+/// Renames `from` to `to`; refused when `to` exists - unless `to` is
+/// `from` itself under a name that differs only in case (the shared
+/// storage ignores case: `photo.JPG` -> `photo.jpg` finds the file
+/// itself), which goes through a temporary name (012-correctness F9).
 pub fn rename(dev: &Device, from: &[u8], to: &[u8]) -> Result<()> {
-    if stat(dev, to, &Ctl::timeout(SHORT))?.is_some() {
-        return Err(AdbError::Refused("the new name exists already".into()));
+    let ctl = Ctl::timeout(SHORT);
+    if stat(dev, to, &ctl)?.is_some() {
+        let same_folder = normalize(&parent(from)) == normalize(&parent(to));
+        let itself = same_folder
+            && case_only(base_name(from), base_name(to))
+            && {
+                let r = resolve(dev, &[from.to_vec(), to.to_vec()], &Cancel::new())?;
+                r[0].id.is_some() && r[0].same(&r[1])
+            };
+        if !itself {
+            return Err(AdbError::Refused("the new name exists already".into()));
+        }
+        let tmp = join(
+            &parent(from),
+            format!(".buddy-rename-{}", &buddy_adb::shell::marker()[..12]).as_bytes(),
+        );
+        dev.run_ok(
+            &Cmd::new("mv")
+                .lit("-n")
+                .lit("--")
+                .path(from)?
+                .path(&tmp)?
+                .and(Cmd::new("mv").lit("-n").lit("--").path(&tmp)?.path(to)?),
+            &ctl,
+        )?;
+        return Ok(());
     }
     dev.run_ok(
         &Cmd::new("mv").lit("-n").lit("--").path(from)?.path(to)?,
-        &Ctl::timeout(SHORT),
+        &ctl,
     )?;
     Ok(())
 }
 
 pub use crate::transfer::{
-    Conflict, Copied, FileError, Opts, Progress, Report, pull, pull_with, push, push_with,
+    Conflict, Copied, FileError, Opts, Progress, Report, pull, pull_many, pull_with, push,
+    push_many, push_with,
 };
 
 pub(crate) fn mtime_secs(m: &fs::Metadata) -> i64 {

@@ -1,0 +1,223 @@
+//! Review 012 (robustness M3, correctness F2, F9): names that are one name
+//! on the target. The phone's shared storage ignores case, and so do
+//! Windows and macOS: `README` and `readme`, or two of a job's sources
+//! that meet in one folder, never overwrite each other - one gets a
+//! number - and a move hashes them whatever the job's size.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axross_android_buddy::fileops::{self, Dest, FileJob, Srcs};
+use buddy_adb::{Adb, Cancel, Ctl, Server, Transport};
+use buddy_device::Device;
+use buddy_device::files::{self, Conflict};
+use buddy_device::identity;
+use buddy_device::transfer::{phone_case_blind, unique_bytes, unique_name};
+use buddy_fake::{FakeServer, Node, Phone, tree};
+
+fn device(f: &FakeServer, serial: &str, id: u64) -> Device {
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    Device::open(
+        &adb,
+        &Transport {
+            serial: serial.into(),
+            transport_id: Some(id),
+        },
+        &Ctl::timeout(Duration::from_secs(5)),
+    )
+    .unwrap()
+}
+
+fn tmpdir(name: &str) -> PathBuf {
+    let base = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let d = base.join(format!("buddy-fmc-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn phone_files(f: &FakeServer, id: u64, under: &[u8]) -> Vec<(String, Vec<u8>)> {
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .files
+        .iter()
+        .filter(|(k, _)| k.starts_with(under))
+        .filter_map(|(k, n)| match n {
+            Node::File { data, .. } => Some((String::from_utf8_lossy(k).into_owned(), data.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn which_phone_folders_ignore_case() {
+    assert!(phone_case_blind(b"/sdcard/Download"));
+    assert!(phone_case_blind(b"/storage/emulated/0"));
+    assert!(phone_case_blind(b"/mnt/user/0/emulated/0/x"));
+    assert!(phone_case_blind(b"/data/media/0/DCIM"));
+    assert!(!phone_case_blind(b"/data/local/tmp"));
+    assert!(!phone_case_blind(b"/data"));
+    let mut taken = Default::default();
+    assert_eq!(unique_bytes(&mut taken, b"README", true), (b"README".to_vec(), false));
+    assert_eq!(
+        unique_bytes(&mut taken, b"readme", true),
+        (b"readme (2)".to_vec(), true)
+    );
+    let mut taken = Default::default();
+    assert!(!unique_bytes(&mut taken, b"a.TXT", false).1);
+    assert!(!unique_bytes(&mut taken, b"a.txt", false).1);
+    // (what a pull to Windows or macOS does with the same two)
+    let mut taken = Default::default();
+    assert!(!unique_name(&mut taken, "A.txt".into(), true).1);
+    assert_eq!(
+        unique_name(&mut taken, "a.txt".into(), true),
+        ("a (2).txt".into(), true)
+    );
+    assert!(files::case_only(b"photo.JPG", b"photo.jpg"));
+    assert!(!files::case_only(b"photo.jpg", b"photo.jpg"));
+    assert!(!files::case_only(b"photo.jpg", b"photo.png"));
+}
+
+/// A Linux folder with README and readme, pushed to the phone's storage
+/// with "skip": both arrive (one as "readme (2)"); into /data/local/tmp
+/// (case-sensitive) both keep their names.
+#[test]
+fn case_pairs_pushed_to_the_storage_both_arrive() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CASE1", Phone::default());
+    let dev = device(&f, "CASE1", id);
+    let dir = tmpdir("push");
+    let src = dir.join("kernel");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("README"), b"upper").unwrap();
+    std::fs::write(src.join("readme"), b"lower").unwrap();
+    // two of the job's sources that meet in one folder
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::create_dir_all(dir.join("b")).unwrap();
+    std::fs::write(dir.join("a/Notes.txt"), b"from a").unwrap();
+    std::fs::write(dir.join("b/notes.txt"), b"from b").unwrap();
+    let job = FileJob {
+        srcs: Srcs::Pc(vec![
+            src.clone(),
+            dir.join("a/Notes.txt"),
+            dir.join("b/notes.txt"),
+        ]),
+        dest: Dest::Phone(b"/sdcard/Download".to_vec()),
+        moving: false,
+        conflict: Conflict::Skip,
+    };
+    let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {}).unwrap();
+    assert_eq!(r.files, 4, "{r:?}");
+    assert!(r.renamed >= 2, "{r:?}");
+    let got = phone_files(&f, id, b"/sdcard/Download/");
+    let bodies: Vec<&[u8]> = got.iter().map(|(_, d)| d.as_slice()).collect();
+    for want in [&b"upper"[..], b"lower", b"from a", b"from b"] {
+        assert!(bodies.contains(&want), "{want:?} lost: {got:?}");
+    }
+    // no two names on the phone that are one name there
+    let mut folded: Vec<String> = got.iter().map(|(n, _)| n.to_lowercase()).collect();
+    folded.sort();
+    let n = folded.len();
+    folded.dedup();
+    assert_eq!(folded.len(), n, "{got:?}");
+    // /data is case-sensitive: the names stay
+    let job = FileJob {
+        srcs: Srcs::Pc(vec![src.clone()]),
+        dest: Dest::Phone(b"/data/local/tmp".to_vec()),
+        moving: false,
+        conflict: Conflict::Skip,
+    };
+    let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {}).unwrap();
+    assert_eq!((r.files, r.renamed), (2, 0), "{r:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A move of case pairs to the storage above the hash limit: the files
+/// whose names collided are hashed anyway, and every source's content is
+/// somewhere when the job ends.
+#[test]
+fn a_big_move_of_case_pairs_hashes_them_and_loses_nothing() {
+    let f = FakeServer::start();
+    let id = f.add_phone("CASE2", Phone::default());
+    let dev = device(&f, "CASE2", id);
+    let me = identity::read(&dev).unwrap();
+    let dir = tmpdir("move");
+    let src = dir.join("tree");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("Makefile"), vec![b'M'; 3000]).unwrap();
+    std::fs::write(src.join("makefile"), vec![b'm'; 3000]).unwrap();
+    std::fs::write(src.join("other"), vec![b'o'; 3000]).unwrap();
+    let job = FileJob {
+        srcs: Srcs::Pc(vec![src.clone()]),
+        dest: Dest::Phone(b"/sdcard/Download".to_vec()),
+        moving: true,
+        conflict: Conflict::Skip,
+    };
+    let r = buddy_device::fileops::with_hash_limit(1024, || {
+        fileops::run(Some(&dev), &job, Some(&me), &Cancel::new(), &mut |_| {})
+    })
+    .unwrap();
+    assert_eq!(r.failed(), 0, "{r:?}");
+    assert_eq!(r.hashed, 1, "only the renumbered one: {r:?}");
+    assert_eq!(r.deleted, 3, "{r:?}");
+    let got = phone_files(&f, id, b"/sdcard/Download/tree/");
+    for b in [b'M', b'm', b'o'] {
+        assert!(
+            got.iter().any(|(_, d)| d == &vec![b; 3000]),
+            "{} lost: {got:?}",
+            b as char
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Inside the phone: /data/local/tmp's A and a copied to the storage, and
+/// pulled together to this computer (on a case-blind one: a number).
+#[test]
+fn case_pairs_copied_inside_the_phone_and_pulled_both_arrive() {
+    let f = FakeServer::start();
+    let mut p = Phone::default();
+    p.files.extend(tree(&[
+        (b"/data/local/tmp/pair/A.txt", b"big a"),
+        (b"/data/local/tmp/pair/a.txt", b"small a"),
+    ]));
+    let id = f.add_phone("CASE3", p);
+    let dev = device(&f, "CASE3", id);
+    let (r, _) = buddy_device::fileops::copy_within(
+        &dev,
+        &[b"/data/local/tmp/pair".to_vec()],
+        b"/sdcard",
+        &files::Opts::manager(Conflict::Skip),
+        &Cancel::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!((r.files, r.failed()), (2, 0), "{r:?}");
+    assert_eq!(r.renamed, 1, "{r:?}");
+    let got = phone_files(&f, id, b"/sdcard/pair/");
+    assert_eq!(got.len(), 2, "{got:?}");
+    // pulled together: both arrive here, whatever this file system is
+    let dir = tmpdir("pull");
+    let job = FileJob {
+        srcs: Srcs::Phone(vec![
+            b"/data/local/tmp/pair/A.txt".to_vec(),
+            b"/data/local/tmp/pair/a.txt".to_vec(),
+        ]),
+        dest: Dest::Pc(dir.clone()),
+        moving: false,
+        conflict: Conflict::Overwrite,
+    };
+    let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {}).unwrap();
+    assert_eq!(r.files, 2, "{r:?}");
+    let mut bodies: Vec<Vec<u8>> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read(e.path()).unwrap())
+        .collect();
+    bodies.sort();
+    assert_eq!(bodies, vec![b"big a".to_vec(), b"small a".to_vec()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

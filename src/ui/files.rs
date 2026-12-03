@@ -186,14 +186,26 @@ pub struct SyncDialog {
     cancel: Cancel,
 }
 
-/// A name a user typed for a new folder or a rename: one name, not a path.
-fn valid_name(n: &str) -> bool {
-    !n.is_empty()
-        && !n.contains('/')
-        && !n.contains('\0')
-        && n != "."
-        && n != ".."
-        && !(cfg!(windows) && n.contains('\\'))
+/// What is wrong with a name a user typed for a new folder or a rename
+/// (one name, not a path; on Windows also no character, end or device
+/// name Windows refuses); None when it is fine (012-ui L2: said, never
+/// dropped without a word).
+fn name_problem(n: &str, side: Side) -> Option<String> {
+    if n.is_empty() {
+        return Some("a name is needed".into());
+    }
+    if n == "." || n == ".." {
+        return Some(format!("\"{n}\" is not a name"));
+    }
+    if n.contains('/') || n.contains('\0') {
+        return Some("a name can't hold \"/\" (it is one name, not a path)".into());
+    }
+    if side == Side::Pc && cfg!(windows) && files::windows_name(n.as_bytes()).1 {
+        return Some(
+            "Windows takes no name with < > : \" / \\ | ? *, a dot or space at its end, or a device name (CON, NUL, COM1...)".into(),
+        );
+    }
+    None
 }
 
 impl FilesPane {
@@ -1388,7 +1400,10 @@ impl FilesPane {
             if let Some(ok) = done {
                 let name = std::mem::take(name);
                 self.new_folder = None;
-                if ok && valid_name(&name) {
+                let problem = ok.then(|| name_problem(&name, side)).flatten();
+                if let Some(p) = problem {
+                    self.note = Some(format!("Not made: {p}."));
+                } else if ok {
                     match side {
                         Side::Phone => ops::change(
                             jobs,
@@ -1408,7 +1423,8 @@ impl FilesPane {
                 }
             }
         }
-        if let Some((_, from, name)) = &mut self.rename {
+        if let Some((side, from, name)) = &mut self.rename {
+            let side = *side;
             let mut done = None;
             ui.horizontal(|ui| {
                 let l = ui.label("New name:");
@@ -1427,7 +1443,10 @@ impl FilesPane {
             if let Some(ok) = done {
                 let (from, name) = (from.clone(), std::mem::take(name));
                 self.rename = None;
-                if ok && valid_name(&name) {
+                let problem = ok.then(|| name_problem(&name, side)).flatten();
+                if let Some(p) = problem {
+                    self.note = Some(format!("Not renamed: {p}."));
+                } else if ok {
                     let change = match from {
                         Target::Phone(from, _) => {
                             let to = files::join(&files::parent(&from), name.as_bytes());

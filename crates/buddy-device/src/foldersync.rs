@@ -180,6 +180,7 @@ pub fn plan(
             dst: join(phone_root, rel),
             size: m.size,
             mtime: m.mtime,
+            collided: false,
         });
     };
     let pull = |plan: &mut SyncPlan, rel: &[u8], m: Meta| {
@@ -190,6 +191,7 @@ pub fn plan(
             dst: pc_path(pc_root, rel),
             size: m.size,
             mtime: m.mtime,
+            collided: false,
         });
     };
     let to_phone = matches!(dir, Direction::ToPhone | Direction::Both);
@@ -287,7 +289,8 @@ pub fn run(
         ..Default::default()
     };
     on_progress(&progress);
-    let mut report = transfer::run_lanes(
+    let mut report = Report::default();
+    transfer::run_lanes(
         dev,
         plan.items,
         &transfer::Opts {
@@ -298,6 +301,7 @@ pub fn run(
         &mut progress,
         on_progress,
         &mut Vec::new(),
+        &mut report,
     )?;
     report.folders += (plan.dirs_pc.len() + plan.dirs_phone.len()) as u64;
     Ok(report)

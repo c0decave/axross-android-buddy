@@ -27,6 +27,26 @@ use crate::{Cmd, Device, SHORT};
 /// together are at most this large (the phone hashes; above this only the
 /// sizes are compared).
 pub const HASH_LIMIT: u64 = 512 * 1024 * 1024;
+
+thread_local! {
+    static LIMIT: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The hash limit in force on this thread: [`HASH_LIMIT`], or what
+/// [`with_hash_limit`] set (the tests: a job "above the limit" without
+/// half a gigabyte in memory).
+pub fn hash_limit() -> u64 {
+    LIMIT.with(|l| l.get()).unwrap_or(HASH_LIMIT)
+}
+
+/// Runs `f` with another hash limit on this thread (the tests).
+#[doc(hidden)]
+pub fn with_hash_limit<R>(limit: u64, f: impl FnOnce() -> R) -> R {
+    let before = LIMIT.with(|l| l.replace(Some(limit)));
+    let r = f();
+    LIMIT.with(|l| l.set(before));
+    r
+}
 /// Files copied by one command at most ...
 const COPY_BATCH: usize = 64;
 /// ... and at most this many bytes of them.
@@ -152,8 +172,28 @@ pub fn tree_size(dev: &Device, path: &[u8], cancel: &Cancel) -> Result<Size> {
     Ok(size)
 }
 
-/// A file copied inside the phone: (source, copy, size).
-pub type Pair = (Vec<u8>, Vec<u8>, u64);
+/// A file copied inside the phone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pair {
+    pub src: Vec<u8>,
+    pub dst: Vec<u8>,
+    pub size: u64,
+    /// The source's time as it was listed (checked again before a move
+    /// removes it: 012-robustness M2).
+    pub mtime: i64,
+    /// Its name was given a number (one name with another on the target):
+    /// a move hashes it whatever the job's size.
+    pub collided: bool,
+}
+
+/// A source a move removes once its copy is verified: its size and time
+/// as they were copied, checked again first.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    pub path: Vec<u8>,
+    pub size: u64,
+    pub mtime: i64,
+}
 
 /// One file to copy.
 struct Item {
@@ -161,6 +201,8 @@ struct Item {
     dst: Vec<u8>,
     size: u64,
     mtime: i64,
+    /// Its name was given a number (one name with another on the target).
+    collided: bool,
 }
 
 /// What [`check_targets`] found: each source, each source's folder and
@@ -265,13 +307,44 @@ pub fn copy_within(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<(Report, Vec<Pair>)> {
+    let mut report = Report::default();
+    let mut pairs = Vec::new();
+    copy_within_into(
+        dev,
+        srcs,
+        dest,
+        opts,
+        cancel,
+        on_progress,
+        &mut report,
+        &mut pairs,
+    )?;
+    Ok((report, pairs))
+}
+
+/// As [`copy_within`]; what was done so far stays in `report` and `pairs`
+/// when it ends with an error (a cancel, the cable: 012-robustness L1).
+#[allow(clippy::too_many_arguments)]
+pub fn copy_within_into(
+    dev: &Device,
+    srcs: &[Vec<u8>],
+    dest: &[u8],
+    opts: &Opts,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+    pairs: &mut Vec<Pair>,
+) -> Result<()> {
     let checked = check_targets(dev, srcs, dest, false, cancel)?;
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-    let mut report = Report::default();
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
     let mut src_dirs: Vec<Vec<u8>> = Vec::new();
+    // (names that are one name in the target folder - case, on the shared
+    // storage - get a number across the job's sources: 012-robustness M3)
+    let blind = crate::transfer::phone_case_blind(dest);
+    let mut top_taken = std::collections::HashSet::new();
     for (k, src) in srcs.iter().enumerate() {
         let Some(st) = s.stat(src)? else {
             report.error(
@@ -280,7 +353,9 @@ pub fn copy_within(
             );
             continue;
         };
-        let name = base_name(src).to_vec();
+        let (name, renumbered) =
+            crate::transfer::unique_bytes(&mut top_taken, base_name(src), blind);
+        report.renamed += renumbered as u64;
         let mut top = join(dest, &name);
         // (a copy into its own folder - by any name -, or a clash with
         // Rename: a free name)
@@ -292,7 +367,12 @@ pub fn copy_within(
             );
             report.renamed += 1;
         }
-        plan(&mut s, src, &st, top, &mut dirs, &mut src_dirs, &mut items, cancel)?;
+        let into = Into {
+            top,
+            blind,
+            collided: renumbered,
+        };
+        plan(&mut s, src, &st, into, &mut dirs, &mut src_dirs, &mut items, report, cancel)?;
     }
     if s.usable() {
         s.quit();
@@ -304,30 +384,40 @@ pub fn copy_within(
     }
     crate::transfer::mkdir_many(dev, &dirs, cancel)?;
     report.folders += dirs.len() as u64;
-    let (r, pairs) = copy_items(dev, items, opts, cancel, on_progress)?;
-    report.add(&r);
-    Ok((report, pairs))
+    copy_items(dev, items, opts, cancel, on_progress, report, pairs)
 }
 
-/// A source's folders and files, its copy under `top` (`dirs`: the
-/// target's folders, `src_dirs`: the source's).
+/// Where a source's copy goes: its top name, whether the target's names
+/// are case-blind, and whether its top name was given a number.
+struct Into {
+    top: Vec<u8>,
+    blind: bool,
+    collided: bool,
+}
+
+/// A source's folders and files, its copy under `into.top` (`dirs`: the
+/// target's folders, `src_dirs`: the source's). Links and device nodes
+/// inside a folder are left (as a pull leaves them) and counted in
+/// `report.left` (012-robustness I3).
 #[allow(clippy::too_many_arguments)]
 fn plan(
     s: &mut Sync,
     src: &[u8],
     st: &FileStat,
-    top: Vec<u8>,
+    into: Into,
     dirs: &mut Vec<Vec<u8>>,
     src_dirs: &mut Vec<Vec<u8>>,
     items: &mut Vec<Item>,
+    report: &mut Report,
     cancel: &Cancel,
 ) -> Result<()> {
     if st.is_file() {
         items.push(Item {
             src: src.to_vec(),
-            dst: top,
+            dst: into.top,
             size: st.size,
             mtime: st.mtime,
+            collided: into.collided,
         });
         return Ok(());
     }
@@ -337,33 +427,39 @@ fn plan(
             buddy_adb::text::show_bytes(src, 200)
         )));
     }
-    let mut stack = vec![(src.to_vec(), top)];
+    let mut stack = vec![(src.to_vec(), into.top)];
     while let Some((sdir, ddir)) = stack.pop() {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
         dirs.push(ddir.clone());
         src_dirs.push(sdir.clone());
+        let mut taken = std::collections::HashSet::new();
         for e in s.list(&sdir, MAX_ENTRIES)? {
             if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
                 return Err(AdbError::TooLarge(
                     "the folder tree (over a million entries)",
                 ));
             }
+            if !e.stat.is_dir() && !e.stat.is_file() {
+                report.left += 1;
+                continue;
+            }
             let from = join(&sdir, &e.name);
-            let to = join(&ddir, &e.name);
+            let (n, renumbered) = crate::transfer::unique_bytes(&mut taken, &e.name, into.blind);
+            report.renamed += renumbered as u64;
+            let to = join(&ddir, &n);
             if e.stat.is_dir() {
                 stack.push((from, to));
-            } else if e.stat.is_file() {
+            } else {
                 items.push(Item {
                     src: from,
                     dst: to,
                     size: e.stat.size,
                     mtime: e.stat.mtime,
+                    collided: renumbered,
                 });
             }
-            // (links and device nodes inside a folder are left, as a pull
-            // leaves them)
         }
     }
     Ok(())
@@ -377,9 +473,9 @@ fn copy_items(
     opts: &Opts,
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
-) -> Result<(Report, Vec<Pair>)> {
-    let mut report = Report::default();
-    let mut pairs = Vec::new();
+    report: &mut Report,
+    pairs: &mut Vec<Pair>,
+) -> Result<()> {
     let mut p = Progress {
         files_total: items.len() as u64,
         bytes_total: items.iter().map(|i| i.size).sum(),
@@ -387,13 +483,15 @@ fn copy_items(
     };
     on_progress(&p);
     if items.is_empty() {
-        return Ok((report, pairs));
+        return Ok(());
     }
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-    let mut batch: Vec<(Item, Vec<u8>)> = Vec::new();
+    let mut batch: Vec<(Item, Vec<u8>, String)> = Vec::new();
     let mut batch_bytes = 0u64;
     let mut cmds: Vec<Cmd> = Vec::new();
+    let mark = buddy_adb::shell::marker();
+    let mut tokens = 0u64;
     let mut it = items.into_iter().peekable();
     while let Some(item) = it.next() {
         if cancel.is_cancelled() {
@@ -444,6 +542,12 @@ fn copy_items(
         // every run: a rerun after an unplug writes over what a cut copy
         // left - 012-correctness F4, 012-robustness L3)
         let part = crate::files::remote_part(&item.dst, item.size, item.mtime);
+        // (`mv -n` onto a name that was free: never onto a file another
+        // job put there meanwhile; and each file's own token after it, so
+        // a copy is counted only by the job whose command put it there -
+        // 012-robustness L2)
+        let token = format!("{mark}-{}", tokens);
+        tokens += 1;
         let c = Cmd::new("cp")
             .lit("-p")
             .lit("--")
@@ -451,14 +555,15 @@ fn copy_items(
             .path(&part)?
             .and(
                 Cmd::new("mv")
-                    .lit("-f")
+                    .lit(if target.is_some() { "-f" } else { "-n" })
                     .lit("--")
                     .path(&part)?
                     .path(&item.dst)?,
-            );
+            )
+            .and(Cmd::new("echo").arg(&token)?);
         batch_bytes += item.size;
         cmds.push(c);
-        batch.push((item, part));
+        batch.push((item, part, token));
         let full = batch.len() >= COPY_BATCH || batch_bytes >= COPY_BYTES || it.peek().is_none();
         if full {
             run_batch(
@@ -470,8 +575,8 @@ fn copy_items(
                 batch_bytes,
                 opts,
                 cancel,
-                &mut report,
-                &mut pairs,
+                report,
+                pairs,
                 &mut p,
             )?;
             batch_bytes = 0;
@@ -488,8 +593,8 @@ fn copy_items(
             batch_bytes,
             opts,
             cancel,
-            &mut report,
-            &mut pairs,
+            report,
+            pairs,
             &mut p,
         )?;
         on_progress(&p);
@@ -497,7 +602,7 @@ fn copy_items(
     if s.usable() {
         s.quit();
     }
-    Ok((report, pairs))
+    Ok(())
 }
 
 /// One batch's commands run, then each copy checked.
@@ -507,7 +612,7 @@ fn run_batch(
     s: &mut Sync,
     ctl: &Ctl,
     cmds: Vec<Cmd>,
-    batch: Vec<(Item, Vec<u8>)>,
+    batch: Vec<(Item, Vec<u8>, String)>,
     bytes: u64,
     opts: &Opts,
     cancel: &Cancel,
@@ -518,19 +623,21 @@ fn run_batch(
     // (a long copy prints nothing: its time limit grows with its size, at
     // 10 MB/s at the least)
     let limit = Duration::from_secs(120 + bytes / (10 * 1024 * 1024));
+    let mut said: Vec<u8> = Vec::new();
     let r = (|| -> Result<()> {
         for c in dev.joined(cmds) {
             if cancel.is_cancelled() {
                 return Err(AdbError::Cancelled);
             }
             dev.still_same(cancel)?;
-            dev.run(&c, &Ctl::timeout(limit).with_cancel(cancel))?;
+            let o = dev.run(&c, &Ctl::timeout(limit).with_cancel(cancel))?;
+            said.extend_from_slice(&o.stdout);
         }
         Ok(())
     })();
     if let Err(e) = r {
         // (the parts of this batch removed while the phone is there)
-        let parts: Vec<Vec<u8>> = batch.iter().map(|(_, part)| part.clone()).collect();
+        let parts: Vec<Vec<u8>> = batch.iter().map(|(_, part, _)| part.clone()).collect();
         if dev.still_same(&Cancel::new()).is_ok()
             && let Ok(cmds) = dev.with_paths(&Cmd::new("rm").lit("-f").lit("--"), &parts)
         {
@@ -544,19 +651,26 @@ fn run_batch(
         dev.still_same(cancel)?;
         *s = Sync::open(&dev.adb, &dev.t, &dev.features, ctl)?;
     }
+    let said: std::collections::HashSet<&[u8]> = said.split(|&c| c == b'\n').collect();
     let mut left = Vec::new();
-    for (item, part) in batch {
+    for (item, part, token) in batch {
         p.files_done += 1;
         p.bytes_done += item.size;
         let placed = match s.stat(&item.dst)? {
             Some(st) => s.size_is(st.size, item.size),
             None => false,
         };
-        let done = placed && s.stat(&part)?.is_none();
+        let done = placed && said.contains(token.as_bytes()) && s.stat(&part)?.is_none();
         if done {
             report.files += 1;
             report.bytes += item.size;
-            pairs.push((item.src, item.dst, item.size));
+            pairs.push(Pair {
+                src: item.src,
+                dst: item.dst,
+                size: item.size,
+                mtime: item.mtime,
+                collided: item.collided,
+            });
         } else {
             let shown = buddy_adb::text::show_bytes(&item.src, 200);
             if !opts.keep_going {
@@ -575,28 +689,35 @@ fn run_batch(
 }
 
 /// Copies verified: each copy's SHA-256 is its source's (the sizes were
-/// checked already). Ok(number hashed) - 0 above [`HASH_LIMIT`]; Err with
-/// the files that differ.
+/// checked already). Ok(number hashed) - above [`hash_limit`] only the
+/// files whose names collided; Err with the files that differ.
 pub fn verify_pairs(
     dev: &Device,
     pairs: &[Pair],
     cancel: &Cancel,
 ) -> Result<std::result::Result<u64, Vec<String>>> {
-    let total: u64 = pairs.iter().map(|p| p.2).sum();
-    if total > HASH_LIMIT || pairs.is_empty() {
+    let total: u64 = pairs.iter().map(|p| p.size).sum();
+    // (above the limit only the files whose names were given a number -
+    // one name with another on a case-blind target - are hashed)
+    let pairs: Vec<&Pair> = if total > hash_limit() {
+        pairs.iter().filter(|p| p.collided).collect()
+    } else {
+        pairs.iter().collect()
+    };
+    if pairs.is_empty() {
         return Ok(Ok(0));
     }
     let mut paths = Vec::with_capacity(pairs.len() * 2);
-    for (a, b, _) in pairs {
-        paths.push(a.clone());
-        paths.push(b.clone());
+    for p in &pairs {
+        paths.push(p.src.clone());
+        paths.push(p.dst.clone());
     }
     let sums = sha256_many(dev, &paths, cancel)?;
     let mut bad = Vec::new();
-    for (k, (a, _, _)) in pairs.iter().enumerate() {
+    for (k, p) in pairs.iter().enumerate() {
         let (x, y) = (&sums[2 * k], &sums[2 * k + 1]);
         if x.is_none() || x != y {
-            bad.push(buddy_adb::text::show_bytes(a, 200));
+            bad.push(buddy_adb::text::show_bytes(&p.src, 200));
         }
     }
     Ok(if bad.is_empty() {
@@ -609,23 +730,52 @@ pub fn verify_pairs(
 /// Removes the sources a move copied: the files, then their folders
 /// (deepest first) where they are empty now. `folders`: the folders of
 /// the move's sources (`rmdir` leaves one that still holds something).
+/// Each file is looked at again first: one whose size or time is no
+/// longer what was copied (still being written, changed since) is kept
+/// and noted in `report` (012-robustness M2). Returns how many went.
 pub fn remove_sources(
     dev: &Device,
-    files_done: &[Vec<u8>],
+    files_done: &[Source],
     folders: &[Vec<u8>],
+    report: &mut Report,
     cancel: &Cancel,
 ) -> Result<u64> {
     // the files: `rm -f`, never recursive (a folder that took a copied
     // file's place since is not removed), each checked against the roots
-    for p in files_done {
-        if !files::may_delete(p) {
+    for f in files_done {
+        if !files::may_delete(&f.path) {
             return Err(AdbError::Refused(format!(
                 "{} is never deleted",
-                buddy_adb::text::show_bytes(p, 200)
+                buddy_adb::text::show_bytes(&f.path, 200)
             )));
         }
     }
-    for c in dev.with_paths(&Cmd::new("rm").lit("-f").lit("--"), files_done)? {
+    let ctl = Ctl::stall(STALL).with_cancel(cancel);
+    let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+    let mut gone: Vec<Vec<u8>> = Vec::with_capacity(files_done.len());
+    for f in files_done {
+        if cancel.is_cancelled() {
+            return Err(AdbError::Cancelled);
+        }
+        if !s.usable() {
+            dev.still_same(cancel)?;
+            s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+        }
+        match s.lstat(&f.path)? {
+            None => {}
+            Some(st) if st.is_file() && s.size_is(st.size, f.size) && st.mtime == f.mtime => {
+                gone.push(f.path.clone());
+            }
+            Some(_) => report.error(
+                buddy_adb::text::show_bytes(&f.path, 200),
+                "changed since it was copied: kept on the phone".into(),
+            ),
+        }
+    }
+    if s.usable() {
+        s.quit();
+    }
+    for c in dev.with_paths(&Cmd::new("rm").lit("-f").lit("--"), &gone)? {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
@@ -635,6 +785,7 @@ pub fn remove_sources(
             &Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel),
         )?;
     }
+    let n = gone.len() as u64;
     let mut dirs: Vec<Vec<u8>> = folders
         .iter()
         .filter(|d| files::may_delete(d))
@@ -658,7 +809,7 @@ pub fn remove_sources(
             &Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel),
         );
     }
-    Ok(files_done.len() as u64)
+    Ok(n)
 }
 
 /// The folders of a source on the phone, itself first (empty when it is a
@@ -710,12 +861,27 @@ pub fn move_within(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
+    let mut report = Report::default();
+    move_within_into(dev, srcs, dest, conflict, cancel, on_progress, &mut report)?;
+    Ok(report)
+}
+
+/// As [`move_within`]; what was done so far stays in `report` when it
+/// ends with an error (a cancel, the cable: 012-robustness L1).
+pub fn move_within_into(
+    dev: &Device,
+    srcs: &[Vec<u8>],
+    dest: &[u8],
+    conflict: Conflict,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+) -> Result<()> {
     if srcs.is_empty() {
-        return Ok(Report::default());
+        return Ok(());
     }
     let checked = check_targets(dev, srcs, dest, true, cancel)?;
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
-    let mut report = Report::default();
     let mut p = Progress {
         files_total: srcs.len() as u64,
         ..Default::default()
@@ -727,6 +893,8 @@ pub fn move_within(
         Err(e) if e.is_connection() => return Err(e),
         Err(_) => None,
     };
+    let blind = crate::transfer::phone_case_blind(dest);
+    let mut top_taken = std::collections::HashSet::new();
     for (k, src) in srcs.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
@@ -744,7 +912,10 @@ pub fn move_within(
             on_progress(&p);
             continue;
         }
-        let name = base_name(src).to_vec();
+        // (two of the job's names that are one name there: a number)
+        let (name, renumbered) =
+            crate::transfer::unique_bytes(&mut top_taken, base_name(src), blind);
+        report.renamed += renumbered as u64;
         let mut target = join(dest, &name);
         if lst.is_symlink() {
             // a link moves as the link (`mv` keeps it one): never what it
@@ -872,8 +1043,42 @@ pub fn move_within(
             s.quit();
         }
         let opts = Opts::manager(conflict);
-        let (mut r, pairs) = match copy_one(dev, src, &target, &opts, cancel) {
-            Ok(x) => x,
+        let failed_before = report.failed();
+        let mut pairs = Vec::new();
+        // (this source's files and bytes in the job's progress: a move that
+        // became a copy shows how far it is - 012-correctness F10)
+        let base = p.clone();
+        let mut last = p.clone();
+        let into = Into {
+            top: target.clone(),
+            blind,
+            collided: renumbered,
+        };
+        let r = copy_one(
+            dev,
+            src,
+            into,
+            &opts,
+            cancel,
+            &mut |q| {
+                let mut x = base.clone();
+                x.files_total = base.files_total - 1 + q.files_total;
+                x.files_done = base.files_done + q.files_done;
+                x.bytes_total = base.bytes_total + q.bytes_total;
+                x.bytes_done = base.bytes_done + q.bytes_done;
+                x.current = if q.current.is_empty() {
+                    base.current.clone()
+                } else {
+                    q.current.clone()
+                };
+                last = x.clone();
+                on_progress(&x);
+            },
+            report,
+            &mut pairs,
+        );
+        match r {
+            Ok(()) => {}
             Err(e @ AdbError::Refused(_)) => {
                 report.error(shown, e.to_string());
                 p.files_done += 1;
@@ -881,49 +1086,56 @@ pub fn move_within(
                 continue;
             }
             Err(e) => return Err(e),
-        };
+        }
+        p = last;
         let hashed = match verify_pairs(dev, &pairs, cancel)? {
             Ok(n) => n,
             Err(bad) => {
                 for b in bad {
-                    r.error(
+                    report.error(
                         b,
                         "the copy differs from the source (SHA-256): the source is kept".into(),
                     );
                 }
-                report.add(&r);
-                p.files_done += 1;
                 on_progress(&p);
                 continue;
             }
         };
-        r.hashed += hashed;
-        if r.failed() > 0 {
+        report.hashed += hashed;
+        if report.failed() > failed_before {
             // (an error in the copy: every source kept)
-            report.add(&r);
-            p.files_done += 1;
             on_progress(&p);
             continue;
         }
-        let done: Vec<Vec<u8>> = pairs.iter().map(|(a, _, _)| a.clone()).collect();
-        r.deleted += remove_sources(dev, &done, &folders, cancel)?;
-        report.add(&r);
-        p.files_done += 1;
+        let done: Vec<Source> = pairs
+            .iter()
+            .map(|p| Source {
+                path: p.src.clone(),
+                size: p.size,
+                mtime: p.mtime,
+            })
+            .collect();
+        let gone = remove_sources(dev, &done, &folders, report, cancel)?;
+        report.deleted += gone;
         on_progress(&p);
     }
-    Ok(report)
+    Ok(())
 }
 
-/// One source copied to exactly `target` (its name already chosen);
+/// One source copied to exactly `into.top` (its name already chosen);
 /// refused before anything is copied when a target folder is a source
 /// folder under another name.
+#[allow(clippy::too_many_arguments)]
 fn copy_one(
     dev: &Device,
     src: &[u8],
-    target: &[u8],
+    into: Into,
     opts: &Opts,
     cancel: &Cancel,
-) -> Result<(Report, Vec<Pair>)> {
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+    pairs: &mut Vec<Pair>,
+) -> Result<()> {
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let st = s
@@ -936,10 +1148,11 @@ fn copy_one(
         &mut s,
         src,
         &st,
-        target.to_vec(),
+        into,
         &mut dirs,
         &mut src_dirs,
         &mut items,
+        report,
         cancel,
     )?;
     if s.usable() {
@@ -951,9 +1164,8 @@ fn copy_one(
         ));
     }
     crate::transfer::mkdir_many(dev, &dirs, cancel)?;
-    let (mut r, pairs) = copy_items(dev, items, opts, cancel, &mut |_| {})?;
-    r.folders += dirs.len() as u64;
-    Ok((r, pairs))
+    report.folders += dirs.len() as u64;
+    copy_items(dev, items, opts, cancel, on_progress, report, pairs)
 }
 
 #[cfg(test)]

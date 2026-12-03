@@ -73,12 +73,19 @@ impl Opts {
     }
 }
 
-/// A file copied whole: its two places and its size.
+/// A file copied whole: its two places, its size and its source's time
+/// (a move checks both again before it removes the source: 012-robustness
+/// M2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Copied {
     pub pc: PathBuf,
     pub phone: Vec<u8>,
     pub size: u64,
+    /// The source's modification time as it was listed.
+    pub mtime: i64,
+    /// Its name was given a number (one name with another of the job's
+    /// on the target): a move hashes it whatever the job's size.
+    pub collided: bool,
 }
 
 /// One file's error in a transfer that went on ([`Opts::keep_going`]).
@@ -119,6 +126,10 @@ pub struct Report {
     pub deleted: u64,
     /// Files whose copy was checked by SHA-256 as well as by size.
     pub hashed: u64,
+    /// Links and device nodes inside a folder that were left where they
+    /// are (never followed): a move's folder stays for them
+    /// (012-robustness I3).
+    pub left: u64,
 }
 
 impl Report {
@@ -130,6 +141,7 @@ impl Report {
         self.renamed += o.renamed;
         self.deleted += o.deleted;
         self.hashed += o.hashed;
+        self.left += o.left;
         self.errors_more += o.errors_more;
         for e in &o.errors {
             self.error(e.path.clone(), e.why.clone());
@@ -171,12 +183,18 @@ pub(crate) enum FileItem {
         dst: PathBuf,
         size: u64,
         mtime: i64,
+        /// Its name was given a number: another one of the job's names is
+        /// the same name on this computer (case, or mapped).
+        collided: bool,
     },
     Push {
         src: PathBuf,
         dst: Vec<u8>,
         size: u64,
         mtime: i64,
+        /// Its name was given a number: another one of the job's names is
+        /// the same name on the phone's storage (case).
+        collided: bool,
     },
 }
 
@@ -261,6 +279,33 @@ fn local_mtime(path: &Path) -> Option<i64> {
     fs::metadata(path).ok().map(|m| mtime_secs(&m))
 }
 
+/// Puts a finished part file of this computer in place. `over`: the
+/// target may be replaced (it was there, and the conflict rule said so);
+/// else the name is claimed only while it is free - a hard link fails
+/// when the name was taken meanwhile (another job, a lane: 012-robustness
+/// L2), where a rename would replace it. Where the file system has no
+/// hard links (FAT, exFAT), a free name is renamed onto after a check.
+pub fn place_local(part: &Path, dst: &Path, over: bool) -> std::io::Result<()> {
+    if over {
+        return fs::rename(part, dst);
+    }
+    match fs::hard_link(part, dst) {
+        Ok(()) => {
+            let _ = fs::remove_file(part);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "the name was taken meanwhile (by another copy): this one is not put there",
+        )),
+        Err(_) if fs::symlink_metadata(dst).is_ok() => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "the name was taken meanwhile (by another copy): this one is not put there",
+        )),
+        Err(_) => fs::rename(part, dst),
+    }
+}
+
 /// Whether a copy to a target with `target_mtime` goes ahead.
 pub fn goes(conflict: Conflict, src_mtime: i64, target_mtime: Option<i64>) -> bool {
     match (conflict, target_mtime) {
@@ -271,7 +316,10 @@ pub fn goes(conflict: Conflict, src_mtime: i64, target_mtime: Option<i64>) -> bo
     }
 }
 
-/// Runs the files on `lanes` lanes; progress on this thread.
+/// Runs the files on `lanes` lanes; progress on this thread. The report
+/// and the files copied so far are kept in `report` and `copied` also
+/// when it ends with an error (a cancel, the cable: 012-robustness L1).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_lanes(
     dev: &Device,
     items: Vec<FileItem>,
@@ -280,10 +328,10 @@ pub(crate) fn run_lanes(
     progress: &mut Progress,
     on_progress: &mut dyn FnMut(&Progress),
     copied: &mut Vec<Copied>,
-) -> Result<Report> {
-    let mut report = Report::default();
+    report: &mut Report,
+) -> Result<()> {
     if items.is_empty() {
-        return Ok(report);
+        return Ok(());
     }
     let lanes = opts.lanes.clamp(1, 16).min(items.len());
     let (qtx, qrx) = unbounded();
@@ -355,12 +403,21 @@ pub(crate) fn run_lanes(
     if cancelled {
         return Err(AdbError::Cancelled);
     }
-    Ok(report)
+    Ok(())
 }
 
-/// A renamed part waiting to be put in place: (part, target, size, the
-/// local source).
-type Pending = (Vec<u8>, Vec<u8>, u64, PathBuf);
+/// A part waiting to be put in place.
+struct Pending {
+    part: Vec<u8>,
+    dst: Vec<u8>,
+    size: u64,
+    src: PathBuf,
+    mtime: i64,
+    collided: bool,
+    /// The target was there and may be replaced (else `mv -n`: the name
+    /// is claimed only while free - 012-robustness L2).
+    over: bool,
+}
 
 fn lane(
     dev: &Device,
@@ -416,7 +473,7 @@ fn lane(
     })();
     if r.is_err() && !renames.is_empty() && dev.still_same(&Cancel::new()).is_ok() {
         // (part files of this lane are removed again)
-        let parts: Vec<Vec<u8>> = renames.iter().map(|(p, ..)| p.clone()).collect();
+        let parts: Vec<Vec<u8>> = renames.iter().map(|p| p.part.clone()).collect();
         let head = Cmd::new("rm").lit("-f").lit("--");
         if let Ok(cmds) = dev.with_paths(&head, &parts) {
             for c in cmds {
@@ -451,8 +508,10 @@ fn one(
             dst,
             size,
             mtime,
+            collided,
         } => {
-            if !goes(conflict, mtime, local_mtime(&dst)) {
+            let there = local_mtime(&dst);
+            if !goes(conflict, mtime, there) {
                 let _ = m.send(Msg::File {
                     skipped: true,
                     bytes: size,
@@ -476,11 +535,22 @@ fn one(
             drop(w);
             match got {
                 Ok(n) => {
-                    fs::rename(&part, &dst).map_err(|e| {
+                    // a file that changed between its listing and its copy
+                    // (a download, a recording still written): copied as it
+                    // was, but never counted as whole - a move keeps its
+                    // source (012-robustness M2)
+                    let whole = sync.size_is(size, n);
+                    place_local(&part, &dst, there.is_some()).map_err(|e| {
                         let _ = fs::remove_file(&part);
                         Stop::File(local_err(&dst, e))
                     })?;
                     set_mtime(&dst, mtime);
+                    if !whole {
+                        *sent = size;
+                        return Err(Stop::File(AdbError::Refused(format!(
+                            "changed on the phone while it was copied ({n} bytes, listed {size}): the copy is kept, the phone's file too"
+                        ))));
+                    }
                     // (the bytes were counted as they came)
                     let _ = m.send(Msg::File {
                         skipped: false,
@@ -489,6 +559,8 @@ fn one(
                             pc: dst.clone(),
                             phone: src.clone(),
                             size: n,
+                            mtime,
+                            collided,
                         }),
                     });
                     *sent = size;
@@ -506,6 +578,7 @@ fn one(
             dst,
             size,
             mtime,
+            collided,
         } => {
             let target = sync.stat(&dst).map_err(sync_err)?;
             if let Some(st) = target
@@ -550,9 +623,17 @@ fn one(
             };
             // (counted again by its rename: what is left of it is told then)
             *sent = size;
-            renames.push((part, dst, n, src));
+            renames.push(Pending {
+                part,
+                dst,
+                size: n,
+                src,
+                mtime,
+                collided,
+                over: target.is_some(),
+            });
             // (put in place soon: by count, and by bytes)
-            let pending: u64 = renames.iter().map(|(_, _, n, _)| *n).sum();
+            let pending: u64 = renames.iter().map(|p| p.size).sum();
             if renames.len() >= RENAME_BATCH || pending >= RENAME_BYTES {
                 finish_renames(dev, sync, renames, m, opts, cancel, ctl)?;
             }
@@ -575,53 +656,70 @@ fn finish_renames(
         return Ok(());
     }
     // one `mv` per file, as many per command as fit (counted in bytes:
-    // long names made the old 64-at-once command longer than adb takes)
+    // long names made the old 64-at-once command longer than adb takes);
+    // `-n` onto a name that was free: never onto another job's file
+    // and each file's own token after its `mv`: counted only by the job
+    // whose command put it there (012-robustness L2)
+    let mark = buddy_adb::shell::marker();
     let mut parts = Vec::with_capacity(renames.len());
-    for (part, dst, ..) in renames.iter() {
-        parts.push(Cmd::new("mv").lit("-f").lit("--").path(part)?.path(dst)?);
+    for (k, p) in renames.iter().enumerate() {
+        parts.push(
+            Cmd::new("mv")
+                .lit(if p.over { "-f" } else { "-n" })
+                .lit("--")
+                .path(&p.part)?
+                .path(&p.dst)?
+                .and(Cmd::new("echo").arg(&format!("{mark}-{k}"))?),
+        );
     }
+    let mut said: Vec<u8> = Vec::new();
     for c in dev.joined(parts) {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
         dev.still_same(cancel)?;
-        dev.run(
+        let o = dev.run(
             &c,
             &Ctl::timeout(Duration::from_secs(120)).with_cancel(cancel),
         )?;
+        said.extend_from_slice(&o.stdout);
     }
+    let said: std::collections::HashSet<&[u8]> = said.split(|&c| c == b'\n').collect();
     if !sync.usable() {
         dev.still_same(cancel)?;
         *sync = Sync::open(&dev.adb, &dev.t, &dev.features, ctl)?;
     }
     let mut left = Vec::new();
-    for (part, dst, size, src) in renames.drain(..) {
+    for (k, p) in renames.drain(..).enumerate() {
         // (a v1 server's sizes are 32 bits: compared so - 012-correctness F7)
-        let placed = match sync.stat(&dst)? {
-            Some(st) => sync.size_is(st.size, size),
+        let placed = match sync.stat(&p.dst)? {
+            Some(st) => sync.size_is(st.size, p.size),
             None => false,
         };
-        let done = placed && sync.stat(&part)?.is_none();
+        let mine = said.contains(format!("{mark}-{k}").as_bytes());
+        let done = placed && mine && sync.stat(&p.part)?.is_none();
         if !done {
-            let shown = buddy_adb::text::show_bytes(&dst, 200);
+            let shown = buddy_adb::text::show_bytes(&p.dst, 200);
             if !opts.keep_going {
                 return Err(AdbError::Fail(format!("{shown} could not be put in place")));
             }
-            left.push(part);
+            left.push(p.part);
             let _ = m.send(Msg::Error {
                 path: shown,
-                why: "could not be put in place".into(),
+                why: "could not be put in place (or the name was taken meanwhile)".into(),
                 bytes: 0,
             });
             continue;
         }
         let _ = m.send(Msg::File {
             skipped: false,
-            bytes: size,
+            bytes: p.size,
             copied: opts.record.then_some(Copied {
-                pc: src,
-                phone: dst,
-                size,
+                pc: p.src,
+                phone: p.dst,
+                size: p.size,
+                mtime: p.mtime,
+                collided: p.collided,
             }),
         });
     }
@@ -673,65 +771,110 @@ pub fn pull_with(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<(Report, Vec<Copied>)> {
+    let mut report = Report::default();
+    let mut copied = Vec::new();
+    pull_many(
+        dev,
+        &[remote.to_vec()],
+        local_dir,
+        opts,
+        cancel,
+        on_progress,
+        &mut report,
+        &mut copied,
+    )?;
+    Ok((report, copied))
+}
+
+/// Files and folders from the phone into the local folder `local_dir`, one
+/// plan for all of them: names that are one name on this computer (case,
+/// or mapped for Windows) get a number across every source of the job, so
+/// no two files of a job go to one target and no lane overwrites
+/// another's (012-robustness M3, 012-correctness F2). The report and the
+/// files copied so far stay in `report` and `copied` when it ends with an
+/// error (012-robustness L1).
+#[allow(clippy::too_many_arguments)]
+pub fn pull_many(
+    dev: &Device,
+    remotes: &[Vec<u8>],
+    local_dir: &Path,
+    opts: &Opts,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+    copied: &mut Vec<Copied>,
+) -> Result<()> {
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-    let mut report = Report::default();
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut items = Vec::new();
-    let st = s
-        .stat(remote)?
-        .ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(remote, 200)))?;
-    let (name, renamed) = local_name(base_name(remote));
-    report.renamed += renamed as u64;
-    let mut top = local_dir.join(&name);
-    if opts.conflict == Conflict::Rename && fs::symlink_metadata(&top).is_ok() {
-        top = local_dir.join(free_local_name(local_dir, &name));
-        report.renamed += 1;
-    }
-    if st.is_dir() {
-        let mut stack = vec![(remote.to_vec(), top)];
-        while let Some((rdir, ldir)) = stack.pop() {
-            if cancel.is_cancelled() {
-                return Err(AdbError::Cancelled);
-            }
-            dirs.push(ldir.clone());
-            // names that end up the same here (mapped, or only differing in
-            // case where that is one name) get a number: never two files
-            // into one (buddy review 1, L5)
-            let mut taken = std::collections::HashSet::new();
-            for e in s.list(&rdir, MAX_ENTRIES)? {
-                if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
-                    return Err(AdbError::TooLarge(
-                        "the folder tree (over a million entries)",
-                    ));
-                }
-                let (n, renamed) = local_name(&e.name);
-                let (n, renumbered) = unique_local(&mut taken, n);
-                report.renamed += (renamed || renumbered) as u64;
-                let src = join(&rdir, &e.name);
-                if e.stat.is_dir() {
-                    stack.push((src, ldir.join(n)));
-                } else if e.stat.is_file() {
-                    items.push(FileItem::Pull {
-                        src,
-                        dst: ldir.join(n),
-                        size: e.stat.size,
-                        mtime: e.stat.mtime,
-                    });
-                }
-                // (symlinks and device nodes inside a folder are left: a
-                // pull of /dev/zero never ends)
-            }
+    // the target folder's names so far (the sources' top names)
+    let mut top_taken = std::collections::HashSet::new();
+    for remote in remotes {
+        let st = s
+            .stat(remote)?
+            .ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(remote, 200)))?;
+        let (name, renamed) = local_name(base_name(remote));
+        let (name, renumbered) = unique_local(&mut top_taken, name);
+        report.renamed += (renamed || renumbered) as u64;
+        let mut top = local_dir.join(&name);
+        if opts.conflict == Conflict::Rename && fs::symlink_metadata(&top).is_ok() {
+            top = local_dir.join(free_local_name(local_dir, &name));
+            report.renamed += 1;
         }
-    } else if st.is_file() {
-        items.push(FileItem::Pull {
-            src: remote.to_vec(),
-            dst: top,
-            size: st.size,
-            mtime: st.mtime,
-        });
-    } else {
-        return Err(AdbError::Refused("not a regular file or folder".into()));
+        if st.is_dir() {
+            let mut stack = vec![(remote.to_vec(), top)];
+            while let Some((rdir, ldir)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(AdbError::Cancelled);
+                }
+                dirs.push(ldir.clone());
+                // names that end up the same here (mapped, or only
+                // differing in case where that is one name) get a number:
+                // never two files into one (buddy review 1, L5)
+                let mut taken = std::collections::HashSet::new();
+                for e in s.list(&rdir, MAX_ENTRIES)? {
+                    if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
+                        return Err(AdbError::TooLarge(
+                            "the folder tree (over a million entries)",
+                        ));
+                    }
+                    if !e.stat.is_dir() && !e.stat.is_file() {
+                        // (symlinks and device nodes inside a folder are
+                        // left: a pull of /dev/zero never ends)
+                        report.left += 1;
+                        continue;
+                    }
+                    let (n, renamed) = local_name(&e.name);
+                    let (n, renumbered) = unique_local(&mut taken, n);
+                    report.renamed += (renamed || renumbered) as u64;
+                    let src = join(&rdir, &e.name);
+                    if e.stat.is_dir() {
+                        stack.push((src, ldir.join(n)));
+                    } else if e.stat.is_file() {
+                        items.push(FileItem::Pull {
+                            src,
+                            dst: ldir.join(n),
+                            size: e.stat.size,
+                            mtime: e.stat.mtime,
+                            collided: renumbered,
+                        });
+                    }
+                    // (symlinks and device nodes inside a folder are left: a
+                    // pull of /dev/zero never ends)
+                }
+            }
+        } else if st.is_file() {
+            items.push(FileItem::Pull {
+                src: remote.to_vec(),
+                dst: top,
+                size: st.size,
+                mtime: st.mtime,
+                collided: renumbered,
+            });
+        } else {
+            return Err(AdbError::Refused("not a regular file or folder".into()));
+        }
     }
     if s.usable() {
         s.quit();
@@ -746,10 +889,7 @@ pub fn pull_with(
         ..Default::default()
     };
     on_progress(&p);
-    let mut copied = Vec::new();
-    let r = run_lanes(dev, items, opts, cancel, &mut p, on_progress, &mut copied)?;
-    report.add(&r);
-    Ok((report, copied))
+    run_lanes(dev, items, opts, cancel, &mut p, on_progress, copied, report)
 }
 
 /// `name`, or `name (2)`, `name (3)`, ... - the first that is not in
@@ -805,7 +945,18 @@ pub fn free_remote_name(s: &mut Sync, dir: &[u8], name: &[u8]) -> Result<Vec<u8>
 /// Whether names differing only in case are one name on this computer.
 pub const CASE_BLIND: bool = cfg!(any(windows, target_os = "macos"));
 
-/// How a local name compares with others in its folder.
+/// Whether names differing only in case are one name in the phone's
+/// folder `dir`: the shared storage (FUSE or sdcardfs: `/sdcard`,
+/// `/storage`, the `/mnt` views, `/data/media`) ignores case on every
+/// current Android; `/data` (ext4, f2fs) does not. Anything else counts
+/// as case-blind: a name given a number there costs less than a file lost.
+pub fn phone_case_blind(dir: &[u8]) -> bool {
+    let n = crate::files::normalize(dir);
+    let under = |root: &[u8]| n == root || (n.starts_with(root) && n.get(root.len()) == Some(&b'/'));
+    !(under(b"/data") && !under(b"/data/media"))
+}
+
+/// How a name compares with others in its folder.
 fn fold(n: &std::ffi::OsStr, case_blind: bool) -> String {
     let s = n.to_string_lossy();
     if case_blind {
@@ -838,6 +989,37 @@ pub fn unique_name(
     for k in 2.. {
         let c = std::ffi::OsString::from(format!("{stem} ({k}){ext}"));
         if taken.insert(fold(&c)) {
+            return (c, true);
+        }
+    }
+    unreachable!()
+}
+
+/// How a phone name compares with others in its folder: as bytes, or
+/// case-folded (UTF-8 names lower-cased, other bytes as they are).
+fn fold_bytes(n: &[u8], case_blind: bool) -> Vec<u8> {
+    if !case_blind {
+        return n.to_vec();
+    }
+    match std::str::from_utf8(n) {
+        Ok(s) => s.to_lowercase().into_bytes(),
+        Err(_) => n.to_ascii_lowercase(),
+    }
+}
+
+/// A phone name, or the same with ` (k)`, free among `taken` (folded as
+/// the folder's file system compares names); true when it changed.
+pub fn unique_bytes(
+    taken: &mut std::collections::HashSet<Vec<u8>>,
+    n: &[u8],
+    case_blind: bool,
+) -> (Vec<u8>, bool) {
+    if taken.insert(fold_bytes(n, case_blind)) {
+        return (n.to_vec(), false);
+    }
+    for k in 2.. {
+        let c = numbered(n, k);
+        if taken.insert(fold_bytes(&c, case_blind)) {
             return (c, true);
         }
     }
@@ -883,63 +1065,113 @@ pub fn push_with(
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<(Report, Vec<Copied>)> {
     let mut report = Report::default();
+    let mut copied = Vec::new();
+    push_many(
+        dev,
+        &[local.to_path_buf()],
+        remote_dir,
+        opts,
+        cancel,
+        on_progress,
+        &mut report,
+        &mut copied,
+    )?;
+    Ok((report, copied))
+}
+
+/// Files and folders of this computer into the phone's folder
+/// `remote_dir`, one plan for all of them: in the phone's shared storage
+/// (case-blind: [`phone_case_blind`]) names that differ only in case get
+/// a number, per folder and across every source of the job - `README`
+/// and `readme` never overwrite each other there (012-robustness M3,
+/// 012-correctness F2). The report and the files copied so far stay in
+/// `report` and `copied` when it ends with an error.
+#[allow(clippy::too_many_arguments)]
+pub fn push_many(
+    dev: &Device,
+    locals: &[PathBuf],
+    remote_dir: &[u8],
+    opts: &Opts,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+    copied: &mut Vec<Copied>,
+) -> Result<()> {
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let mut items = Vec::new();
-    let meta = fs::symlink_metadata(local).map_err(|e| local_err(local, e))?;
-    let mut top = join(remote_dir, &remote_name(local)?);
-    if opts.conflict == Conflict::Rename {
-        let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
-        let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-        if s.stat(&top)?.is_some() {
-            top = join(
-                remote_dir,
-                &free_remote_name(&mut s, remote_dir, &remote_name(local)?)?,
-            );
-            report.renamed += 1;
+    let blind = phone_case_blind(remote_dir);
+    let mut top_taken = std::collections::HashSet::new();
+    let mut s: Option<Sync> = None;
+    for local in locals {
+        let meta = fs::symlink_metadata(local).map_err(|e| local_err(local, e))?;
+        let (name, renumbered) = unique_bytes(&mut top_taken, &remote_name(local)?, blind);
+        report.renamed += renumbered as u64;
+        let mut top = join(remote_dir, &name);
+        if opts.conflict == Conflict::Rename {
+            if s.is_none() {
+                let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+                s = Some(Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?);
+            }
+            let sy = s.as_mut().expect("opened");
+            if sy.stat(&top)?.is_some() {
+                top = join(remote_dir, &free_remote_name(sy, remote_dir, &name)?);
+                report.renamed += 1;
+            }
         }
-        if s.usable() {
-            s.quit();
+        if meta.is_dir() {
+            let mut stack = vec![(local.to_path_buf(), top)];
+            while let Some((ldir, rdir)) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(AdbError::Cancelled);
+                }
+                dirs.push(rdir.clone());
+                let mut taken = std::collections::HashSet::new();
+                for e in fs::read_dir(&ldir).map_err(|e| local_err(&ldir, e))? {
+                    if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
+                        return Err(AdbError::TooLarge(
+                            "the folder tree (over a million entries)",
+                        ));
+                    }
+                    let e = e.map_err(|e| local_err(&ldir, e))?;
+                    let path = e.path();
+                    // (not followed: a link out of the folder is not copied)
+                    let m = fs::symlink_metadata(&path).map_err(|e| local_err(&path, e))?;
+                    if !m.is_dir() && !m.is_file() {
+                        report.left += 1;
+                        continue;
+                    }
+                    let (n, renumbered) = unique_bytes(&mut taken, &remote_name(&path)?, blind);
+                    report.renamed += renumbered as u64;
+                    let dst = join(&rdir, &n);
+                    if m.is_dir() {
+                        stack.push((path, dst));
+                    } else {
+                        items.push(FileItem::Push {
+                            src: path,
+                            dst,
+                            size: m.len(),
+                            mtime: mtime_secs(&m),
+                            collided: renumbered,
+                        });
+                    }
+                }
+            }
+        } else if meta.is_file() {
+            items.push(FileItem::Push {
+                src: local.to_path_buf(),
+                dst: top,
+                size: meta.len(),
+                mtime: mtime_secs(&meta),
+                collided: renumbered,
+            });
+        } else {
+            return Err(AdbError::Refused("not a regular file or folder".into()));
         }
     }
-    if meta.is_dir() {
-        let mut stack = vec![(local.to_path_buf(), top)];
-        while let Some((ldir, rdir)) = stack.pop() {
-            if cancel.is_cancelled() {
-                return Err(AdbError::Cancelled);
-            }
-            dirs.push(rdir.clone());
-            for e in fs::read_dir(&ldir).map_err(|e| local_err(&ldir, e))? {
-                if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
-                    return Err(AdbError::TooLarge(
-                        "the folder tree (over a million entries)",
-                    ));
-                }
-                let e = e.map_err(|e| local_err(&ldir, e))?;
-                let path = e.path();
-                // (not followed: a link out of the folder is not copied)
-                let m = fs::symlink_metadata(&path).map_err(|e| local_err(&path, e))?;
-                let dst = join(&rdir, &remote_name(&path)?);
-                if m.is_dir() {
-                    stack.push((path, dst));
-                } else if m.is_file() {
-                    items.push(FileItem::Push {
-                        src: path,
-                        dst,
-                        size: m.len(),
-                        mtime: mtime_secs(&m),
-                    });
-                }
-            }
-        }
-    } else if meta.is_file() {
-        items.push(FileItem::Push {
-            src: local.to_path_buf(),
-            dst: top,
-            size: meta.len(),
-            mtime: mtime_secs(&meta),
-        });
-    } else {
-        return Err(AdbError::Refused("not a regular file or folder".into()));
+    if let Some(sy) = s
+        && sy.usable()
+    {
+        sy.quit();
     }
     mkdir_many(dev, &dirs, cancel)?;
     report.folders += dirs.len() as u64;
@@ -949,10 +1181,7 @@ pub fn push_with(
         ..Default::default()
     };
     on_progress(&p);
-    let mut copied = Vec::new();
-    let r = run_lanes(dev, items, opts, cancel, &mut p, on_progress, &mut copied)?;
-    report.add(&r);
-    Ok((report, copied))
+    run_lanes(dev, items, opts, cancel, &mut p, on_progress, copied, report)
 }
 
 /// Seconds since the epoch of a time (0 before it).

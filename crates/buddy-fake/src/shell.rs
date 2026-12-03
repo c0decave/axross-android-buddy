@@ -885,6 +885,17 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             match x.runtime.iter_mut().find(|(n, _)| *n == perm) {
                 Some(e) => {
                     e.1 = sub == "grant";
+                    // (the companion checks per request: granted, it is
+                    // allowed from the next one on; revoked, refused)
+                    if pkg == crate::companion::PACKAGE
+                        && let Some(c) = p.companion.as_mut()
+                    {
+                        let short = perm.trim_start_matches("android.permission.").to_owned();
+                        c.denied.retain(|d| *d != short);
+                        if sub == "revoke" {
+                            c.denied.push(short);
+                        }
+                    }
                     Ok(0)
                 }
                 None => {

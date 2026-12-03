@@ -146,6 +146,11 @@ pub struct FakeCompanion {
     /// companion: false). Which switch was opened, the test reads from the
     /// phone's `commands` (the `am start`).
     pub can_show_optin: bool,
+    /// input.enter's `sent` (None: not said, as companion 0.2.1).
+    pub enter_sent: Option<bool>,
+    /// After input.enter the focus moves here (the app took Enter as
+    /// "done" or "next").
+    pub focus_after_enter: Option<Option<FakeField>>,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -293,6 +298,8 @@ impl FakeCompanion {
             cursor: std::collections::BTreeMap::new(),
             fail_text: 0,
             can_show_optin: true,
+            enter_sent: None,
+            focus_after_enter: None,
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -593,7 +600,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "android": {"sdk_int": 35, "release": "15"},
                         "capabilities": caps,
                         "sends": {"store": c.store, "keep_ms": 86_400_000u64, "next_id": c.next_id, "dropped_through": c.dropped_through},
-                        "limits": {}, "default_sms_app": false, "permissions": {},
+                        "limits": {}, "default_sms_app": false,
+                        "permissions": c.denied.iter().map(|d| (d.clone(), json!(false))).collect::<serde_json::Map<String, Value>>(),
                         "optins": c.optins(),
                         "accessibility": {"enabled": c.accessibility},
                         "display": {"width": c.display.0, "height": c.display.1, "density": 420, "rotation": 0},
@@ -638,17 +646,51 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     "permission_denied",
                     json!({"permission": "READ_CONTACTS"}),
                 ),
-                "threads.list" => ok(&id, json!({"threads": c.threads, "next_offset": null})),
-                "contacts.list" => ok(
-                    &id,
-                    json!({"contacts": c.contacts, "total": c.contacts.len(), "next_offset": null}),
-                ),
-                "messages.list" => {
-                    let t = params.get("thread_id").and_then(Value::as_u64).unwrap_or(0);
+                // (pages as the companion does: offset, limit, next_offset;
+                // its default and largest limits)
+                "threads.list" => {
+                    let (page, next) = fake_page(&c.threads, &params, 200);
+                    ok(&id, json!({"threads": page, "next_offset": next}))
+                }
+                "contacts.list" => {
+                    let (page, next) = fake_page(&c.contacts, &params, 500);
                     ok(
                         &id,
-                        json!({"messages": c.messages.get(&t).cloned().unwrap_or_default(), "next": null}),
+                        json!({"contacts": page, "total": c.contacts.len(), "next_offset": next}),
                     )
+                }
+                // (newest first, `before` a cursor, `next` the last one's)
+                "messages.list" => {
+                    let t = params.get("thread_id").and_then(Value::as_u64).unwrap_or(0);
+                    let all = c.messages.get(&t).cloned().unwrap_or_default();
+                    let lim = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(100)
+                        .min(500) as usize;
+                    let key = |m: &Value| {
+                        (
+                            m.get("date").and_then(Value::as_u64).unwrap_or(0),
+                            u8::from(m.get("kind").and_then(Value::as_str) == Some("sms")),
+                            m.get("id").and_then(Value::as_u64).unwrap_or(0),
+                        )
+                    };
+                    let from = match params.get("before") {
+                        Some(b) => {
+                            let bk = key(b);
+                            all.iter().position(|m| key(m) < bk).unwrap_or(all.len())
+                        }
+                        None => 0,
+                    };
+                    let page: Vec<Value> = all.iter().skip(from).take(lim).cloned().collect();
+                    let next = if all.len() > from + lim {
+                        page.last()
+                            .map(|m| json!({"date": m["date"], "kind": m["kind"], "id": m["id"]}))
+                            .unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    };
+                    ok(&id, json!({"messages": page, "next": next}))
                 }
                 "sms.status" => {
                     let r = params
@@ -1018,7 +1060,13 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         cc.enters.push(f.name);
                     }
                     cc.inputs.push(("input.enter".into(), params.clone()));
-                    ok(&id, json!({}))
+                    if let Some(f) = cc.focus_after_enter.take() {
+                        cc.focus = f;
+                    }
+                    match cc.enter_sent {
+                        Some(sent) => ok(&id, json!({ "sent": sent })),
+                        None => ok(&id, json!({})),
+                    }
                 }
                 "clipboard.clear" if !c.clipboard_optin => {
                     err(&id, "opt_in_required", json!({"optin": "clipboard"}))
@@ -1141,4 +1189,23 @@ fn fake_key(mut text: Vec<char>, mut at: usize, key: &str, n: usize) -> (Vec<cha
         }
     }
     (text, at)
+}
+
+/// A page of a list as the companion gives it: `offset` and `limit`
+/// (default `default`, at most 1000), and the offset of the next page or
+/// null.
+fn fake_page(all: &[Value], params: &Value, default: u64) -> (Vec<Value>, Value) {
+    let off = params.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let lim = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(default)
+        .clamp(1, 1000) as usize;
+    let page: Vec<Value> = all.iter().skip(off).take(lim).cloned().collect();
+    let next = if all.len() > off + lim {
+        json!(off + lim)
+    } else {
+        Value::Null
+    };
+    (page, next)
 }

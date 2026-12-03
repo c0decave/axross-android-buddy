@@ -198,6 +198,10 @@ pub struct Hello {
     /// accepted" is proven only once the one that carried a send is closed
     /// (chaos BUG-08). None from a companion that does not say.
     pub session: Option<String>,
+    /// The runtime permissions hello says the companion lacks (their short
+    /// names, as `READ_SMS`): the Messages tab names them all at connect,
+    /// not one at a time as requests fail (buddy review "messages", MR-L2).
+    pub denied: Vec<String>,
 }
 
 impl Hello {
@@ -254,7 +258,25 @@ impl Hello {
                         .all(|c| c.is_ascii_alphanumeric() || matches!(c, b':' | b'-' | b'_'))
             })
             .map(str::to_owned);
+        let denied = r
+            .get("permissions")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, v)| v.as_bool() == Some(false))
+                    .map(|(k, _)| k.trim_start_matches("android.permission."))
+                    .filter(|k| {
+                        !k.is_empty()
+                            && k.len() <= 64
+                            && k.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+                    })
+                    .take(32)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Hello {
+            denied,
             session,
             sends,
             revision: r.get("revision").and_then(Value::as_u64).unwrap_or(0),

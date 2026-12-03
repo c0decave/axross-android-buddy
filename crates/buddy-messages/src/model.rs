@@ -71,6 +71,50 @@ pub struct Message {
     /// The text, cleaned (line breaks kept), at most 5000 characters.
     pub body: String,
     pub status: String,
+    /// An MMS's attachments, as the conversation shows them: "picture",
+    /// "video", "audio", or the file's name (cleaned, cut) - never their
+    /// content (buddy review "messages", MR-L3).
+    pub attachments: Vec<Attachment>,
+}
+
+/// What an MMS carries besides its text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Attachment {
+    Picture,
+    Video,
+    Audio,
+    /// Another file: its name (may be empty).
+    File(String),
+}
+
+impl Attachment {
+    fn parse(v: &Value) -> Option<Attachment> {
+        let mime = v.get("mime").and_then(Value::as_str).unwrap_or("");
+        // (the text parts are the body; SMIL is the MMS's layout)
+        if mime.starts_with("text/") || mime == "application/smil" {
+            return None;
+        }
+        Some(if mime.starts_with("image/") {
+            Attachment::Picture
+        } else if mime.starts_with("video/") {
+            Attachment::Video
+        } else if mime.starts_with("audio/") {
+            Attachment::Audio
+        } else {
+            Attachment::File(s(v, "name", 60))
+        })
+    }
+
+    /// As a bubble shows it; `privacy`: a file's name hidden too.
+    pub fn label(&self, privacy: bool) -> String {
+        match self {
+            Attachment::Picture => "[picture]".into(),
+            Attachment::Video => "[video]".into(),
+            Attachment::Audio => "[audio]".into(),
+            Attachment::File(n) if n.is_empty() || privacy => "[attachment]".into(),
+            Attachment::File(n) => format!("[attachment: {n}]"),
+        }
+    }
 }
 
 impl Message {
@@ -99,6 +143,11 @@ impl Message {
             address,
             body,
             status: s(v, "status", 16),
+            attachments: v
+                .get("attachments")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().take(20).filter_map(Attachment::parse).collect())
+                .unwrap_or_default(),
         })
     }
 }
@@ -122,14 +171,58 @@ impl Contact {
                 .get("numbers")
                 .and_then(Value::as_array)
                 .map(|a| {
+                    // (one number once, however many accounts - Google,
+                    // WhatsApp, Signal - each add it: MR-L1)
+                    let mut seen: Vec<String> = Vec::new();
                     a.iter()
                         .take(50)
                         .map(|n| (s(n, "number", 64), s(n, "normalized", 64), s(n, "type", 32)))
+                        .filter(|(n, norm, _)| {
+                            let k = if norm.is_empty() {
+                                digits(n)
+                            } else {
+                                digits(norm)
+                            };
+                            if k.is_empty() {
+                                return !n.is_empty();
+                            }
+                            if seen.iter().any(|x| same_number(x, &k)) {
+                                return false;
+                            }
+                            seen.push(k);
+                            true
+                        })
                         .collect()
                 })
                 .unwrap_or_default(),
         })
     }
+}
+
+/// A number's digits only.
+pub fn digits(n: &str) -> String {
+    n.chars().filter(char::is_ascii_digit).collect()
+}
+
+/// Whether two numbers are one, as Android's loose comparison takes them:
+/// the same digits, or - both at least seven digits long - the same last
+/// digits (up to nine): "+49 151 12345678" and "0151 12345678" are one,
+/// short codes only when equal (MR-L1: a contact's number opens its
+/// conversation).
+pub fn same_number(a: &str, b: &str) -> bool {
+    let (a, b) = (digits(a), digits(b));
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let n = a.len().min(b.len());
+    if n < 7 {
+        return false;
+    }
+    let n = n.min(9);
+    a[a.len() - n..] == b[b.len() - n..]
 }
 
 /// A number for a privacy-mode display: only its last two digits.
@@ -197,6 +290,48 @@ mod tests {
         assert_eq!(m.body, "a\nb\u{fffd}[2J");
         assert!(Message::parse(&json!({"id": 1})).is_none());
         assert_eq!(masked_number("+1 555-521-5554"), "•••54");
+    }
+
+    /// MR-L3: an MMS's picture or file is named in the bubble, never empty.
+    #[test]
+    fn an_mms_names_its_attachments() {
+        let m = Message::parse(&json!({"kind": "mms", "id": 4, "box": "inbox", "text": "",
+            "addresses": [{"address": "+1"}],
+            "attachments": [{"part_id": 1, "mime": "image/jpeg", "name": "IMG_1.jpg"},
+                            {"part_id": 2, "mime": "application/smil", "name": null},
+                            {"part_id": 3, "mime": "text/vcard", "name": "a.vcf"},
+                            {"part_id": 4, "mime": "application/pdf", "name": "plan\u{202e}.pdf"}]}))
+        .unwrap();
+        assert_eq!(m.attachments.len(), 2, "{:?}", m.attachments);
+        assert_eq!(m.attachments[0].label(false), "[picture]");
+        assert_eq!(
+            m.attachments[1].label(false),
+            "[attachment: plan\u{fffd}.pdf]"
+        );
+        assert_eq!(m.attachments[1].label(true), "[attachment]");
+    }
+
+    /// MR-L1: a contact's number once, however many accounts add it.
+    #[test]
+    fn a_contacts_numbers_are_listed_once() {
+        let c = Contact::parse(&json!({"id": 1, "name": "A", "numbers": [
+            {"number": "+49 151 12345678", "normalized": "+4915112345678", "type": "mobile"},
+            {"number": "0151 12345678", "normalized": "+4915112345678", "type": "mobile"},
+            {"number": "+4915112345678", "normalized": null, "type": "mobile"},
+            {"number": "030 1234567", "normalized": "+49301234567", "type": "home"}]}))
+        .unwrap();
+        assert_eq!(c.numbers.len(), 2, "{:?}", c.numbers);
+    }
+
+    #[test]
+    fn numbers_are_compared_as_android_does() {
+        assert!(same_number("+49 151 12345678", "015112345678"));
+        assert!(same_number("+4915112345678", "+49 (151) 1234-5678"));
+        assert!(!same_number("+4915112345678", "+4915112345679"));
+        // short codes: only the same
+        assert!(same_number("22000", "22000"));
+        assert!(!same_number("122000", "22000"));
+        assert!(!same_number("", ""));
     }
 
     #[test]

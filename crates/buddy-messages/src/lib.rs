@@ -21,7 +21,7 @@ pub mod model;
 pub mod outbox;
 pub mod send;
 
-pub use model::{Contact, Message, Thread};
+pub use model::{Attachment, Contact, Message, Thread};
 pub use outbox::{Claim, Entry, Lease, Outbox, Phase, State, Summary};
 pub use send::{
     SendResult, Stored, apply_event, apply_event_stored, cancel_queued, queue, recheck_not_sent,

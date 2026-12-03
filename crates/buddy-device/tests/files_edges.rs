@@ -7,7 +7,7 @@
 use std::time::Duration;
 
 use buddy_adb::sync::size_is;
-use buddy_adb::{Adb, AdbError, Cancel, Ctl, Server, Transport};
+use buddy_adb::{Adb, Cancel, Ctl, Server, Transport};
 use buddy_device::Device;
 use buddy_device::files::{self, Conflict};
 use buddy_fake::{FakeServer, Node, Phone};
@@ -185,7 +185,7 @@ fn a_local_write_error_fails_one_file_not_the_job() {
         b"bbb",
         "{rep:?}"
     );
-    assert!(!AdbError::Local("x".into()).is_connection());
+    assert!(!buddy_adb::AdbError::Local("x".into()).is_connection());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

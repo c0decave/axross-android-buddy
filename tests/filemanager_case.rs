@@ -12,7 +12,7 @@ use buddy_adb::{Adb, Cancel, Ctl, Server, Transport};
 use buddy_device::Device;
 use buddy_device::files::{self, Conflict};
 use buddy_device::identity;
-use buddy_device::transfer::{phone_case_blind, unique_bytes, unique_name};
+use buddy_device::transfer::{Fold, phone_case_blind, phone_fold, unique_bytes, unique_name};
 use buddy_fake::{FakeServer, Node, Phone, tree};
 
 fn device(f: &FakeServer, serial: &str, id: u64) -> Device {
@@ -224,5 +224,91 @@ fn case_pairs_copied_inside_the_phone_and_pulled_both_arrive() {
         .collect();
     bodies.sort();
     assert_eq!(bodies, vec![b"big a".to_vec(), b"small a".to_vec()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Confirmation review 0.1.2, its repro c2 (N1): the phone's storage
+/// (casefolded ext4/f2fs: NFD plus full case folding) and macOS (APFS:
+/// normalisation-blind) take these pairs as one name - so does the fold.
+#[test]
+fn names_one_name_under_full_folding_or_normalisation() {
+    let pairs: [(&str, &str); 3] = [
+        ("Straße.txt", "STRASSE.txt"),   // full case folding: ß -> ss
+        ("café.txt", "cafe\u{301}.txt"), // NFC vs NFD
+        ("ﬁle.txt", "FILE.txt"),         // U+FB01 ligature folds to "fi"
+    ];
+    let mut missed = Vec::new();
+    for (a, b) in pairs {
+        let mut taken = std::collections::HashSet::new();
+        let _ = unique_bytes(&mut taken, a.as_bytes(), true);
+        let (_, renumbered) = unique_bytes(&mut taken, b.as_bytes(), true);
+        if !renumbered {
+            missed.push(format!("{a} / {b}"));
+        }
+        // (and for a pull to macOS)
+        let mut taken = std::collections::HashSet::new();
+        let _ = unique_name(&mut taken, a.into(), Fold::Mac);
+        assert!(unique_name(&mut taken, b.into(), Fold::Mac).1, "{a} / {b}");
+        // NTFS compares them as two names: both keep theirs
+        let mut taken = std::collections::HashSet::new();
+        let _ = unique_name(&mut taken, a.into(), Fold::Windows);
+        assert!(
+            !unique_name(&mut taken, b.into(), Fold::Windows).1,
+            "{a} / {b}"
+        );
+    }
+    assert!(missed.is_empty(), "not folded together: {missed:?}");
+    assert_eq!(phone_fold(b"/sdcard/Download"), Fold::Phone);
+    assert_eq!(phone_fold(b"/data/local/tmp"), Fold::Exact);
+}
+
+/// N1 end to end: such pairs pushed to the storage both arrive (one with a
+/// number); a big move hashes them, and a name that is not UTF-8 too (the
+/// fold can't be sure of it) - every content is somewhere at the end.
+#[cfg(unix)]
+#[test]
+fn unicode_pairs_pushed_to_the_storage_both_arrive_and_a_move_hashes_them() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = FakeServer::start();
+    let id = f.add_phone("CASEU", Phone::default());
+    let dev = device(&f, "CASEU", id);
+    let me = identity::read(&dev).unwrap();
+    let dir = tmpdir("unicode");
+    let src = dir.join("names");
+    std::fs::create_dir_all(&src).unwrap();
+    let files: [(&[u8], u8); 7] = [
+        ("Straße.txt".as_bytes(), b'1'),
+        (b"STRASSE.txt", b'2'),
+        ("café.txt".as_bytes(), b'3'),
+        ("cafe\u{301}.txt".as_bytes(), b'4'),
+        ("ﬁle.txt".as_bytes(), b'5'),
+        (b"FILE.txt", b'6'),
+        (b"odd\xff.bin", b'7'),
+    ];
+    for (n, b) in files {
+        std::fs::write(src.join(std::ffi::OsStr::from_bytes(n)), vec![b; 3000]).unwrap();
+    }
+    let job = FileJob {
+        srcs: Srcs::Pc(vec![src.clone()]),
+        dest: Dest::Phone(b"/sdcard/Download".to_vec()),
+        moving: true,
+        conflict: Conflict::Skip,
+    };
+    let r = buddy_device::fileops::with_hash_limit(1024, || {
+        fileops::run(Some(&dev), &job, Some(&me), &Cancel::new(), &mut |_| {})
+    })
+    .unwrap();
+    assert_eq!((r.files, r.failed(), r.renamed), (7, 0, 3), "{r:?}");
+    // the three renumbered and the one the fold can't be sure of
+    assert_eq!(r.hashed, 4, "{r:?}");
+    assert_eq!(r.deleted, 7, "{r:?}");
+    let got = phone_files(&f, id, b"/sdcard/Download/names/");
+    for (_, b) in files {
+        assert!(
+            got.iter().any(|(_, d)| d == &vec![b; 3000]),
+            "{} lost: {got:?}",
+            b as char
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

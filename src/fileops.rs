@@ -27,7 +27,7 @@ use buddy_device::fileops::{self, Size};
 use buddy_device::files::{self, Conflict, Copied, Opts, Progress, Report};
 use buddy_device::identity::Identity;
 use buddy_device::transfer::{
-    CASE_BLIND, MAX_ITEMS, SAME_TIME, free_local_name, goes, split_ext, unique_name,
+    Fold, MAX_ITEMS, SAME_TIME, free_local_name, goes, split_ext, unique_name,
 };
 
 /// Where the sources of a job are.
@@ -701,7 +701,8 @@ pub fn copy_local_into(
                 continue;
             }
         };
-        let (name, renumbered) = unique_name(&mut top_taken, name.to_os_string(), CASE_BLIND);
+        let unsure = Fold::LOCAL.unsure_os(name);
+        let (name, renumbered) = unique_name(&mut top_taken, name.to_os_string(), Fold::LOCAL);
         report.renamed += renumbered as u64;
         let mut top = dest.join(&name);
         let here = in_dest_already(s, dest);
@@ -712,7 +713,7 @@ pub fn copy_local_into(
         plan_local(
             s,
             &meta,
-            (top, renumbered),
+            (top, renumbered, unsure),
             &mut dirs,
             &mut src_dirs,
             &mut items,
@@ -828,7 +829,7 @@ fn copy_items_local(
 fn plan_local(
     src: &Path,
     meta: &fs::Metadata,
-    (top, collided): (PathBuf, bool),
+    (top, collided, unsure): (PathBuf, bool, bool),
     dirs: &mut Vec<PathBuf>,
     src_dirs: &mut Vec<PathBuf>,
     items: &mut Vec<LocalItem>,
@@ -841,7 +842,7 @@ fn plan_local(
             dst: top,
             size: meta.len(),
             mtime: mtime(meta),
-            collided,
+            collided: collided || unsure,
         });
         return Ok(());
     }
@@ -851,8 +852,8 @@ fn plan_local(
             src.display()
         )));
     }
-    let mut stack = vec![(src.to_path_buf(), top)];
-    while let Some((sdir, ddir)) = stack.pop() {
+    let mut stack = vec![(src.to_path_buf(), top, unsure)];
+    while let Some((sdir, ddir, unsure)) = stack.pop() {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
@@ -875,18 +876,19 @@ fn plan_local(
                 report.left += 1;
                 continue;
             }
-            let (n, renumbered) = unique_name(&mut taken, e.file_name(), CASE_BLIND);
+            let unsure = unsure || Fold::LOCAL.unsure_os(&e.file_name());
+            let (n, renumbered) = unique_name(&mut taken, e.file_name(), Fold::LOCAL);
             report.renamed += renumbered as u64;
             let to = ddir.join(n);
             if m.is_dir() {
-                stack.push((path, to));
+                stack.push((path, to, unsure));
             } else {
                 items.push(LocalItem {
                     src: path,
                     dst: to,
                     size: m.len(),
                     mtime: mtime(&m),
-                    collided: renumbered,
+                    collided: renumbered || unsure,
                 });
             }
         }
@@ -982,7 +984,8 @@ fn move_local(
         }
         let Some(name) = s.file_name() else { continue };
         // (two of the job's names that are one name here: a number)
-        let (name, renumbered) = unique_name(&mut top_taken, name.to_os_string(), CASE_BLIND);
+        let unsure = Fold::LOCAL.unsure_os(name);
+        let (name, renumbered) = unique_name(&mut top_taken, name.to_os_string(), Fold::LOCAL);
         report.renamed += renumbered as u64;
         let mut target = dest.join(&name);
         let existing = fs::symlink_metadata(&target).ok();
@@ -1039,7 +1042,7 @@ fn move_local(
         plan_local(
             s,
             &meta,
-            (target.clone(), renumbered),
+            (target.clone(), renumbered, unsure),
             &mut dirs,
             &mut src_dirs,
             &mut items,

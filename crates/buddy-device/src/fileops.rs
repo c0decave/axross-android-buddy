@@ -370,7 +370,7 @@ pub fn copy_within_into(
     let mut src_dirs: Vec<Vec<u8>> = Vec::new();
     // (names that are one name in the target folder - case, on the shared
     // storage - get a number across the job's sources: 012-robustness M3)
-    let blind = crate::transfer::phone_case_blind(dest);
+    let fold = crate::transfer::phone_fold(dest);
     let mut top_taken = std::collections::HashSet::new();
     for (k, src) in srcs.iter().enumerate() {
         let Some(st) = s.stat(src)? else {
@@ -381,7 +381,7 @@ pub fn copy_within_into(
             continue;
         };
         let (name, renumbered) =
-            crate::transfer::unique_bytes(&mut top_taken, base_name(src), blind);
+            crate::transfer::unique_bytes(&mut top_taken, base_name(src), fold);
         report.renamed += renumbered as u64;
         let mut top = join(dest, &name);
         // (a copy into its own folder - by any name -, or a clash with
@@ -396,8 +396,9 @@ pub fn copy_within_into(
         }
         let into = Into {
             top,
-            blind,
+            fold,
             collided: renumbered,
+            unsure: fold.unsure(base_name(src)),
         };
         plan(
             &mut s,
@@ -434,12 +435,15 @@ pub fn copy_within_into(
     )
 }
 
-/// Where a source's copy goes: its top name, whether the target's names
-/// are case-blind, and whether its top name was given a number.
+/// Where a source's copy goes: its top name, how the target compares
+/// names, whether its top name was given a number, and whether it may be
+/// one name with another there without the fold seeing it
+/// ([`crate::fold::Fold::unsure`]: its files are hashed in a move).
 struct Into {
     top: Vec<u8>,
-    blind: bool,
+    fold: crate::fold::Fold,
     collided: bool,
+    unsure: bool,
 }
 
 /// A source's folders and files, its copy under `into.top` (`dirs`: the
@@ -464,7 +468,7 @@ fn plan(
             dst: into.top,
             size: st.size,
             mtime: st.mtime,
-            collided: into.collided,
+            collided: into.collided || into.unsure,
         });
         return Ok(());
     }
@@ -474,8 +478,8 @@ fn plan(
             buddy_adb::text::show_bytes(src, 200)
         )));
     }
-    let mut stack = vec![(src.to_vec(), into.top)];
-    while let Some((sdir, ddir)) = stack.pop() {
+    let mut stack = vec![(src.to_vec(), into.top, into.unsure)];
+    while let Some((sdir, ddir, unsure)) = stack.pop() {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
@@ -493,18 +497,19 @@ fn plan(
                 continue;
             }
             let from = join(&sdir, &e.name);
-            let (n, renumbered) = crate::transfer::unique_bytes(&mut taken, &e.name, into.blind);
+            let unsure = unsure || into.fold.unsure(&e.name);
+            let (n, renumbered) = crate::transfer::unique_bytes(&mut taken, &e.name, into.fold);
             report.renamed += renumbered as u64;
             let to = join(&ddir, &n);
             if e.stat.is_dir() {
-                stack.push((from, to));
+                stack.push((from, to, unsure));
             } else {
                 items.push(Item {
                     src: from,
                     dst: to,
                     size: e.stat.size,
                     mtime: e.stat.mtime,
-                    collided: renumbered,
+                    collided: renumbered || unsure,
                 });
             }
         }
@@ -977,7 +982,7 @@ pub fn move_within_into(
         Err(e) if e.is_connection() => return Err(e),
         Err(_) => None,
     };
-    let blind = crate::transfer::phone_case_blind(dest);
+    let fold = crate::transfer::phone_fold(dest);
     let mut top_taken = std::collections::HashSet::new();
     for (k, src) in srcs.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -998,7 +1003,7 @@ pub fn move_within_into(
         }
         // (two of the job's names that are one name there: a number)
         let (name, renumbered) =
-            crate::transfer::unique_bytes(&mut top_taken, base_name(src), blind);
+            crate::transfer::unique_bytes(&mut top_taken, base_name(src), fold);
         report.renamed += renumbered as u64;
         let mut target = join(dest, &name);
         if lst.is_symlink() {
@@ -1139,8 +1144,9 @@ pub fn move_within_into(
         let mut last = p.clone();
         let into = Into {
             top: target.clone(),
-            blind,
+            fold,
             collided: renumbered,
+            unsure: fold.unsure(base_name(src)),
         };
         let r = copy_one(
             dev,

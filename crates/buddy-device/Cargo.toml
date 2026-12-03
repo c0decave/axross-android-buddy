@@ -20,6 +20,10 @@ name = "buddy_device"
 [dependencies]
 axross-buddy-adb.workspace = true
 crossbeam-channel = "0.5.17"
+# (in the lock and in all three licence lists already, through eframe's url
+# and idna, with the same feature: NFD for the names that are one name on
+# the phone's storage and macOS - src/fold.rs)
+icu_normalizer = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 buddy-fake.workspace = true

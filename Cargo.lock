@@ -489,6 +489,7 @@ dependencies = [
  "axross-buddy-adb",
  "buddy-fake",
  "crossbeam-channel",
+ "icu_normalizer",
 ]
 
 [[package]]

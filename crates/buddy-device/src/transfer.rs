@@ -815,6 +815,8 @@ pub fn pull_many(
             .stat(remote)?
             .ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(remote, 200)))?;
         let (name, renamed) = local_name(base_name(remote));
+        // (a name this computer may take as another's: hashed in a move)
+        let unsure = Fold::LOCAL.unsure_os(&name);
         let (name, renumbered) = unique_local(&mut top_taken, name);
         report.renamed += (renamed || renumbered) as u64;
         let mut top = local_dir.join(&name);
@@ -823,8 +825,8 @@ pub fn pull_many(
             report.renamed += 1;
         }
         if st.is_dir() {
-            let mut stack = vec![(remote.to_vec(), top)];
-            while let Some((rdir, ldir)) = stack.pop() {
+            let mut stack = vec![(remote.to_vec(), top, unsure)];
+            while let Some((rdir, ldir, unsure)) = stack.pop() {
                 if cancel.is_cancelled() {
                     return Err(AdbError::Cancelled);
                 }
@@ -846,18 +848,19 @@ pub fn pull_many(
                         continue;
                     }
                     let (n, renamed) = local_name(&e.name);
+                    let unsure = unsure || Fold::LOCAL.unsure_os(&n);
                     let (n, renumbered) = unique_local(&mut taken, n);
                     report.renamed += (renamed || renumbered) as u64;
                     let src = join(&rdir, &e.name);
                     if e.stat.is_dir() {
-                        stack.push((src, ldir.join(n)));
+                        stack.push((src, ldir.join(n), unsure));
                     } else if e.stat.is_file() {
                         items.push(FileItem::Pull {
                             src,
                             dst: ldir.join(n),
                             size: e.stat.size,
                             mtime: e.stat.mtime,
-                            collided: renumbered,
+                            collided: renumbered || unsure,
                         });
                     }
                     // (symlinks and device nodes inside a folder are left: a
@@ -870,7 +873,7 @@ pub fn pull_many(
                 dst: top,
                 size: st.size,
                 mtime: st.mtime,
-                collided: renumbered,
+                collided: renumbered || unsure,
             });
         } else {
             return Err(AdbError::Refused("not a regular file or folder".into()));
@@ -951,7 +954,10 @@ pub fn free_remote_name(s: &mut Sync, dir: &[u8], name: &[u8]) -> Result<Vec<u8>
     Err(AdbError::Refused("no free name".into()))
 }
 
-/// Whether names differing only in case are one name on this computer.
+pub use crate::fold::Fold;
+
+/// Whether names differing only in case are one name on this computer
+/// (how they compare: [`Fold::LOCAL`]).
 pub const CASE_BLIND: bool = cfg!(any(windows, target_os = "macos"));
 
 /// Whether names differing only in case are one name in the phone's
@@ -966,13 +972,13 @@ pub fn phone_case_blind(dir: &[u8]) -> bool {
     !(under(b"/data") && !under(b"/data/media"))
 }
 
-/// How a name compares with others in its folder.
-fn fold(n: &std::ffi::OsStr, case_blind: bool) -> String {
-    let s = n.to_string_lossy();
-    if case_blind {
-        s.to_lowercase()
+/// How names compare in the phone's folder `dir` ([`phone_case_blind`]:
+/// the storage folds case fully and normalises - 012-confirmation N1).
+pub fn phone_fold(dir: &[u8]) -> Fold {
+    if phone_case_blind(dir) {
+        Fold::Phone
     } else {
-        s.into_owned()
+        Fold::Exact
     }
 }
 
@@ -980,56 +986,47 @@ fn unique_local(
     taken: &mut std::collections::HashSet<String>,
     n: std::ffi::OsString,
 ) -> (std::ffi::OsString, bool) {
-    unique_name(taken, n, CASE_BLIND)
+    unique_name(taken, n, Fold::LOCAL)
 }
 
 /// `n`, or `n (2)`, `n (3)`, ... when the name is taken in this folder
-/// (`taken`: the folder's names so far, as [`fold`] keeps them).
+/// (`taken`: the folder's names so far, as [`Fold::key_os`] keeps them;
+/// `fold`: how the folder compares names - `true` for the widest).
 pub fn unique_name(
     taken: &mut std::collections::HashSet<String>,
     n: std::ffi::OsString,
-    case_blind: bool,
+    fold: impl Into<Fold>,
 ) -> (std::ffi::OsString, bool) {
-    let fold = |n: &std::ffi::OsStr| fold(n, case_blind);
-    if taken.insert(fold(&n)) {
+    let fold = fold.into();
+    if taken.insert(fold.key_os(&n)) {
         return (n, false);
     }
     let s = n.to_string_lossy().into_owned();
     let (stem, ext) = split_ext(&s);
     for k in 2.. {
         let c = std::ffi::OsString::from(format!("{stem} ({k}){ext}"));
-        if taken.insert(fold(&c)) {
+        if taken.insert(fold.key_os(&c)) {
             return (c, true);
         }
     }
     unreachable!()
 }
 
-/// How a phone name compares with others in its folder: as bytes, or
-/// case-folded (UTF-8 names lower-cased, other bytes as they are).
-fn fold_bytes(n: &[u8], case_blind: bool) -> Vec<u8> {
-    if !case_blind {
-        return n.to_vec();
-    }
-    match std::str::from_utf8(n) {
-        Ok(s) => s.to_lowercase().into_bytes(),
-        Err(_) => n.to_ascii_lowercase(),
-    }
-}
-
 /// A phone name, or the same with ` (k)`, free among `taken` (folded as
-/// the folder's file system compares names); true when it changed.
+/// the folder's file system compares names: [`Fold::key_bytes`]); true
+/// when it changed.
 pub fn unique_bytes(
     taken: &mut std::collections::HashSet<Vec<u8>>,
     n: &[u8],
-    case_blind: bool,
+    fold: impl Into<Fold>,
 ) -> (Vec<u8>, bool) {
-    if taken.insert(fold_bytes(n, case_blind)) {
+    let fold = fold.into();
+    if taken.insert(fold.key_bytes(n)) {
         return (n.to_vec(), false);
     }
     for k in 2.. {
         let c = numbered(n, k);
-        if taken.insert(fold_bytes(&c, case_blind)) {
+        if taken.insert(fold.key_bytes(&c)) {
             return (c, true);
         }
     }
@@ -1091,10 +1088,11 @@ pub fn push_with(
 
 /// Files and folders of this computer into the phone's folder
 /// `remote_dir`, one plan for all of them: in the phone's shared storage
-/// (case-blind: [`phone_case_blind`]) names that differ only in case get
-/// a number, per folder and across every source of the job - `README`
-/// and `readme` never overwrite each other there (012-robustness M3,
-/// 012-correctness F2). The report and the files copied so far stay in
+/// names that are one name there ([`phone_fold`]: case, full case
+/// folding, NFC and NFD) get a number, per folder and across every source
+/// of the job - `README` and `readme`, `Straße` and `STRASSE` never
+/// overwrite each other there (012-robustness M3, 012-correctness F2,
+/// 012-confirmation N1). The report and the files copied so far stay in
 /// `report` and `copied` when it ends with an error.
 #[allow(clippy::too_many_arguments)]
 pub fn push_many(
@@ -1109,12 +1107,15 @@ pub fn push_many(
 ) -> Result<()> {
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let mut items = Vec::new();
-    let blind = phone_case_blind(remote_dir);
+    let fold = phone_fold(remote_dir);
     let mut top_taken = std::collections::HashSet::new();
     let mut s: Option<Sync> = None;
     for local in locals {
         let meta = fs::symlink_metadata(local).map_err(|e| local_err(local, e))?;
-        let (name, renumbered) = unique_bytes(&mut top_taken, &remote_name(local)?, blind);
+        let rname = remote_name(local)?;
+        // (a name the phone may take as another's: hashed in a move)
+        let unsure = fold.unsure(&rname);
+        let (name, renumbered) = unique_bytes(&mut top_taken, &rname, fold);
         report.renamed += renumbered as u64;
         let mut top = join(remote_dir, &name);
         if opts.conflict == Conflict::Rename {
@@ -1129,8 +1130,8 @@ pub fn push_many(
             }
         }
         if meta.is_dir() {
-            let mut stack = vec![(local.to_path_buf(), top)];
-            while let Some((ldir, rdir)) = stack.pop() {
+            let mut stack = vec![(local.to_path_buf(), top, unsure)];
+            while let Some((ldir, rdir, unsure)) = stack.pop() {
                 if cancel.is_cancelled() {
                     return Err(AdbError::Cancelled);
                 }
@@ -1150,18 +1151,20 @@ pub fn push_many(
                         report.left += 1;
                         continue;
                     }
-                    let (n, renumbered) = unique_bytes(&mut taken, &remote_name(&path)?, blind);
+                    let rname = remote_name(&path)?;
+                    let unsure = unsure || fold.unsure(&rname);
+                    let (n, renumbered) = unique_bytes(&mut taken, &rname, fold);
                     report.renamed += renumbered as u64;
                     let dst = join(&rdir, &n);
                     if m.is_dir() {
-                        stack.push((path, dst));
+                        stack.push((path, dst, unsure));
                     } else {
                         items.push(FileItem::Push {
                             src: path,
                             dst,
                             size: m.len(),
                             mtime: mtime_secs(&m),
-                            collided: renumbered,
+                            collided: renumbered || unsure,
                         });
                     }
                 }
@@ -1172,7 +1175,7 @@ pub fn push_many(
                 dst: top,
                 size: meta.len(),
                 mtime: mtime_secs(&meta),
-                collided: renumbered,
+                collided: renumbered || unsure,
             });
         } else {
             return Err(AdbError::Refused("not a regular file or folder".into()));

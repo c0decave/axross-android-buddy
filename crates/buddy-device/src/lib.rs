@@ -5,6 +5,7 @@
 pub mod cmd;
 pub mod fileops;
 pub mod files;
+pub mod fold;
 pub mod foldersync;
 pub mod identity;
 pub mod info;

@@ -18,6 +18,9 @@ pub mod companion;
 mod phone;
 mod shell;
 mod sync;
+mod wifi;
+
+pub use wifi::MdnsMode;
 
 pub use companion::{Consent, FakeCompanion, FakeField};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
@@ -68,6 +71,15 @@ struct State {
     log: Vec<String>,
     /// What `host:version` answers (adb 1.0.41: 0x29).
     version: u32,
+    /// Phones on the network (wireless debugging, `adb tcpip`).
+    net: Vec<wifi::NetPhone>,
+    mdns: MdnsMode,
+    /// `host:pair` never answers (a phone that took the connection and
+    /// then went quiet).
+    pair_hang: bool,
+    /// After a pairing the server connects to the phone by itself through
+    /// its mDNS (as adb does).
+    auto_connect: bool,
 }
 
 struct Shared {
@@ -99,6 +111,10 @@ impl FakeServer {
                 generation: 0,
                 log: Vec::new(),
                 version: 0x29,
+                net: Vec::new(),
+                mdns: MdnsMode::On,
+                pair_hang: false,
+                auto_connect: true,
             }),
             changed: Condvar::new(),
             stop: AtomicBool::new(false),
@@ -137,25 +153,11 @@ impl FakeServer {
     }
 
     pub fn add(&self, serial: &str, state: &str, phone: Arc<Mutex<Phone>>) -> u64 {
-        let mut st = self.shared.state.lock().unwrap();
-        let id = st.next_transport;
-        st.next_transport += 1;
-        st.slots.push(Slot {
-            serial: serial.to_owned(),
-            transport_id: id,
-            state: state.to_owned(),
-            phone,
-        });
-        st.generation += 1;
-        self.shared.changed.notify_all();
-        id
+        self.shared.add(serial, state, phone)
     }
 
     pub fn remove(&self, transport_id: u64) {
-        let mut st = self.shared.state.lock().unwrap();
-        st.slots.retain(|s| s.transport_id != transport_id);
-        st.generation += 1;
-        self.shared.changed.notify_all();
+        self.shared.remove(transport_id)
     }
 
     /// Unplugs and plugs a phone back in: same serial, a new transport id.
@@ -175,18 +177,13 @@ impl FakeServer {
     /// Pulls the cable: the phone leaves the list and every stream to it
     /// closes at once (as the real server does when a transport goes).
     pub fn unplug(&self, transport_id: u64) {
-        self.remove(transport_id);
-        self.close_streams(Some(transport_id));
+        self.shared.unplug(transport_id)
     }
 
     /// Closes the open streams to one transport (Some) or every
     /// connection, the device list's included (None).
     pub fn close_streams(&self, transport_id: Option<u64>) {
-        for (_, t, h) in self.shared.live.lock().unwrap().iter() {
-            if transport_id.is_none() || *t == transport_id {
-                let _ = h.shutdown(std::net::Shutdown::Both);
-            }
-        }
+        self.shared.close_streams(transport_id)
     }
 
     /// Open streams to a transport now.
@@ -269,6 +266,43 @@ impl FakeServer {
     /// The requests seen so far (host requests and services).
     pub fn requests(&self) -> Vec<String> {
         self.shared.state.lock().unwrap().log.clone()
+    }
+}
+
+impl Shared {
+    fn add(&self, serial: &str, state: &str, phone: Arc<Mutex<Phone>>) -> u64 {
+        let mut st = self.state.lock().unwrap();
+        let id = st.next_transport;
+        st.next_transport += 1;
+        st.slots.push(Slot {
+            serial: serial.to_owned(),
+            transport_id: id,
+            state: state.to_owned(),
+            phone,
+        });
+        st.generation += 1;
+        self.changed.notify_all();
+        id
+    }
+
+    fn remove(&self, transport_id: u64) {
+        let mut st = self.state.lock().unwrap();
+        st.slots.retain(|s| s.transport_id != transport_id);
+        st.generation += 1;
+        self.changed.notify_all();
+    }
+
+    fn unplug(&self, transport_id: u64) {
+        self.remove(transport_id);
+        self.close_streams(Some(transport_id));
+    }
+
+    fn close_streams(&self, transport_id: Option<u64>) {
+        for (_, t, h) in self.live.lock().unwrap().iter() {
+            if transport_id.is_none() || *t == transport_id {
+                let _ = h.shutdown(std::net::Shutdown::Both);
+            }
+        }
     }
 }
 
@@ -375,6 +409,11 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
             peer.hex_block(text.as_bytes())
         }
         "host:track-devices-l" | "host:track-devices" => track(peer, shared),
+        "host:mdns:check" => wifi::mdns_check(peer, shared),
+        "host:mdns:services" => wifi::mdns_services(peer, shared),
+        r if r.starts_with("host:pair:") => wifi::pair(peer, shared, r),
+        r if r.starts_with("host:connect:") => wifi::connect(peer, shared, r),
+        r if r.starts_with("host:disconnect:") => wifi::disconnect(peer, shared, r),
         r if r.starts_with("host-transport-id:") || r.starts_with("host-serial:") => {
             let Some(slot) = find_host_prefixed(r, shared) else {
                 return peer.fail("device not found");
@@ -426,7 +465,7 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
                 .unwrap()
                 .log
                 .push(String::from_utf8_lossy(&service).into_owned());
-            device_service(peer, &slot, &service)
+            device_service(peer, &slot, &service, shared)
         }
         _ => peer.fail("unknown host service"),
     }
@@ -467,8 +506,19 @@ fn track(mut peer: Peer, shared: &Arc<Shared>) -> io::Result<()> {
     }
 }
 
-fn device_service(mut peer: Peer, slot: &Slot, service: &[u8]) -> io::Result<()> {
+fn device_service(
+    mut peer: Peer,
+    slot: &Slot,
+    service: &[u8],
+    shared: &Arc<Shared>,
+) -> io::Result<()> {
     let s = String::from_utf8_lossy(service).into_owned();
+    if let Some(port) = s.strip_prefix("tcpip:") {
+        return wifi::tcpip(peer, slot, port, shared);
+    }
+    if s == "usb:" {
+        return wifi::usb(peer, slot, shared);
+    }
     if let Some(rest) = strip(service, b"shell,v2,raw:").or_else(|| shell_v2_args(service)) {
         if !slot.phone.lock().unwrap().shell_v2 {
             return peer.fail("unknown service");

@@ -126,6 +126,11 @@ pub struct Phone {
     /// lanes really ran side by side: a count, never a stopwatch).
     pub sync_open: usize,
     pub sync_peak: usize,
+    /// Its Wi-Fi IPv4 address (`ip -f inet addr show wlan0`, `ip route`),
+    /// None with Wi-Fi off.
+    pub wifi_ip: Option<String>,
+    /// The Wi-Fi signal `cmd wifi status` says (dBm).
+    pub rssi: Option<i32>,
 }
 
 impl Default for Phone {
@@ -258,6 +263,8 @@ impl Phone {
             su: false,
             sessions: Default::default(),
             companion: None,
+            wifi_ip: Some("192.168.1.50".into()),
+            rssi: Some(-58),
             dumpsys: BTreeMap::new(),
             corrupt: false,
             pm_reads_tmp_only: false,

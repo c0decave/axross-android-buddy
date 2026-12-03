@@ -284,6 +284,45 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.out(b"2000\n")?;
             Ok(0)
         }
+        // the Wi-Fi address: `ip -f inet addr show wlan0`, `ip route`
+        "ip" => {
+            let ip = ph.lock().unwrap().wifi_ip.clone();
+            let a: Vec<String> = args.iter().map(|a| s(a)).collect();
+            let a: Vec<&str> = a.iter().map(String::as_str).collect();
+            match (a.as_slice(), ip) {
+                (["-f", "inet", "addr", "show", "wlan0"], Some(ip)) => {
+                    sink.out(format!("30: wlan0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc mq state UP group default qlen 3000\n    inet {ip}/24 brd 192.168.1.255 scope global wlan0\n       valid_lft forever preferred_lft forever\n").as_bytes())?;
+                    Ok(0)
+                }
+                (["-f", "inet", "addr", "show", "wlan0"], None) => {
+                    sink.err(b"Device \"wlan0\" does not exist.\n")?;
+                    Ok(1)
+                }
+                (["route"], ip) => {
+                    sink.out(b"10.0.0.0/8 dev rmnet_data0 proto kernel scope link src 10.1.2.3\n")?;
+                    if let Some(ip) = ip {
+                        sink.out(
+                            format!("192.168.1.0/24 dev wlan0 proto kernel scope link src {ip}\n")
+                                .as_bytes(),
+                        )?;
+                    }
+                    Ok(0)
+                }
+                _ => Ok(1),
+            }
+        }
+        // the Wi-Fi signal (Android 11+)
+        "cmd" if args.len() == 2 && args[0] == b"wifi" && args[1] == b"status" => {
+            let (ip, rssi) = {
+                let p = ph.lock().unwrap();
+                (p.wifi_ip.clone(), p.rssi)
+            };
+            match (ip, rssi) {
+                (Some(_), Some(r)) => sink.out(format!("Wifi is enabled\nWifi is connected to \"FakeNet\"\nWifiInfo: SSID: \"FakeNet\", BSSID: 02:00:00:00:00:00, MAC: 02:00:00:00:00:00, Security type: 2, Supplicant state: COMPLETED, Wi-Fi standard: 11ac, RSSI: {r}, Link speed: 433Mbps\n").as_bytes())?,
+                _ => sink.out(b"Wifi is enabled\nWifi is not connected\n")?,
+            }
+            Ok(0)
+        }
         "getprop" => {
             let p = ph.lock().unwrap();
             match args.first() {

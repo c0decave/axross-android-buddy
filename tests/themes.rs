@@ -461,3 +461,19 @@ fn a_special_themes_file_never_blocks() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Review 012-ui I8: the borders of fields and buttons (`widget_stroke`)
+/// are at least 3:1 against the window's grounds in every built-in theme
+/// (WCAG 1.4.11: a text field's boundary).
+#[test]
+fn widget_borders_meet_3_to_1() {
+    for p in axross_android_buddy::theme::all_built_in() {
+        for ground in ["bg", "window", "extreme"] {
+            let c = axross_android_buddy::theme::contrast(
+                p.get("widget_stroke").unwrap(),
+                p.get(ground).unwrap(),
+            );
+            assert!(c >= 3.0, "{}: widget_stroke on {ground}: {c:.2}", p.id);
+        }
+    }
+}

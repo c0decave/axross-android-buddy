@@ -55,6 +55,8 @@ pub struct TransferRow {
     pub open: bool,
     /// It touches the phone (a change of the phone's connection cancels it).
     pub phone: bool,
+    /// When it started (its speed and the time left: SPEC 4.2).
+    pub started: Instant,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +223,16 @@ pub fn shown_path(p: &[u8], max: usize) -> String {
     let room = max.saturating_sub(base.chars().count() + 2);
     let head: String = full.chars().take(room).collect();
     format!("{head}…/{base}")
+}
+
+/// A key as this platform says it: on macOS Ctrl is ⌘ and Alt is ⌥ (egui's
+/// "command" is ⌘ there: 012-ui I3).
+pub fn shortcut(keys: &str) -> String {
+    if cfg!(target_os = "macos") {
+        keys.replace("Ctrl+", "⌘").replace("Alt+", "⌥")
+    } else {
+        keys.to_owned()
+    }
 }
 
 /// The small "×" that dismisses, named for screen readers.
@@ -604,6 +616,7 @@ impl FilesPane {
             result: None,
             open: false,
             phone,
+            started: Instant::now(),
         });
         (id, cancel)
     }
@@ -1437,7 +1450,12 @@ impl FilesPane {
         if k(Key::F2, Modifiers::NONE) {
             self.start_rename(side);
         }
-        if k(Key::F8, Modifiers::NONE) || k(Key::Delete, Modifiers::NONE) {
+        // (Mac laptops have no forward Delete: ⌘⌫ deletes there, as in the
+        // Finder - 012-ui I3)
+        if k(Key::F8, Modifiers::NONE)
+            || k(Key::Delete, Modifiers::NONE)
+            || (cfg!(target_os = "macos") && k(Key::Backspace, Modifiers::COMMAND))
+        {
             self.delete(side, ask);
         }
         if k(Key::A, Modifiers::COMMAND) {
@@ -1880,7 +1898,7 @@ impl FilesPane {
             if icon_button(ui, true, "⬆", "Up", "Up (Backspace)").clicked() {
                 self.up(jobs, key, dev, side);
             }
-            if icon_button(ui, true, "⟳", "Refresh", "Refresh (Ctrl+R)").clicked() {
+            if icon_button(ui, true, "⟳", "Refresh", &shortcut("Refresh (Ctrl+R)")).clicked() {
                 self.refresh(jobs, key, dev, side);
             }
             self.breadcrumb(ui, jobs, key, dev, side);
@@ -2425,12 +2443,22 @@ impl FilesPane {
                             }
                             Some(Ok(s)) => {
                                 ui.label(format!(
-                                    "{} ({} bytes) in {} files, {} folders",
+                                    "{}{} ({} bytes) in {} files, {} folders",
+                                    if s.unreadable > 0 { "at least " } else { "" },
                                     human_bytes(s.bytes),
                                     s.bytes,
                                     s.files,
                                     s.folders
                                 ));
+                                if s.unreadable > 0 {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "({} folder(s) could not be read)",
+                                            s.unreadable
+                                        ))
+                                        .weak(),
+                                    );
+                                }
                             }
                             Some(Err(e)) => error_label(ui, e),
                         });
@@ -2490,6 +2518,11 @@ impl FilesPane {
                                         p.files_total
                                     ),
                                 ));
+                                // (the speed and the time left, once there
+                                // is something to go by - 012-ui I6)
+                                if let Some(t) = speed_and_left(p, t.started.elapsed()) {
+                                    ui.label(RichText::new(t).weak().small());
+                                }
                                 if ui.small_button("Cancel").clicked() {
                                     t.cancel.cancel();
                                 }
@@ -2590,6 +2623,24 @@ impl FilesPane {
     }
 }
 
+/// "12.3 MiB/s · 0:42 left" for a job's progress after `elapsed`; None
+/// before two seconds or a first byte.
+pub fn speed_and_left(p: &Progress, elapsed: std::time::Duration) -> Option<String> {
+    let secs = elapsed.as_secs_f64();
+    if secs < 2.0 || p.bytes_done == 0 {
+        return None;
+    }
+    let rate = p.bytes_done as f64 / secs;
+    let left = p.bytes_total.saturating_sub(p.bytes_done) as f64 / rate;
+    let left = left.min(359_999.0) as u64;
+    Some(format!(
+        "{}/s · {}:{:02} left",
+        human_bytes(rate as u64),
+        left / 60,
+        left % 60
+    ))
+}
+
 /// Whether a drop moves (else copies): Ctrl copies, Shift moves; without
 /// them a drop inside a pane moves and one across copies.
 pub fn drop_moves(from: Side, to: Side, m: Modifiers) -> bool {
@@ -2664,7 +2715,7 @@ fn menu_ui(
         let b = if hint.is_empty() {
             egui::Button::new(label)
         } else {
-            egui::Button::new(label).shortcut_text(hint)
+            egui::Button::new(label).shortcut_text(shortcut(hint))
         };
         if ui.add_enabled(on, b).clicked() {
             acts.push(act);

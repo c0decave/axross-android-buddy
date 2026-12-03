@@ -124,6 +124,9 @@ pub struct Size {
     pub bytes: u64,
     pub files: u64,
     pub folders: u64,
+    /// Folders that could not be read (their content is not in the count:
+    /// the total is "at least" - 012-robustness I2).
+    pub unreadable: u64,
 }
 
 /// What a file or folder on the phone holds, all told.
@@ -147,8 +150,10 @@ pub fn tree_size(dev: &Device, path: &[u8], cancel: &Cancel) -> Result<Size> {
         if !s.usable() {
             s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
         }
-        // (a folder that can't be read is left out, as `du` does)
+        // (a folder that can't be read is left out, as `du` does - and
+        // counted, so the total says it is a lower bound)
         let Ok(list) = s.list(&dir, MAX_ENTRIES) else {
+            size.unreadable += 1;
             continue;
         };
         for e in list {

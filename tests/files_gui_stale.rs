@@ -376,7 +376,7 @@ fn a_menu_acts_on_its_entry_after_the_rows_moved() {
     until(&mut h, "listed again", |h| {
         session(h).files.remote.items.iter().any(|e| e.name == b"aaa")
     });
-    h.get_by_label("Properties Alt+Enter").click();
+    h.get_by_label(&axross_android_buddy::ui::files::shortcut("Properties Alt+Enter")).click();
     steps(&mut h, 3);
     let props = session(&h).files.props.as_ref().map(|p| p.name.clone());
     let _ = std::fs::remove_dir_all(&dir);
@@ -423,4 +423,21 @@ fn icon_buttons_have_names() {
         );
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// UI I6: a job's row says its speed and the time left (SPEC 4.2).
+#[test]
+fn a_job_says_its_speed_and_the_time_left() {
+    use axross_android_buddy::ui::files::speed_and_left;
+    use buddy_device::files::Progress;
+    let p = Progress {
+        bytes_done: 10 * 1024 * 1024,
+        bytes_total: 40 * 1024 * 1024,
+        ..Default::default()
+    };
+    assert_eq!(speed_and_left(&p, Duration::from_secs(1)), None);
+    assert_eq!(
+        speed_and_left(&p, Duration::from_secs(10)).as_deref(),
+        Some("1.0 MiB/s · 0:30 left")
+    );
 }

@@ -1165,7 +1165,10 @@ pub fn local_size(p: &Path, cancel: &Cancel) -> Result<Size, AdbError> {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
-        let Ok(rd) = fs::read_dir(&d) else { continue };
+        let Ok(rd) = fs::read_dir(&d) else {
+            size.unreadable += 1;
+            continue;
+        };
         for e in rd.flatten() {
             let Ok(m) = fs::symlink_metadata(e.path()) else {
                 continue;

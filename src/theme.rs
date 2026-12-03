@@ -216,7 +216,7 @@ pub fn dark() -> Palette {
     palette!("dark", "Dark", true, {
         bg: 0x1b1d21, window: 0x202328, extreme: 0x121417, faint: 0x24272c, code: 0x2a2e34,
         text: 0xe6e8eb, text_weak: 0xaab0b8, text_strong: 0xffffff,
-        widget: 0x2c3036, widget_hover: 0x343940, widget_active: 0x3b4048, widget_stroke: 0x4a505a,
+        widget: 0x2c3036, widget_hover: 0x343940, widget_active: 0x3b4048, widget_stroke: 0x686d76,
         accent: 0x2b5a8a, accent_text: 0xffffff, hyperlink: 0x7ab8ff,
         ok: 0x6fd08f, warn: 0xf0b44c, error: 0xff8070, info: 0x7ab8ff, muted: 0x9aa0a8,
         danger: 0xff9285, danger_bg: 0x5a1a16, danger_text: 0xffe2de,
@@ -234,7 +234,7 @@ pub fn light() -> Palette {
     palette!("light", "Light", false, {
         bg: 0xf4f5f7, window: 0xfbfbfc, extreme: 0xffffff, faint: 0xeceef1, code: 0xe8eaee,
         text: 0x1d2024, text_weak: 0x545a63, text_strong: 0x000000,
-        widget: 0xe2e5e9, widget_hover: 0xd4d8de, widget_active: 0xcdd1d7, widget_stroke: 0xb3b9c1,
+        widget: 0xe2e5e9, widget_hover: 0xd4d8de, widget_active: 0xcdd1d7, widget_stroke: 0x898e95,
         accent: 0x1d5fa8, accent_text: 0xffffff, hyperlink: 0x0b57b0,
         ok: 0x1c7a3c, warn: 0x8a5a00, error: 0xb3261e, info: 0x0b57b0, muted: 0x5f656e,
         danger: 0x9c0f12, danger_bg: 0xfbe0dd, danger_text: 0x7a120c,
@@ -272,7 +272,7 @@ pub fn neon_dusk() -> Palette {
     palette!("neon-dusk", "Neon Dusk", true, {
         bg: 0x1a1030, window: 0x21143a, extreme: 0x120a22, faint: 0x241640, code: 0x2a1a4a,
         text: 0xf3e9ff, text_weak: 0xc4b2e0, text_strong: 0xffffff,
-        widget: 0x2e1d52, widget_hover: 0x3d2668, widget_active: 0x43296e, widget_stroke: 0x6a43a8,
+        widget: 0x2e1d52, widget_hover: 0x3d2668, widget_active: 0x43296e, widget_stroke: 0x7854b1,
         accent: 0xc2349b, accent_text: 0xffffff, hyperlink: 0x5ee7ff,
         ok: 0x5df2b0, warn: 0xffb347, error: 0xff7a85, info: 0x5ee7ff, muted: 0xad9ccc,
         danger: 0xff8080, danger_bg: 0x5e1018, danger_text: 0xffe3ea,
@@ -291,7 +291,7 @@ pub fn slate() -> Palette {
     palette!("slate", "Slate", true, {
         bg: 0x263038, window: 0x2b3640, extreme: 0x1c242b, faint: 0x2d3943, code: 0x314049,
         text: 0xe4eaef, text_weak: 0xa9b6c1, text_strong: 0xffffff,
-        widget: 0x34424d, widget_hover: 0x394753, widget_active: 0x3f4e5a, widget_stroke: 0x566a79,
+        widget: 0x34424d, widget_hover: 0x394753, widget_active: 0x3f4e5a, widget_stroke: 0x6e808d,
         accent: 0x3d6f99, accent_text: 0xffffff, hyperlink: 0x8ec5f0,
         ok: 0x7fd1a2, warn: 0xe9bd6c, error: 0xff9488, info: 0x8ec5f0, muted: 0xa2afba,
         danger: 0xffa99d, danger_bg: 0x5c2420, danger_text: 0xffe4e0,
@@ -310,7 +310,7 @@ pub fn paper() -> Palette {
     palette!("paper", "Paper", false, {
         bg: 0xf6f1e7, window: 0xfbf8f1, extreme: 0xfffdf8, faint: 0xefe8da, code: 0xebe3d2,
         text: 0x2b2620, text_weak: 0x5c5347, text_strong: 0x000000,
-        widget: 0xe8dfcd, widget_hover: 0xddd2bc, widget_active: 0xd0c3a9, widget_stroke: 0xb9aa8c,
+        widget: 0xe8dfcd, widget_hover: 0xddd2bc, widget_active: 0xd0c3a9, widget_stroke: 0x978a72,
         accent: 0x2f6b5e, accent_text: 0xffffff, hyperlink: 0x1f5e8c,
         ok: 0x2f6b2f, warn: 0x7a5000, error: 0xa8231b, info: 0x1f5e8c, muted: 0x665c4f,
         danger: 0x8f1410, danger_bg: 0xf6dcd5, danger_text: 0x6e140e,

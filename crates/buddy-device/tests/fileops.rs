@@ -361,7 +361,8 @@ fn sizes_sums_and_file_systems() {
         Size {
             bytes: 4 + 6 + 2 + 8,
             files: 4,
-            folders: 3
+            folders: 3,
+            unreadable: 0
         }
     );
     let sums = fileops::sha256_many(

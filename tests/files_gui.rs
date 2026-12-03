@@ -35,6 +35,11 @@ impl egui::DroppedFile for Dropped {
     }
 }
 
+/// A menu entry's name with its key as this platform says it.
+fn k(s: &str) -> String {
+    axross_android_buddy::ui::files::shortcut(s)
+}
+
 fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
     Harness::builder()
         .with_size([1400.0, 900.0])
@@ -273,23 +278,23 @@ fn the_right_click_menu_and_install_on_android() {
     steps(&mut h, 3);
     // (a button's name has its key after it, as a screen reader says it)
     for entry in [
-        "Preview Enter",
-        "Copy Ctrl+C",
-        "Cut Ctrl+X",
-        "Paste Ctrl+V",
-        "Copy to this computer F5",
-        "Move to this computer… F6",
-        "Rename F2",
-        "Delete… Del",
-        "New folder F7",
-        "Properties Alt+Enter",
-        "Copy path Ctrl+Shift+C",
-        "Install on Android Ctrl+I",
+        k("Preview Enter"),
+        k("Copy Ctrl+C"),
+        k("Cut Ctrl+X"),
+        k("Paste Ctrl+V"),
+        k("Copy to this computer F5"),
+        k("Move to this computer… F6"),
+        k("Rename F2"),
+        k("Delete… Del"),
+        k("New folder F7"),
+        k("Properties Alt+Enter"),
+        k("Copy path Ctrl+Shift+C"),
+        k("Install on Android Ctrl+I"),
     ] {
-        assert!(has(&h, entry), "the menu has no \"{entry}\"");
+        assert!(has(&h, &entry), "the menu has no \"{entry}\"");
     }
     // (one phone: no choice of phone)
-    h.get_by_label("Install on Android Ctrl+I").click();
+    h.get_by_label(&k("Install on Android Ctrl+I")).click();
     until(&mut h, "installed from the phone's path", |_| {
         !installed(&f, id).is_empty()
     });
@@ -321,9 +326,9 @@ fn the_right_click_menu_and_install_on_android() {
     menu_on(&mut h, "inbox", true);
     steps(&mut h, 3);
     assert!(has(&h, "Open Enter"));
-    assert!(has(&h, "Paste into folder Ctrl+V"));
-    assert!(!has(&h, "Install on Android Ctrl+I"));
-    h.get_by_label("Install the APKs in it on Android Ctrl+I").click();
+    assert!(has(&h, &k("Paste into folder Ctrl+V")));
+    assert!(!has(&h, &k("Install on Android Ctrl+I")));
+    h.get_by_label(&k("Install the APKs in it on Android Ctrl+I")).click();
     until(&mut h, "the folder's APKs installed in one session", |_| {
         installed(&f, id).len() == 2
     });
@@ -346,7 +351,7 @@ fn the_right_click_menu_and_install_on_android() {
     }
     menu_on(&mut h, "app.apk", true);
     steps(&mut h, 3);
-    h.get_by_label("Install on Android Ctrl+I").click();
+    h.get_by_label(&k("Install on Android Ctrl+I")).click();
     until(&mut h, "the downgrade asked", |h| app(h).ask.is_some());
     assert!(matches!(
         app(&h).ask.as_ref().unwrap().action,
@@ -367,12 +372,12 @@ fn the_right_click_menu_and_install_on_android() {
     }
     steps(&mut h, 3);
     for entry in [
-        "Paste Ctrl+V",
-        "New folder F7",
-        "Select all Ctrl+A",
-        "Refresh Ctrl+R",
+        k("Paste Ctrl+V"),
+        k("New folder F7"),
+        k("Select all Ctrl+A"),
+        k("Refresh Ctrl+R"),
     ] {
-        assert!(has(&h, entry), "the free space's menu has no \"{entry}\"");
+        assert!(has(&h, &entry), "the free space's menu has no \"{entry}\"");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -665,7 +670,7 @@ fn properties_count_a_folder_on_a_worker() {
     ready(&mut h);
     menu_on(&mut h, "inbox", true);
     steps(&mut h, 3);
-    h.get_by_label("Properties Alt+Enter").click();
+    h.get_by_label(&axross_android_buddy::ui::files::shortcut("Properties Alt+Enter")).click();
     until(&mut h, "the folder's size", |h| {
         session(h)
             .files

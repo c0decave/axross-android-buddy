@@ -344,7 +344,18 @@ impl Phone {
         let p = normalize(path);
         let mut prefix = p.clone();
         prefix.push(b'/');
-        self.files.retain(|k, _| *k != p && !k.starts_with(&prefix));
+        // (the path and what is under it - a range of the sorted keys, not
+        // a pass over every file: rm of 20,000 files was quadratic)
+        let under: Vec<Vec<u8>> = self
+            .files
+            .range(prefix.clone()..)
+            .take_while(|(k, _)| k.starts_with(&prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in under {
+            self.files.remove(&k);
+        }
+        self.files.remove(&p);
     }
 }
 

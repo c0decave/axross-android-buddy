@@ -38,8 +38,10 @@ fn tmpdir(name: &str) -> std::path::PathBuf {
 /// A phone as Android 7 has it: no stat_v2 / ls_v2, `/sdcard` a link to
 /// `/storage/emulated/0`.
 fn android7() -> Phone {
-    let mut ph = Phone::default();
-    ph.features = "shell_v2,cmd".into();
+    let mut ph = Phone {
+        features: "shell_v2,cmd".into(),
+        ..Phone::default()
+    };
     let moved: Vec<(Vec<u8>, Node)> = ph
         .files
         .iter()
@@ -192,8 +194,10 @@ fn a_local_write_error_fails_one_file_not_the_job() {
 /// - and nothing is left behind.
 #[test]
 fn an_install_works_without_cmd() {
-    let mut ph = Phone::default();
-    ph.features = "shell_v2".into();
+    let ph = Phone {
+        features: "shell_v2".into(),
+        ..Phone::default()
+    };
     let f = FakeServer::start();
     let id = f.add_phone("F6", ph);
     let dev = device(&f, "F6", id);

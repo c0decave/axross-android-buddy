@@ -231,11 +231,11 @@ pub fn shown_path(p: &[u8], max: usize) -> String {
     format!("{head}…/{base}")
 }
 
-/// A key as this platform says it: on macOS Ctrl is ⌘ and Alt is ⌥ (egui's
+/// A key as this platform says it: on macOS Ctrl is ⌘ and Alt is Option (egui's
 /// "command" is ⌘ there: 012-ui I3).
 pub fn shortcut(keys: &str) -> String {
     if cfg!(target_os = "macos") {
-        keys.replace("Ctrl+", "⌘").replace("Alt+", "⌥")
+        keys.replace("Ctrl+", "⌘").replace("Alt+", "Option+")
     } else {
         keys.to_owned()
     }

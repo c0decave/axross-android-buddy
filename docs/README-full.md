@@ -174,6 +174,9 @@ written fresh, and goes further.
     other side, Alt+Enter properties, Ctrl+Shift+C the path, Ctrl+I
     install. The side with the keyboard has a ▶, "(keyboard)" and a
     frame. Folders of 200,000 entries sort and filter within a frame;
+  - Ctrl+V pastes what was copied or cut in the program (files copied in
+    the system's file manager are not seen: egui hands over no file
+    clipboard - drag them onto the window instead);
   - each job has its progress, a cancel and its result; errors are listed
     per file, and the others go on. Deletes are jobs too. The 50 newest
     ended jobs are kept. A job of a phone that went away (or came back

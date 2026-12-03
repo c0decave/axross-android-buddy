@@ -524,8 +524,8 @@ fn every_input_and_preview_card_is_named() {
     );
 }
 
-/// Review 012-ui M3: the window's size is kept without the UI scale in it
-/// - at 150 % a 1200x780 window was saved as 800x520 and shrank at every
+/// Review 012-ui M3: the window's size is kept without the UI scale in it.
+/// At 150 % a 1200x780 window was saved as 800x520 and shrank at every
 /// start. Saved, restored and saved again, it stays the same.
 #[test]
 fn the_window_size_round_trips_at_any_scale() {

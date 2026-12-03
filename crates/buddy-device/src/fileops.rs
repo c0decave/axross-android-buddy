@@ -288,17 +288,39 @@ fn onto_itself(
     src_dirs: &[Vec<u8>],
     dst_dirs: &[Vec<u8>],
     cancel: &Cancel,
-) -> Result<bool> {
+) -> Result<Targets> {
+    let mut t = Targets::default();
     if src_dirs.is_empty() || dst_dirs.is_empty() {
-        return Ok(false);
+        return Ok(t);
     }
     let mut all = src_dirs.to_vec();
     all.extend_from_slice(dst_dirs);
     let real = files::resolve(dev, &all, cancel)?;
     let (a, b) = real.split_at(src_dirs.len());
-    Ok(b.iter()
+    t.onto_itself = b
+        .iter()
         .filter(|d| d.id.is_some() || !d.path.is_empty())
-        .any(|d| a.iter().any(|s| s.same(d))))
+        .any(|d| a.iter().any(|s| s.same(d)));
+    // (the target folders that were not there: nothing of another is in
+    // the way of their files - no STAT each. Only where the phone says
+    // identities at all: the sources' folders, which exist, have one.)
+    if a.iter().any(|s| s.id.is_some()) {
+        t.new_dirs = dst_dirs
+            .iter()
+            .zip(b)
+            .filter(|(_, r)| r.id.is_none())
+            .map(|(d, _)| normalize(d))
+            .collect();
+    }
+    Ok(t)
+}
+
+/// What a copy's target folders are: one of them a source folder under
+/// another name, and which of them this job makes (were not there).
+#[derive(Default)]
+struct Targets {
+    onto_itself: bool,
+    new_dirs: std::collections::HashSet<Vec<u8>>,
 }
 
 /// Copies files and folders into the phone's folder `dest`. A source
@@ -392,14 +414,24 @@ pub fn copy_within_into(
     if s.usable() {
         s.quit();
     }
-    if onto_itself(dev, &src_dirs, &dirs, cancel)? {
+    let targets = onto_itself(dev, &src_dirs, &dirs, cancel)?;
+    if targets.onto_itself {
         return Err(AdbError::Refused(
             "a target folder is a source folder under another name: nothing was copied".into(),
         ));
     }
     crate::transfer::mkdir_many(dev, &dirs, cancel)?;
     report.folders += dirs.len() as u64;
-    copy_items(dev, items, opts, cancel, on_progress, report, pairs)
+    copy_items(
+        dev,
+        items,
+        opts,
+        cancel,
+        on_progress,
+        report,
+        pairs,
+        &targets.new_dirs,
+    )
 }
 
 /// Where a source's copy goes: its top name, whether the target's names
@@ -482,6 +514,7 @@ fn plan(
 
 /// The files copied, many per command: each to a part name, then into
 /// place; checked by STAT after each command.
+#[allow(clippy::too_many_arguments)]
 fn copy_items(
     dev: &Device,
     items: Vec<Item>,
@@ -490,6 +523,7 @@ fn copy_items(
     on_progress: &mut dyn FnMut(&Progress),
     report: &mut Report,
     pairs: &mut Vec<Pair>,
+    new_dirs: &std::collections::HashSet<Vec<u8>>,
 ) -> Result<()> {
     let mut p = Progress {
         files_total: items.len() as u64,
@@ -516,7 +550,9 @@ fn copy_items(
             dev.still_same(cancel)?;
             s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
         }
-        let target = match s.stat(&item.dst) {
+        // (in a folder this job made, nothing is in the way: no STAT)
+        let fresh = new_dirs.contains(&normalize(&parent(&item.dst)));
+        let target = match if fresh { Ok(None) } else { s.stat(&item.dst) } {
             Ok(t) => t,
             Err(e @ (AdbError::Fail(_) | AdbError::NotFound(_))) if opts.keep_going => {
                 p.files_done += 1;
@@ -553,10 +589,15 @@ fn copy_items(
             on_progress(&p);
             continue;
         }
-        // (a short part name of its own, the same for the same file in
-        // every run: a rerun after an unplug writes over what a cut copy
-        // left - 012-correctness F4, 012-robustness L3)
-        let part = crate::files::remote_part(&item.dst, item.size, item.mtime);
+        // (a short part name of its own - 012-correctness F4 - and this
+        // job's own: two jobs copying one file into one folder never share
+        // a part, so "the part is gone" proves the job's own `mv` placed
+        // the file - 012-robustness L2. The parts of a batch are removed
+        // when it fails while the phone is there.)
+        let part = join(
+            &parent(&item.dst),
+            format!(".buddy-part-{}", tokens_tag(&mark, tokens)).as_bytes(),
+        );
         // (`mv -n` onto a name that was free: never onto a file another
         // job put there meanwhile; and each file's own token after it, so
         // a copy is counted only by the job whose command put it there -
@@ -618,6 +659,11 @@ fn copy_items(
         s.quit();
     }
     Ok(())
+}
+
+/// A part's name for file `k` of a job (`mark`: the job's random marker).
+fn tokens_tag(mark: &str, k: u64) -> String {
+    format!("{}{k:04x}", &mark[..12])
 }
 
 /// One batch's commands run, then each copy checked.
@@ -767,8 +813,14 @@ pub fn remove_sources(
     }
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-    let mut gone: Vec<Vec<u8>> = Vec::with_capacity(files_done.len());
+    // (looked at a folder at a time - one listing for its files, not a
+    // STAT each: 20,000 files are one request)
+    let mut by_dir: std::collections::BTreeMap<Vec<u8>, Vec<&Source>> = Default::default();
     for f in files_done {
+        by_dir.entry(parent(&f.path)).or_default().push(f);
+    }
+    let mut gone: Vec<Vec<u8>> = Vec::with_capacity(files_done.len());
+    for (dir, fs) in by_dir {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
@@ -776,15 +828,32 @@ pub fn remove_sources(
             dev.still_same(cancel)?;
             s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
         }
-        match s.lstat(&f.path)? {
-            None => {}
-            Some(st) if st.is_file() && s.size_is(st.size, f.size) && st.mtime == f.mtime => {
-                gone.push(f.path.clone());
+        let now: std::collections::HashMap<Vec<u8>, FileStat> = match s.list(&dir, MAX_ENTRIES) {
+            Ok(v) => v.into_iter().map(|e| (e.name, e.stat)).collect(),
+            Err(AdbError::NotFound(_)) => Default::default(),
+            Err(e) if e.is_connection() || e == AdbError::Cancelled => return Err(e),
+            // (a folder that can't be read: its sources are kept)
+            Err(_) => {
+                for f in fs {
+                    report.error(
+                        buddy_adb::text::show_bytes(&f.path, 200),
+                        "could not be looked at again: kept on the phone".into(),
+                    );
+                }
+                continue;
             }
-            Some(_) => report.error(
-                buddy_adb::text::show_bytes(&f.path, 200),
-                "changed since it was copied: kept on the phone".into(),
-            ),
+        };
+        for f in fs {
+            match now.get(base_name(&f.path)) {
+                None => {}
+                Some(st) if st.is_file() && s.size_is(st.size, f.size) && st.mtime == f.mtime => {
+                    gone.push(f.path.clone());
+                }
+                Some(_) => report.error(
+                    buddy_adb::text::show_bytes(&f.path, 200),
+                    "changed since it was copied: kept on the phone".into(),
+                ),
+            }
         }
     }
     if s.usable() {
@@ -1177,14 +1246,24 @@ fn copy_one(
     if s.usable() {
         s.quit();
     }
-    if onto_itself(dev, &src_dirs, &dirs, cancel)? {
+    let targets = onto_itself(dev, &src_dirs, &dirs, cancel)?;
+    if targets.onto_itself {
         return Err(AdbError::Refused(
             "the target is this folder under another name: nothing was copied or removed".into(),
         ));
     }
     crate::transfer::mkdir_many(dev, &dirs, cancel)?;
     report.folders += dirs.len() as u64;
-    copy_items(dev, items, opts, cancel, on_progress, report, pairs)
+    copy_items(
+        dev,
+        items,
+        opts,
+        cancel,
+        on_progress,
+        report,
+        pairs,
+        &targets.new_dirs,
+    )
 }
 
 #[cfg(test)]

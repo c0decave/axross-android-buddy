@@ -169,7 +169,7 @@ fn a_big_move_of_case_pairs_hashes_them_and_loses_nothing() {
     assert_eq!(r.hashed, 1, "only the renumbered one: {r:?}");
     assert_eq!(r.deleted, 3, "{r:?}");
     let got = phone_files(&f, id, b"/sdcard/Download/tree/");
-    for b in [b'M', b'm', b'o'] {
+    for b in *b"Mmo" {
         assert!(
             got.iter().any(|(_, d)| d == &vec![b; 3000]),
             "{} lost: {got:?}",

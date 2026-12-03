@@ -879,24 +879,6 @@ pub fn load_custom() -> (Vec<Palette>, Vec<String>) {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hex_and_tokens() {
-        assert_eq!(parse_hex("#ff0080"), Some(rgb(0xff0080)));
-        for bad in ["ff0080", "#ff008", "#gg0080", "#ff00800", ""] {
-            assert_eq!(parse_hex(bad), None, "{bad}");
-        }
-        let p = dark();
-        for t in TOKENS {
-            assert!(p.get(t).is_some(), "{t}");
-        }
-        assert_eq!(TOKENS.len(), 45);
-    }
-}
-
 /// The window's icon (the title bar, the task bar, the Dock) as RGBA, its
 /// width and height: a phone on a dark tile - eframe's egui logo was shown
 /// before (012-ui L5). Its colours are the program's mark, the same in
@@ -929,4 +911,22 @@ pub fn app_icon() -> (Vec<u8>, u32, u32) {
         }
     }
     (rgba, N, N)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_and_tokens() {
+        assert_eq!(parse_hex("#ff0080"), Some(rgb(0xff0080)));
+        for bad in ["ff0080", "#ff008", "#gg0080", "#ff00800", ""] {
+            assert_eq!(parse_hex(bad), None, "{bad}");
+        }
+        let p = dark();
+        for t in TOKENS {
+            assert!(p.get(t).is_some(), "{t}");
+        }
+        assert_eq!(TOKENS.len(), 45);
+    }
 }

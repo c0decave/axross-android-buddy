@@ -570,10 +570,19 @@ fn every_archive_ships_the_pinned_companion() {
         let lines = code(&j);
         let fetched = lines
             .iter()
-            .position(|l| {
-                l.contains("scripts/fetch_companion.py companion") && l.contains("COMPANION_APK=")
-            })
+            .position(|l| l.contains("scripts/fetch_companion.py companion"))
             .unwrap_or_else(|| panic!("{name}: the companion is not fetched"));
+        // (its own line, not inside an echo: a failed fetch fails its step -
+        // 012-security I5)
+        assert!(
+            !lines[fetched].contains("echo"),
+            "{name}: the fetch inside an echo hides its failure"
+        );
+        let exported = lines
+            .iter()
+            .position(|l| l.contains("COMPANION_APK="))
+            .unwrap_or_else(|| panic!("{name}: COMPANION_APK is not set"));
+        assert!(exported >= fetched, "{name}: set before it was fetched");
         let packed = lines
             .iter()
             .position(|l| l.contains("pack_release.sh") || l.contains("Compress-Archive"))

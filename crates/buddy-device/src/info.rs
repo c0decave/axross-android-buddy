@@ -190,7 +190,7 @@ pub fn df_kib(s: &str) -> Option<u64> {
         _ => return None,
     };
     let v: f64 = num.parse().ok()?;
-    (v.is_finite() && v >= 0.0).then(|| (v * mul) as u64)
+    (v.is_finite() && v >= 0.0).then_some((v * mul) as u64)
 }
 
 pub fn human_bytes(b: u64) -> String {

@@ -1300,7 +1300,7 @@ fn grant_companion(
                 || t.contains("not allowed")
             {
                 Err(buddy_adb::AdbError::Fail(format!(
-                    "Android refused {permission}: it is hard-restricted for an app installed outside ADB. Install the companion from the Companion pane (an install over ADB allows it), or on the phone: App info → ⋮ → \"Allow restricted settings\", then grant it there"
+                    "Android refused {permission}: it is hard-restricted for an app installed outside ADB. Install the companion from the Companion pane (an install over ADB allows it), or on the phone: App info → the three-dot menu → \"Allow restricted settings\", then grant it there"
                 )))
             } else {
                 Err(e)
@@ -1311,6 +1311,8 @@ fn grant_companion(
 
 /// What a delete job removes: files and folders of this computer, or of
 /// the phone (that phone checked to be the one asked about first).
+// (one per delete, moved once into its job: its size does not matter)
+#[allow(clippy::large_enum_variant)]
 pub enum DeleteWhat {
     Pc(Vec<PathBuf>),
     Phone {

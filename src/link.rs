@@ -1343,7 +1343,14 @@ impl Supervisor {
         {
             return own;
         }
-        let p = self.front_app();
+        // (the window in front, never input.focus: that is the typing
+        // run's own binding to its field)
+        let p = match self.control.as_ref().filter(|c| c.is_open()) {
+            Some(c) if self.info.foreground => {
+                remote::foreground(c).unwrap_or_else(|_| self.foreground.clone())
+            }
+            _ => self.foreground.clone(),
+        };
         let own = p == setup::PACKAGE || p == setup::DEBUG_PACKAGE;
         self.own_checked = Some((Instant::now(), own));
         own

@@ -130,7 +130,7 @@ fn a_phone_move_into_its_own_folder_by_an_alias_is_left() {
         let p = p.lock().unwrap();
         assert!(
             p.files
-                .contains_key(&b"/sdcard/DCIM/Camera/IMG_0001.jpg".to_vec())
+                .contains_key(b"/sdcard/DCIM/Camera/IMG_0001.jpg".as_slice())
         );
         assert!(
             !p.commands.iter().any(|c| c.starts_with("rm ")),
@@ -156,11 +156,13 @@ fn a_phone_move_into_its_own_folder_by_an_alias_is_left() {
 #[test]
 fn a_phone_target_that_is_the_source_by_identity_is_refused() {
     let f = FakeServer::start();
-    let mut p = Phone::default();
-    p.files = tree(&[
-        (b"/sdcard/Music/album/t1.mp3", b"track one"),
-        (b"/data/local/tmp/.keep", b""),
-    ]);
+    let mut p = Phone {
+        files: tree(&[
+            (b"/sdcard/Music/album/t1.mp3", b"track one"),
+            (b"/data/local/tmp/.keep", b""),
+        ]),
+        ..Phone::default()
+    };
     p.files
         .insert(b"/data/local/tmp/stuff".to_vec(), Node::dir());
     p.files
@@ -184,7 +186,7 @@ fn a_phone_target_that_is_the_source_by_identity_is_refused() {
     let ph = ph.lock().unwrap();
     assert!(
         ph.files
-            .contains_key(&b"/sdcard/Music/album/t1.mp3".to_vec()),
+            .contains_key(b"/sdcard/Music/album/t1.mp3".as_slice()),
         "{r:?}"
     );
     assert!(!ph.commands.iter().any(|c| c.starts_with("rm ")), "{r:?}");
@@ -301,9 +303,9 @@ fn the_storage_under_its_mount_views_is_never_deleted() {
     let p = p.lock().unwrap();
     assert!(
         p.files
-            .contains_key(&b"/mnt/user/0/emulated/0/DCIM/a.jpg".to_vec())
+            .contains_key(b"/mnt/user/0/emulated/0/DCIM/a.jpg".as_slice())
     );
-    assert!(p.files.contains_key(&b"/data/local/tmp/v/x".to_vec()));
+    assert!(p.files.contains_key(b"/data/local/tmp/v/x".as_slice()));
 }
 
 /// Security L3: a link moved to another file system on the phone is moved
@@ -340,11 +342,11 @@ fn a_link_is_moved_as_a_link_never_what_it_leads_to() {
         let ph = f.phone(id);
         let ph = ph.lock().unwrap();
         assert!(
-            ph.files.contains_key(&b"/sdcard/DCIM/a.jpg".to_vec()),
+            ph.files.contains_key(b"/sdcard/DCIM/a.jpg".as_slice()),
             "{r:?}"
         );
         assert!(
-            ph.files.contains_key(&b"/sdcard/DCIM/b.jpg".to_vec()),
+            ph.files.contains_key(b"/sdcard/DCIM/b.jpg".as_slice()),
             "{r:?}"
         );
         assert!(
@@ -355,7 +357,7 @@ fn a_link_is_moved_as_a_link_never_what_it_leads_to() {
         // (the fake's mv moves the link itself)
         assert!(
             matches!(
-                ph.files.get(&b"/sdcard/Download/photos".to_vec()),
+                ph.files.get(b"/sdcard/Download/photos".as_slice()),
                 Some(Node::Symlink { .. })
             ),
             "{r:?}"
@@ -387,5 +389,5 @@ fn a_link_is_moved_as_a_link_never_what_it_leads_to() {
     assert!(r.is_err(), "{r:?}");
     let ph = f.phone(id);
     let ph = ph.lock().unwrap();
-    assert!(ph.files.contains_key(&b"/sdcard/DCIM/a.jpg".to_vec()));
+    assert!(ph.files.contains_key(b"/sdcard/DCIM/a.jpg".as_slice()));
 }

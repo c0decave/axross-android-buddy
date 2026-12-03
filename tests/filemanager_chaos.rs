@@ -49,10 +49,12 @@ fn data(f: &FakeServer, id: u64, path: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// The phones by (server port, id).
+type Phones = std::collections::HashMap<(u16, u64), Arc<std::sync::Mutex<Phone>>>;
+
 thread_local! {
     /// The phones by (server port, id): still readable after an unplug.
-    static PHONES: std::cell::RefCell<std::collections::HashMap<(u16, u64), Arc<std::sync::Mutex<Phone>>>> =
-        Default::default();
+    static PHONES: std::cell::RefCell<Phones> = Default::default();
 }
 
 fn keep(f: &FakeServer, id: u64) {
@@ -203,8 +205,9 @@ fn r2_a_phone_file_written_after_its_copy_is_not_deleted() {
             if dir2.join("grow.part.txt").exists() {
                 let ph = f2.phone(id);
                 let mut p = ph.lock().unwrap();
-                if let Some(Node::File { data, mtime, .. }) =
-                    p.files.get_mut(&b"/sdcard/Download/grow.part.txt".to_vec())
+                if let Some(Node::File { data, mtime, .. }) = p
+                    .files
+                    .get_mut(b"/sdcard/Download/grow.part.txt".as_slice())
                 {
                     data.extend_from_slice(b" and the second half");
                     *mtime += 1;

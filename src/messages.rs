@@ -116,7 +116,7 @@ pub fn permission_text(permission: &str) -> String {
     format!(
         "The companion may not {what}: Android's {permission} permission is not granted. On the phone: Settings → Apps → axross companion → Permissions → {group} → Allow{}. Or grant it from here over ADB (the button).",
         if restricted {
-            " (on Android 13 and later, when the companion was installed from a browser or file manager: first App info → ⋮ → \"Allow restricted settings\")"
+            " (on Android 13 and later, when the companion was installed from a browser or file manager: first App info → the three-dot menu → \"Allow restricted settings\")"
         } else {
             ""
         }

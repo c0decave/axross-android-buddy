@@ -512,12 +512,18 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             let mut prefix = from.clone();
             prefix.push(b'/');
-            let moved: Vec<(Vec<u8>, Node)> = p
+            // (the path and what is under it: ranges of the sorted keys)
+            let mut moved: Vec<(Vec<u8>, Node)> = p
                 .files
-                .iter()
-                .filter(|(k, _)| **k == from || k.starts_with(&prefix))
-                .map(|(k, n)| (k.clone(), n.clone()))
-                .collect();
+                .get(&from)
+                .map(|n| vec![(from.clone(), n.clone())])
+                .unwrap_or_default();
+            moved.extend(
+                p.files
+                    .range(prefix.clone()..)
+                    .take_while(|(k, _)| k.starts_with(&prefix))
+                    .map(|(k, n)| (k.clone(), n.clone())),
+            );
             p.remove_tree(&to);
             for (k, n) in moved {
                 p.files.remove(&k);
@@ -564,12 +570,17 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 Node::Dir { .. } if tree => {
                     let mut prefix = from.clone();
                     prefix.push(b'/');
-                    let all: Vec<(Vec<u8>, Node)> = p
+                    let mut all: Vec<(Vec<u8>, Node)> = p
                         .files
-                        .iter()
-                        .filter(|(k, _)| **k == from || k.starts_with(&prefix))
-                        .map(|(k, n)| (k.clone(), n.clone()))
-                        .collect();
+                        .get(&from)
+                        .map(|n| vec![(from.clone(), n.clone())])
+                        .unwrap_or_default();
+                    all.extend(
+                        p.files
+                            .range(prefix.clone()..)
+                            .take_while(|(k, _)| k.starts_with(&prefix))
+                            .map(|(k, n)| (k.clone(), n.clone())),
+                    );
                     for (k, n) in all {
                         let mut nk = to.clone();
                         nk.extend_from_slice(&k[from.len()..]);

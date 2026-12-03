@@ -462,3 +462,16 @@ fn a_job_says_its_speed_and_the_time_left() {
         Some("1.0 MiB/s · 0:30 left")
     );
 }
+
+/// Security I1: a question elides a long path's middle, never its end -
+/// the name acted on is always shown.
+#[test]
+fn a_long_path_keeps_its_name_in_a_question() {
+    use axross_android_buddy::ui::files::shown_path;
+    let long = format!("/sdcard/{}/the-file.txt", "x".repeat(200));
+    let s = shown_path(long.as_bytes(), 100);
+    assert!(s.ends_with("the-file.txt"), "{s}");
+    assert!(s.chars().count() <= 100, "{s}");
+    assert!(s.contains('…'), "{s}");
+    assert_eq!(shown_path(b"/sdcard/a.txt", 100), "/sdcard/a.txt");
+}

@@ -84,6 +84,11 @@ fn which_phone_folders_ignore_case() {
     assert!(files::case_only(b"photo.JPG", b"photo.jpg"));
     assert!(!files::case_only(b"photo.jpg", b"photo.jpg"));
     assert!(!files::case_only(b"photo.jpg", b"photo.png"));
+    assert!(files::case_only("Straße".as_bytes(), b"STRASSE"));
+    assert!(files::case_only(
+        "café".as_bytes(),
+        "cafe\u{301}".as_bytes()
+    ));
 }
 
 /// A Linux folder with README and readme, pushed to the phone's storage

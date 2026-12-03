@@ -409,13 +409,13 @@ pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
     Ok(())
 }
 
-/// Whether two names differ only in case (`photo.JPG`, `photo.jpg`).
+/// Whether two names differ only in case (`photo.JPG`, `photo.jpg`) - or
+/// in what else the widest fold takes as one name (`Straße`, `STRASSE`;
+/// NFC and NFD: [`crate::fold::Fold::Phone`]). The renames that use it
+/// check the identity too.
 pub fn case_only(a: &[u8], b: &[u8]) -> bool {
-    a != b
-        && match (std::str::from_utf8(a), std::str::from_utf8(b)) {
-            (Ok(x), Ok(y)) => x.to_lowercase() == y.to_lowercase(),
-            _ => a.eq_ignore_ascii_case(b),
-        }
+    let f = crate::fold::Fold::Phone;
+    a != b && f.key_bytes(a) == f.key_bytes(b)
 }
 
 /// Renames `from` to `to`; refused when `to` exists - unless `to` is

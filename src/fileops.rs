@@ -1235,11 +1235,10 @@ pub fn delete_local(paths: &[PathBuf], cancel: &Cancel) -> Result<u64, AdbError>
 // (012-correctness F9, 012-ui L2).
 pub fn rename_local(from: &Path, to: &Path) -> Result<(), AdbError> {
     if fs::symlink_metadata(to).is_ok() {
+        // (case, or what else the widest fold takes as one name - the
+        // identity decides: 012-confirmation N1)
         let case_only = match (from.file_name(), to.file_name()) {
-            (Some(a), Some(b)) => {
-                let (a, b) = (a.to_string_lossy(), b.to_string_lossy());
-                a != b && a.to_lowercase() == b.to_lowercase()
-            }
+            (Some(a), Some(b)) => a != b && Fold::Phone.key_os(a) == Fold::Phone.key_os(b),
             _ => false,
         };
         if !(case_only && from.parent() == to.parent() && same_file(from, to)) {

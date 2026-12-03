@@ -223,7 +223,20 @@ impl Checked {
     fn here(&self, k: usize, src: &[u8], dest: &[u8]) -> bool {
         normalize(&parent(src)) == normalize(dest) || self.parents[k].same(&self.dest)
     }
+
+    /// Whether the phone said which folder source `k`'s folder and the
+    /// target folder are (`stat -c`: none on Android 5's toolbox, and
+    /// none where it fails). Without both, [`Checked::here`] compares
+    /// resolved paths only - a mount under two names goes unseen.
+    fn knows(&self, k: usize) -> bool {
+        self.dest.id.is_some() && self.parents[k].id.is_some()
+    }
 }
+
+/// Why a move onto something that is there was refused where the phone
+/// can't say which file a path is (012-confirmation N2).
+pub const UNKNOWN_IDENTITY: &str = "not moved: the target is there, and the phone can't say \
+     whether it is this file or folder under another name (no `stat -c` on it)";
 
 /// The folder `dest` checked for each source: refused (nothing done) when
 /// it is inside the source, by any name, or (a move) the source is a root
@@ -1087,6 +1100,18 @@ pub fn move_within_into(
             on_progress(&p);
             continue;
         };
+        // (something there by this name, and the phone can't say which
+        // file a path is: it may be this source under another name - a
+        // merge would copy its files onto themselves and remove them, a
+        // `mv -f` replace it with itself. Refused: 012-confirmation N2.
+        // A copy goes on: through a part file, a file copied onto itself
+        // gets its own content back, and its source is never removed.)
+        if existing.is_some() && target == join(dest, &name) && !checked.knows(k) {
+            report.error(shown, UNKNOWN_IDENTITY.into());
+            p.files_done += 1;
+            on_progress(&p);
+            continue;
+        }
         let clash = existing.is_some() && !over && target == join(dest, &name);
         if fs_same == Some(true) && !clash {
             let c = Cmd::new("mv")

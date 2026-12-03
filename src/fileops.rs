@@ -557,16 +557,55 @@ pub enum FileId {
 
 // gui-worker: metadata / canonicalize (the moves' and copies' checks)
 pub fn file_id(p: &Path) -> Option<FileId> {
+    read_id(p).ok()
+}
+
+// gui-worker: metadata / canonicalize
+fn read_id(p: &Path) -> std::io::Result<FileId> {
+    if UNREADABLE.with(|u| u.borrow().iter().any(|d| p.starts_with(d))) {
+        return Err(std::io::Error::other("no identity (a test)"));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        fs::metadata(p).ok().map(|m| FileId::Node(m.dev(), m.ino()))
+        fs::metadata(p).map(|m| FileId::Node(m.dev(), m.ino()))
     }
     #[cfg(not(unix))]
     {
-        fs::canonicalize(p).ok().map(FileId::Path)
+        fs::canonicalize(p).map(FileId::Path)
     }
 }
+
+thread_local! {
+    static UNREADABLE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with no identity for the paths under `under` on this thread,
+/// as Windows' `canonicalize` gives none on some virtual volumes (the
+/// tests: 012-confirmation N2).
+#[doc(hidden)]
+pub fn with_unreadable_ids<R>(under: &Path, f: impl FnOnce() -> R) -> R {
+    UNREADABLE.with(|u| u.borrow_mut().push(under.to_path_buf()));
+    let r = f();
+    UNREADABLE.with(|u| u.borrow_mut().pop());
+    r
+}
+
+/// Whether a path is there but the system won't say which file it is
+/// (on Windows: `canonicalize` failing on some RAM disks and Dokan or
+/// WinFsp mounts; on Unix only where `stat` fails, as a permission or a
+/// loop of links). A path that is not there - a link leading nowhere
+/// included - is no source under another name: false.
+// gui-worker: symlink_metadata, read_id
+fn id_unknown(p: &Path) -> bool {
+    fs::symlink_metadata(p).is_ok()
+        && read_id(p).is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+}
+
+/// Why a move onto something that is there was refused where this
+/// computer can't say which file a path is (012-confirmation N2).
+pub const UNKNOWN_LOCAL_IDENTITY: &str = "not moved: the target is there, and the system can't \
+     say whether it is this file or folder under another name";
 
 /// Whether two paths are one file or folder on this computer (both there).
 // gui-worker: file_id
@@ -1012,6 +1051,21 @@ fn move_local(
             on_progress(&p);
             continue;
         };
+        // (something there by this name whose identity, or the source's,
+        // the system won't give: it may be this source under another name
+        // - a merge would copy its files onto themselves and remove them.
+        // Refused: 012-confirmation N2. A copy goes on: through a part
+        // file, a file copied onto itself gets its own content back, and
+        // no source is removed.)
+        if existing.is_some()
+            && target == dest.join(&name)
+            && (id_unknown(s) || id_unknown(&target))
+        {
+            report.error(s.display().to_string(), UNKNOWN_LOCAL_IDENTITY.into());
+            p.files_done += 1;
+            on_progress(&p);
+            continue;
+        }
         let clash = existing.is_some() && !over && target == dest.join(&name);
         // a rename first: the same file system, nothing in the way (a name
         // that is free is claimed only while free: a hard link of a file,
@@ -1055,6 +1109,14 @@ fn move_local(
                 "the target is this folder under another name: nothing was copied or removed"
                     .into(),
             );
+            p.files_done += 1;
+            on_progress(&p);
+            continue;
+        }
+        // (a folder of the merge, there already, that the system won't
+        // name: 012-confirmation N2)
+        if src_dirs.iter().chain(&dirs).any(|d| id_unknown(d)) {
+            report.error(s.display().to_string(), UNKNOWN_LOCAL_IDENTITY.into());
             p.files_done += 1;
             on_progress(&p);
             continue;

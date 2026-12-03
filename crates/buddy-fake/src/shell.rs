@@ -604,6 +604,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
         }
         "stat" if args.iter().any(|a| a == b"-c") => {
+            if ph.lock().unwrap().no_stat {
+                sink.err(b"/system/bin/sh: stat: not found\n")?;
+                return Ok(127);
+            }
             // -c FORMAT: %d (device), %i (inode), %s (size), %Y (mtime);
             // -L follows links (the fake always does for %d and %i)
             let fmt = args

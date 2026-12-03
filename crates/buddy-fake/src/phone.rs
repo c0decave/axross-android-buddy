@@ -99,6 +99,12 @@ pub struct Phone {
     /// %d:%i` gives the other's identity) - as `/mnt/user/0/emulated/0`
     /// is the storage on Android 11+.
     pub binds: Vec<(Vec<u8>, Vec<u8>)>,
+    /// No `stat -c` (Android 5's toolbox): "stat: not found".
+    pub no_stat: bool,
+    /// Names are found in any ASCII case (the shared storage: sdcardfs, or
+    /// casefolded ext4 under FUSE, which folds more): a lookup of
+    /// `photo.jpg` finds `photo.JPG`, and `mv -n` onto it skips.
+    pub casefold: bool,
     /// Install sessions: id -> the APKs written.
     pub sessions: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
     /// The axross companion, installed (revision 3).
@@ -192,6 +198,8 @@ impl Phone {
                 (b"/mnt/sdcard".to_vec(), b"/storage/emulated/0".to_vec()),
             ],
             binds: Vec::new(),
+            no_stat: false,
+            casefold: false,
             product: "fake_product".into(),
             model: model.into(),
             device: "fake".into(),

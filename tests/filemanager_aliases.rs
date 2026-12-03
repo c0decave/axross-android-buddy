@@ -391,3 +391,230 @@ fn a_link_is_moved_as_a_link_never_what_it_leads_to() {
     let ph = ph.lock().unwrap();
     assert!(ph.files.contains_key(b"/sdcard/DCIM/a.jpg".as_slice()));
 }
+
+/// Confirmation review 0.1.2, its repro c1: F1 through the FUSE mount view
+/// (a bind, no link leads there) with every conflict mode - the source's
+/// folder by identity: left, no `rm`.
+#[test]
+fn a_move_into_its_own_folder_through_the_mnt_view_is_left() {
+    let f = FakeServer::start();
+    let mut p = Phone::default();
+    for d in [
+        &b"/storage"[..],
+        b"/storage/emulated",
+        b"/storage/emulated/0",
+        b"/storage/emulated/0/DCIM",
+        b"/storage/emulated/0/DCIM/Camera",
+        b"/mnt",
+        b"/mnt/user",
+        b"/mnt/user/0",
+        b"/mnt/user/0/emulated",
+        b"/mnt/user/0/emulated/0",
+        b"/mnt/user/0/emulated/0/DCIM",
+    ] {
+        p.files.insert(d.to_vec(), Node::dir());
+    }
+    p.files.insert(
+        b"/storage/emulated/0/DCIM/Camera/IMG_1.jpg".to_vec(),
+        Node::file(b"only copy"),
+    );
+    p.binds.push((
+        b"/mnt/user/0/emulated/0/DCIM".to_vec(),
+        b"/storage/emulated/0/DCIM".to_vec(),
+    ));
+    let id = f.add_phone("C1", p);
+    let dev = device(&f, "C1", id);
+    for conflict in [
+        Conflict::Overwrite,
+        Conflict::Skip,
+        Conflict::Newer,
+        Conflict::Rename,
+    ] {
+        let job = FileJob {
+            srcs: Srcs::Phone(vec![b"/sdcard/DCIM/Camera".to_vec()]),
+            dest: Dest::Phone(b"/mnt/user/0/emulated/0/DCIM".to_vec()),
+            moving: true,
+            conflict,
+        };
+        let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {});
+        let ph = f.phone(id);
+        let ph = ph.lock().unwrap();
+        assert!(
+            ph.files
+                .contains_key(b"/storage/emulated/0/DCIM/Camera/IMG_1.jpg".as_slice()),
+            "{conflict:?} {r:?}"
+        );
+        assert!(
+            !ph.commands.iter().any(|c| c.starts_with("rm ")),
+            "{conflict:?} {r:?} {:?}",
+            ph.commands
+        );
+    }
+}
+
+/// An Android 5 phone as the confirmation review drew it (N2): toolbox
+/// without `stat -c`, `/sdcard` a link to `/mnt/shell/emulated/0`, and
+/// `/storage/emulated/0` a mount of it - `readlink -f` differs, and no
+/// identity says they are one folder.
+fn old_phone() -> Phone {
+    let mut p = Phone {
+        no_stat: true,
+        links: vec![(b"/sdcard".to_vec(), b"/mnt/shell/emulated/0".to_vec())],
+        binds: vec![(
+            b"/storage/emulated/0".to_vec(),
+            b"/mnt/shell/emulated/0".to_vec(),
+        )],
+        ..Phone::default()
+    };
+    p.files.extend(tree(&[
+        (b"/sdcard/DCIM/Camera/IMG_0002.jpg", b"only copy"),
+        (
+            b"/storage/emulated/0/DCIM/Camera/IMG_0001.jpg",
+            &[0xff, 0xd8, 0xff, 0xe0],
+        ),
+        (
+            b"/storage/emulated/0/DCIM/Camera/IMG_0002.jpg",
+            b"only copy",
+        ),
+    ]));
+    p
+}
+
+/// N2 on the phone: a move into a folder that is there, where the phone
+/// can't say which folder a path is, is refused and says why - it may be
+/// the source under another name. Nothing is copied or removed. A copy
+/// goes on: it can't lose anything.
+#[test]
+fn a_phone_move_onto_a_folder_without_an_identity_is_refused() {
+    let f = FakeServer::start();
+    let id = f.add_phone("N2P", old_phone());
+    let dev = device(&f, "N2P", id);
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Newer] {
+        let job = FileJob {
+            srcs: Srcs::Phone(vec![b"/sdcard/DCIM/Camera".to_vec()]),
+            dest: Dest::Phone(b"/storage/emulated/0/DCIM".to_vec()),
+            moving: true,
+            conflict,
+        };
+        let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {}).unwrap();
+        assert_eq!(
+            (r.deleted, r.files, r.failed()),
+            (0, 0, 1),
+            "{conflict:?}: {r:?}"
+        );
+        assert!(
+            r.errors[0].why.contains("can't say") && r.errors[0].why.contains("another name"),
+            "{conflict:?}: {r:?}"
+        );
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        assert!(
+            p.files
+                .contains_key(b"/sdcard/DCIM/Camera/IMG_0002.jpg".as_slice())
+        );
+        assert!(
+            !p.commands
+                .iter()
+                .any(|c| c.starts_with("rm ") || c.starts_with("cp ")),
+            "{conflict:?}: {:?}",
+            p.commands
+        );
+    }
+    // a folder that is not there: nothing in the way, the move goes
+    let job = FileJob {
+        srcs: Srcs::Phone(vec![b"/sdcard/DCIM/Camera".to_vec()]),
+        dest: Dest::Phone(b"/sdcard/Pictures".to_vec()),
+        moving: true,
+        conflict: Conflict::Skip,
+    };
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .files
+        .insert(b"/sdcard/Pictures".to_vec(), Node::dir());
+    let r = fileops::run(Some(&dev), &job, None, &Cancel::new(), &mut |_| {}).unwrap();
+    assert_eq!(r.failed(), 0, "{r:?}");
+    let p = f.phone(id);
+    assert!(
+        p.lock()
+            .unwrap()
+            .files
+            .contains_key(b"/sdcard/Pictures/Camera/IMG_0002.jpg".as_slice())
+    );
+    // a copy onto it goes on: through a part file, a file copied onto
+    // itself gets its own content back - and no source is removed
+    let id = f.add_phone("N2C", old_phone());
+    let dev = device(&f, "N2C", id);
+    let (r, _) = buddy_device::fileops::copy_within(
+        &dev,
+        &[b"/sdcard/DCIM/Camera".to_vec()],
+        b"/storage/emulated/0/DCIM",
+        &files::Opts::manager(Conflict::Overwrite),
+        &Cancel::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(r.failed(), 0, "{r:?}");
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert!(!p.commands.iter().any(|c| c.starts_with("rm ")));
+    match p.files.get(b"/sdcard/DCIM/Camera/IMG_0002.jpg".as_slice()) {
+        Some(Node::File { data, .. }) => assert_eq!(data, b"only copy"),
+        n => panic!("{n:?}"),
+    }
+}
+
+/// N2 on this computer: the review's Windows case - `Docs/Photos` moved
+/// into `J`, a junction to `Docs` on a volume where `canonicalize` fails -
+/// here a link whose paths get no identity. Refused with the reason, the
+/// photos kept; with identities, it is "already there" (F1).
+#[cfg(unix)]
+#[test]
+fn a_move_onto_a_folder_without_an_identity_is_refused() {
+    let d = tmpdir("noid");
+    let docs = d.join("Docs");
+    let photos = docs.join("Photos");
+    std::fs::create_dir_all(&photos).unwrap();
+    std::fs::write(photos.join("a.jpg"), b"precious photo a").unwrap();
+    let j = d.join("J");
+    std::os::unix::fs::symlink(&docs, &j).unwrap();
+    for conflict in [Conflict::Overwrite, Conflict::Skip, Conflict::Newer] {
+        let job = FileJob {
+            srcs: Srcs::Pc(vec![photos.clone()]),
+            dest: Dest::Pc(j.clone()),
+            moving: true,
+            conflict,
+        };
+        let r = fileops::with_unreadable_ids(&j, || {
+            fileops::run(None, &job, None, &Cancel::new(), &mut |_| {})
+        })
+        .unwrap();
+        assert_eq!((r.deleted, r.failed()), (0, 1), "{conflict:?}: {r:?}");
+        assert_eq!(r.errors[0].why, fileops::UNKNOWN_LOCAL_IDENTITY);
+        assert_eq!(
+            std::fs::read(photos.join("a.jpg")).unwrap(),
+            b"precious photo a"
+        );
+        // (with identities: the folder it is in already)
+        let r = fileops::run(None, &job, None, &Cancel::new(), &mut |_| {}).unwrap();
+        assert_eq!((r.deleted, r.skipped), (0, 1), "{conflict:?}: {r:?}");
+    }
+    // a target that is not there: the move goes
+    let job = FileJob {
+        srcs: Srcs::Pc(vec![photos.clone()]),
+        dest: Dest::Pc(d.join("Elsewhere")),
+        moving: true,
+        conflict: Conflict::Skip,
+    };
+    std::fs::create_dir_all(d.join("Elsewhere")).unwrap();
+    let r = fileops::with_unreadable_ids(&d.join("Elsewhere"), || {
+        fileops::run(None, &job, None, &Cancel::new(), &mut |_| {})
+    })
+    .unwrap();
+    assert_eq!(r.failed(), 0, "{r:?}");
+    assert_eq!(
+        std::fs::read(d.join("Elsewhere/Photos/a.jpg")).unwrap(),
+        b"precious photo a"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}

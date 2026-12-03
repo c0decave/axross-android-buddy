@@ -1292,7 +1292,8 @@ fn grant_companion(
     }
     let full = format!("android.permission.{permission}");
     match packages::set_permission(dev, package, &full, true) {
-        Ok(_) => Ok("granted - connect to the companion again".into()),
+        // (the Messages tab reads its lists again by itself: MR-M1)
+        Ok(_) => Ok("granted".into()),
         Err(e) => {
             let t = e.to_string();
             if t.contains("restricted")

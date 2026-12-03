@@ -215,16 +215,17 @@ fn a_missing_permission_is_named_and_granted_on_a_click() {
         let dev = s.device.clone().unwrap();
         s.messages.start(&app.jobs, &key, &dev);
     }
+    // (named from hello at connect, and by the request it failed)
     until(&ctx, &mut app, "the permission named", |a| {
-        a.sessions[&key].messages.missing.is_some()
+        !a.sessions[&key].messages.missing.is_empty() && a.sessions[&key].messages.notice.is_some()
     });
     let m = &app.sessions[&key].messages;
     assert_eq!(
         m.missing,
-        Some((
+        vec![(
             buddy_companion::setup::PACKAGE.to_owned(),
             "READ_SMS".to_owned()
-        ))
+        )]
     );
     let n = m
         .notice

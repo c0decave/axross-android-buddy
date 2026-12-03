@@ -210,6 +210,9 @@ pub enum Pane {
     Info,
     Screen,
     Certs,
+    /// The Messages tab: a permission granted for the companion makes it
+    /// read its lists again (buddy review "messages", MR-M1).
+    Messages,
 }
 
 /// A number for a new worker of a pane (links, messages): its events carry

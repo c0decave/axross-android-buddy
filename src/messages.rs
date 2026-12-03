@@ -30,9 +30,23 @@ use crate::jobs::{DeviceKey, Event, Jobs};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum MsgCmd {
+    /// The conversations, read again (page by page).
     Threads,
+    /// A conversation opened: its newest messages.
     Messages(u64),
+    /// Older messages of the open conversation, before the oldest shown.
+    Older {
+        thread: u64,
+        before: Before,
+    },
+    /// No conversation open any more: nothing to read again for it.
+    Close,
+    /// The contacts, read again (page by page).
     Contacts,
+    /// Everything again - the conversations, the contacts, the open
+    /// conversation; while not connected: connect now (the tab's Reload,
+    /// and after a permission was granted: buddy review "messages", MR-M1).
+    Reload,
     /// A new send (asked already: the GUI's one confirmation). Its
     /// client_ref was made when the question opened: the same yes sent
     /// twice is one send.
@@ -55,9 +69,30 @@ pub enum MsgEvent {
     },
     /// The companion is missing or older than needed (why), or fine (None).
     Companion(Option<String>),
-    Threads(Vec<Thread>),
-    Messages(u64, Vec<Message>),
-    Contacts(Vec<Contact>),
+    /// The worker began to read this (the tab says "Loading…").
+    Loading(Load),
+    /// The conversations read so far (all of them once `done`); `more`:
+    /// the phone has more than [`THREADS_CAP`] and the oldest are left out.
+    Threads {
+        list: Vec<Thread>,
+        done: bool,
+        more: bool,
+    },
+    /// A page of a conversation (oldest first); `older`: where the page
+    /// before it starts, if there is one.
+    Messages {
+        thread: u64,
+        page: Vec<Message>,
+        part: Part,
+        older: Option<Before>,
+    },
+    /// The contacts read so far (all of them once `done`), and how many
+    /// the phone has.
+    Contacts {
+        list: Vec<Contact>,
+        done: bool,
+        total: Option<u64>,
+    },
     Outbox {
         entries: Vec<Entry>,
         corrupt: Vec<String>,
@@ -84,6 +119,88 @@ pub enum MsgEvent {
     },
     Done(String, Result<String, String>),
 }
+
+/// What the worker reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Load {
+    Threads,
+    Contacts,
+    Messages(u64),
+}
+
+/// Which page of a conversation [`MsgEvent::Messages`] is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// Opened: the newest page, instead of what was shown.
+    Open,
+    /// Read again (new messages): the newest page, merged with the older
+    /// pages already shown.
+    Refresh,
+    /// The page before the oldest shown.
+    Older,
+}
+
+/// The companion's cursor into a conversation: the messages before this
+/// one (its `next`, given back as `before`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Before {
+    pub date: u64,
+    pub kind: String,
+    pub id: u64,
+}
+
+impl Before {
+    fn parse(v: &Value) -> Option<Before> {
+        let kind = v.get("kind").and_then(Value::as_str)?;
+        if kind != "sms" && kind != "mms" {
+            return None;
+        }
+        Some(Before {
+            date: v.get("date").and_then(Value::as_u64)?,
+            kind: kind.to_owned(),
+            id: v.get("id").and_then(Value::as_u64)?,
+        })
+    }
+
+    /// Where a message is in a conversation (for the merge of pages).
+    pub fn of(m: &Message) -> Before {
+        Before {
+            date: m.date,
+            kind: m.kind.clone(),
+            id: m.id,
+        }
+    }
+
+    /// The order the companion pages in (MessageOrder): by date, at the
+    /// same millisecond an MMS before an SMS, then by id.
+    pub fn key(&self) -> (u64, u8, u64) {
+        (self.date, u8::from(self.kind == "sms"), self.id)
+    }
+}
+
+/// Pages: each one call, so a click is served between two (MR-L6), and a
+/// cap on what is kept, so memory stays bounded (MR-M2). Past a cap the
+/// tab says so.
+pub const THREADS_PAGE: u64 = 250;
+pub const THREADS_CAP: usize = 5000;
+pub const CONTACTS_PAGE: u64 = 500;
+pub const CONTACTS_CAP: usize = 10_000;
+pub const MESSAGES_PAGE: u64 = 500;
+/// The most messages of one conversation the tab keeps ("Load older"
+/// stops there).
+pub const MESSAGES_CAP: usize = 5000;
+
+/// New messages: read again at most this often (one SMS gives the
+/// companion's watcher up to three `messages.changed`: MR-L6).
+const RELOAD_EVERY: Duration = Duration::from_secs(3);
+
+/// Said to a request while there is no companion session (never dropped
+/// silently: MR-M3).
+pub const NOT_YET: &str = "not connected to the companion yet: it is read once connected";
+
+/// The permissions the Messages tab needs: those hello says are missing
+/// are named at connect (MR-L2).
+const TAB_PERMISSIONS: &[&str] = &["READ_SMS", "SEND_SMS", "RECEIVE_SMS", "READ_CONTACTS"];
 
 /// The longest text the companion sends, in UTF-16 units (its
 /// TextRules: Java's String length).
@@ -177,7 +294,13 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandl
             open_thread: None,
             last_check: Instant::now(),
             changed_at: None,
+            reloaded_at: None,
             package: None,
+            threads_job: None,
+            contacts_job: None,
+            threads_shown: 0,
+            contacts_shown: 0,
+            reconnect_now: false,
         };
         w.run();
     });
@@ -209,8 +332,36 @@ struct Worker {
     open_thread: Option<u64>,
     last_check: Instant,
     changed_at: Option<Instant>,
+    /// When new messages were last read again (at most every 3 s).
+    reloaded_at: Option<Instant>,
     /// The companion's package as found (debug builds have another).
     package: Option<String>,
+    /// The conversations and the contacts being read, page by page.
+    threads_job: Option<Paging<Thread>>,
+    contacts_job: Option<Paging<Contact>>,
+    /// How many the tab was last given: a reload shows its pages only
+    /// once it has more (no list that shrinks and grows again).
+    threads_shown: usize,
+    contacts_shown: usize,
+    /// The user asked to connect now (Reload while not connected).
+    reconnect_now: bool,
+}
+
+/// A list being read page by page.
+struct Paging<T> {
+    offset: u64,
+    acc: Vec<T>,
+    total: Option<u64>,
+}
+
+impl<T> Paging<T> {
+    fn new() -> Paging<T> {
+        Paging {
+            offset: 0,
+            acc: Vec::new(),
+            total: None,
+        }
+    }
 }
 
 // gui-worker: the messages worker's own thread (start() spawns it)
@@ -373,7 +524,14 @@ impl Worker {
                             .or_else(|| self.no_send.clone())
                             .unwrap_or_default(),
                     });
-                    self.load_threads();
+                    self.name_missing();
+                    // (the conversations and the contacts, and a
+                    // conversation asked for while not connected: MR-M1)
+                    self.start_threads();
+                    self.start_contacts();
+                    if let Some(t) = self.open_thread {
+                        self.load_messages(t, Part::Open, None);
+                    }
                     self.adopt_by_store();
                     self.recheck_not_sent();
                     self.serve();
@@ -419,7 +577,8 @@ impl Worker {
             let pause = backoff.down();
             log::debug!("messages: connecting again in {pause:.1?}");
             let until = Instant::now() + pause;
-            while Instant::now() < until && !self.cancel.is_cancelled() {
+            self.reconnect_now = false;
+            while Instant::now() < until && !self.cancel.is_cancelled() && !self.reconnect_now {
                 self.offline_cmds();
             }
         }
@@ -440,11 +599,31 @@ impl Worker {
         )
     }
 
-    /// Commands while not connected: only the outbox's own.
+    /// Commands while not connected: the outbox's own; a request for the
+    /// phone is answered (read once connected), never dropped silently
+    /// (MR-M3); Reload connects now.
     fn offline_cmds(&mut self) {
         if let Ok(c) = self.cmds.recv_timeout(Duration::from_millis(100)) {
             match c {
                 MsgCmd::Forget(r) => self.forget(&r),
+                MsgCmd::Reload => self.reconnect_now = true,
+                MsgCmd::Threads => self.emit(MsgEvent::Done("Threads".into(), Err(NOT_YET.into()))),
+                MsgCmd::Contacts => {
+                    self.emit(MsgEvent::Done("Contacts".into(), Err(NOT_YET.into())))
+                }
+                MsgCmd::Messages(t) => {
+                    self.open_thread = Some(t);
+                    self.emit(MsgEvent::Done("Messages".into(), Err(NOT_YET.into())))
+                }
+                MsgCmd::Older { .. } => self.emit(MsgEvent::Done(
+                    "Messages".into(),
+                    Err("not connected to the companion: older messages can't be read now".into()),
+                )),
+                MsgCmd::Close => self.open_thread = None,
+                MsgCmd::Check(_) => self.emit(MsgEvent::Done(
+                    "Ask the phone".into(),
+                    Err("not connected to the companion: the phone can't be asked now".into()),
+                )),
                 MsgCmd::Send { client_ref, .. } => {
                     self.emit(MsgEvent::Done(
                         "Send".into(),
@@ -456,7 +635,6 @@ impl Worker {
                     "Send".into(),
                     Err("not connected to the companion: nothing was sent".into()),
                 )),
-                _ => {}
             }
         }
     }
@@ -466,7 +644,15 @@ impl Worker {
             if !self.session.as_ref().is_some_and(Session::is_open) {
                 return;
             }
-            if let Ok(c) = self.cmds.recv_timeout(Duration::from_millis(100)) {
+            // (while pages are read: no wait - a click is served between
+            // two pages)
+            let paging = self.threads_job.is_some() || self.contacts_job.is_some();
+            let c = if paging {
+                self.cmds.try_recv().ok()
+            } else {
+                self.cmds.recv_timeout(Duration::from_millis(100)).ok()
+            };
+            if let Some(c) = c {
                 self.cmd(c);
             }
             self.events();
@@ -476,13 +662,162 @@ impl Worker {
             }
             if let Some(t) = self.changed_at
                 && t.elapsed() > Duration::from_millis(800)
+                && self.reloaded_at.is_none_or(|r| r.elapsed() > RELOAD_EVERY)
             {
-                // (bursts of new messages: one reload a second at most)
+                // (bursts of new messages: one reload every 3 s at most)
                 self.changed_at = None;
-                self.load_threads();
+                self.reloaded_at = Some(Instant::now());
+                self.start_threads();
                 if let Some(t) = self.open_thread {
-                    self.load_messages(t);
+                    self.load_messages(t, Part::Refresh, None);
                 }
+            }
+            self.page();
+        }
+    }
+
+    /// The permissions hello says the companion lacks, that this tab
+    /// needs: named at once, each with its card (MR-L2).
+    fn name_missing(&self) {
+        let (Some(s), Some(package)) = (&self.session, &self.package) else {
+            return;
+        };
+        for p in &s.hello.denied {
+            if TAB_PERMISSIONS.contains(&p.as_str()) {
+                self.emit(MsgEvent::Permission {
+                    package: package.clone(),
+                    permission: p.clone(),
+                });
+            }
+        }
+    }
+
+    fn start_threads(&mut self) {
+        self.threads_job = Some(Paging::new());
+        self.emit(MsgEvent::Loading(Load::Threads));
+    }
+
+    fn start_contacts(&mut self) {
+        self.contacts_job = Some(Paging::new());
+        self.emit(MsgEvent::Loading(Load::Contacts));
+    }
+
+    /// One page of what is being read (the conversations first).
+    fn page(&mut self) {
+        if let Some(j) = self.threads_job.take() {
+            self.threads_job = self.threads_page(j);
+        } else if let Some(j) = self.contacts_job.take() {
+            self.contacts_job = self.contacts_page(j);
+        }
+    }
+
+    fn threads_page(&mut self, mut j: Paging<Thread>) -> Option<Paging<Thread>> {
+        let v = match self.call(
+            "threads.list",
+            json!({"offset": j.offset, "limit": THREADS_PAGE}),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.emit(MsgEvent::Done("Threads".into(), Err(e)));
+                return None;
+            }
+        };
+        let page: Vec<Thread> = v
+            .get("threads")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Thread::parse).collect())
+            .unwrap_or_default();
+        let got = page.len();
+        for t in page {
+            // (a conversation that moved up while the pages were read is
+            // kept once)
+            if j.acc.len() < THREADS_CAP && !j.acc.iter().any(|x| x.id == t.id) {
+                j.acc.push(t);
+            }
+        }
+        let next = v
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > j.offset && got > 0);
+        let capped = j.acc.len() >= THREADS_CAP;
+        match next {
+            Some(n) if !capped => {
+                if j.acc.len() > self.threads_shown {
+                    self.threads_shown = j.acc.len();
+                    self.emit(MsgEvent::Threads {
+                        list: j.acc.clone(),
+                        done: false,
+                        more: false,
+                    });
+                }
+                j.offset = n;
+                Some(j)
+            }
+            _ => {
+                self.threads_shown = j.acc.len();
+                self.emit(MsgEvent::Threads {
+                    list: j.acc,
+                    done: true,
+                    more: capped && next.is_some(),
+                });
+                None
+            }
+        }
+    }
+
+    fn contacts_page(&mut self, mut j: Paging<Contact>) -> Option<Paging<Contact>> {
+        let v = match self.call(
+            "contacts.list",
+            json!({"offset": j.offset, "limit": CONTACTS_PAGE}),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.emit(MsgEvent::Done("Contacts".into(), Err(e)));
+                return None;
+            }
+        };
+        let page: Vec<Contact> = v
+            .get("contacts")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Contact::parse).collect())
+            .unwrap_or_default();
+        let got = page.len();
+        for c in page {
+            if j.acc.len() < CONTACTS_CAP && !j.acc.iter().any(|x| x.id == c.id) {
+                j.acc.push(c);
+            }
+        }
+        if let Some(t) = v.get("total").and_then(Value::as_u64) {
+            j.total = Some(t);
+        }
+        let next = v
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > j.offset && got > 0);
+        let capped = j.acc.len() >= CONTACTS_CAP;
+        match next {
+            Some(n) if !capped => {
+                if j.acc.len() > self.contacts_shown {
+                    self.contacts_shown = j.acc.len();
+                    self.emit(MsgEvent::Contacts {
+                        list: j.acc.clone(),
+                        done: false,
+                        total: j.total,
+                    });
+                }
+                j.offset = n;
+                Some(j)
+            }
+            _ => {
+                self.contacts_shown = j.acc.len();
+                // (more than said: the phone's count was a lower bound)
+                let total = j.total.map(|t| t.max(j.acc.len() as u64));
+                self.emit(MsgEvent::Contacts {
+                    list: j.acc,
+                    done: true,
+                    total,
+                });
+                None
             }
         }
     }
@@ -527,23 +862,18 @@ impl Worker {
         }
     }
 
-    fn load_threads(&mut self) {
-        match self.call("threads.list", json!({"limit": 500})) {
-            Ok(v) => {
-                let t = v
-                    .get("threads")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Thread::parse).collect())
-                    .unwrap_or_default();
-                self.emit(MsgEvent::Threads(t));
-            }
-            Err(e) => self.emit(MsgEvent::Done("Threads".into(), Err(e))),
-        }
-    }
-
-    fn load_messages(&mut self, thread: u64) {
+    /// A page of a conversation: the newest (`before` None) or the one
+    /// before a message.
+    fn load_messages(&mut self, thread: u64, part: Part, before: Option<Before>) {
         self.open_thread = Some(thread);
-        match self.call("messages.list", json!({"thread_id": thread, "limit": 500})) {
+        if part != Part::Refresh {
+            self.emit(MsgEvent::Loading(Load::Messages(thread)));
+        }
+        let mut p = json!({"thread_id": thread, "limit": MESSAGES_PAGE});
+        if let Some(b) = &before {
+            p["before"] = json!({"date": b.date, "kind": b.kind, "id": b.id});
+        }
+        match self.call("messages.list", p) {
             Ok(v) => {
                 let mut m: Vec<Message> = v
                     .get("messages")
@@ -552,7 +882,13 @@ impl Worker {
                     .unwrap_or_default();
                 // (oldest first, as a conversation reads)
                 m.reverse();
-                self.emit(MsgEvent::Messages(thread, m));
+                let older = v.get("next").and_then(Before::parse);
+                self.emit(MsgEvent::Messages {
+                    thread,
+                    page: m,
+                    part,
+                    older,
+                });
             }
             Err(e) => self.emit(MsgEvent::Done("Messages".into(), Err(e))),
         }
@@ -560,19 +896,21 @@ impl Worker {
 
     fn cmd(&mut self, c: MsgCmd) {
         match c {
-            MsgCmd::Threads => self.load_threads(),
-            MsgCmd::Messages(t) => self.load_messages(t),
-            MsgCmd::Contacts => match self.call("contacts.list", json!({"limit": 1000})) {
-                Ok(v) => {
-                    let c = v
-                        .get("contacts")
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Contact::parse).collect())
-                        .unwrap_or_default();
-                    self.emit(MsgEvent::Contacts(c));
+            MsgCmd::Threads => self.start_threads(),
+            MsgCmd::Messages(t) => self.load_messages(t, Part::Open, None),
+            MsgCmd::Older { thread, before } => {
+                self.load_messages(thread, Part::Older, Some(before))
+            }
+            MsgCmd::Close => self.open_thread = None,
+            MsgCmd::Contacts => self.start_contacts(),
+            MsgCmd::Reload => {
+                self.reloaded_at = Some(Instant::now());
+                self.start_threads();
+                self.start_contacts();
+                if let Some(t) = self.open_thread {
+                    self.load_messages(t, Part::Refresh, None);
                 }
-                Err(e) => self.emit(MsgEvent::Done("Contacts".into(), Err(e))),
-            },
+            }
             MsgCmd::Send {
                 client_ref,
                 recipients,

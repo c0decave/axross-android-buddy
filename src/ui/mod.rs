@@ -524,6 +524,10 @@ impl App {
                     match pane {
                         Pane::Files => s.files.refresh_both(&self.jobs, &key, s.device.as_ref()),
                         Pane::Apps => s.apps.after_action(&self.jobs, &key, s.device.as_ref()),
+                        Pane::Messages => {
+                            s.messages
+                                .granted(&self.jobs, &key, s.device.as_ref(), &what, &result)
+                        }
                         Pane::Info | Pane::Screen | Pane::Certs => {}
                     }
                 }
@@ -1332,7 +1336,9 @@ impl App {
         match s.tab {
             Tab::Screen => {
                 s.screen.privacy = s.messages.privacy;
-                s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path)
+                s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path);
+                // (its strip can turn privacy mode off: MR-M4)
+                s.messages.privacy = s.screen.privacy;
             }
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),

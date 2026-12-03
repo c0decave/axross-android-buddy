@@ -6,16 +6,52 @@
 //! Privacy mode hides numbers, names and texts everywhere in this tab: the
 //! lists, the conversation, the To: field (shown masked, the real numbers
 //! kept for the send), the text typed, the contacts, the outbox and the
-//! notices (review 8, N8-L1).
+//! notices (review 8, N8-L1) - and says so in a strip at the top, with
+//! the switch to turn it off (buddy review "messages", MR-M4).
+//!
+//! The lists load when the tab connects and again on Reload and after a
+//! permission is granted (MR-M1), page by page on the worker, each list
+//! capped and the cap said (MR-M2); every list and conversation says when
+//! it is loading or empty, and why a conversation can be empty (RCS:
+//! MR-M3). An error stays until the same request works or the user hides
+//! it.
 
 use buddy_device::Device;
-use buddy_messages::model::{masked_number, masked_numbers_in};
+use buddy_messages::model::{masked_number, masked_numbers_in, same_number};
 use buddy_messages::{Contact, Entry, Message, Summary, Thread};
 use egui::{RichText, Ui};
 
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs};
-use crate::messages::{self, MsgCmd, MsgEvent, MsgHandle};
+use crate::messages::{self, Before, Load, MsgCmd, MsgEvent, MsgHandle, Part};
+
+/// Said in an opened conversation with no SMS or MMS (MR-M3: on a phone
+/// with RCS, the chats live in Google Messages, not in Android's store).
+pub const NO_SMS: &str = "No SMS or MMS in this conversation. Chats over RCS (Google Messages' \"Chat\" messages) are kept by the Messages app itself: Android's SMS store, which the companion reads, does not have them.";
+
+/// The strip privacy mode shows where it hides things (MR-M4).
+pub const PRIVACY_ON: &str = "Privacy mode is on: names, numbers and texts are hidden.";
+
+/// While privacy mode is on: a strip saying so, and the switch to turn it
+/// off right there (the Messages tab and the Screen tab's notifications).
+pub fn privacy_banner(ui: &mut Ui, privacy: &mut bool) {
+    if !*privacy {
+        return;
+    }
+    let warn = crate::theme::palette(ui.ctx()).warn;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(warn, PRIVACY_ON);
+            if ui
+                .button("Show them")
+                .on_hover_text("Turns privacy mode off")
+                .clicked()
+            {
+                *privacy = false;
+            }
+        });
+    });
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -65,13 +101,35 @@ pub struct MessagesPane {
     pub accept: Option<[u8; 32]>,
     /// The installed companion's SHA-256 when it is not a release.
     pub untrusted: Option<String>,
-    /// A permission the companion lacks (its package, the permission's
-    /// short name): said with how to grant it, and a button (the user's U2).
-    pub missing: Option<(String, String)>,
+    /// The permissions the companion lacks (its package, the permission's
+    /// short name): each said with how to grant it, and a button (the
+    /// user's U2; all of them, not the last one: MR-L2).
+    pub missing: Vec<(String, String)>,
+    /// Grants asked for and not answered yet (the permissions).
+    pub granting: Vec<String>,
+    /// A grant's answer, shown in the card (MR-L2).
+    pub grant_note: Option<(String, bool)>,
+    /// A grant worked while others were still asked: the lists are read
+    /// again once the last one answers.
+    granted_some: bool,
     pub view: View,
+    /// The last notice.
     pub notice: Option<(String, bool)>,
+    /// Errors of requests (what, text): shown until the same request works
+    /// or the user hides them - not replaced by the next notice (MR-M3).
+    pub errors: Vec<(String, String)>,
     /// The companion is missing or older than needed (why).
     pub companion: Option<String>,
+    /// The worker reads these now (the tab says "Loading…").
+    pub loading_threads: bool,
+    pub loading_contacts: bool,
+    pub loading_messages: bool,
+    /// The phone has more conversations than are kept.
+    pub threads_more: bool,
+    /// How many contacts the phone has (when it said).
+    pub contacts_total: Option<u64>,
+    /// Where the page before the oldest message shown starts.
+    pub older: Option<Before>,
 }
 
 impl Default for MessagesPane {
@@ -96,10 +154,20 @@ impl Default for MessagesPane {
             allow_unpinned: buddy_companion::setup::test_unpinned(),
             accept: None,
             untrusted: None,
-            missing: None,
+            missing: Vec::new(),
+            granting: Vec::new(),
+            grant_note: None,
+            granted_some: false,
             view: View::Threads,
             notice: None,
+            errors: Vec::new(),
             companion: None,
+            loading_threads: false,
+            loading_contacts: false,
+            loading_messages: false,
+            threads_more: false,
+            contacts_total: None,
+            older: None,
         }
     }
 }
@@ -120,6 +188,172 @@ impl MessagesPane {
         self.handle = None;
         self.connected = false;
         self.pending = None;
+        self.loading_threads = false;
+        self.loading_contacts = false;
+        self.loading_messages = false;
+    }
+
+    /// Everything read again (Reload, a permission granted); a worker
+    /// that ended (an untrusted or impostor companion) is started again;
+    /// while not connected the worker connects now (MR-M1).
+    pub fn reload(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let ended = match &self.handle {
+            None => return self.start(jobs, key, dev),
+            Some(h) => matches!(
+                h.cmds.try_send(MsgCmd::Reload),
+                Err(crossbeam_channel::TrySendError::Disconnected(_))
+            ),
+        };
+        if ended {
+            self.stop();
+            self.start(jobs, key, dev);
+        }
+    }
+
+    /// The permission's grant answered (`what`: "Grant READ_SMS"): on
+    /// success its card goes, its errors with it, and once no grant is
+    /// open the lists are read again - no "connect again" (MR-M1). A
+    /// refusal is said in the card.
+    pub fn granted(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: Option<&Device>,
+        what: &str,
+        result: &Result<String, String>,
+    ) {
+        let perm = what.strip_prefix("Grant ").unwrap_or(what).to_owned();
+        self.granting.retain(|p| *p != perm);
+        match result {
+            Ok(t) => {
+                self.missing.retain(|(_, p)| *p != perm);
+                self.errors.retain(|(_, e)| !e.contains(&perm));
+                if self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|(n, err)| *err && n.contains(&perm))
+                {
+                    self.notice = None;
+                }
+                self.granted_some = true;
+                // (said in the card while others are missing; else the
+                // tab's notice says it)
+                self.grant_note =
+                    (!self.missing.is_empty()).then(|| (format!("{what}: {t}"), false));
+            }
+            Err(e) => self.grant_note = Some((format!("{what}: {e}"), true)),
+        }
+        if self.granting.is_empty()
+            && std::mem::take(&mut self.granted_some)
+            && let Some(dev) = dev
+            && self.handle.is_some()
+        {
+            self.reload(jobs, key, dev);
+            self.notice = Some(("Granted: the conversations are read again".into(), false));
+        }
+    }
+
+    /// A request worked: its old error goes (MR-L2).
+    fn worked(&mut self, what: &str) {
+        self.errors.retain(|(w, _)| w != what);
+        let prefix = format!("{what}: ");
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(n, err)| *err && n.starts_with(&prefix))
+        {
+            self.notice = None;
+        }
+    }
+
+    /// A conversation opened: its newest messages asked for.
+    fn open_thread(&mut self, t: &Thread) {
+        self.selected = Some(t.id);
+        self.messages.clear();
+        self.older = None;
+        self.to = t.addresses.join(", ");
+        if self.cmd(MsgCmd::Messages(t.id)) {
+            self.loading_messages = true;
+        }
+    }
+
+    /// A number picked (a contact's): its conversation opened when there
+    /// is one (the same number, as Android compares them), else a new
+    /// message to it (MR-L1).
+    pub fn open_number(&mut self, n: &str) {
+        self.view = View::Threads;
+        let t = self
+            .threads
+            .iter()
+            .find(|t| t.addresses.len() == 1 && same_number(&t.addresses[0], n))
+            .cloned();
+        match t {
+            Some(t) => self.open_thread(&t),
+            None => {
+                self.selected = None;
+                self.messages.clear();
+                self.older = None;
+                self.loading_messages = false;
+                self.to = n.to_owned();
+                // (nothing to read again for a conversation not open; a
+                // full queue only costs a reload)
+                if let Some(h) = &self.handle {
+                    let _ = h.send(MsgCmd::Close);
+                }
+            }
+        }
+    }
+
+    /// A page of a conversation into what is shown (oldest first).
+    fn page(&mut self, page: Vec<Message>, part: Part, older: Option<Before>) {
+        match part {
+            Part::Open => {
+                self.messages = page;
+                self.older = older;
+            }
+            Part::Older => {
+                // (the page before the oldest shown; one already shown is
+                // not shown twice)
+                let first = self.messages.first().map(Before::of);
+                let mut p: Vec<Message> = page
+                    .into_iter()
+                    .filter(|m| first.as_ref().is_none_or(|f| Before::of(m).key() < f.key()))
+                    .collect();
+                p.append(&mut self.messages);
+                self.messages = p;
+                self.older = older;
+            }
+            Part::Refresh => {
+                // the newest page again: the older pages shown are kept
+                // when they meet it, else it stands alone
+                let Some(first) = page.first().map(Before::of) else {
+                    self.messages = page;
+                    self.older = older;
+                    return;
+                };
+                let meets = self
+                    .messages
+                    .last()
+                    .is_some_and(|m| Before::of(m).key() >= first.key());
+                if meets && self.messages.len() > page.len() {
+                    let mut kept: Vec<Message> = self
+                        .messages
+                        .drain(..)
+                        .filter(|m| Before::of(m).key() < first.key())
+                        .collect();
+                    kept.extend(page);
+                    self.messages = kept;
+                } else {
+                    self.messages = page;
+                    self.older = older;
+                }
+            }
+        }
+        if self.messages.len() > messages::MESSAGES_CAP {
+            let cut = self.messages.len() - messages::MESSAGES_CAP;
+            self.messages.drain(..cut);
+            self.older = None;
+        }
     }
 
     /// To the worker; false (and said) when it can't take it now.
@@ -139,14 +373,45 @@ impl MessagesPane {
             MsgEvent::State { connected, detail } => {
                 self.connected = connected;
                 self.detail = detail;
-            }
-            MsgEvent::Threads(t) => self.threads = t,
-            MsgEvent::Messages(t, m) => {
-                if Some(t) == self.selected {
-                    self.messages = m;
+                if !connected {
+                    self.loading_threads = false;
+                    self.loading_contacts = false;
+                    self.loading_messages = false;
                 }
             }
-            MsgEvent::Contacts(c) => self.contacts = c,
+            MsgEvent::Loading(l) => match l {
+                Load::Threads => self.loading_threads = true,
+                Load::Contacts => self.loading_contacts = true,
+                Load::Messages(t) => {
+                    if Some(t) == self.selected {
+                        self.loading_messages = true;
+                    }
+                }
+            },
+            MsgEvent::Threads { list, done, more } => {
+                self.threads = list;
+                self.loading_threads = !done;
+                self.threads_more = more;
+                self.worked("Threads");
+            }
+            MsgEvent::Messages {
+                thread,
+                page,
+                part,
+                older,
+            } => {
+                if Some(thread) == self.selected {
+                    self.page(page, part, older);
+                    self.loading_messages = false;
+                    self.worked("Messages");
+                }
+            }
+            MsgEvent::Contacts { list, done, total } => {
+                self.contacts = list;
+                self.loading_contacts = !done;
+                self.contacts_total = total;
+                self.worked("Contacts");
+            }
             MsgEvent::Outbox { entries, corrupt } => {
                 self.outbox = entries;
                 if !corrupt.is_empty() {
@@ -172,18 +437,35 @@ impl MessagesPane {
             MsgEvent::Permission {
                 package,
                 permission,
-            } => self.missing = Some((package, permission)),
+            } => {
+                if !self.missing.iter().any(|(_, p)| *p == permission) {
+                    self.missing.push((package, permission));
+                }
+            }
             MsgEvent::SendEnded(client_ref) => {
                 if self.pending.as_deref() == Some(client_ref.as_str()) {
                     self.pending = None;
                 }
             }
-            MsgEvent::Done(what, r) => {
-                self.notice = Some(match r {
-                    Ok(t) => (format!("{what}: {t}"), false),
-                    Err(e) => (format!("{what}: {e}"), true),
-                })
-            }
+            MsgEvent::Done(what, r) => match r {
+                Ok(t) => self.notice = Some((format!("{what}: {t}"), false)),
+                Err(e) => {
+                    match what.as_str() {
+                        "Threads" => self.loading_threads = false,
+                        "Contacts" => self.loading_contacts = false,
+                        "Messages" => self.loading_messages = false,
+                        _ => {}
+                    }
+                    let text = format!("{what}: {e}");
+                    // (one error a request, the newest; a few at most)
+                    self.errors.retain(|(w, _)| *w != what);
+                    self.errors.push((what, text.clone()));
+                    if self.errors.len() > 4 {
+                        self.errors.remove(0);
+                    }
+                    self.notice = Some((text, true));
+                }
+            },
         }
     }
 
@@ -290,7 +572,7 @@ impl MessagesPane {
                 self.start(jobs, key, dev);
             }
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.handle.is_none() {
                 if ui.button("Connect to the companion").clicked() {
                     self.start(jobs, key, dev);
@@ -301,6 +583,18 @@ impl MessagesPane {
                 } else {
                     "not connected"
                 });
+                // (MR-M1: read everything again; not connected: now)
+                let (label, hover) = if self.connected {
+                    (
+                        "⟳ Reload",
+                        "Read the conversations, the contacts and the open conversation again",
+                    )
+                } else {
+                    ("Connect now", "Connect to the companion again now")
+                };
+                if ui.button(label).on_hover_text(hover).clicked() {
+                    self.reload(jobs, key, dev);
+                }
                 if !self.detail.is_empty() {
                     ui.label(RichText::new(self.said(&self.detail)).weak());
                 }
@@ -310,13 +604,18 @@ impl MessagesPane {
             if ui
                 .selectable_value(&mut self.view, View::Contacts, "Contacts")
                 .clicked()
+                && self.contacts.is_empty()
+                && !self.loading_contacts
+                && self.connected
+                && self.cmd(MsgCmd::Contacts)
             {
-                self.cmd(MsgCmd::Contacts);
+                self.loading_contacts = true;
             }
             ui.separator();
             ui.checkbox(&mut self.privacy, "Privacy mode")
                 .on_hover_text("Hides numbers, names and texts in this tab");
         });
+        privacy_banner(ui, &mut self.privacy);
         self.notice_line(ui);
         self.missing_card(ui, jobs, key, dev);
         if !self.corrupt.is_empty() {
@@ -340,45 +639,110 @@ impl MessagesPane {
     /// on the phone, and "Grant over ADB" - only on this click, never by
     /// itself (the user's U2).
     fn missing_card(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
-        let Some((package, permission)) = self.missing.clone() else {
+        if self.missing.is_empty() && self.grant_note.is_none() {
             return;
-        };
-        let mut close = false;
+        }
+        let mut grant: Vec<(String, String)> = Vec::new();
+        let mut hide = false;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.label(crate::messages::permission_text(&permission));
-            ui.horizontal(|ui| {
+            for (package, permission) in &self.missing {
+                ui.label(crate::messages::permission_text(permission));
+                let busy = self.granting.contains(permission);
                 if ui
-                    .button(format!("Grant {permission} over ADB"))
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(if busy {
+                            format!("Granting {permission}…")
+                        } else {
+                            format!("Grant {permission} over ADB")
+                        }),
+                    )
                     .on_hover_text(format!(
                         "pm grant {package} android.permission.{permission} - on this phone, now"
                     ))
                     .clicked()
                 {
-                    crate::ops::change(
-                        jobs,
-                        key.clone(),
-                        dev.clone(),
-                        crate::jobs::Pane::Apps,
-                        crate::ops::Change::CompanionPermission {
-                            package: package.clone(),
-                            permission: permission.clone(),
-                        },
-                    );
-                    close = true;
+                    grant.push((package.clone(), permission.clone()));
+                }
+            }
+            if let Some((t, err)) = &self.grant_note {
+                if *err {
+                    error_label(ui, t);
+                } else {
+                    ui.label(RichText::new(t).weak());
+                }
+            }
+            ui.horizontal(|ui| {
+                let open: Vec<(String, String)> = self
+                    .missing
+                    .iter()
+                    .filter(|(_, p)| !self.granting.contains(p))
+                    .cloned()
+                    .collect();
+                if open.len() > 1
+                    && ui
+                        .button(format!("Grant all {} over ADB", open.len()))
+                        .clicked()
+                {
+                    grant = open;
                 }
                 if ui.button("Hide").clicked() {
-                    close = true;
+                    hide = true;
                 }
             });
         });
-        if close {
-            self.missing = None;
+        // (only on this click, never by itself: the user's U2; the answer
+        // comes back to this tab, which reads the lists again - MR-M1)
+        for (package, permission) in grant {
+            if self.granting.contains(&permission) {
+                continue;
+            }
+            self.granting.push(permission.clone());
+            self.grant_note = None;
+            crate::ops::change(
+                jobs,
+                key.clone(),
+                dev.clone(),
+                crate::jobs::Pane::Messages,
+                crate::ops::Change::CompanionPermission {
+                    package,
+                    permission,
+                },
+            );
+        }
+        if hide {
+            self.missing.clear();
+            self.grant_note = None;
         }
     }
 
-    /// The last notice (a number in it masked in privacy mode).
-    fn notice_line(&self, ui: &mut Ui) {
+    /// The errors kept (each can be hidden) and the last notice (a number
+    /// in them masked in privacy mode).
+    fn notice_line(&mut self, ui: &mut Ui) {
+        let mut hide = None;
+        for (i, (_, t)) in self.errors.iter().enumerate() {
+            ui.horizontal(|ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Hide this message")
+                    .clicked()
+                {
+                    hide = Some(i);
+                }
+                error_label(ui, &self.said(t));
+            });
+        }
+        if let Some(i) = hide {
+            let (_, t) = self.errors.remove(i);
+            if self.notice.as_ref().is_some_and(|(n, _)| *n == t) {
+                self.notice = None;
+            }
+        }
         if let Some((t, err)) = &self.notice {
+            // (an error kept above is not said twice)
+            if *err && self.errors.iter().any(|(_, e)| e == t) {
+                return;
+            }
             let t = self.said(t);
             if *err {
                 error_label(ui, &t)
@@ -445,10 +809,71 @@ impl MessagesPane {
         });
     }
 
+    /// What the conversation list says above (or instead of) its rows:
+    /// loading, empty, not connected, more than kept (MR-M2, MR-M3).
+    fn threads_state(&self) -> Option<String> {
+        let n = self.threads.len();
+        if n == 0 {
+            return Some(if self.loading_threads {
+                "Loading the conversations…".into()
+            } else if self.connected {
+                "No conversations in the phone's SMS/MMS store.".into()
+            } else if self.handle.is_some() {
+                "Not connected to the companion: the conversations are read once it is.".into()
+            } else {
+                "Connect to the companion to see the conversations.".into()
+            });
+        }
+        if self.loading_threads {
+            Some(format!("Loading… {n} so far"))
+        } else if self.threads_more {
+            Some(format!(
+                "The newest {n} conversations are shown: older ones are not read (to keep the program quick)."
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// What the conversation pane says: loading, no SMS (RCS), a new
+    /// message, nothing picked (MR-M3).
+    fn conversation_state(&self) -> Option<String> {
+        if self.selected.is_none() {
+            let to = parse_recipients(&self.to);
+            return Some(if to.is_empty() {
+                "Pick a conversation on the left, or write to a number below.".into()
+            } else {
+                let to: Vec<String> = to.iter().map(|n| self.num(n)).collect();
+                format!(
+                    "New message to {} - there is no conversation with this number yet.",
+                    to.join(", ")
+                )
+            });
+        }
+        if self.loading_messages {
+            return Some("Loading the messages…".into());
+        }
+        if !self.messages.is_empty() {
+            return None;
+        }
+        // (a failed read is not an empty conversation)
+        Some(if self.errors.iter().any(|(w, _)| w == "Messages") {
+            "The messages could not be read (the error above says why).".into()
+        } else {
+            NO_SMS.to_owned()
+        })
+    }
+
     fn threads_view(&mut self, ui: &mut Ui) {
         let mut pick = None;
+        let mut older = false;
         let compose_h = 70.0;
+        let threads_state = self.threads_state();
+        let conversation_state = self.conversation_state();
         ui.columns(2, |cols| {
+            if let Some(t) = &threads_state {
+                cols[0].label(RichText::new(t).weak());
+            }
             // (a row: the name and the unread count, then a line of the
             // last message - each line cut to the width on its own)
             let pad = cols[0].spacing().button_padding.y;
@@ -468,6 +893,13 @@ impl MessagesPane {
                         } else {
                             t.title.clone()
                         };
+                        // (the companion could not read who it is with:
+                        // said, never an empty row - MR-M4)
+                        let title = if title.is_empty() {
+                            "(no number)".to_owned()
+                        } else {
+                            title
+                        };
                         // (privacy mode: no text of a message)
                         let snippet = self.body(
                             &t.snippet
@@ -477,12 +909,39 @@ impl MessagesPane {
                                 .collect::<String>(),
                         );
                         let sel = self.selected == Some(t.id);
-                        if thread_row(ui, row_h, sel, &title, t.unread, &snippet).clicked() {
+                        let mut r = thread_row(ui, row_h, sel, &title, t.unread, &snippet);
+                        if self.privacy {
+                            r = r.on_hover_text("Hidden by privacy mode");
+                        }
+                        if r.clicked() {
                             pick = Some(t.clone());
                         }
                     }
                 });
             let ui = &mut cols[1];
+            if let Some(t) = &conversation_state {
+                ui.add(egui::Label::new(RichText::new(t).weak()).wrap());
+            }
+            if self.selected.is_some() && !self.messages.is_empty() {
+                if self.messages.len() >= messages::MESSAGES_CAP {
+                    ui.label(
+                        RichText::new(format!(
+                            "The newest {} messages are shown: older ones are not read.",
+                            messages::MESSAGES_CAP
+                        ))
+                        .weak(),
+                    );
+                } else if self.older.is_some()
+                    && ui
+                        .add_enabled(
+                            !self.loading_messages,
+                            egui::Button::new("Load older messages"),
+                        )
+                        .clicked()
+                {
+                    older = true;
+                }
+            }
             let row_h = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
             let pal = crate::theme::palette(ui.ctx());
             egui::ScrollArea::vertical()
@@ -493,11 +952,27 @@ impl MessagesPane {
                 .show_rows(ui, row_h, self.messages.len(), |ui, range| {
                     for m in &self.messages[range] {
                         let mine = m.folder == "sent" || m.folder == "outbox";
-                        let line = format!(
-                            "{} {}",
-                            if mine { "→" } else { "←" },
-                            self.body(&m.body.replace('\n', " "))
-                        );
+                        // (an MMS's picture or file named, never an empty
+                        // bubble; the time on each: MR-L3)
+                        let mut text = self.body(&m.body.replace('\n', " "));
+                        if !m.attachments.is_empty() {
+                            let a: Vec<String> = m
+                                .attachments
+                                .iter()
+                                .map(|a| a.label(self.privacy))
+                                .collect();
+                            if m.body.is_empty() {
+                                text = a.join(" ");
+                            } else {
+                                text = format!("{} {text}", a.join(" "));
+                            }
+                        }
+                        let at = when(m.date);
+                        let line = if at.is_empty() {
+                            format!("{} {text}", if mine { "→" } else { "←" })
+                        } else {
+                            format!("{} {at}  {text}", if mine { "→" } else { "←" })
+                        };
                         // a bubble: the phone's own on the right
                         let layout = if mine {
                             egui::Layout::right_to_left(egui::Align::Center)
@@ -526,10 +1001,13 @@ impl MessagesPane {
                 });
         });
         if let Some(t) = pick {
-            self.selected = Some(t.id);
-            self.messages.clear();
-            self.to = t.addresses.join(", ");
-            self.cmd(MsgCmd::Messages(t.id));
+            self.open_thread(&t);
+        }
+        if older
+            && let (Some(thread), Some(before)) = (self.selected, self.older.clone())
+            && self.cmd(MsgCmd::Older { thread, before })
+        {
+            self.loading_messages = true;
         }
         ui.horizontal(|ui| {
             let to = ui.label("To:");
@@ -581,27 +1059,100 @@ impl MessagesPane {
         });
     }
 
+    /// What the contact list says above (or instead of) its rows:
+    /// loading, empty, "showing N of M" (MR-M2, MR-M3).
+    fn contacts_state(&self) -> Option<String> {
+        let n = self.contacts.len();
+        if n == 0 {
+            return Some(if self.loading_contacts {
+                "Loading the contacts…".into()
+            } else if self.connected {
+                "No contacts on the phone (or none the companion may read).".into()
+            } else if self.handle.is_some() {
+                "Not connected to the companion: the contacts are read once it is.".into()
+            } else {
+                "Connect to the companion to see the contacts.".into()
+            });
+        }
+        match (self.loading_contacts, self.contacts_total) {
+            (true, Some(t)) => Some(format!("Loading… {n} of {t}")),
+            (true, None) => Some(format!("Loading… {n} so far")),
+            (false, Some(t)) if t > n as u64 => Some(format!(
+                "Showing {n} of {t} contacts: the rest are not read (to keep the program quick)."
+            )),
+            _ => Some(format!("{n} contacts")),
+        }
+    }
+
+    /// The number of a contact a click on its name opens: the one with a
+    /// conversation, else the first.
+    fn number_of(&self, c: &Contact) -> Option<String> {
+        let numbers: Vec<String> = c
+            .numbers
+            .iter()
+            .map(|(n, norm, _)| {
+                if norm.is_empty() {
+                    n.clone()
+                } else {
+                    norm.clone()
+                }
+            })
+            .collect();
+        numbers
+            .iter()
+            .find(|n| {
+                self.threads
+                    .iter()
+                    .any(|t| t.addresses.len() == 1 && same_number(&t.addresses[0], n))
+            })
+            .or(numbers.first())
+            .cloned()
+    }
+
     fn contacts_view(&mut self, ui: &mut Ui) {
+        if let Some(t) = self.contacts_state() {
+            ui.label(RichText::new(t).weak());
+        }
         let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
         let mut to = None;
+        let mut no_number = false;
         egui::ScrollArea::vertical()
             .id_salt("contacts")
             .auto_shrink([false, false])
             .show_rows(ui, row_h, self.contacts.len(), |ui, range| {
                 for c in &self.contacts[range] {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "{}{}",
-                                if c.starred { "★ " } else { "" },
-                                self.name(&c.name)
-                            ))
-                            .strong(),
+                        let name = format!(
+                            "{}{}",
+                            if c.starred { "★ " } else { "" },
+                            self.name(&c.name)
                         );
+                        // (the name acts too: its conversation, or a new
+                        // message - MR-L1)
+                        if c.numbers.is_empty() {
+                            if ui
+                                .add(egui::Button::new(RichText::new(name).weak()).frame(false))
+                                .on_hover_text("This contact has no phone number")
+                                .clicked()
+                            {
+                                no_number = true;
+                            }
+                            ui.label(RichText::new("no phone number").weak().italics());
+                            return;
+                        }
+                        if ui
+                            .add(egui::Button::new(RichText::new(name).strong()).frame(false))
+                            .on_hover_text("Open the conversation (or write a new message)")
+                            .clicked()
+                        {
+                            to = self.number_of(c);
+                        }
                         for (n, norm, kind) in &c.numbers {
                             if ui
                                 .small_button(format!("{} ({kind})", self.num(n)))
-                                .on_hover_text("Write to this number")
+                                .on_hover_text(
+                                    "Open the conversation with this number (or write a new message)",
+                                )
                                 .clicked()
                             {
                                 to = Some(if norm.is_empty() {
@@ -615,10 +1166,12 @@ impl MessagesPane {
                 }
             });
         if let Some(n) = to {
-            self.to = n;
-            self.selected = None;
-            self.messages.clear();
-            self.view = View::Threads;
+            self.open_number(&n);
+        } else if no_number {
+            self.notice = Some((
+                "This contact has no phone number: there is nothing to write to.".into(),
+                false,
+            ));
         }
     }
 
@@ -706,6 +1259,15 @@ impl MessagesPane {
             }
         }
     }
+}
+
+/// A message's time as the bubble shows it (UTC, as the Files tab's
+/// dates): "2026-11-29 16:35".
+fn when(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    super::filelist::when(i64::try_from(ms / 1000).unwrap_or(0))
 }
 
 /// "a, b; c" -> ["a", "b", "c"] (the companion normalizes and checks them).
@@ -1041,6 +1603,333 @@ mod tests {
         }
         assert!(all.contains("invalid recipient"), "{all}");
         assert!(all.contains("is no valid number"), "{all}");
+    }
+
+    // ---- review "messages and messengers" (2026-12-03): its repros,
+    // turned round ----
+
+    /// MR-M4: privacy mode says so where it hides things, with the switch
+    /// right there; a conversation whose number the companion could not
+    /// read is "(no number)", never a row of dots alone.
+    #[test]
+    fn privacy_mode_says_so_and_can_be_turned_off_there() {
+        use egui_kittest::kittest::Queryable as _;
+        let m = MessagesPane {
+            privacy: true,
+            threads: vec![Thread {
+                id: 9,
+                date: 0,
+                unread: 0,
+                snippet: "Hallo".into(),
+                title: String::new(),
+                addresses: vec![],
+            }],
+            ..MessagesPane::default()
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 500.0])
+            .build_ui_state(
+                |ui, m: &mut MessagesPane| {
+                    privacy_banner(ui, &mut m.privacy);
+                    m.threads_view(ui)
+                },
+                m,
+            );
+        h.run();
+        let p = painted(h.output());
+        assert!(p.iter().any(|t| t == PRIVACY_ON), "{p:?}");
+        assert!(p.iter().any(|t| t == "(no number)"), "{p:?}");
+        assert!(!p.join("\n").contains("Hallo"), "{p:?}");
+        h.get_by_label("Show them").click();
+        h.run();
+        assert!(!h.state().privacy);
+        h.run();
+        let p = painted(h.output());
+        assert!(!p.iter().any(|t| t == PRIVACY_ON), "{p:?}");
+        assert!(p.iter().any(|t| t == "Hallo"), "{p:?}");
+    }
+
+    /// MR-L1: a contact's number opens the conversation with that number
+    /// (written another way: Android's loose match), its name too.
+    #[test]
+    fn picking_a_contact_opens_its_conversation() {
+        use egui_kittest::kittest::Queryable as _;
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let m = MessagesPane {
+            view: View::Contacts,
+            selected: Some(2),
+            handle: Some(MsgHandle {
+                id: 1,
+                cmds: tx,
+                cancel: buddy_adb::Cancel::new(),
+            }),
+            connected: true,
+            contacts: vec![Contact {
+                id: 1,
+                name: "Ada Lovelace".into(),
+                starred: false,
+                numbers: vec![(
+                    "+1 555-521-5554".into(),
+                    "+15555215554".into(),
+                    "mobile".into(),
+                )],
+            }],
+            ..pane(false)
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 500.0])
+            .build_ui_state(
+                |ui, m: &mut MessagesPane| match m.view {
+                    View::Threads => m.threads_view(ui),
+                    View::Contacts => m.contacts_view(ui),
+                },
+                m,
+            );
+        h.run();
+        h.get_by_label_contains("+1 555-521-5554").click();
+        h.run();
+        h.run();
+        assert_eq!(h.state().view, View::Threads);
+        assert_eq!(h.state().selected, Some(1));
+        assert_eq!(h.state().to, "+15555215554");
+        assert!(h.state().loading_messages);
+        assert_eq!(rx.try_recv(), Ok(MsgCmd::Messages(1)));
+        // the name: the same
+        h.state_mut().view = View::Contacts;
+        h.state_mut().selected = None;
+        h.run();
+        h.get_by_label("Ada Lovelace").click();
+        h.run();
+        assert_eq!(h.state().selected, Some(1));
+        assert_eq!(rx.try_recv(), Ok(MsgCmd::Messages(1)));
+        // a number with no conversation: a new message, said so
+        h.state_mut().threads.clear();
+        h.state_mut().view = View::Contacts;
+        h.run();
+        h.get_by_label("Ada Lovelace").click();
+        h.run();
+        h.run();
+        assert_eq!(h.state().selected, None);
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("New message to +15555215554"), "{all}");
+    }
+
+    /// MR-L1: a contact without a number says so - and a click on it says
+    /// why nothing opens.
+    #[test]
+    fn a_contact_without_a_number_says_so() {
+        use egui_kittest::kittest::Queryable as _;
+        let m = MessagesPane {
+            view: View::Contacts,
+            contacts: vec![Contact {
+                id: 3,
+                name: "Mail Only".into(),
+                starred: false,
+                numbers: vec![],
+            }],
+            contacts_total: Some(1),
+            ..MessagesPane::default()
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 500.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.contacts_view(ui), m);
+        h.run();
+        assert!(painted(h.output()).iter().any(|t| t == "no phone number"));
+        h.get_by_label("Mail Only").click();
+        h.run();
+        assert_eq!(h.state().view, View::Contacts);
+        assert!(h.state().to.is_empty());
+        let n = h.state().notice.clone().unwrap();
+        assert!(n.0.contains("no phone number"), "{n:?}");
+    }
+
+    /// MR-M3: the empty states - loading, no conversations, a conversation
+    /// with no SMS (RCS), not connected; MR-M2: "N of M" past a cap.
+    #[test]
+    fn empty_and_loading_lists_say_so() {
+        let shown_by = |m: MessagesPane| {
+            let mut h = egui_kittest::Harness::builder()
+                .with_size([900.0, 500.0])
+                .build_ui_state(
+                    |ui, m: &mut MessagesPane| match m.view {
+                        View::Threads => m.threads_view(ui),
+                        View::Contacts => m.contacts_view(ui),
+                    },
+                    m,
+                );
+            h.run();
+            painted(h.output()).join("\n")
+        };
+        let all = shown_by(MessagesPane {
+            connected: true,
+            loading_threads: true,
+            ..MessagesPane::default()
+        });
+        assert!(all.contains("Loading the conversations"), "{all}");
+        let all = shown_by(MessagesPane {
+            connected: true,
+            ..MessagesPane::default()
+        });
+        assert!(all.contains("No conversations"), "{all}");
+        let all = shown_by(MessagesPane {
+            connected: true,
+            selected: Some(1),
+            ..pane(false)
+        });
+        assert!(all.contains("No SMS or MMS in this conversation"), "{all}");
+        assert!(all.contains("RCS"), "{all}");
+        let all = shown_by(MessagesPane {
+            connected: true,
+            selected: Some(1),
+            loading_messages: true,
+            ..pane(false)
+        });
+        assert!(all.contains("Loading the messages"), "{all}");
+        let all = shown_by(MessagesPane::default());
+        assert!(all.contains("Connect to the companion"), "{all}");
+        let all = shown_by(MessagesPane {
+            connected: true,
+            view: View::Contacts,
+            contacts: vec![Contact {
+                id: 1,
+                name: "A".into(),
+                starred: false,
+                numbers: vec![],
+            }],
+            contacts_total: Some(12_000),
+            ..MessagesPane::default()
+        });
+        assert!(all.contains("Showing 1 of 12000 contacts"), "{all}");
+        let all = shown_by(MessagesPane {
+            connected: true,
+            threads_more: true,
+            ..pane(false)
+        });
+        assert!(
+            all.contains("The newest 2 conversations are shown"),
+            "{all}"
+        );
+    }
+
+    /// MR-L2: an error goes when the same request works later; the next
+    /// notice does not overwrite it; every missing permission has its card.
+    #[test]
+    fn an_error_stays_until_its_request_works_and_every_permission_is_named() {
+        let mut m = MessagesPane::default();
+        m.event(MsgEvent::Done(
+            "Threads".into(),
+            Err(crate::messages::permission_text("READ_SMS")),
+        ));
+        m.event(MsgEvent::Permission {
+            package: "p".into(),
+            permission: "READ_SMS".into(),
+        });
+        m.event(MsgEvent::Permission {
+            package: "p".into(),
+            permission: "READ_CONTACTS".into(),
+        });
+        m.event(MsgEvent::Permission {
+            package: "p".into(),
+            permission: "READ_SMS".into(),
+        });
+        assert_eq!(m.missing.len(), 2);
+        // another notice: the error stays
+        m.event(MsgEvent::Done(
+            "Send".into(),
+            Ok("accepted by the phone".into()),
+        ));
+        assert_eq!(m.errors.len(), 1);
+        m.event(MsgEvent::Threads {
+            list: vec![],
+            done: true,
+            more: false,
+        });
+        assert!(m.errors.is_empty());
+        assert!(!m.notice.as_ref().unwrap().1);
+        // an error that is the last notice goes too
+        m.event(MsgEvent::Done("Contacts".into(), Err("x".into())));
+        m.event(MsgEvent::Contacts {
+            list: vec![],
+            done: true,
+            total: Some(0),
+        });
+        assert!(m.errors.is_empty() && m.notice.is_none(), "{:?}", m.notice);
+    }
+
+    fn msg(id: u64, date: u64) -> Message {
+        Message {
+            kind: "sms".into(),
+            id,
+            date,
+            folder: "inbox".into(),
+            address: "+1".into(),
+            body: format!("m{id}"),
+            status: String::new(),
+            attachments: vec![],
+        }
+    }
+
+    /// MR-M2: pages of a conversation: older ones before, the newest page
+    /// read again merged with the older pages shown, each message once.
+    #[test]
+    fn pages_of_a_conversation_meet() {
+        let mut m = MessagesPane {
+            selected: Some(7),
+            ..MessagesPane::default()
+        };
+        let ev = |page: Vec<Message>, part, older| MsgEvent::Messages {
+            thread: 7,
+            page,
+            part,
+            older,
+        };
+        let b = |id| Some(crate::messages::Before::of(&msg(id, id * 10)));
+        m.event(ev(
+            (6..=10).map(|i| msg(i, i * 10)).collect(),
+            Part::Open,
+            b(6),
+        ));
+        m.event(ev(
+            (1..=6).map(|i| msg(i, i * 10)).collect(),
+            Part::Older,
+            None,
+        ));
+        let ids: Vec<u64> = m.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, (1..=10).collect::<Vec<_>>());
+        assert!(m.older.is_none());
+        // two new: the newest page again (8..=12) - the older ones kept
+        m.event(ev(
+            (8..=12).map(|i| msg(i, i * 10)).collect(),
+            Part::Refresh,
+            b(8),
+        ));
+        let ids: Vec<u64> = m.messages.iter().map(|m| m.id).collect();
+        assert_eq!(ids, (1..=12).collect::<Vec<_>>());
+        assert!(m.older.is_none(), "the oldest were read already");
+        // another conversation's page is not shown here
+        m.event(MsgEvent::Messages {
+            thread: 8,
+            page: vec![msg(99, 990)],
+            part: Part::Open,
+            older: None,
+        });
+        assert_eq!(m.messages.len(), 12);
+    }
+
+    /// MR-M3: a request the worker answers while not connected is said in
+    /// the tab, and Loading stops.
+    #[test]
+    fn a_request_while_not_connected_is_said() {
+        let mut m = MessagesPane {
+            loading_threads: true,
+            ..MessagesPane::default()
+        };
+        m.event(MsgEvent::Done(
+            "Threads".into(),
+            Err(crate::messages::NOT_YET.into()),
+        ));
+        assert!(!m.loading_threads);
+        assert!(m.errors[0].1.contains("not connected"));
     }
 
     /// Review 1, L15: a command the worker can't take now is said, not

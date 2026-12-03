@@ -920,6 +920,8 @@ impl ScreenPane {
             egui::CollapsingHeader::new(format!("Notifications ({})", self.notes.len()))
                 .default_open(true)
                 .show(ui, |ui| {
+                    // (what the dots are, and the switch: MR-M4)
+                    super::messages::privacy_banner(ui, &mut self.privacy);
                     egui::ScrollArea::vertical()
                         .id_salt("notes")
                         .max_height(160.0)

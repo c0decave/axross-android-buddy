@@ -367,11 +367,11 @@ impl App {
         }
         self.dropped_files(ctx);
         update::poll(self);
-        if let Some(r) = ctx.input(|i| i.viewport().inner_rect) {
-            let size = [r.width().round(), r.height().round()];
-            if size[0] >= 400.0 && size[1] >= 300.0 {
-                self.settings.window = Some(size);
-            }
+        if let Some(size) = ctx
+            .input(|i| i.viewport().inner_rect)
+            .and_then(|r| window_to_save(r, ctx.zoom_factor()))
+        {
+            self.settings.window = Some(size);
         }
         self.keep_settings();
         // closing while a fastboot change is written: asked first
@@ -449,6 +449,11 @@ impl App {
             Event::OverlayPending { identity, pending } => {
                 if !self.overlay_pending.iter().any(|(_, p)| p == &pending) {
                     self.overlay_pending.push((identity, pending));
+                }
+            }
+            Event::Drives { key, drives } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.files.drives = drives;
                 }
             }
             Event::LocalList {
@@ -825,10 +830,21 @@ impl App {
             // picked in the pane)
             Tab::Screen if s.screen.link.is_some() => s.screen.pending_share = dropped,
             Tab::Apps => {
+                let all = dropped.len();
                 let apks: Vec<PathBuf> = dropped
                     .into_iter()
                     .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")))
                     .collect();
+                if apks.len() < all {
+                    // (said, never dropped without a word: 012-ui L9)
+                    s.notice = Some((
+                        format!(
+                            "{} of the dropped files are not APKs: they were left (drop other files on the Files tab)",
+                            all - apks.len()
+                        ),
+                        true,
+                    ));
+                }
                 // several at once: one app's base and splits, one session
                 match apks.len() {
                     0 => {}
@@ -839,10 +855,17 @@ impl App {
                 }
             }
             Tab::Files => {
-                let pos = ctx.input(|i| i.pointer.hover_pos());
-                s.files.os_drop(&self.jobs, &key, &dev, dropped, pos);
+                s.files.os_drop(&self.jobs, &key, &dev, dropped, None);
             }
-            _ => s.files.push_paths(&self.jobs, &key, &dev, dropped),
+            // (a tab that takes no files: said, nothing is copied out of
+            // sight - 012-ui L9)
+            _ => {
+                s.notice = Some((
+                    "Files dropped here are not taken: drop them on the Files tab (or APKs on Apps)"
+                        .into(),
+                    true,
+                ));
+            }
         }
     }
 
@@ -1054,8 +1077,10 @@ impl App {
             st.privacy = s.messages.privacy;
             st.preview = s.files.preview_on;
             st.conflict = match s.files.conflict {
-                buddy_device::files::Conflict::Skip => "skip",
-                buddy_device::files::Conflict::Overwrite => "overwrite",
+                // (kept for this session only: 012-ui L3)
+                buddy_device::files::Conflict::Skip | buddy_device::files::Conflict::Overwrite => {
+                    "skip"
+                }
                 buddy_device::files::Conflict::Newer => "newer",
                 buddy_device::files::Conflict::Rename => "rename",
             }
@@ -1074,6 +1099,9 @@ impl App {
         if self.settings != self.saved {
             if self.save_due.is_none() {
                 self.save_due = Some(Instant::now() + Duration::from_secs(1));
+                // (a frame at the due time, even when nothing else moves:
+                // 012-ui L7)
+                self.jobs.repaint_after(Duration::from_secs(1));
             }
             if self.save_due.is_some_and(|t| Instant::now() >= t) {
                 self.save_due = None;
@@ -1084,6 +1112,16 @@ impl App {
                     let _ = crate::settings::save_to(&file, &s);
                 });
             }
+        }
+    }
+
+    /// The settings written now when they changed since the last save (the
+    /// window closes: a short write, no frame waits for it).
+    pub fn flush_settings(&mut self) {
+        if self.settings != self.saved {
+            self.saved = self.settings.clone();
+            // gui-ok: called once from on_exit, after the last frame
+            let _ = crate::settings::save_to(&self.settings_file, &self.settings);
         }
     }
 
@@ -1494,7 +1532,21 @@ impl App {
             return;
         }
         let (pane, change) = match ask.action {
-            AskAction::Delete(paths) => (Pane::Files, ops::Change::Delete { paths, identity }),
+            AskAction::Delete(paths) => {
+                // (a row of the Files tab's job list, with its Cancel:
+                // 012-ui L9)
+                let jobs = self.jobs.clone();
+                s.files.start_delete(
+                    &jobs,
+                    &ask.key,
+                    ops::DeleteWhat::Phone {
+                        dev: dev.clone(),
+                        paths,
+                        identity,
+                    },
+                );
+                return;
+            }
             AskAction::Uninstall(package, user) => (
                 Pane::Apps,
                 ops::Change::Uninstall {
@@ -1593,12 +1645,31 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
         .clone()
         .filter(|p| p.starts_with('/'))
         .map(String::into_bytes);
+    // ("overwrite" is never a start's default: chosen once for one copy,
+    // it replaced files days later without a question - 012-ui L3)
     s.files.conflict = match st.conflict.as_str() {
-        "overwrite" => buddy_device::files::Conflict::Overwrite,
         "newer" => buddy_device::files::Conflict::Newer,
         "rename" => buddy_device::files::Conflict::Rename,
         _ => buddy_device::files::Conflict::Skip,
     };
+}
+
+/// The window's size to keep, in logical pixels - what the next start's
+/// window is made with, before the UI scale is applied. egui's inner rect
+/// is in points with the zoom (the UI scale) in them: kept as it was, the
+/// window shrank by the scale at every start (012-ui M3). None for a size
+/// too small to be a real one.
+pub fn window_to_save(inner: egui::Rect, zoom: f32) -> Option<[f32; 2]> {
+    let z = if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    };
+    let size = [
+        (inner.width() * z).round(),
+        (inner.height() * z).round(),
+    ];
+    (size[0] >= 400.0 && size[1] >= 300.0).then_some(size)
 }
 
 /// A spinner, but only once something has taken longer than
@@ -1653,6 +1724,9 @@ impl eframe::App for Window {
         if let Some(exe) = self.app.update.restart.take() {
             crate::update::request_restart(exe);
         }
+        // a setting changed in the last second is written now: the window
+        // is gone, nothing is drawn any more (012-ui L7)
+        self.app.flush_settings();
         self.app.shutdown();
     }
 }

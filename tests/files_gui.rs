@@ -282,14 +282,14 @@ fn the_right_click_menu_and_install_on_android() {
         "Rename F2",
         "Delete… Del",
         "New folder F7",
-        "Properties",
-        "Copy path",
-        "Install on Android",
+        "Properties Alt+Enter",
+        "Copy path Ctrl+Shift+C",
+        "Install on Android Ctrl+I",
     ] {
         assert!(has(&h, entry), "the menu has no \"{entry}\"");
     }
     // (one phone: no choice of phone)
-    h.get_by_label("Install on Android").click();
+    h.get_by_label("Install on Android Ctrl+I").click();
     until(&mut h, "installed from the phone's path", |_| {
         !installed(&f, id).is_empty()
     });
@@ -322,8 +322,8 @@ fn the_right_click_menu_and_install_on_android() {
     steps(&mut h, 3);
     assert!(has(&h, "Open Enter"));
     assert!(has(&h, "Paste into folder Ctrl+V"));
-    assert!(!has(&h, "Install on Android"));
-    h.get_by_label("Install the APKs in it on Android").click();
+    assert!(!has(&h, "Install on Android Ctrl+I"));
+    h.get_by_label("Install the APKs in it on Android Ctrl+I").click();
     until(&mut h, "the folder's APKs installed in one session", |_| {
         installed(&f, id).len() == 2
     });
@@ -346,7 +346,7 @@ fn the_right_click_menu_and_install_on_android() {
     }
     menu_on(&mut h, "app.apk", true);
     steps(&mut h, 3);
-    h.get_by_label("Install on Android").click();
+    h.get_by_label("Install on Android Ctrl+I").click();
     until(&mut h, "the downgrade asked", |h| app(h).ask.is_some());
     assert!(matches!(
         app(&h).ask.as_ref().unwrap().action,
@@ -584,7 +584,10 @@ fn drag_and_drop_between_the_panes_and_onto_folders() {
 }
 
 #[test]
-fn files_from_the_desktop_land_where_let_go() {
+fn files_from_the_desktop_go_where_the_user_says() {
+    // (as winit delivers a drag from the desktop: no pointer position -
+    // the pointer left the window, hovered_files, then dropped_files; the
+    // pane asks where they go: 012-ui M2)
     let f = FakeServer::start();
     let id = f.add_phone("OS1", phone("Pixel_9"));
     let dir = home("os");
@@ -592,26 +595,59 @@ fn files_from_the_desktop_land_where_let_go() {
     std::fs::write(outside.join("from desktop.txt"), b"desk").unwrap();
     let mut h = harness(f.addr, dir.clone());
     ready(&mut h);
-    let drop = |h: &mut Harness<'_, State>, at: Pos2| {
-        h.event(egui::Event::PointerMoved(at));
+    let drop = |h: &mut Harness<'_, State>| {
+        h.event(egui::Event::PointerGone);
         h.step();
+        h.input_mut().hovered_files = vec![egui::HoveredFile {
+            path: Some(outside.join("from desktop.txt")),
+            mime: String::new(),
+        }];
+        steps(h, 2);
+        assert!(
+            has(h, "Let go: you are asked where the files go (the phone or this computer)"),
+            "no hint while held over the window"
+        );
+        h.input_mut().hovered_files.clear();
         h.input_mut().dropped_files = vec![Arc::new(Dropped(outside.join("from desktop.txt")))];
         h.step();
         h.input_mut().dropped_files.clear();
         steps(h, 2);
     };
-    // onto the phone's folder row: into it
-    let at = row(&h, "inbox", true);
-    drop(&mut h, at);
-    until(&mut h, "into the phone's folder", |_| {
-        phone_has(&f, id, b"/sdcard/Download/inbox/from desktop.txt").is_some()
-    });
-    // onto this computer's pane: copied into its folder
-    let at = free_space(&h, false);
-    drop(&mut h, at);
+    // asked: this computer
+    drop(&mut h);
+    assert!(session(&h).files.drop_choice.is_some(), "not asked");
+    assert!(
+        phone_has(&f, id, b"/sdcard/Download/from desktop.txt").is_none(),
+        "copied before the answer"
+    );
+    let pc = h
+        .query_all_by_label_contains("this computer:")
+        .next()
+        .expect("the PC button")
+        .rect()
+        .center();
+    click_at(&mut h, pc, egui::PointerButton::Primary);
     until(&mut h, "into this computer's folder", |_| {
         dir.join("from desktop.txt").exists()
     });
+    assert!(phone_has(&f, id, b"/sdcard/Download/from desktop.txt").is_none());
+    // asked again: the phone's folder
+    drop(&mut h);
+    let ph = h
+        .query_all_by_label_contains("the phone:")
+        .next()
+        .expect("the phone button")
+        .rect()
+        .center();
+    click_at(&mut h, ph, egui::PointerButton::Primary);
+    until(&mut h, "into the phone's folder", |_| {
+        phone_has(&f, id, b"/sdcard/Download/from desktop.txt").is_some()
+    });
+    // and Cancel copies nothing
+    drop(&mut h);
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 3);
+    assert!(session(&h).files.drop_choice.is_none());
     assert!(
         outside.join("from desktop.txt").exists(),
         "the desktop's file moved"
@@ -629,7 +665,7 @@ fn properties_count_a_folder_on_a_worker() {
     ready(&mut h);
     menu_on(&mut h, "inbox", true);
     steps(&mut h, 3);
-    h.get_by_label("Properties").click();
+    h.get_by_label("Properties Alt+Enter").click();
     until(&mut h, "the folder's size", |h| {
         session(h)
             .files

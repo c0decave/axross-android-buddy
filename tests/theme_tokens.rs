@@ -410,3 +410,29 @@ fn the_focus_lock_writes_nothing_else() {
             .any(|(_, t)| !ALLOWED.contains(&t.as_str()))
     );
 }
+
+/// The accent is a fill and a frame, never a text colour: it is below
+/// 4.5:1 on the window's background in several themes (012-ui M4). Text
+/// that stands out is `text_strong` (checked in `TEXT_PAIRS`); text on the
+/// accent is `accent_text`.
+#[test]
+fn the_accent_is_never_a_text_colour() {
+    let mut files = Vec::new();
+    sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+    let mut hits = Vec::new();
+    for f in &files {
+        let text = std::fs::read_to_string(f).unwrap();
+        for (n, line) in text.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+            if compact.contains(".color(pal.accent)")
+                || compact.contains(".color(p.accent)")
+                || compact.contains("colored_label(pal.accent")
+                || compact.contains("text_color=pal.accent")
+            {
+                hits.push(format!("{}:{}: {}", f.display(), n + 1, line.trim()));
+            }
+        }
+    }
+    assert!(hits.is_empty(), "the accent as a text colour:\n{}", hits.join("\n"));
+}

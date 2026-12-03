@@ -66,7 +66,8 @@ pub fn open_device(jobs: &Jobs, adb: Adb, key: DeviceKey) {
 /// Lists a folder of this computer (on a worker: a network mount can hang).
 pub fn list_local(jobs: &Jobs, key: DeviceKey, path: PathBuf, to: ListTo) {
     jobs.spawn("local-list", move |jobs| {
-        let result = read_local(&path);
+        // (the sort orders made here, never on the GUI thread: 012-ui M1)
+        let result = read_local(&path).map(crate::ui::filelist::Prepared::new);
         jobs.send(
             Event::LocalList {
                 key,
@@ -76,6 +77,23 @@ pub fn list_local(jobs: &Jobs, key: DeviceKey, path: PathBuf, to: ListTo) {
             },
             None,
         );
+    });
+}
+
+/// This computer's drives, on a worker (Windows: `C:\`, `D:\`, ... that
+/// answer; elsewhere none: `/` is the one root).
+pub fn drives(jobs: &Jobs, key: DeviceKey) {
+    jobs.spawn("drives", move |jobs| {
+        let mut drives = Vec::new();
+        if cfg!(windows) {
+            for c in b'A'..=b'Z' {
+                let p = PathBuf::from(format!("{}:\\", c as char));
+                if fs::metadata(&p).is_ok() {
+                    drives.push(p);
+                }
+            }
+        }
+        jobs.send(Event::Drives { key, drives }, None);
     });
 }
 
@@ -123,9 +141,10 @@ pub fn list_remote(jobs: &Jobs, key: DeviceKey, dev: Device, path: Vec<u8>, to: 
     jobs.spawn("remote-list", move |jobs| {
         let result = files::list(&dev, &path, &Ctl::timeout(Duration::from_secs(30)))
             .map(|mut v| {
-                // (the order the panes show first: no sort on the GUI thread)
+                // (the order the panes show first, and every sort's: no
+                // sort on the GUI thread - 012-ui M1)
                 v.sort_by(|a, b| name_order(a.is_dir(), &a.name, b.is_dir(), &b.name));
-                v
+                crate::ui::filelist::Prepared::new(v)
             })
             .map_err(s);
         jobs.send(
@@ -1097,6 +1116,41 @@ pub fn delete_local(jobs: &Jobs, key: DeviceKey, paths: Vec<PathBuf>) {
             .map(|n| format!("{n} deleted"))
             .map_err(s);
         done(jobs, key, Pane::Files, "Delete".into(), r);
+    });
+}
+
+/// What a delete job removes: files and folders of this computer, or of
+/// the phone (that phone checked to be the one asked about first).
+pub enum DeleteWhat {
+    Pc(Vec<PathBuf>),
+    Phone {
+        dev: Device,
+        paths: Vec<Vec<u8>>,
+        identity: Identity,
+    },
+}
+
+/// A delete (asked already) as a job of the Files tab's list: its row, a
+/// Cancel, its result - a big tree no longer runs to its end unseen
+/// (012-ui L9).
+pub fn delete_job(jobs: &Jobs, key: DeviceKey, id: u64, what: DeleteWhat, cancel: Cancel) {
+    jobs.spawn("delete", move |jobs| {
+        let result = match what {
+            DeleteWhat::Pc(paths) => crate::fileops::delete_local(&paths, &cancel),
+            DeleteWhat::Phone {
+                dev,
+                paths,
+                identity,
+            } => identity::verify(&dev, &identity)
+                .and_then(|_| files::delete(&dev, &paths, &cancel))
+                .map(|_| paths.len() as u64),
+        }
+        .map(|n| files::Report {
+            deleted: n,
+            ..Default::default()
+        })
+        .map_err(s);
+        jobs.send(Event::TransferDone { key, id, result }, None);
     });
 }
 

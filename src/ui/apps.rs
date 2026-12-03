@@ -65,6 +65,11 @@ pub struct ApkPicker {
     listed_phone: bool,
 }
 
+/// A path of this computer as bytes (a listing's `dir`).
+fn path_bytes(p: &Path) -> Vec<u8> {
+    p.as_os_str().to_string_lossy().into_owned().into_bytes()
+}
+
 impl ApkPicker {
     fn new(pc: PathBuf, phone: Vec<u8>) -> ApkPicker {
         ApkPicker {
@@ -81,6 +86,9 @@ impl ApkPicker {
     }
 
     fn go_pc(&mut self, jobs: &Jobs, key: &DeviceKey, p: PathBuf) {
+        if p != self.pc_path {
+            self.pc.going();
+        }
         self.pc_edit = p.display().to_string();
         self.pc_path = p.clone();
         self.pc.loading_since = Some(Instant::now());
@@ -89,6 +97,9 @@ impl ApkPicker {
     }
 
     fn go_phone(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, p: Vec<u8>) {
+        if p != self.phone_path {
+            self.phone.going();
+        }
         self.phone_edit = String::from_utf8_lossy(&p).into_owned();
         self.phone_path = p.clone();
         self.phone.loading_since = Some(Instant::now());
@@ -141,7 +152,7 @@ impl ApkPicker {
                     .iter()
                     .filter_map(|&i| self.phone.items.get(i))
                     .filter(|e| !e.is_dir() && filelist::is_apk(&e.name))
-                    .map(|e| buddy_device::files::join(&self.phone_path, &e.name))
+                    .map(|e| buddy_device::files::join(&self.phone.dir, &e.name))
                     .collect();
                 (!v.is_empty() && v.len() == sel.len()).then_some(ApkSource::Phone {
                     paths: v,
@@ -249,17 +260,22 @@ impl AppsPane {
     }
 
     /// The browser's listing of this computer.
-    pub fn picker_local_listed(&mut self, path: PathBuf, result: Result<Vec<LocalEntry>, String>) {
+    pub fn picker_local_listed(
+        &mut self,
+        path: PathBuf,
+        result: Result<filelist::Prepared<LocalEntry>, String>,
+    ) {
         if let Some(p) = &mut self.picker
             && p.pc_path == path
         {
             p.pc.loading_since = None;
             match result {
                 Ok(v) => {
-                    p.pc.set_items(v);
+                    p.pc.set_prepared(v);
+                    p.pc.dir = path_bytes(&path);
                     p.pc.error = None;
                 }
-                Err(e) => p.pc.error = Some(e),
+                Err(e) => p.pc.failed(path_bytes(&path), e),
             }
         }
     }
@@ -268,7 +284,7 @@ impl AppsPane {
     pub fn picker_remote_listed(
         &mut self,
         path: Vec<u8>,
-        result: Result<Vec<RemoteEntry>, String>,
+        result: Result<filelist::Prepared<RemoteEntry>, String>,
     ) {
         if let Some(p) = &mut self.picker
             && p.phone_path == path
@@ -276,10 +292,11 @@ impl AppsPane {
             p.phone.loading_since = None;
             match result {
                 Ok(v) => {
-                    p.phone.set_items(v);
+                    p.phone.set_prepared(v);
+                    p.phone.dir = path;
                     p.phone.error = None;
                 }
-                Err(e) => p.phone.error = Some(e),
+                Err(e) => p.phone.failed(path, e),
             }
         }
     }
@@ -327,7 +344,7 @@ impl AppsPane {
                     ui.selectable_value(&mut p.from, PickFrom::Phone, "Phone");
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("⬆").on_hover_text("Up").clicked() {
+                    if super::files::icon_button(ui, true, "⬆", "Up", "Up (Backspace)").clicked() {
                         match p.from {
                             PickFrom::Pc => {
                                 if let Some(up) = p.pc_path.parent().map(Path::to_path_buf) {
@@ -389,6 +406,51 @@ impl AppsPane {
                             .open
                     }
                 };
+                // the keyboard, as in the Files tab (012-ui L1): arrows,
+                // Enter (a folder opened, an APK installed), Backspace up,
+                // Escape closes
+                let mut open_row = open_row;
+                if !ui.ctx().text_edit_focused() {
+                    let k = |key: egui::Key, m: egui::Modifiers| {
+                        ui.input_mut(|i| i.consume_key(m, key))
+                    };
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    let m = if shift {
+                        egui::Modifiers::SHIFT
+                    } else {
+                        egui::Modifiers::NONE
+                    };
+                    for (key_, delta) in [(egui::Key::ArrowDown, 1), (egui::Key::ArrowUp, -1)] {
+                        if k(key_, m) {
+                            match p.from {
+                                PickFrom::Pc => p.pc.step(delta, shift),
+                                PickFrom::Phone => p.phone.step(delta, shift),
+                            }
+                        }
+                    }
+                    if k(egui::Key::Enter, egui::Modifiers::NONE) {
+                        open_row = match p.from {
+                            PickFrom::Pc => p.pc.cursor,
+                            PickFrom::Phone => p.phone.cursor,
+                        };
+                    }
+                    if k(egui::Key::Backspace, egui::Modifiers::NONE) {
+                        match p.from {
+                            PickFrom::Pc => {
+                                if let Some(up) = p.pc_path.parent().map(Path::to_path_buf) {
+                                    p.go_pc(jobs, key, up);
+                                }
+                            }
+                            PickFrom::Phone => {
+                                let up = buddy_device::files::parent(&p.phone_path);
+                                p.go_phone(jobs, key, dev, up);
+                            }
+                        }
+                    }
+                    if k(egui::Key::Escape, egui::Modifiers::NONE) {
+                        close = true;
+                    }
+                }
                 if let Some(i) = open_row {
                     match p.from {
                         PickFrom::Pc => {
@@ -403,7 +465,7 @@ impl AppsPane {
                         }
                         PickFrom::Phone => {
                             if let Some(e) = p.phone.items.get(i) {
-                                let path = buddy_device::files::join(&p.phone_path, &e.name);
+                                let path = buddy_device::files::join(&p.phone.dir, &e.name);
                                 if e.is_dir() {
                                     p.go_phone(jobs, key, dev, path);
                                 } else if filelist::is_apk(&e.name) {

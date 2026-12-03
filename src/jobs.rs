@@ -74,17 +74,22 @@ pub enum Event {
         identity: Identity,
         pending: buddy_cert::android::Pending,
     },
+    /// This computer's drives (Windows; none elsewhere).
+    Drives {
+        key: DeviceKey,
+        drives: Vec<PathBuf>,
+    },
     LocalList {
         key: DeviceKey,
         path: PathBuf,
         to: ListTo,
-        result: Result<Vec<LocalEntry>, String>,
+        result: Result<crate::ui::filelist::Prepared<LocalEntry>, String>,
     },
     RemoteList {
         key: DeviceKey,
         path: Vec<u8>,
         to: ListTo,
-        result: Result<Vec<RemoteEntry>, String>,
+        result: Result<crate::ui::filelist::Prepared<RemoteEntry>, String>,
     },
     /// A file's or folder's size, all told (Properties).
     FolderSize {
@@ -456,5 +461,10 @@ impl Jobs {
 
     pub fn repaint(&self) {
         self.ctx.request_repaint();
+    }
+
+    /// A frame after `d`, even when nothing else asks for one.
+    pub fn repaint_after(&self, d: std::time::Duration) {
+        self.ctx.request_repaint_after(d);
     }
 }

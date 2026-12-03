@@ -34,6 +34,9 @@ use crate::fileops::{Dest, FileJob, Srcs};
 use crate::jobs::{DeviceKey, Jobs, ListTo, Pane};
 use crate::ops::{self, ApkSource, LocalEntry};
 
+/// The ended job rows kept (the oldest go first).
+pub const MAX_ENDED_ROWS: usize = 50;
+
 /// Rows dragged from a pane: the side they came from and their paths.
 #[derive(Clone, Debug)]
 pub struct DragFiles {
@@ -151,8 +154,6 @@ pub struct FilesPane {
     /// from the desktop lands where it was let go).
     pc_area: egui::Rect,
     phone_area: egui::Rect,
-    pc_rows: Vec<(egui::Rect, usize)>,
-    phone_rows: Vec<(egui::Rect, usize)>,
     /// Last frame's note for the status line (a drop held over a pane).
     hint: Option<String>,
     /// A short note in the pane (a refused drop, a paste with nothing).
@@ -161,6 +162,12 @@ pub struct FilesPane {
     /// the same folder listed again keeps it).
     local_fresh: bool,
     remote_fresh: bool,
+    /// Files from the desktop, waiting for where they go (012-ui M2).
+    pub drop_choice: Option<Vec<PathBuf>>,
+    /// This computer's drives (Windows), for the breadcrumb (012-ui L4).
+    pub drives: Vec<PathBuf>,
+    /// Under Wayland winit takes no drop from the desktop: said in the pane.
+    wayland: bool,
 }
 
 /// The file the preview shows (or a rename's).
@@ -184,6 +191,37 @@ pub struct SyncDialog {
     pub plan: Option<SyncPlan>,
     pub error: Option<String>,
     cancel: Cancel,
+}
+
+/// A button whose face is a glyph, with a name for screen readers (the
+/// glyph alone was its accessible name: 012-ui L1).
+pub(crate) fn icon_button(ui: &mut Ui, enabled: bool, glyph: &str, name: &str, hint: &str) -> egui::Response {
+    let r = ui.add_enabled(enabled, egui::Button::new(glyph));
+    let name = name.to_owned();
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
+    r.on_hover_text(hint)
+}
+
+/// A path for a question: the middle elided, never the end - the name
+/// acted on is always shown (a long folder name could hide it, or make two
+/// targets look alike: 012-security I1).
+pub fn shown_path(p: &[u8], max: usize) -> String {
+    let full = show_bytes(p, 4096);
+    let n = full.chars().count();
+    if n <= max {
+        return full;
+    }
+    let base = show_bytes(files::base_name(p), max.saturating_sub(4).max(8));
+    let room = max.saturating_sub(base.chars().count() + 2);
+    let head: String = full.chars().take(room).collect();
+    format!("{head}…/{base}")
+}
+
+/// The small "×" that dismisses, named for screen readers.
+fn dismiss_button(ui: &mut Ui) -> egui::Response {
+    let r = ui.small_button("×");
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Dismiss"));
+    r.on_hover_text("Dismiss")
 }
 
 /// What is wrong with a name a user typed for a new folder or a rename
@@ -240,12 +278,16 @@ impl FilesPane {
             show_hidden: false,
             pc_area: egui::Rect::NOTHING,
             phone_area: egui::Rect::NOTHING,
-            pc_rows: Vec::new(),
-            phone_rows: Vec::new(),
             hint: None,
             note: None,
             local_fresh: true,
             remote_fresh: true,
+            drop_choice: None,
+            drives: Vec::new(),
+            // (winit 0.30 has no drag and drop on Wayland; eframe uses
+            // Wayland where WAYLAND_DISPLAY is set)
+            wayland: cfg!(all(unix, not(target_os = "macos")))
+                && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
         }
     }
 
@@ -265,10 +307,18 @@ impl FilesPane {
             self.started = true;
             self.list_local(jobs, key, self.local_path.clone());
             self.list_remote(jobs, key, dev, self.remote_path.clone());
+            if cfg!(windows) {
+                ops::drives(jobs, key.clone());
+            }
         }
     }
 
     fn list_local(&mut self, jobs: &Jobs, key: &DeviceKey, path: PathBuf) {
+        if path != self.local_path {
+            // (until the new folder's listing comes, nothing is selected:
+            // 012-robustness M1)
+            self.local.going();
+        }
         self.local_fresh |= path != self.local_path;
         self.local_edit = path.display().to_string();
         self.local_path = path.clone();
@@ -277,6 +327,11 @@ impl FilesPane {
     }
 
     fn list_remote(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
+        if path != self.remote_path {
+            // (until the new folder's listing comes, nothing is selected -
+            // no action names an old row under the new path: 012-robustness M1)
+            self.remote.going();
+        }
         self.remote_fresh |= path != self.remote_path;
         self.remote_edit = String::from_utf8_lossy(&path).into_owned();
         self.remote_path = path.clone();
@@ -367,27 +422,38 @@ impl FilesPane {
         }
     }
 
-    pub fn local_listed(&mut self, path: PathBuf, result: Result<Vec<LocalEntry>, String>) {
+    pub fn local_listed(
+        &mut self,
+        path: PathBuf,
+        result: Result<filelist::Prepared<LocalEntry>, String>,
+    ) {
         if path != self.local_path {
             return; // an older request
         }
         self.local.loading_since = None;
+        let dir = path.as_os_str().to_string_lossy().into_owned().into_bytes();
         match result {
             Ok(items) => {
                 // (the same folder again: what was selected stays so)
                 if self.local.items.is_empty() || self.local_fresh {
-                    self.local.set_items(items);
+                    self.local.set_prepared(items);
                 } else {
-                    self.local.refresh_items(items);
+                    self.local.refresh_prepared(items);
                 }
+                self.local.dir = dir;
                 self.local_fresh = false;
                 self.local.error = None;
             }
-            Err(e) => self.local.error = Some(e),
+            // (no rows of another folder stay under this path)
+            Err(e) => self.local.failed(dir, e),
         }
     }
 
-    pub fn remote_listed(&mut self, path: Vec<u8>, result: Result<Vec<RemoteEntry>, String>) {
+    pub fn remote_listed(
+        &mut self,
+        path: Vec<u8>,
+        result: Result<filelist::Prepared<RemoteEntry>, String>,
+    ) {
         if path != self.remote_path {
             return;
         }
@@ -396,14 +462,17 @@ impl FilesPane {
             Ok(items) => {
                 // (the same folder again: what was selected stays so)
                 if self.remote.items.is_empty() || self.remote_fresh {
-                    self.remote.set_items(items);
+                    self.remote.set_prepared(items);
                 } else {
-                    self.remote.refresh_items(items);
+                    self.remote.refresh_prepared(items);
                 }
+                self.remote.dir = path;
                 self.remote_fresh = false;
                 self.remote.error = None;
             }
-            Err(e) => self.remote.error = Some(e),
+            // (no rows of another folder stay under this path:
+            // 012-robustness M1)
+            Err(e) => self.remote.failed(path, e),
         }
     }
 
@@ -444,6 +513,20 @@ impl FilesPane {
     }
 
     fn new_row(&mut self, label: String) -> (u64, Cancel) {
+        // (at most 50 ended rows kept: a day of drops is no longer laid out
+        // every frame - 012-robustness L7)
+        let ended = self.transfers.iter().filter(|t| t.result.is_some()).count();
+        if ended >= MAX_ENDED_ROWS {
+            let mut drop = ended + 1 - MAX_ENDED_ROWS;
+            self.transfers.retain(|t| {
+                if drop > 0 && t.result.is_some() {
+                    drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let id = self.next_id;
         self.next_id += 1;
         let cancel = Cancel::new();
@@ -456,6 +539,18 @@ impl FilesPane {
             open: false,
         });
         (id, cancel)
+    }
+
+    /// A delete (asked already) as a row of the job list, with its Cancel.
+    pub fn start_delete(&mut self, jobs: &Jobs, key: &DeviceKey, what: ops::DeleteWhat) {
+        let label = match &what {
+            ops::DeleteWhat::Pc(v) => format!("Delete {} item(s) on this computer", v.len()),
+            ops::DeleteWhat::Phone { paths, .. } => {
+                format!("Delete {} item(s) on the phone", paths.len())
+            }
+        };
+        let (id, cancel) = self.new_row(label);
+        ops::delete_job(jobs, key.clone(), id, what, cancel);
     }
 
     /// Starts a copy or move as a job of its own (a move across the cable
@@ -488,11 +583,15 @@ impl FilesPane {
         }
         if job.moving && job.crosses() {
             let names = match &job.srcs {
-                Srcs::Pc(v) => v.iter().take(5).map(|p| p.display().to_string()).collect(),
+                Srcs::Pc(v) => v
+                    .iter()
+                    .take(5)
+                    .map(|p| shown_path(p.as_os_str().to_string_lossy().as_bytes(), 100))
+                    .collect(),
                 Srcs::Phone(v) => v
                     .iter()
                     .take(5)
-                    .map(|p| show_bytes(p, 80))
+                    .map(|p| shown_path(p, 100))
                     .collect::<Vec<_>>(),
             };
             let mut list = names.join("\n");
@@ -530,47 +629,89 @@ impl FilesPane {
         self.start_job(jobs, key, Some(dev), job, None);
     }
 
-    /// Files from the desktop let go at `pos`: onto the PC pane (or one of
-    /// its folders) a copy on this computer; elsewhere to the phone (its
-    /// folder, or the folder row under the pointer).
+    /// Files from the desktop let go on the Files tab. winit gives no
+    /// position for a drag from the desktop (X11, Windows and macOS send
+    /// none; the pointer seen last is stale), so the pane asks where they
+    /// go: the phone's folder or this computer's (012-ui M2). `_pos` is
+    /// not used.
     pub fn os_drop(
         &mut self,
-        jobs: &Jobs,
-        key: &DeviceKey,
-        dev: &Device,
+        _jobs: &Jobs,
+        _key: &DeviceKey,
+        _dev: &Device,
         paths: Vec<PathBuf>,
-        pos: Option<egui::Pos2>,
+        _pos: Option<egui::Pos2>,
     ) {
-        let on_pc = pos.is_some_and(|p| self.pc_area.contains(p));
-        let row = |rows: &[(egui::Rect, usize)]| {
-            pos.and_then(|p| rows.iter().find(|(r, _)| r.contains(p)).map(|(_, i)| *i))
+        if !paths.is_empty() {
+            self.drop_choice = Some(paths);
+        }
+    }
+
+    /// The question after a drop from the desktop: copied to the phone's
+    /// folder, or this computer's, or not at all.
+    fn drop_choice_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let Some(paths) = &self.drop_choice else {
+            return;
         };
-        if on_pc {
-            let dest = row(&self.pc_rows)
-                .and_then(|i| self.local.items.get(i))
-                .filter(|e| e.is_dir)
-                .map(|e| e.path.clone())
-                .unwrap_or_else(|| self.local_path.clone());
+        let n = paths.len();
+        let mut go: Option<Option<Side>> = None;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Copy {n} file(s) from the desktop to:"));
+                let phone = format!("the phone: {}", shown_path(&self.remote_path, 60));
+                let pc = format!(
+                    "this computer: {}",
+                    shown_path(
+                        self.local_path.as_os_str().to_string_lossy().as_bytes(),
+                        60
+                    )
+                );
+                if ui.button(phone).clicked() {
+                    go = Some(Some(Side::Phone));
+                }
+                if ui.button(pc).clicked() {
+                    go = Some(Some(Side::Pc));
+                }
+                if ui.button("Cancel").clicked() {
+                    go = Some(None);
+                }
+            });
+        });
+        if let Some(to) = go
+            && let Some(paths) = self.drop_choice.take()
+        {
+            match to {
+                Some(Side::Phone) => self.push_paths(jobs, key, dev, paths),
+                Some(Side::Pc) => {
+                    let job = FileJob {
+                        srcs: Srcs::Pc(paths),
+                        dest: Dest::Pc(self.local_path.clone()),
+                        moving: false,
+                        conflict: self.conflict,
+                    };
+                    self.start_job(jobs, key, None, job, None);
+                }
+                None => {}
+            }
+        }
+    }
+
+    /// The desktop drop's question answered (as its buttons; the tests):
+    /// to the phone (true) or this computer (false).
+    pub fn drop_to(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, phone: bool) {
+        let Some(paths) = self.drop_choice.take() else {
+            return;
+        };
+        if phone {
+            self.push_paths(jobs, key, dev, paths);
+        } else {
             let job = FileJob {
                 srcs: Srcs::Pc(paths),
-                dest: Dest::Pc(dest),
+                dest: Dest::Pc(self.local_path.clone()),
                 moving: false,
                 conflict: self.conflict,
             };
             self.start_job(jobs, key, None, job, None);
-        } else {
-            let dest = row(&self.phone_rows)
-                .and_then(|i| self.remote.items.get(i))
-                .filter(|e| e.is_dir())
-                .map(|e| files::join(&self.remote_path, &e.name))
-                .unwrap_or_else(|| self.remote_path.clone());
-            let job = FileJob {
-                srcs: Srcs::Pc(paths),
-                dest: Dest::Phone(dest),
-                moving: false,
-                conflict: self.conflict,
-            };
-            self.start_job(jobs, key, Some(dev), job, None);
         }
     }
 
@@ -591,7 +732,7 @@ impl FilesPane {
                 Srcs::Phone(
                     sel.iter()
                         .filter_map(|&i| self.remote.items.get(i))
-                        .map(|e| files::join(&self.remote_path, &e.name))
+                        .map(|e| files::join(&self.remote.dir, &e.name))
                         .collect(),
                 )
             }
@@ -701,7 +842,7 @@ impl FilesPane {
                 {
                     self.rename = Some((
                         side,
-                        Target::Phone(files::join(&self.remote_path, &e.name), 0),
+                        Target::Phone(files::join(&self.remote.dir, &e.name), 0),
                         String::from_utf8_lossy(&e.name).into_owned(),
                     ));
                 }
@@ -731,7 +872,7 @@ impl FilesPane {
         phones: &Phones,
         out: &mut Vec<FilesOut>,
     ) {
-        self.keys(ui, jobs, key, dev, ask);
+        self.keys(ui, jobs, key, dev, ask, out);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Copy to phone →")
@@ -785,7 +926,8 @@ impl FilesPane {
             ui.separator();
             ui.label("If it exists:");
             ui.selectable_value(&mut self.conflict, Conflict::Skip, "skip");
-            ui.selectable_value(&mut self.conflict, Conflict::Overwrite, "overwrite");
+            ui.selectable_value(&mut self.conflict, Conflict::Overwrite, "overwrite")
+                .on_hover_text("For this session only: the next start is back at \"skip\"");
             ui.selectable_value(&mut self.conflict, Conflict::Rename, "rename")
                 .on_hover_text("Keep both: the copy gets a free name, as \"a (2).txt\"");
             ui.selectable_value(&mut self.conflict, Conflict::Newer, "if newer");
@@ -813,12 +955,20 @@ impl FilesPane {
         self.local.show_hidden = self.show_hidden;
         self.remote.show_hidden = self.show_hidden;
         self.sync_dialog(ui, jobs, key, dev);
+        self.drop_choice_ui(ui, jobs, key, dev);
+        if self.wayland {
+            ui.label(
+                RichText::new("Under Wayland, files can't be dropped here from the desktop (winit): use the PC pane and \"Copy to phone\", or start with WAYLAND_DISPLAY= for X11.")
+                    .weak()
+                    .small(),
+            );
+        }
         self.preview_tick(jobs, key, dev);
         self.small_dialogs(ui, jobs, key, dev);
         if let Some(n) = self.note.clone() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(n).color(crate::theme::palette(ui.ctx()).warn));
-                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                if dismiss_button(ui).clicked() {
                     self.note = None;
                 }
             });
@@ -887,7 +1037,7 @@ impl FilesPane {
             Side::Phone if self.remote.selected.len() == 1 => {
                 let e = self.remote.items.get(*self.remote.selected.first()?)?;
                 (e.stat.is_file())
-                    .then(|| Target::Phone(files::join(&self.remote_path, &e.name), e.stat.size))
+                    .then(|| Target::Phone(files::join(&self.remote.dir, &e.name), e.stat.size))
             }
             Side::Pc if self.local.selected.len() == 1 => {
                 let e = self.local.items.get(*self.local.selected.first()?)?;
@@ -1129,14 +1279,38 @@ impl FilesPane {
     }
 
     /// The keyboard, when no text field has it: on the focused side.
-    fn keys(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, ask: &mut AskOut) {
-        // (typing in a field, or a question open: its keys are its own)
-        if ui.memory(|m| m.focused().is_some() || m.top_modal_layer().is_some())
+    fn keys(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        ask: &mut AskOut,
+        out: &mut Vec<FilesOut>,
+    ) {
+        // (typing in a field, or a question open: its keys are its own - a
+        // row or a button with egui's focus is not typing: 012-ui L1)
+        if ui.ctx().text_edit_focused()
+            || ui.memory(|m| m.top_modal_layer().is_some())
             || self.new_folder.is_some()
             || self.rename.is_some()
             || self.ask_local_delete.is_some()
+            || self.drop_choice.is_some()
         {
             return;
+        }
+        // Tab: the other pane (as in the commanders), never egui's walk
+        // through the buttons, which left the file keys dead (012-ui L1)
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
+            || ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab))
+        {
+            self.focus = self.focus.other();
+            if let Some(r) = ui
+                .memory(|m| m.focused())
+                .and_then(|id| ui.ctx().read_response(id))
+            {
+                r.surrender_focus();
+            }
         }
         // (the clipboard's keys come as Copy/Cut/Paste from the window,
         // or as keys)
@@ -1248,6 +1422,43 @@ impl FilesPane {
                 self.open(jobs, key, dev, side, i);
             }
         }
+        // what the right click has, by keyboard too (012-ui L1): Alt+Enter
+        // Properties, Ctrl+Shift+C the path, Ctrl+I install on this phone
+        let row = match side {
+            Side::Pc => self.local.cursor.or(self.local.selected.first().copied()),
+            Side::Phone => self.remote.cursor.or(self.remote.selected.first().copied()),
+        };
+        if k(Key::Enter, Modifiers::ALT)
+            && let Some(i) = row
+        {
+            self.properties(jobs, key, dev, side, i);
+        }
+        if k(Key::C, Modifiers::COMMAND | Modifiers::SHIFT) {
+            let text = match self.srcs(side) {
+                Srcs::Pc(v) => v
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Srcs::Phone(v) => v
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
+            if !text.is_empty() {
+                ui.ctx().copy_text(text);
+            }
+        }
+        if k(Key::I, Modifiers::COMMAND)
+            && let Some(i) = row
+            && let Some(src) = self.apks(side, i)
+        {
+            out.push(FilesOut::Install {
+                target: key.clone(),
+                src,
+            });
+        }
     }
 
     /// A double click or Enter: a folder opened, a file previewed.
@@ -1272,7 +1483,7 @@ impl FilesPane {
                     return;
                 };
                 if e.is_dir() {
-                    let p = files::join(&self.remote_path, &e.name);
+                    let p = files::join(&self.remote.dir, &e.name);
                     self.go_remote(jobs, key, dev, p);
                 } else {
                     self.focus = Side::Phone;
@@ -1288,7 +1499,7 @@ impl FilesPane {
         let Srcs::Phone(paths) = self.srcs(Side::Phone) else {
             return;
         };
-        let mut names: Vec<String> = paths.iter().take(5).map(|p| show_bytes(p, 80)).collect();
+        let mut names: Vec<String> = paths.iter().take(5).map(|p| shown_path(p, 100)).collect();
         if paths.len() > 5 {
             names.push(format!("… and {} more", paths.len() - 5));
         }
@@ -1360,7 +1571,7 @@ impl FilesPane {
         match answer {
             Some(true) => {
                 let paths = self.ask_local_delete.take().unwrap_or_default();
-                ops::delete_local(jobs, key.clone(), paths);
+                self.start_delete(jobs, key, ops::DeleteWhat::Pc(paths));
             }
             Some(false) => self.ask_local_delete = None,
             None => {}
@@ -1370,7 +1581,7 @@ impl FilesPane {
     /// The delete on this computer answered yes (as its button; the tests).
     pub fn local_delete_yes(&mut self, jobs: &Jobs, key: &DeviceKey) {
         if let Some(paths) = self.ask_local_delete.take() {
-            ops::delete_local(jobs, key.clone(), paths);
+            self.start_delete(jobs, key, ops::DeleteWhat::Pc(paths));
         }
     }
 
@@ -1478,11 +1689,34 @@ impl FilesPane {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     match side {
                         Side::Pc => {
+                            // (Windows: the drive and its root are one
+                            // button, "C:\", and the other drives a menu
+                            // beside it - "C:" alone is that drive's current
+                            // folder, not its root: 012-ui L4)
+                            if !self.drives.is_empty() {
+                                ui.menu_button("Drives", |ui| {
+                                    for d in &self.drives {
+                                        if ui.button(d.display().to_string()).clicked() {
+                                            go = Some(Dest::Pc(d.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            }
                             let mut acc = PathBuf::new();
+                            let mut prefix: Option<String> = None;
                             for c in self.local_path.components() {
                                 acc.push(c);
                                 let label = match c {
-                                    std::path::Component::RootDir => "/".to_owned(),
+                                    std::path::Component::Prefix(p) => {
+                                        prefix =
+                                            Some(p.as_os_str().to_string_lossy().into_owned());
+                                        continue;
+                                    }
+                                    std::path::Component::RootDir => match prefix.take() {
+                                        Some(p) => format!("{p}{}", std::path::MAIN_SEPARATOR),
+                                        None => "/".to_owned(),
+                                    },
                                     c => c.as_os_str().to_string_lossy().into_owned(),
                                 };
                                 if ui.small_button(label).clicked() {
@@ -1538,8 +1772,12 @@ impl FilesPane {
                 Side::Pc => "This computer",
                 Side::Phone => "Phone",
             };
+            // (the pane with the keyboard: a marker and words, never the
+            // colour alone - 012-ui M4)
             if focused {
-                ui.label(RichText::new(title).strong().color(pal.accent));
+                ui.label(RichText::new("▶").strong().color(pal.text_strong));
+                ui.label(RichText::new(title).strong().color(pal.text_strong));
+                ui.label(RichText::new("(keyboard)").small().color(pal.text_weak));
             } else {
                 ui.strong(title);
             }
@@ -1562,24 +1800,16 @@ impl FilesPane {
                     !self.hist_remote.fwd.is_empty(),
                 ),
             };
-            if ui
-                .add_enabled(can_back, egui::Button::new("⏴"))
-                .on_hover_text("Back (Alt+Left)")
-                .clicked()
-            {
+            if icon_button(ui, can_back, "⏴", "Back", "Back (Alt+Left)").clicked() {
                 self.back(jobs, key, dev, side);
             }
-            if ui
-                .add_enabled(can_fwd, egui::Button::new("⏵"))
-                .on_hover_text("Forward (Alt+Right)")
-                .clicked()
-            {
+            if icon_button(ui, can_fwd, "⏵", "Forward", "Forward (Alt+Right)").clicked() {
                 self.forward(jobs, key, dev, side);
             }
-            if ui.button("⬆").on_hover_text("Up (Backspace)").clicked() {
+            if icon_button(ui, true, "⬆", "Up", "Up (Backspace)").clicked() {
                 self.up(jobs, key, dev, side);
             }
-            if ui.button("⟳").on_hover_text("Refresh (Ctrl+R)").clicked() {
+            if icon_button(ui, true, "⟳", "Refresh", "Refresh (Ctrl+R)").clicked() {
                 self.refresh(jobs, key, dev, side);
             }
             self.breadcrumb(ui, jobs, key, dev, side);
@@ -1689,29 +1919,27 @@ impl FilesPane {
         match side {
             Side::Pc => {
                 self.pc_area = t.rect;
-                self.pc_rows = t.rows.clone();
             }
             Side::Phone => {
                 self.phone_area = t.rect;
-                self.phone_rows = t.rows.clone();
             }
         }
-        if os_hover
-            && (side == Side::Phone)
-                == !ui
-                    .input(|i| i.pointer.hover_pos())
-                    .is_some_and(|p| self.pc_area.contains(p))
-        {
-            ui.painter().rect_stroke(
-                t.rect,
-                3.0,
-                egui::Stroke::new(2.0, pal.accent),
-                egui::StrokeKind::Inside,
+        // (winit says nothing of where the desktop's files are held - no
+        // position on X11, Windows or macOS: the drop asks where they go,
+        // never guesses from a stale pointer - 012-ui M2)
+        if os_hover && side == Side::Phone {
+            self.hint = Some(
+                "Let go: you are asked where the files go (the phone or this computer)".into(),
             );
-            self.hint = Some(match side {
-                Side::Pc => "Let go: copied into this folder".into(),
-                Side::Phone => "Let go: copied to the phone".into(),
-            });
+        }
+        if focused {
+            // (the pane with the keyboard: a frame as well as the marker)
+            ui.painter().rect_stroke(
+                t.rect.expand(1.0),
+                3.0,
+                egui::Stroke::new(2.0, pal.text_weak),
+                egui::StrokeKind::Outside,
+            );
         }
         if t.clicked {
             self.focus = side;
@@ -1777,7 +2005,7 @@ impl FilesPane {
             if let Some(h) = &self.hint
                 && focused_hint(side, h)
             {
-                ui.label(RichText::new(h).color(pal.accent));
+                ui.label(RichText::new(h).color(pal.text_strong));
             }
         });
     }
@@ -1801,7 +2029,7 @@ impl FilesPane {
                 _ => return,
             },
             (Side::Phone, Some(i)) => match self.remote.items.get(i) {
-                Some(e) if e.is_dir() => Dest::Phone(files::join(&self.remote_path, &e.name)),
+                Some(e) if e.is_dir() => Dest::Phone(files::join(&self.remote.dir, &e.name)),
                 _ => return,
             },
             (s, None) => self.here(s),
@@ -1855,25 +2083,62 @@ impl FilesPane {
         out: &mut Vec<FilesOut>,
     ) {
         self.focus = side;
+        // (the menu's entry by name, now: gone since - a listing came
+        // meanwhile - is nothing done, never another row: 012-robustness L6)
+        let at = |me: &Self, name: &[u8]| match side {
+            Side::Pc => me.local.index_of(name),
+            Side::Phone => me.remote.index_of(name),
+        };
+        let a = match a {
+            Act::Open(n) => match at(self, &n) {
+                Some(i) => Act2::Open(i),
+                None => return,
+            },
+            Act::Paste(Some(n)) => match at(self, &n) {
+                Some(i) => Act2::Paste(Some(i)),
+                None => return,
+            },
+            Act::Paste(None) => Act2::Paste(None),
+            Act::Properties(n) => match at(self, &n) {
+                Some(i) => Act2::Properties(i),
+                None => return,
+            },
+            Act::CopyPath(n) => match at(self, &n) {
+                Some(i) => Act2::CopyPath(i),
+                None => return,
+            },
+            Act::Install(t, n) => match at(self, &n) {
+                Some(i) => Act2::Install(t, i),
+                None => return,
+            },
+            Act::Copy => Act2::Copy,
+            Act::Cut => Act2::Cut,
+            Act::ToOther(m) => Act2::ToOther(m),
+            Act::Rename => Act2::Rename,
+            Act::Delete => Act2::Delete,
+            Act::NewFolder => Act2::NewFolder,
+            Act::Refresh => Act2::Refresh,
+            Act::SelectAll => Act2::SelectAll,
+        };
         match a {
-            Act::Open(i) => self.open(jobs, key, dev, side, i),
-            Act::Copy => self.clip_selection(ctx, side, false),
-            Act::Cut => self.clip_selection(ctx, side, true),
-            Act::Paste(into) => {
+            Act2::Open(i) => self.open(jobs, key, dev, side, i),
+            Act2::Copy => self.clip_selection(ctx, side, false),
+            Act2::Cut => self.clip_selection(ctx, side, true),
+            Act2::Paste(into) => {
                 let into = into.and_then(|i| self.folder_dest(side, i));
                 self.paste(jobs, key, dev, side, into, ask);
             }
-            Act::ToOther(moving) => self.send_other(jobs, key, dev, moving, ask),
-            Act::Rename => self.start_rename(side),
-            Act::Delete => self.delete(side, ask),
-            Act::NewFolder => self.new_folder = Some((side, String::new())),
-            Act::Refresh => self.refresh(jobs, key, dev, side),
-            Act::SelectAll => match side {
+            Act2::ToOther(moving) => self.send_other(jobs, key, dev, moving, ask),
+            Act2::Rename => self.start_rename(side),
+            Act2::Delete => self.delete(side, ask),
+            Act2::NewFolder => self.new_folder = Some((side, String::new())),
+            Act2::Refresh => self.refresh(jobs, key, dev, side),
+            Act2::SelectAll => match side {
                 Side::Pc => self.local.select_all(),
                 Side::Phone => self.remote.select_all(),
             },
-            Act::Properties(i) => self.properties(jobs, key, dev, side, i),
-            Act::CopyPath(i) => {
+            Act2::Properties(i) => self.properties(jobs, key, dev, side, i),
+            Act2::CopyPath(i) => {
                 let p = match side {
                     Side::Pc => self
                         .local
@@ -1881,7 +2146,7 @@ impl FilesPane {
                         .get(i)
                         .map(|e| e.path.display().to_string()),
                     Side::Phone => self.remote.items.get(i).map(|e| {
-                        String::from_utf8_lossy(&files::join(&self.remote_path, &e.name))
+                        String::from_utf8_lossy(&files::join(&self.remote.dir, &e.name))
                             .into_owned()
                     }),
                 };
@@ -1889,7 +2154,7 @@ impl FilesPane {
                     ctx.copy_text(p);
                 }
             }
-            Act::Install(target, i) => {
+            Act2::Install(target, i) => {
                 let src = self.apks(side, i);
                 if let Some(src) = src {
                     let target = target.unwrap_or_else(|| key.clone());
@@ -1920,7 +2185,7 @@ impl FilesPane {
                 .items
                 .get(i)
                 .filter(|e| e.is_dir())
-                .map(|e| Dest::Phone(files::join(&self.remote_path, &e.name))),
+                .map(|e| Dest::Phone(files::join(&self.remote.dir, &e.name))),
         }
     }
 
@@ -1937,7 +2202,7 @@ impl FilesPane {
             Side::Phone => {
                 if let Some(e) = self.remote.items.get(i).filter(|e| e.is_dir()) {
                     return Some(ApkSource::Phone {
-                        paths: vec![files::join(&self.remote_path, &e.name)],
+                        paths: vec![files::join(&self.remote.dir, &e.name)],
                         from: None,
                     });
                 }
@@ -1968,7 +2233,7 @@ impl FilesPane {
                         && !e.is_dir()
                         && filelist::is_apk(&e.name)
                     {
-                        let p = files::join(&self.remote_path, &e.name);
+                        let p = files::join(&self.remote.dir, &e.name);
                         if !pick.contains(&p) {
                             pick.push(p);
                         }
@@ -2017,7 +2282,7 @@ impl FilesPane {
                 let Some(e) = self.remote.items.get(i) else {
                     return;
                 };
-                let path = files::join(&self.remote_path, &e.name);
+                let path = files::join(&self.remote.dir, &e.name);
                 (
                     Props {
                         id,
@@ -2162,6 +2427,10 @@ impl FilesPane {
                                 let pal = crate::theme::palette(ui.ctx());
                                 let mut parts =
                                     vec![format!("{} file(s), {}", r.files, human_bytes(r.bytes))];
+                                // (a delete's row: what it removed)
+                                if r.files == 0 && r.deleted > 0 && r.hashed == 0 {
+                                    parts = vec![format!("{} deleted", r.deleted)];
+                                }
                                 if r.skipped > 0 {
                                     parts.push(format!("{} skipped (exist)", r.skipped));
                                 }
@@ -2171,8 +2440,14 @@ impl FilesPane {
                                 if r.hashed > 0 {
                                     parts.push(format!("{} verified by SHA-256", r.hashed));
                                 }
-                                if r.deleted > 0 {
+                                if r.deleted > 0 && r.files > 0 {
                                     parts.push(format!("{} source(s) removed", r.deleted));
+                                }
+                                if r.left > 0 {
+                                    parts.push(format!(
+                                        "{} link(s) or device file(s) left where they are",
+                                        r.left
+                                    ));
                                 }
                                 if r.failed() > 0 {
                                     ui.label(
@@ -2196,13 +2471,13 @@ impl FilesPane {
                                 } else {
                                     ui.label(format!("done: {}", parts.join(", ")));
                                 }
-                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                if dismiss_button(ui).clicked() {
                                     dismiss = Some(t.id);
                                 }
                             }
                             Some(Err(e)) => {
                                 error_label(ui, e);
-                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                if dismiss_button(ui).clicked() {
                                     dismiss = Some(t.id);
                                 }
                             }
@@ -2211,14 +2486,21 @@ impl FilesPane {
                     if t.open
                         && let Some(Ok(r)) = &t.result
                     {
-                        // the errors per file: what failed and why
+                        // the errors per file: what failed and why (only the
+                        // rows seen are laid out - up to 1000 of them)
                         egui::Frame::group(ui.style()).show(ui, |ui| {
-                            for e in &r.errors {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(&e.path).monospace().small());
-                                    error_label(ui, &e.why);
+                            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+                            egui::ScrollArea::vertical()
+                                .id_salt(("errors", t.id))
+                                .max_height(140.0)
+                                .show_rows(ui, row_h, r.errors.len(), |ui, range| {
+                                    for e in &r.errors[range] {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&e.path).monospace().small());
+                                            error_label(ui, &e.why);
+                                        });
+                                    }
                                 });
-                            }
                             if r.errors_more > 0 {
                                 ui.label(format!("… and {} more", r.errors_more));
                             }
@@ -2258,13 +2540,32 @@ fn focused_hint(_side: Side, _h: &str) -> bool {
     true
 }
 
-/// A right click's choices.
+/// A right click's choices (a row by its name: the menu may outlive a
+/// listing that moves the rows - 012-robustness L6).
 #[derive(Clone, Debug)]
 enum Act {
-    Open(usize),
+    Open(Vec<u8>),
     Copy,
     Cut,
     /// Into the folder of this row, or the pane's folder.
+    Paste(Option<Vec<u8>>),
+    ToOther(bool),
+    Rename,
+    Delete,
+    NewFolder,
+    Refresh,
+    SelectAll,
+    Properties(Vec<u8>),
+    CopyPath(Vec<u8>),
+    /// On this phone (None) or another; the row clicked.
+    Install(Option<DeviceKey>, Vec<u8>),
+}
+
+/// A choice with its row found again in the listing as it is now.
+enum Act2 {
+    Open(usize),
+    Copy,
+    Cut,
     Paste(Option<usize>),
     ToOther(bool),
     Rename,
@@ -2274,7 +2575,6 @@ enum Act {
     SelectAll,
     Properties(usize),
     CopyPath(usize),
-    /// On this phone (None) or another; the row clicked.
     Install(Option<DeviceKey>, usize),
 }
 
@@ -2302,12 +2602,12 @@ fn menu_ui(
     };
     match row {
         Some(f) => {
-            let i = f.item;
+            let i = f.name.clone();
             pick(
                 ui,
                 if f.dir { "Open" } else { "Preview" },
                 "Enter",
-                Act::Open(i),
+                Act::Open(i.clone()),
                 true,
             );
             ui.separator();
@@ -2317,7 +2617,7 @@ fn menu_ui(
                 ui,
                 if f.dir { "Paste into folder" } else { "Paste" },
                 "Ctrl+V",
-                Act::Paste(f.dir.then_some(i)),
+                Act::Paste(f.dir.then(|| i.clone())),
                 clip,
             );
             pick(
@@ -2345,8 +2645,8 @@ fn menu_ui(
             pick(ui, "Delete…", "Del", Act::Delete, true);
             pick(ui, "New folder", "F7", Act::NewFolder, true);
             ui.separator();
-            pick(ui, "Properties", "", Act::Properties(i), true);
-            pick(ui, "Copy path", "", Act::CopyPath(i), true);
+            pick(ui, "Properties", "Alt+Enter", Act::Properties(i.clone()), true);
+            pick(ui, "Copy path", "Ctrl+Shift+C", Act::CopyPath(i.clone()), true);
             if f.apk || f.dir {
                 ui.separator();
                 let label = if f.apk {
@@ -2358,13 +2658,13 @@ fn menu_ui(
                     ui.menu_button(label, |ui| {
                         for (k, name) in phones {
                             if ui.button(name).clicked() {
-                                acts.push(Act::Install(Some(k.clone()), i));
+                                acts.push(Act::Install(Some(k.clone()), i.clone()));
                                 ui.close();
                             }
                         }
                     });
                 } else {
-                    pick(ui, label, "", Act::Install(None, i), true);
+                    pick(ui, label, "Ctrl+I", Act::Install(None, i.clone()), true);
                 }
             }
         }

@@ -103,6 +103,11 @@ pub enum SortBy {
 
 pub struct Listing<T> {
     pub items: Vec<T>,
+    /// The folder `items` are from (the phone's path; on this computer the
+    /// path's bytes): every path a row's action takes is made from this,
+    /// never from the path bar - which changes at once when another folder
+    /// is asked for (012-robustness M1).
+    pub dir: Vec<u8>,
     pub loading_since: Option<Instant>,
     pub error: Option<String>,
     /// Selected entries (indices into `items`).
@@ -115,6 +120,11 @@ pub struct Listing<T> {
     pub desc: bool,
     pub filter: String,
     pub show_hidden: bool,
+    /// Made once per listing (see [`Prepared`]): the lower-cased names and
+    /// the rows in each sort's order.
+    lower: Vec<String>,
+    orders: [Vec<u32>; 4],
+    dirs: usize,
     view: Vec<usize>,
     view_key: Option<(u64, SortBy, bool, String, bool)>,
     generation: u64,
@@ -128,6 +138,7 @@ impl<T> Default for Listing<T> {
     fn default() -> Self {
         Listing {
             items: Vec::new(),
+            dir: Vec::new(),
             loading_since: None,
             error: None,
             selected: BTreeSet::new(),
@@ -137,6 +148,9 @@ impl<T> Default for Listing<T> {
             desc: false,
             filter: String::new(),
             show_hidden: false,
+            lower: Vec::new(),
+            orders: Default::default(),
+            dirs: 0,
             view: Vec::new(),
             view_key: None,
             generation: 0,
@@ -159,19 +173,106 @@ fn order<T: Entry>(a: &T, b: &T, sort: SortBy) -> std::cmp::Ordering {
     })
 }
 
+/// A listing with what its view needs made once - on the worker that
+/// listed it, never per click or keystroke on the GUI thread: the
+/// lower-cased names (the filter) and the rows in each sort's order
+/// (012-ui M1: a Type sort of 100,000 entries took 0.85 s a click).
+pub struct Prepared<T> {
+    pub items: Vec<T>,
+    lower: Vec<String>,
+    orders: [Vec<u32>; 4],
+    dirs: usize,
+}
+
+impl<T> std::fmt::Debug for Prepared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Prepared({} entries)", self.items.len())
+    }
+}
+
+impl<T: Entry> Prepared<T> {
+    // gui-worker: the sorts (ops::list_local / list_remote's workers)
+    pub fn new(items: Vec<T>) -> Prepared<T> {
+        let lower: Vec<String> = items
+            .iter()
+            .map(|e| String::from_utf8_lossy(e.name_bytes()).to_lowercase())
+            .collect();
+        let kinds: Vec<String> = items
+            .iter()
+            .map(|e| kind_of(e.name_bytes(), e.is_dir()))
+            .collect();
+        let dirs = items.iter().filter(|e| e.is_dir()).count();
+        let mut orders: [Vec<u32>; 4] = Default::default();
+        for (k, sort) in [SortBy::Name, SortBy::Size, SortBy::Date, SortBy::Type]
+            .into_iter()
+            .enumerate()
+        {
+            let mut v: Vec<u32> = (0..items.len() as u32).collect();
+            v.sort_by(|&a, &b| {
+                let (x, y) = (&items[a as usize], &items[b as usize]);
+                if sort == SortBy::Type {
+                    let name = || crate::ops::name_cmp(x.name_bytes(), y.name_bytes());
+                    y.is_dir()
+                        .cmp(&x.is_dir())
+                        .then_with(|| kinds[a as usize].cmp(&kinds[b as usize]))
+                        .then_with(name)
+                } else {
+                    order(x, y, sort)
+                }
+            });
+            orders[k] = v;
+        }
+        Prepared {
+            items,
+            lower,
+            orders,
+            dirs,
+        }
+    }
+}
+
 impl<T: Entry> Listing<T> {
     /// A new listing (the selection starts empty).
     pub fn set_items(&mut self, items: Vec<T>) {
-        self.items = items;
+        self.set_prepared(Prepared::new(items));
+    }
+
+    /// A new listing made ready on a worker (the selection starts empty).
+    pub fn set_prepared(&mut self, p: Prepared<T>) {
+        self.items = p.items;
+        self.lower = p.lower;
+        self.orders = p.orders;
+        self.dirs = p.dirs;
         self.generation += 1;
         self.selected.clear();
         self.anchor = None;
         self.cursor = None;
     }
 
+    /// Another folder is asked for: until its listing comes, nothing is
+    /// selected - no action names a row of the old folder under the new
+    /// path (012-robustness M1). The old rows stay shown (no blank flash).
+    pub fn going(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+    }
+
+    /// The listing failed: no rows of another folder stay under its path.
+    pub fn failed(&mut self, dir: Vec<u8>, e: String) {
+        self.set_items(Vec::new());
+        self.dir = dir;
+        self.error = Some(e);
+    }
+
     /// The same folder listed again: the selection, the anchor and the
     /// cursor kept by name (one pass over the new listing).
     pub fn refresh_items(&mut self, items: Vec<T>) {
+        self.refresh_prepared(Prepared::new(items));
+    }
+
+    /// As [`Listing::refresh_items`], made ready on a worker.
+    pub fn refresh_prepared(&mut self, p: Prepared<T>) {
         let name = |l: &Self, i: Option<usize>| {
             i.and_then(|i| l.items.get(i))
                 .map(|e| e.name_bytes().to_vec())
@@ -183,7 +284,7 @@ impl<T: Entry> Listing<T> {
             .map(|e| e.name_bytes().to_vec())
             .collect();
         let (anchor, cursor) = (name(self, self.anchor), name(self, self.cursor));
-        self.set_items(items);
+        self.set_prepared(p);
         if picked.is_empty() && anchor.is_none() && cursor.is_none() {
             return;
         }
@@ -201,7 +302,15 @@ impl<T: Entry> Listing<T> {
         }
     }
 
-    /// The rows shown, in order (indices into `items`).
+    /// The entry named `name` now (a right click's menu keeps the name, not
+    /// the row: a listing that came meanwhile moved the rows - 012-robustness
+    /// L6); None when it is gone.
+    pub fn index_of(&self, name: &[u8]) -> Option<usize> {
+        self.items.iter().position(|e| e.name_bytes() == name)
+    }
+
+    /// The rows shown, in order (indices into `items`): one pass over the
+    /// order made for this sort, never a sort here.
     pub fn view(&mut self) -> &[usize] {
         let key = (
             self.generation,
@@ -212,36 +321,38 @@ impl<T: Entry> Listing<T> {
         );
         if self.view_key.as_ref() != Some(&key) {
             let needle = self.filter.trim().to_lowercase();
-            let mut v: Vec<usize> = (0..self.items.len())
-                .filter(|&i| {
-                    let e = &self.items[i];
-                    let n = e.name_bytes();
-                    (self.show_hidden || !n.starts_with(b"."))
-                        && (needle.is_empty()
-                            || String::from_utf8_lossy(n).to_lowercase().contains(&needle))
-                })
-                .collect();
-            // (the worker's order is Name ascending: then one pass finds
-            // nothing to sort)
-            let items = &self.items;
-            let sorted = self.sort == SortBy::Name
-                && !self.desc
-                && v.windows(2)
-                    .all(|w| order(&items[w[0]], &items[w[1]], SortBy::Name).is_le());
-            if !sorted {
-                v.sort_by(|&a, &b| {
-                    let o = order(&items[a], &items[b], self.sort);
-                    // (descending: folders stay first)
-                    if self.desc && items[a].is_dir() == items[b].is_dir() {
-                        o.reverse()
-                    } else {
-                        o
-                    }
-                });
-            }
+            let k = match self.sort {
+                SortBy::Name => 0,
+                SortBy::Size => 1,
+                SortBy::Date => 2,
+                SortBy::Type => 3,
+            };
+            let base = &self.orders[k];
+            let keep = |i: usize| {
+                (self.show_hidden || !self.items[i].name_bytes().starts_with(b"."))
+                    && (needle.is_empty() || self.lower[i].contains(&needle))
+            };
+            let v: Vec<usize> = if self.desc {
+                // (descending: folders stay first, each group turned round)
+                let (folders, files) = base.split_at(self.dirs.min(base.len()));
+                folders
+                    .iter()
+                    .rev()
+                    .chain(files.iter().rev())
+                    .map(|&i| i as usize)
+                    .filter(|&i| keep(i))
+                    .collect()
+            } else {
+                base.iter()
+                    .map(|&i| i as usize)
+                    .filter(|&i| keep(i))
+                    .collect()
+            };
             // (what the filter hides is no longer selected)
-            let shown: BTreeSet<usize> = v.iter().copied().collect();
-            self.selected.retain(|i| shown.contains(i));
+            if !self.selected.is_empty() && v.len() != self.items.len() {
+                let shown: BTreeSet<usize> = v.iter().copied().collect();
+                self.selected.retain(|i| shown.contains(i));
+            }
             self.view = v;
             self.view_key = Some(key);
         }
@@ -391,10 +502,12 @@ pub struct TableOut<P> {
     pub rect: Rect,
 }
 
-/// A row a right click's menu is for: its entry, a folder, an APK.
-#[derive(Clone, Copy, Debug)]
+/// A row a right click's menu is for: its entry (by name: the menu can
+/// outlive a listing that moves the rows - 012-robustness L6), a folder,
+/// an APK.
+#[derive(Clone, Debug)]
 pub struct MenuRow {
-    pub item: usize,
+    pub name: Vec<u8>,
     pub dir: bool,
     pub apk: bool,
 }
@@ -505,8 +618,16 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
             let dir = e.is_dir();
             let name = e.shown();
             let apk = !dir && is_apk(e.name_bytes());
-            let (rect, resp) =
-                ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click_and_drag());
+            // (the row's id is its entry's name, not its place: a menu open
+            // on it stays with it when a new listing moves the rows -
+            // 012-robustness L6)
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+            let resp = ui.interact(
+                rect,
+                ui.id().with(("row", &l.dir, e.name_bytes())),
+                Sense::click_and_drag(),
+            );
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, sel, &name));
             out.rows.push((rect, i));
             // the row's ground: selected, the drop's target, a stripe
@@ -534,10 +655,16 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                 );
             }
             if focused && l.cursor == Some(i) {
+                // (the keyboard's row: 2 px in the strong text colour - on a
+                // selected row too, where the accent was the fill itself:
+                // 012-ui M4)
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
                     2.0,
-                    egui::Stroke::new(1.0, pal.accent),
+                    egui::Stroke::new(
+                        2.0,
+                        if sel { pal.accent_text } else { pal.text_strong },
+                    ),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -623,8 +750,14 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                     l.click(i, Modifiers::NONE);
                 }
             }
-            let facts = MenuRow { item: i, dir, apk };
-            resp.context_menu(|ui| menu(ui, Some(facts)));
+            resp.context_menu(|ui| {
+                let facts = MenuRow {
+                    name: l.items[i].name_bytes().to_vec(),
+                    dir,
+                    apk,
+                };
+                menu(ui, Some(facts))
+            });
             if drops
                 && dir
                 && let Some(p) = resp.dnd_release_payload::<P>()

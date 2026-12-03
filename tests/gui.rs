@@ -2488,3 +2488,151 @@ fn rev4_l2_a_sensitive_clip_is_not_copied() {
             .is_some_and(|(t, _)| t.contains("sensitive"))
     });
 }
+
+/// Review 012-ui M1: the entries of a "camera" folder (folders among them).
+fn camera(n: usize) -> Vec<axross_android_buddy::ops::LocalEntry> {
+    let exts = ["jpg", "png", "mp4", "txt", "pdf", "apk", "JPG", "heic"];
+    let mut v: Vec<axross_android_buddy::ops::LocalEntry> = (0..n)
+        .map(|i| axross_android_buddy::ops::LocalEntry {
+            name: format!(
+                "IMG_2026{:04}_{:06}.{}",
+                i % 1231,
+                i,
+                exts[(i * 7) % exts.len()]
+            ),
+            path: std::path::PathBuf::from(format!("/x/{i}")),
+            is_dir: i % 500 == 0,
+            size: (i as u64).wrapping_mul(2654435761) % 10_000_000,
+            modified: None,
+            mode: None,
+            link: false,
+        })
+        .collect();
+    v.sort_by(|a, b| {
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            axross_android_buddy::ops::name_cmp(a.name.as_bytes(), b.name.as_bytes())
+        })
+    });
+    v
+}
+
+/// Review 012-ui M1: a header click (Type, the costliest) or a keystroke in
+/// the filter on a folder of 100,000 and 200,000 entries is one pass over
+/// an order made when the listing came - within a frame's CPU.
+#[test]
+fn a_big_folder_sorts_and_filters_within_a_frame() {
+    use axross_android_buddy::ui::filelist::{Listing, SortBy};
+    for n in [100_000usize, 200_000] {
+        let mut l: Listing<axross_android_buddy::ops::LocalEntry> = Listing::default();
+        // (what the worker does when it lists)
+        l.set_prepared(axross_android_buddy::ui::filelist::Prepared::new(camera(n)));
+        let _ = l.view().len();
+        for (label, sort, desc, filter) in [
+            ("Name desc", SortBy::Name, true, ""),
+            ("Size", SortBy::Size, false, ""),
+            ("Date desc", SortBy::Date, true, ""),
+            ("Type", SortBy::Type, false, ""),
+            ("Type + filter 'i'", SortBy::Type, false, "i"),
+            ("Type + filter 'im'", SortBy::Type, false, "im"),
+        ] {
+            l.sort = sort;
+            l.desc = desc;
+            l.filter = filter.into();
+            let c = thread_cpu();
+            let shown = l.view().len();
+            let cpu = thread_cpu() - c;
+            eprintln!("{n}: {label}: {cpu:?} ({shown} rows)");
+            assert!(cpu < FRAME_CPU, "{n} entries, {label}: {cpu:?}");
+        }
+        // (the orders are right: Type groups by kind, folders first)
+        l.sort = SortBy::Type;
+        l.desc = false;
+        l.filter.clear();
+        let v = l.view().to_vec();
+        let kinds: Vec<String> = v
+            .iter()
+            .filter(|&&i| !l.items[i].is_dir)
+            .map(|&i| axross_android_buddy::ui::filelist::kind_of(l.items[i].name.as_bytes(), false))
+            .collect();
+        assert!(kinds.windows(2).all(|w| w[0] <= w[1]));
+        assert!(l.items[v[0]].is_dir);
+    }
+}
+
+/// The same through the window: a phone folder of 100,000 entries, one
+/// frame after the Type header and one after a keystroke in the filter.
+#[test]
+fn a_big_phone_folder_sorts_and_filters_within_a_frame() {
+    use axross_android_buddy::ui::filelist::SortBy;
+    let f = FakeServer::start();
+    let mut p = Phone::default();
+    p.files
+        .insert(b"/sdcard/many".to_vec(), buddy_fake::Node::dir());
+    let exts = ["jpg", "png", "mp4", "txt", "pdf", "apk", "JPG", "heic"];
+    let n = 100_000;
+    for i in 0..n {
+        p.files.insert(
+            format!(
+                "/sdcard/many/IMG_2026{:04}_{:06}.{}",
+                i % 1231,
+                i,
+                exts[(i * 7) % exts.len()]
+            )
+            .into_bytes(),
+            buddy_fake::Node::file(b"x"),
+        );
+    }
+    f.add_phone("MANY", p);
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, Adb::new(Server::new(f.addr).unwrap()), std::env::temp_dir());
+    let frame = |app: &mut App| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let c = thread_cpu();
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        thread_cpu() - c
+    };
+    let t = Instant::now();
+    while !app.sessions.values().next().is_some_and(|s| s.device.is_some()) {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        frame(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let key = app.selected.clone().unwrap();
+    {
+        let jobs = app.jobs.clone();
+        let s = app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Files;
+        let dev = s.device.clone().unwrap();
+        s.files.open_phone_folder(&jobs, &key, &dev, b"/sdcard/many");
+    }
+    let t = Instant::now();
+    while app.sessions[&key].files.remote.items.len() != n {
+        assert!(t.elapsed() < Duration::from_secs(120), "not listed");
+        frame(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..5 {
+        frame(&mut app);
+    }
+    app.sessions.get_mut(&key).unwrap().files.remote.sort = SortBy::Type;
+    let type_cpu = frame(&mut app);
+    app.sessions.get_mut(&key).unwrap().files.remote.filter = "i".into();
+    let filter_cpu = frame(&mut app);
+    app.sessions.get_mut(&key).unwrap().files.remote.filter = "im".into();
+    let filter2_cpu = frame(&mut app);
+    eprintln!("100k: Type {type_cpu:?}, filter {filter_cpu:?}, {filter2_cpu:?}");
+    assert!(
+        type_cpu < FRAME_CPU && filter_cpu < FRAME_CPU && filter2_cpu < FRAME_CPU,
+        "a header click / a keystroke froze the window: {type_cpu:?} / {filter_cpu:?} / {filter2_cpu:?}"
+    );
+}

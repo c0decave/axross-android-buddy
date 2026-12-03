@@ -523,3 +523,27 @@ fn every_input_and_preview_card_is_named() {
         unnamed.join("\n")
     );
 }
+
+/// Review 012-ui M3: the window's size is kept without the UI scale in it
+/// - at 150 % a 1200x780 window was saved as 800x520 and shrank at every
+/// start. Saved, restored and saved again, it stays the same.
+#[test]
+fn the_window_size_round_trips_at_any_scale() {
+    use axross_android_buddy::ui::window_to_save;
+    for zoom in [1.0f32, 1.25, 1.5, 0.9] {
+        // the window made with 1200x780 logical pixels: egui's rect is in
+        // points, the zoom taken out
+        let logical = [1200.0f32, 780.0];
+        let mut size = logical;
+        for _start in 0..5 {
+            let inner = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(size[0] / zoom, size[1] / zoom),
+            );
+            size = window_to_save(inner, zoom).unwrap();
+        }
+        assert_eq!(size, logical, "zoom {zoom}");
+    }
+    // a size too small to be a real one is not kept
+    assert!(window_to_save(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 80.0)), 1.0).is_none());
+}

@@ -5,6 +5,29 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased (0.2.0)
+
+- **Wireless ADB** ("Connect over Wi-Fi…" above the phone list): pair a
+  phone by **QR code** or **pairing code** (Android 11+: Developer options
+  → Wireless debugging), connect, and reconnect known phones with one
+  click - remembered by their wireless-debugging ID or serial, never by
+  address, never with a code. A Wi-Fi drop is reconnected while the window
+  is open (0.5 s to 15 s pauses), a new address is found by the phone's ID
+  through the adb server's mDNS, and the selected phone is followed with
+  its identity checked. **Older phones:** `adb tcpip` from a USB phone
+  (its Wi-Fi address read, a warning that port 5555 is open to the network
+  until it restarts) and **Back to USB**. The phone list says Wi-Fi or USB,
+  the signal, and "same phone" for one phone on both. All of it through
+  the adb server (`host:pair`, `host:mdns:check`/`services`,
+  `host:connect`/`disconnect`, `tcpip:`, `usb:`), on workers. Pairing codes
+  and the QR password (from the system's CSPRNG, one pairing each) are
+  never logged or saved; addresses are hashed in the log, and the log's
+  scrubber replaces any left. The QR code: `qrcodegen` 1.8.0 (Project
+  Nayuki's encoder, no dependencies, no unsafe; reviewed into the
+  supply-chain baseline).
+- `scripts/third_party_licenses.py --output` writes again (a typo from the
+  Python 3.9 rewrite).
+
 ## 0.1.2 - unreleased
 
 The file manager reworked: copy and move every way, drag and drop, a

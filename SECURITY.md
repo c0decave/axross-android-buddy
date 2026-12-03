@@ -216,6 +216,14 @@ a shared temporary folder). Offline, the APK in the release archive beside
 the program covers it; a build without the default `net` feature has no
 network code at all.
 
+Wireless debugging (**Connect over Wi-Fi…**) adds no network access of
+the program's own: pairing, mDNS discovery and connections are the adb
+server's (`host:pair`, `host:mdns:*`, `host:connect`), asked on loopback.
+Pairing makes the phone trust this computer's ADB key; pairing codes and
+QR passwords are never logged or saved. `adb tcpip` (for old phones, on a
+click, with a warning) leaves the phone listening for ADB on the network
+until it restarts - the phone still asks before it trusts another computer.
+
 ### Updates
 
 The update check (src/update.rs) is off until the user says yes to the

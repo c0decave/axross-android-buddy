@@ -252,7 +252,8 @@ fn push_job(
         }
         report.hashed += copied.len() as u64;
     }
-    let gone: Vec<(PathBuf, u64)> = copied.iter().map(|c| (c.pc.clone(), c.size)).collect();
+    let gone: Vec<(PathBuf, u64, Option<PathBuf>)> =
+        copied.iter().map(|c| (c.pc.clone(), c.size, None)).collect();
     let mut notes = Report::default();
     report.deleted += remove_local(&gone, &folders, &mut notes, cancel)?;
     report.add(&notes);
@@ -273,10 +274,15 @@ fn pull_job(
     let mut copied: Vec<Copied> = Vec::new();
     let mut folders: Vec<Vec<u8>> = Vec::new();
     if job.moving {
+        // (the one check every removal on the phone goes through: a root
+        // by any name - an alias, a mount view - is never moved; 012-security L1)
+        files::check_removable(dev, srcs, cancel)?;
         for s in srcs {
-            if !files::may_delete(s) {
+            // a link is moved only as a link, which this computer can't
+            // take from the phone: never what it leads to (012-security L3)
+            if files::lstat(dev, s, cancel)?.is_some_and(|st| st.is_symlink()) {
                 return Err(AdbError::Refused(format!(
-                    "{} is never moved",
+                    "{} is a link: a link is moved only on the phone (copy it to take what it leads to)",
                     buddy_adb::text::show_bytes(s, 200)
                 )));
             }
@@ -403,17 +409,26 @@ fn local_folders(p: &Path, cancel: &Cancel) -> Result<Vec<PathBuf>, AdbError> {
 }
 
 // gui-worker: a move's sources on this computer removed (only files whose
-// size is still the copied one), then their folders where empty
+// size is still the copied one, and never one that is its own copy under
+// another name), then their folders where empty. `copy`: where each was
+// copied on this computer (None: on the phone).
 fn remove_local(
-    files_done: &[(PathBuf, u64)],
+    files_done: &[(PathBuf, u64, Option<PathBuf>)],
     folders: &[PathBuf],
     report: &mut Report,
     cancel: &Cancel,
 ) -> Result<u64, AdbError> {
     let mut n = 0;
-    for (p, size) in files_done {
+    for (p, size, copy) in files_done {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
+        }
+        if copy.as_deref().is_some_and(|c| same_file(p, c)) {
+            report.error(
+                p.display().to_string(),
+                "its copy is this file under another name: kept".into(),
+            );
+            continue;
         }
         match fs::symlink_metadata(p) {
             Ok(m) if m.is_file() && m.len() == *size => match fs::remove_file(p) {
@@ -457,6 +472,59 @@ pub fn sha256_local(p: &Path, cancel: &Cancel) -> Result<String, AdbError> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+/// Which file or folder a path is on this computer, links followed: the
+/// device and inode on Unix; elsewhere the path as the system resolves it
+/// (`canonicalize`: links, `.`/`..`, and on Windows the name's real case).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum FileId {
+    Node(u64, u64),
+    Path(PathBuf),
+}
+
+// gui-worker: metadata / canonicalize (the moves' and copies' checks)
+pub fn file_id(p: &Path) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(p).ok().map(|m| FileId::Node(m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        fs::canonicalize(p).ok().map(FileId::Path)
+    }
+}
+
+/// Whether two paths are one file or folder on this computer (both there).
+// gui-worker: file_id
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (file_id(a), file_id(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// Whether a source's own folder is `dest`, by any name (a link to it,
+/// `/tmp` and `/private/tmp`, another case on Windows and macOS:
+/// 012-correctness F1).
+// gui-worker: same_file
+fn in_dest_already(src: &Path, dest: &Path) -> bool {
+    src.parent() == Some(dest) || src.parent().is_some_and(|p| same_file(p, dest))
+}
+
+/// Whether one of the target folders that exist already is a source
+/// folder under another name: its files would be copied onto themselves -
+/// and, in a move, then removed (012-correctness F1).
+// gui-worker: file_id
+fn local_onto_itself(src_dirs: &[PathBuf], dst_dirs: &[PathBuf]) -> bool {
+    let ids: std::collections::HashSet<FileId> =
+        src_dirs.iter().filter_map(|d| file_id(d)).collect();
+    !ids.is_empty()
+        && dst_dirs
+            .iter()
+            .filter_map(|d| file_id(d))
+            .any(|id| ids.contains(&id))
 }
 
 /// Whether `dest` is `src` or inside it, on this computer (as the system
@@ -504,6 +572,7 @@ pub fn copy_local(
     }
     let mut report = Report::default();
     let mut dirs = Vec::new();
+    let mut src_dirs = Vec::new();
     let mut items = Vec::new();
     for s in srcs {
         let Some(name) = s.file_name() else {
@@ -525,12 +594,17 @@ pub fn copy_local(
             }
         };
         let mut top = dest.join(name);
-        let here = s.parent() == Some(dest);
+        let here = in_dest_already(s, dest);
         if (here || opts.conflict == Conflict::Rename) && fs::symlink_metadata(&top).is_ok() {
             top = dest.join(free_local_name(dest, name));
             report.renamed += 1;
         }
-        plan_local(s, &meta, top, &mut dirs, &mut items, cancel)?;
+        plan_local(s, &meta, top, &mut dirs, &mut src_dirs, &mut items, cancel)?;
+    }
+    if local_onto_itself(&src_dirs, &dirs) {
+        return Err(AdbError::Refused(
+            "a target folder is a source folder under another name: nothing was copied".into(),
+        ));
     }
     for d in &dirs {
         if let Err(e) = fs::create_dir_all(d) {
@@ -589,12 +663,14 @@ pub fn copy_local(
     Ok((report, done))
 }
 
-// gui-worker: a local source's plan (copy_local's)
+// gui-worker: a local source's plan (copy_local's; `dirs`: the target's
+// folders, `src_dirs`: the source's)
 fn plan_local(
     src: &Path,
     meta: &fs::Metadata,
     top: PathBuf,
     dirs: &mut Vec<PathBuf>,
+    src_dirs: &mut Vec<PathBuf>,
     items: &mut Vec<LocalItem>,
     cancel: &Cancel,
 ) -> Result<(), AdbError> {
@@ -619,6 +695,7 @@ fn plan_local(
             return Err(AdbError::Cancelled);
         }
         dirs.push(ddir.clone());
+        src_dirs.push(sdir.clone());
         for e in fs::read_dir(&sdir).map_err(|e| io_err(&sdir, e))? {
             if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
                 return Err(AdbError::TooLarge(
@@ -720,7 +797,7 @@ fn move_local(
             report.error(s.display().to_string(), "not there any more".into());
             continue;
         };
-        if s.parent() == Some(dest) {
+        if in_dest_already(s, dest) {
             report.skipped += 1;
             p.files_done += 1;
             on_progress(&p);
@@ -731,6 +808,9 @@ fn move_local(
         let existing = fs::symlink_metadata(&target).ok();
         let plan = match (&existing, conflict) {
             (None, _) => Some(false),
+            // (a folder onto a folder: merged, file by file - as a move
+            // across the cable: 012-correctness Info 1)
+            (Some(t), Conflict::Skip) if t.is_dir() && meta.is_dir() => Some(false),
             (Some(_), Conflict::Skip) => None,
             (Some(_), Conflict::Rename) => {
                 target = dest.join(free_local_name(dest, name));
@@ -758,11 +838,41 @@ fn move_local(
             on_progress(&p);
             continue;
         }
+        // a link that could not be renamed (another file system): moved
+        // only as a link, never what it leads to (012-security L3)
+        if meta.file_type().is_symlink() {
+            report.error(
+                s.display().to_string(),
+                "a link: moved only as a link, on one file system (it stays)".into(),
+            );
+            p.files_done += 1;
+            on_progress(&p);
+            continue;
+        }
         // else: copy, verify, remove
         let folders = local_folders(s, cancel)?;
         let mut items = Vec::new();
         let mut dirs = Vec::new();
-        plan_local(s, &meta, target.clone(), &mut dirs, &mut items, cancel)?;
+        let mut src_dirs = Vec::new();
+        plan_local(
+            s,
+            &meta,
+            target.clone(),
+            &mut dirs,
+            &mut src_dirs,
+            &mut items,
+            cancel,
+        )?;
+        if local_onto_itself(&src_dirs, &dirs) {
+            report.error(
+                s.display().to_string(),
+                "the target is this folder under another name: nothing was copied or removed"
+                    .into(),
+            );
+            p.files_done += 1;
+            on_progress(&p);
+            continue;
+        }
         let mut r = Report::default();
         for d in &dirs {
             if let Err(e) = fs::create_dir_all(d) {
@@ -820,8 +930,10 @@ fn move_local(
                 if total <= HASH_LIMIT {
                     r.hashed += done.len() as u64;
                 }
-                let gone: Vec<(PathBuf, u64)> =
-                    done.iter().map(|(a, _, n)| (a.clone(), *n)).collect();
+                let gone: Vec<(PathBuf, u64, Option<PathBuf>)> = done
+                    .iter()
+                    .map(|(a, b, n)| (a.clone(), *n, Some(b.clone())))
+                    .collect();
                 let mut notes = Report::default();
                 r.deleted += remove_local(&gone, &folders, &mut notes, cancel)?;
                 r.add(&notes);

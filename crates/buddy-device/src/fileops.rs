@@ -64,53 +64,6 @@ pub fn into_itself(src: &[u8], dest: &[u8]) -> bool {
     d == s || (d.starts_with(&s) && d.get(s.len()) == Some(&b'/'))
 }
 
-/// What each path is on the phone (`readlink -f`), in order; an empty one
-/// where the phone could not say.
-fn resolved(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<Vec<u8>>> {
-    sections(dev, paths, cancel, |p| {
-        Cmd::new("readlink").lit("-f").lit("--").path(p)
-    })
-    .map(|v| {
-        v.into_iter()
-            .map(|o| o.strip_suffix(b"\n").unwrap_or(&o).to_vec())
-            .collect()
-    })
-}
-
-/// Each path's command run with a marker after it; each one's output.
-fn sections(
-    dev: &Device,
-    paths: &[Vec<u8>],
-    cancel: &Cancel,
-    each: impl Fn(&[u8]) -> Result<Cmd>,
-) -> Result<Vec<Vec<u8>>> {
-    let mark = buddy_adb::shell::marker();
-    let mut parts = Vec::with_capacity(paths.len());
-    for p in paths {
-        parts.push(each(p)?.then(Cmd::new("echo").arg(&mark)?));
-    }
-    let sep = format!("{mark}\n").into_bytes();
-    let mut out = Vec::with_capacity(paths.len());
-    for c in dev.joined(parts) {
-        if cancel.is_cancelled() {
-            return Err(AdbError::Cancelled);
-        }
-        let o = dev.run(
-            &c,
-            &Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel),
-        )?;
-        let mut rest: &[u8] = &o.stdout;
-        while let Some(i) = rest.windows(sep.len()).position(|w| w == sep.as_slice()) {
-            out.push(rest[..i].to_vec());
-            rest = &rest[i + sep.len()..];
-        }
-    }
-    if out.len() != paths.len() {
-        return Err(AdbError::Fail("the phone's answer was incomplete".into()));
-    }
-    Ok(out)
-}
-
 /// The SHA-256 of each file on the phone (`sha256sum`), lower-case hex;
 /// None where the phone gave none.
 pub fn sha256_many(
@@ -118,7 +71,7 @@ pub fn sha256_many(
     paths: &[Vec<u8>],
     cancel: &Cancel,
 ) -> Result<Vec<Option<String>>> {
-    let out = sections(dev, paths, cancel, |p| {
+    let out = files::sections(dev, paths, cancel, |p| {
         Cmd::new("sha256sum").lit("--").path(p)
     })?;
     Ok(out
@@ -134,7 +87,7 @@ pub fn sha256_many(
 /// Whether two paths are on one file system (`stat -c %d`); None when
 /// the phone does not say.
 pub fn same_fs(dev: &Device, a: &[u8], b: &[u8], cancel: &Cancel) -> Result<Option<bool>> {
-    let out = sections(dev, &[a.to_vec(), b.to_vec()], cancel, |p| {
+    let out = files::sections(dev, &[a.to_vec(), b.to_vec()], cancel, |p| {
         Cmd::new("stat").lit("-c").lit("%d").lit("--").path(p)
     })?;
     let num = |o: &[u8]| -> Option<u64> { String::from_utf8_lossy(o).trim().parse().ok() };
@@ -210,22 +163,40 @@ struct Item {
     mtime: i64,
 }
 
+/// What [`check_targets`] found: each source, each source's folder and
+/// the target folder as the phone resolves them.
+struct Checked {
+    parents: Vec<files::Real>,
+    dest: files::Real,
+}
+
+impl Checked {
+    /// Whether source `k` is in the target folder already - by any name
+    /// (`/sdcard/DCIM/x` into `/storage/emulated/0/DCIM`: 012-correctness F1).
+    fn here(&self, k: usize, src: &[u8], dest: &[u8]) -> bool {
+        normalize(&parent(src)) == normalize(dest) || self.parents[k].same(&self.dest)
+    }
+}
+
 /// The folder `dest` checked for each source: refused (nothing done) when
-/// it is inside the source or the source is a root of the system or the
-/// storage (a move removes it).
+/// it is inside the source, by any name, or (a move) the source is a root
+/// of the system or the storage by any name ([`files::check_removable`]).
 fn check_targets(
     dev: &Device,
     srcs: &[Vec<u8>],
     dest: &[u8],
     moving: bool,
     cancel: &Cancel,
-) -> Result<()> {
+) -> Result<Checked> {
+    let itself = |s: &[u8]| {
+        AdbError::Refused(format!(
+            "{} can't go into itself",
+            buddy_adb::text::show_bytes(s, 200)
+        ))
+    };
     for s in srcs {
         if into_itself(s, dest) {
-            return Err(AdbError::Refused(format!(
-                "{} can't go into itself",
-                buddy_adb::text::show_bytes(s, 200)
-            )));
+            return Err(itself(s));
         }
         if moving && !files::may_delete(s) {
             return Err(AdbError::Refused(format!(
@@ -236,25 +207,51 @@ fn check_targets(
     }
     // (and as the phone resolves them: /sdcard and /storage/emulated/0
     // are one folder)
-    let mut all = srcs.to_vec();
-    all.push(dest.to_vec());
-    let real = resolved(dev, &all, cancel)?;
-    let real_dest = &real[real.len() - 1];
+    let real = if moving {
+        files::check_removable(dev, srcs, cancel)?
+    } else {
+        files::resolve(dev, srcs, cancel)?
+    };
+    let mut more: Vec<Vec<u8>> = srcs.iter().map(|s| parent(s)).collect();
+    more.push(dest.to_vec());
+    let mut found = files::resolve(dev, &more, cancel)?;
+    let real_dest = found.pop().unwrap_or_default();
     for (s, r) in srcs.iter().zip(&real) {
-        if !r.is_empty() && !real_dest.is_empty() && into_itself(r, real_dest) {
-            return Err(AdbError::Refused(format!(
-                "{} can't go into itself",
-                buddy_adb::text::show_bytes(s, 200)
-            )));
+        if !r.path.is_empty() && !real_dest.path.is_empty() && into_itself(&r.path, &real_dest.path)
+        {
+            return Err(itself(s));
         }
-        if moving && !r.is_empty() && !files::may_delete(r) {
-            return Err(AdbError::Refused(format!(
-                "{} is never moved",
-                buddy_adb::text::show_bytes(s, 200)
-            )));
+        if r.same(&real_dest) {
+            return Err(itself(s));
         }
     }
-    Ok(())
+    Ok(Checked {
+        parents: found,
+        dest: real_dest,
+    })
+}
+
+/// Whether a copy's planned folders include a source folder under
+/// another name (a target folder that is a link to, or a mount of, a
+/// folder being copied): its files would be copied onto themselves - and,
+/// in a move, then removed (012-correctness F1). Folders that do not exist
+/// yet have no identity and never match.
+fn onto_itself(
+    dev: &Device,
+    src_dirs: &[Vec<u8>],
+    dst_dirs: &[Vec<u8>],
+    cancel: &Cancel,
+) -> Result<bool> {
+    if src_dirs.is_empty() || dst_dirs.is_empty() {
+        return Ok(false);
+    }
+    let mut all = src_dirs.to_vec();
+    all.extend_from_slice(dst_dirs);
+    let real = files::resolve(dev, &all, cancel)?;
+    let (a, b) = real.split_at(src_dirs.len());
+    Ok(b.iter()
+        .filter(|d| d.id.is_some() || !d.path.is_empty())
+        .any(|d| a.iter().any(|s| s.same(d))))
 }
 
 /// Copies files and folders into the phone's folder `dest`. A source
@@ -268,13 +265,14 @@ pub fn copy_within(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<(Report, Vec<Pair>)> {
-    check_targets(dev, srcs, dest, false, cancel)?;
+    let checked = check_targets(dev, srcs, dest, false, cancel)?;
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let mut report = Report::default();
     let mut dirs: Vec<Vec<u8>> = Vec::new();
     let mut items: Vec<Item> = Vec::new();
-    for src in srcs {
+    let mut src_dirs: Vec<Vec<u8>> = Vec::new();
+    for (k, src) in srcs.iter().enumerate() {
         let Some(st) = s.stat(src)? else {
             report.error(
                 buddy_adb::text::show_bytes(src, 200),
@@ -284,8 +282,9 @@ pub fn copy_within(
         };
         let name = base_name(src).to_vec();
         let mut top = join(dest, &name);
-        // (a copy into its own folder, or a clash with Rename: a free name)
-        let here = normalize(&parent(src)) == normalize(dest);
+        // (a copy into its own folder - by any name -, or a clash with
+        // Rename: a free name)
+        let here = checked.here(k, src, dest);
         if (here || opts.conflict == Conflict::Rename) && s.stat(&top)?.is_some() {
             top = join(
                 dest,
@@ -293,10 +292,15 @@ pub fn copy_within(
             );
             report.renamed += 1;
         }
-        plan(&mut s, src, &st, top, &mut dirs, &mut items, cancel)?;
+        plan(&mut s, src, &st, top, &mut dirs, &mut src_dirs, &mut items, cancel)?;
     }
     if s.usable() {
         s.quit();
+    }
+    if onto_itself(dev, &src_dirs, &dirs, cancel)? {
+        return Err(AdbError::Refused(
+            "a target folder is a source folder under another name: nothing was copied".into(),
+        ));
     }
     crate::transfer::mkdir_many(dev, &dirs, cancel)?;
     report.folders += dirs.len() as u64;
@@ -305,13 +309,16 @@ pub fn copy_within(
     Ok((report, pairs))
 }
 
-/// A source's folders and files, its copy under `top`.
+/// A source's folders and files, its copy under `top` (`dirs`: the
+/// target's folders, `src_dirs`: the source's).
+#[allow(clippy::too_many_arguments)]
 fn plan(
     s: &mut Sync,
     src: &[u8],
     st: &FileStat,
     top: Vec<u8>,
     dirs: &mut Vec<Vec<u8>>,
+    src_dirs: &mut Vec<Vec<u8>>,
     items: &mut Vec<Item>,
     cancel: &Cancel,
 ) -> Result<()> {
@@ -336,6 +343,7 @@ fn plan(
             return Err(AdbError::Cancelled);
         }
         dirs.push(ddir.clone());
+        src_dirs.push(sdir.clone());
         for e in s.list(&sdir, MAX_ENTRIES)? {
             if items.len() + dirs.len() + stack.len() >= MAX_ITEMS {
                 return Err(AdbError::TooLarge(
@@ -691,7 +699,9 @@ fn folders_in(s: &mut Sync, src: &[u8], cancel: &Cancel) -> Result<Vec<Vec<u8>>>
 }
 
 /// Moves files and folders into the phone's folder `dest` (see the
-/// module's notes). A source already in `dest` is left.
+/// module's notes). A source already in `dest` (by any name) is left; a
+/// source that is a link is moved as the link, never what it leads to
+/// (012-security L3).
 pub fn move_within(
     dev: &Device,
     srcs: &[Vec<u8>],
@@ -700,7 +710,10 @@ pub fn move_within(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Report> {
-    check_targets(dev, srcs, dest, true, cancel)?;
+    if srcs.is_empty() {
+        return Ok(Report::default());
+    }
+    let checked = check_targets(dev, srcs, dest, true, cancel)?;
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     let mut report = Report::default();
     let mut p = Progress {
@@ -714,18 +727,18 @@ pub fn move_within(
         Err(e) if e.is_connection() => return Err(e),
         Err(_) => None,
     };
-    for src in srcs {
+    for (k, src) in srcs.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
         }
         let shown = buddy_adb::text::show_bytes(src, 200);
         p.current = shown.clone();
         let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-        let Some(st) = s.stat(src)? else {
+        let Some(lst) = s.lstat(src)? else {
             report.error(shown, "not there any more".into());
             continue;
         };
-        if normalize(&parent(src)) == normalize(dest) {
+        if checked.here(k, src, dest) {
             report.skipped += 1;
             p.files_done += 1;
             on_progress(&p);
@@ -733,10 +746,61 @@ pub fn move_within(
         }
         let name = base_name(src).to_vec();
         let mut target = join(dest, &name);
+        if lst.is_symlink() {
+            // a link moves as the link (`mv` keeps it one): never what it
+            // leads to; where the target can't take a link, it stays
+            match s.lstat(&target)? {
+                Some(_) if conflict != Conflict::Rename => {
+                    report.skipped += 1;
+                }
+                existing => {
+                    if existing.is_some() {
+                        target = join(
+                            dest,
+                            &crate::transfer::free_remote_name(&mut s, dest, &name)?,
+                        );
+                        report.renamed += 1;
+                    }
+                    dev.still_same(cancel)?;
+                    let c = Cmd::new("mv").lit("-n").lit("--").path(src)?.path(&target)?;
+                    let r = dev.run(
+                        &c,
+                        &Ctl::timeout(Duration::from_secs(120)).with_cancel(cancel),
+                    );
+                    if !s.usable() {
+                        s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+                    }
+                    let moved = s.lstat(src)?.is_none() && s.lstat(&target)?.is_some();
+                    match r {
+                        _ if moved => report.files += 1,
+                        Err(e) if e.is_connection() || e == AdbError::Cancelled => return Err(e),
+                        _ => report.error(
+                            shown,
+                            "a link: moved only as a link, and the target folder took none (it stays)"
+                                .into(),
+                        ),
+                    }
+                }
+            }
+            p.files_done += 1;
+            on_progress(&p);
+            if s.usable() {
+                s.quit();
+            }
+            continue;
+        }
+        let Some(st) = s.stat(src)? else {
+            report.error(shown, "not there any more".into());
+            continue;
+        };
         let existing = s.stat(&target)?;
         // a rename when nothing is in the way (or a file over a file)
         let rename = match (&existing, conflict) {
             (None, _) => Some(false),
+            // (a folder onto a folder: merged, file by file - each file
+            // that exists is skipped and its source kept, as a move across
+            // the cable does: 012-correctness Info 1)
+            (Some(t), Conflict::Skip) if t.is_dir() && st.is_dir() => Some(false),
             (Some(_), Conflict::Skip) => None,
             (Some(_), Conflict::Rename) => {
                 target = join(
@@ -808,8 +872,16 @@ pub fn move_within(
             s.quit();
         }
         let opts = Opts::manager(conflict);
-        let r = copy_one(dev, src, &target, &opts, cancel)?;
-        let (mut r, pairs) = r;
+        let (mut r, pairs) = match copy_one(dev, src, &target, &opts, cancel) {
+            Ok(x) => x,
+            Err(e @ AdbError::Refused(_)) => {
+                report.error(shown, e.to_string());
+                p.files_done += 1;
+                on_progress(&p);
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         let hashed = match verify_pairs(dev, &pairs, cancel)? {
             Ok(n) => n,
             Err(bad) => {
@@ -842,7 +914,9 @@ pub fn move_within(
     Ok(report)
 }
 
-/// One source copied to exactly `target` (its name already chosen).
+/// One source copied to exactly `target` (its name already chosen);
+/// refused before anything is copied when a target folder is a source
+/// folder under another name.
 fn copy_one(
     dev: &Device,
     src: &[u8],
@@ -856,6 +930,7 @@ fn copy_one(
         .stat(src)?
         .ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(src, 200)))?;
     let mut dirs = Vec::new();
+    let mut src_dirs = Vec::new();
     let mut items = Vec::new();
     plan(
         &mut s,
@@ -863,11 +938,17 @@ fn copy_one(
         &st,
         target.to_vec(),
         &mut dirs,
+        &mut src_dirs,
         &mut items,
         cancel,
     )?;
     if s.usable() {
         s.quit();
+    }
+    if onto_itself(dev, &src_dirs, &dirs, cancel)? {
+        return Err(AdbError::Refused(
+            "the target is this folder under another name: nothing was copied or removed".into(),
+        ));
     }
     crate::transfer::mkdir_many(dev, &dirs, cancel)?;
     let (mut r, pairs) = copy_items(dev, items, opts, cancel, &mut |_| {})?;

@@ -41,22 +41,36 @@ const NEVER_DELETE: &[&[u8]] = &[
     b"/mnt/pass_through",
 ];
 
-/// A storage root under one of these (a user's storage, an SD card):
-/// `/storage/<x>`, `/storage/emulated/<n>`, `/mnt/media_rw/<x>`,
-/// `/mnt/user/<n>`, `/mnt/user/<n>/<x>`, `/data/media/<n>`.
+/// A storage root under one of these (a user's storage, an SD card, and
+/// the mount views of them): `/storage/<x>`, `/mnt/<a>/<b>[/<c>]`
+/// (`/mnt/user/<n>/<uuid>`, `/mnt/runtime/write/<uuid>`,
+/// `/mnt/pass_through/0/<uuid>`, ...), `/data/media/<n>` - and, at any
+/// depth, a path that ends in `emulated`, `emulated/<n>`, `self` or
+/// `self/primary`: `/mnt/user/0/emulated/0` is the storage's FUSE mount
+/// itself on Android 11+, `/mnt/runtime/write/emulated/0` on Android 10,
+/// and mount points are not links (`readlink -f` gives them back
+/// unchanged: 012-security L2).
 fn storage_root(n: &[u8]) -> bool {
     let parts: Vec<&[u8]> = n.split(|&c| c == b'/').filter(|p| !p.is_empty()).collect();
-    matches!(
-        parts.as_slice(),
-        [b"storage", _]
-            | [b"storage", b"emulated", _]
-            | [b"mnt", b"media_rw", _]
-            | [b"mnt", b"user", _]
-            | [b"mnt", b"user", _, _]
-            | [b"mnt", b"runtime", _, _]
-            | [b"mnt", b"pass_through", _, _]
-            | [b"data", b"media", _]
-    )
+    let digits = |p: &[u8]| !p.is_empty() && p.iter().all(u8::is_ascii_digit);
+    let tail = match parts.as_slice() {
+        [.., b"emulated"] | [.., b"self"] | [.., b"self", b"primary"] => true,
+        [.., b"emulated", n] => digits(n),
+        _ => false,
+    };
+    let mnt = match parts.as_slice() {
+        [b"mnt", ..] if parts.len() <= 3 => true,
+        // (/mnt/media_rw/<uuid>/x and /mnt/expand/<uuid>/x are folders
+        // of an SD card; /mnt/user/0/<uuid> is a card's root)
+        [b"mnt", x, _, _] => *x != b"media_rw" && *x != b"expand",
+        [b"mnt", b"expand", _, b"media", n] => digits(n),
+        _ => false,
+    };
+    tail || mnt
+        || matches!(
+            parts.as_slice(),
+            [b"storage", _] | [b"storage", b"emulated", _] | [b"data", b"media", _]
+        )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +115,7 @@ pub fn base_name(path: &[u8]) -> &[u8] {
     trimmed.rsplit(|&c| c == b'/').next().unwrap_or(trimmed)
 }
 
-fn normalize(path: &[u8]) -> Vec<u8> {
+pub(crate) fn normalize(path: &[u8]) -> Vec<u8> {
     let mut parts: Vec<&[u8]> = Vec::new();
     for p in path.split(|&c| c == b'/') {
         match p {
@@ -158,6 +172,17 @@ pub fn stat(dev: &Device, path: &[u8], ctl: &Ctl) -> Result<Option<FileStat>> {
     r
 }
 
+/// The entry itself (a link as a link); None when it is not there.
+pub fn lstat(dev: &Device, path: &[u8], cancel: &Cancel) -> Result<Option<FileStat>> {
+    let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+    let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+    let r = s.lstat(path);
+    if s.usable() {
+        s.quit();
+    }
+    r
+}
+
 pub fn mkdir(dev: &Device, path: &[u8]) -> Result<()> {
     dev.run_ok(
         &Cmd::new("mkdir").lit("-p").lit("--").path(path)?,
@@ -173,20 +198,20 @@ pub fn may_delete(path: &[u8]) -> bool {
     n.len() > 1 && !NEVER_DELETE.contains(&n.as_slice()) && !storage_root(&n)
 }
 
-/// What each path is on the phone (`readlink -f`: aliases such as
-/// `/storage/self/primary` or `/mnt/sdcard` resolved), in order.
-fn resolve_all(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<Vec<u8>>> {
+/// Each path's command run with a marker after it; each one's output (in
+/// order, many paths per shell command).
+pub(crate) fn sections(
+    dev: &Device,
+    paths: &[Vec<u8>],
+    cancel: &Cancel,
+    each: impl Fn(&[u8]) -> Result<Cmd>,
+) -> Result<Vec<Vec<u8>>> {
     let mark = buddy_adb::shell::marker();
     let mut parts = Vec::with_capacity(paths.len());
     for p in paths {
-        parts.push(
-            Cmd::new("readlink")
-                .lit("-f")
-                .lit("--")
-                .path(p)?
-                .then(Cmd::new("echo").arg(&mark)?),
-        );
+        parts.push(each(p)?.then(Cmd::new("echo").arg(&mark)?));
     }
+    let sep = format!("{mark}\n").into_bytes();
     let mut out = Vec::with_capacity(paths.len());
     for c in dev.joined(parts) {
         if cancel.is_cancelled() {
@@ -194,32 +219,101 @@ fn resolve_all(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<V
         }
         let o = dev.run(
             &c,
-            &Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel),
+            &Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel),
         )?;
-        let sep = format!("{mark}\n").into_bytes();
         let mut rest: &[u8] = &o.stdout;
         while let Some(i) = rest.windows(sep.len()).position(|w| w == sep.as_slice()) {
-            let one = &rest[..i];
-            out.push(one.strip_suffix(b"\n").unwrap_or(one).to_vec());
+            out.push(rest[..i].to_vec());
             rest = &rest[i + sep.len()..];
         }
     }
     if out.len() != paths.len() {
-        return Err(AdbError::Fail(
-            "the paths could not be resolved on the phone".into(),
-        ));
+        return Err(AdbError::Fail("the phone's answer was incomplete".into()));
     }
     Ok(out)
 }
 
-/// Deletes files and folders (recursively). The caller has asked (gate B).
-/// Each path is checked as given and as the phone resolves it; the
-/// deletes go in as few commands as fit, and before each one the phone's
-/// transport is checked to still be this phone (M6).
-pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
+/// A path as the phone sees it: where it leads (`readlink -f`, links
+/// followed) and which file or folder it is (`stat -L -c %d:%i`: device
+/// and inode - one folder under two names, a bind mount included, is
+/// one identity).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Real {
+    /// Empty where the phone could not say.
+    pub path: Vec<u8>,
+    /// None where the phone could not say (not there, or an old phone
+    /// without `stat -c`).
+    pub id: Option<(u64, u64)>,
+}
+
+impl Real {
+    /// Whether two paths are one file or folder: by identity where both
+    /// are known, else by the resolved paths.
+    pub fn same(&self, o: &Real) -> bool {
+        match (self.id, o.id) {
+            (Some(a), Some(b)) => a == b,
+            _ => !self.path.is_empty() && normalize(&self.path) == normalize(&o.path),
+        }
+    }
+}
+
+/// `dev:ino` as `stat -c %d:%i` prints it.
+fn parse_id(o: &[u8]) -> Option<(u64, u64)> {
+    let t = String::from_utf8_lossy(o);
+    let (d, i) = t.trim().split_once(':')?;
+    Some((d.parse().ok()?, i.parse().ok()?))
+}
+
+/// What each path is on the phone (see [`Real`]), in order.
+pub fn resolve(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<Real>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let links = sections(dev, paths, cancel, |p| {
+        Cmd::new("readlink").lit("-f").lit("--").path(p)
+    })?;
+    let ids = sections(dev, paths, cancel, |p| {
+        Cmd::new("stat")
+            .lit("-L")
+            .lit("-c")
+            .lit("%d:%i")
+            .lit("--")
+            .path(p)
+    })?;
+    Ok(links
+        .into_iter()
+        .zip(ids)
+        .map(|(l, i)| Real {
+            path: l.strip_suffix(b"\n").unwrap_or(&l).to_vec(),
+            id: parse_id(&i),
+        })
+        .collect())
+}
+
+/// The roots whose identity a removable path must not have: the
+/// system's and the storage's, under their usual names.
+const ROOTS_BY_ID: &[&[u8]] = &[
+    b"/",
+    b"/data",
+    b"/data/media",
+    b"/data/media/0",
+    b"/storage",
+    b"/storage/emulated",
+    b"/storage/emulated/0",
+    b"/sdcard",
+];
+
+/// The one check before anything on the phone is removed (a delete, the
+/// sources of a move): refused when a path is a root of the system or of
+/// the storage - as given ([`may_delete`]), as the phone resolves it
+/// (`readlink -f`: `/proc/self/root/sdcard`, a link made in
+/// /data/local/tmp), and by identity (`stat -L`: a mount view such as
+/// `/mnt/user/0/emulated/0` is the storage itself, though no link leads
+/// there - 012-security L1, L2). Ok: what each path is.
+pub fn check_removable(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<Vec<Real>> {
     let refuse = |p: &[u8]| {
         AdbError::Refused(format!(
-            "{} is never deleted",
+            "{} is never deleted or moved (a root of the system or of the storage)",
             buddy_adb::text::show_bytes(p, 200)
         ))
     };
@@ -228,13 +322,38 @@ pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
             return Err(refuse(p));
         }
     }
-    dev.still_same(cancel)?;
-    for (p, real) in paths.iter().zip(resolve_all(dev, paths, cancel)?) {
+    let mut all: Vec<Vec<u8>> = paths.to_vec();
+    all.extend(ROOTS_BY_ID.iter().map(|r| r.to_vec()));
+    let real = resolve(dev, &all, cancel)?;
+    let (mine, roots) = real.split_at(paths.len());
+    let root_ids: Vec<(u64, u64)> = roots.iter().filter_map(|r| r.id).collect();
+    for (p, r) in paths.iter().zip(mine) {
         // (an empty answer: a path that is not there - nothing to resolve)
-        if !real.is_empty() && !may_delete(&real) {
+        if !r.path.is_empty() && !may_delete(&r.path) {
+            return Err(refuse(p));
+        }
+        if r.id.is_some_and(|id| root_ids.contains(&id)) {
             return Err(refuse(p));
         }
     }
+    Ok(mine.to_vec())
+}
+
+/// Deletes files and folders (recursively). The caller has asked (gate B).
+/// Each path is checked by [`check_removable`]; the deletes go in as few
+/// commands as fit, and before each one the phone's transport is checked
+/// to still be this phone (M6).
+pub fn delete(dev: &Device, paths: &[Vec<u8>], cancel: &Cancel) -> Result<()> {
+    for p in paths {
+        if !may_delete(p) {
+            return Err(AdbError::Refused(format!(
+                "{} is never deleted",
+                buddy_adb::text::show_bytes(p, 200)
+            )));
+        }
+    }
+    dev.still_same(cancel)?;
+    check_removable(dev, paths, cancel)?;
     let head = Cmd::new("rm").lit("-rf").lit("--");
     for c in dev.with_paths(&head, paths)? {
         if cancel.is_cancelled() {

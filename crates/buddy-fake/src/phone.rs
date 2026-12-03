@@ -94,6 +94,11 @@ pub struct Phone {
     pub no_current_user: bool,
     /// Symlinks for `readlink -f` (a path, what it leads to).
     pub links: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Bind mounts: a path that is another one's folder, though no link
+    /// leads there (`readlink -f` gives it back unchanged; `stat -L -c
+    /// %d:%i` gives the other's identity) - as `/mnt/user/0/emulated/0`
+    /// is the storage on Android 11+.
+    pub binds: Vec<(Vec<u8>, Vec<u8>)>,
     /// Install sessions: id -> the APKs written.
     pub sessions: std::collections::BTreeMap<u64, Vec<Vec<u8>>>,
     /// The axross companion, installed (revision 3).
@@ -179,6 +184,7 @@ impl Phone {
                 ),
                 (b"/mnt/sdcard".to_vec(), b"/storage/emulated/0".to_vec()),
             ],
+            binds: Vec::new(),
             product: "fake_product".into(),
             model: model.into(),
             device: "fake".into(),
@@ -333,6 +339,51 @@ impl Phone {
 }
 
 impl Phone {
+    /// A path with its links followed, as `readlink -f` says (the longest
+    /// link first, as the kernel walks the path; again until none is left).
+    pub fn real_path(&self, path: &[u8]) -> Vec<u8> {
+        let mut n = normalize(path);
+        let mut links: Vec<&(Vec<u8>, Vec<u8>)> = self.links.iter().collect();
+        links.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        for _ in 0..8 {
+            let mut changed = false;
+            for (from, to) in &links {
+                if n == *from || (n.starts_with(from) && n.get(from.len()) == Some(&b'/')) {
+                    let mut r = normalize(to);
+                    r.extend_from_slice(&n[from.len()..]);
+                    n = normalize(&r);
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        n
+    }
+
+    /// Which file a path is, as `stat -L -c %d:%i` says: its device and an
+    /// inode made from where its links and bind mounts lead.
+    pub fn file_id(&self, path: &[u8]) -> (u32, u64) {
+        let mut n = self.real_path(path);
+        for (from, to) in &self.binds {
+            let from = normalize(from);
+            if n == from || (n.starts_with(&from) && n.get(from.len()) == Some(&b'/')) {
+                let mut r = normalize(to);
+                r.extend_from_slice(&n[from.len()..]);
+                n = self.real_path(&r);
+                break;
+            }
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in &n {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        (self.fs_id(&n), h & 0xffff_ffff_ffff)
+    }
+
     /// The file system a path is on, as `stat -c %d` says: /data and what
     /// is under it is one, everything else (the storage) another.
     pub fn fs_id(&self, path: &[u8]) -> u32 {

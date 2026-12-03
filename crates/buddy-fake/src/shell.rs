@@ -452,19 +452,7 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             let p = ph.lock().unwrap();
             let mut out = Vec::new();
             for t in operands(args) {
-                let mut n = normalize(&t);
-                // (the longest link first, as the kernel walks the path)
-                let mut links: Vec<&(Vec<u8>, Vec<u8>)> = p.links.iter().collect();
-                links.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
-                for (from, to) in links {
-                    if n == *from || (n.starts_with(from) && n.get(from.len()) == Some(&b'/')) {
-                        let mut r = to.clone();
-                        r.extend_from_slice(&n[from.len()..]);
-                        n = r;
-                        break;
-                    }
-                }
-                out.extend_from_slice(&n);
+                out.extend_from_slice(&p.real_path(&t));
                 out.push(b'\n');
             }
             drop(p);
@@ -597,14 +585,45 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
         }
         "stat" if args.iter().any(|a| a == b"-c") => {
+            // -c FORMAT: %d (device), %i (inode), %s (size), %Y (mtime);
+            // -L follows links (the fake always does for %d and %i)
+            let fmt = args
+                .iter()
+                .position(|a| a == b"-c")
+                .and_then(|i| args.get(i + 1))
+                .map(|f| s(f))
+                .unwrap_or_else(|| "%d".into());
+            let after = args.iter().position(|a| a == b"--");
+            let names: Vec<Vec<u8>> = match after {
+                Some(i) => args[i + 1..].to_vec(),
+                None => args
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, a)| {
+                        !a.starts_with(b"-") && !(*k > 0 && args[*k - 1] == b"-c")
+                    })
+                    .map(|(_, a)| a.clone())
+                    .collect(),
+            };
             let p = ph.lock().unwrap();
             let mut out = Vec::new();
             let mut status = 0;
-            for t in operands(args) {
-                if p.resolve(&t).is_some() {
-                    out.extend_from_slice(format!("{}\n", p.fs_id(&t)).as_bytes());
-                } else {
-                    status = 1;
+            for t in names {
+                match p.resolve(&t) {
+                    Some((_, n)) => {
+                        let (dev, ino) = p.file_id(&t);
+                        let (size, mtime) = match n {
+                            Node::File { data, mtime, .. } => (data.len() as u64, *mtime),
+                            _ => (4096, 0),
+                        };
+                        let line = fmt
+                            .replace("%d", &dev.to_string())
+                            .replace("%i", &ino.to_string())
+                            .replace("%s", &size.to_string())
+                            .replace("%Y", &mtime.to_string());
+                        out.extend_from_slice(format!("{line}\n").as_bytes());
+                    }
+                    None => status = 1,
                 }
             }
             drop(p);

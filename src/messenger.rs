@@ -15,7 +15,10 @@ pub struct Messenger {
     pub package: &'static str,
     pub name: &'static str,
     /// Enter sends (the app's own "Enter is send" for a hardware keyboard):
-    /// the default the live view starts with; the user can change it.
+    /// the default the live view starts with; the user can change it (the
+    /// choice is kept). Off for every app: WhatsApp's "Enter is send" and
+    /// Telegram's "Send by Enter" are off by default too, and a new line
+    /// is the harmless failure (buddy review "messages", MR-L4).
     pub enter_sends: bool,
     /// Why the picture can be black, and what the user can do in the app.
     pub secure_help: &'static str,
@@ -26,36 +29,48 @@ pub const KNOWN: &[Messenger] = &[
     Messenger {
         package: "com.whatsapp",
         name: "WhatsApp",
-        enter_sends: true,
+        enter_sends: false,
         secure_help: "WhatsApp protects view-once media and locked chats: they stay black on the computer. There is no setting for it; open them on the phone.",
     },
     Messenger {
         package: "com.whatsapp.w4b",
         name: "WhatsApp Business",
-        enter_sends: true,
+        enter_sends: false,
         secure_help: "WhatsApp protects view-once media and locked chats: they stay black on the computer. There is no setting for it; open them on the phone.",
     },
     Messenger {
         package: "org.thoughtcrime.securesms",
         name: "Signal",
         enter_sends: false,
-        secure_help: "Signal's \"Screen security\" is on (it is by default): Signal shows black to every screen capture. To see it here, turn it off on the phone in Signal → Settings → Privacy → Screen security.",
+        secure_help: "Signal's \"Screen security\" is on: Signal shows black to every screen capture. To see it here, turn it off on the phone in Signal → Settings → Privacy → Screen security. (View-once media stay black whatever it is set to.)",
+    },
+    Messenger {
+        package: "im.molly.app",
+        name: "Molly",
+        enter_sends: false,
+        secure_help: "Molly's \"Screen security\" is on: Molly shows black to every screen capture. To see it here, turn it off on the phone in Molly → Settings → Privacy → Screen security. (View-once media stay black whatever it is set to.)",
     },
     Messenger {
         package: "org.telegram.messenger",
         name: "Telegram",
-        enter_sends: true,
+        enter_sends: false,
         secure_help: TELEGRAM_HELP,
     },
     Messenger {
         package: "org.telegram.messenger.web",
         name: "Telegram",
-        enter_sends: true,
+        enter_sends: false,
         secure_help: TELEGRAM_HELP,
     },
     Messenger {
         package: "ch.threema.app",
         name: "Threema",
+        enter_sends: false,
+        secure_help: "Threema's screenshot protection is on: it shows black to screen capture. It can be turned off on the phone in Threema → Settings → Privacy → Screenshots.",
+    },
+    Messenger {
+        package: "ch.threema.app.work",
+        name: "Threema Work",
         enter_sends: false,
         secure_help: "Threema's screenshot protection is on: it shows black to screen capture. It can be turned off on the phone in Threema → Settings → Privacy → Screenshots.",
     },
@@ -70,6 +85,14 @@ pub const KNOWN: &[Messenger] = &[
         name: "Element",
         enter_sends: false,
         secure_help: "Element's \"Prevent screenshots\" is on: it shows black to screen capture. It can be turned off on the phone in Element → Settings → Security & Privacy → Prevent screenshots of the application.",
+    },
+    // (Element's current app; its menus are not checked yet: the general
+    // notice is said - review "messages", MR-L5)
+    Messenger {
+        package: "io.element.android.x",
+        name: "Element X",
+        enter_sends: false,
+        secure_help: "",
     },
     Messenger {
         package: "com.google.android.apps.messaging",
@@ -378,8 +401,18 @@ mod tests {
         assert_eq!(enter(true, true), EnterIs::NewLine);
         assert_eq!(enter(false, false), EnterIs::NewLine);
         assert_eq!(enter(false, true), EnterIs::Send);
-        assert!(known("com.whatsapp").unwrap().enter_sends);
-        assert!(!known("org.thoughtcrime.securesms").unwrap().enter_sends);
+        // (as the apps ship: "Enter is send" / "Send by Enter" off - MR-L4)
+        for m in KNOWN {
+            assert!(!m.enter_sends, "{}", m.package);
+        }
+        for p in [
+            "im.molly.app",
+            "io.element.android.x",
+            "ch.threema.app.work",
+        ] {
+            assert!(known(p).is_some(), "{p}");
+        }
+        assert!(!secure_notice("org.thoughtcrime.securesms").contains("by default"));
     }
 
     #[test]

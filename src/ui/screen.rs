@@ -862,7 +862,7 @@ impl ScreenPane {
                     .unwrap_or_else(|| self.foreground.clone());
                 if ui
                     .checkbox(&mut sends, format!("Enter sends in {name}"))
-                    .on_hover_text("Off: Enter is a new line and Shift+Enter sends")
+                    .on_hover_text("On: Enter sends and Shift+Enter is a new line; off: the other way round. Turn on the app's own setting too (WhatsApp: Settings → Chats → \"Enter is send\"; Telegram: Settings → Chat Settings → \"Send by Enter\"): both are off as the apps ship, and so is this.")
                     .changed()
                 {
                     self.enter_sends.insert(self.foreground.clone(), sends);

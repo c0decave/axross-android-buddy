@@ -207,9 +207,13 @@ pub fn text_set_in(s: &Session, text: &str, field: &str) -> Result<(), Error> {
 }
 
 /// `input.enter`: the IME's action (send) in `field` only (review 4).
-pub fn enter_in(s: &Session, field: &str) -> Result<(), Error> {
+/// Whether the app sent, when the companion says (`sent`: it watched the
+/// field empty); None from a companion that does not (0.2.1 and older:
+/// its `ok` is only "the action was pressed" - buddy review "messages",
+/// CM-M1).
+pub fn enter_in(s: &Session, field: &str) -> Result<Option<bool>, Error> {
     s.call("input.enter", json!({"field": field}), QUICK)
-        .map(|_| ())
+        .map(|v| v.get("sent").and_then(Value::as_bool))
 }
 
 /// `input.check`: whether the field (and chat) a typing run is bound to

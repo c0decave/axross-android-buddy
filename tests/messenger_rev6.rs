@@ -107,6 +107,9 @@ fn live_with(f: &FakeServer, c: FakeCompanion, keep_awake: bool) -> (Gui, Key, u
         s.screen.allow_unpinned = true;
         s.screen.keep_awake = keep_awake;
         let dev = s.device.clone().unwrap();
+        // (written when WhatsApp's Enter sent: now the user's choice - as
+        // it ships, Enter is a new line there: review "messages", MR-L4)
+        s.screen.enter_sends.insert("com.whatsapp".into(), true);
         s.screen.start(&g.app.jobs, &key, &dev);
     }
     g.until(Duration::from_secs(10), "a picture", |a| {

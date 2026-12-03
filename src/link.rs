@@ -575,6 +575,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             run_field: None,
             run_broken: false,
             run_password: String::new(),
+            enter_told: std::collections::BTreeSet::new(),
             inst: None,
             stale: false,
             no_session: None,
@@ -596,6 +597,13 @@ struct PhoneRec {
     done: Receiver<()>,
     path: Vec<u8>,
     into: PathBuf,
+}
+
+/// Said when the app did not send on Enter (CM-M1).
+fn not_sent_on_enter(name: &str) -> String {
+    format!(
+        "{name} did not send on Enter: press its send button on the phone's picture (or turn on its own \"Enter is send\" / \"Send by Enter\")"
+    )
 }
 
 /// A secret's bytes overwritten, then the string emptied (a password
@@ -662,6 +670,9 @@ struct Supervisor {
     run_field: Option<remote::Field>,
     run_broken: bool,
     run_password: String,
+    /// The apps told once that the phone can't confirm a send by Enter
+    /// (buddy review "messages", CM-M1 / MR-L4).
+    enter_told: std::collections::BTreeSet<String>,
     /// The companion as found (for its shell-started activities).
     inst: Option<setup::Installed>,
     /// The stream is silent past the heartbeat's limit: the picture is
@@ -1952,12 +1963,26 @@ impl Supervisor {
                 if !self.info.enter {
                     return Err("this companion can't press Enter in the checked field: press send on the phone's picture".into());
                 }
+                let name = crate::messenger::known(&app)
+                    .map(|m| m.name.to_owned())
+                    .unwrap_or_else(|| "the app".to_owned());
                 match remote::enter_in(self.control.as_ref().unwrap(), &f.name) {
-                    Ok(()) => {
+                    // (the companion watched the field: it emptied)
+                    Ok(Some(true)) => {
                         // (sent: the next text is a new message, the same
                         // field)
                         wipe(&mut self.run_password);
                         Ok(String::new())
+                    }
+                    Ok(Some(false)) => Err(not_sent_on_enter(&name)),
+                    // (a companion that only pressed the action: 0.2.1 and
+                    // older - checked as far as it can be)
+                    Ok(None) => {
+                        wipe(&mut self.run_password);
+                        self.enter_unconfirmed(&f.name, &app, &name)
+                    }
+                    Err(CError::Remote { code, .. }) if code == "gesture_failed" => {
+                        Err(not_sent_on_enter(&name))
                     }
                     Err(CError::Remote { code, .. }) if code == "focus_changed" => {
                         Err(self.break_run())
@@ -1979,6 +2004,36 @@ impl Supervisor {
                 }
                 adb_input(&self.dev, &["keyevent", "66"])
             }
+        }
+    }
+
+    /// Enter went as the field's keyboard action and the companion can't
+    /// say whether the app sent (CM-M1: WhatsApp and Telegram may take it
+    /// as "done" and only hide the keyboard). What can be checked is: the
+    /// field still has the focus (`input.check`) - if it lost it, the app
+    /// took Enter for something else and did not send. Otherwise it is
+    /// said once per app that the phone can't confirm it: never "sent".
+    fn enter_unconfirmed(&mut self, field: &str, app: &str, name: &str) -> Result<String, String> {
+        if self.info.check
+            && let Some(c) = self.control.as_ref().filter(|c| c.is_open())
+        {
+            // (the app's answer to the action: a moment)
+            thread::sleep(Duration::from_millis(250));
+            if let Err(CError::Remote { code, .. }) = remote::check_in(c, field)
+                && code == "focus_changed"
+            {
+                return Err(format!(
+                    "{} - its message field lost the focus after Enter",
+                    not_sent_on_enter(name)
+                ));
+            }
+        }
+        if self.enter_told.insert(app.to_owned()) {
+            Ok(format!(
+                "Enter went to {name} as its keyboard's action; the phone can't confirm that it sent. If the text is still in the field, {name} did not send: press its send button on the phone's picture (or turn on its own \"Enter is send\")."
+            ))
+        } else {
+            Ok(String::new())
         }
     }
 

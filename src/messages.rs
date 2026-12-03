@@ -75,7 +75,52 @@ pub enum MsgEvent {
     /// The installed companion is not a release: its SHA-256 (the user may
     /// accept it for this phone and run).
     Untrusted(String),
+    /// The companion lacks a runtime permission (its short name, as
+    /// `READ_SMS`), and its package: the pane says how to grant it, and
+    /// offers to over ADB (the user's U2).
+    Permission {
+        package: String,
+        permission: String,
+    },
     Done(String, Result<String, String>),
+}
+
+/// The longest text the companion sends, in UTF-16 units (its
+/// TextRules: Java's String length).
+pub const MAX_TEXT_UNITS: usize = 5000;
+
+/// The permissions the companion may be granted from here (the pane's
+/// button): nothing else, whatever the companion names.
+pub const GRANTABLE: &[&str] = &[
+    "READ_SMS",
+    "SEND_SMS",
+    "RECEIVE_SMS",
+    "READ_CONTACTS",
+    "READ_PHONE_STATE",
+    "POST_NOTIFICATIONS",
+];
+
+/// What a permission the companion lacks means, and how it is granted on
+/// the phone (the user's U2: "permission_denied" said nothing).
+pub fn permission_text(permission: &str) -> String {
+    let (what, group) = match permission {
+        "READ_SMS" => ("read the SMS", "SMS"),
+        "SEND_SMS" => ("send SMS", "SMS"),
+        "RECEIVE_SMS" => ("see new SMS", "SMS"),
+        "READ_CONTACTS" => ("show contact names", "Contacts"),
+        "READ_PHONE_STATE" => ("tell the SIMs apart", "Phone"),
+        "POST_NOTIFICATIONS" => ("show its notification", "Notifications"),
+        _ => ("do this", "the one named"),
+    };
+    let restricted = matches!(permission, "READ_SMS" | "SEND_SMS" | "RECEIVE_SMS");
+    format!(
+        "The companion may not {what}: Android's {permission} permission is not granted. On the phone: Settings → Apps → axross companion → Permissions → {group} → Allow{}. Or grant it from here over ADB (the button).",
+        if restricted {
+            " (on Android 13 and later, when the companion was installed from a browser or file manager: first App info → ⋮ → \"Allow restricted settings\")"
+        } else {
+            ""
+        }
+    )
 }
 
 pub struct MsgHandle {
@@ -104,7 +149,7 @@ pub fn outbox_root() -> PathBuf {
     std::env::var_os("BUDDY_STATE_DIR")
         .map(PathBuf::from)
         .or_else(dirs::data_local_dir)
-        .unwrap_or_else(std::env::temp_dir)
+        .unwrap_or_else(crate::settings::fallback_dir)
         .join("axross-android-buddy")
         .join("outbox")
 }
@@ -132,6 +177,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandl
             open_thread: None,
             last_check: Instant::now(),
             changed_at: None,
+            package: None,
         };
         w.run();
     });
@@ -163,6 +209,8 @@ struct Worker {
     open_thread: Option<u64>,
     last_check: Instant,
     changed_at: Option<Instant>,
+    /// The companion's package as found (debug builds have another).
+    package: Option<String>,
 }
 
 // gui-worker: the messages worker's own thread (start() spawns it)
@@ -377,8 +425,9 @@ impl Worker {
         }
     }
 
-    fn connect(&self) -> Result<Session, SetupError> {
+    fn connect(&mut self) -> Result<Session, SetupError> {
         let inst = setup::find(&self.dev, self.trust)?;
+        self.package = Some(inst.package.clone());
         self.emit(MsgEvent::Companion(crate::link::older(&inst)));
         let token = Token::generate();
         setup::start(&self.dev, &inst, &token)?;
@@ -439,11 +488,39 @@ impl Worker {
     }
 
     fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        self.session
+        let r = self
+            .session
             .as_ref()
             .ok_or("not connected")?
-            .call(method, params, Duration::from_secs(30))
-            .map_err(|e| e.to_string())
+            .call(method, params, Duration::from_secs(30));
+        match r {
+            Ok(v) => Ok(v),
+            // a permission the companion lacks: which, and how to grant it
+            // (the user's U2: "the companion answered permission_denied")
+            Err(buddy_companion::Error::Remote { code, data, .. }) if code == "permission_denied" => {
+                let permission = data
+                    .get("permission")
+                    .and_then(Value::as_str)
+                    .map(|p| p.trim_start_matches("android.permission."))
+                    .filter(|p| p.len() <= 64 && p.bytes().all(|b| b.is_ascii_uppercase() || b == b'_'))
+                    .unwrap_or("")
+                    .to_owned();
+                if let Some(package) = self.package.clone()
+                    && GRANTABLE.contains(&permission.as_str())
+                {
+                    self.emit(MsgEvent::Permission {
+                        package,
+                        permission: permission.clone(),
+                    });
+                }
+                Err(if permission.is_empty() {
+                    "the companion lacks a permission it needs (it did not say which)".into()
+                } else {
+                    permission_text(&permission)
+                })
+            }
+            Err(e) => Err(e.to_string()),
+        }
     }
 
     fn load_threads(&mut self) {

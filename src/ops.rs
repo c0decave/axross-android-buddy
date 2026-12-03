@@ -289,6 +289,12 @@ pub enum Change {
         permission: String,
         grant: bool,
     },
+    /// A runtime permission the companion lacks, granted over ADB on the
+    /// user's click (its short name: one of `messages::GRANTABLE`).
+    CompanionPermission {
+        package: String,
+        permission: String,
+    },
     Enabled {
         package: String,
         enabled: bool,
@@ -694,6 +700,13 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                         "revoked".to_owned()
                     }
                 }),
+            ),
+            Change::CompanionPermission {
+                package,
+                permission,
+            } => (
+                format!("Grant {permission}"),
+                grant_companion(&dev, &package, &permission),
             ),
             Change::Enabled { package, enabled } => (
                 format!("{} {package}", if enabled { "Enable" } else { "Disable" }),
@@ -1254,6 +1267,43 @@ pub fn delete_local(jobs: &Jobs, key: DeviceKey, paths: Vec<PathBuf>) {
             .map_err(s);
         done(jobs, key, Pane::Files, "Delete".into(), r);
     });
+}
+
+/// The companion granted one of the permissions it may need (only those,
+/// only its own packages). Android refuses the SMS permissions to an app
+/// installed outside ADB ("hard restricted"): then it says to install the
+/// companion from here - an install over ADB allows them (pm install
+/// whitelists restricted permissions unless told --restrict-permissions,
+/// which this program never passes).
+// gui-worker: called by ops::change's worker
+fn grant_companion(
+    dev: &Device,
+    package: &str,
+    permission: &str,
+) -> Result<String, buddy_adb::AdbError> {
+    use buddy_companion::setup;
+    if package != setup::PACKAGE && package != setup::DEBUG_PACKAGE {
+        return Err(buddy_adb::AdbError::Refused("not the companion".into()));
+    }
+    if !crate::messages::GRANTABLE.contains(&permission) {
+        return Err(buddy_adb::AdbError::Refused(
+            "not a permission the companion is granted from here".into(),
+        ));
+    }
+    let full = format!("android.permission.{permission}");
+    match packages::set_permission(dev, package, &full, true) {
+        Ok(_) => Ok("granted - connect to the companion again".into()),
+        Err(e) => {
+            let t = e.to_string();
+            if t.contains("restricted") || t.contains("SecurityException") || t.contains("not allowed") {
+                Err(buddy_adb::AdbError::Fail(format!(
+                    "Android refused {permission}: it is hard-restricted for an app installed outside ADB. Install the companion from the Companion pane (an install over ADB allows it), or on the phone: App info → ⋮ → \"Allow restricted settings\", then grant it there"
+                )))
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 /// What a delete job removes: files and folders of this computer, or of

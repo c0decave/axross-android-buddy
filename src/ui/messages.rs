@@ -65,6 +65,9 @@ pub struct MessagesPane {
     pub accept: Option<[u8; 32]>,
     /// The installed companion's SHA-256 when it is not a release.
     pub untrusted: Option<String>,
+    /// A permission the companion lacks (its package, the permission's
+    /// short name): said with how to grant it, and a button (the user's U2).
+    pub missing: Option<(String, String)>,
     pub view: View,
     pub notice: Option<(String, bool)>,
     /// The companion is missing or older than needed (why).
@@ -93,6 +96,7 @@ impl Default for MessagesPane {
             allow_unpinned: buddy_companion::setup::test_unpinned(),
             accept: None,
             untrusted: None,
+            missing: None,
             view: View::Threads,
             notice: None,
             companion: None,
@@ -165,6 +169,10 @@ impl MessagesPane {
             MsgEvent::OutboxAt(d) => self.outbox_dir = Some(d),
             MsgEvent::Companion(c) => self.companion = c,
             MsgEvent::Untrusted(d) => self.untrusted = Some(d),
+            MsgEvent::Permission {
+                package,
+                permission,
+            } => self.missing = Some((package, permission)),
             MsgEvent::SendEnded(client_ref) => {
                 if self.pending.as_deref() == Some(client_ref.as_str()) {
                     self.pending = None;
@@ -310,6 +318,7 @@ impl MessagesPane {
                 .on_hover_text("Hides numbers, names and texts in this tab");
         });
         self.notice_line(ui);
+        self.missing_card(ui, jobs, key, dev);
         if !self.corrupt.is_empty() {
             error_label(
                 ui,
@@ -325,6 +334,46 @@ impl MessagesPane {
             View::Contacts => self.contacts_view(ui),
         }
         self.dialogs(ui.ctx());
+    }
+
+    /// A permission the companion lacks: what it is for, how it is granted
+    /// on the phone, and "Grant over ADB" - only on this click, never by
+    /// itself (the user's U2).
+    fn missing_card(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let Some((package, permission)) = self.missing.clone() else {
+            return;
+        };
+        let mut close = false;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.label(crate::messages::permission_text(&permission));
+            ui.horizontal(|ui| {
+                if ui
+                    .button(format!("Grant {permission} over ADB"))
+                    .on_hover_text(format!(
+                        "pm grant {package} android.permission.{permission} - on this phone, now"
+                    ))
+                    .clicked()
+                {
+                    crate::ops::change(
+                        jobs,
+                        key.clone(),
+                        dev.clone(),
+                        crate::jobs::Pane::Apps,
+                        crate::ops::Change::CompanionPermission {
+                            package: package.clone(),
+                            permission: permission.clone(),
+                        },
+                    );
+                    close = true;
+                }
+                if ui.button("Hide").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            self.missing = None;
+        }
     }
 
     /// The last notice (a number in it masked in privacy mode).
@@ -588,7 +637,26 @@ impl MessagesPane {
                 for r in &c.recipients {
                     ui.label(self.num(r));
                 }
-                ui.label(RichText::new(format!("{} characters", c.text.chars().count())).weak());
+                // (counted as the companion counts: UTF-16 units - an emoji
+                // is two; over its 5000 the phone refuses: 012-correctness
+                // Info 6)
+                let units = c.text.encode_utf16().count();
+                if units > crate::messages::MAX_TEXT_UNITS {
+                    ui.colored_label(
+                        crate::theme::palette(ui.ctx()).error,
+                        format!(
+                            "{units} characters (as the phone counts them: an emoji is two) - over {}: the phone refuses it",
+                            crate::messages::MAX_TEXT_UNITS
+                        ),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "{units} characters (as the phone counts them: an emoji is two)"
+                        ))
+                        .weak(),
+                    );
+                }
                 if c.again.is_some() {
                     ui.label("The phone said this message was never accepted. It is sent with its first name (client_ref): if it had gone after all, it is not sent twice.");
                 }

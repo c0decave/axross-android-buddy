@@ -113,6 +113,13 @@ pub struct Phone {
     /// /data/local/tmp (SELinux keeps system_server out of the shared
     /// storage on many phones).
     pub pm_reads_tmp_only: bool,
+    /// Permissions `pm grant` refuses as hard restricted (the app was not
+    /// installed over ADB, Android 10 and later).
+    pub hard_restricted: Vec<String>,
+    /// `sync:` connections open now, and the most open at once (whether
+    /// lanes really ran side by side: a count, never a stopwatch).
+    pub sync_open: usize,
+    pub sync_peak: usize,
 }
 
 impl Default for Phone {
@@ -246,6 +253,9 @@ impl Phone {
             dumpsys: BTreeMap::new(),
             corrupt: false,
             pm_reads_tmp_only: false,
+            hard_restricted: Vec::new(),
+            sync_open: 0,
+            sync_peak: 0,
         }
     }
 

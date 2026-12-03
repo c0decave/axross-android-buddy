@@ -107,6 +107,10 @@ pub struct FakeCompanion {
     pub typed: std::collections::BTreeMap<String, String>,
     /// window.foreground's answer.
     pub foreground: String,
+    /// Runtime permissions it lacks (short names): what needs one is
+    /// answered permission_denied (threads and messages READ_SMS, contacts
+    /// READ_CONTACTS).
+    pub denied: Vec<String>,
     /// The phone's clipboard as clipboard.get reads it.
     pub phone_clip: Option<String>,
     pub phone_clip_image: Option<(String, Vec<u8>)>,
@@ -271,6 +275,7 @@ impl FakeCompanion {
             focus_moves_to: None,
             typed: std::collections::BTreeMap::new(),
             foreground: "com.whatsapp".into(),
+            denied: Vec::new(),
             phone_clip: None,
             phone_clip_image: None,
             clip_activity: false,
@@ -625,6 +630,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     &id,
                     json!({"events": params.get("events").cloned().unwrap_or(json!([]))}),
                 ),
+                "threads.list" | "messages.list" if c.denied.iter().any(|d| d == "READ_SMS") => {
+                    err(&id, "permission_denied", json!({"permission": "READ_SMS"}))
+                }
+                "contacts.list" if c.denied.iter().any(|d| d == "READ_CONTACTS") => {
+                    err(&id, "permission_denied", json!({"permission": "READ_CONTACTS"}))
+                }
                 "threads.list" => ok(&id, json!({"threads": c.threads, "next_offset": null})),
                 "contacts.list" => ok(
                     &id,

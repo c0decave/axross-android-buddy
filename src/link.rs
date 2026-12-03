@@ -567,6 +567,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             foreground: String::new(),
             black_since: Arc::new(Mutex::new(None)),
             secure_said: false,
+            secure_app: String::new(),
+            secure_checked: None,
             mirror_on: false,
             notes: Vec::new(),
             awake_at: None,
@@ -575,6 +577,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             run_password: String::new(),
             inst: None,
             stale: false,
+            no_session: None,
+            own_checked: None,
         };
         sup.run();
         sup.emit(LinkEvent::State(LinkState::Stopped, String::new()));
@@ -593,6 +597,21 @@ struct PhoneRec {
     path: Vec<u8>,
     into: PathBuf,
 }
+
+/// A secret's bytes overwritten, then the string emptied (a password
+/// field's text is not left in freed memory: 012-privacy I5; std only).
+fn wipe(s: &mut String) {
+    let mut v = std::mem::take(s).into_bytes();
+    for b in v.iter_mut() {
+        // (volatile: the writes are not optimised away)
+        // SAFETY: a valid, aligned, exclusively borrowed byte
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    drop(v);
+}
+
+/// Input refused on the companion's own screen (012-security L4).
+pub const OWN_SCREEN: &str = "the companion's own screen is in front: its switches are turned on by the phone's user on the phone itself, never from this computer - not sent";
 
 struct Supervisor {
     id: u64,
@@ -626,8 +645,10 @@ struct Supervisor {
     foreground: String,
     /// Since when the pictures have been black (the decoder sets it).
     black_since: Arc<Mutex<Option<Instant>>>,
-    /// The protected-screen notice is shown.
+    /// The protected-screen notice is shown, for which app, last checked.
     secure_said: bool,
+    secure_app: String,
+    secure_checked: Option<Instant>,
     /// The notification mirror (memory only, off by default).
     mirror_on: bool,
     notes: Vec<remote::Note>,
@@ -646,6 +667,13 @@ struct Supervisor {
     /// The stream is silent past the heartbeat's limit: the picture is
     /// stale, input is paused (chaos BUG-06, BUG-15).
     stale: bool,
+    /// Why there is no companion session (an untrusted or unknown release,
+    /// not installed, ...): said with everything that needs one, never
+    /// just "needs the companion" (the user's U1).
+    no_session: Option<String>,
+    /// The companion's own screen was in front (or not) when last looked
+    /// at, and when: typing does not ask again per key.
+    own_checked: Option<(Instant, bool)>,
 }
 
 enum Outcome {
@@ -653,6 +681,10 @@ enum Outcome {
     Again(String),
     /// The companion cannot be used: mirror.
     Mirror(String),
+    /// The companion's session is there, its screen stream is not (a
+    /// companion before revision 3): screenshots over ADB, the session
+    /// kept for the clipboard, the messages and the rest.
+    Screenshots(String),
     /// The phone's user said no: stop, and say so.
     Declined(String),
     /// Nothing more (an impostor; cancelled).
@@ -679,14 +711,23 @@ impl Supervisor {
     fn run(&mut self) {
         self.list_messengers();
         // (shares a view that ended by an unplug or a crash left behind:
-        // removed at the next connect - review 4, N4-L4)
+        // removed at the next connect - review 4, N4-L4; and recordings
+        // and staged installs a cut or a quit left: 012-privacy L3)
         clean_shares(&self.dev, true);
+        let _ = buddy_device::files::sweep_tmp(&self.dev, &Cancel::new());
         self.run_link();
+        wipe(&mut self.run_password);
+        self.end_phone_rec();
         clean_shares(&self.dev, true);
     }
 
     fn run_link(&mut self) {
         let mut use_companion = self.opts.use_companion;
+        if !use_companion {
+            self.no_session = Some(
+                "the live view runs with screenshots over ADB, as chosen in its settings".into(),
+            );
+        }
         while !self.cancel.is_cancelled() {
             let outcome = if use_companion {
                 self.companion()
@@ -706,6 +747,17 @@ impl Supervisor {
                     log::info!("live view: no companion session ({why}): screenshots over ADB");
                     use_companion = false;
                     self.control = None;
+                    self.no_session = Some(why.clone());
+                    if let Outcome::End(_) = self.mirror(&why) {
+                        return;
+                    }
+                }
+                Outcome::Screenshots(why) => {
+                    // (a trusted companion's session is kept - the trust and
+                    // pin checks passed before it was made; only its screen
+                    // stream is missing: the user's U1)
+                    log::info!("live view: no screen stream ({why}): screenshots over ADB");
+                    use_companion = false;
                     if let Outcome::End(_) = self.mirror(&why) {
                         return;
                     }
@@ -762,13 +814,27 @@ impl Supervisor {
             Ok(i) => i,
             Err(SetupError::NotTrusted { sha256 }) => {
                 self.emit(LinkEvent::Untrusted(sha256));
-                return Outcome::Mirror("the companion on the phone is not a known release".into());
+                // (its version, where the phone says it: a newer companion
+                // than this buddy knows is the usual case)
+                let v = buddy_device::packages::details(&self.dev, setup::PACKAGE)
+                    .ok()
+                    .map(|d| d.version_name)
+                    .filter(|v| !v.is_empty());
+                return Outcome::Mirror(match v {
+                    Some(v) => format!(
+                        "the companion {} on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion pane)",
+                        buddy_adb::text::clean_line(&v, 40)
+                    ),
+                    None => "the companion on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion pane)".into(),
+                });
             }
-            Err(e @ SetupError::NotInstalled) => {
+            Err(SetupError::NotInstalled) => {
                 self.emit(LinkEvent::Companion(Some(
                     "The companion app is not installed".into(),
                 )));
-                return Outcome::Mirror(e.to_string());
+                return Outcome::Mirror(
+                    "the companion app is not installed - install it in the Companion pane".into(),
+                );
             }
             Err(e) => return Outcome::Again(e.to_string()),
         };
@@ -821,9 +887,10 @@ impl Supervisor {
         // (a new session: the old one's wake lock went with it - asked for
         // again at once, review 5, N5-L2)
         self.awake_at = None;
+        self.no_session = None;
         if !h.has("screen.jpeg") {
-            return Outcome::Mirror(
-                "the companion has no screen stream (revision 3 needed)".into(),
+            return Outcome::Screenshots(
+                "the companion is too old for the live picture (revision 3 needed) - update it in the Companion pane; its clipboard and the rest still work".into(),
             );
         }
         if !h.optins.screen {
@@ -961,11 +1028,25 @@ impl Supervisor {
     /// (`screen_switch`), until the phone's user turns it on (true: the
     /// view goes on, and Android's capture dialog asks as always).
     fn wait_declined(&mut self, screen_switch: bool) -> bool {
+        // (the control session is pinged while declined too: a companion
+        // that restarted is connected again by the link's loop, so the view
+        // comes back by itself once the switch is on - 012-robustness I4)
+        let mut pinged = Instant::now();
         while !self.cancel.is_cancelled() {
             self.take_cmds(Duration::from_millis(100));
             self.read_events();
             if screen_switch && self.info.screen {
                 return true;
+            }
+            if pinged.elapsed() >= Duration::from_secs(5) {
+                pinged = Instant::now();
+                let alive = self.control.as_ref().is_some_and(|c| {
+                    c.is_open() && c.call("ping", serde_json::json!({}), Duration::from_secs(3)).is_ok()
+                });
+                if !alive {
+                    log::info!("live view: the companion went away while declined: connecting again");
+                    return true;
+                }
             }
         }
         false
@@ -1232,6 +1313,36 @@ impl Supervisor {
         Ok("opened in the companion app on the phone: turn the switch on there (what was refused is not done by itself - do it again then)".into())
     }
 
+    /// Why something that needs the companion's session can't go: the
+    /// reason there is none (an unknown release, not installed, ...), not
+    /// a bare "needs the companion" (the user's U1).
+    fn needs_session(&self, what: &str) -> String {
+        let why = match (&self.control, &self.no_session) {
+            (Some(c), _) if !c.is_open() => {
+                "the connection to the companion ended - stop and start the live view".to_owned()
+            }
+            (_, Some(why)) => why.clone(),
+            (None, None) => "it is not connected yet - wait a moment, or start the live view".into(),
+            (Some(_), None) => "it does not answer".into(),
+        };
+        format!("{what} needs the companion: {why}")
+    }
+
+    /// Whether the companion's own screen is in front (its switches): the
+    /// computer never taps, types or presses keys there - those switches
+    /// are turned on by the phone's user, on the phone (012-security L4).
+    fn own_screen(&mut self) -> bool {
+        if let Some((at, own)) = self.own_checked
+            && at.elapsed() < Duration::from_millis(300)
+        {
+            return own;
+        }
+        let p = self.front_app();
+        let own = p == setup::PACKAGE || p == setup::DEBUG_PACKAGE;
+        self.own_checked = Some((Instant::now(), own));
+        own
+    }
+
     /// Why a tap can't go: the companion is there, its control is not.
     fn no_control(&mut self) -> String {
         if !self.info.control {
@@ -1250,7 +1361,33 @@ impl Supervisor {
     /// or comes while the picture is stale is dropped and said - never
     /// done later on whatever the screen shows by then (chaos BUG-15).
     fn cmd_at(&mut self, at: Instant, c: Cmd2) {
+        // (nothing the computer types, taps or presses reaches the
+        // companion's own switches: 012-security L4)
+        if matches!(
+            c,
+            Cmd2::Tap(..)
+                | Cmd2::LongPress(..)
+                | Cmd2::Swipe(..)
+                | Cmd2::Key(_)
+                | Cmd2::Keys(..)
+                | Cmd2::Text(_)
+                | Cmd2::Paste(_)
+                | Cmd2::Enter { .. }
+        ) && self.own_screen()
+        {
+            let what = c.input_name().unwrap_or("Input");
+            if c.is_typing() {
+                self.hold_run();
+            }
+            self.emit(LinkEvent::Done(
+                what.into(),
+                Err(OWN_SCREEN.into()),
+            ));
+            return;
+        }
         if let Some(what) = c.input_name() {
+            // (measured after the look at the screen in front: that look
+            // may wait on the phone too - input is never done late)
             let waited = at.elapsed();
             let why = if self.stale {
                 Some("input paused: the phone does not answer - not done".to_owned())
@@ -1497,7 +1634,7 @@ impl Supervisor {
     fn end_run(&mut self) {
         self.run_field = None;
         self.run_broken = false;
-        self.run_password.clear();
+        wipe(&mut self.run_password);
     }
 
     /// The field this typing run is bound to (taken at its first piece).
@@ -1532,7 +1669,7 @@ impl Supervisor {
     /// chooses a field again ([`Cmd2::ends_run`]).
     fn hold_run(&mut self) {
         self.run_broken = true;
-        self.run_password.clear();
+        wipe(&mut self.run_password);
     }
 
     /// Typing is checked against a run's field (and one is bound or held).
@@ -1566,6 +1703,7 @@ impl Supervisor {
                 let whole: String = self.run_password.chars().take(kept - n as usize).collect();
                 return match remote::text_set_in(c, &whole, &f.name) {
                     Ok(()) => {
+                        wipe(&mut self.run_password);
                         self.run_password = whole;
                         Ok(String::new())
                     }
@@ -1632,7 +1770,7 @@ impl Supervisor {
         }
         adb_input(&self.dev, &argv)?;
         if f.password {
-            self.run_password.clear();
+            wipe(&mut self.run_password);
         }
         Ok(String::new())
     }
@@ -1659,6 +1797,7 @@ impl Supervisor {
                     whole.push_str(t);
                     let r = remote::text_set_in(self.control.as_ref().unwrap(), &whole, &f.name);
                     if r.is_ok() {
+                        wipe(&mut self.run_password);
                         self.run_password = whole;
                     }
                     r
@@ -1726,6 +1865,9 @@ impl Supervisor {
                     adb_input(&self.dev, &["keyevent", "66"])?;
                 }
                 TextRun::Other(o) => {
+                    if !self.control.as_ref().is_some_and(|c| c.is_open()) {
+                        return Err(self.needs_session("typing other than plain ASCII"));
+                    }
                     let s = self
                         .control
                         .as_ref()
@@ -1804,7 +1946,7 @@ impl Supervisor {
                     Ok(()) => {
                         // (sent: the next text is a new message, the same
                         // field)
-                        self.run_password.clear();
+                        wipe(&mut self.run_password);
                         Ok(String::new())
                     }
                     Err(CError::Remote { code, .. }) if code == "focus_changed" => {
@@ -1838,10 +1980,8 @@ impl Supervisor {
         if !crate::messenger::valid_package(&package) {
             return Err("not an app".into());
         }
-        if !self.info.companion {
-            return Err(
-                "sharing needs the companion app on the phone (its switch \"share\")".into(),
-            );
+        if !self.info.companion || !self.control.as_ref().is_some_and(|c| c.is_open()) {
+            return Err(self.needs_session("sharing"));
         }
         if !self.info.share {
             self.switch_off("share");
@@ -1897,7 +2037,7 @@ impl Supervisor {
             self.control.as_ref().filter(|c| c.is_open()),
             self.inst.clone(),
         ) else {
-            return Err("reading the phone's clipboard needs the companion".into());
+            return Err(self.needs_session("reading the phone's clipboard"));
         };
         if !self.info.clipboard_get {
             return Err("this companion can't read the clipboard (revision 4 needed)".into());
@@ -1934,7 +2074,10 @@ impl Supervisor {
                     _ => "png",
                 };
                 let p = new_file(&into, "phone-clipboard", ext).map_err(|e| e.to_string())?;
-                std::fs::write(&p, &bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+                let mut f = crate::ops::private_create_new(&p)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                std::io::Write::write_all(&mut f, &bytes)
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
                 Ok(format!("an image: saved as {}", p.display()))
             }
             Err(CError::Remote { code, .. }) if code == "unavailable" => Err(
@@ -1962,8 +2105,11 @@ impl Supervisor {
             self.emit(LinkEvent::Notes(Vec::new()));
             return Ok(String::new());
         }
+        if !self.control.as_ref().is_some_and(|c| c.is_open()) {
+            return Err(self.needs_session("the notification mirror"));
+        }
         let Some(c) = self.control.as_ref().filter(|c| c.is_open()) else {
-            return Err("the notification mirror needs the companion".into());
+            return Err(self.needs_session("the notification mirror"));
         };
         if !self.info.mirror {
             return Err("this companion has no notification mirror (revision 4 needed)".into());
@@ -2113,7 +2259,16 @@ impl Supervisor {
     fn check_secure(&mut self) {
         let since = *self.black_since.lock().unwrap();
         match since {
-            Some(t) if t.elapsed() >= SECURE_AFTER && !self.secure_said => {
+            Some(t) if t.elapsed() >= SECURE_AFTER => {
+                // (said once, then looked at again every 2 s: another
+                // protected app in front gets its own notice - 012-ui I1)
+                if self.secure_said
+                    && self
+                        .secure_checked
+                        .is_some_and(|c| c.elapsed() < Duration::from_secs(2))
+                {
+                    return;
+                }
                 let app = if self.info.foreground && self.info.screen {
                     self.control
                         .as_ref()
@@ -2122,11 +2277,15 @@ impl Supervisor {
                 } else {
                     self.foreground.clone()
                 };
+                self.secure_checked = Some(Instant::now());
                 self.seen_foreground(&app);
-                self.secure_said = true;
-                self.emit(LinkEvent::Secure(Some(crate::messenger::secure_notice(
-                    &app,
-                ))));
+                if !self.secure_said || app != self.secure_app {
+                    self.secure_said = true;
+                    self.emit(LinkEvent::Secure(Some(crate::messenger::secure_notice(
+                        &app,
+                    ))));
+                    self.secure_app = app;
+                }
             }
             None if self.secure_said => {
                 self.secure_said = false;
@@ -2140,11 +2299,14 @@ impl Supervisor {
         if !self.info.clipboard {
             self.switch_off("clipboard");
         }
+        if !self.control.as_ref().is_some_and(|c| c.is_open()) {
+            return Err(self.needs_session("setting the phone's clipboard"));
+        }
         let s = self
             .control
             .as_ref()
             .filter(|s| s.is_open() && self.info.clipboard)
-            .ok_or("the phone's clipboard needs the companion with \"Let the computer set the clipboard\" on")?;
+            .ok_or("the phone's clipboard needs \"Let the computer set the clipboard\" on in the companion app")?;
         let r = remote::clipboard_set(s, t);
         self.via_companion(r)?;
         Ok("set on the phone".into())
@@ -2189,12 +2351,7 @@ impl Supervisor {
                 } else {
                     format!("{stem}-{n}.avi")
                 });
-                std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&p)
-                    .ok()
-                    .map(|f| (f, p))
+                crate::ops::private_create_new(&p).ok().map(|f| (f, p))
             })
             .ok_or_else(|| format!("no new file in {}", dir.display()))?;
         let jobs = self.jobs.clone();
@@ -2291,14 +2448,27 @@ impl Supervisor {
             return;
         }
         let r = self.phone_rec.take().unwrap();
+        self.finish_phone_rec(r);
+    }
+
+    /// A phone recording that ended: pulled (0600 here), then removed
+    /// from the phone; one the pull missed stays and says where (swept at
+    /// a later connect: [`buddy_device::files::sweep_tmp`]).
+    fn finish_phone_rec(&mut self, r: PhoneRec) {
         r.cancel.cancel();
-        let res = buddy_device::files::pull(
+        let mut got = Vec::new();
+        let res = buddy_device::files::pull_many(
             &self.dev,
-            &r.path,
+            std::slice::from_ref(&r.path),
             &r.into,
-            buddy_device::files::Conflict::Skip,
+            &buddy_device::files::Opts {
+                record: true,
+                ..buddy_device::files::Opts::new(buddy_device::files::Conflict::Skip)
+            },
             &Cancel::new(),
             &mut |_| {},
+            &mut buddy_device::files::Report::default(),
+            &mut got,
         )
         .map(|_| format!("saved to {}", r.into.display()))
         .map_err(|e| {
@@ -2307,6 +2477,12 @@ impl Supervisor {
                 String::from_utf8_lossy(&r.path)
             )
         });
+        // (the user's alone: 012-privacy L5)
+        #[cfg(unix)]
+        for c in &got {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&c.pc, std::fs::Permissions::from_mode(0o600));
+        }
         // (removed from the phone only once it is here)
         if res.is_ok()
             && let Ok(rm) = Cmd::new("rm").lit("-f").lit("--").path(&r.path)
@@ -2315,6 +2491,22 @@ impl Supervisor {
         }
         self.emit(LinkEvent::PhoneRecording(false));
         self.emit(LinkEvent::Done("Phone recording".into(), res));
+    }
+
+    /// The view ends with a phone recording running: it is stopped,
+    /// pulled and removed - never left in /data/local/tmp for whoever
+    /// has ADB next (012-privacy L3).
+    fn end_phone_rec(&mut self) {
+        let Some(r) = self.phone_rec.take() else {
+            return;
+        };
+        let pattern = String::from_utf8_lossy(&r.path).into_owned();
+        if let Ok(c) = Cmd::new("pkill").lit("-2").lit("-f").arg(&pattern) {
+            let _ = self.dev.run(&c, &Ctl::timeout(SHORT));
+        }
+        // (screenrecord ends the file after SIGINT: a moment for it)
+        let _ = r.done.recv_timeout(Duration::from_secs(5));
+        self.finish_phone_rec(r);
     }
 }
 

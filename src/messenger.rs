@@ -92,10 +92,11 @@ pub fn known(package: &str) -> Option<&'static Messenger> {
 /// Why Telegram (and the forks built on its Android code, which keep its
 /// menus) shows a protected screen: the three causes, with what the user
 /// can do about each. Never a way around it.
-const TELEGRAM_HELP: &str = "Telegram protects a screen for one of three reasons: \
-(1) Settings → Privacy and Security → Passcode Lock → \"Show App Content in Task Switcher\" is off - that makes every screen protected; turn it on to see Telegram here. \
-(2) Channels and groups with \"Restrict saving content\", set by their admins - only they can change it. \
-(3) Secret chats are always protected - open them on the phone.";
+const TELEGRAM_HELP: &str = "To see Telegram here: Settings → Privacy and Security → Passcode Lock → turn on \"Show App Content in Task Switcher\" (the switch is there only while a passcode is set).\n\
+Telegram protects a screen for one of three reasons:\n\
+• Passcode Lock with \"Show App Content in Task Switcher\" off makes every screen protected (above).\n\
+• Channels and groups with \"Restrict saving content\", set by their admins - only they can change it.\n\
+• Secret chats are always protected - open them on the phone.";
 
 /// Telegram's own packages and the known forks of Telegram for Android
 /// (same settings, same protected screens), with the name they go by.
@@ -126,17 +127,15 @@ fn telegram(package: &str) -> Option<&'static str> {
 /// way around it.
 pub fn secure_notice(package: &str) -> String {
     if let Some(name) = telegram(package) {
-        let help = if name == "Telegram" {
-            TELEGRAM_HELP.to_owned()
+        // (Telegram's own builds - Beta too - by their name; a fork says
+        // so: 012-correctness Info 4)
+        let help = if name.starts_with("Telegram") {
+            TELEGRAM_HELP.replace("Telegram", name)
         } else {
-            TELEGRAM_HELP.replacen(
-                "Telegram protects",
-                &format!("{name} (a Telegram fork) protects"),
-                1,
-            )
+            TELEGRAM_HELP.replace("Telegram", &format!("{name} (a Telegram fork)"))
         };
         return format!(
-            "The picture is black: {name} protects this screen from capture (Android's FLAG_SECURE). {help} Taps and typing still work. The program never works around it."
+            "The picture is black: {name} protects this screen from capture (Android's FLAG_SECURE).\n{help}\nTaps and typing still work. The program never works around it."
         );
     }
     match known(package).filter(|m| !m.secure_help.is_empty()) {
@@ -151,27 +150,34 @@ pub fn secure_notice(package: &str) -> String {
     }
 }
 
-/// Whether a picture (RGBA, `w` x `h`) is black: every sampled pixel dark
-/// and no variation (a dark-mode chat list still has text). Sampled on a
-/// grid, cheap enough for every frame.
+/// Whether a picture (RGBA, `w` x `h`) is black: the samples of the app's
+/// own part dark - the status bar at the top and the navigation bar at
+/// the bottom (about 4 % each) are left out: SystemUI's icons, the clock
+/// and the gesture handle are not secure layers and stay in a protected
+/// app's capture (012-correctness F11) - and at least 98 % of those dark
+/// (a dark-mode chat list still has text). Sampled on a grid, cheap enough
+/// for every frame.
 pub fn is_black(rgba: &[u8], w: usize, h: usize) -> bool {
     if w == 0 || h == 0 || rgba.len() < w * h * 4 {
         return false;
     }
-    let (sx, sy) = ((w / 32).max(1), (h / 48).max(1));
-    let mut y = sy / 2;
-    while y < h {
+    let (top, bottom) = (h * 6 / 100, h - h * 6 / 100);
+    let (sx, sy) = ((w / 32).max(1), ((bottom - top) / 48).max(1));
+    let (mut all, mut lit) = (0usize, 0usize);
+    let mut y = top + sy / 2;
+    while y < bottom {
         let mut x = sx / 2;
         while x < w {
             let i = (y * w + x) * 4;
+            all += 1;
             if rgba[i] > 12 || rgba[i + 1] > 12 || rgba[i + 2] > 12 {
-                return false;
+                lit += 1;
             }
             x += sx;
         }
         y += sy;
     }
-    true
+    all > 0 && lit * 50 <= all
 }
 
 /// The MIME type a file is shared as, by its extension (else a generic
@@ -391,6 +397,17 @@ mod tests {
         }
         assert!(!is_black(&dark_ui, w, h));
         assert!(!is_black(&[], 0, 0));
+        // a protected app's capture keeps SystemUI's status bar (white
+        // icons, the clock) and the gesture handle: still black
+        // (012-correctness F11)
+        let mut bars = black.clone();
+        for y in (0..2).chain(h - 2..h) {
+            for x in (0..w).step_by(3) {
+                let i = (y * w + x) * 4;
+                bars[i..i + 3].copy_from_slice(&[255, 255, 255]);
+            }
+        }
+        assert!(is_black(&bars, w, h));
     }
 
     #[test]
@@ -412,20 +429,21 @@ mod tests {
         ] {
             let n = secure_notice(pkg);
             assert!(n.contains(&format!("{name} protects this screen")), "{n}");
-            // (1) the passcode lock's task-switcher switch, its exact path
+            // the action first, its exact path (only while a passcode is set)
             assert!(
-                n.contains("(1) Settings → Privacy and Security → Passcode Lock → \"Show App Content in Task Switcher\" is off"),
+                n.contains("Settings → Privacy and Security → Passcode Lock → turn on \"Show App Content in Task Switcher\""),
                 "{n}"
             );
-            assert!(n.contains("every screen protected; turn it on"), "{n}");
-            // (2) restricted channels and groups, (3) secret chats
+            assert!(n.contains("only while a passcode is set"), "{n}");
+            // the three causes as a list
+            assert!(n.contains("• Passcode Lock"), "{n}");
             assert!(
                 n.contains(
-                    "(2) Channels and groups with \"Restrict saving content\", set by their admins"
+                    "• Channels and groups with \"Restrict saving content\", set by their admins"
                 ),
                 "{n}"
             );
-            assert!(n.contains("(3) Secret chats are always protected"), "{n}");
+            assert!(n.contains("• Secret chats are always protected"), "{n}");
             assert!(
                 n.contains("FLAG_SECURE") && n.contains("never works around"),
                 "{n}"
@@ -435,6 +453,9 @@ mod tests {
         }
         assert!(secure_notice("tw.nekomimi.nekogram").contains("(a Telegram fork)"));
         assert!(!secure_notice("org.telegram.messenger").contains("fork"));
+        // Telegram's own beta is Telegram, not a fork (012-correctness Info 4)
+        let b = secure_notice("org.telegram.messenger.beta");
+        assert!(b.contains("Telegram Beta protects") && !b.contains("fork"), "{b}");
         // other apps stay generic: no Telegram causes
         for pkg in [
             "com.example.bank",

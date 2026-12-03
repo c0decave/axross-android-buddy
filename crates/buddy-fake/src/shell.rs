@@ -863,6 +863,11 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 args.get(2).map(|a| s(a)).unwrap_or_default(),
             );
             let mut p = ph.lock().unwrap();
+            if sub == "grant" && p.hard_restricted.contains(&perm) {
+                drop(p);
+                sink.err(b"Exception occurred while executing 'grant':\njava.lang.SecurityException: Cannot grant hard restricted non-exempt permission\n")?;
+                return Ok(255);
+            }
             let Some(x) = p.packages.iter_mut().find(|x| x.name == pkg) else {
                 drop(p);
                 sink.err(b"Exception occurred: unknown package\n")?;

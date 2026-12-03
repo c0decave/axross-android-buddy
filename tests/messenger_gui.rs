@@ -256,11 +256,10 @@ fn a_protected_telegram_screen_names_the_three_causes() {
     assert!(notice.contains("Telegram protects this screen"), "{notice}");
     assert!(
         notice.contains(
-            "Settings → Privacy and Security → Passcode Lock → \"Show App Content in Task Switcher\" is off"
+            "Settings → Privacy and Security → Passcode Lock → turn on \"Show App Content in Task Switcher\""
         ),
         "{notice}"
     );
-    assert!(notice.contains("turn it on"), "{notice}");
     assert!(notice.contains("\"Restrict saving content\""), "{notice}");
     assert!(
         notice.contains("Secret chats are always protected"),

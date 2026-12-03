@@ -5,6 +5,19 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## 0.1.2 - unreleased
+
+- **One tap for a switch that is off:** when a tap, a swipe, typing, a
+  paste, the clipboard, a share, the notification mirror or the screen
+  itself is refused because its switch is off on the phone, the Screen tab
+  shows one card ("Remote control is off on the phone") with **Open the
+  switch on the phone**. It opens the companion app there at that switch,
+  marked (`ShellStartActivity --es show_optin <switch>`, a companion with
+  `optins.show`, 0.2.1); only the user's tap turns it on. Input works at
+  once on the same connection; the live view refused for the screen switch
+  goes on by itself. What was refused is never done later. An older
+  companion: the card says which switch to turn on in the app.
+
 ## 0.1.1 - 2026-12-02
 
 The companion shipped with the program and offered for install, a log file

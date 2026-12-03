@@ -5,6 +5,8 @@
 //! states are a small label over it, never a blank or a colour change of
 //! the view.
 
+pub mod switch_card;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -86,6 +88,11 @@ pub struct ScreenPane {
     pub right_click_long_press: bool,
     /// The phone's screen stays on while the view runs (settings).
     pub keep_awake: bool,
+    /// Something was refused because this switch is off on the phone: the
+    /// card offering to open it there (one at a time; gone once it is on).
+    pub switch_card: Option<&'static str>,
+    /// The card's switch was opened on the phone (its button was used).
+    pub switch_opened: bool,
 }
 
 impl Default for ScreenPane {
@@ -128,6 +135,8 @@ impl Default for ScreenPane {
             enter_sent: None,
             right_click_long_press: false,
             keep_awake: false,
+            switch_card: None,
+            switch_opened: false,
         }
     }
 }
@@ -170,6 +179,8 @@ impl ScreenPane {
         self.mirror = false;
         self.notes.clear();
         self.secure = None;
+        self.switch_card = None;
+        self.switch_opened = false;
     }
 
     pub fn event(&mut self, ev: LinkEvent) {
@@ -178,7 +189,33 @@ impl ScreenPane {
                 self.state = s;
                 self.detail = d;
             }
-            LinkEvent::Info(i) => self.info = Some(i),
+            LinkEvent::Info(i) => {
+                // (the switch turned on on the phone: the card goes, and
+                // nothing refused is done now - the user does it again)
+                if let Some(sw) = self.switch_card
+                    && switch_card::is_on(&i, sw)
+                {
+                    self.switch_card = None;
+                    self.switch_opened = false;
+                    let t = if sw == "screen" {
+                        // (the view goes on by itself: the user asked to see it)
+                        "Screen sharing is on now: the view goes on (allow the capture on the phone if it asks).".to_owned()
+                    } else {
+                        format!(
+                            "{} is on now. What was refused was not done: do it again.",
+                            switch_card::names(sw).0
+                        )
+                    };
+                    self.notice = Some((t, false));
+                }
+                self.info = Some(i);
+            }
+            LinkEvent::SwitchOff(sw) => {
+                if self.switch_card != Some(sw) {
+                    self.switch_opened = false;
+                }
+                self.switch_card = Some(sw);
+            }
             LinkEvent::Done(what, r) => {
                 self.notice = Some(match r {
                     Ok(t) => (format!("{what}: {t}"), false),
@@ -281,6 +318,17 @@ impl ScreenPane {
                 error_label(ui, t);
             } else {
                 ui.label(RichText::new(t).weak());
+            }
+        }
+        if let Some(sw) = self.switch_card {
+            let can_open = self.info.as_ref().is_some_and(|i| i.show_optin);
+            match switch_card::card(ui, sw, can_open, self.switch_opened) {
+                Some(switch_card::Choice::Open) => {
+                    self.send(Cmd2::ShowSwitch(sw));
+                    self.switch_opened = true;
+                }
+                Some(switch_card::Choice::Hide) => self.switch_card = None,
+                None => {}
             }
         }
         self.hints(ui, jobs, key, dev);

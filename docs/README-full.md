@@ -233,6 +233,20 @@ you want under *Computer control* - *Share the screen with the computer*,
 in Settings → Accessibility; the app has a button for it) - and click
 **Connect again** on the card.
 
+When a tap, a swipe, a key, typing, a paste, the clipboard, a share, the
+notification mirror or the screen itself is refused because its switch is
+off, the Screen tab shows one card - "Remote control is off on the phone"
+(or the screen, the clipboard, ...) - with **Open the switch on the
+phone**: the companion app opens on the phone scrolled to that switch,
+marked (`am start ... ShellStartActivity --es show_optin <switch>`, a
+companion with the capability `optins.show`). Only your tap on the phone
+turns it on; the program never sets a switch. When the companion says it
+is on, the card goes and input works at once, on the same connection; the
+live view refused for the screen switch goes on by itself (Android still
+asks before the screen is shared). What was refused is never done later
+(no delayed taps): do it again. An older companion can't open its
+switches: the card then says which one to turn on in the app.
+
 ## Themes and designs
 
 **View → Theme** (or **View → Settings…**, with a preview of every theme)

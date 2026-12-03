@@ -111,7 +111,14 @@ under *Computer control*: *Share the screen with the computer*, *Let the
 computer tap, swipe and type* (it also needs "axross companion" turned on
 in Settings → Accessibility; the app has a button for it), and the
 clipboard, sharing, notification and keep-awake switches. Every switch is
-off until you turn it on.
+off until you turn it on. You need not hunt for them: when something is
+refused because its switch is off ("Remote control is off on the phone"),
+the Screen tab offers **Open the switch on the phone** - the companion app
+opens on the phone at that switch, and you turn it on there with one tap
+(the program never switches it). Input works at once, without
+reconnecting; what was refused is not done later, so do it again. (A
+companion older than this feature: the card says which switch to turn on
+in the app.)
 
 ### 6. First run
 

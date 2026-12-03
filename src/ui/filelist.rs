@@ -625,7 +625,7 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                 ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
             let resp = ui.interact(
                 rect,
-                ui.id().with(("row", &l.dir, e.name_bytes())),
+                ui.scope_id().with(("row", &l.dir, e.name_bytes())),
                 Sense::click_and_drag(),
             );
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, sel, &name));

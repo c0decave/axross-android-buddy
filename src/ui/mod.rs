@@ -148,7 +148,9 @@ impl Session {
         self.shell.stop();
         self.screen.stop();
         self.messages.stop();
-        self.files.cancel_all();
+        // (only the jobs that touch the phone: a copy on this computer goes
+        // on through a USB hiccup - 012-robustness L4)
+        self.files.cancel_phone_jobs();
     }
 }
 
@@ -490,14 +492,16 @@ impl App {
                 }
             }
             Event::Transfer { key, id, progress } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
+                if let Some(s) = self.row_session(&key, id) {
                     s.files.progress(id, progress);
                 }
             }
             Event::TransferDone { key, id, result } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
+                let jobs = self.jobs.clone();
+                if let Some(s) = self.row_session(&key, id) {
+                    let k = s.key.clone();
                     s.files
-                        .transfer_done(&self.jobs, &key, s.device.as_ref(), id, result);
+                        .transfer_done(&jobs, &k, s.device.as_ref(), id, result);
                 }
             }
             Event::Packages { key, result } => {
@@ -646,6 +650,18 @@ impl App {
     /// BUG-10), the same phone (hardware serial, build, android_id) gets
     /// the old entry's view state - never its running work; another one is
     /// said.
+    /// The session a job row belongs to: its own, or - its phone came back
+    /// under a new transport and was followed - the one its rows went to
+    /// (012-robustness L1, L4: a job's result is never lost with a session).
+    fn row_session(&mut self, key: &DeviceKey, id: u64) -> Option<&mut Session> {
+        if self.sessions.contains_key(key) {
+            return self.sessions.get_mut(key);
+        }
+        self.sessions
+            .values_mut()
+            .find(|s| s.key.serial == key.serial && s.files.transfers.iter().any(|t| t.id == id))
+    }
+
     fn follow_up(&mut self, key: &DeviceKey) {
         let Some(old_key) = self.following.clone() else {
             return;
@@ -684,7 +700,12 @@ impl App {
             s.shell.carry_view(&old.shell);
             s.logcat.carry_view(&old.logcat);
             s.notice = Some(("The phone is back (connected again).".into(), false));
-        } else if old.identity.is_some() {
+        }
+        // (the job rows go along - their results come to them still, and
+        // the copies and removals a cut job made stay in view:
+        // 012-robustness L1)
+        s.files.carry_rows(old.files);
+        if !same && old.identity.is_some() {
             self.conn_log.push(
                 Some(key.serial.clone()),
                 "another phone came with this serial (its identity is not the one before)",
@@ -766,11 +787,16 @@ impl App {
             self.following = Some(sel);
             self.selected = Some(DeviceKey::of(e));
         }
-        // (gone phones are forgotten unless selected or followed)
+        // (gone phones are forgotten unless selected or followed - or a job
+        // of theirs still runs: it is seen to its end, and can be cancelled -
+        // 012-robustness L4)
         let selected = self.selected.clone();
         let followed = self.following.clone();
         self.sessions.retain(|k, s| {
-            s.present || Some(k) == selected.as_ref() || Some(k) == followed.as_ref()
+            s.present
+                || Some(k) == selected.as_ref()
+                || Some(k) == followed.as_ref()
+                || s.files.transfers.iter().any(|t| t.result.is_none())
         });
         if self.ask.as_ref().is_some_and(|a| {
             self.sessions

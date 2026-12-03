@@ -235,6 +235,7 @@ const DETACHED: &[&str] = &[
     "settings",
     "save",
     "screenshot-save",
+    "delete",
 ];
 
 /// Short reads the user waits for (a listing, opening a phone, a pane's
@@ -258,7 +259,13 @@ const INTERACTIVE: &[&str] = &[
     "log-filter",
     "themes",
     "screenshot",
+    "drives",
 ];
+
+/// A local listing written off after this (a dead network mount blocks a
+/// read_dir for ever: its worker no longer counts against the pool -
+/// 012-robustness L5).
+pub const LOCAL_LIST_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// What a job of the old `spawn` is to the scheduler.
 pub fn legacy_spec(name: &'static str) -> JobSpec {
@@ -268,6 +275,9 @@ pub fn legacy_spec(name: &'static str) -> JobSpec {
         Class::Legacy
     };
     let mut spec = JobSpec::new(name, class);
+    if name == "local-list" {
+        spec = spec.deadline(LOCAL_LIST_DEADLINE);
+    }
     if INTERACTIVE.contains(&name) {
         spec = spec.priority(buddy_rt::Priority::Interactive);
     }

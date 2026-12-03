@@ -53,6 +53,8 @@ pub struct TransferRow {
     pub result: Option<Result<Report, String>>,
     /// The errors' list is open.
     pub open: bool,
+    /// It touches the phone (a change of the phone's connection cancels it).
+    pub phone: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,6 +168,10 @@ pub struct FilesPane {
     pub drop_choice: Option<Vec<PathBuf>>,
     /// This computer's drives (Windows), for the breadcrumb (012-ui L4).
     pub drives: Vec<PathBuf>,
+    /// A local listing asked for while one of that folder runs.
+    local_again: bool,
+    /// What a listing again needs (kept from the last frame).
+    again_with: Option<(Jobs, DeviceKey)>,
     /// Under Wayland winit takes no drop from the desktop: said in the pane.
     wayland: bool,
 }
@@ -284,6 +290,8 @@ impl FilesPane {
             remote_fresh: true,
             drop_choice: None,
             drives: Vec::new(),
+            local_again: false,
+            again_with: None,
             // (winit 0.30 has no drag and drop on Wayland; eframe uses
             // Wayland where WAYLAND_DISPLAY is set)
             wayland: cfg!(all(unix, not(target_os = "macos")))
@@ -319,11 +327,36 @@ impl FilesPane {
             // 012-robustness M1)
             self.local.going();
         }
+        // (one listing of a folder in flight: a refresh while it runs is
+        // done once it is back - a folder that does not answer no longer
+        // takes a worker per refresh: 012-robustness L5)
+        if path == self.local_path && self.local.loading_since.is_some() {
+            self.local_again = true;
+            return;
+        }
         self.local_fresh |= path != self.local_path;
         self.local_edit = path.display().to_string();
         self.local_path = path.clone();
         self.local.loading_since = Some(Instant::now());
         ops::list_local(jobs, key.clone(), path, ListTo::Files);
+    }
+
+    /// A local listing that takes longer than its deadline: said, and the
+    /// pane takes another folder (the worker is written off).
+    fn local_silent(&mut self) {
+        if self
+            .local
+            .loading_since
+            .is_some_and(|t| t.elapsed() > crate::jobs::LOCAL_LIST_DEADLINE)
+        {
+            self.local.loading_since = None;
+            self.local_again = false;
+            let dir = self.local_path.as_os_str().to_string_lossy().into_owned().into_bytes();
+            self.local.failed(
+                dir,
+                "this folder does not answer (a network share that is gone?) - choose another, or Refresh".into(),
+            );
+        }
     }
 
     fn list_remote(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
@@ -431,6 +464,13 @@ impl FilesPane {
             return; // an older request
         }
         self.local.loading_since = None;
+        if std::mem::take(&mut self.local_again) {
+            // (a refresh asked for while it ran: once more, now)
+            self.local.loading_since = Some(Instant::now());
+            if let Some((jobs, key)) = self.again_with.clone() {
+                ops::list_local(&jobs, key, path.clone(), ListTo::Files);
+            }
+        }
         let dir = path.as_os_str().to_string_lossy().into_owned().into_bytes();
         match result {
             Ok(items) => {
@@ -501,6 +541,28 @@ impl FilesPane {
         self.refresh_both(jobs, key, dev);
     }
 
+    /// The job rows of a session that was followed (its phone came back
+    /// under another transport): kept, their numbers too.
+    pub fn carry_rows(&mut self, old: FilesPane) {
+        self.next_id = self.next_id.max(old.next_id);
+        let mut rows = old.transfers;
+        rows.append(&mut self.transfers);
+        self.transfers = rows;
+    }
+
+    /// The jobs that touch the phone cancelled (its connection changed);
+    /// the ones on this computer alone go on.
+    pub fn cancel_phone_jobs(&mut self) {
+        for t in &self.transfers {
+            if t.result.is_none() && t.phone {
+                t.cancel.cancel();
+            }
+        }
+        if let Some(p) = &self.props {
+            p.cancel.cancel();
+        }
+    }
+
     pub fn cancel_all(&mut self) {
         for t in &self.transfers {
             if t.result.is_none() {
@@ -513,6 +575,10 @@ impl FilesPane {
     }
 
     fn new_row(&mut self, label: String) -> (u64, Cancel) {
+        self.new_row_for(label, true)
+    }
+
+    fn new_row_for(&mut self, label: String, phone: bool) -> (u64, Cancel) {
         // (at most 50 ended rows kept: a day of drops is no longer laid out
         // every frame - 012-robustness L7)
         let ended = self.transfers.iter().filter(|t| t.result.is_some()).count();
@@ -537,6 +603,7 @@ impl FilesPane {
             cancel: cancel.clone(),
             result: None,
             open: false,
+            phone,
         });
         (id, cancel)
     }
@@ -549,7 +616,8 @@ impl FilesPane {
                 format!("Delete {} item(s) on the phone", paths.len())
             }
         };
-        let (id, cancel) = self.new_row(label);
+        let phone = matches!(what, ops::DeleteWhat::Phone { .. });
+        let (id, cancel) = self.new_row_for(label, phone);
         ops::delete_job(jobs, key.clone(), id, what, cancel);
     }
 
@@ -564,7 +632,8 @@ impl FilesPane {
         job: FileJob,
         identity: Option<buddy_device::identity::Identity>,
     ) {
-        let (id, cancel) = self.new_row(job.label());
+        let phone = !matches!((&job.srcs, &job.dest), (Srcs::Pc(_), Dest::Pc(_)));
+        let (id, cancel) = self.new_row_for(job.label(), phone);
         ops::file_job(jobs, key.clone(), dev.cloned(), id, job, identity, cancel);
     }
 
@@ -872,6 +941,8 @@ impl FilesPane {
         phones: &Phones,
         out: &mut Vec<FilesOut>,
     ) {
+        self.again_with = Some((jobs.clone(), key.clone()));
+        self.local_silent();
         self.keys(ui, jobs, key, dev, ask, out);
         ui.horizontal_wrapped(|ui| {
             if ui

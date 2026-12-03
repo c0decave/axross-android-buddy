@@ -188,6 +188,37 @@ release's review round.
 - Molly, Element X and Threema Work are known messengers; Signal's help
   no longer says screen security is on by default.
 
+### Confirmation review of the fix round
+
+- **Names that are one name under Unicode folding** get a number too:
+  the phone's storage (Android 11+: NFD plus full case folding) and macOS
+  (normalisation-blind) take `Straße` and `STRASSE`, `café` written
+  composed and decomposed, or `ﬁle` and `FILE` as one name; a big move
+  removed one of them. Each target compares names its own way now - the
+  phone and macOS by NFD and full case folding, Windows by NTFS's upper
+  case without normalisation, Linux by bytes - and a name that is not
+  Unicode is hashed in a move. NFD comes from `icu_normalizer`, already
+  in the program through url (no new crate). A rename between such names
+  works where the name finds the file itself.
+- **A move onto something there whose identity can't be read is refused**
+  with the reason ("can't say whether it is this file or folder under
+  another name"): Android 5 without `stat -c`, or a Windows volume where
+  the system resolves no path (some RAM disks, Dokan or WinFsp mounts).
+  Copies go on - a file copied onto itself keeps its content.
+- **No tap on the companion's own screen without its session either:** in
+  ADB-input mode the window in front is read with `dumpsys window
+  windows` (on the live view's thread, at most every 300 ms).
+- **A case-only rename on the phone cut half-way** names the hidden file
+  it left (`.buddy-rename-…`), and the folder's next listing gives it its
+  new name; a new name taken meanwhile keeps the old one.
+- An in-phone move into a folder that is a link (`/sdcard`) is a rename
+  again; Android 5 installs without `cmd` no longer pass `-g`; the
+  settings are written at the close in at most half a second; Windows
+  offers a drive plugged in later; job rows never share an id across a
+  replug.
+- The README's pictures are made again from this release, and making them
+  is a release step.
+
 ## 0.1.1 - 2026-12-02
 
 The companion shipped with the program and offered for install, a log file

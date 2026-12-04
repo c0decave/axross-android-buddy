@@ -505,8 +505,11 @@ fn a_bug_report_with_progress_into_a_private_zip() {
     let id = f.add_phone("BUGSERIAL1", p);
     let dir = temp("bug");
     let mut g = Gui::new(&f, &dir);
+    // (the reports' own folder: the settings are saved beside them)
+    let rep = dir.join("reports");
+    std::fs::create_dir_all(&rep).unwrap();
     let key = g.tools();
-    start_bug(&mut g, &key, &dir);
+    start_bug(&mut g, &key, &rep);
     let est = g.app.sessions[&key]
         .tools
         .estimate
@@ -521,7 +524,7 @@ fn a_bug_report_with_progress_into_a_private_zip() {
     };
     assert_eq!(size, 300_000);
     assert!(note.is_none(), "{note:?}");
-    assert_eq!(path.parent().unwrap(), dir);
+    assert_eq!(path.parent().unwrap(), rep);
     let name = path.file_name().unwrap().to_string_lossy().into_owned();
     assert!(
         name.starts_with("bugreport-phone-") && name.ends_with(".zip"),
@@ -537,7 +540,7 @@ fn a_bug_report_with_progress_into_a_private_zip() {
         0o600
     );
     // no part file left; the phone's copy gone
-    let left: Vec<_> = std::fs::read_dir(&dir)
+    let left: Vec<_> = std::fs::read_dir(&rep)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|n| n.contains(".part"))
@@ -553,7 +556,7 @@ fn a_bug_report_with_progress_into_a_private_zip() {
         "the phone's copy is still there"
     );
     // a second one: a new name, never over the first
-    start_bug(&mut g, &key, &dir);
+    start_bug(&mut g, &key, &rep);
     let BugEvent::Done { path: second, .. } = bug_until_end(&mut g, &key, Duration::from_secs(20))
     else {
         panic!()
@@ -574,8 +577,11 @@ fn a_bug_report_cancelled_leaves_nothing() {
     let id = f.add_phone("BUG2", p);
     let dir = temp("bugcancel");
     let mut g = Gui::new(&f, &dir);
+    // (the reports' own folder: the settings are saved beside them)
+    let rep = dir.join("reports");
+    std::fs::create_dir_all(&rep).unwrap();
     let key = g.tools();
-    start_bug(&mut g, &key, &dir);
+    start_bug(&mut g, &key, &rep);
     g.until(Duration::from_secs(10), "gathering", |a| {
         a.sessions[&key]
             .tools
@@ -602,7 +608,7 @@ fn a_bug_report_cancelled_leaves_nothing() {
     assert!(note.contains("nothing was saved"), "{note}");
     assert!(note.contains("background"), "{note}");
     assert_eq!(
-        std::fs::read_dir(&dir).unwrap().count(),
+        std::fs::read_dir(&rep).unwrap().count(),
         0,
         "a file was left"
     );
@@ -622,14 +628,17 @@ fn bug_report_failures_are_said() {
     let id = f.add_phone("BUG3", p);
     let dir = temp("bugfail");
     let mut g = Gui::new(&f, &dir);
+    // (the reports' own folder: the settings are saved beside them)
+    let rep = dir.join("reports");
+    std::fs::create_dir_all(&rep).unwrap();
     let key = g.tools();
-    start_bug(&mut g, &key, &dir);
+    start_bug(&mut g, &key, &rep);
     let r = bug_until_end(&mut g, &key, Duration::from_secs(10));
     assert!(
         matches!(&r, BugEvent::Failed(e) if e.contains("no space")),
         "{r:?}"
     );
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&rep).unwrap().count(), 0);
 
     // no bugreportz
     {
@@ -638,17 +647,17 @@ fn bug_report_failures_are_said() {
         p.tools.bugreport.fail = None;
         p.tools.bugreport.missing = true;
     }
-    start_bug(&mut g, &key, &dir);
+    start_bug(&mut g, &key, &rep);
     let r = bug_until_end(&mut g, &key, Duration::from_secs(10));
     assert!(
         matches!(&r, BugEvent::Failed(e) if e.contains("bugreportz")),
         "{r:?}"
     );
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&rep).unwrap().count(), 0);
 
     // a folder that does not exist
     f.phone(id).lock().unwrap().tools.bugreport.missing = false;
-    start_bug(&mut g, &key, &dir.join("nope"));
+    start_bug(&mut g, &key, &rep.join("nope"));
     let r = bug_until_end(&mut g, &key, Duration::from_secs(10));
     assert!(
         matches!(&r, BugEvent::Failed(e) if e.contains("nope")),
@@ -688,8 +697,11 @@ fn a_bug_report_ends_when_the_phone_goes() {
     let id = f.add_phone("BUG4", p);
     let dir = temp("bugunplug");
     let mut g = Gui::new(&f, &dir);
+    // (the reports' own folder: the settings are saved beside them)
+    let rep = dir.join("reports");
+    std::fs::create_dir_all(&rep).unwrap();
     let key = g.tools();
-    start_bug(&mut g, &key, &dir);
+    start_bug(&mut g, &key, &rep);
     g.until(Duration::from_secs(10), "gathering", |a| {
         a.sessions[&key]
             .tools
@@ -704,7 +716,7 @@ fn a_bug_report_ends_when_the_phone_goes() {
     for _ in 0..40 {
         g.frame();
     }
-    let parts: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    let parts: Vec<_> = std::fs::read_dir(&rep).unwrap().collect();
     assert!(parts.is_empty(), "{parts:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

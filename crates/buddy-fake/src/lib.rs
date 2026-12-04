@@ -15,11 +15,13 @@
 
 pub mod chaos;
 pub mod companion;
+pub mod keyguard;
 mod phone;
 mod shell;
 mod sync;
 
 pub use companion::{Consent, FakeCompanion, FakeField};
+pub use keyguard::{FakeKeyguard, FakeLock};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
 
 /// The 1x1 PNG the fake's screencap gives.

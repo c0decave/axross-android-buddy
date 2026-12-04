@@ -381,8 +381,69 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
-        // (the phone's input: recorded in `commands`, nothing more)
-        "input" => Ok(0),
+        // (the phone's input: recorded in `commands`; a lock screen, when
+        // the phone has one, takes it)
+        "input" => {
+            let a: Vec<String> = args.iter().map(|x| s(x)).collect();
+            let r = match ph.lock().unwrap().keyguard.as_mut() {
+                Some(k) => k.input(&a),
+                None => Ok(()),
+            };
+            match r {
+                Ok(()) => Ok(0),
+                Err(e) => {
+                    sink.err(format!("{e}\n").as_bytes())?;
+                    Ok(1)
+                }
+            }
+        }
+        "wm" if args.first().map(|a| a.as_slice()) == Some(b"dismiss-keyguard") => {
+            if let Some(k) = ph.lock().unwrap().keyguard.as_mut() {
+                k.dismiss();
+            }
+            Ok(0)
+        }
+        "dumpsys"
+            if ph.lock().unwrap().keyguard.is_some()
+                && matches!(
+                    args.iter()
+                        .map(|a| s(a))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .as_str(),
+                    "window policy" | "power" | "lock_settings"
+                ) =>
+        {
+            let k = ph.lock().unwrap().keyguard.clone().unwrap();
+            let t = match s(&args[0]).as_str() {
+                "window" => k.window_policy(),
+                "power" => k.power(),
+                _ => k.lock_settings(),
+            };
+            sink.out(t.as_bytes())?;
+            Ok(0)
+        }
+        "uiautomator" if args.first().map(|a| a.as_slice()) == Some(b"dump") => {
+            let dump = ph
+                .lock()
+                .unwrap()
+                .keyguard
+                .as_ref()
+                .map(|k| k.ui_dump())
+                .unwrap_or_else(|| Some("<hierarchy/>".into()));
+            let Some(xml) = dump else {
+                sink.err(b"ERROR: null root node returned by UiTestAutomationBridge.\n")?;
+                return Ok(1);
+            };
+            if let Some(path) = args.get(1) {
+                ph.lock()
+                    .unwrap()
+                    .files
+                    .insert(normalize(path), Node::file(xml.as_bytes()));
+            }
+            sink.out(b"UI hierchary dumped to: file\n")?;
+            Ok(0)
+        }
         "pkill" => Ok(0),
         "date" if args.first().map(|a| a.as_slice()) == Some(b"+%s") => {
             let now = std::time::SystemTime::now()
@@ -777,7 +838,9 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         }
         "settings" => {
             let k = args.last().map(|a| s(a)).unwrap_or_default();
+            let given = ph.lock().unwrap().secure_settings.get(&k).cloned();
             let v = match k.as_str() {
+                _ if given.is_some() => given.unwrap_or_default(),
                 "private_dns_mode" => "hostname".to_owned(),
                 "private_dns_specifier" => "dns.example".to_owned(),
                 "android_id" => {

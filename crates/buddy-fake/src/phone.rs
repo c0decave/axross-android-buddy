@@ -126,6 +126,10 @@ pub struct Phone {
     /// lanes really ran side by side: a count, never a stopwatch).
     pub sync_open: usize,
     pub sync_peak: usize,
+    /// The lock screen (None: `input` is only recorded, as before).
+    pub keyguard: Option<crate::FakeKeyguard>,
+    /// `settings get secure <name>`'s answers beyond the defaults.
+    pub secure_settings: BTreeMap<String, String>,
 }
 
 impl Default for Phone {
@@ -264,6 +268,8 @@ impl Phone {
             hard_restricted: Vec::new(),
             sync_open: 0,
             sync_peak: 0,
+            keyguard: None,
+            secure_settings: BTreeMap::new(),
         }
     }
 

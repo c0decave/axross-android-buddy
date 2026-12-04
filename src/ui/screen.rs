@@ -5,6 +5,7 @@
 //! states are a small label over it, never a blank or a colour change of
 //! the view.
 
+pub mod audio_row;
 pub mod switch_card;
 
 use std::path::Path;
@@ -97,6 +98,8 @@ pub struct ScreenPane {
     pub switch_card: Option<&'static str>,
     /// The card's switch was opened on the phone (its button was used).
     pub switch_opened: bool,
+    /// Phone audio here (off by default; goes with the live view).
+    pub audio: audio_row::AudioPane,
 }
 
 impl Default for ScreenPane {
@@ -142,6 +145,7 @@ impl Default for ScreenPane {
             keep_awake: false,
             switch_card: None,
             switch_opened: false,
+            audio: audio_row::AudioPane::default(),
         }
     }
 }
@@ -178,6 +182,8 @@ impl ScreenPane {
         if let Some(l) = self.link.take() {
             l.stop();
         }
+        // (the phone audio goes with the view)
+        self.audio.stop();
         self.adb_control = false;
         self.state = LinkState::Stopped;
         // (the mirror's notifications are memory only: gone with the view)
@@ -308,6 +314,8 @@ impl ScreenPane {
             ui.ctx().request_repaint_after(crate::messenger::BATCH);
         }
         self.toolbar(ui, jobs, key, dev, pc);
+        let live = self.link.is_some();
+        self.audio.ui(ui, jobs, key, dev, live);
         self.messenger_bar(ui, pc);
         if let Some(t) = &self.secure {
             let pal = crate::theme::palette(ui.ctx());

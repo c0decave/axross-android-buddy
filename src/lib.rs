@@ -2,6 +2,7 @@
 //! See SPEC.md for the architecture; the freeze rule (section 9) is the one
 //! every change is measured against.
 
+pub mod audio;
 pub mod backoff;
 pub mod companion_get;
 pub mod connlog;
@@ -29,6 +30,12 @@ pub mod update;
 const _: () = assert!(
     buddy_companion::setup::pinned(buddy_companion::setup::NEEDED_RELEASE),
     "the companion release the live view needs (setup::NEEDED_RELEASE) is not in setup::PINNED: pin its SHA-256 before a release"
+);
+// ... nor while the phone audio's helper has none (audio::helper::PINNED).
+#[cfg(feature = "release")]
+const _: () = assert!(
+    audio::helper::pinned(audio::helper::AUDIO_RELEASE),
+    "the phone audio's helper (audio::helper::AUDIO_RELEASE) is not in audio::helper::PINNED: pin its SHA-256 before a release"
 );
 pub mod ui;
 

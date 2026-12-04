@@ -629,6 +629,11 @@ impl App {
                     }
                 }
             }
+            Event::Audio { key, id, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.screen.audio.event(id, ev);
+                }
+            }
             Event::Link { key, link, ev } => {
                 let result = matches!(
                     ev,
@@ -1106,6 +1111,9 @@ impl App {
             st.enter_sends = s.screen.enter_sends.clone();
             st.right_click_long_press = s.screen.right_click_long_press;
             st.keep_awake = s.screen.keep_awake;
+            st.audio_device = s.screen.audio.device.clone();
+            st.audio_volume = s.screen.audio.volume;
+            st.audio_keep_playing = s.screen.audio.keep_playing;
             st.privacy = s.messages.privacy;
             st.preview = s.files.preview_on;
             st.conflict = match s.files.conflict {
@@ -1686,6 +1694,13 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.screen.enter_sends = st.enter_sends.clone();
     s.screen.right_click_long_press = st.right_click_long_press;
     s.screen.keep_awake = st.keep_awake;
+    s.screen.audio.device = st.audio_device.clone();
+    s.screen.audio.volume = if st.audio_volume.is_finite() {
+        st.audio_volume.clamp(0.0, 2.0)
+    } else {
+        1.0
+    };
+    s.screen.audio.keep_playing = st.audio_keep_playing;
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.show_hidden = st.show_hidden;

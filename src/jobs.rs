@@ -172,6 +172,13 @@ pub enum Event {
         package: String,
         result: Result<buddy_device::packages::Details, String>,
     },
+    /// The phone audio's worker (crate::audio); id 0: the devices and
+    /// download jobs.
+    Audio {
+        key: DeviceKey,
+        id: u64,
+        ev: crate::audio::AudioEvent,
+    },
     /// The live view's worker (crate::link).
     Link {
         key: DeviceKey,
@@ -224,7 +231,15 @@ pub fn worker_id() -> u64 {
 
 /// Work that does not end by itself: a thread of its own, outside the
 /// pool's limit (S5-S7 make them supervised children).
-const STREAMS: &[&str] = &["hub", "fastboot-hub", "logcat", "link", "messages", "shell"];
+const STREAMS: &[&str] = &[
+    "hub",
+    "fastboot-hub",
+    "logcat",
+    "link",
+    "messages",
+    "shell",
+    "audio",
+];
 
 /// Changes the user asked for: closing the program does not cancel them -
 /// the process exit ends them, as before the runtime (the quit dialog asks
@@ -263,6 +278,7 @@ const INTERACTIVE: &[&str] = &[
     "themes",
     "screenshot",
     "drives",
+    "audio-devices",
 ];
 
 /// A local listing written off after this (a dead network mount blocks a

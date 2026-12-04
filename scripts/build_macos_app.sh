@@ -14,6 +14,8 @@
 # against its pin when it was downloaded (scripts/fetch_companion.py) - into
 # the .app's Resources (where the program looks for it) and beside the .app
 # in the DMG, with packaging/COMPANION.txt.
+# AUDIO_JAR (required): the phone audio's helper (scripts/fetch_companion.py
+# --audio) - into the .app's Resources (where the program looks for it).
 # APP_ONLY=1 builds the .app alone (no hdiutil: for a check on any system).
 # STAGE_ONLY=1 builds the DMG's folder as OUTDIR/NAME.dmg-folder and stops
 # before hdiutil (the release test checks what the DMG would hold).
@@ -31,6 +33,12 @@ case "$APK_NAME" in
     axross-android-companion-*.apk) ;;
     *) echo "::error::$APK_NAME is not a companion APK's name" >&2; exit 1 ;;
 esac
+JAR="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
+JAR_NAME="$(basename -- "$JAR")"
+case "$JAR_NAME" in
+    axross-adb-audio-*.jar) ;;
+    *) echo "::error::$JAR_NAME is not the audio helper's name" >&2; exit 1 ;;
+esac
 
 APP="$OUTDIR/axross-android-buddy.app"
 rm -rf -- "$APP"
@@ -40,6 +48,7 @@ install -m 0644 -- "$HERE/LICENSE" "$APP/Contents/Resources/LICENSE"
 install -m 0644 -- "$THIRD" "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 install -m 0644 -- "$APK" "$APP/Contents/Resources/$APK_NAME"
 install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$APP/Contents/Resources/COMPANION.txt"
+install -m 0644 -- "$JAR" "$APP/Contents/Resources/$JAR_NAME"
 sed -e "s/@VERSION@/$VERSION/g" -- "$HERE/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 echo ">>> $APP"

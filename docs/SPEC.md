@@ -549,6 +549,41 @@ Shannon modems):
   screen, in a copy and in a masked export; Research Mode and Reveal do not lift it.
 - SMS PDUs (encode, decode, AT+CMGS after the prompt) and USSD (always asks).
 
+### 4.8 Phone audio (0.2.0)
+
+The phone's sound on the PC during the live view, as scrcpy does it
+(README-full "Phone audio"; the companion's docs/ADB-AUDIO.md).
+
+- **The way (decided 2026-12-04).** A helper started over ADB with
+  `app_process` as the shell (`axross-adb-audio`, built in the companion
+  repository, released beside its APK, SHA-256 pinned in
+  `src/audio/helper.rs`, checked before every push and on the phone).
+  Considered and not taken: the companion capturing through
+  MediaProjection + AudioPlaybackCapture - a consent dialog per stream,
+  a new RECORD_AUDIO permission in the app, no way to mute the phone,
+  Android 10+ only through the companion's foreground service; the
+  helper needs no app, works without the companion, and on Android 13+
+  keeps Android's rules for apps that refuse capture as well.
+- **Capture:** Android 13+ playback capture (an audio policy's loopback
+  mix; LOOP_BACK_RENDER keeps the phone playing and leaves out apps that
+  opted out; LOOP_BACK mutes the phone and takes all); Android 11/12 the
+  remote submix (mutes the phone, takes all; Android 11: the shell's
+  activity in front while it starts). No calls, no microphone.
+- **Transport:** raw PCM, 48 kHz stereo s16le (1.5 Mbit/s), over a random
+  abstract socket the helper serves to uid 0/2000 only. No codec: no new
+  native library, nothing to decode; Opus would save bandwidth that USB
+  and Wi-Fi have.
+- **PC:** a jitter buffer (`buddy_media::audio`, target 50 ms, at most 170
+  ms - the oldest dropped), drift control by the smoothed fill level
+  (resampling up to ±0.5 %), cubic resampling to the device's rate, a
+  ramped volume; output through cpal (axross-amp's reviewed stack) on one
+  worker thread that owns the stream. Video is shown as it comes: the
+  audio's constant delay is the A/V offset and does not drift.
+- **Behaviour:** off by default, never remembered as on; reconnects 5
+  times; a missing or vanished output device stops it (never another
+  device by itself); stopped with the view, an unplug or the program.
+  Nothing recorded, nothing of the sound logged.
+
 ## 5. Companion protocol extension: protocol 2, revision 3
 
 Everything below is an **addition old clients ignore**. The new frame kind is sent only on a
@@ -1056,7 +1091,7 @@ amp. No GPL code is linked. platform-tools are not shipped; the user installs th
 | D1 | Revision 3 ships as companion **0.2.0** in the same APK; every new feature is off by default |
 | D2 | v1: **JPEG frames only**. H.264 later through Cisco's prebuilt OpenH264, downloaded only on the user's explicit request; the decoder interface allows it (section 6) |
 | D3 | Direct USB without an adb server: deferred to P8 |
-| D4 | No shell-uid helper |
+| D4 | No shell-uid helper - changed for 0.2.0 by the user's roadmap: phone audio (4.8) runs one (`axross-adb-audio`, the companion's release asset, pinned), only on the user's explicit choice on the PC |
 | D5 | The DNS observer is a **separate APK**; the companion keeps "no network" |
 | D6 | Reverse DNS on the PC: off by default |
 | D7 | Drag out to the OS: "Save to…" in v1 |

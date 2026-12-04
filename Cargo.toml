@@ -75,6 +75,12 @@ axross-buddy-media.workspace = true
 axross-buddy-messages.workspace = true
 axross-buddy-modem.workspace = true
 axross-buddy-rt.workspace = true
+# (phone audio's output, src/audio/output.rs: axross-amp's reviewed audio
+# stack, the same version - ALSA on Linux (libasound.so.2 at run time),
+# CoreAudio on macOS, WASAPI on Windows. Default features only: no JACK,
+# PipeWire, PulseAudio or ASIO crates. Its 11 new crates are amp's reviewed
+# baseline entries, reviewed again for this tree - security/cargo_baseline)
+cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
 dirs = "7.0.0"
 eframe = "0.37.0"

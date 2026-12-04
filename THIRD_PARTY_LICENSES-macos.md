@@ -36,10 +36,13 @@ LICENSE (Apache-2.0).
 | core-foundation-sys | 0.8.7 | MIT OR Apache-2.0 |
 | core-graphics | 0.23.2 | MIT OR Apache-2.0 |
 | core-graphics-types | 0.1.3 | MIT OR Apache-2.0 |
+| coreaudio-rs | 0.14.2 | MIT/Apache-2.0 |
+| cpal | 0.18.2 | Apache-2.0 |
 | crc32fast | 1.5.4 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
+| dasp_sample | 0.11.0 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
 | dispatch | 0.2.0 | MIT |
@@ -109,6 +112,7 @@ LICENSE (Apache-2.0).
 | litrs | 1.0.1 | MIT OR Apache-2.0 |
 | lock_api | 0.4.14 | MIT OR Apache-2.0 |
 | log | 0.4.35 | MIT OR Apache-2.0 |
+| mach2 | 0.6.0 | BSD-2-Clause OR MIT OR Apache-2.0 |
 | memchr | 2.8.3 | Unlicense OR MIT |
 | memmap2 | 0.9.12 | MIT OR Apache-2.0 |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 |
@@ -123,6 +127,9 @@ LICENSE (Apache-2.0).
 | objc2 | 0.6.5 | MIT |
 | objc2-app-kit | 0.2.2 | MIT |
 | objc2-app-kit | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-audio-toolbox | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-core-audio | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
+| objc2-core-audio-types | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-core-data | 0.2.2 | MIT |
 | objc2-core-foundation | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
 | objc2-core-graphics | 0.3.2 | Zlib OR Apache-2.0 OR MIT |
@@ -259,7 +266,7 @@ their licence texts are below, under that crate.
 
 ## The texts
 
-### accesskit 0.25.2 (standard text: Apache-2.0), accesskit_consumer 0.39.2 (standard text: Apache-2.0), accesskit_macos 0.27.2 (standard text: Apache-2.0), accesskit_winit 0.34.2 (standard text: Apache-2.0), dispatch2 0.3.1 (standard text: Apache-2.0), ecolor 0.37.0 (standard text: Apache-2.0), eframe 0.37.0 (standard text: Apache-2.0), egui 0.37.0 (standard text: Apache-2.0), egui-wgpu 0.37.0 (standard text: Apache-2.0), egui-winit 0.37.0 (standard text: Apache-2.0), egui_glow 0.37.0 (standard text: Apache-2.0), egui_system_font_provider 0.37.0 (standard text: Apache-2.0), emath 0.37.0 (standard text: Apache-2.0), epaint 0.37.0 (standard text: Apache-2.0), epaint_default_fonts 0.37.0 (standard text: Apache-2.0), objc2-app-kit 0.3.2 (standard text: Apache-2.0), objc2-core-foundation 0.3.2 (standard text: Apache-2.0), objc2-core-graphics 0.3.2 (standard text: Apache-2.0), objc2-core-text 0.3.2 (standard text: Apache-2.0), objc2-io-surface 0.3.2 (standard text: Apache-2.0), objc2-metal 0.3.2 (standard text: Apache-2.0), objc2-quartz-core 0.3.2 (standard text: Apache-2.0), profiling 1.0.18 (standard text: Apache-2.0), spirv 0.4.0+sdk-1.4.341.0 (standard text: Apache-2.0)
+### accesskit 0.25.2 (standard text: Apache-2.0), accesskit_consumer 0.39.2 (standard text: Apache-2.0), accesskit_macos 0.27.2 (standard text: Apache-2.0), accesskit_winit 0.34.2 (standard text: Apache-2.0), dasp_sample 0.11.0 (standard text: Apache-2.0), dispatch2 0.3.1 (standard text: Apache-2.0), ecolor 0.37.0 (standard text: Apache-2.0), eframe 0.37.0 (standard text: Apache-2.0), egui 0.37.0 (standard text: Apache-2.0), egui-wgpu 0.37.0 (standard text: Apache-2.0), egui-winit 0.37.0 (standard text: Apache-2.0), egui_glow 0.37.0 (standard text: Apache-2.0), egui_system_font_provider 0.37.0 (standard text: Apache-2.0), emath 0.37.0 (standard text: Apache-2.0), epaint 0.37.0 (standard text: Apache-2.0), epaint_default_fonts 0.37.0 (standard text: Apache-2.0), objc2-app-kit 0.3.2 (standard text: Apache-2.0), objc2-audio-toolbox 0.3.2 (standard text: Apache-2.0), objc2-core-audio 0.3.2 (standard text: Apache-2.0), objc2-core-audio-types 0.3.2 (standard text: Apache-2.0), objc2-core-foundation 0.3.2 (standard text: Apache-2.0), objc2-core-graphics 0.3.2 (standard text: Apache-2.0), objc2-core-text 0.3.2 (standard text: Apache-2.0), objc2-io-surface 0.3.2 (standard text: Apache-2.0), objc2-metal 0.3.2 (standard text: Apache-2.0), objc2-quartz-core 0.3.2 (standard text: Apache-2.0), profiling 1.0.18 (standard text: Apache-2.0), spirv 0.4.0+sdk-1.4.341.0 (standard text: Apache-2.0)
 
 ```text
 Apache License
@@ -464,7 +471,7 @@ Apache License
    limitations under the License.
 ```
 
-### accesskit 0.25.2 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_macos 0.27.2 (standard text: MIT), block2 0.5.1 (standard text: MIT), block2 0.6.2 (standard text: MIT), color 0.3.3 (LICENSE-MIT), dispatch 0.2.0 (standard text: MIT), dispatch2 0.3.1 (standard text: MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), objc-sys 0.3.5 (standard text: MIT), objc2 0.5.3 (standard text: MIT), objc2 0.6.5 (standard text: MIT), objc2-app-kit 0.2.2 (standard text: MIT), objc2-app-kit 0.3.2 (standard text: MIT), objc2-core-data 0.2.2 (standard text: MIT), objc2-core-foundation 0.3.2 (standard text: MIT), objc2-core-graphics 0.3.2 (standard text: MIT), objc2-core-image 0.2.2 (standard text: MIT), objc2-core-text 0.3.2 (standard text: MIT), objc2-encode 4.1.0 (standard text: MIT), objc2-foundation 0.2.2 (standard text: MIT), objc2-foundation 0.3.2 (standard text: MIT), objc2-io-surface 0.3.2 (standard text: MIT), objc2-metal 0.2.2 (standard text: MIT), objc2-metal 0.3.2 (standard text: MIT), objc2-quartz-core 0.2.2 (standard text: MIT), objc2-quartz-core 0.3.2 (standard text: MIT), profiling 1.0.18 (standard text: MIT), qrcodegen 1.8.0 (standard text: MIT)
+### accesskit 0.25.2 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_macos 0.27.2 (standard text: MIT), block2 0.5.1 (standard text: MIT), block2 0.6.2 (standard text: MIT), color 0.3.3 (LICENSE-MIT), dasp_sample 0.11.0 (standard text: MIT), dispatch 0.2.0 (standard text: MIT), dispatch2 0.3.1 (standard text: MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), objc-sys 0.3.5 (standard text: MIT), objc2 0.5.3 (standard text: MIT), objc2 0.6.5 (standard text: MIT), objc2-app-kit 0.2.2 (standard text: MIT), objc2-app-kit 0.3.2 (standard text: MIT), objc2-audio-toolbox 0.3.2 (standard text: MIT), objc2-core-audio 0.3.2 (standard text: MIT), objc2-core-audio-types 0.3.2 (standard text: MIT), objc2-core-data 0.2.2 (standard text: MIT), objc2-core-foundation 0.3.2 (standard text: MIT), objc2-core-graphics 0.3.2 (standard text: MIT), objc2-core-image 0.2.2 (standard text: MIT), objc2-core-text 0.3.2 (standard text: MIT), objc2-encode 4.1.0 (standard text: MIT), objc2-foundation 0.2.2 (standard text: MIT), objc2-foundation 0.3.2 (standard text: MIT), objc2-io-surface 0.3.2 (standard text: MIT), objc2-metal 0.2.2 (standard text: MIT), objc2-metal 0.3.2 (standard text: MIT), objc2-quartz-core 0.2.2 (standard text: MIT), objc2-quartz-core 0.3.2 (standard text: MIT), profiling 1.0.18 (standard text: MIT), qrcodegen 1.8.0 (standard text: MIT)
 
 ```text
 MIT License
@@ -739,7 +746,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### ahash 0.8.12 (LICENSE-APACHE), arrayvec 0.7.8 (LICENSE-APACHE), base64 0.23.1 (LICENSE-APACHE), bitflags 1.3.2 (LICENSE-APACHE), bitflags 2.13.2 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), cgl 0.3.2 (LICENSE-APACHE), core-foundation 0.9.4 (LICENSE-APACHE), core-foundation-sys 0.8.7 (LICENSE-APACHE), core-graphics 0.23.2 (LICENSE-APACHE), core-graphics-types 0.1.3 (LICENSE-APACHE), crossbeam-channel 0.5.17 (LICENSE-APACHE), crossbeam-utils 0.8.23 (LICENSE-APACHE), displaydoc 0.2.7 (LICENSE-APACHE), either 1.19.0 (LICENSE-APACHE), equivalent 1.0.3 (LICENSE-APACHE), euclid 0.22.14 (LICENSE-APACHE), flate2 1.1.10 (LICENSE-APACHE), fontique 0.11.1 (LICENSE-APACHE), form_urlencoded 1.2.3 (LICENSE-APACHE), glow 0.17.0 (LICENSE-APACHE), hashbrown 0.16.1 (LICENSE-APACHE), hashbrown 0.17.1 (LICENSE-APACHE), httparse 1.10.1 (LICENSE-APACHE), idna 1.1.0 (LICENSE-APACHE), idna_adapter 1.2.2 (LICENSE-APACHE), indexmap 2.14.2 (LICENSE-APACHE), itertools 0.15.0 (LICENSE-APACHE), khronos-egl 6.0.0 (LICENSE-APACHE), lock_api 0.4.14 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), num-traits 0.2.19 (LICENSE-APACHE), once_cell 1.21.4 (LICENSE-APACHE), parking_lot 0.12.5 (LICENSE-APACHE), parking_lot_core 0.9.12 (LICENSE-APACHE), parlance 0.1.1 (LICENSE-APACHE), percent-encoding 2.3.2 (LICENSE-APACHE), png 0.18.1 (LICENSE-APACHE), pollster 1.0.1 (LICENSE-APACHE), regex-lite 0.1.9 (LICENSE-APACHE), renderdoc-sys 1.1.0 (LICENSE-APACHE), rustc-hash 1.1.0 (LICENSE-APACHE), rustls 0.23.46 (LICENSE-APACHE), scopeguard 1.2.0 (LICENSE-APACHE), smallvec 1.16.4 (LICENSE-APACHE), smol_str 0.2.2 (LICENSE-APACHE), stable_deref_trait 1.2.1 (LICENSE-APACHE), unicode-properties 0.1.5 (LICENSE-APACHE), unicode-segmentation 1.13.3 (LICENSE-APACHE), unicode-width 0.2.3 (LICENSE-APACHE), url 2.5.9 (LICENSE-APACHE), uuid 1.29.0 (LICENSE-APACHE), weezl 0.1.12 (LICENSE-APACHE)
+### ahash 0.8.12 (LICENSE-APACHE), arrayvec 0.7.8 (LICENSE-APACHE), base64 0.23.1 (LICENSE-APACHE), bitflags 1.3.2 (LICENSE-APACHE), bitflags 2.13.2 (LICENSE-APACHE), cfg-if 1.0.5 (LICENSE-APACHE), cgl 0.3.2 (LICENSE-APACHE), core-foundation 0.9.4 (LICENSE-APACHE), core-foundation-sys 0.8.7 (LICENSE-APACHE), core-graphics 0.23.2 (LICENSE-APACHE), core-graphics-types 0.1.3 (LICENSE-APACHE), coreaudio-rs 0.14.2 (LICENSE-APACHE), crossbeam-channel 0.5.17 (LICENSE-APACHE), crossbeam-utils 0.8.23 (LICENSE-APACHE), displaydoc 0.2.7 (LICENSE-APACHE), either 1.19.0 (LICENSE-APACHE), equivalent 1.0.3 (LICENSE-APACHE), euclid 0.22.14 (LICENSE-APACHE), flate2 1.1.10 (LICENSE-APACHE), fontique 0.11.1 (LICENSE-APACHE), form_urlencoded 1.2.3 (LICENSE-APACHE), glow 0.17.0 (LICENSE-APACHE), hashbrown 0.16.1 (LICENSE-APACHE), hashbrown 0.17.1 (LICENSE-APACHE), httparse 1.10.1 (LICENSE-APACHE), idna 1.1.0 (LICENSE-APACHE), idna_adapter 1.2.2 (LICENSE-APACHE), indexmap 2.14.2 (LICENSE-APACHE), itertools 0.15.0 (LICENSE-APACHE), khronos-egl 6.0.0 (LICENSE-APACHE), lock_api 0.4.14 (LICENSE-APACHE), log 0.4.35 (LICENSE-APACHE), num-traits 0.2.19 (LICENSE-APACHE), once_cell 1.21.4 (LICENSE-APACHE), parking_lot 0.12.5 (LICENSE-APACHE), parking_lot_core 0.9.12 (LICENSE-APACHE), parlance 0.1.1 (LICENSE-APACHE), percent-encoding 2.3.2 (LICENSE-APACHE), png 0.18.1 (LICENSE-APACHE), pollster 1.0.1 (LICENSE-APACHE), regex-lite 0.1.9 (LICENSE-APACHE), renderdoc-sys 1.1.0 (LICENSE-APACHE), rustc-hash 1.1.0 (LICENSE-APACHE), rustls 0.23.46 (LICENSE-APACHE), scopeguard 1.2.0 (LICENSE-APACHE), smallvec 1.16.4 (LICENSE-APACHE), smol_str 0.2.2 (LICENSE-APACHE), stable_deref_trait 1.2.1 (LICENSE-APACHE), unicode-properties 0.1.5 (LICENSE-APACHE), unicode-segmentation 1.13.3 (LICENSE-APACHE), unicode-width 0.2.3 (LICENSE-APACHE), url 2.5.9 (LICENSE-APACHE), uuid 1.29.0 (LICENSE-APACHE), weezl 0.1.12 (LICENSE-APACHE)
 
 ```text
 Apache License
@@ -975,7 +982,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### allocator-api2 0.2.21 (LICENSE-APACHE), glifo 0.3.0 (LICENSE-APACHE), itoa 1.0.19 (LICENSE-APACHE), libc 0.2.191 (LICENSE-APACHE), litrs 1.0.1 (LICENSE-APACHE), proc-macro2 1.0.107 (LICENSE-APACHE), quote 1.0.47 (LICENSE-APACHE), rustc-hash 2.1.3 (LICENSE-APACHE), serde 1.0.229 (LICENSE-APACHE), serde_core 1.0.229 (LICENSE-APACHE), serde_derive 1.0.229 (LICENSE-APACHE), serde_json 1.0.154 (LICENSE-APACHE), syn 2.0.119 (LICENSE-APACHE), syn 3.0.9 (LICENSE-APACHE), thiserror 2.0.21 (LICENSE-APACHE), thiserror-impl 2.0.21 (LICENSE-APACHE), unicode-ident 1.0.27 (LICENSE-APACHE), utf8-zero 0.8.1 (LICENSE-APACHE)
+### allocator-api2 0.2.21 (LICENSE-APACHE), glifo 0.3.0 (LICENSE-APACHE), itoa 1.0.19 (LICENSE-APACHE), libc 0.2.191 (LICENSE-APACHE), litrs 1.0.1 (LICENSE-APACHE), mach2 0.6.0 (LICENSE-APACHE), proc-macro2 1.0.107 (LICENSE-APACHE), quote 1.0.47 (LICENSE-APACHE), rustc-hash 2.1.3 (LICENSE-APACHE), serde 1.0.229 (LICENSE-APACHE), serde_core 1.0.229 (LICENSE-APACHE), serde_derive 1.0.229 (LICENSE-APACHE), serde_json 1.0.154 (LICENSE-APACHE), syn 2.0.119 (LICENSE-APACHE), syn 3.0.9 (LICENSE-APACHE), thiserror 2.0.21 (LICENSE-APACHE), thiserror-impl 2.0.21 (LICENSE-APACHE), unicode-ident 1.0.27 (LICENSE-APACHE), utf8-zero 0.8.1 (LICENSE-APACHE)
 
 ```text
 Apache License
@@ -2068,7 +2075,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### codespan-reporting 0.13.1 (LICENSE), kurbo 0.13.1 (LICENSE-APACHE), nohash-hasher 0.2.0 (LICENSE-APACHE), peniko 0.6.1 (LICENSE-APACHE), polycool 0.4.0 (LICENSE-APACHE), raw-window-metal 1.1.0 (LICENSE-APACHE), self_cell 1.3.0 (LICENSE-APACHE), static_assertions 1.1.0 (LICENSE-APACHE), sys-locale 0.3.2 (LICENSE-APACHE), ureq 3.5.1 (LICENSE-APACHE), ureq-proto 0.7.1 (LICENSE-APACHE.txt), utf8_iter 1.1.0 (LICENSE-APACHE), utf_types 1.0.0 (LICENSE-APACHE), zeroize 1.9.1 (LICENSE-APACHE), zune-core 0.5.3 (LICENSE-APACHE), zune-jpeg 0.5.15 (LICENSE-APACHE)
+### codespan-reporting 0.13.1 (LICENSE), cpal 0.18.2 (LICENSE), kurbo 0.13.1 (LICENSE-APACHE), nohash-hasher 0.2.0 (LICENSE-APACHE), peniko 0.6.1 (LICENSE-APACHE), polycool 0.4.0 (LICENSE-APACHE), raw-window-metal 1.1.0 (LICENSE-APACHE), self_cell 1.3.0 (LICENSE-APACHE), static_assertions 1.1.0 (LICENSE-APACHE), sys-locale 0.3.2 (LICENSE-APACHE), ureq 3.5.1 (LICENSE-APACHE), ureq-proto 0.7.1 (LICENSE-APACHE.txt), utf8_iter 1.1.0 (LICENSE-APACHE), utf_types 1.0.0 (LICENSE-APACHE), zeroize 1.9.1 (LICENSE-APACHE), zune-core 0.5.3 (LICENSE-APACHE), zune-jpeg 0.5.15 (LICENSE-APACHE)
 
 ```text
 Apache License
@@ -2272,6 +2279,36 @@ Apache License
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+```
+
+### coreaudio-rs 0.14.2 (LICENSE-MIT), either 1.19.0 (LICENSE-MIT), itertools 0.15.0 (LICENSE-MIT)
+
+```text
+Copyright (c) 2015
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
 ```
 
 ### crc32fast 1.5.4 (LICENSE-APACHE), dpi 0.1.2 (LICENSE), foreign-types 0.5.0 (LICENSE-APACHE), foreign-types-macros 0.2.4 (LICENSE-APACHE), foreign-types-shared 0.3.1 (LICENSE-APACHE), quick-error 2.0.1 (LICENSE-APACHE), unicode-general-category 1.1.0 (LICENSE), winit 0.30.13 (LICENSE)
@@ -3765,36 +3802,6 @@ Copyright © 2017-2018 Arm Limited
 and labelled as such in comments in the individual source files. All
 have been licensed under extremely permissive terms.
 ------------------------------------------------------------------------------
-```
-
-### either 1.19.0 (LICENSE-MIT), itertools 0.15.0 (LICENSE-MIT)
-
-```text
-Copyright (c) 2015
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
 ```
 
 ### epaint_default_fonts 0.37.0 (fonts/Hack-Regular.txt)
@@ -6026,6 +6033,64 @@ DEALINGS IN THE SOFTWARE.
 
 ```text
 Copyright (c) 2016 The Rust Project Developers
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
+
+### mach2 0.6.0 (LICENSE-BSD)
+
+```text
+Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### mach2 0.6.0 (LICENSE-MIT)
+
+```text
+Copyright (c) 2019 Nick Fitzgerald, 2021 Yuki Okushi
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated

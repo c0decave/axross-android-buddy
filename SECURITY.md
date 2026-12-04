@@ -219,6 +219,27 @@ the companion sessions and the jobs (labels only), never what was in them
 (see above). **View → Open the log folder** opens it; **View → Debug log**,
 `--debug`, `--log-level LEVEL` or `BUDDY_LOG=LEVEL` add detail.
 
+## Phone audio
+
+- Off by default, never remembered as on, only while the live view runs;
+  the user's tick on this computer starts it. The phone's user is not
+  asked on the phone: the helper (`axross-adb-audio`) runs with the
+  shell's rights over ADB, as scrcpy's server does - USB debugging, which
+  the phone's user allowed for this computer, is the boundary.
+- With *keep playing* (Android 13+) Android leaves out apps that refuse
+  capture. With *mute*, and always on Android 11 and 12, Android routes
+  all of the phone's sound to this computer, those apps' too: the view
+  says so at the choice. Never calls, never the microphone.
+- The helper is pinned by SHA-256 in this program, checked before every
+  push and again on the phone (`sha256sum`) before it runs; it deletes
+  its jar at its start, takes only a client with the shell's or root's
+  uid on a random abstract socket, and exits when the connection ends.
+- Nothing is recorded or kept: the sound passes through a buffer of a
+  few hundred milliseconds in memory. Nothing of it is logged; the output
+  device's name is not logged either (it can carry a person's name).
+- Over Wi-Fi with legacy `adb tcpip`, the sound crosses the network
+  unencrypted like everything else (see below).
+
 ## The ADB connection
 
 - The adb server must listen on this computer (loopback). If your own

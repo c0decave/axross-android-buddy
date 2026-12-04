@@ -134,6 +134,28 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
   Android's store as the real one (restricted views, SIM filter, the
   paging with its ties, orphans: buddy-fake `telephony`), the root copy
   with the fake phone's `su`; the reader fuzzed with mutated databases.
+- **Phone audio here:** the phone's sound plays on this computer during
+  the live view, as with scrcpy (Android 11+). Off by default and never
+  remembered as on; it ends with the view. A small helper from the
+  companion's release (`axross-adb-audio`, pinned by SHA-256, checked
+  before every push and on the phone) captures the sound over ADB with
+  the shell's rights and sends raw 48 kHz stereo PCM; a jitter buffer
+  (50 ms) with drift correction keeps the delay at about 60-80 ms and
+  steady behind the picture. On the phone: *keep playing* (Android 13+;
+  apps that refuse capture stay on the phone only) or *mute* (Android
+  11/12 can only do this; then all of the phone's sound comes here). An
+  output device of this computer's, and a volume, are chosen in the
+  view and kept. A dropped connection is tried again; a vanished output
+  device stops it and says so. Nothing is recorded or logged.
+  [Phone audio](docs/README-full.md#phone-audio).
+  - New crates: **cpal 0.18.2** and the 10 crates under it that were not
+    in the tree (alsa, alsa-sys, coreaudio-rs, dasp_sample, mach2,
+    num-derive, objc2-audio-toolbox, objc2-avf-audio, objc2-core-audio,
+    objc2-core-audio-types) - axross-amp's reviewed versions, reviewed
+    again; Linux builds need ALSA's headers (`libasound2-dev` /
+    `alsa-lib-devel`) and the program `libasound.so.2`.
+  - A release build is refused until the helper's companion release is
+    pinned (`src/audio/helper.rs`, `PINNED`).
 
 ## 0.1.2 - 2026-12-04
 

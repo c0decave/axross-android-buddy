@@ -76,6 +76,8 @@ pub struct Phone {
     pub sync_delay_us: u64,
     pub boot_id: String,
     pub screencap: Vec<u8>,
+    /// The phone-audio helper (crate::audio).
+    pub audio: crate::audio::FakeAudio,
     pub reboots: Vec<String>,
     /// Commands run (as the fake parsed them, words joined by spaces).
     pub commands: Vec<String>,
@@ -266,6 +268,7 @@ impl Phone {
             sync_delay_us: 0,
             boot_id: "8b2c6a0e-0000-4000-8000-00000000b007".into(),
             screencap: PNG_1X1.to_vec(),
+            audio: Default::default(),
             reboots: Vec::new(),
             commands: Vec::new(),
             installed: Vec::new(),

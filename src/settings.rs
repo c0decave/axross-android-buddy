@@ -47,6 +47,13 @@ pub struct Settings {
     pub right_click_long_press: bool,
     /// The phone's screen stays on while the live view runs (restored after).
     pub keep_awake: bool,
+    /// Phone audio (src/audio): the output device's id (None: the
+    /// default), the volume (0.0 ..= 2.0) and whether the phone plays on.
+    /// Never whether it is on: it is off at every start.
+    pub audio_device: Option<String>,
+    #[serde(deserialize_with = "lenient_f32")]
+    pub audio_volume: f32,
+    pub audio_keep_playing: bool,
     /// The check for a new version once a day, at the start (src/update.rs):
     /// None until the user answered the question at the first start - no
     /// check without that yes.
@@ -128,6 +135,9 @@ impl Default for Settings {
             enter_sends: std::collections::BTreeMap::new(),
             right_click_long_press: false,
             keep_awake: false,
+            audio_device: None,
+            audio_volume: 1.0,
+            audio_keep_playing: true,
             update_check: None,
             update_checked: None,
             update_skip: None,

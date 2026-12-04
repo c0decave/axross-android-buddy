@@ -172,6 +172,13 @@ pub enum Event {
         package: String,
         result: Result<buddy_device::packages::Details, String>,
     },
+    /// The phone audio's worker (crate::audio); id 0: the devices and
+    /// download jobs.
+    Audio {
+        key: DeviceKey,
+        id: u64,
+        ev: crate::audio::AudioEvent,
+    },
     /// The live view's worker (crate::link).
     Link {
         key: DeviceKey,
@@ -255,6 +262,7 @@ const STREAMS: &[&str] = &[
     "wifi-mdns",
     "modem",
     "modem-info",
+    "audio",
 ];
 
 /// Changes the user asked for: closing the program does not cancel them -
@@ -303,6 +311,7 @@ const INTERACTIVE: &[&str] = &[
     "modem-identity",
     "modem-ports",
     "modem-devinfo",
+    "audio-devices",
 ];
 
 /// A local listing written off after this (a dead network mount blocks a

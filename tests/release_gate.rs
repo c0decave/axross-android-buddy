@@ -28,6 +28,29 @@ fn the_companion_the_live_view_needs_is_pinned_for_a_release() {
     }
 }
 
+/// The phone audio's helper is pinned for a release too (src/lib.rs
+/// refuses to compile otherwise).
+#[test]
+fn the_audio_helper_is_pinned_for_a_release() {
+    use axross_android_buddy::audio::helper::{AUDIO_RELEASE, PINNED, pinned};
+    assert!(
+        PINNED
+            .iter()
+            .all(|(_, d)| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit()))
+    );
+    let ok = pinned(AUDIO_RELEASE);
+    if cfg!(feature = "release") || std::env::var("BUDDY_RELEASE_GATE").as_deref() == Ok("1") {
+        assert!(
+            ok,
+            "the phone audio's helper {AUDIO_RELEASE} is not pinned: no release"
+        );
+    } else if !ok {
+        eprintln!(
+            "release gate: the phone audio's helper {AUDIO_RELEASE} is not pinned yet - a release is refused"
+        );
+    }
+}
+
 /// Review 2, N-L9: the tests' "any companion" switch is off in a release.
 #[test]
 fn the_tests_trust_switch_is_debug_only() {
@@ -583,22 +606,44 @@ fn every_archive_ships_the_pinned_companion() {
             .position(|l| l.contains("COMPANION_APK="))
             .unwrap_or_else(|| panic!("{name}: COMPANION_APK is not set"));
         assert!(exported >= fetched, "{name}: set before it was fetched");
+        // the phone audio's helper the same way
+        let jar = lines
+            .iter()
+            .position(|l| l.contains("scripts/fetch_companion.py --audio companion"))
+            .unwrap_or_else(|| panic!("{name}: the audio helper is not fetched"));
+        assert!(
+            !lines[jar].contains("echo"),
+            "{name}: the helper's fetch inside an echo"
+        );
+        let jar_set = lines
+            .iter()
+            .position(|l| l.contains("AUDIO_JAR="))
+            .unwrap_or_else(|| panic!("{name}: AUDIO_JAR is not set"));
+        assert!(
+            jar_set >= jar,
+            "{name}: AUDIO_JAR set before it was fetched"
+        );
         let packed = lines
             .iter()
             .position(|l| l.contains("pack_release.sh") || l.contains("Compress-Archive"))
             .unwrap_or_else(|| panic!("{name}: no packing"));
         assert!(
-            fetched < packed,
-            "{name}: packed before the companion was fetched"
+            fetched < packed && jar < packed,
+            "{name}: packed before the companion and the audio helper were fetched"
         );
     }
     let win = job(&wf, "windows");
     assert!(win.contains("Copy-Item $env:COMPANION_APK"));
+    assert!(win.contains("Copy-Item $env:AUDIO_JAR"));
     for script in ["scripts/pack_release.sh", "scripts/build_macos_app.sh"] {
         let s = file(script);
         assert!(
             s.contains("APK=\"${COMPANION_APK:?"),
             "{script} does not require the companion APK"
+        );
+        assert!(
+            s.contains("JAR=\"${AUDIO_JAR:?"),
+            "{script} does not require the audio helper"
         );
     }
     file("packaging/COMPANION.txt");
@@ -688,6 +733,12 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
     );
     let apk = tmp.join(&apk_name);
     std::fs::write(&apk, b"PK stand-in").unwrap();
+    // (and for the phone audio's helper)
+    let jar_name = axross_android_buddy::audio::helper::jar_name(
+        axross_android_buddy::audio::helper::AUDIO_RELEASE,
+    );
+    let jar = tmp.join(&jar_name);
+    std::fs::write(&jar, b"PK stand-in").unwrap();
     let name = format!("axross-android-buddy-{v}-linux-x86_64");
     let out = tmp.join("dist");
     let st = Command::new("bash")
@@ -698,6 +749,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .arg(format!("{root}/THIRD_PARTY_LICENSES.md"))
         .arg("linux")
         .env("COMPANION_APK", &apk)
+        .env("AUDIO_JAR", &jar)
         .status()
         .expect("bash");
     assert!(st.success(), "pack_release.sh failed");
@@ -712,7 +764,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .expect("tar");
     assert!(st.success());
     links_work(&x.join(&name), &tag);
-    for f in [apk_name.as_str(), "COMPANION.txt"] {
+    for f in [apk_name.as_str(), "COMPANION.txt", jar_name.as_str()] {
         assert!(x.join(&name).join(f).is_file(), "{f} is not in the tarball");
     }
     // the DMG's folder (hdiutil left out)
@@ -726,6 +778,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .arg("dmg")
         .env("STAGE_ONLY", "1")
         .env("COMPANION_APK", &apk)
+        .env("AUDIO_JAR", &jar)
         .status()
         .expect("bash");
     assert!(st.success(), "build_macos_app.sh failed");
@@ -745,6 +798,13 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
             .join("axross-android-buddy.app/Contents/Resources")
             .join(&apk_name)
             .is_file()
+    );
+    assert!(
+        stage
+            .join("axross-android-buddy.app/Contents/Resources")
+            .join(&jar_name)
+            .is_file(),
+        "the audio helper is not in the .app's Resources"
     );
     links_work(&stage, &tag);
     let _ = std::fs::remove_dir_all(&tmp);

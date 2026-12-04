@@ -13,6 +13,7 @@
 //! fakes: two phones with one serial, replugs (a new transport id), state
 //! changes.
 
+pub mod audio;
 pub mod chaos;
 pub mod companion;
 pub mod keyguard;
@@ -562,6 +563,9 @@ fn device_service(
         peer.okay()?;
         if companion && name == "axross-companion" {
             return companion::serve(&mut peer, slot);
+        }
+        if audio::listening(slot, name) {
+            return audio::serve(&mut peer, slot);
         }
         // an echo service: what comes is sent back
         let mut b = [0u8; 4096];

@@ -3,6 +3,7 @@
 //! only when the user asks (decision D2) - and an MJPEG AVI writer that
 //! records the stream without decoding or re-encoding it.
 
+pub mod audio;
 pub mod avi;
 
 use std::io::Cursor;

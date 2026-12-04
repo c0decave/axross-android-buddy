@@ -8,9 +8,10 @@
 #
 # The companion APK the release ships (COMPANION_APK, checked against its
 # pin by scripts/fetch_companion.py when it was downloaded) goes beside the
-# program, with packaging/COMPANION.txt.
+# program, with packaging/COMPANION.txt; so does the phone audio's helper
+# (AUDIO_JAR, scripts/fetch_companion.py --audio).
 #
-# Usage: COMPANION_APK=FILE scripts/pack_release.sh BINARY NAME OUTDIR THIRD_PARTY [linux]
+# Usage: COMPANION_APK=FILE AUDIO_JAR=FILE scripts/pack_release.sh BINARY NAME OUTDIR THIRD_PARTY [linux]
 #   BINARY       the built program
 #   NAME         the archive's name without .tar.gz (and its folder's)
 #   OUTDIR       where NAME.tar.gz goes
@@ -30,6 +31,12 @@ case "$APK_NAME" in
     axross-android-companion-*.apk) ;;
     *) echo "::error::$APK_NAME is not a companion APK's name" >&2; exit 1 ;;
 esac
+JAR="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
+JAR_NAME="$(basename -- "$JAR")"
+case "$JAR_NAME" in
+    axross-adb-audio-*.jar) ;;
+    *) echo "::error::$JAR_NAME is not the audio helper's name" >&2; exit 1 ;;
+esac
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf -- "$STAGE"' EXIT
@@ -40,6 +47,7 @@ install -m 0644 -- "$HERE/LICENSE" "$DIR/LICENSE"
 install -m 0644 -- "$THIRD" "$DIR/THIRD_PARTY_LICENSES.md"
 install -m 0644 -- "$APK" "$DIR/$APK_NAME"
 install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$DIR/COMPANION.txt"
+install -m 0644 -- "$JAR" "$DIR/$JAR_NAME"
 PYTHON="$(command -v python3 || command -v python)"
 "$PYTHON" "$HERE/scripts/release_docs.py" "$DIR"
 if [ "$KIND" = linux ]; then
@@ -51,6 +59,6 @@ tar -C "$STAGE" -czf "$OUTDIR/$NAME.tar.gz" "$NAME"
 echo ">>> $OUTDIR/$NAME.tar.gz"
 LISTED="$(tar -tzf "$OUTDIR/$NAME.tar.gz")"
 echo "$LISTED"
-for f in "$(basename -- "$BINARY")" LICENSE THIRD_PARTY_LICENSES.md README.md SECURITY.md CHANGELOG.md "$APK_NAME" COMPANION.txt; do
+for f in "$(basename -- "$BINARY")" LICENSE THIRD_PARTY_LICENSES.md README.md SECURITY.md CHANGELOG.md "$APK_NAME" COMPANION.txt "$JAR_NAME"; do
     grep -qx -- "$NAME/$f" <<<"$LISTED" || { echo "::error::$f missing from $NAME.tar.gz" >&2; exit 1; }
 done

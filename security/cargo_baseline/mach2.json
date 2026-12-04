@@ -1,0 +1,53 @@
+{
+ "name": "mach2",
+ "versions": {
+  "0.6.0": {
+   "accepted_findings": [
+    "rs-exec-memory|src/vm.rs|2a633530c56d8d05"
+   ],
+   "archive": {
+    "build_scripts": {},
+    "files": 63,
+    "links": "",
+    "manifest": "2da40867707c14f53b3ae082ba2af33454f118145d3e2eb3df461577be7e7929",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b",
+    "vcs": {
+     "git": {
+      "sha1": "74fabb1965ef580abfcbf5aa75368c5930caebb8"
+     },
+     "path_in_vcs": ""
+    }
+   },
+   "crates_io": {
+    "checksum": "dae608c151f68243f2b000364e1f7b186d9c29845f7d2d85bd31b9ad77ad552b",
+    "crate_size": 33580,
+    "created_at": "2025-11-16T01:16:34.811623Z",
+    "description": "A Rust interface to the user-space API of the Mach 3.0 kernel that underlies OSX.",
+    "license": "BSD-2-Clause OR MIT OR Apache-2.0",
+    "repository": "https://github.com/JohnTitor/mach2",
+    "trustpub": {
+     "provider": "github",
+     "repository": "JohnTitor/mach2",
+     "run_id": "19398269350",
+     "sha": "74fabb1965ef580abfcbf5aa75368c5930caebb8"
+    }
+   },
+   "name": "mach2",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-04",
+    "note": "mach2 (macOS, under coreaudio): Mach kernel API declarations. The scanner's 'exec memory' hit is a test's assert on VM_PROT_EXECUTE constants. No build script, no proc macro, no I/O. No binary; trusted publishing from JohnTitor/mach2 at the vcs sha1. checksum = crates.io's and Cargo.lock's; the same version and archive as axross-amp's reviewed baseline (2026-11-17); no RustSec/OSV advisory. Reviewed again for phone audio (buddy 0.2.0, 2026-12-04)."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "0.6.0"
+  }
+ }
+}

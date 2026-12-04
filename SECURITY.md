@@ -162,6 +162,49 @@ view runs and released when the connection ends - an unplug or a crash of
 the program included - or after 10 minutes without renewal. No system
 setting is changed.
 
+## The phone's screen off
+
+The live view's "Phone screen off" (off by default, docs/README-full.md)
+runs `axross-adb-display`, a small helper from the companion's release,
+with `app_process` as the shell. It is checked against the SHA-256 pinned
+in the program before it is pushed and again on the phone (`sha256sum`)
+before it runs, deletes its jar as it starts (the program deletes it again
+at the end), opens no socket and no file, and takes commands only on the
+stdin of the ADB connection that started it. It changes the display's
+power, nothing else - which the shell can do anyway. It turns the display
+back on when that connection ends (a quit, a crash, the cable), and a
+guard process does if the helper itself dies.
+
+## Quick switches
+
+The Tools tab changes system settings the shell may change (`settings`,
+`cmd uimode`, `wm density`, `setprop debug.*`, `svc`, `cmd wifi`,
+`cmd bluetooth_manager`, `cmd connectivity`). Commands are built from
+fixed words; the only value from the window that reaches the shell is a
+number, checked first. The values before buddy's first change are kept
+per phone in `switch-journal.json` beside the settings, 0600 - the phone
+by its android_id, never its serial; no other data.
+
+## Bug reports
+
+A bug report holds personal data: the phone's system and app logs (which
+may hold parts of messages, e-mail addresses, phone numbers), the accounts'
+names, recent locations, Wi-Fi networks, Bluetooth devices, installed apps
+and processes. The window says so before the button.
+
+- It goes only into the folder chosen in the window, readable by your
+  user only (0600 on Linux and macOS; created under a hidden part name and
+  renamed when whole). It is **never uploaded** anywhere: the program has
+  no code that sends it, and no network access besides the companion's and
+  updates' downloads (below).
+- Its name carries the phone's hashed serial, not the serial. Its content
+  and path on the phone are never logged.
+- The phone's own copy (in its bug report folder, readable only by the
+  shell and the system) is deleted after the copy by default. A cancelled
+  report may still be finished by Android and kept there.
+- Only a ZIP from the phone's bug report folder is pulled or deleted; any
+  other path the phone names is refused.
+
 ## The log
 
 `buddy.log` in the log folder - Linux `$XDG_STATE_HOME/axross-android-buddy/`

@@ -5,6 +5,44 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased (0.2.0)
+
+- **Phone screen off while mirroring** (as scrcpy's `--turn-screen-off`):
+  a "📴 Phone screen off" toggle in the live view's toolbar turns the
+  phone's own display dark while the view goes on here, and back on at
+  any time; the setting "Turn the phone's screen off when the view
+  starts" (off by default) does it by itself. The display comes back when
+  the toggle is turned off, the view stops or fails, the phone is
+  unplugged, or the program quits - and if the program crashes or the
+  cable goes, the phone's side does it. A small helper from the
+  companion's release (`axross-adb-display`, pinned by SHA-256, checked
+  before every push and on the phone, deleted at once) sets the display's
+  power the way scrcpy does per Android version (8-9: the built-in
+  display; 10-13: every physical display through SurfaceControl; 14+:
+  DisplayControl); a guard process on the phone restores it should the
+  helper itself die. The phone's power button wins (the toggle goes off).
+  [Phone screen off](docs/README-full.md#phone-screen-off-while-mirroring).
+- **Quick switches** (the new **Tools** tab): dark theme, animations,
+  display size (with reset), font size, screen timeout, "Stay awake while
+  charging", "Show taps", "Pointer location", "Show layout bounds", "Debug
+  GPU overdraw", the developer options (shown, and opened on the phone),
+  Wi-Fi, Bluetooth, mobile data and airplane mode. Each shows the phone's
+  value, read on a worker; a change is one click and is read back - one
+  the phone does not allow from ADB is said so, with the reason where it
+  is known (airplane mode before Android 11, the dark theme before 10,
+  Wi-Fi and airplane mode over wireless debugging, which they would cut).
+  **Restore what buddy changed** puts every switch back as it was before
+  buddy's first change, from a journal per phone (`switch-journal.json`
+  beside the settings, 0600) - also after a restart or a crash.
+  [Quick switches](docs/README-full.md#quick-switches).
+- **One-click bug report** (Tools tab): `bugreportz -p` on the phone (what
+  `adb bugreport` runs) with its progress, then the ZIP copied into a
+  folder of yours (0600, a new name, never over a file; a size estimate
+  from the phone's earlier reports), the phone's copy deleted if you wish
+  (on by default). Cancel at any time; nothing half is left. A notice
+  says what a bug report holds; it is never uploaded anywhere.
+  [Bug report](docs/README-full.md#bug-report), SECURITY.md.
+
 ## 0.1.2 - 2026-12-04
 
 The file manager reworked: copy and move every way, drag and drop, a

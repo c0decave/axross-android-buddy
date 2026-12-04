@@ -2,8 +2,10 @@
 
 Full control of an Android phone from the desktop: its live screen with
 mouse and keyboard, files both ways, apps, messages, Logcat, a shell, the
-network, certificates and device info - over USB debugging, for Linux,
-macOS and Windows. Written in Rust (egui); the window never hangs.
+network, certificates and device info, quick switches (dark mode,
+animations, display size, radios - restored with one click) and a
+one-click bug report; the phone's screen can stay dark while mirrored -
+over USB debugging, for Linux, macOS and Windows. Written in Rust (egui); the window never hangs.
 
 ![The live screen with remote control](docs/screenshots/screen.png)
 

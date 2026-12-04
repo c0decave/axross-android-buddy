@@ -6,6 +6,7 @@
 
 pub mod appearance;
 pub mod apps;
+pub mod bootroot;
 pub mod certs;
 pub mod companion;
 pub mod companion_tab;
@@ -65,10 +66,11 @@ pub enum Tab {
     Shell,
     Info,
     Tools,
+    Boot,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 12] = [
+    pub const ALL: [Tab; 13] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Companion,
@@ -81,6 +83,7 @@ impl Tab {
         Tab::Shell,
         Tab::Info,
         Tab::Tools,
+        Tab::Boot,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -96,6 +99,7 @@ impl Tab {
             Tab::Shell => "Shell",
             Tab::Info => "Device info",
             Tab::Tools => "Tools",
+            Tab::Boot => "Boot and root",
         }
     }
 }
@@ -248,6 +252,9 @@ pub enum AskAction {
     DeleteOther(Box<crate::fileops::OtherPhone>, Vec<Vec<u8>>),
     /// An action on several phones (asked once for all of them).
     Multi(crate::multi::MultiAct),
+    /// A boot-and-root action over ADB (src/ui/bootroot.rs); an app's
+    /// data restored needs the typed serial.
+    Boot(bootroot::BootAction),
 }
 
 /// The least room (points) the tabs lay out in; a smaller window scrolls.
@@ -330,6 +337,9 @@ pub struct App {
     pub multi: multi::MultiPane,
     /// Each phone's colour (src/ui/phones.rs), kept while it is listed.
     pub colours: BTreeMap<DeviceKey, usize>,
+    /// Boot and root: the wizards (one open at a time, for one phone -
+    /// shown with it over ADB and in fastboot mode).
+    pub boot: bootroot::BootUi,
 }
 
 impl App {
@@ -406,6 +416,7 @@ impl App {
             pc_modem_shown: false,
             multi: multi::MultiPane::new(&home_for_multi),
             colours: BTreeMap::new(),
+            boot: Default::default(),
         }
     }
 
@@ -735,6 +746,7 @@ impl App {
                 }
             }
             Event::Fastboot(ev) => self.fastboot_event(ev),
+            Event::Boot(ev) => self.boot.event(ev),
             Event::Certs { key, ev } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.certs.event(ev);
@@ -1221,6 +1233,9 @@ impl App {
         wifi::window(self, &ui.ctx().clone());
         update::notes_window(&ui.ctx().clone(), self);
         self.ask_dialog(ui.ctx());
+        let fbt = self.fastboot.clone();
+        self.boot
+            .plan_dialog(&ui.ctx().clone(), &self.jobs, fbt.as_ref());
         self.quit_dialog(&ui.ctx().clone());
     }
 
@@ -1430,7 +1445,13 @@ impl App {
     /// A change runs that quitting would cut off: fastboot, or the system
     /// CA overlay.
     pub fn busy(&self) -> bool {
-        self.fb_panes.values().any(|p| p.busy()) || self.jobs.critical() > 0
+        self.fb_panes.values().any(|p| p.busy())
+            || self.jobs.critical() > 0
+            || self
+                .boot
+                .job
+                .as_ref()
+                .is_some_and(|j| j.stop.is_some() || j.cancel.is_some())
     }
 
     /// Quit (the File menu, Ctrl+Q / ⌘Q): the window closes - or, while a
@@ -1498,6 +1519,7 @@ impl App {
         }
         if let Some(k) = self.selected_fb.clone() {
             if let (Some(p), Some(fbt)) = (self.fb_panes.get_mut(&k), self.fastboot.clone()) {
+                self.boot.fastboot_section(ui, &self.jobs, &fbt, p);
                 p.ui(ui, &self.jobs, &fbt);
                 journals(ui, &self.journals);
                 return;
@@ -1567,6 +1589,10 @@ impl App {
             if ui.button("Try again").clicked() {
                 s.open_error = None;
             }
+            return;
+        }
+        if s.present && s.entry.state == buddy_adb::DeviceState::Sideload {
+            self.boot.sideload_view(ui, &jobs, &self.adb, &s.entry);
             return;
         }
         let Some(dev) = s.ready().cloned() else {
@@ -1734,6 +1760,18 @@ impl App {
             Tab::Tools => s
                 .tools
                 .ui(ui, &jobs, &key, &dev, &journal, &s.files.local_path),
+            Tab::Boot => self.boot.adb_tab(
+                ui,
+                &jobs,
+                &key,
+                &dev,
+                &s.entry,
+                &s.files.local_path,
+                &mut ask,
+            ),
+        }
+        if let Some(t) = self.boot.open_tab.take() {
+            s.tab = t;
         }
         let _ = identity;
         // (the unlock dialog, whichever tab opened it)
@@ -1815,7 +1853,11 @@ impl App {
         if s.identity.is_none() {
             return;
         }
-        let typed_needed = matches!(action, AskAction::SystemCa(_));
+        let typed_needed = match &action {
+            AskAction::SystemCa(_) => true,
+            AskAction::Boot(a) => a.typed(),
+            _ => false,
+        };
         self.ask_seq += 1;
         let seq = self.ask_seq;
         // the phone as it is now, not as it was when it was opened
@@ -2296,6 +2338,18 @@ impl App {
                     return;
                 }
                 (Pane::Certs, ops::Change::SystemCa { der, identity })
+            }
+            AskAction::Boot(a) => {
+                if ask.typed_needed && ask.typed != s.entry.serial {
+                    s.notice = Some((
+                        "The serial typed is not this phone's: nothing was done.".into(),
+                        true,
+                    ));
+                    return;
+                }
+                let jobs = self.jobs.clone();
+                self.boot.run_action(&jobs, dev, identity, a);
+                return;
             }
         };
         s.notice = Some(("Working…".into(), false));

@@ -323,7 +323,9 @@ the companion sessions and the jobs (labels only), never what was in them
 The program talks to the adb server on this computer and to nothing on the
 network - with these exceptions: the update check, only once you allowed it
 ([Updates](#updates)), and, each on an explicit click only, the OpenH264
-download and the fast mode's helper (below) and **Download from
+download and the fast mode's helper (below), the Magisk wizard's
+**Download from GitHub and install** ([Boot and root](#boot-and-root)) and
+**Download from
 GitHub and install** on the companion card fetches the companion APK from
 its GitHub release by its tag
 (`https://github.com/c0decave/axross-android-companion/releases/download/v0.3.0/axross-android-companion-0.3.0.apk`).
@@ -448,3 +450,66 @@ end, and nothing is installed or logged.
   stdout; its stderr "what failed" lines, which adbd mixes in, are passed
   over and never logged.
 
+## Boot and root
+
+The Boot and root wizards (src/ui/bootroot.rs, src/bootroot.rs) change how
+a phone starts; their rules:
+
+- **Hard limits, never built:** FRP bypass; carrier-unlock work-arounds;
+  anything that gets around a bootloader that answers
+  `get_unlock_ability: 0`; EDL or other emergency flashing; IMEI, serial
+  number or NV writes; modem FTM switching. Only the maker's official
+  routes (`fastboot flashing unlock|lock`, `fastboot update`, sideload,
+  DSU) are used.
+- **The gates:** every step that writes or erases is asked first - over
+  ADB through gate B (the phone's identity read again on the worker right
+  before), in fastboot mode through the fastboot question (product,
+  serial, lock state, slot and USB port read again, the image's stamp
+  compared) with the serial typed for anything that erases or weakens the
+  phone, and a plan (factory image, GSI) through one typed question that
+  lists every step; before each step of a plan the phone is read again
+  (product, serial number, bootloader or fastbootd, still unlocked).
+  Every fastboot change is journaled, and a plan's journal records each
+  step done, so a stop, an unplug or a quit leaves a record.
+- **Relocking:** `fastboot flashing lock` runs only after the relock check
+  passed: a user build with release keys, not debuggable, dm-verity
+  enforcing, a vbmeta digest reported, no Magisk, KernelSU or APatch
+  traces (apps, `su` binaries, properties, mounts); with a factory image,
+  its device, build and vbmeta digest equal to the phone's, and - where
+  the phone allows `fastboot fetch` in fastbootd - its boot images. A lock
+  asked any other way (the fastboot pane's own button, a stale question)
+  is refused and opens the check. The only way past a failed check is an
+  expert override behind the typed phrase "I accept the brick risk",
+  which says what it risks.
+- **Magisk is pinned twice:** each release taken has its APK's SHA-256
+  pinned (`MAGISK_PINS` in src/bootroot.rs):
+  - v31.1: `89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7`
+  - v30.7: `e0d32d2123532860f97123d927b1bb86c4e08e6fd8a48bfc6b5bee0afae9ebd5`
+
+  and the APK's
+  signature (APK Signature Scheme v2/v3, verified in Rust:
+  crates/buddy-cert/src/apk.rs - the signer's key equal to its
+  certificate's, the signature over the signed data, the chunked content
+  digests) must name the certificate pinned as `MAGISK_CERT_SHA256`
+  (`b4cb83b4dad99f997dbe872f013aa16c14eec41d167021f371f7e1330f273ee6`,
+  CN=John Wu). An APK picked from a file is checked the same way; one
+  that is not both is never installed, and there is no "install anyway".
+  The pins were taken from GitHub's own asset digests and the certificate
+  read from both releases (2026-12-04); only stable releases at least 14
+  days old are pinned. The download is the companion's: github.com and
+  its download hosts only, https, a size cap, time-outs, the proxy rules
+  below.
+- **TWRP:** the image's SHA-256 (from twrp.me) is required before
+  `fastboot boot`; TWRP's OpenPGP signature is **not** verified - its
+  public key (dl.twrp.me) could not be fetched and pinned when this was
+  built, and a key fetched at run time would prove nothing. Use
+  `gpg --verify` yourself. TWRP is never flashed by this program.
+- **What the user gives:** factory images, OTA packages and GSIs are
+  checked against the SHA-256 the user gives (from the maker's page) when
+  one is given; archives are read with size and CRC-32 checks, names that
+  leave their folder refused. Images taken out go to a private folder
+  (0700) in the program's state folder and are removed when the wizard
+  closes.
+- **Root extras:** an app's data is read and written only with `su`, which
+  the phone asks about; putting data back replaces the app's data and
+  needs the typed serial.

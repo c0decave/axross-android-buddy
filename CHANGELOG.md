@@ -9,7 +9,8 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast
 mode), the phone's screen dark while mirrored, quick switches and a
-one-click bug report (a Tools tab), Wireless ADB, a tab of its own for
+one-click bug report (a Tools tab), a Boot and root tab (unlock, Magisk,
+TWRP, sideload, factory images, GSI), Wireless ADB, a tab of its own for
 the companion, wake and unlock from the computer, the Modem tab, why
 messages are missing and RCS chats, the phone's sound on the computer,
 files from phone to phone and actions on several phones at once. It
@@ -343,6 +344,73 @@ includes them.
   (on by default). Cancel at any time; nothing half is left. A notice
   says what a bug report holds; it is never uploaded anywhere.
   [Bug report](docs/README-full.md#bug-report), SECURITY.md.
+
+### Boot and root
+
+A **Boot and root** tab with step-by-step wizards; every step that writes
+or erases goes through the existing gates (gate B over ADB; the fastboot
+question with the identity check, and the typed serial for anything that
+erases or weakens the phone); everything runs on workers.
+
+- **Unlock the bootloader:** "OEM unlocking" read over ADB
+  (`sys.oem_unlock_allowed`) and asked of the bootloader
+  (`fastboot flashing get_unlock_ability`); the erase warning, a backup
+  step, the restart into the bootloader, `flashing unlock` behind the
+  typed serial, the phone's own confirmation (volume keys) and the orange
+  verified-boot state explained. `get_unlock_ability` 0 ends it there.
+- **Relock check:** `flashing lock` now goes through a stock check - the
+  fastboot pane's lock button opens it, and a lock asked without it is
+  refused. Over ADB: `ro.build.type` user, `ro.build.tags` release-keys,
+  `ro.debuggable`, `ro.boot.verifiedbootstate`, `ro.boot.veritymode`
+  (vbmeta flashed with `--disable-verity`/`--disable-verification`),
+  `ro.boot.vbmeta.digest`, `ro.boot.flash.locked`, no Magisk, KernelSU or
+  APatch (their apps, `su` binaries, properties, mounts). Optionally the
+  factory image of the build: its device and build compared, its vbmeta
+  digest (as `avbtool calculate_vbmeta_digest`) against the phone's, and
+  in fastbootd the current slot's boot, init_boot and vendor_boot fetched
+  and compared. Anything not stock refuses the lock with the reason; an
+  expert override exists only behind the typed phrase "I accept the brick
+  risk".
+- **Magisk (Pixel first)**, and **root again after an update**: the
+  build read, the matching factory image's init_boot.img or boot.img taken
+  out (its SHA-256 checked when given; another device or build refused),
+  the Magisk app installed from its GitHub release or a file only when
+  both its pinned SHA-256 and its signing certificate match (APK
+  Signature Scheme v2/v3 verified in Rust: `buddy_cert::apk`), the image
+  pushed, Magisk opened, the newest `magisk_patched-*.img` fetched and
+  flashed to the active slot or both behind the fastboot question.
+  KernelSU and APatch are documented, not built.
+- **TWRP:** the official device list by code name (from TWRP's website
+  source, 899 code names), an honest notice for phones without one (every
+  Pixel from the 6 on), the image's SHA-256 required, and
+  `fastboot boot` only - never flashed. The OpenPGP `.asc` is not
+  checked: TWRP's key could not be pinned (see SECURITY.md).
+- **OTA sideload:** the adb host protocol (`sideload-host:<size>:<block>`,
+  blocks on request, `DONEDONE`/`FAILFAIL`; the old `sideload:<size>` as
+  a fallback) with progress and Stop; the package's SHA-256 checked when
+  given and its `pre-device` compared with the phone.
+- **Factory image flash (flash-all):** the ZIP read (bootloader, radio,
+  `image-*.zip`, `android-info.txt`); the product, the `require` lines,
+  and a bootloader that would go back (anti-rollback) refused; the
+  bootloader and radio with restarts between, then `fastboot update`
+  (dynamic partitions through fastbootd). The wipe (`-w`) is off unless
+  chosen. One typed question lists every step; Stop ends between steps;
+  a plan journal records each step done, and Resume goes on from there.
+- **GSI and DSU:** a GSI archive started next to the installed system
+  through the DSU installer (nothing wiped), or flashed to system in
+  fastbootd - vbmeta with verity and verification off only by an explicit
+  choice, on an unlocked bootloader only, the wipe optional.
+- **Root extras (rooted phones):** Magisk modules listed, turned on or off,
+  removed at the next restart (behind gate B); an app with its data
+  (`/data/data/<package>`, via `su` while it is stopped) backed up, and
+  put back only behind the typed serial. The system CA store's tmpfs
+  overlay was already in the Certificates tab: linked from here.
+- **Never built:** FRP bypass, carrier-unlock work-arounds, anything that
+  gets around `get_unlock_ability` 0, EDL/emergency flashing,
+  IMEI/serial/NV writes, modem FTM switching.
+- New pins: Magisk v31.1 and v30.7 (SHA-256 and the signing certificate,
+  `src/bootroot.rs`). No new crates: the ZIP reader is the project's own
+  on `miniz_oxide`, which was in the lock already.
 
 ### The release, the tests
 

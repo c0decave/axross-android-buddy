@@ -5,6 +5,7 @@
 pub mod adapt;
 pub mod audio;
 pub mod backoff;
+pub mod bootroot;
 pub mod bugreport;
 pub mod companion_get;
 pub mod companion_status;

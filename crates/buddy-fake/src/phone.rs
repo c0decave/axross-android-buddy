@@ -92,6 +92,11 @@ pub struct Phone {
     pub su: bool,
     /// The scripts run with `su -c` (buddy's RCS copy), as given.
     pub su_scripts: Vec<String>,
+    /// `su -c <script>` runs the script (the boot-and-root tests' rooted
+    /// phone); otherwise it answers as before (`ls` and "0").
+    pub root_shell: bool,
+    /// In sideload mode: what `sideload-host` gets.
+    pub sideload: Option<FakeSideload>,
     /// `settings get secure android_id` (each phone made has its own).
     pub android_id: String,
     /// `settings get secure android_id` answers "null" this many times
@@ -165,6 +170,107 @@ pub struct Phone {
     /// The quick switches' settings, the screen-off helper, bug reports
     /// (crate::tools).
     pub tools: crate::tools::FakeTools,
+}
+
+/// A phone in recovery's "Apply update from ADB".
+#[derive(Clone, Debug, Default)]
+pub struct FakeSideload {
+    /// The package as received (by block offset).
+    pub received: Vec<u8>,
+    /// Blocks asked for.
+    pub requests: u64,
+    /// The phone refuses the package at the end (FAILFAIL).
+    pub refuse: bool,
+    /// The connection is dropped after this many blocks (an unplug).
+    pub drop_after: Option<u64>,
+    /// Only the old `sideload:<size>` is known.
+    pub legacy_only: bool,
+    /// How it ended: Some(true) DONEDONE, Some(false) FAILFAIL.
+    pub ended: Option<bool>,
+    /// Each block waits this long (to test Stop).
+    pub block_delay_ms: u64,
+}
+
+impl Phone {
+    /// A rooted phone with Magisk: su, its app, its files and a module.
+    pub fn rooted(mut self) -> Phone {
+        self.su = true;
+        self.root_shell = true;
+        self.packages.push(FakePackage {
+            name: "com.topjohnwu.magisk".into(),
+            path: "/data/app/~~m==/com.topjohnwu.magisk-x==/base.apk".into(),
+            version_code: 31100,
+            uid: 10300,
+            system: false,
+            disabled: false,
+            version_name: "31.1".into(),
+            runtime: Vec::new(),
+        });
+        for (p, d) in [
+            (b"/data/adb/magisk".as_slice(), None),
+            (b"/data/adb/modules".as_slice(), None),
+            (b"/data/adb/modules/zygisk_test".as_slice(), None),
+            (
+                b"/data/adb/modules/zygisk_test/module.prop".as_slice(),
+                Some(b"id=zygisk_test\nname=Test module\nversion=v1.0\nauthor=fake\ndescription=a module of the fakes\n".as_slice()),
+            ),
+            (b"/data/data".as_slice(), None),
+            (b"/data/data/org.example.notes".as_slice(), None),
+            (
+                b"/data/data/org.example.notes/shared_prefs/prefs.xml".as_slice(),
+                Some(b"<map><string name=\"k\">v</string></map>".as_slice()),
+            ),
+            (
+                b"/data/app/~~a==/org.example.notes-b==/base.apk".as_slice(),
+                Some(b"PK\x03\x04 the notes app".as_slice()),
+            ),
+            (b"/proc/mounts".as_slice(), Some(b"magisk /debug_ramdisk tmpfs rw 0 0\n".as_slice())),
+            (b"/debug_ramdisk/su".as_slice(), Some(b"".as_slice())),
+        ] {
+            let mut at = 1;
+            while let Some(i) = p[at..].iter().position(|&c| c == b'/') {
+                self.files.entry(p[..at + i].to_vec()).or_insert_with(Node::dir);
+                at += i + 1;
+            }
+            self.files.insert(
+                p.to_vec(),
+                match d {
+                    Some(d) => Node::file(d),
+                    None => Node::dir(),
+                },
+            );
+        }
+        self.props.insert("ro.boot.flash.locked".into(), "0".into());
+        self.props
+            .insert("ro.boot.verifiedbootstate".into(), "orange".into());
+        self.props
+            .insert("ro.boot.vbmeta.device_state".into(), "unlocked".into());
+        self.props
+            .insert("init.svc.magisk_daemon".into(), "running".into());
+        self
+    }
+
+    /// A stock phone with its bootloader unlocked (the relock check's good
+    /// case).
+    pub fn stock_unlocked(mut self) -> Phone {
+        for (k, v) in [
+            ("ro.build.type", "user"),
+            ("ro.build.tags", "release-keys"),
+            ("ro.debuggable", "0"),
+            ("ro.boot.flash.locked", "0"),
+            ("ro.boot.verifiedbootstate", "orange"),
+            ("ro.boot.vbmeta.device_state", "unlocked"),
+            ("ro.boot.veritymode", "enforcing"),
+            (
+                "ro.boot.vbmeta.digest",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+            ),
+            ("sys.oem_unlock_allowed", "1"),
+        ] {
+            self.props.insert(k.into(), v.into());
+        }
+        self
+    }
 }
 
 impl Default for Phone {
@@ -299,6 +405,8 @@ impl Phone {
             abstract_sockets: BTreeSet::new(),
             su: false,
             su_scripts: Vec::new(),
+            root_shell: false,
+            sideload: None,
             sessions: Default::default(),
             companion: None,
             wifi_ip: Some("192.168.1.50".into()),

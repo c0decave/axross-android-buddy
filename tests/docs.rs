@@ -241,3 +241,41 @@ fn the_modem_docs_match_the_code() {
     }
     assert!(flat(&readme).contains("The AT terminal needs root"));
 }
+
+/// Boot and root: the full README warns and lists every wizard, SECURITY.md
+/// names the hard limits, the relock rule and every pin the code holds.
+#[test]
+fn boot_and_root_is_documented_with_its_pins() {
+    let full = flat(&file(FULL));
+    assert!(full.contains("## Boot and root"));
+    for w in [
+        "erase everything on the phone",
+        "unable to start",
+        "can brick the phone for good",
+        "I accept the brick risk",
+        "never flashed",
+        "The wipe is off",
+    ] {
+        assert!(full.contains(w), "README-full: {w}");
+    }
+    let security = flat(&file("SECURITY.md"));
+    assert!(security.contains("## Boot and root"));
+    for w in [
+        "FRP bypass",
+        "EDL",
+        "IMEI",
+        "FTM",
+        "`get_unlock_ability: 0`",
+        "I accept the brick risk",
+    ] {
+        assert!(security.contains(w), "SECURITY: {w}");
+    }
+    for (tag, sha, _) in axross_android_buddy::bootroot::MAGISK_PINS {
+        assert!(
+            security.contains(tag) && security.contains(sha),
+            "SECURITY lacks the pin of {tag}"
+        );
+    }
+    assert!(security.contains(axross_android_buddy::bootroot::MAGISK_CERT_SHA256));
+    assert!(flat(&file("CHANGELOG.md")).contains("Boot and root"));
+}

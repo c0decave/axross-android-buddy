@@ -153,6 +153,8 @@ pub enum Event {
         result: Result<buddy_device::foldersync::SyncPlan, String>,
     },
     Fastboot(crate::fb::FbEvent),
+    /// A boot-and-root wizard's job answered (src/bootroot.rs).
+    Boot(crate::bootroot::BootEvent),
     Certs {
         key: DeviceKey,
         ev: crate::ops::CertsEvent,

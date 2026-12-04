@@ -462,7 +462,9 @@ written fresh, and goes further.
   the current folder).
   - Restart, active slot, flash (image checked: not a ZIP, a valid sparse
     header, not larger than the partition, boot/vbmeta headers), boot an
-    image once, erase, format, lock and unlock.
+    image once, erase, format. Unlock and lock open their wizards (see
+    [Boot and root](#boot-and-root)); a lock without the relock check is
+    refused.
   - Every change is asked first. Erase, format, lock/unlock, flashing
     outside the safe list, both slots, or an image with warnings need the
     phone's **serial typed**. Right before the run the phone is read again:
@@ -722,6 +724,111 @@ and saves it as a ZIP on this computer.
   installed apps. buddy never uploads it anywhere and never logs its
   content; share it only with people you trust. SECURITY.md, "Bug
   reports".
+
+## Boot and root
+
+> **Warning.** These wizards change how the phone starts. Unlocking and
+> locking the bootloader **erase everything on the phone**. A wrong image,
+> an image of another build, or a write cut in the middle can leave the
+> phone **unable to start**. Locking a bootloader over software that is
+> not the maker's verified build **can brick the phone for good**. Root
+> lowers the phone's security: an app with root can read everything.
+> Banking and payment apps may refuse to run on an unlocked phone.
+
+The **Boot and root** tab of a phone lists the wizards. A wizard belongs to
+one phone and follows it from Android into fastboot mode (it is then shown
+above that phone's Fastboot view) and into sideload. Every step that
+writes or erases asks first, through the same gates as the rest of the
+program: gate B over ADB (the phone read again right before), the fastboot
+question (product, serial, lock state, slot and USB port read again; the
+image's file unchanged) with the **serial typed** for anything that erases
+or weakens the phone, and for a plan (a factory image, a GSI) one typed
+question that lists every step it will write. Nothing runs on the window's
+thread.
+
+- **Unlock the bootloader.** Reads "OEM unlocking" over ADB
+  (`sys.oem_unlock_allowed`), says that everything is erased, offers the
+  backup first (Apps → Back up, Files; the Backups feature hooks in here),
+  restarts into the bootloader, asks the bootloader itself
+  (`fastboot flashing get_unlock_ability`) and runs `fastboot flashing
+  unlock` behind the typed serial. The phone then asks on its own screen:
+  choose **Unlock the bootloader** with the volume keys and press power.
+  Afterwards it shows the **orange** verified-boot warning at every start.
+  If the bootloader answers `get_unlock_ability: 0` (OEM unlocking off,
+  or forbidden by the carrier or maker), the wizard stops: nothing here
+  gets around that.
+- **Relock the bootloader (stock check).** Refuses to lock unless the
+  phone runs the maker's unchanged, verified software: a `user` build with
+  `release-keys`, `ro.debuggable` 0, dm-verity enforcing (a vbmeta flashed
+  with `--disable-verity`/`--disable-verification` shows here), a vbmeta
+  digest reported, and no trace of Magisk, KernelSU or APatch (their apps,
+  `su` binaries, properties, mounts). With the factory image of the build
+  the phone runs, its device, its build and its **vbmeta digest** are
+  compared with the phone's (`ro.boot.vbmeta.digest`, as `avbtool
+  calculate_vbmeta_digest` computes it), and in fastbootd the current
+  slot's boot, init_boot and vendor_boot can be fetched and compared (where
+  the phone allows `fastboot fetch`). Anything not stock refuses the lock
+  and says why. An expert override exists only behind the typed phrase
+  "I accept the brick risk". The phone asks once more on its screen
+  (volume keys, power), and erases everything.
+- **Root with Magisk (Pixel first)** and **Root again after an update.**
+  Reads the exact build (`ro.build.fingerprint`, `ro.build.id`), takes
+  `init_boot.img` (Pixel 7 and newer) or `boot.img` out of the factory
+  image of exactly that build - another device or build is refused, and
+  its SHA-256 from Google's page is checked when given; an OTA package's
+  `payload.bin` is not taken apart, so the factory image is needed.
+  Installs the Magisk app from its GitHub release (an explicit click) or
+  from a file you have - only when both its **SHA-256 is the pinned one**
+  and it is **signed with Magisk's pinned certificate** (the APK's v2/v3
+  signature verified). Copies the image to Download, opens Magisk ("Install
+  → Select and Patch a File"), fetches the newest `magisk_patched-*.img`,
+  and flashes it to the active slot (or both) behind the fastboot
+  question. After an OTA: either Magisk's own "Install to Inactive Slot"
+  before restarting, or the same steps with the new build's image.
+  KernelSU and APatch are other routes; follow their own guides.
+- **TWRP (start once).** Looks the phone's code name up in TWRP's official
+  device list (taken from TWRP's website source) and says honestly when
+  there is none - every Pixel from the Pixel 6 on has none. The image's
+  SHA-256 (from twrp.me) is required; the OpenPGP `.asc` signature is
+  **not** checked here (TWRP's key could not be pinned; check it with
+  `gpg --verify` yourself). TWRP is started with `fastboot boot`, never
+  flashed.
+- **Install an OTA package (sideload).** Checks the package (its SHA-256
+  when given; its `pre-device` against the phone), restarts into sideload,
+  and sends it with adb's host protocol (the phone asks for blocks; the
+  old protocol as a fallback), with progress and Stop. The phone checks
+  the package's signature itself; an unplug or Stop in the middle installs
+  nothing.
+- **Flash a factory image.** Google's flash-all, step by step: reads the
+  ZIP (bootloader, radio, `image-*.zip`, `android-info.txt`), refuses
+  another product, a `require` line the phone does not meet, a ZIP whose
+  parts disagree, a locked bootloader, and a bootloader that would go back
+  (anti-rollback can leave the phone unable to start). Flashes the
+  bootloader and the radio with restarts between, then `fastboot update`
+  (the dynamic partitions through fastbootd). **The wipe is off** unless
+  you choose it (needed to go back to an older build or from another
+  system). Stop ends the plan between steps, never in a write; a plan
+  journal records every step done, and **Resume** goes on from there.
+- **GSI and Dynamic System Updates.** Starts a GSI archive next to the
+  installed system through Android's DSU installer (nothing is wiped; a
+  restart without it goes back), or flashes it to system in fastbootd on
+  an unlocked bootloader - vbmeta with verity and verification off only
+  when you tick it, the wipe only when you tick it.
+- **Root extras** (rooted phones only): Magisk modules listed, turned on or
+  off, removed at the next restart (asked first); an app's full backup -
+  its APKs and its private data (`/data/data/<package>`, read with `su`
+  while the app is stopped) - and putting the data back, behind the typed
+  serial; the system CA store's overlay is the Certificates tab's.
+
+Never built, on purpose: FRP bypass, carrier-unlock work-arounds,
+anything that gets around `get_unlock_ability` 0, EDL or emergency
+flashing, IMEI/serial/NV writes, modem FTM switching.
+
+What needs a real phone to be sure: the screens of the phone's own
+confirmations, the restarts' timing, `fastboot fetch` (allowed by few
+production bootloaders), DSU on a given Android release. The tests run
+every wizard against fake phones, a fake fastboot and fake factory
+images.
 
 ## The companion app
 

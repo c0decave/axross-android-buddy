@@ -272,6 +272,62 @@ impl Fastboot {
         Ok(parse_vars(&o.text))
     }
 
+    /// Whether the bootloader lets itself be unlocked (`fastboot flashing
+    /// get_unlock_ability`, else the variable `unlock_ability`): Some(true)
+    /// 1, Some(false) 0 - "OEM unlocking" is off, or the carrier forbids
+    /// it; None when the phone does not say.
+    pub fn unlock_ability(&self, serial: &str) -> Result<Option<bool>> {
+        let o = self.run(
+            &Self::with_serial(serial, &["flashing", "get_unlock_ability"])?,
+            Duration::from_secs(20),
+            &AtomicBool::new(false),
+        )?;
+        let parsed = parse_vars(&o.text);
+        let said = parsed
+            .get("get_unlock_ability")
+            .or_else(|| parsed.get("unlock_ability"))
+            .cloned();
+        let said = match said {
+            Some(v) => Some(v),
+            None => self.getvar_all(serial)?.get("unlock_ability").cloned(),
+        };
+        Ok(match said.as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        })
+    }
+
+    /// `fastboot fetch <partition> <out>` (fastbootd, unlocked, and only
+    /// where the phone allows it): a partition's content into `out`. Not a
+    /// change: nothing on the phone is written.
+    pub fn fetch(
+        &self,
+        serial: &str,
+        partition: &str,
+        out: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        if !crate::valid_partition(partition) {
+            return Err(Error::Refused("not a partition name".into()));
+        }
+        if !out.is_absolute() {
+            return Err(Error::Refused("the output needs an absolute path".into()));
+        }
+        let o = self.run(
+            &Self::with_serial(serial, &["fetch", partition, &out.display().to_string()])?,
+            Duration::from_secs(600),
+            cancel,
+        )?;
+        if o.status != Some(0) {
+            return Err(Error::Failed {
+                status: o.status,
+                output: tail(&o.text),
+            });
+        }
+        Ok(())
+    }
+
     /// A change, written to a journal in `journal_dir`.
     pub fn change(
         &self,

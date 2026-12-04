@@ -33,9 +33,11 @@ pub use wifi::MdnsMode;
 pub use companion::{Consent, FakeCompanion, FakeField};
 pub use keyguard::{FakeKeyguard, FakeLock};
 pub use modem::{FakeModem, Reply};
-pub use phone::{FakeLog, FakePackage, Node, Phone};
+pub use phone::{FakeLog, FakePackage, FakeSideload, Node, Phone};
 pub use screen::BenchScreen;
 pub use tools::{FakeBugreport, FakeTools};
+
+pub mod zipw;
 
 /// The 1x1 PNG the fake's screencap gives.
 pub fn phone_png() -> &'static [u8] {
@@ -461,7 +463,7 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
             let Some(slot) = slot else {
                 return peer.fail("device not found");
             };
-            if slot.state != "device" && slot.state != "recovery" {
+            if slot.state != "device" && slot.state != "recovery" && slot.state != "sideload" {
                 return peer.fail(&format!("device {}", slot.state));
             }
             for (c, t, _) in shared.live.lock().unwrap().iter_mut() {
@@ -553,6 +555,12 @@ fn device_service(
         peer.okay()?;
         return sync::serve(&mut peer, slot);
     }
+    if let Some(rest) = s.strip_prefix("sideload-host:") {
+        return sideload_host(peer, slot, rest);
+    }
+    if let Some(size) = s.strip_prefix("sideload:") {
+        return sideload_legacy(peer, slot, size);
+    }
     if let Some(target) = s.strip_prefix("reboot:") {
         peer.okay()?;
         slot.phone.lock().unwrap().reboots.push(target.to_owned());
@@ -613,4 +621,76 @@ pub fn tree(files: &[(&[u8], &[u8])]) -> BTreeMap<Vec<u8>, Node> {
         t.insert(path.to_vec(), Node::file(content));
     }
     t
+}
+
+/// `sideload-host:<size>:<block>`: blocks asked for in order, the first
+/// one twice (as a real recovery re-reads), then DONEDONE or FAILFAIL.
+fn sideload_host(mut peer: Peer, slot: &Slot, rest: &str) -> io::Result<()> {
+    let cfg = slot.phone.lock().unwrap().sideload.clone();
+    let Some(cfg) = cfg else {
+        return peer.fail("not in sideload mode");
+    };
+    if cfg.legacy_only {
+        return peer.fail("unknown service");
+    }
+    let mut it = rest.split(':');
+    let size: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let block: u64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    if size == 0 || block == 0 {
+        return peer.fail("bad sideload request");
+    }
+    peer.okay()?;
+    let blocks = size.div_ceil(block);
+    let mut order: Vec<u64> = (0..blocks).collect();
+    order.push(0);
+    let mut got = vec![0u8; size as usize];
+    for (k, n) in order.into_iter().enumerate() {
+        if cfg.drop_after == Some(k as u64) {
+            return Ok(());
+        }
+        if cfg.block_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(cfg.block_delay_ms));
+        }
+        peer.send(format!("{n:08}").as_bytes())?;
+        let off = (n * block) as usize;
+        let len = (size - n * block).min(block) as usize;
+        peer.read_exact(&mut got[off..off + len])?;
+        let mut p = slot.phone.lock().unwrap();
+        if let Some(sl) = p.sideload.as_mut() {
+            sl.requests += 1;
+        }
+    }
+    let ok = !cfg.refuse;
+    peer.send(if ok { b"DONEDONE" } else { b"FAILFAIL" })?;
+    let mut p = slot.phone.lock().unwrap();
+    if let Some(sl) = p.sideload.as_mut() {
+        sl.received = got;
+        sl.ended = Some(ok);
+    }
+    Ok(())
+}
+
+/// The old `sideload:<size>`: the whole file, then OKAY (or FAIL).
+fn sideload_legacy(mut peer: Peer, slot: &Slot, size: &str) -> io::Result<()> {
+    let cfg = slot.phone.lock().unwrap().sideload.clone();
+    let Some(cfg) = cfg else {
+        return peer.fail("not in sideload mode");
+    };
+    let size: usize = size.parse().unwrap_or(0);
+    peer.okay()?;
+    let mut got = vec![0u8; size];
+    peer.read_exact(&mut got)?;
+    let ok = !cfg.refuse;
+    {
+        let mut p = slot.phone.lock().unwrap();
+        if let Some(sl) = p.sideload.as_mut() {
+            sl.received = got;
+            sl.ended = Some(ok);
+        }
+    }
+    if ok {
+        peer.okay()
+    } else {
+        peer.fail("installation aborted")
+    }
 }

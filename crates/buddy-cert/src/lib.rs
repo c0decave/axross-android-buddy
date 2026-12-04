@@ -8,6 +8,7 @@
 //! Fuzzed in the tests.
 
 pub mod android;
+pub mod apk;
 pub mod der;
 pub mod md5;
 pub mod pem;

@@ -523,7 +523,10 @@ dependencies = [
 name = "axross-buddy-fastboot"
 version = "0.2.0-preview.1"
 dependencies = [
+ "buddy-fake",
  "libc",
+ "miniz_oxide 0.9.1",
+ "ring",
  "serde_json",
 ]
 
@@ -645,6 +648,7 @@ dependencies = [
  "axross-buddy-media",
  "crossbeam-channel",
  "libc",
+ "miniz_oxide 0.9.1",
  "ring",
  "serde_json",
 ]

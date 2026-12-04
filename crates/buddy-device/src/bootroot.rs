@@ -1,0 +1,779 @@
+//! Boot and root, the phone's side (over ADB): what the wizards read and do
+//! while Android runs.
+//!
+//! - the properties (`getprop`) the unlock wizard and the relock check read;
+//! - the relock check's report ([`stock_report`]): a user build with
+//!   release keys, dm-verity enforcing, no trace of Magisk, KernelSU or
+//!   APatch (their apps, `su` binaries, properties, mounts) - anything that
+//!   is not, or that cannot be told, refuses the lock;
+//! - Magisk's steps: the image pushed to Download, the app opened, the
+//!   newest `magisk_patched-*.img` found;
+//! - Dynamic System Updates (a GSI started next to the installed system);
+//! - root extras: Magisk modules (enable, disable, remove at the next
+//!   restart - Magisk's own marker files), an app's data saved and put
+//!   back with `su`.
+//!
+//! Nothing here writes a partition: flashing is fastboot's, behind its gate.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use buddy_adb::{AdbError, Cancel, Ctl, Result};
+
+use crate::files::{self, Conflict};
+use crate::{Cmd, Device, cmd};
+
+const SHORT: Duration = Duration::from_secs(15);
+
+/// `getprop`'s `[key]: [value]` lines (cleaned, at most 4096).
+pub fn parse_getprop(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for l in text.lines().take(4096) {
+        let Some(rest) = l.strip_prefix('[') else {
+            continue;
+        };
+        let Some((k, v)) = rest.split_once("]: [") else {
+            continue;
+        };
+        let v = v.strip_suffix(']').unwrap_or(v);
+        if cmd::is_property(k) {
+            out.insert(k.to_owned(), buddy_adb::text::clean_line(v, 500));
+        }
+    }
+    out
+}
+
+/// Every property.
+pub fn props(dev: &Device) -> Result<BTreeMap<String, String>> {
+    Ok(parse_getprop(&dev.text(&Cmd::new("getprop"))?))
+}
+
+/// "OEM unlocking" in the developer options: `sys.oem_unlock_allowed`
+/// (Some(true) on, Some(false) off, None when the phone does not say).
+pub fn oem_unlock_allowed(props: &BTreeMap<String, String>) -> Option<bool> {
+    match props.get("sys.oem_unlock_allowed").map(|v| v.trim()) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }
+}
+
+/// Apps that give root, by package.
+pub const ROOT_APPS: &[(&str, &str)] = &[
+    ("com.topjohnwu.magisk", "Magisk"),
+    ("io.github.vvb2060.magisk", "Magisk Alpha"),
+    ("io.github.huskydg.magisk", "Kitsune Mask"),
+    ("me.weishu.kernelsu", "KernelSU"),
+    ("com.rifsxd.ksunext", "KernelSU Next"),
+    ("me.bmax.apatch", "APatch"),
+    ("eu.chainfire.supersu", "SuperSU"),
+];
+
+/// Where a `su` (or Magisk's own files) may be, readable by the shell.
+pub const SU_PATHS: &[&str] = &[
+    "/system/bin/su",
+    "/system/xbin/su",
+    "/system/sbin/su",
+    "/sbin/su",
+    "/vendor/bin/su",
+    "/debug_ramdisk/su",
+    "/debug_ramdisk/magisk",
+    "/sbin/magisk",
+    "/system/bin/magisk",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+    /// It could not be told: as good as a fail for the lock.
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub what: String,
+    pub verdict: Verdict,
+    pub detail: String,
+}
+
+/// The relock check's report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StockReport {
+    pub lines: Vec<Line>,
+    /// The bootloader is locked already: there is nothing to lock.
+    pub already_locked: bool,
+}
+
+impl StockReport {
+    pub fn push(&mut self, what: &str, verdict: Verdict, detail: impl Into<String>) {
+        self.lines.push(Line {
+            what: what.to_owned(),
+            verdict,
+            detail: detail.into(),
+        });
+    }
+
+    /// Every line passed.
+    pub fn stock(&self) -> bool {
+        !self.lines.is_empty() && self.lines.iter().all(|l| l.verdict == Verdict::Pass)
+    }
+
+    /// Why not: the lines that did not pass.
+    pub fn reasons(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter(|l| l.verdict != Verdict::Pass)
+            .map(|l| format!("{}: {}", l.what, l.detail))
+            .collect()
+    }
+}
+
+/// What the relock check reads over ADB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StockInputs {
+    pub props: BTreeMap<String, String>,
+    pub packages: Vec<String>,
+    /// [`SU_PATHS`] that exist.
+    pub su_found: Vec<String>,
+    /// `/proc/mounts`.
+    pub mounts: String,
+}
+
+/// Reads what the relock check needs (no root needed).
+pub fn read_stock_inputs(dev: &Device, cancel: &Cancel) -> Result<StockInputs> {
+    let props = props(dev)?;
+    let packages = crate::packages::list(dev, cancel)?
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    let mut s = buddy_adb::Sync::open(&dev.adb, &dev.t, &dev.features, &Ctl::timeout(SHORT))?;
+    let mut su_found = Vec::new();
+    for p in SU_PATHS {
+        if s.lstat(p.as_bytes())?.is_some() {
+            su_found.push((*p).to_owned());
+        }
+    }
+    s.quit();
+    let mounts = dev
+        .run(&Cmd::new("cat").lit("/proc/mounts"), &Ctl::timeout(SHORT))
+        .map(|o| o.stdout_text())
+        .unwrap_or_default();
+    Ok(StockInputs {
+        props,
+        packages,
+        su_found,
+        mounts,
+    })
+}
+
+/// Lines of `/proc/mounts` that are a root tool's.
+pub fn root_mounts(mounts: &str) -> Vec<String> {
+    mounts
+        .lines()
+        .take(4096)
+        .filter(|l| {
+            let low = l.to_ascii_lowercase();
+            low.contains("magisk")
+                || low.contains("/debug_ramdisk")
+                || low.starts_with("ksu ")
+                || low.contains("kernelsu")
+                || low.contains("apatch")
+        })
+        .map(|l| buddy_adb::text::clean_line(l, 200))
+        .take(8)
+        .collect()
+}
+
+/// The relock check's verdict on what was read.
+pub fn stock_report(i: &StockInputs) -> StockReport {
+    let mut r = StockReport::default();
+    let p = |k: &str| {
+        i.props
+            .get(k)
+            .map(|v| v.trim().to_owned())
+            .unwrap_or_default()
+    };
+    // the lock state
+    let locked = p("ro.boot.flash.locked");
+    let state = p("ro.boot.vbmeta.device_state");
+    if locked == "1" || state == "locked" {
+        r.already_locked = true;
+    }
+    match (locked.as_str(), state.as_str()) {
+        ("0", "unlocked") | ("0", "") | ("", "unlocked") => r.push(
+            "Bootloader",
+            Verdict::Pass,
+            "unlocked (ro.boot.flash.locked=0) - the state a lock starts from",
+        ),
+        _ if r.already_locked => r.push(
+            "Bootloader",
+            Verdict::Fail,
+            "already locked: there is nothing to lock",
+        ),
+        _ => r.push(
+            "Bootloader",
+            Verdict::Unknown,
+            format!("the lock state is not reported (ro.boot.flash.locked={locked:?}, ro.boot.vbmeta.device_state={state:?})"),
+        ),
+    }
+    // the build
+    let ty = p("ro.build.type");
+    r.push(
+        "Build type",
+        if ty == "user" {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        if ty == "user" {
+            "user (a release build)".to_owned()
+        } else {
+            format!("{ty:?}: not a release build (userdebug/eng builds are not the maker's)")
+        },
+    );
+    let tags = p("ro.build.tags");
+    r.push(
+        "Build keys",
+        if tags == "release-keys" {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        if tags == "release-keys" {
+            "release-keys".to_owned()
+        } else {
+            format!("{tags:?}: not signed with release keys")
+        },
+    );
+    let dbg = p("ro.debuggable");
+    r.push(
+        "Debuggable",
+        if dbg == "0" || dbg.is_empty() && ty == "user" {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        format!("ro.debuggable={dbg:?}"),
+    );
+    // verified boot
+    let vbs = p("ro.boot.verifiedbootstate");
+    match vbs.as_str() {
+        "orange" => r.push(
+            "Verified boot",
+            Verdict::Pass,
+            "orange - as always while unlocked; green again once locked with the maker's software",
+        ),
+        "green" => r.push("Verified boot", Verdict::Pass, "green"),
+        "yellow" => r.push(
+            "Verified boot",
+            Verdict::Fail,
+            "yellow: started with a custom signing key - lock only with that system's own instructions",
+        ),
+        other => r.push(
+            "Verified boot",
+            Verdict::Unknown,
+            format!("{other:?}: not a state a stock phone reports"),
+        ),
+    }
+    let verity = p("ro.boot.veritymode");
+    match verity.as_str() {
+        "enforcing" | "eio" => r.push("dm-verity", Verdict::Pass, verity),
+        "disabled" | "logging" => r.push(
+            "dm-verity",
+            Verdict::Fail,
+            format!("{verity}: vbmeta was flashed with verity or verification turned off (--disable-verity/--disable-verification) - flash the factory vbmeta first"),
+        ),
+        _ => r.push(
+            "dm-verity",
+            Verdict::Unknown,
+            "the phone does not report its verity mode (ro.boot.veritymode)",
+        ),
+    }
+    let digest = p("ro.boot.vbmeta.digest");
+    if digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+        r.push(
+            "vbmeta digest",
+            Verdict::Pass,
+            format!("reported: {digest}"),
+        );
+    } else {
+        r.push(
+            "vbmeta digest",
+            Verdict::Unknown,
+            "not reported - verification may be off",
+        );
+    }
+    // root traces
+    let apps: Vec<String> = ROOT_APPS
+        .iter()
+        .filter(|(pkg, _)| i.packages.iter().any(|x| x == pkg))
+        .map(|(pkg, name)| format!("{name} ({pkg})"))
+        .collect();
+    r.push(
+        "Root apps",
+        if apps.is_empty() {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        if apps.is_empty() {
+            "none of Magisk, KernelSU, APatch, SuperSU installed (a hidden, renamed Magisk app is not found this way: the other checks still look for it)".to_owned()
+        } else {
+            format!("installed: {} - uninstall root completely first (Magisk: Uninstall → Complete uninstall)", apps.join(", "))
+        },
+    );
+    r.push(
+        "su binaries",
+        if i.su_found.is_empty() {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        if i.su_found.is_empty() {
+            "none found".to_owned()
+        } else {
+            format!("found: {}", i.su_found.join(", "))
+        },
+    );
+    let props_hit: Vec<String> = i
+        .props
+        .iter()
+        .filter(|(k, v)| {
+            let k = k.to_ascii_lowercase();
+            let v = v.to_ascii_lowercase();
+            k.contains("magisk")
+                || k.contains("kernelsu")
+                || k.contains("ksud")
+                || k.contains("apatch")
+                || v.contains("magisk")
+        })
+        .map(|(k, _)| k.clone())
+        .take(8)
+        .collect();
+    r.push(
+        "Root properties",
+        if props_hit.is_empty() {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        if props_hit.is_empty() {
+            "none".to_owned()
+        } else {
+            format!("set: {}", props_hit.join(", "))
+        },
+    );
+    let m = root_mounts(&i.mounts);
+    r.push(
+        "Root mounts",
+        if m.is_empty() {
+            Verdict::Pass
+        } else {
+            Verdict::Fail
+        },
+        if m.is_empty() {
+            "none".to_owned()
+        } else {
+            format!("mounted: {}", m.join(" | "))
+        },
+    );
+    r
+}
+
+// --- Magisk ---
+
+pub const MAGISK_PACKAGE: &str = "com.topjohnwu.magisk";
+/// Where images go for Magisk to patch, and where it writes the result.
+pub const DOWNLOAD: &[u8] = b"/sdcard/Download";
+
+/// A file name this program writes on the phone: letters, digits, `._-`.
+pub fn plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+/// Pushes an image to Download (for Magisk to patch); its path there.
+pub fn push_to_download(
+    dev: &Device,
+    local: &Path,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(&files::Progress),
+) -> Result<Vec<u8>> {
+    let name = local
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| plain_name(n))
+        .ok_or_else(|| AdbError::Refused("the image's name is not a plain file name".into()))?
+        .to_owned();
+    files::push(dev, local, DOWNLOAD, Conflict::Overwrite, cancel, progress)?;
+    let mut p = DOWNLOAD.to_vec();
+    p.push(b'/');
+    p.extend_from_slice(name.as_bytes());
+    Ok(p)
+}
+
+/// The newest `magisk_patched*.img` in Download: (path, mtime, size).
+pub fn newest_patched(dev: &Device) -> Result<Option<(Vec<u8>, i64, u64)>> {
+    let mut s = buddy_adb::Sync::open(&dev.adb, &dev.t, &dev.features, &Ctl::timeout(SHORT))?;
+    let list = s.list(DOWNLOAD, 10_000)?;
+    s.quit();
+    let best = list
+        .into_iter()
+        .filter(|e| {
+            let n = String::from_utf8_lossy(&e.name).to_ascii_lowercase();
+            n.starts_with("magisk_patched") && n.ends_with(".img")
+        })
+        .filter(|e| e.stat.is_file())
+        .max_by_key(|e| e.stat.mtime);
+    Ok(best.map(|e| {
+        let mut p = DOWNLOAD.to_vec();
+        p.push(b'/');
+        p.extend_from_slice(&e.name);
+        (p, e.stat.mtime, e.stat.size)
+    }))
+}
+
+/// Opens an app by its launcher activity.
+pub fn open_app(dev: &Device, package: &str) -> Result<String> {
+    let out = dev.text(
+        &Cmd::new("cmd")
+            .lit("package")
+            .lit("resolve-activity")
+            .lit("--brief")
+            .lit("-c")
+            .lit("android.intent.category.LAUNCHER")
+            .arg(cmd::package(package)?)?,
+    )?;
+    let comp = out
+        .lines()
+        .map(str::trim)
+        .rfind(|l| l.contains('/') && !l.contains(' '))
+        .filter(|c| {
+            c.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/$".contains(&b))
+        })
+        .ok_or_else(|| {
+            AdbError::Fail(format!(
+                "{package} has no launcher activity (not installed?)"
+            ))
+        })?
+        .to_owned();
+    dev.run_ok(
+        &Cmd::new("am").lit("start").lit("-n").arg(&comp)?,
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(comp)
+}
+
+/// Whether a package is installed.
+pub fn installed(dev: &Device, package: &str) -> Result<bool> {
+    let out = dev.run(
+        &Cmd::new("pm").lit("path").arg(cmd::package(package)?)?,
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(out.status == 0 && out.stdout_text().contains("package:"))
+}
+
+// --- Dynamic System Updates ---
+
+pub const DSU_ACTIVITY: &str = "com.android.dynsystem/com.android.dynsystem.VerificationActivity";
+
+/// Starts the DSU installer with a GSI archive already on the phone (a
+/// path under /sdcard): Android installs it next to the system and offers
+/// to start it - nothing installed is wiped; a restart without it goes
+/// back.
+pub fn dsu_start(dev: &Device, remote: &[u8], userdata_bytes: u64) -> Result<()> {
+    let path = std::str::from_utf8(remote)
+        .ok()
+        .filter(|p| {
+            p.starts_with("/sdcard/")
+                && p.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+        })
+        .ok_or_else(|| AdbError::Refused("the GSI's path is not a plain /sdcard path".into()))?;
+    let path = path.replacen("/sdcard/", "/storage/emulated/0/", 1);
+    // (the developer feature flag DSU needs on some releases)
+    let _ = dev.run(
+        &Cmd::new("setprop")
+            .lit("persist.sys.fflag.override.settings_dynamic_system")
+            .lit("true"),
+        &Ctl::timeout(SHORT),
+    );
+    dev.run_ok(
+        &Cmd::new("am")
+            .lit("start-activity")
+            .lit("-n")
+            .lit(DSU_ACTIVITY)
+            .lit("-a")
+            .lit("android.os.image.action.START_INSTALL")
+            .lit("-d")
+            .arg(&format!("file://{path}"))?
+            .lit("--el")
+            .lit("KEY_USERDATA_SIZE")
+            .arg(&userdata_bytes.to_string())?,
+        &Ctl::timeout(SHORT),
+    )?;
+    Ok(())
+}
+
+// --- root extras ---
+
+fn su(script: &str) -> Result<Cmd> {
+    Cmd::new("su").lit("-c").arg(script)
+}
+
+/// A Magisk module's id: Magisk's own rule.
+pub fn module_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b.len() <= 64
+        && b[0].is_ascii_alphabetic()
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
+pub const MODULES: &str = "/data/adb/modules";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Module {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub author: String,
+    pub description: String,
+    pub disabled: bool,
+    /// Removed at the next restart.
+    pub remove: bool,
+}
+
+fn prop_field(text: &str, key: &str) -> String {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+        .map(|v| buddy_adb::text::clean_line(v.trim(), 200))
+        .unwrap_or_default()
+}
+
+/// The Magisk modules (`su` needed).
+pub fn modules(dev: &Device) -> Result<Vec<Module>> {
+    let ctl = Ctl::timeout(SHORT);
+    let ls = dev.run(&su(&format!("ls {MODULES}"))?, &ctl)?;
+    if ls.status != 0 {
+        let e = String::from_utf8_lossy(&ls.stderr).to_string();
+        if e.contains("No such file") {
+            return Ok(Vec::new());
+        }
+        return Err(AdbError::Fail(format!(
+            "the modules could not be listed (root refused?): {}",
+            buddy_adb::text::clean_line(&e, 200)
+        )));
+    }
+    let mut out = Vec::new();
+    for id in ls
+        .stdout_text()
+        .split_whitespace()
+        .filter(|i| module_id(i))
+        .take(200)
+    {
+        let prop = dev
+            .run(&su(&format!("cat {MODULES}/{id}/module.prop"))?, &ctl)?
+            .stdout_text();
+        let marks = dev
+            .run(&su(&format!("ls {MODULES}/{id}"))?, &ctl)?
+            .stdout_text();
+        let has = |m: &str| marks.split_whitespace().any(|x| x == m);
+        let name = prop_field(&prop, "name");
+        out.push(Module {
+            id: id.to_owned(),
+            name: if name.is_empty() { id.to_owned() } else { name },
+            version: prop_field(&prop, "version"),
+            author: prop_field(&prop, "author"),
+            description: prop_field(&prop, "description"),
+            disabled: has("disable"),
+            remove: has("remove"),
+        });
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModuleAction {
+    Enable,
+    Disable,
+    /// Magisk removes it at the next restart (`remove` marker).
+    Remove,
+    /// The remove marker taken back.
+    KeepAfterAll,
+}
+
+/// A module's marker set or cleared, as the Magisk app does; it takes
+/// effect at the next restart.
+pub fn module_set(dev: &Device, id: &str, a: ModuleAction) -> Result<()> {
+    if !module_id(id) {
+        return Err(AdbError::Refused("not a module id".into()));
+    }
+    let d = format!("{MODULES}/{id}");
+    let script = match a {
+        ModuleAction::Enable => format!("rm -f {d}/disable"),
+        ModuleAction::Disable => format!("touch {d}/disable"),
+        ModuleAction::Remove => format!("touch {d}/remove"),
+        ModuleAction::KeepAfterAll => format!("rm -f {d}/remove"),
+    };
+    dev.run_ok(&su(&script)?, &Ctl::timeout(SHORT))?;
+    Ok(())
+}
+
+/// The temporary file an app's data passes through on the phone.
+fn tmp_tar(package: &str) -> String {
+    format!("/data/local/tmp/buddy-data-{package}.tar")
+}
+
+/// An app's full backup: its APKs and `meta.json` (as the Apps tab's
+/// backup), plus `data.tar` - its private data, `/data/data/<package>`,
+/// read with `su` while the app is stopped.
+pub fn backup_full(
+    dev: &Device,
+    package: &str,
+    into: &Path,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(&files::Progress),
+) -> Result<PathBuf> {
+    let package = cmd::package(package)?;
+    let dir = crate::packages::backup(dev, package, into, cancel, progress)?;
+    let tmp = tmp_tar(package);
+    let ctl = Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel);
+    crate::packages::force_stop(dev, package)?;
+    let r = (|| {
+        dev.run_ok(
+            &su(&format!(
+                "tar -cf {tmp} -C /data/data {package} && chmod 644 {tmp}"
+            ))?,
+            &ctl,
+        )?;
+        files::pull(
+            dev,
+            tmp.as_bytes(),
+            &dir,
+            Conflict::Overwrite,
+            cancel,
+            progress,
+        )?;
+        let pulled = dir.join(format!("buddy-data-{package}.tar"));
+        std::fs::rename(&pulled, dir.join("data.tar")).map_err(|e| AdbError::Local(e.to_string()))
+    })();
+    let _ = dev.run(&su(&format!("rm -f {tmp}"))?, &Ctl::timeout(SHORT));
+    r?;
+    Ok(dir)
+}
+
+/// An app's data put back from a full backup's `data.tar` (the app must be
+/// installed: its user id is the one it has now). The app's present data
+/// is replaced.
+pub fn restore_data(dev: &Device, package: &str, tar: &Path, cancel: &Cancel) -> Result<()> {
+    let package = cmd::package(package)?;
+    let uid = crate::packages::list(dev, cancel)?
+        .into_iter()
+        .find(|p| p.name == package)
+        .ok_or_else(|| {
+            AdbError::Refused(format!("{package} is not installed: install its APK first"))
+        })?
+        .uid
+        .ok_or_else(|| AdbError::Fail("the app's user id is not known".into()))?;
+    let name = format!("buddy-data-{package}.tar");
+    let staged = std::env::temp_dir().join(format!("buddy-restore-{}", std::process::id()));
+    std::fs::create_dir_all(&staged).map_err(|e| AdbError::Local(e.to_string()))?;
+    let local = staged.join(&name);
+    std::fs::copy(tar, &local).map_err(|e| AdbError::Local(e.to_string()))?;
+    let r = (|| {
+        files::push(
+            dev,
+            &local,
+            b"/data/local/tmp",
+            Conflict::Overwrite,
+            cancel,
+            &mut |_| {},
+        )?;
+        crate::packages::force_stop(dev, package)?;
+        let tmp = tmp_tar(package);
+        dev.run_ok(
+            &su(&format!(
+                "rm -rf /data/data/{package} && tar -xf {tmp} -C /data/data && chown -R {uid}:{uid} /data/data/{package} && restorecon -R /data/data/{package}"
+            ))?,
+            &Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel),
+        )?;
+        Ok(())
+    })();
+    let _ = dev.run(
+        &su(&format!("rm -f {}", tmp_tar(package)))?,
+        &Ctl::timeout(SHORT),
+    );
+    let _ = std::fs::remove_dir_all(&staged);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stock_props() -> BTreeMap<String, String> {
+        parse_getprop(
+            "[ro.build.type]: [user]\n[ro.build.tags]: [release-keys]\n[ro.debuggable]: [0]\n[ro.boot.verifiedbootstate]: [orange]\n[ro.boot.veritymode]: [enforcing]\n[ro.boot.flash.locked]: [0]\n[ro.boot.vbmeta.device_state]: [unlocked]\n[ro.boot.vbmeta.digest]: [0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef]\n[sys.oem_unlock_allowed]: [1]\n",
+        )
+    }
+
+    #[test]
+    fn a_stock_phone_passes() {
+        let i = StockInputs {
+            props: stock_props(),
+            packages: vec!["com.android.settings".into()],
+            su_found: vec![],
+            mounts: "/dev/block/dm-0 / ext4 ro 0 0\n".into(),
+        };
+        let r = stock_report(&i);
+        assert!(r.stock(), "{:?}", r.reasons());
+        assert!(!r.already_locked);
+        assert_eq!(oem_unlock_allowed(&i.props), Some(true));
+    }
+
+    #[test]
+    fn root_traces_refuse() {
+        let base = StockInputs {
+            props: stock_props(),
+            ..Default::default()
+        };
+        let mut i = base.clone();
+        i.packages.push("com.topjohnwu.magisk".into());
+        assert!(!stock_report(&i).stock());
+        let mut i = base.clone();
+        i.su_found.push("/debug_ramdisk/su".into());
+        assert!(!stock_report(&i).stock());
+        let mut i = base.clone();
+        i.mounts = "magisk /debug_ramdisk tmpfs rw 0 0\n".into();
+        assert!(!stock_report(&i).stock());
+        let mut i = base.clone();
+        i.props
+            .insert("init.svc.magisk_daemon".into(), "running".into());
+        assert!(!stock_report(&i).stock());
+        let mut i = base.clone();
+        i.props
+            .insert("ro.boot.veritymode".into(), "disabled".into());
+        let r = stock_report(&i);
+        assert!(r.reasons().iter().any(|x| x.contains("disable-verity")));
+        let mut i = base.clone();
+        i.props.insert("ro.build.tags".into(), "test-keys".into());
+        assert!(!stock_report(&i).stock());
+        let mut i = base;
+        i.props.insert("ro.boot.flash.locked".into(), "1".into());
+        assert!(stock_report(&i).already_locked);
+    }
+
+    #[test]
+    fn names() {
+        assert!(module_id("zygisk_shamiko") && !module_id("../x") && !module_id("a"));
+        assert!(plain_name("init_boot.img") && !plain_name("a b.img") && !plain_name(".x"));
+    }
+}

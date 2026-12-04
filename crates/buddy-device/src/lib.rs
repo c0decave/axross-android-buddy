@@ -3,6 +3,7 @@
 //! names checked against strict patterns - never from spliced text.
 
 pub mod between;
+pub mod bootroot;
 pub mod cmd;
 pub mod fileops;
 pub mod files;
@@ -15,6 +16,7 @@ pub mod net;
 pub mod packages;
 pub mod preview;
 pub mod transfer;
+pub mod twrp;
 pub mod wifi;
 
 use std::time::Duration;

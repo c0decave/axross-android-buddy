@@ -1,0 +1,597 @@
+//! Wireless debugging in the window against the fake server, frame by frame
+//! (the freeze rule's budgets on every frame): pairing by code (a wrong
+//! code, then the right one) and by QR code (one pairing per code, a wrong
+//! password, an old code not used again), the server's mDNS off, connect
+//! and the user's disconnect (not reconnected), a Wi-Fi drop reconnected
+//! and the selection following, an address change found by the phone's ID,
+//! a service that vanishes and comes back, a hanging pairing cancelled by
+//! closing, `adb tcpip` and back to USB, another phone at a known address,
+//! and the log: no code, no password, no address.
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axross_android_buddy::App;
+use axross_android_buddy::ui::wifi::{self, RowAction, WifiTab};
+use axross_android_buddy::wifi::KnownPhone;
+use buddy_adb::wifi::MdnsStatus;
+use buddy_adb::{Adb, Server};
+use buddy_fake::{FakeServer, MdnsMode, Phone};
+
+const GUID: &str = "adb-R58M12345-AbCdEf";
+const BY_NAME: &str = "adb-R58M12345-AbCdEf._adb-tls-connect._tcp";
+const FRAME_WALL: Duration = Duration::from_millis(250);
+const FRAME_CPU: Duration = Duration::from_millis(50);
+
+fn thread_cpu() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: a valid timespec to write into, a clock id libc defines
+    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    assert_eq!(r, 0);
+    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+fn tmp(name: &str) -> PathBuf {
+    let d = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("buddy-wifi-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The program's log at trace level, for the whole binary.
+fn logs() -> &'static PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let d = tmp("logs");
+        // SAFETY: once, before any worker of this binary reads them
+        unsafe {
+            std::env::set_var("BUDDY_STATE_DIR", d.join("state"));
+            std::env::set_var("BUDDY_CONFIG_DIR", d.join("config"));
+        }
+        axross_android_buddy::logfile::init(axross_android_buddy::logfile::Options {
+            level: log::LevelFilter::Trace,
+            stderr: false,
+            paths: false,
+            dir: Some(d.join("log")),
+        })
+        .unwrap();
+        d.join("log")
+    })
+}
+
+struct Gui {
+    ctx: egui::Context,
+    app: App,
+    frames: u32,
+}
+
+impl Gui {
+    fn new(f: &FakeServer, name: &str) -> Gui {
+        logs();
+        let ctx = egui::Context::default();
+        let home = tmp(name);
+        let mut app = App::with_settings(
+            &ctx,
+            Adb::new(Server::new(f.addr).unwrap()),
+            home.clone(),
+            Default::default(),
+        );
+        app.settings_file = home.join("settings.json");
+        let mut g = Gui {
+            ctx,
+            app,
+            frames: 0,
+        };
+        for _ in 0..3 {
+            g.run();
+        }
+        g
+    }
+
+    fn run(&mut self) -> (Duration, Duration) {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let cpu = thread_cpu();
+        let app = &mut self.app;
+        let mut out = self.ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        (t.elapsed(), thread_cpu().saturating_sub(cpu))
+    }
+
+    fn frame(&mut self) {
+        let (wall, cpu) = self.run();
+        self.frames += 1;
+        assert!(wall < FRAME_WALL, "frame {} took {wall:?}", self.frames);
+        assert!(cpu < FRAME_CPU, "frame {} used {cpu:?} of CPU", self.frames);
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    fn until(&mut self, limit: Duration, what: &str, mut done: impl FnMut(&App) -> bool) {
+        let t = Instant::now();
+        while !done(&self.app) {
+            assert!(
+                t.elapsed() < limit,
+                "not within {limit:?}: {what}\nstatus: {:?}\nlist: {:?}",
+                self.app.wifi.status,
+                self.app
+                    .devices
+                    .iter()
+                    .map(|e| (&e.serial, &e.state))
+                    .collect::<Vec<_>>()
+            );
+            self.frame();
+        }
+    }
+
+    fn for_time(&mut self, d: Duration) {
+        let t = Instant::now();
+        while t.elapsed() < d {
+            self.frame();
+        }
+    }
+
+    fn listed(&self, serial: &str) -> bool {
+        self.app
+            .devices
+            .iter()
+            .any(|e| e.serial == serial && e.state.usable())
+    }
+}
+
+fn phone(serial: &str) -> Arc<Mutex<Phone>> {
+    let mut p = Phone::new("Pixel_8");
+    p.props.insert("ro.serialno".into(), serial.into());
+    Arc::new(Mutex::new(p))
+}
+
+fn status(app: &App) -> String {
+    app.wifi
+        .status
+        .as_ref()
+        .map(|s| s.0.clone())
+        .unwrap_or_default()
+}
+
+/// A phone paired by its code and connected (the server's mDNS connect).
+fn paired(f: &FakeServer, g: &mut Gui, code: &str) {
+    f.open_pairing_code(GUID, 41001, code);
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Code;
+    g.frame();
+    g.app.wifi.pair_addr = "192.168.1.20:41001".into();
+    g.app.wifi.pair_code = code.into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    assert!(g.app.wifi.pair_code.is_empty(), "the typed code is wiped");
+    g.until(Duration::from_secs(20), "paired and connected", |a| {
+        a.devices
+            .iter()
+            .any(|e| e.serial == BY_NAME && e.state.usable())
+            && a.wifi.busy.is_none()
+    });
+}
+
+#[test]
+fn a_wrong_code_then_the_right_one() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    f.open_pairing_code(GUID, 41001, "123456");
+    let mut g = Gui::new(&f, "code");
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Code;
+    g.frame();
+    // not an address: said, nothing sent
+    g.app.wifi.pair_addr = "192.168.1.20".into();
+    g.app.wifi.pair_code = "123456".into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    assert!(status(&g.app).contains("port"), "{}", status(&g.app));
+    // a wrong code: said in words, the code field empty again
+    g.app.wifi.pair_addr = "192.168.1.20:41001".into();
+    g.app.wifi.pair_code = "654321".into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    assert!(g.app.wifi.pair_code.is_empty());
+    g.until(Duration::from_secs(10), "the wrong code said", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.as_ref().is_some_and(|s| s.1)
+    });
+    assert!(status(&g.app).contains("wrong code"), "{}", status(&g.app));
+    assert!(!f.is_paired(GUID));
+    // the right one
+    g.app.wifi.pair_code = "123 456".into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    g.until(Duration::from_secs(20), "paired and connected", |a| {
+        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == BY_NAME)
+    });
+    assert!(status(&g.app).contains("Paired with"), "{}", status(&g.app));
+    // remembered by its ID and serial - never the code
+    let k = &g.app.settings.wifi_phones;
+    assert_eq!(k.len(), 1);
+    assert_eq!(k[0].guid.as_deref(), Some(GUID));
+    assert_eq!(k[0].serial, "R58M12345");
+    assert!(!k[0].tcpip);
+    let json = serde_json::to_string(&g.app.settings).unwrap();
+    assert!(!json.contains("123456") && !json.contains("654321"));
+    assert!(g.app.wifi.wanted(GUID));
+}
+
+#[test]
+fn a_qr_code_pairs_once() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    let mut g = Gui::new(&f, "qr");
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Qr;
+    g.until(Duration::from_secs(5), "a QR code and mDNS", |a| {
+        a.wifi.qr.is_some() && matches!(a.wifi.mdns, Some(Ok(MdnsStatus::Available(_))))
+    });
+    let (name, pw) = {
+        let q = g.app.wifi.qr.as_ref().unwrap();
+        (q.name.clone(), q.password.expose().to_owned())
+    };
+    // a phone that scanned it with another password (not this code's)
+    f.qr_scanned(GUID, 42001, &name, "WrongPassword123");
+    g.until(Duration::from_secs(10), "the failed pairing said", |a| {
+        a.wifi.status.as_ref().is_some_and(|s| s.1)
+    });
+    assert!(status(&g.app).contains("Not paired"), "{}", status(&g.app));
+    // a new code for the next try
+    let (name2, pw2) = {
+        let q = g.app.wifi.qr.as_ref().expect("a new code");
+        (q.name.clone(), q.password.expose().to_owned())
+    };
+    assert_ne!(name, name2);
+    assert_ne!(pw, pw2);
+    // the old code scanned again: not this program's any more - unused
+    f.qr_scanned(GUID, 42002, &name, &pw);
+    g.for_time(Duration::from_millis(2500));
+    assert!(!f.is_paired(GUID));
+    // the new code, scanned
+    f.qr_scanned(GUID, 42003, &name2, &pw2);
+    g.until(Duration::from_secs(15), "paired by QR and connected", |a| {
+        a.devices.iter().any(|e| e.serial == BY_NAME) && a.wifi.busy.is_none()
+    });
+    assert!(f.is_paired(GUID));
+    assert!(status(&g.app).contains("Paired with"), "{}", status(&g.app));
+    // used up: the next code is another
+    let q3 = g.app.wifi.qr.as_ref().map(|q| q.name.clone());
+    assert_ne!(q3.as_deref(), Some(name2.as_str()));
+    // closing drops the code
+    wifi::close(&mut g.app, &g.ctx.clone());
+    assert!(g.app.wifi.qr.is_none());
+}
+
+#[test]
+fn mdns_off_is_said_and_code_pairing_still_works() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    f.set_mdns(MdnsMode::Off);
+    f.set_auto_connect(false);
+    let mut g = Gui::new(&f, "mdnsoff");
+    wifi::open(&mut g.app);
+    g.until(Duration::from_secs(5), "mDNS said to be off", |a| {
+        matches!(a.wifi.mdns, Some(Ok(MdnsStatus::Unavailable(_))))
+    });
+    f.open_pairing_code(GUID, 41001, "123456");
+    g.app.wifi.pair_addr = "192.168.1.20:41001".into();
+    g.app.wifi.pair_code = "123456".into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    g.until(Duration::from_secs(20), "paired", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.is_some()
+    });
+    // paired, but not found to connect: the address is asked for
+    assert!(f.is_paired(GUID));
+    assert!(
+        status(&g.app).contains("IP address & port"),
+        "{}",
+        status(&g.app)
+    );
+    g.app.wifi.connect_addr = "192.168.1.20:37123".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected by address", |a| {
+        a.devices.iter().any(|e| e.serial == "192.168.1.20:37123") && a.wifi.busy.is_none()
+    });
+    assert_eq!(g.app.settings.wifi_phones.len(), 1);
+    assert_eq!(
+        g.app.settings.wifi_phones[0].last_addr.as_deref(),
+        Some("192.168.1.20:37123")
+    );
+}
+
+#[test]
+fn a_drop_is_reconnected_and_followed_but_a_disconnect_is_not() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    let mut g = Gui::new(&f, "drop");
+    paired(&f, &mut g, "123456");
+    wifi::close(&mut g.app, &g.ctx.clone());
+    // the phone opened
+    let key = g
+        .app
+        .devices
+        .iter()
+        .find(|e| e.serial == BY_NAME)
+        .map(axross_android_buddy::jobs::DeviceKey::of)
+        .unwrap();
+    g.app.selected = Some(key.clone());
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions.get(&key).is_some_and(|s| s.device.is_some())
+    });
+    // the Wi-Fi drops: reconnected (the window open, its panel closed)
+    f.wifi_drop(GUID);
+    g.until(Duration::from_secs(20), "reconnected", |a| {
+        a.devices
+            .iter()
+            .any(|e| e.serial == "192.168.1.20:37123" && e.state.usable())
+    });
+    assert!(
+        g.app
+            .conn_log
+            .about("192.168.1.20:37123", 5)
+            .iter()
+            .any(|n| n.text.contains("reconnected over Wi-Fi"))
+    );
+    // the selection followed it to its new serial, its identity checked
+    g.until(Duration::from_secs(10), "followed and opened", |a| {
+        a.selected
+            .as_ref()
+            .is_some_and(|k| k.serial == "192.168.1.20:37123")
+            && a.selected
+                .as_ref()
+                .and_then(|k| a.sessions.get(k))
+                .is_some_and(|s| {
+                    s.notice
+                        .as_ref()
+                        .is_some_and(|n| n.0.contains("The phone is back"))
+                })
+    });
+    // the user's own disconnect: not reconnected
+    wifi::row_action(
+        &mut g.app,
+        RowAction::Disconnect("192.168.1.20:37123".into()),
+    );
+    g.until(Duration::from_secs(10), "disconnected", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.20:37123")
+    });
+    g.for_time(Duration::from_secs(3));
+    assert!(!g.listed("192.168.1.20:37123") && !g.listed(BY_NAME));
+    assert!(!g.app.wifi.wanted(GUID));
+    assert_eq!(g.app.wifi.tries(GUID), 0);
+}
+
+#[test]
+fn a_new_address_is_found_by_the_phones_id() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    let mut g = Gui::new(&f, "dhcp");
+    paired(&f, &mut g, "123456");
+    // DHCP gave it another address and adbd another port
+    f.set_ip(GUID, "192.168.1.77", 40111);
+    g.until(Duration::from_secs(20), "found at the new address", |a| {
+        a.devices
+            .iter()
+            .any(|e| e.serial == "192.168.1.77:40111" && e.state.usable())
+    });
+    let k = &g.app.settings.wifi_phones[0];
+    assert_eq!(k.last_addr.as_deref(), Some("192.168.1.77:40111"));
+    assert_eq!(k.guid.as_deref(), Some(GUID), "still the same phone");
+    assert_eq!(g.app.settings.wifi_phones.len(), 1);
+}
+
+#[test]
+fn a_vanished_service_is_retried_with_pauses() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    let mut g = Gui::new(&f, "vanish");
+    paired(&f, &mut g, "123456");
+    wifi::close(&mut g.app, &g.ctx.clone());
+    // Wireless debugging off on the phone: gone from the network
+    f.set_advertise(GUID, false);
+    f.wifi_drop(GUID);
+    g.for_time(Duration::from_secs(3));
+    let tries = g.app.wifi.tries(GUID);
+    assert!(tries >= 1, "tried");
+    // the pauses grow: never several tries a second
+    assert!(tries <= 4, "{tries} tries in 3 s");
+    assert!(!g.listed(BY_NAME) && !g.listed("192.168.1.20:37123"));
+    // back on
+    f.set_advertise(GUID, true);
+    g.until(Duration::from_secs(30), "reconnected once announced", |a| {
+        a.devices
+            .iter()
+            .any(|e| e.serial == "192.168.1.20:37123" && e.state.usable())
+    });
+}
+
+#[test]
+fn a_hanging_pairing_never_slows_the_window_and_ends_with_it() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    f.open_pairing_code(GUID, 41001, "123456");
+    f.set_pair_hang(true);
+    let mut g = Gui::new(&f, "hang");
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Code;
+    g.app.wifi.pair_addr = "192.168.1.20:41001".into();
+    g.app.wifi.pair_code = "123456".into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    // (every frame within the budget meanwhile)
+    g.for_time(Duration::from_millis(1500));
+    assert!(g.app.wifi.busy.is_some());
+    // closing the window cancels it
+    wifi::close(&mut g.app, &g.ctx.clone());
+    g.until(Duration::from_secs(5), "the pairing ended", |a| {
+        a.wifi.busy.is_none()
+    });
+    assert!(status(&g.app).contains("cancelled"), "{}", status(&g.app));
+}
+
+#[test]
+fn adb_tcpip_and_back_to_usb() {
+    let f = FakeServer::start();
+    let p = phone("R58M12345");
+    f.add("R58M12345", "device", p.clone());
+    let mut g = Gui::new(&f, "tcpip");
+    g.until(Duration::from_secs(10), "the USB phone opened", |a| {
+        a.selected
+            .as_ref()
+            .and_then(|k| a.sessions.get(k))
+            .is_some_and(|s| s.device.is_some())
+    });
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Tcpip;
+    g.frame();
+    assert!(g.app.wifi.tcpip_phone.is_some());
+    wifi::switch_tcpip(&mut g.app);
+    g.until(Duration::from_secs(25), "connected over Wi-Fi", |a| {
+        a.wifi.busy.is_none()
+            && a.devices
+                .iter()
+                .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+    });
+    assert_eq!(f.tcpip_port(&p), Some(5555));
+    assert!(g.app.wifi.origin["192.168.1.50:5555"].tcpip);
+    let k = &g.app.settings.wifi_phones[0];
+    assert!(k.tcpip && k.guid.is_none() && k.serial == "R58M12345");
+    // one phone, two links: said as such
+    g.until(
+        Duration::from_secs(10),
+        "the USB phone back and opened",
+        |a| {
+            a.devices
+                .iter()
+                .any(|e| e.serial == "R58M12345" && e.state.usable())
+                && a.sessions
+                    .values()
+                    .any(|s| s.key.serial == "R58M12345" && s.present && s.identity.is_some())
+        },
+    );
+    assert_eq!(
+        wifi::twin_of(&g.app, "192.168.1.50:5555").as_deref(),
+        Some("R58M12345")
+    );
+    // back to USB: the phone stops listening, its Wi-Fi link goes
+    let key = g
+        .app
+        .devices
+        .iter()
+        .find(|e| e.serial == "192.168.1.50:5555")
+        .map(axross_android_buddy::jobs::DeviceKey::of)
+        .unwrap();
+    wifi::row_action(&mut g.app, RowAction::BackToUsb(key));
+    g.until(Duration::from_secs(10), "back to USB", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+            && a.wifi
+                .status
+                .as_ref()
+                .is_some_and(|s| s.0.contains("Back to USB"))
+    });
+    assert_eq!(f.tcpip_port(&p), None);
+    // and not reconnected
+    g.for_time(Duration::from_secs(2));
+    assert!(!g.listed("192.168.1.50:5555"));
+}
+
+#[test]
+fn another_phone_at_a_known_address_is_let_go() {
+    let f = FakeServer::start();
+    // a phone in adb tcpip mode at 192.168.1.50 - not the known one
+    let other = phone("OTHER0001");
+    let id = f.add("OTHER0001", "device", other.clone());
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    adb.tcpip(
+        &buddy_adb::Transport {
+            serial: "OTHER0001".into(),
+            transport_id: Some(id),
+        },
+        5555,
+        &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+    )
+    .unwrap();
+    let mut g = Gui::new(&f, "other");
+    let known = KnownPhone {
+        serial: "R58M12345".into(),
+        guid: None,
+        model: "Pixel 8".into(),
+        last_addr: Some("192.168.1.50:5555".into()),
+        reconnect: true,
+        tcpip: true,
+    };
+    g.app.settings.wifi_phones.push(known.clone());
+    wifi::connect_known(&mut g.app, &known);
+    g.until(Duration::from_secs(20), "refused", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.is_some()
+    });
+    assert!(
+        status(&g.app).contains("another phone"),
+        "{}",
+        status(&g.app)
+    );
+    g.until(Duration::from_secs(5), "let go", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    assert_eq!(g.app.settings.wifi_phones.len(), 1);
+    assert_eq!(g.app.settings.wifi_phones[0].serial, "R58M12345");
+}
+
+#[test]
+fn the_log_holds_no_code_password_or_address() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    let mut g = Gui::new(&f, "log");
+    // a wrong code, the right code, and a QR code's password
+    f.open_pairing_code(GUID, 41001, "975310");
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Code;
+    g.app.wifi.pair_addr = "192.168.1.20:41001".into();
+    g.app.wifi.pair_code = "864200".into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    g.until(Duration::from_secs(10), "refused", |a| {
+        a.wifi.busy.is_none()
+    });
+    g.app.wifi.pair_code = "975310".into();
+    wifi::start_code_pairing(&mut g.app, &g.ctx.clone());
+    g.until(Duration::from_secs(20), "paired", |a| {
+        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == BY_NAME)
+    });
+    g.app.wifi.tab = WifiTab::Qr;
+    g.until(Duration::from_secs(5), "a QR code", |a| a.wifi.qr.is_some());
+    let pw = g.app.wifi.qr.as_ref().unwrap().password.expose().to_owned();
+    let file = logs().join(axross_android_buddy::logfile::FILE_NAME);
+    let t = Instant::now();
+    let text = loop {
+        let t2 = std::fs::read_to_string(&file).unwrap_or_default();
+        if t2.contains("wifi: pairing failed") && t2.contains("wifi: paired") {
+            break t2;
+        }
+        assert!(
+            t.elapsed() < Duration::from_secs(10),
+            "the log lacks its lines"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    for secret in [
+        "975310",
+        "864200",
+        pw.as_str(),
+        "192.168.1.20",
+        "R58M12345",
+        GUID,
+    ] {
+        assert!(!text.contains(secret), "{secret} in the log");
+    }
+}

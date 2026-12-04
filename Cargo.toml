@@ -88,6 +88,11 @@ log = "0.4.35"
 # (in the lock and in all three licence lists already, through png and
 # image: the update's archives - gzip and zip's deflate, src/update.rs)
 miniz_oxide = "0.9.1"
+# (the QR code buddy shows for "Pair with a QR code" - Wi-Fi debugging,
+# src/wifi.rs: Project Nayuki's reference encoder, one file, no
+# dependencies, no build script, #![forbid(unsafe_code)]; reviewed
+# 2026-12-03, security/cargo_baseline/qrcodegen.json)
+qrcodegen = "1.8.0"
 regex-lite = "0.1.9"
 # (in the lock already through the workspace's crates: the log's serial hash)
 ring = "0.17.14"

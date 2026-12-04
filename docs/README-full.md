@@ -22,6 +22,9 @@ written fresh, and goes further.
   not by its serial alone, so two phones that report the same serial stay
   two phones. Labels are shortened to the shortest prefix that tells the
   serials apart.
+- **Without a cable** (0.2.0): pairing by QR code or pairing code
+  (Android 11+), known phones reconnected after a drop, `adb tcpip` for
+  older phones - see [Wireless](#wireless).
 - **Screen.** The phone's screen live, through the axross companion
   (0.2.1: protocol 2, revisions 3 and 4, and `optins.show`):
   - JPEG pictures from the companion's screen stream, each one a whole
@@ -299,6 +302,82 @@ Settings (the trust switch, privacy mode, previews, the conflict rule,
 the PC folder, the window's size) are kept between runs, in the user's
 config folder. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
+
+## Wireless
+
+Without a cable (0.2.0): **Connect over Wi-Fi…** above the phone list. The
+phone and this computer must be on the same network. Everything goes
+through the adb server - its pairing, its mDNS discovery, its connections:
+the program itself puts nothing on the network, and all of it runs on
+workers (the window never waits for a phone that does not answer).
+
+- **QR code** (Android 11 and newer). On the phone: Settings → System →
+  Developer options → **Wireless debugging** (switch it on) → **Pair device
+  with QR code**, and scan the code the window shows. It holds
+  `WIFI:T:ADB;S:<name>;P:<password>;;`: a service name and a password made
+  on this computer by the system's random generator, good for one pairing
+  (a new code is made after each try, and when the window is closed the
+  code is gone). The phone then announces `_adb-tls-pairing._tcp` with that
+  name; the program finds it through the adb server's mDNS
+  (`host:mdns:services`) and pairs with the password.
+- **Pairing code** (Android 11 and newer). On the phone: **Wireless
+  debugging → Pair device with pairing code**; type the *IP address &
+  port* and the six-digit code it shows (`host:pair:<code>:<ip:port>`).
+  Pairing services the server's mDNS sees are offered as buttons. A wrong
+  code, a pairing dialog that was closed or opened again (each time it
+  shows a new port and code), no answer in time (45 s), an adb too old to
+  pair (platform-tools 30 or newer) - each is said in words. Once paired,
+  the server connects by itself (its mDNS), or the program looks the phone
+  up and connects; without mDNS it asks for the *IP address & port* of the
+  Wireless debugging screen itself (not the pairing dialog's).
+- **Known phones.** Every phone connected over Wi-Fi is remembered (in
+  `settings.json`) by its wireless-debugging ID (`adb-<serial>-<random>`)
+  or, for `adb tcpip`, its own serial - never by its address alone, and
+  never with a code or password. **Connect** finds it where it is now: by
+  its ID in the server's mDNS (`_adb-tls-connect._tcp`), else at its last
+  address - and whatever answers there must have the remembered serial,
+  or it is disconnected again ("another phone answers at this address").
+  **Disconnect** (also on the phone's row) is `host:disconnect:`;
+  **Forget** removes it from the list. Phones on the network that the
+  list does not have are shown too (they connect once paired).
+- **Drops.** A known phone whose Wi-Fi connection drops is connected again
+  while the window is open (unless its "Reconnect when it drops" is off),
+  with the live view's pauses: 0.5 s growing to 15 s, from the start again
+  only after a connection stayed up. After a new address (DHCP) it is found
+  by its ID through mDNS. The selected phone is followed to its new
+  connection as after a replug, and its identity (serial, build, android_id)
+  decides whether the view state carries over. A **Disconnect** of yours is
+  never undone by this.
+- **Older phones (adb tcpip)** - Android 10 and older, or by choice: with
+  the phone on USB and on the same Wi-Fi, **Switch to Wi-Fi** reads its
+  Wi-Fi address (`ip -f inet addr show wlan0`, else `ip route`, else
+  `dhcp.wlan0.ipaddress`), sends `tcpip:5555` and connects to it.
+  **Careful:** the phone then takes ADB connections on port 5555 from the
+  whole network until it restarts; any computer there can ask, and the
+  phone asks "Allow USB debugging?" for one it does not know - allow only
+  your own, and use it on networks you trust. **Back to USB** (`usb:`) ends
+  it.
+- **In the phone list** each phone says **Wi-Fi** or **USB**; an opened
+  Wi-Fi phone its signal (from `cmd wifi status` or `dumpsys wifi`, every
+  30 s). The same phone over USB and Wi-Fi at once is two rows - each a
+  connection of its own - marked "same phone as on USB / on Wi-Fi" (its
+  serial in its ID, or read from it); two different phones with one serial
+  stay the red "same serial twice".
+- **Trust.** Pairing makes the phone trust this computer's ADB key (the
+  key in `~/.android/adbkey`, the same one USB debugging's "Always allow"
+  trusts): anyone with that key file can use the phone over Wi-Fi while
+  Wireless debugging is on. The phone lists the computer under **Wireless
+  debugging → Paired devices**; remove it there to undo. Wireless debugging
+  switches itself off when the phone leaves the network it was turned on in.
+- **Privacy.** Pairing codes and QR passwords are never logged and never
+  saved; they are overwritten in memory once used. Addresses are hashed in
+  the log like serials, and a line that still holds one has it replaced.
+- **mDNS.** The adb server's own discovery; recent platform-tools run it by
+  default (`adb mdns check` tells). If it is unavailable, update
+  platform-tools (an older adb on Linux may need `ADB_MDNS_OPENSCREEN=1`
+  set before its server starts), and see that `ADB_MDNS` is not `0`.
+  Without it the QR code can't be used (the window says so) - the pairing
+  code and a typed address work.
 
 ## The companion app
 

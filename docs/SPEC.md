@@ -136,7 +136,9 @@ adb server and `fastboot`.
   bidi characters before it is shown.
 - **Host services:** `host:version`, `host:devices-l`, `host:track-devices-l` (one long-lived
   socket, length-prefixed snapshots; axross only polled), `host-transport-id:<id>:features`,
-  `host:connect:<addr>`, `host:disconnect:<addr>`, `host:pair:<code>:<addr>` (P2).
+  `host:connect:<addr>`, `host:disconnect:<addr>`, `host:pair:<code>:<addr>`,
+  `host:mdns:check`, `host:mdns:services` (wireless debugging, 0.2.0: crates/buddy-adb/src/wifi.rs;
+  the device services `tcpip:<port>` and `usb:` for `adb tcpip`).
 - **Device services** after `host:transport-id:<id>` + OKAY:
   - `shell,v2,raw:<cmd>` — the shell protocol v2. Packets are `id:u8 | len:u32 LE | data`:
     0 stdin, 1 stdout, 2 stderr, 3 exit (1 byte), 4 close-stdin, 5 window-size. We get a real

@@ -14,6 +14,7 @@ pub mod net;
 pub mod packages;
 pub mod preview;
 pub mod transfer;
+pub mod wifi;
 
 use std::time::Duration;
 

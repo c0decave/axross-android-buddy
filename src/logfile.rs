@@ -8,10 +8,11 @@
 //! - The file: `buddy.log` in the log folder ([`dir`]), mode 0600, five of
 //!   at most 5 MB each (`buddy.log`, `buddy.log.1` ... `buddy.log.4`).
 //! - Privacy: no message, notification or clipboard text, no contact name,
-//!   phone number or typed text is ever passed to it; serials are hashed
+//!   phone number or typed text is ever passed to it - nor a Wi-Fi
+//!   pairing code or QR password; serials and network addresses are hashed
 //!   ([`serial`]); file paths only at trace level with `--log-paths`
 //!   ([`path`]). Every line is scrubbed once more on the way out ([`scrub`]):
-//!   what looks like a path or a phone number is replaced.
+//!   what looks like a path, a phone number or an IP address is replaced.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -248,7 +249,17 @@ pub fn scrub(line: &str) -> String {
                 || core.matches('\\').count() >= 1
                 || core.starts_with('~')
                 || (core.starts_with('/') && core.len() > 1));
-        if numberish && (core.starts_with('+') || digits >= 7) {
+        // (an address - a phone on Wi-Fi, 192.168.1.20:5555 - as a serial:
+        // never in the file; the program logs them hashed already)
+        // (loopback - the adb server's own - is no one's address)
+        let address = core
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .or_else(|| buddy_adb::wifi::tcp_addr(core).map(|a| a.ip()))
+            .is_some_and(|ip| !ip.is_loopback());
+        if address {
+            out.push_str("<address>");
+        } else if numberish && (core.starts_with('+') || digits >= 7) {
             out.push_str("<number>");
         } else if pathish {
             // (a path may go on after a space - "Bank Statements/2026
@@ -469,6 +480,9 @@ mod tests {
         );
         let s = scrub("+15555215554");
         assert_eq!(s, "<number>");
+        // a phone's network address (Wi-Fi debugging): never in the file
+        let s = scrub("wifi: connected to 192.168.1.20:37123, was at (10.0.0.7) fe80::1");
+        assert_eq!(s, "wifi: connected to <address> was at <address> <address>");
         assert!(!scrub("a\nb\u{1b}[31m").contains('\n'));
         assert_eq!(scrub(&"x".repeat(5000)).chars().count(), LINE_MAX + 1);
     }

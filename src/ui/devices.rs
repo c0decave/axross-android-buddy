@@ -37,6 +37,14 @@ pub fn short_serial(s: &str, n: usize) -> String {
 pub fn list(app: &mut App, ui: &mut Ui) {
     ui.heading("Phones");
     ui.add_space(4.0);
+    if ui
+        .button("Connect over Wi-Fi…")
+        .on_hover_text("Pair a phone by QR code or pairing code (Android 11+), reconnect a known one, or switch an older one with adb tcpip")
+        .clicked()
+    {
+        super::wifi::open(app);
+    }
+    ui.add_space(4.0);
     fastboot_list(app, ui);
     if app.devices.is_empty() {
         ui.label(RichText::new("none connected").weak());
@@ -46,6 +54,7 @@ pub fn list(app: &mut App, ui: &mut Ui) {
     let serials: Vec<&str> = app.devices.iter().map(|e| e.serial.as_str()).collect();
     let n = unique_prefix_len(&serials);
     let mut choose = None;
+    let mut wifi_act = None;
     egui::ScrollArea::vertical().show(ui, |ui| {
         for e in &app.devices {
             let key = DeviceKey::of(e);
@@ -105,12 +114,19 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                         .on_hover_text("This serial is not unique to one phone.");
                 }
             });
+            // Wi-Fi or USB, the signal, the same phone on both
+            if let Some(a) = super::wifi::row(app, ui, e) {
+                wifi_act = Some(a);
+            }
             ui.add_space(2.0);
         }
     });
     if let Some(k) = choose {
         app.selected = Some(k);
         app.selected_fb = None;
+    }
+    if let Some(a) = wifi_act {
+        super::wifi::row_action(app, a);
     }
 }
 

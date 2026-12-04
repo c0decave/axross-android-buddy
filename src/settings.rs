@@ -61,6 +61,28 @@ pub struct Settings {
     pub apk_pc_folder: Option<PathBuf>,
     /// ... and on the phone (as text; a path that is not UTF-8 is not kept).
     pub apk_phone_folder: Option<String>,
+    /// Phones connected over Wi-Fi before (src/wifi.rs): by GUID or serial,
+    /// never a pairing code or password. One that is not valid is left out
+    /// when read (crate::wifi::KnownPhone::valid).
+    #[serde(deserialize_with = "lenient_known")]
+    pub wifi_phones: Vec<crate::wifi::KnownPhone>,
+}
+
+/// The known Wi-Fi phones: entries of the wrong kind, or not valid, are
+/// left out - never the whole list or the file.
+fn lenient_known<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<crate::wifi::KnownPhone>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .map(|a| {
+            a.iter()
+                .take(64)
+                .filter_map(|x| serde_json::from_value::<crate::wifi::KnownPhone>(x.clone()).ok())
+                .filter(crate::wifi::KnownPhone::valid)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// A value read whatever it is: a string as it is, anything else as an
@@ -109,6 +131,7 @@ impl Default for Settings {
             show_hidden: false,
             apk_pc_folder: None,
             apk_phone_folder: None,
+            wifi_phones: Vec::new(),
         }
     }
 }

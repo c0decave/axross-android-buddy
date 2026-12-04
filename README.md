@@ -90,7 +90,9 @@ key*; anything else, don't run the file.
    android-udev` (Arch); then plug the phone in again.
 
 Files, apps, Logcat, the shell, the network, certificates and device info
-work from here on.
+work from here on. No cable? **Connect over Wi-Fi…** in the phone list pairs
+by QR code or pairing code (Android 11+) or switches an older phone with `adb
+tcpip` ([Wireless](docs/README-full.md#wireless)).
 
 ### 5. The companion app (for the screen, remote control and messages)
 

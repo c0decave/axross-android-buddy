@@ -679,7 +679,9 @@ fn a14_update_replaces_only_the_shipped_companion_apk() {
     let g = tar_with(&[
         (&p, &program(), 0o755, b'0', ""),
         (
-            &format!("{FOLDER}/axross-android-companion-0.3.0.apk"),
+            // (the next release's companion: newer than the one shipped,
+            // NEEDED_RELEASE)
+            &format!("{FOLDER}/axross-android-companion-99.0.0.apk"),
             b"PK new",
             0o644,
             b'0',
@@ -723,7 +725,7 @@ fn a14_update_replaces_only_the_shipped_companion_apk() {
         "axross-android-companion-0.1.0.apk",
         "axross-android-companion-0.2.0-mine.apk",
         "axross-android-companion-0.2.0.apk",
-        "axross-android-companion-0.3.0.apk",
+        "axross-android-companion-99.0.0.apk",
     ]
     .iter()
     .map(|s| s.to_string())

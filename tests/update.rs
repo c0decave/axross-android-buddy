@@ -604,7 +604,10 @@ fn a_wrong_sha256_changes_nothing() {
 #[test]
 fn a_downgrade_or_a_pre_release_is_not_offered() {
     let (d, inst) = folder("down", HERE);
-    for tag in ["v0.1.0", concat!("v", env!("CARGO_PKG_VERSION"))] {
+    // (this program's own version - for a pre-release build, 0.2.0-preview.1,
+    // the version just below its 0.2.0 that it counts as)
+    let own = format!("v{}", Version::current());
+    for tag in ["v0.1.0", own.as_str()] {
         let source = Fake {
             tag: tag.into(),
             ..Fake::good()

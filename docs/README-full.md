@@ -51,7 +51,7 @@ written fresh, and goes further.
   (Android 11+), known phones reconnected after a drop, `adb tcpip` for
   older phones - see [Wireless](#wireless).
 - **Screen.** The phone's screen live, through the axross companion
-  (0.2.1: protocol 2, revisions 3 and 4, and `optins.show`):
+  (0.3.0: protocol 2, revisions 3 to 5, and `optins.show`):
   - JPEG pictures from the companion's screen stream, each one a whole
     picture, decoded off the GUI thread. The newest wins, and the last one
     stays until a new one has decoded, so reconnects never blank the view.
@@ -579,7 +579,7 @@ ends with the view, an unplug or the program.
 ## The companion app
 
 The live view with input, messages, the clipboard and notifications need
-the axross companion app (0.2.1) on the phone. When it is missing or older,
+the axross companion app (0.3.0) on the phone. When it is missing or older,
 the **Screen** and **Messages** tabs show a card:
 
 - **Install from this download** - the APK beside the program (the

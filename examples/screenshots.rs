@@ -546,7 +546,7 @@ fn demo_phone(screen_jpeg: Vec<u8>) -> Phone {
     for x in &mut p.packages {
         if x.name == buddy_companion::setup::PACKAGE {
             x.version_name = buddy_companion::setup::NEEDED_RELEASE.into();
-            x.version_code = 210;
+            x.version_code = 300;
             x.runtime = [
                 ("READ_SMS", true),
                 ("SEND_SMS", true),

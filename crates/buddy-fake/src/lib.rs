@@ -662,12 +662,16 @@ fn sideload_host(mut peer: Peer, slot: &Slot, rest: &str) -> io::Result<()> {
         }
     }
     let ok = !cfg.refuse;
-    peer.send(if ok { b"DONEDONE" } else { b"FAILFAIL" })?;
-    let mut p = slot.phone.lock().unwrap();
-    if let Some(sl) = p.sideload.as_mut() {
-        sl.received = got;
-        sl.ended = Some(ok);
+    // (recorded before the answer: a client that has DONEDONE may read the
+    // fake at once - CI saw it empty)
+    {
+        let mut p = slot.phone.lock().unwrap();
+        if let Some(sl) = p.sideload.as_mut() {
+            sl.received = got;
+            sl.ended = Some(ok);
+        }
     }
+    peer.send(if ok { b"DONEDONE" } else { b"FAILFAIL" })?;
     Ok(())
 }
 

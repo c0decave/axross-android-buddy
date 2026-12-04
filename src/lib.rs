@@ -3,9 +3,12 @@
 //! every change is measured against.
 
 pub mod backoff;
+pub mod backup;
+pub mod calllog;
 pub mod companion_get;
 pub mod connlog;
 pub mod detach;
+pub mod export;
 pub mod fb;
 pub mod fileops;
 pub mod fonts;

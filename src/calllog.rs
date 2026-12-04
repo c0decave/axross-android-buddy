@@ -1,0 +1,609 @@
+//! The phone's call log, read-only (0.2.0): number and name, the kind of
+//! call (in, out, missed, rejected, blocked, ...), date, duration, SIM.
+//!
+//! Android guards it with READ_CALL_LOG. Two ways in, in this order:
+//!
+//! 1. the companion's `calls.list` (protocol 2 revision 5, capability
+//!    `calls.list`; the companion holds READ_CALL_LOG - granted over ADB
+//!    from here, as its other permissions);
+//! 2. the ADB shell: `content query --uri content://call_log/calls`. The
+//!    shell user holds READ_CALL_LOG from Android 12 on (AOSP
+//!    frameworks/base packages/Shell/AndroidManifest.xml: not in
+//!    android-11.0.0_r1, in android-12.0.0_r1 and later); older phones,
+//!    and vendors who take it away, answer "Permission Denial" - then the
+//!    pane says what is missing and how to get it.
+//!
+//! Nothing is written on the phone; numbers and names never reach the log.
+
+use std::time::Duration;
+
+use buddy_adb::{Cancel, Ctl};
+use buddy_companion::setup::Trust;
+use buddy_device::{Cmd, Device};
+use serde_json::{Value, json};
+
+/// What kind of call (Android's CallLog.Calls TYPE).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CallKind {
+    Incoming,
+    Outgoing,
+    Missed,
+    Voicemail,
+    Rejected,
+    Blocked,
+    /// Answered on another device.
+    Elsewhere,
+    Other,
+}
+
+impl CallKind {
+    pub fn from_type(t: i64) -> CallKind {
+        match t {
+            1 => CallKind::Incoming,
+            2 => CallKind::Outgoing,
+            3 => CallKind::Missed,
+            4 => CallKind::Voicemail,
+            5 => CallKind::Rejected,
+            6 => CallKind::Blocked,
+            7 => CallKind::Elsewhere,
+            _ => CallKind::Other,
+        }
+    }
+
+    pub fn from_name(s: &str) -> CallKind {
+        match s {
+            "incoming" => CallKind::Incoming,
+            "outgoing" => CallKind::Outgoing,
+            "missed" => CallKind::Missed,
+            "voicemail" => CallKind::Voicemail,
+            "rejected" => CallKind::Rejected,
+            "blocked" => CallKind::Blocked,
+            "answered_externally" => CallKind::Elsewhere,
+            _ => CallKind::Other,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CallKind::Incoming => "incoming",
+            CallKind::Outgoing => "outgoing",
+            CallKind::Missed => "missed",
+            CallKind::Voicemail => "voicemail",
+            CallKind::Rejected => "rejected",
+            CallKind::Blocked => "blocked",
+            CallKind::Elsewhere => "answered elsewhere",
+            CallKind::Other => "other",
+        }
+    }
+
+    pub const FILTERS: [CallKind; 6] = [
+        CallKind::Incoming,
+        CallKind::Outgoing,
+        CallKind::Missed,
+        CallKind::Rejected,
+        CallKind::Blocked,
+        CallKind::Voicemail,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Call {
+    pub id: u64,
+    /// As the phone keeps it; empty for a hidden or unknown number.
+    pub number: String,
+    pub name: String,
+    pub kind: CallKind,
+    /// Milliseconds.
+    pub date: u64,
+    /// Seconds.
+    pub duration: u64,
+    /// "SIM 1", "SIM 2" (empty when the phone does not say).
+    pub sim: String,
+    pub video: bool,
+}
+
+impl Call {
+    /// What a search looks in: the number (digits too) and the name.
+    pub fn matches(&self, q: &str) -> bool {
+        if q.is_empty() {
+            return true;
+        }
+        let ql = q.to_lowercase();
+        let qd = buddy_messages::model::digits(q);
+        self.name.to_lowercase().contains(&ql)
+            || self.number.to_lowercase().contains(&ql)
+            || (qd.len() >= 3 && buddy_messages::model::digits(&self.number).contains(&qd))
+    }
+}
+
+/// Where the log was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Via {
+    Companion,
+    Shell,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallLog {
+    pub calls: Vec<Call>,
+    pub via: Via,
+    /// Said beside the list (why the other way was not taken).
+    pub note: Option<String>,
+}
+
+/// Why the log can't be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallError {
+    /// Android refused READ_CALL_LOG to both ways: what to do (and the
+    /// companion's package, when it can be granted the permission from
+    /// here).
+    Permission {
+        text: String,
+        grant_to: Option<String>,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Permission { text, .. } | CallError::Other(text) => f.write_str(text),
+        }
+    }
+}
+
+/// The most calls kept (Android keeps 500 per account by default).
+pub const MAX_CALLS: usize = 100_000;
+
+/// The columns asked for, in their order (the free texts last: a name with
+/// ", x=" in it can't be taken for the next column).
+pub const PROJECTION: &str = "_id:date:duration:type:subscription_id:features:number:name";
+
+/// `content query`'s rows: `Row: <n> k1=v1, k2=v2, ...` with the columns
+/// of [`PROJECTION`] in order; `NULL` is none. A value that runs over a
+/// line break goes on in the next line (the last column: the name).
+pub fn parse_rows(out: &str) -> Vec<Vec<(String, Option<String>)>> {
+    let cols: Vec<&str> = PROJECTION.split(':').collect();
+    let mut rows: Vec<String> = Vec::new();
+    for line in out.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(rest) = line.strip_prefix("Row: ") {
+            let rest = rest.split_once(' ').map_or("", |(_, r)| r);
+            rows.push(rest.to_owned());
+        } else if let Some(last) = rows.last_mut() {
+            last.push('\n');
+            last.push_str(line);
+        }
+    }
+    rows.iter()
+        .map(|r| {
+            let mut out = Vec::new();
+            let mut rest = r.as_str();
+            for (k, c) in cols.iter().enumerate() {
+                let head = format!("{c}=");
+                let Some(v) = rest.strip_prefix(&head) else {
+                    break;
+                };
+                let (val, next) = match cols.get(k + 1) {
+                    Some(n) => match v.find(&format!(", {n}=")) {
+                        Some(i) => (&v[..i], &v[i + 2..]),
+                        None => (v, ""),
+                    },
+                    None => (v.trim_end_matches('\n'), ""),
+                };
+                let val = (val != "NULL").then(|| val.to_owned());
+                out.push(((*c).to_owned(), val));
+                rest = next;
+            }
+            out
+        })
+        .collect()
+}
+
+/// SIM labels by account (the raw account id - often a SIM's ICCID - is
+/// never shown or kept).
+#[derive(Default)]
+struct Sims(Vec<String>);
+
+impl Sims {
+    /// The accounts known up front, in a fixed order whatever the rows'
+    /// order: by number where they are subscription ids (their order is
+    /// the order the SIMs were added), else as text.
+    fn sorted(mut all: Vec<String>) -> Sims {
+        all.retain(|a| !a.is_empty());
+        all.sort_by(|a, b| match (a.parse::<u64>(), b.parse::<u64>()) {
+            (Ok(x), Ok(y)) => x.cmp(&y),
+            _ => a.len().cmp(&b.len()).then(a.cmp(b)),
+        });
+        all.dedup();
+        Sims(all)
+    }
+
+    fn label(&mut self, account: Option<&str>) -> String {
+        let Some(a) = account.filter(|a| !a.is_empty()) else {
+            return String::new();
+        };
+        let k = match self.0.iter().position(|x| x == a) {
+            Some(k) => k,
+            None => {
+                self.0.push(a.to_owned());
+                self.0.len() - 1
+            }
+        };
+        format!("SIM {}", k + 1)
+    }
+}
+
+fn clean(s: &str, max: usize) -> String {
+    buddy_adb::text::clean_line(s, max)
+}
+
+/// The shell's answer as calls (newest first).
+pub fn from_shell(out: &str) -> Vec<Call> {
+    let rows = parse_rows(out);
+    let mut sims = Sims::sorted(
+        rows.iter()
+            .filter_map(|r| {
+                r.iter()
+                    .find(|(c, _)| c == "subscription_id")
+                    .and_then(|(_, v)| v.clone())
+            })
+            .collect(),
+    );
+    let mut calls: Vec<Call> = rows
+        .into_iter()
+        .filter_map(|r| {
+            let get = |k: &str| {
+                r.iter()
+                    .find(|(c, _)| c == k)
+                    .and_then(|(_, v)| v.as_deref())
+            };
+            let num = |k: &str| get(k).and_then(|v| v.trim().parse::<i64>().ok());
+            Some(Call {
+                id: num("_id")? as u64,
+                number: clean(get("number").unwrap_or(""), 64),
+                name: clean(get("name").unwrap_or(""), 120),
+                kind: CallKind::from_type(num("type").unwrap_or(0)),
+                date: num("date").unwrap_or(0).max(0) as u64,
+                duration: num("duration").unwrap_or(0).max(0) as u64,
+                sim: sims.label(get("subscription_id")),
+                video: num("features").unwrap_or(0) & 1 == 1,
+            })
+        })
+        .take(MAX_CALLS)
+        .collect();
+    calls.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
+    calls
+}
+
+/// Whether the shell's answer is Android refusing the permission.
+pub fn refused(out: &str) -> bool {
+    out.contains("Permission Denial")
+        || out.contains("SecurityException")
+        || out.contains("requires android.permission.READ_CALL_LOG")
+}
+
+/// The log through the ADB shell.
+// gui-worker: the call log's worker
+pub fn read_shell(dev: &Device, cancel: &Cancel) -> Result<Vec<Call>, CallError> {
+    let out = dev
+        .run(
+            &Cmd::new("content")
+                .lit("query")
+                .lit("--uri")
+                .lit("content://call_log/calls")
+                .lit("--projection")
+                .lit(PROJECTION),
+            &Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel),
+        )
+        .map_err(|e| CallError::Other(e.to_string()))?;
+    let text = out.stdout_text() + &String::from_utf8_lossy(&out.stderr);
+    if refused(&text) {
+        return Err(CallError::Permission {
+            text: "Android refused the ADB shell the call log (READ_CALL_LOG: the shell has it from Android 12 on)".into(),
+            grant_to: None,
+        });
+    }
+    if out.status != 0 && !text.contains("Row: ") && !text.contains("No result found") {
+        return Err(CallError::Other(format!(
+            "the phone could not read its call log ({})",
+            clean(text.lines().next().unwrap_or("no answer"), 160)
+        )));
+    }
+    Ok(from_shell(&text))
+}
+
+/// One page of the companion's `calls.list` as calls.
+pub fn from_companion(v: &Value, sims: &mut Vec<String>) -> Vec<Call> {
+    v.get("calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let s = |k: &str, max: usize| {
+                c.get(k)
+                    .and_then(Value::as_str)
+                    .map(|t| clean(t, max))
+                    .unwrap_or_default()
+            };
+            let sim = match c.get("sim_slot").and_then(Value::as_u64) {
+                Some(slot) if slot < 16 => format!("SIM {}", slot + 1),
+                _ => {
+                    let mut l = Sims(std::mem::take(sims));
+                    let t = l.label(c.get("account").and_then(Value::as_str));
+                    *sims = l.0;
+                    t
+                }
+            };
+            Some(Call {
+                id: c.get("id").and_then(Value::as_u64)?,
+                number: s("number", 64),
+                name: s("name", 120),
+                kind: CallKind::from_name(&s("type", 32)),
+                date: c.get("date").and_then(Value::as_u64).unwrap_or(0),
+                duration: c.get("duration").and_then(Value::as_u64).unwrap_or(0),
+                sim,
+                video: c.get("video").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// The log through the companion (every page); Ok(None) when it has no
+/// `calls.list`.
+// gui-worker: the call log's worker
+pub fn read_companion(
+    dev: &Device,
+    trust: Trust,
+    cancel: &Cancel,
+) -> Result<Option<Vec<Call>>, (CallError, Option<String>)> {
+    let s = crate::export::connect(dev, trust).map_err(|e| (CallError::Other(e), None))?;
+    if !s.hello.has("calls.list") {
+        s.close();
+        return Ok(None);
+    }
+    let package = s.hello.package.clone();
+    let mut out: Vec<Call> = Vec::new();
+    let mut sims = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        if cancel.is_cancelled() {
+            return Err((CallError::Other("cancelled".into()), None));
+        }
+        let v = match s.call(
+            "calls.list",
+            json!({"offset": offset, "limit": 500}),
+            Duration::from_secs(30),
+        ) {
+            Ok(v) => v,
+            Err(buddy_companion::Error::Remote { code, .. }) if code == "permission_denied" => {
+                s.close();
+                return Err((
+                    CallError::Permission {
+                        text: "the companion lacks READ_CALL_LOG".into(),
+                        grant_to: Some(package),
+                    },
+                    None,
+                ));
+            }
+            Err(e) => return Err((CallError::Other(e.to_string()), None)),
+        };
+        let page = from_companion(&v, &mut sims);
+        let got = page.len();
+        for c in page {
+            if !out.iter().any(|x| x.id == c.id) {
+                out.push(c);
+            }
+        }
+        let next = v
+            .get("next_offset")
+            .and_then(Value::as_u64)
+            .filter(|n| *n > offset && got > 0);
+        match next {
+            Some(n) if out.len() < MAX_CALLS => offset = n,
+            _ => break,
+        }
+    }
+    s.close();
+    out.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
+    Ok(Some(out))
+}
+
+/// The call log: the companion's first, else the shell's; both refused:
+/// what is missing, and how to get it.
+// gui-worker: the call log's worker
+pub fn read(dev: &Device, trust: Trust, cancel: &Cancel) -> Result<CallLog, CallError> {
+    let mut grant_to = None;
+    let why_not = match read_companion(dev, trust, cancel) {
+        Ok(Some(calls)) => {
+            log::info!("call log: {} calls through the companion", calls.len());
+            return Ok(CallLog {
+                calls,
+                via: Via::Companion,
+                note: None,
+            });
+        }
+        Ok(None) => "this companion has no call log (0.3.0 and later have)".to_owned(),
+        Err((CallError::Permission { text, grant_to: g }, _)) => {
+            grant_to = g;
+            text
+        }
+        Err((e, _)) => e.to_string(),
+    };
+    match read_shell(dev, cancel) {
+        Ok(calls) => {
+            log::info!("call log: {} calls through the ADB shell", calls.len());
+            Ok(CallLog {
+                calls,
+                via: Via::Shell,
+                note: Some(format!("read through the ADB shell ({why_not})")),
+            })
+        }
+        Err(CallError::Permission { .. }) => Err(CallError::Permission {
+            text: format!(
+                "Android lets this program read the call log neither way: {why_not}; and the ADB shell holds READ_CALL_LOG only from Android 12 on (this phone refused it). {}",
+                if grant_to.is_some() {
+                    "Grant the companion READ_CALL_LOG (the button, or on the phone: Settings → Apps → axross companion → Permissions → Call logs → Allow)."
+                } else {
+                    "Install or update the axross companion (0.3.0 or later) from the Messages tab, and grant it READ_CALL_LOG."
+                }
+            ),
+            grant_to,
+        }),
+        Err(e) => Err(CallError::Other(format!("{e} (the companion: {why_not})"))),
+    }
+}
+
+/// READ_CALL_LOG granted to the companion over ADB (the user's click; the
+/// companion's packages only).
+// gui-worker: the call log's grant job
+pub fn grant(dev: &Device, package: &str) -> Result<(), String> {
+    use buddy_companion::setup;
+    if package != setup::PACKAGE && package != setup::DEBUG_PACKAGE {
+        return Err("not the companion".into());
+    }
+    buddy_device::packages::set_permission(
+        dev,
+        package,
+        "android.permission.READ_CALL_LOG",
+        true,
+    )
+    .map(|_| ())
+    .map_err(|e| {
+        let t = e.to_string();
+        if t.contains("restricted") || t.contains("SecurityException") || t.contains("not allowed")
+        {
+            "Android refused READ_CALL_LOG: it is hard-restricted for an app installed outside ADB. Install the companion from this program, or on the phone: App info → the three-dot menu → \"Allow restricted settings\", then grant it there".into()
+        } else {
+            t
+        }
+    })
+}
+
+/// "1:05:09", "4:32", "0:07".
+pub fn duration_text(s: u64) -> String {
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+/// The calls as CSV (RFC 4180, formula cells defused).
+pub fn csv(calls: &[Call]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = crate::export::formats::csv_row(
+        &mut out,
+        &[
+            "date (UTC)",
+            "date_ms",
+            "type",
+            "number",
+            "name",
+            "duration_s",
+            "sim",
+            "video",
+        ],
+    );
+    for c in calls {
+        let _ = crate::export::formats::csv_row(
+            &mut out,
+            &[
+                &crate::backup::utc_text((c.date / 1000) as i64),
+                &c.date.to_string(),
+                c.kind.label(),
+                &c.number,
+                &c.name,
+                &c.duration.to_string(),
+                &c.sim,
+                if c.video { "1" } else { "0" },
+            ],
+        );
+    }
+    out
+}
+
+/// The CSV written into `dir` as a new file (0600); its path.
+// gui-worker: the call log's export job
+pub fn write_csv(dir: &std::path::Path, calls: &[Call]) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    if !dir.is_absolute() {
+        return Err("choose the folder on this computer it goes to".into());
+    }
+    crate::backup::private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let (y, mo, d, h, mi, s) = crate::backup::civil(crate::backup::now_secs());
+    for k in 0..100 {
+        let name = if k == 0 {
+            format!("call-log-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.csv")
+        } else {
+            format!("call-log-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}-{k}.csv")
+        };
+        let p = dir.join(name);
+        match crate::backup::create_private(&p) {
+            Ok(mut f) => {
+                f.write_all(&csv(calls))
+                    .and_then(|()| f.sync_all())
+                    .map_err(|e| format!("{}: {e}", p.display()))?;
+                return Ok(p);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    Err("no free file name".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_parse_with_odd_names() {
+        let out = "Row: 0 _id=7, date=1700000000000, duration=65, type=1, subscription_id=8901260000000000001, features=0, number=+15555215554, name=Lovelace, Ada, x=1\n\
+                   Row: 1 _id=8, date=1700000100000, duration=0, type=3, subscription_id=NULL, features=1, number=, name=NULL\n\
+                   Row: 2 _id=9, date=1700000200000, duration=3, type=6, subscription_id=2, features=0, number=+15550000000, name=Two\nlines\n";
+        let calls = from_shell(out);
+        assert_eq!(calls.len(), 3);
+        // newest first
+        assert_eq!(calls[0].id, 9);
+        assert_eq!(calls[0].kind, CallKind::Blocked);
+        assert_eq!(calls[0].name, "Two lines");
+        assert_eq!(calls[0].sim, "SIM 1", "subscription ids in their order");
+        assert_eq!(calls[1].kind, CallKind::Missed);
+        assert!(calls[1].video);
+        assert_eq!(calls[1].number, "");
+        assert_eq!(calls[1].sim, "");
+        assert_eq!(calls[2].name, "Lovelace, Ada, x=1");
+        assert_eq!(calls[2].duration, 65);
+        assert_eq!(calls[2].sim, "SIM 2");
+        assert!(!format!("{calls:?}").contains("8901260000000000001"));
+    }
+
+    #[test]
+    fn refusals_are_recognised() {
+        assert!(refused(
+            "Error while accessing provider:call_log\njava.lang.SecurityException: Permission Denial: opening provider com.android.providers.contacts.CallLogProvider from ProcessRecord{...} (pid=1, uid=2000) requires android.permission.READ_CALL_LOG or android.permission.WRITE_CALL_LOG"
+        ));
+        assert!(!refused("No result found."));
+        assert!(from_shell("No result found.\n").is_empty());
+    }
+
+    #[test]
+    fn search_and_durations() {
+        let c = Call {
+            id: 1,
+            number: "+1 555-521-5554".into(),
+            name: "Ada".into(),
+            kind: CallKind::Incoming,
+            date: 0,
+            duration: 3725,
+            sim: String::new(),
+            video: false,
+        };
+        assert!(c.matches("ada"));
+        assert!(c.matches("5215554"));
+        assert!(!c.matches("bob"));
+        assert_eq!(duration_text(3725), "1:02:05");
+        assert_eq!(duration_text(65), "1:05");
+    }
+}

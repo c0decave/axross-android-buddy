@@ -284,6 +284,15 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.out(b"2000\n")?;
             Ok(0)
         }
+        // (toybox which: the path, or exit 1)
+        "which" if args.len() == 1 && s(&args[0]) == "su" => {
+            if ph.lock().unwrap().su {
+                sink.out(b"/system/bin/su\n")?;
+                Ok(0)
+            } else {
+                Ok(1)
+            }
+        }
         // the modem's channel, as `ls -l` shows a character device
         "ls" if args.len() == 2 && s(&args[0]) == "-l" && s(&args[1]) == "/dev/umts_router" => {
             if ph.lock().unwrap().modem.is_some() {

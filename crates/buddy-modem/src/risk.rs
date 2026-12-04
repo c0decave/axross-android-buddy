@@ -323,10 +323,112 @@ pub fn form_of(command: &str) -> Form {
     }
 }
 
+/// The line as the modem reads it: blanks outside quotes dropped (V.250
+/// ignores them), so `AT + GOOG SETNV` cannot hide a name.
+pub fn canonical(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut quoted = false;
+    for c in line.trim().chars() {
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if !quoted && c.is_whitespace() {
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The prefixes of extended (and vendor) commands.
+const EXTENDED: &str = "+^$!%#*@";
+
+/// Every single command of a line, each with "AT" in front: split at `;`
+/// ([`commands`]), a run of basic commands split into each (`ATE0V1` is
+/// `ATE0` and `ATV1`), and an extended command after basic ones or after
+/// another extended one without `;` (`ATE0+CMEE=2`, `AT+CSQ+CGSN`) split
+/// off - V.250 allows the first, lenient parsers the second; a check that
+/// looked at the first name only could be passed by either. Blanks outside
+/// quotes are dropped first ([`canonical`]).
+pub fn parts(line: &str) -> Vec<String> {
+    commands(&canonical(line))
+        .iter()
+        .flat_map(|c| split_run(c))
+        .collect()
+}
+
+fn split_run(command: &str) -> Vec<String> {
+    let body: Vec<char> = command.get(2..).unwrap_or("").chars().collect();
+    let n = body.len();
+    let text = |a: usize, b: usize| format!("AT{}", body[a..b].iter().collect::<String>());
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = body[i];
+        let start = i;
+        if EXTENDED.contains(c) {
+            // to the next unquoted prefix that starts a name
+            let mut quoted = false;
+            i += 1;
+            while i < n {
+                let d = body[i];
+                if d == '"' {
+                    quoted = !quoted;
+                } else if !quoted
+                    && (EXTENDED.contains(d) || d == '&')
+                    && body.get(i + 1).is_some_and(|x| x.is_ascii_alphabetic())
+                {
+                    break;
+                }
+                i += 1;
+            }
+        } else if c.eq_ignore_ascii_case(&'D') || !(c.is_ascii_alphabetic() || c == '&') {
+            // a dial string, or a syntax not known: the rest as one
+            i = n;
+        } else {
+            i += 1;
+            if c == '&' && i < n {
+                i += 1;
+            }
+            let s = c.eq_ignore_ascii_case(&'S');
+            while i < n && body[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < n && body[i] == '?' {
+                i += 1;
+            } else if i < n && body[i] == '=' {
+                i += 1;
+                if i < n && body[i] == '?' {
+                    i += 1;
+                } else if s {
+                    while i < n && body[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+            }
+        }
+        out.push(text(start, i));
+    }
+    if out.is_empty() {
+        out.push("AT".into());
+    }
+    out
+}
+
 /// Why a command is never run (identity writers and the like), or None.
-/// Looked at for every command of a line, in every mode.
+/// Looked at for every command of a line ([`parts`]), in every mode; the
+/// program asks on the GUI thread, on the worker, and [`crate::frame`]
+/// once more right before a byte is written.
+///
+/// The hard limits: no IMEI, MEID, serial number or MAC write; no raw NV
+/// write - `AT+GOOGSETNV` in every form, wherever it stands in the line;
+/// no factory-mode switch (`AT+GOOGSETFTM`'s set and exec forms).
 pub fn not_offered(line: &str) -> Option<&'static str> {
-    commands(line).iter().find_map(|c| not_offered_one(c))
+    let canon = canonical(line);
+    if canon.to_ascii_uppercase().contains("GOOGSETNV") {
+        return Some(RAW_NV);
+    }
+    parts(&canon).iter().find_map(|c| not_offered_one(c))
 }
 
 const IDENTITY: &str = "it writes a device identity (IMEI, IMEI-SHA, MEID, serial number or MAC address): buddy never does that - it is illegal in many countries and lets stolen phones evade blacklists";
@@ -386,7 +488,9 @@ fn not_offered_one(command: &str) -> Option<&'static str> {
     if IDENTITY_WRITERS.iter().any(|w| bare.contains(w)) && writes {
         return Some(IDENTITY);
     }
-    if NV_WRITERS.contains(&name.as_str()) && writes {
+    // (a raw NV writer in every form: its read and test forms have no use
+    // that is worth the doubt)
+    if NV_WRITERS.contains(&name.as_str()) {
         return Some(RAW_NV);
     }
     // MediaTek and Quectel: AT+EGMR=1,<n>,"<value>" writes (=0 reads)
@@ -523,6 +627,92 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The lead's hard limits, each form that must stay refused - in and
+    /// out of Research Mode, at every class, however it is written.
+    #[test]
+    fn the_hard_limits_stay_refused() {
+        let refused = [
+            // NV identity writes: AT+GOOGSETNV whole
+            "AT+GOOGSETNV",
+            "AT+GOOGSETNV?",
+            "AT+GOOGSETNV=?",
+            "AT+GOOGSETNV=\"CAL.Common.Imei\",\"1\"",
+            "at+googsetnv=1",
+            "AT + GOOGSETNV = 1",
+            "AT+ GOOG SETNV=1",
+            "AT+CSQ;+GOOGSETNV=1",
+            "ATE0+GOOGSETNV=1",
+            "AT+CSQ+GOOGSETNV=1",
+            "ATE0V1;+CMEE=2;+GOOGSETNV=\"x\",\"y\"",
+            // other raw NV writers, every form
+            "AT^NVWR=0,15,01",
+            "AT^NVWR?",
+            "AT$QCNV=\"/nv/item_files/x\",1",
+            "AT+QNVW=?",
+            // the factory / boot mode switch: set and exec forms
+            "AT+GOOGSETFTM=1",
+            "AT+GOOGSETFTM=0",
+            "AT+GOOGSETFTM",
+            "at+googsetftm=1",
+            "AT +GOOGSETFTM=1",
+            "ATZ+GOOGSETFTM=1",
+            "AT+CGSN;+GOOGSETFTM=1",
+            // IMEI / MEID / serial / MAC writes
+            "AT+SNWRITE=ABC",
+            "AT+EGMR=1,7,\"123456789012345\"",
+            "AT + EGMR = 1,7,\"1\"",
+            "ATE0+EGMR=1,7,\"1\"",
+            "AT^PHYNUM=IMEI,123",
+            "AT^CIMEI=\"1\"",
+            "AT+GOOGSETIMEISHA=00",
+            "AT+SETIMEI=1",
+            "AT+WIMEI=\"1\"",
+            "AT!NVENCRYPTIMEI=1,2",
+            "AT+SETWIFIMAC=001122334455",
+            "AT+SETBTADDR=001122334455",
+            "AT+MEIDWRITE=A0000000000000",
+            "AT+SETSERIAL=X",
+        ];
+        for c in refused {
+            assert!(not_offered(c).is_some(), "{c} must stay refused");
+            for research in [false, true] {
+                for r in Risk::ALL {
+                    assert!(
+                        matches!(gate(r, research, not_offered(c)), Gate::Refused(_)),
+                        "{c}"
+                    );
+                }
+            }
+        }
+        // what stays allowed (reads)
+        for c in [
+            "AT+GOOGSETFTM?",
+            "AT+GOOGSETFTM=?",
+            "AT+GOOGGETNV=1",
+            "AT+CGSN",
+            "AT + CSQ",
+            "ATE0V1+CMEE=2",
+            "AT+CMGS=\"+4915112345678\"",
+            "ATD+4915112345678;",
+        ] {
+            assert_eq!(not_offered(c), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn runs_of_commands_split() {
+        assert_eq!(parts("ATE0V1+CMEE=2"), vec!["ATE0", "ATV1", "AT+CMEE=2"]);
+        assert_eq!(parts("AT + CSQ ; + CGSN"), vec!["AT+CSQ", "AT+CGSN"]);
+        assert_eq!(parts("ATS0=1&FZ"), vec!["ATS0=1", "AT&F", "ATZ"]);
+        assert_eq!(parts("ATS7?"), vec!["ATS7?"]);
+        assert_eq!(parts("AT+CSQ+CGSN"), vec!["AT+CSQ", "AT+CGSN"]);
+        assert_eq!(parts("AT+CSCA=+4917"), vec!["AT+CSCA=+4917"]);
+        assert_eq!(parts("ATD+4917;"), vec!["ATD+4917"]);
+        assert_eq!(parts("AT+CMGS=\"+49 1&x\""), vec!["AT+CMGS=\"+49 1&x\""]);
+        assert_eq!(parts("AT"), vec!["AT"]);
+        assert_eq!(canonical(" AT + C \"a b\" "), "AT+C\"a b\"");
     }
 
     #[test]

@@ -77,6 +77,96 @@ pub fn identifiers(text: &str) -> String {
     out
 }
 
+/// Codes that say where the phone is: a cell's id and its area code.
+const LOCATION: &[&str] = &[
+    "+CREG:",
+    "+CGREG:",
+    "+CEREG:",
+    "+C5GREG:",
+    "+QENG:",
+    "+CPSI:",
+    "+CCINFO:",
+    "+CGED:",
+    "^MONSC:",
+    "^MONNC:",
+    "+QCELL:",
+    "+XCELLINFO:",
+];
+
+/// The registration codes: their quoted fields are the cell's area code
+/// and id (the rest - the state, the technology - stays readable).
+const REGISTRATION: &[&str] = &["+CREG:", "+CGREG:", "+CEREG:", "+C5GREG:"];
+
+/// The least digits of a run taken for a phone number in privacy mode.
+pub const MIN_NUMBER: usize = 7;
+
+/// `line` as privacy mode shows it - and as a journal or a log may hold
+/// it: [`line`]'s identifiers, cell ids and area codes, and every run of
+/// [`MIN_NUMBER`]+ digits (a phone number) masked.
+pub fn private_line(text: &str) -> String {
+    let l = line(text);
+    let u = l.trim_start().to_ascii_uppercase();
+    let l = match LOCATION.iter().find(|p| u.starts_with(*p)) {
+        Some(p) if REGISTRATION.contains(p) => quoted_masked(&l),
+        Some(p) => format!("{p} {} (cell masked)", DOT.to_string().repeat(6)),
+        None => l,
+    };
+    numbers(&l)
+}
+
+/// [`private_line`] for every line of `text`.
+pub fn private_text(text: &str) -> String {
+    text.split('\n')
+        .map(private_line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The quoted fields of a line masked (`"00C3"` is `"••••"`).
+fn quoted_masked(l: &str) -> String {
+    let mut out = String::with_capacity(l.len());
+    let mut quoted = false;
+    for c in l.chars() {
+        if c == '"' {
+            quoted = !quoted;
+            out.push(c);
+        } else if quoted {
+            out.push(DOT);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Runs of [`MIN_NUMBER`]+ digits masked (all but the last two).
+pub fn numbers(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j - i >= MIN_NUMBER {
+                for _ in i..j - 2 {
+                    out.push(DOT);
+                }
+                out.extend(&chars[j - 2..j]);
+            } else {
+                out.extend(&chars[i..j]);
+            }
+            i = j;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// What an answer of a sensitive command is shown as until revealed.
 pub fn hidden(lines: usize) -> String {
     format!(
@@ -127,6 +217,39 @@ mod tests {
         ] {
             assert_eq!(identifiers(t), t, "{t}");
         }
+    }
+
+    #[test]
+    fn privacy_mode_masks_cells_and_numbers() {
+        assert_eq!(
+            private_line("+CREG: 2,1,\"00C3\",\"0000A1B2\",7"),
+            "+CREG: 2,1,\"••••\",\"••••••••\",7"
+        );
+        assert_eq!(
+            private_line("+CEREG: 1,\"1A2B\",\"01A2B3C4\",7"),
+            "+CEREG: 1,\"••••\",\"••••••••\",7"
+        );
+        assert!(
+            private_line("+QENG: \"servingcell\",\"NOCONN\",\"LTE\",\"FDD\",262,01,1A2B3C4,123")
+                .ends_with("(cell masked)")
+        );
+        assert_eq!(
+            private_line("AT+CMGS=\"+4915112345678\""),
+            "AT+CMGS=\"+•••••••••••78\""
+        );
+        assert_eq!(private_line("ATD+4930123456;"), "ATD+••••••••56;");
+        assert!(!private_line("+CNUM: \"\",\"+4917012345\",145").contains("4917"));
+        assert!(!private_line("356938035643809").contains("3569"));
+        // what is not private stays
+        for t in [
+            "+CSQ: 18,99",
+            "+COPS: 0,2,\"26201\",7",
+            "OK",
+            "AT+CUSD=1,\"*100#\"",
+        ] {
+            assert_eq!(private_line(t), t);
+        }
+        assert_eq!(private_text("a\n+CREG: 0"), "a\n+CREG: 0");
     }
 
     #[test]

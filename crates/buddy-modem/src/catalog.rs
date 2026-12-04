@@ -299,7 +299,9 @@ impl Catalog {
     /// catalog's class combined with the classifier's (the research tool's
     /// `effective_risk`), the strictest one of the line.
     pub fn risk_of(&self, line: &str) -> Risk {
-        risk::commands(line)
+        // (every single command of the line: `ATE0+GOOGFLUSHNV` is
+        // destructive, not ATE's read-only)
+        risk::parts(line)
             .iter()
             .map(|c| {
                 let e = self.find(c);

@@ -1343,6 +1343,92 @@ mod tests {
         assert!(info.sources.contains(&"companion".to_owned()));
     }
 
+    /// The companion's own fixture for revision 5 (axross-android-companion,
+    /// protocol/fixtures/sessions/telephony.json, as merged into its 0.3.0
+    /// work at d6ab8f3), byte for byte, and every value docs/PROTOCOL.md
+    /// section 7 names for the network types and the SIM state.
+    #[test]
+    fn the_companions_fixture_and_its_vocabulary() {
+        let v: Value = serde_json::from_str(
+            r#"{"subscriptions": [
+              {"sub_id": 1, "slot_index": 0, "operator_name": "Telekom.de",
+               "operator_numeric": "26201", "sim_state": "ready", "roaming": false,
+               "data_network_type": "lte", "voice_network_type": "lte",
+               "override_network_type": null,
+               "signal": {"level": 3,
+                          "lte": {"rsrp": -96, "rsrq": -11, "rssnr": 14, "rssi": -65},
+                          "nr": {"ss_rsrp": -92, "ss_rsrq": -11, "ss_sinr": 17,
+                                 "csi_rsrp": null, "csi_rsrq": null, "csi_sinr": null},
+                          "gsm": null, "wcdma": null}},
+              {"sub_id": 2, "slot_index": 1, "operator_name": null,
+               "operator_numeric": null, "sim_state": "absent", "roaming": false,
+               "data_network_type": "unknown", "voice_network_type": "unknown",
+               "override_network_type": null, "signal": null}],
+             "cells": null, "cells_reason": "no_location_permission"}"#,
+        )
+        .unwrap();
+        let sims = from_companion(&v);
+        assert_eq!(sims.len(), 2);
+        let s = &sims[0];
+        assert_eq!((s.slot, s.operator.as_deref()), (0, Some("Telekom.de")));
+        assert_eq!(s.mcc_mnc.as_deref(), Some("26201"));
+        assert_eq!((s.data_rat, s.voice_rat), (Rat::Lte, Rat::Lte));
+        assert_eq!(s.roaming, Some(false));
+        assert_eq!(s.sim_state.as_deref(), Some("ready"));
+        assert_eq!(
+            (
+                s.signal.level,
+                s.signal.rsrp,
+                s.signal.rsrq,
+                s.signal.sinr,
+                s.signal.rssi
+            ),
+            (Some(3), Some(-96), Some(-11), Some(14), Some(-65))
+        );
+        assert_eq!(
+            (
+                s.signal.nr_ss_rsrp,
+                s.signal.nr_ss_rsrq,
+                s.signal.nr_ss_sinr
+            ),
+            (Some(-92), Some(-11), Some(17))
+        );
+        let s = &sims[1];
+        assert_eq!(
+            (s.slot, s.operator.as_deref(), s.mcc_mnc.as_deref()),
+            (1, None, None)
+        );
+        assert_eq!(s.sim_state.as_deref(), Some("absent"));
+        assert!(s.signal.is_empty());
+        // (no identifier in the answer, so none in what is kept)
+        assert!(!format!("{sims:?}").contains("cells_reason"));
+        for name in [
+            "gprs", "edge", "umts", "cdma", "evdo_0", "evdo_a", "1xrtt", "hsdpa", "hsupa", "hspa",
+            "iden", "evdo_b", "lte", "ehrpd", "hspap", "gsm", "td_scdma", "iwlan", "lte_ca", "nr",
+        ] {
+            assert_ne!(Rat::from_android(name), Rat::Unknown, "{name}");
+        }
+        for other in ["unknown", "something_new", ""] {
+            assert_eq!(Rat::from_android(other), Rat::Unknown, "{other}");
+        }
+        for state in [
+            "absent",
+            "pin_required",
+            "puk_required",
+            "network_locked",
+            "ready",
+            "not_ready",
+            "perm_disabled",
+            "card_io_error",
+            "card_restricted",
+            "unknown",
+        ] {
+            let mut v = v.clone();
+            v["subscriptions"][0]["sim_state"] = state.into();
+            assert_eq!(from_companion(&v)[0].sim_state.as_deref(), Some(state));
+        }
+    }
+
     #[test]
     fn rat_names_and_generations() {
         assert_eq!(Rat::from_android("LTE_CA"), Rat::LteCa);

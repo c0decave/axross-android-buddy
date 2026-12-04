@@ -383,6 +383,13 @@ impl<L: Link> AtSession<L> {
             r.detail = Some(why.into());
             return r;
         }
+        // (the hard limits, the last time before a byte is written: no
+        // caller - a new view, a test, a user's catalog - gets past them)
+        if let Some(why) = crate::risk::not_offered(command) {
+            r.status = Status::Invalid;
+            r.detail = Some(format!("not offered: {why}"));
+            return r;
+        }
         // what came before belongs to no command
         if let Err(e) = self.poll(Duration::ZERO) {
             return self.failed(r, e, start);
@@ -619,6 +626,34 @@ mod tests {
         let r = s.execute("AT+CSQ", &fast(), &|| false);
         assert_eq!(r.status, Status::Ok);
         assert_eq!(r.lines, vec!["+CSQ: 15,99"]);
+    }
+
+    /// The hard limits at the transport: a refused command never reaches
+    /// the link, with or without a body.
+    #[test]
+    fn a_refused_command_is_never_written() {
+        for c in [
+            "AT+GOOGSETNV=\"CAL.Common.Imei\",\"1\"",
+            "AT+GOOGSETNV?",
+            "ATE0+GOOGSETNV=1",
+            "AT+GOOGSETFTM=1",
+            "AT + GOOGSETFTM = 1",
+            "AT+EGMR=1,7,\"1\"",
+            "AT^PHYNUM=IMEI,1",
+        ] {
+            let mut s = session(&[b"\r\nOK\r\n"]);
+            let r = s.execute(c, &fast(), &|| false);
+            assert_eq!(r.status, Status::Invalid, "{c}");
+            assert!(r.detail.unwrap().starts_with("not offered"), "{c}");
+            let r = s.execute_with_body(c, "00", &fast(), &|| false);
+            assert_eq!(r.status, Status::Invalid, "{c}");
+            assert!(s.link().written.is_empty(), "{c} was written");
+        }
+        let mut s = session(&[b"\r\n+GOOGSETFTM: 0\r\nOK\r\n"]);
+        assert_eq!(
+            s.execute("AT+GOOGSETFTM?", &fast(), &|| false).status,
+            Status::Ok
+        );
     }
 
     #[test]

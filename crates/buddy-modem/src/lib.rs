@@ -13,8 +13,8 @@
 //!   with search, categories, profiles and a user's own file; [`risk`]: the
 //!   classes and the gate every command passes, identity writers refused.
 //! - [`mask`], [`parse`], [`telephony`], [`sms`], [`ussd`], [`vendor`],
-//!   [`support`], [`devinfo`]: identifiers masked, responses read, the
-//!   radio's state from `dumpsys`, PDUs, presets, the support matrix and a
+//!   [`support`], [`pixel`], [`devinfo`]: identifiers masked, responses read, the
+//!   radio's state from `dumpsys`, PDUs, presets, the Pixel model table and a
 //!   read-only devinfo report.
 //!
 //! Nothing here touches the window: the program calls it from workers.
@@ -26,6 +26,7 @@ pub mod link;
 pub mod mask;
 pub mod parse;
 pub mod phone;
+pub mod pixel;
 pub mod risk;
 pub mod serial;
 pub mod sms;

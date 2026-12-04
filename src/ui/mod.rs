@@ -19,6 +19,7 @@ pub mod messages;
 pub mod network;
 pub mod screen;
 pub mod shell;
+pub mod tools;
 pub mod update;
 
 use std::collections::{BTreeMap, HashMap};
@@ -55,10 +56,11 @@ pub enum Tab {
     Logcat,
     Shell,
     Info,
+    Tools,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Files,
@@ -68,6 +70,7 @@ impl Tab {
         Tab::Logcat,
         Tab::Shell,
         Tab::Info,
+        Tab::Tools,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -80,6 +83,7 @@ impl Tab {
             Tab::Logcat => "Logcat",
             Tab::Shell => "Shell",
             Tab::Info => "Device info",
+            Tab::Tools => "Tools",
         }
     }
 }
@@ -105,6 +109,8 @@ pub struct Session {
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
     pub certs: certs::CertsPane,
+    /// Quick switches and the bug report.
+    pub tools: tools::ToolsPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -130,6 +136,7 @@ impl Session {
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
             certs: certs::CertsPane::default(),
+            tools: tools::ToolsPane::default(),
             notice: None,
         }
     }
@@ -148,6 +155,8 @@ impl Session {
         self.shell.stop();
         self.screen.stop();
         self.messages.stop();
+        // (a bug report needs the phone: cancelled, its part file removed)
+        self.tools.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -363,6 +372,14 @@ impl App {
         }
         let budget_end = Instant::now() + EVENT_BUDGET;
         for s in self.sessions.values_mut() {
+            // (the phone's display off while its view runs, or back on:
+            // crate::display - whichever tab shows)
+            let dev = if s.present && s.entry.state.usable() {
+                s.device.as_ref()
+            } else {
+                None
+            };
+            s.screen.tick_screen_off(&self.jobs, dev);
             let more = s.logcat.ingest(budget_end);
             s.logcat.tick(&self.jobs, &s.key);
             if more || s.logcat.waiting() {
@@ -1106,6 +1123,12 @@ impl App {
             st.enter_sends = s.screen.enter_sends.clone();
             st.right_click_long_press = s.screen.right_click_long_press;
             st.keep_awake = s.screen.keep_awake;
+            st.screen_off = s.screen.screen_off.auto;
+            let folder = std::path::Path::new(s.tools.folder.trim());
+            if folder.is_absolute() {
+                st.bugreport_folder = Some(folder.to_path_buf());
+            }
+            st.bugreport_delete_copy = s.tools.delete_phone_copy;
             st.privacy = s.messages.privacy;
             st.preview = s.files.preview_on;
             st.conflict = match s.files.conflict {
@@ -1260,6 +1283,7 @@ impl App {
             })
             .collect();
         let mut outs: Vec<files::FilesOut> = Vec::new();
+        let journal = crate::switches::journal_path(&self.settings_file);
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1367,6 +1391,9 @@ impl App {
             Tab::Info => s
                 .info
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+            Tab::Tools => s
+                .tools
+                .ui(ui, &jobs, &key, &dev, &journal, &s.files.local_path),
         }
         let _ = identity;
         if let Some(parts) = ask {
@@ -1686,6 +1713,11 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.screen.enter_sends = st.enter_sends.clone();
     s.screen.right_click_long_press = st.right_click_long_press;
     s.screen.keep_awake = st.keep_awake;
+    s.screen.screen_off.auto = st.screen_off;
+    if let Some(p) = st.bugreport_folder.as_ref().filter(|p| p.is_absolute()) {
+        s.tools.folder = p.display().to_string();
+    }
+    s.tools.delete_phone_copy = st.bugreport_delete_copy;
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.show_hidden = st.show_hidden;

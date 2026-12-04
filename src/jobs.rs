@@ -224,7 +224,18 @@ pub fn worker_id() -> u64 {
 
 /// Work that does not end by itself: a thread of its own, outside the
 /// pool's limit (S5-S7 make them supervised children).
-const STREAMS: &[&str] = &["hub", "fastboot-hub", "logcat", "link", "messages", "shell"];
+const STREAMS: &[&str] = &[
+    "hub",
+    "fastboot-hub",
+    "logcat",
+    "link",
+    "messages",
+    "shell",
+    // (the screen-off helper for as long as the display is off; a bug
+    // report for minutes: src/display.rs, src/bugreport.rs)
+    "display",
+    "bugreport",
+];
 
 /// Changes the user asked for: closing the program does not cancel them -
 /// the process exit ends them, as before the runtime (the quit dialog asks
@@ -263,6 +274,8 @@ const INTERACTIVE: &[&str] = &[
     "themes",
     "screenshot",
     "drives",
+    "switches",
+    "bugreport-estimate",
 ];
 
 /// A local listing written off after this (a dead network mount blocks a

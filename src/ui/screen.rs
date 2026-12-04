@@ -5,6 +5,7 @@
 //! states are a small label over it, never a blank or a colour change of
 //! the view.
 
+pub mod screen_off;
 pub mod switch_card;
 
 use std::path::Path;
@@ -97,6 +98,8 @@ pub struct ScreenPane {
     pub switch_card: Option<&'static str>,
     /// The card's switch was opened on the phone (its button was used).
     pub switch_opened: bool,
+    /// The phone's own display off while the view runs (crate::display).
+    pub screen_off: screen_off::ScreenOff,
 }
 
 impl Default for ScreenPane {
@@ -142,6 +145,7 @@ impl Default for ScreenPane {
             keep_awake: false,
             switch_card: None,
             switch_opened: false,
+            screen_off: Default::default(),
         }
     }
 }
@@ -186,6 +190,15 @@ impl ScreenPane {
         self.secure = None;
         self.switch_card = None;
         self.switch_opened = false;
+        // (the phone's display back on: the helper ends with the view)
+        self.screen_off.stop();
+    }
+
+    /// The screen-off helper started or ended as the toggle and the view
+    /// say (every frame, whichever tab shows: ui::App::logic).
+    pub fn tick_screen_off(&mut self, jobs: &Jobs, dev: Option<&Device>) {
+        let link = self.link.as_ref().map(|l| l.id);
+        self.screen_off.tick(jobs, dev, link, self.state);
     }
 
     pub fn event(&mut self, ev: LinkEvent) {
@@ -308,6 +321,7 @@ impl ScreenPane {
             ui.ctx().request_repaint_after(crate::messenger::BATCH);
         }
         self.toolbar(ui, jobs, key, dev, pc);
+        self.screen_off.row(ui, jobs);
         self.messenger_bar(ui, pc);
         if let Some(t) = &self.secure {
             let pal = crate::theme::palette(ui.ctx());
@@ -361,6 +375,8 @@ impl ScreenPane {
             } else if ui.button("⏹ Stop").clicked() {
                 self.stop();
             }
+            let can = self.link.is_some() && screen_off::live(self.state);
+            self.screen_off.toggle(ui, can);
             ui.separator();
             for (label, action) in [
                 ("◀ Back", "back"),

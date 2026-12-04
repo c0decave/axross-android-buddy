@@ -3,9 +3,11 @@
 //! every change is measured against.
 
 pub mod backoff;
+pub mod bugreport;
 pub mod companion_get;
 pub mod connlog;
 pub mod detach;
+pub mod display;
 pub mod fb;
 pub mod fileops;
 pub mod fonts;
@@ -18,6 +20,7 @@ pub mod messages;
 pub mod messenger;
 pub mod ops;
 pub mod settings;
+pub mod switches;
 pub mod texture;
 pub mod theme;
 pub mod update;
@@ -29,6 +32,12 @@ pub mod update;
 const _: () = assert!(
     buddy_companion::setup::pinned(buddy_companion::setup::NEEDED_RELEASE),
     "the companion release the live view needs (setup::NEEDED_RELEASE) is not in setup::PINNED: pin its SHA-256 before a release"
+);
+// ... nor while the screen-off helper has none (display::PINNED).
+#[cfg(feature = "release")]
+const _: () = assert!(
+    display::pinned(display::DISPLAY_RELEASE),
+    "the screen-off helper (display::DISPLAY_RELEASE) is not in display::PINNED: pin its SHA-256 before a release"
 );
 pub mod ui;
 

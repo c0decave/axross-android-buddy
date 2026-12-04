@@ -204,7 +204,6 @@ pub struct FakeCall {
     pub video: bool,
 }
 
-
 /// A phone in recovery's "Apply update from ADB".
 #[derive(Clone, Debug, Default)]
 pub struct FakeSideload {

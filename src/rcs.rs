@@ -234,8 +234,8 @@ pub fn export_rcs(dev: &Device, cancel: &Cancel) -> Result<Vec<crate::export::Ex
 
 /// The RCS messages of a read database, as the export's messages.
 pub fn rcs_messages(b: &Bugle) -> Vec<crate::export::ExMessage> {
-    use buddy_messages::model::Attachment;
     use crate::export::{ExMessage, MsgKind};
+    use buddy_messages::model::Attachment;
     const APART: u64 = 1 << 40;
     let mut out = Vec::new();
     for t in &b.threads {

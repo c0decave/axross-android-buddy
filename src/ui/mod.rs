@@ -6,8 +6,8 @@
 
 pub mod appearance;
 pub mod apps;
-pub mod bootroot;
 pub mod backup;
+pub mod bootroot;
 pub mod certs;
 pub mod companion;
 pub mod companion_tab;

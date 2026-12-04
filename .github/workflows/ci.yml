@@ -69,7 +69,7 @@ jobs:
           CH=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$CH" --profile minimal --component clippy,rustfmt
       - name: Linux libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libasound2-dev
       - name: The pinned companion (a release build refuses to compile without it)
         run: |
           BUDDY_RELEASE_GATE=1 cargo test --locked --test release_gate
@@ -97,7 +97,7 @@ jobs:
           rustup toolchain install "$CH" --profile minimal --component clippy,rustfmt
       - name: Linux libraries (the window's X and Wayland libraries winit loads by name)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 mesa-vulkan-drivers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-x11-0 libx11-xcb1 libxcursor1 libxi6 libasound2-dev mesa-vulkan-drivers
       - run: cargo fmt --all --check
       # (each finding an annotation of its own, readable without the job's log:
       # lints in Windows- or macOS-only code show up on those runners only)

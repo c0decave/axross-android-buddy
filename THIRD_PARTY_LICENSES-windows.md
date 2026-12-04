@@ -29,10 +29,12 @@ LICENSE (Apache-2.0).
 | clipboard-win | 5.4.3 | BSL-1.0 |
 | codespan-reporting | 0.13.1 | Apache-2.0 |
 | color | 0.3.3 | Apache-2.0 OR MIT |
+| cpal | 0.18.2 | Apache-2.0 |
 | crc32fast | 1.5.4 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
+| dasp_sample | 0.11.0 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
@@ -245,7 +247,7 @@ their licence texts are below, under that crate.
 
 ## The texts
 
-### accesskit 0.25.2 (standard text: Apache-2.0), accesskit_consumer 0.39.2 (standard text: Apache-2.0), accesskit_windows 0.35.2 (standard text: Apache-2.0), accesskit_winit 0.34.2 (standard text: Apache-2.0), ecolor 0.37.0 (standard text: Apache-2.0), eframe 0.37.0 (standard text: Apache-2.0), egui 0.37.0 (standard text: Apache-2.0), egui-wgpu 0.37.0 (standard text: Apache-2.0), egui-winit 0.37.0 (standard text: Apache-2.0), egui_glow 0.37.0 (standard text: Apache-2.0), egui_system_font_provider 0.37.0 (standard text: Apache-2.0), emath 0.37.0 (standard text: Apache-2.0), epaint 0.37.0 (standard text: Apache-2.0), epaint_default_fonts 0.37.0 (standard text: Apache-2.0), profiling 1.0.18 (standard text: Apache-2.0), spirv 0.4.0+sdk-1.4.341.0 (standard text: Apache-2.0)
+### accesskit 0.25.2 (standard text: Apache-2.0), accesskit_consumer 0.39.2 (standard text: Apache-2.0), accesskit_windows 0.35.2 (standard text: Apache-2.0), accesskit_winit 0.34.2 (standard text: Apache-2.0), dasp_sample 0.11.0 (standard text: Apache-2.0), ecolor 0.37.0 (standard text: Apache-2.0), eframe 0.37.0 (standard text: Apache-2.0), egui 0.37.0 (standard text: Apache-2.0), egui-wgpu 0.37.0 (standard text: Apache-2.0), egui-winit 0.37.0 (standard text: Apache-2.0), egui_glow 0.37.0 (standard text: Apache-2.0), egui_system_font_provider 0.37.0 (standard text: Apache-2.0), emath 0.37.0 (standard text: Apache-2.0), epaint 0.37.0 (standard text: Apache-2.0), epaint_default_fonts 0.37.0 (standard text: Apache-2.0), profiling 1.0.18 (standard text: Apache-2.0), spirv 0.4.0+sdk-1.4.341.0 (standard text: Apache-2.0)
 
 ```text
 Apache License
@@ -450,7 +452,7 @@ Apache License
    limitations under the License.
 ```
 
-### accesskit 0.25.2 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_windows 0.35.2 (standard text: MIT), color 0.3.3 (LICENSE-MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), profiling 1.0.18 (standard text: MIT)
+### accesskit 0.25.2 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_windows 0.35.2 (standard text: MIT), color 0.3.3 (LICENSE-MIT), dasp_sample 0.11.0 (standard text: MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), profiling 1.0.18 (standard text: MIT)
 
 ```text
 MIT License
@@ -2042,7 +2044,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### codespan-reporting 0.13.1 (LICENSE), kurbo 0.13.1 (LICENSE-APACHE), nohash-hasher 0.2.0 (LICENSE-APACHE), peniko 0.6.1 (LICENSE-APACHE), polycool 0.4.0 (LICENSE-APACHE), self_cell 1.3.0 (LICENSE-APACHE), static_assertions 1.1.0 (LICENSE-APACHE), sys-locale 0.3.2 (LICENSE-APACHE), ureq 3.5.1 (LICENSE-APACHE), ureq-proto 0.7.1 (LICENSE-APACHE.txt), utf8_iter 1.1.0 (LICENSE-APACHE), utf_types 1.0.0 (LICENSE-APACHE), zeroize 1.9.1 (LICENSE-APACHE), zune-core 0.5.3 (LICENSE-APACHE), zune-jpeg 0.5.15 (LICENSE-APACHE)
+### codespan-reporting 0.13.1 (LICENSE), cpal 0.18.2 (LICENSE), kurbo 0.13.1 (LICENSE-APACHE), nohash-hasher 0.2.0 (LICENSE-APACHE), peniko 0.6.1 (LICENSE-APACHE), polycool 0.4.0 (LICENSE-APACHE), self_cell 1.3.0 (LICENSE-APACHE), static_assertions 1.1.0 (LICENSE-APACHE), sys-locale 0.3.2 (LICENSE-APACHE), ureq 3.5.1 (LICENSE-APACHE), ureq-proto 0.7.1 (LICENSE-APACHE.txt), utf8_iter 1.1.0 (LICENSE-APACHE), utf_types 1.0.0 (LICENSE-APACHE), zeroize 1.9.1 (LICENSE-APACHE), zune-core 0.5.3 (LICENSE-APACHE), zune-jpeg 0.5.15 (LICENSE-APACHE)
 
 ```text
 Apache License

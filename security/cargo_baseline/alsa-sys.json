@@ -1,0 +1,54 @@
+{
+ "name": "alsa-sys",
+ "versions": {
+  "0.4.0": {
+   "accepted_findings": [],
+   "archive": {
+    "build_scripts": {
+     "build.rs": "b5b563b9e2a3908c20ec627c8feaadc9bb262a8ba4ab4936f91aec95c283810c"
+    },
+    "files": 13,
+    "links": "alsa",
+    "manifest": "469496a1b0b14513e0d848b2e12220296fdf6081a8b28a37b5ec6e36557f6b90",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {
+     ".": 1
+    },
+    "proc_macro": false,
+    "sha256": "ad7569085a265dd3f607ebecce7458eaab2132a84393534c95b18dcbc3f31e04",
+    "vcs": {
+     "git": {
+      "sha1": "2239f2e3ce3350934e7b1a6e206c267623b1e60d"
+     },
+     "path_in_vcs": ""
+    }
+   },
+   "crates_io": {
+    "bin_names": [
+     "regenerate_bindings"
+    ],
+    "checksum": "ad7569085a265dd3f607ebecce7458eaab2132a84393534c95b18dcbc3f31e04",
+    "crate_size": 35672,
+    "created_at": "2025-12-26T16:15:26.863340Z",
+    "description": "FFI bindings for the ALSA project (Advanced Linux Sound Architecture)",
+    "lib_links": "alsa",
+    "license": "MIT",
+    "published_by": "diwic",
+    "repository": "https://github.com/diwic/alsa-sys"
+   },
+   "name": "alsa-sys",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-04",
+    "note": "alsa-sys: FFI declarations for libasound. build.rs read: pkg-config probe of 'alsa' (panics with an install hint when missing); bindgen only behind the off-by-default use-bindgen feature (not enabled); no network. Links libasound.so.2 (links = alsa). wrapper.h is the bindgen input, unused here; the regenerate_bindings [[bin]] is not built for dependents. No binary. checksum = crates.io's and Cargo.lock's; the same version and archive as axross-amp's reviewed baseline (2026-11-17); no RustSec/OSV advisory. Reviewed again for phone audio (buddy 0.2.0, 2026-12-04)."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "0.4.0"
+  }
+ }
+}

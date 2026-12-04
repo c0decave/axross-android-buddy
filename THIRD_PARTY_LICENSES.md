@@ -17,6 +17,8 @@ LICENSE (Apache-2.0).
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
 | ahash | 0.8.12 | MIT OR Apache-2.0 |
 | allocator-api2 | 0.2.21 | MIT OR Apache-2.0 |
+| alsa | 0.11.0 | Apache-2.0/MIT |
+| alsa-sys | 0.4.0 | MIT |
 | arboard | 3.7.0 | MIT OR Apache-2.0 |
 | arrayref | 0.3.9 | BSD-2-Clause |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 |
@@ -53,10 +55,12 @@ LICENSE (Apache-2.0).
 | codespan-reporting | 0.13.1 | Apache-2.0 |
 | color | 0.3.3 | Apache-2.0 OR MIT |
 | concurrent-queue | 2.5.0 | Apache-2.0 OR MIT |
+| cpal | 0.18.2 | Apache-2.0 |
 | crc32fast | 1.5.4 | MIT OR Apache-2.0 |
 | crossbeam-channel | 0.5.17 | MIT OR Apache-2.0 |
 | crossbeam-utils | 0.8.23 | MIT OR Apache-2.0 |
 | cursor-icon | 1.2.0 | MIT OR Apache-2.0 OR Zlib |
+| dasp_sample | 0.11.0 | MIT OR Apache-2.0 |
 | dirs | 7.0.0 | MIT OR Apache-2.0 |
 | dirs-sys | 0.5.0 | MIT OR Apache-2.0 |
 | displaydoc | 0.2.7 | MIT OR Apache-2.0 |
@@ -335,7 +339,7 @@ their licence texts are below, under that crate.
 
 ## The texts
 
-### ab_glyph 0.2.32 (LICENSE), ab_glyph_rasterizer 0.1.10 (LICENSE), arboard 3.7.0 (LICENSE-APACHE.txt), color 0.3.3 (LICENSE-APACHE), fdeflate 0.3.7 (LICENSE-APACHE), fearless_simd 0.4.1 (LICENSE-APACHE), half 2.7.1 (LICENSE-APACHE), image 0.25.10 (LICENSE-APACHE), linebender_resource_handle 0.1.1 (LICENSE-APACHE), miniz_oxide 0.8.9 (LICENSE-APACHE.md), miniz_oxide 0.9.1 (LICENSE-APACHE.md), naga 30.0.1 (LICENSE.APACHE), naga-types 30.0.1 (LICENSE.APACHE), owned_ttf_parser 0.25.1 (LICENSE), pin-project-lite 0.2.19 (LICENSE-APACHE), raw-window-handle 0.6.2 (LICENSE-APACHE.md), vello_common 0.2.0 (LICENSE-APACHE), vello_cpu 0.2.0 (LICENSE-APACHE), wgpu 30.0.1 (LICENSE.APACHE), wgpu-core 30.0.1 (LICENSE.APACHE), wgpu-core-deps-windows-linux-android 30.0.1 (LICENSE.APACHE), wgpu-hal 30.0.1 (LICENSE.APACHE), wgpu-naga-bridge 30.0.1 (LICENSE.APACHE), wgpu-types 30.0.1 (LICENSE.APACHE)
+### ab_glyph 0.2.32 (LICENSE), ab_glyph_rasterizer 0.1.10 (LICENSE), alsa 0.11.0 (LICENSE-APACHE), arboard 3.7.0 (LICENSE-APACHE.txt), color 0.3.3 (LICENSE-APACHE), fdeflate 0.3.7 (LICENSE-APACHE), fearless_simd 0.4.1 (LICENSE-APACHE), half 2.7.1 (LICENSE-APACHE), image 0.25.10 (LICENSE-APACHE), linebender_resource_handle 0.1.1 (LICENSE-APACHE), miniz_oxide 0.8.9 (LICENSE-APACHE.md), miniz_oxide 0.9.1 (LICENSE-APACHE.md), naga 30.0.1 (LICENSE.APACHE), naga-types 30.0.1 (LICENSE.APACHE), owned_ttf_parser 0.25.1 (LICENSE), pin-project-lite 0.2.19 (LICENSE-APACHE), raw-window-handle 0.6.2 (LICENSE-APACHE.md), vello_common 0.2.0 (LICENSE-APACHE), vello_cpu 0.2.0 (LICENSE-APACHE), wgpu 30.0.1 (LICENSE.APACHE), wgpu-core 30.0.1 (LICENSE.APACHE), wgpu-core-deps-windows-linux-android 30.0.1 (LICENSE.APACHE), wgpu-hal 30.0.1 (LICENSE.APACHE), wgpu-naga-bridge 30.0.1 (LICENSE.APACHE), wgpu-types 30.0.1 (LICENSE.APACHE)
 
 ```text
 Apache License
@@ -516,7 +520,7 @@ Apache License
    END OF TERMS AND CONDITIONS
 ```
 
-### accesskit 0.25.2 (standard text: Apache-2.0), accesskit_atspi_common 0.21.1 (standard text: Apache-2.0), accesskit_consumer 0.39.2 (standard text: Apache-2.0), accesskit_unix 0.24.1 (standard text: Apache-2.0), accesskit_winit 0.34.2 (standard text: Apache-2.0), ecolor 0.37.0 (standard text: Apache-2.0), eframe 0.37.0 (standard text: Apache-2.0), egui 0.37.0 (standard text: Apache-2.0), egui-wgpu 0.37.0 (standard text: Apache-2.0), egui-winit 0.37.0 (standard text: Apache-2.0), egui_glow 0.37.0 (standard text: Apache-2.0), egui_system_font_provider 0.37.0 (standard text: Apache-2.0), emath 0.37.0 (standard text: Apache-2.0), epaint 0.37.0 (standard text: Apache-2.0), epaint_default_fonts 0.37.0 (standard text: Apache-2.0), profiling 1.0.18 (standard text: Apache-2.0), spirv 0.4.0+sdk-1.4.341.0 (standard text: Apache-2.0)
+### accesskit 0.25.2 (standard text: Apache-2.0), accesskit_atspi_common 0.21.1 (standard text: Apache-2.0), accesskit_consumer 0.39.2 (standard text: Apache-2.0), accesskit_unix 0.24.1 (standard text: Apache-2.0), accesskit_winit 0.34.2 (standard text: Apache-2.0), dasp_sample 0.11.0 (standard text: Apache-2.0), ecolor 0.37.0 (standard text: Apache-2.0), eframe 0.37.0 (standard text: Apache-2.0), egui 0.37.0 (standard text: Apache-2.0), egui-wgpu 0.37.0 (standard text: Apache-2.0), egui-winit 0.37.0 (standard text: Apache-2.0), egui_glow 0.37.0 (standard text: Apache-2.0), egui_system_font_provider 0.37.0 (standard text: Apache-2.0), emath 0.37.0 (standard text: Apache-2.0), epaint 0.37.0 (standard text: Apache-2.0), epaint_default_fonts 0.37.0 (standard text: Apache-2.0), profiling 1.0.18 (standard text: Apache-2.0), spirv 0.4.0+sdk-1.4.341.0 (standard text: Apache-2.0)
 
 ```text
 Apache License
@@ -721,7 +725,7 @@ Apache License
    limitations under the License.
 ```
 
-### accesskit 0.25.2 (standard text: MIT), accesskit_atspi_common 0.21.1 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_unix 0.24.1 (standard text: MIT), color 0.3.3 (LICENSE-MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), profiling 1.0.18 (standard text: MIT)
+### accesskit 0.25.2 (standard text: MIT), accesskit_atspi_common 0.21.1 (standard text: MIT), accesskit_consumer 0.39.2 (standard text: MIT), accesskit_unix 0.24.1 (standard text: MIT), color 0.3.3 (LICENSE-MIT), dasp_sample 0.11.0 (standard text: MIT), ecolor 0.37.0 (standard text: MIT), eframe 0.37.0 (standard text: MIT), egui 0.37.0 (standard text: MIT), egui-wgpu 0.37.0 (standard text: MIT), egui-winit 0.37.0 (standard text: MIT), egui_glow 0.37.0 (standard text: MIT), egui_system_font_provider 0.37.0 (standard text: MIT), emath 0.37.0 (standard text: MIT), epaint 0.37.0 (standard text: MIT), half 2.7.1 (LICENSE-MIT), linebender_resource_handle 0.1.1 (LICENSE-MIT), profiling 1.0.18 (standard text: MIT)
 
 ```text
 MIT License
@@ -1413,6 +1417,58 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 END OF TERMS AND CONDITIONS
 ```
 
+### alsa 0.11.0 (LICENSE-MIT)
+
+```text
+MIT License
+
+Copyright (c) 2015-2021 David Henningsson, and other contributors.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### alsa-sys 0.4.0 (LICENSE)
+
+```text
+MIT License
+
+Copyright (c) 2018 diwic
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ### arboard 3.7.0 (LICENSE-MIT.txt)
 
 ```text
@@ -1500,7 +1556,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### as-raw-xcb-connection 1.0.1 (LICENSE-APACHE), atspi 0.29.0 (LICENSE-APACHE2.txt), atspi-common 0.13.0 (LICENSE-APACHE2.txt), atspi-proxies 0.13.0 (LICENSE-APACHE2.txt), codespan-reporting 0.13.1 (LICENSE), kurbo 0.13.1 (LICENSE-APACHE), nohash-hasher 0.2.0 (LICENSE-APACHE), peniko 0.6.1 (LICENSE-APACHE), polycool 0.4.0 (LICENSE-APACHE), self_cell 1.3.0 (LICENSE-APACHE), siphasher 1.0.4 (LICENSE-APACHE), static_assertions 1.1.0 (LICENSE-APACHE), sys-locale 0.3.2 (LICENSE-APACHE), ureq 3.5.1 (LICENSE-APACHE), ureq-proto 0.7.1 (LICENSE-APACHE.txt), utf8_iter 1.1.0 (LICENSE-APACHE), utf_types 1.0.0 (LICENSE-APACHE), x11rb 0.13.2 (LICENSE-APACHE), x11rb-protocol 0.13.2 (LICENSE-APACHE), zeroize 1.9.1 (LICENSE-APACHE), zune-core 0.5.3 (LICENSE-APACHE), zune-jpeg 0.5.15 (LICENSE-APACHE)
+### as-raw-xcb-connection 1.0.1 (LICENSE-APACHE), atspi 0.29.0 (LICENSE-APACHE2.txt), atspi-common 0.13.0 (LICENSE-APACHE2.txt), atspi-proxies 0.13.0 (LICENSE-APACHE2.txt), codespan-reporting 0.13.1 (LICENSE), cpal 0.18.2 (LICENSE), kurbo 0.13.1 (LICENSE-APACHE), nohash-hasher 0.2.0 (LICENSE-APACHE), peniko 0.6.1 (LICENSE-APACHE), polycool 0.4.0 (LICENSE-APACHE), self_cell 1.3.0 (LICENSE-APACHE), siphasher 1.0.4 (LICENSE-APACHE), static_assertions 1.1.0 (LICENSE-APACHE), sys-locale 0.3.2 (LICENSE-APACHE), ureq 3.5.1 (LICENSE-APACHE), ureq-proto 0.7.1 (LICENSE-APACHE.txt), utf8_iter 1.1.0 (LICENSE-APACHE), utf_types 1.0.0 (LICENSE-APACHE), x11rb 0.13.2 (LICENSE-APACHE), x11rb-protocol 0.13.2 (LICENSE-APACHE), zeroize 1.9.1 (LICENSE-APACHE), zune-core 0.5.3 (LICENSE-APACHE), zune-jpeg 0.5.15 (LICENSE-APACHE)
 
 ```text
 Apache License

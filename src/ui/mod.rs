@@ -1260,6 +1260,7 @@ impl App {
             })
             .collect();
         let mut outs: Vec<files::FilesOut> = Vec::new();
+        let up_row = self.settings.show_up_row;
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1356,9 +1357,11 @@ impl App {
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
-            Tab::Files => s
-                .files
-                .ui(ui, &jobs, &key, &dev, &mut ask, &phones, &mut outs),
+            Tab::Files => {
+                s.files.up_row = up_row;
+                s.files
+                    .ui(ui, &jobs, &key, &dev, &mut ask, &phones, &mut outs)
+            }
             Tab::Apps => s
                 .apps
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
@@ -1689,6 +1692,7 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.show_hidden = st.show_hidden;
+    s.files.up_row = st.show_up_row;
     s.apps.last_pc_dir = st.apk_pc_folder.clone().filter(|p| p.is_absolute());
     s.apps.last_phone_dir = st
         .apk_phone_folder

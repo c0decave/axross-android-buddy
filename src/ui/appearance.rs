@@ -426,6 +426,21 @@ pub fn settings_window(ctx: &egui::Context, app: &mut super::App) {
                 reload(app);
             }
             ui.separator();
+            ui.heading("File manager");
+            ui.checkbox(&mut app.settings.show_up_row, "Show a .. row")
+                .on_hover_text(
+                    "A \"..\" row at the top of each pane's list: a double click or Enter goes \
+                     up one folder (Home goes to it). Never at a root, which has no parent; it is \
+                     never selected, copied or deleted.",
+                );
+            ui.label(
+                RichText::new(
+                    "Hidden files (names with a dot first) are shown with the \"Hidden files\" box above the panes.",
+                )
+                .weak()
+                .small(),
+            );
+            ui.separator();
             // (fastboot: where it was found, or why not - and a path of its
             // own, as started from the Finder PATH has no Homebrew: 012-ui L8)
             ui.heading("fastboot");

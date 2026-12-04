@@ -153,6 +153,9 @@ pub struct FilesPane {
     pub ask_local_delete: Option<Vec<PathBuf>>,
     /// Hidden files (a dot first) shown.
     pub show_hidden: bool,
+    /// A ".." row at the top of each pane's list (Settings → File
+    /// manager; on by default): never at a root, which has no parent.
+    pub up_row: bool,
     /// The panes' areas and their folder rows, the last frame (a drop
     /// from the desktop lands where it was let go).
     pc_area: egui::Rect,
@@ -308,6 +311,7 @@ impl FilesPane {
             props: None,
             ask_local_delete: None,
             show_hidden: false,
+            up_row: true,
             pc_area: egui::Rect::NOTHING,
             phone_area: egui::Rect::NOTHING,
             hint: None,
@@ -1057,10 +1061,23 @@ impl FilesPane {
             }
             ui.checkbox(&mut self.preview_on, "Preview");
             ui.checkbox(&mut self.show_hidden, "Hidden files")
-                .on_hover_text("Names that start with a dot");
+                .on_hover_text(
+                    "Show the hidden files and folders - names that start with a dot (.android, \
+                     .thumbnails, ...). Off by default; kept for the next start.",
+                );
         });
         self.local.show_hidden = self.show_hidden;
         self.remote.show_hidden = self.show_hidden;
+        // (the ".." row: the setting, and only where there is a parent -
+        // never at / or a drive's root)
+        self.local.up = self.up_row && self.local_path.parent().is_some();
+        self.remote.up = self.up_row && self.remote_path.as_slice() != b"/";
+        if !self.local.up {
+            self.local.up_cursor = false;
+        }
+        if !self.remote.up {
+            self.remote.up_cursor = false;
+        }
         self.sync_dialog(ui, jobs, key, dev);
         self.drop_choice_ui(ui, jobs, key, dev);
         if self.wayland {
@@ -1508,8 +1525,8 @@ impl FilesPane {
             (Key::ArrowUp, -1),
             (Key::PageDown, page),
             (Key::PageUp, -page),
-            (Key::End, isize::MAX / 4),
-            (Key::Home, -(isize::MAX / 4)),
+            (Key::End, filelist::END),
+            (Key::Home, filelist::HOME),
         ] {
             if k(key_, m) {
                 match side {
@@ -1526,11 +1543,13 @@ impl FilesPane {
             self.focus = Side::Phone;
         }
         if k(Key::Enter, Modifiers::NONE) {
-            let item = match side {
-                Side::Pc => self.local.cursor,
-                Side::Phone => self.remote.cursor,
+            let (item, up) = match side {
+                Side::Pc => (self.local.cursor, self.local.up && self.local.up_cursor),
+                Side::Phone => (self.remote.cursor, self.remote.up && self.remote.up_cursor),
             };
-            if let Some(i) = item {
+            if up {
+                self.up(jobs, key, dev, side);
+            } else if let Some(i) = item {
                 self.open(jobs, key, dev, side, i);
             }
         }
@@ -2057,6 +2076,9 @@ impl FilesPane {
         }
         if let Some(i) = t.open {
             self.open(jobs, key, dev, side, i);
+        }
+        if t.up {
+            self.up(jobs, key, dev, side);
         }
         if t.drag_from.is_some() {
             self.focus = side;

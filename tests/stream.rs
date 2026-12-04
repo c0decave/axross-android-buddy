@@ -117,6 +117,15 @@ fn the_fast_mode_runs_only_when_chosen() {
         assert!(p.commands.iter().any(|c| c.starts_with("sha256sum ")));
         assert!(p.resolve(cleanup.as_bytes()).is_none(), "the jar stayed");
     }
+    // (the decoder's first H.264 picture first - its start is not the
+    // pace being measured, and takes long on a loaded machine)
+    g.until(Duration::from_secs(10), "the helper's H.264 decoded", |a| {
+        a.sessions[&key]
+            .screen
+            .link
+            .as_ref()
+            .is_some_and(|l| l.media.stats.get().codec == "H.264")
+    });
     let shown0 = g.app.sessions[&key].screen.frames_shown;
     g.for_time(Duration::from_secs(1));
     let shown = g.app.sessions[&key].screen.frames_shown - shown0;

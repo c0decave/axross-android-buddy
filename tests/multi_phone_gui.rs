@@ -188,6 +188,17 @@ fn files_go_from_phone_to_phone_in_the_files_tab_and_the_gui_never_waits() {
             .as_ref()
             .is_some_and(|p| p.listing.items.iter().any(|e| e.name == b"b-note.txt"))
     });
+    // (the other phone's pane has the ".." row too - merged from 0.2.0's
+    // ".." row and this pane - and not at its root)
+    step(&mut h);
+    assert!(
+        app(&h).sessions[&ka]
+            .files
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.listing.up),
+        "no \"..\" row in the other phone's pane"
+    );
     assert!(has(&h, "Galaxy · #"), "the left pane names phone B");
     assert!(
         has(&h, "Copy to Pixel · #"),

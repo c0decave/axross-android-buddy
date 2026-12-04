@@ -126,6 +126,9 @@ pub struct Phone {
     /// lanes really ran side by side: a count, never a stopwatch).
     pub sync_open: usize,
     pub sync_peak: usize,
+    /// The quick switches' settings, the screen-off helper, bug reports
+    /// (crate::tools).
+    pub tools: crate::tools::FakeTools,
 }
 
 impl Default for Phone {
@@ -264,6 +267,7 @@ impl Phone {
             hard_restricted: Vec::new(),
             sync_open: 0,
             sync_peak: 0,
+            tools: Default::default(),
         }
     }
 

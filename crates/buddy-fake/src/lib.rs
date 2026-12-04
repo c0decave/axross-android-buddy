@@ -18,9 +18,11 @@ pub mod companion;
 mod phone;
 mod shell;
 mod sync;
+pub mod tools;
 
 pub use companion::{Consent, FakeCompanion, FakeField};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
+pub use tools::{FakeBugreport, FakeTools};
 
 /// The 1x1 PNG the fake's screencap gives.
 pub fn phone_png() -> &'static [u8] {

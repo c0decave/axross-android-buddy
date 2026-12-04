@@ -160,10 +160,23 @@ def gh(*args: str, capture: bool = False) -> str:
     return out.stdout if capture else ""
 
 
+# vX.Y.Z, or a pre-release vX.Y.Z-<pre> (v0.2.0-preview.1)
+_TAG = re.compile(r"v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}(-[0-9A-Za-z][0-9A-Za-z.]{0,31})?")
+
+
+def publish_args(tag: str) -> list[str]:
+    """`gh release edit`'s arguments that publish the draft: a full release
+    becomes the latest; a pre-release stays a pre-release and never the
+    latest (the program's updater offers only full releases)."""
+    if "-" in tag:
+        return ["--draft=false", "--prerelease", "--latest=false"]
+    return ["--draft=false", "--latest"]
+
+
 def release(tag: str, key, trusted: list[bytes], repo: str, publish: bool,
             verify_files: bool) -> None:
-    if not re.fullmatch(r"v[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}", tag):
-        sys.exit(f"{tag!r} is no vX.Y.Z tag")
+    if not _TAG.fullmatch(tag):
+        sys.exit(f"{tag!r} is no vX.Y.Z (or vX.Y.Z-<pre-release>) tag")
     # (the key before any network call: an unpinned key is refused at once
     # - buddy review 6, N6-L6)
     raw = public_raw(key)
@@ -197,7 +210,7 @@ def release(tag: str, key, trusted: list[bytes], repo: str, publish: bool,
         gh("release", "upload", tag, str(folder / SIG), "--repo", repo, "--clobber")
         print(f"{SIG} uploaded to {repo} {tag}")
     if publish:
-        gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest")
+        gh("release", "edit", tag, "--repo", repo, *publish_args(tag))
         print(f"{tag} published")
 
 
@@ -232,6 +245,12 @@ def self_test() -> int:
         assert calls == [], f"gh ran before the key was checked: {calls}"
     finally:
         globals()["gh"] = real_gh
+    # a pre-release tag is taken and published as a pre-release, never the latest
+    assert _TAG.fullmatch("v0.2.0-preview.1") and _TAG.fullmatch("v0.1.2")
+    assert not _TAG.fullmatch("v0.2.0-") and not _TAG.fullmatch("v0.2.0-a b")
+    assert not _TAG.fullmatch("0.2.0") and not _TAG.fullmatch("v0.2")
+    assert publish_args("v0.2.0-preview.1") == ["--draft=false", "--prerelease", "--latest=false"]
+    assert publish_args("v0.2.0") == ["--draft=false", "--latest"]
     # a failing gh is one line, not a traceback
     with tempfile.TemporaryDirectory() as tmp:
         if os.name != "posix":

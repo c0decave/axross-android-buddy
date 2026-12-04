@@ -119,18 +119,36 @@ skopeo inspect --raw docker://docker.io/library/almalinux:9 | sha256sum
 
    ```sh
    git checkout vX.Y.Z
-   scripts/publish_crates.sh --dry-run     # packs and builds all nine, uploads nothing
+   scripts/publish_crates.sh --dry-run     # packs and builds all ten, uploads nothing
    scripts/publish_crates.sh               # publishes them, leaves first
    ```
 
 `scripts/sign_release.py self-test` checks the signing code with keys
 made in memory (no key file is read).
 
+### A pre-release (X.Y.Z-<pre>, as 0.2.0-preview.1)
+
+The same steps and the same gates, with the version `X.Y.Z-<pre>` in
+`Cargo.toml`, the CHANGELOG (`## 0.2.0-preview.1 - YYYY-MM-DD`), the
+READMEs and the tag `v0.2.0-preview.1`. The differences:
+
+- `release.yml` makes the draft a GitHub **pre-release**;
+  `sign_release.py release v0.2.0-preview.1 … --publish` publishes it as
+  one (`--prerelease --latest=false`), never as the latest release.
+- The program's updater never offers a pre-release (it reads
+  `releases/latest`, which skips them, and refuses a pre-release tag), and
+  a pre-release build counts as just below its X.Y.Z (`update::Version::
+  of_build`): 0.2.0 is offered to 0.2.0-preview.1, 0.1.2 never is.
+- The macOS bundle's versions are the numbers only (X.Y.Z); the DMG's name
+  keeps the whole version.
+- crates.io takes the version as it is (`=0.2.0-preview.1` between the
+  crates); `cargo install` takes it only with `--version 0.2.0-preview.1`.
+
 ## crates.io
 
 `cargo install --locked axross-android-buddy` builds the program from
 crates.io. It needs the workspace's library crates there too, so each
-release publishes nine crates of one version:
+release publishes ten crates of one version:
 
 | crate on crates.io | in Rust | folder |
 |---|---|---|
@@ -142,6 +160,7 @@ release publishes nine crates of one version:
 | `axross-buddy-companion` | `buddy_companion` | `crates/buddy-companion` |
 | `axross-buddy-cert` | `buddy_cert` | `crates/buddy-cert` |
 | `axross-buddy-messages` | `buddy_messages` | `crates/buddy-messages` |
+| `axross-buddy-modem` | `buddy_modem` | `crates/buddy-modem` |
 | `axross-android-buddy` | (the program) | the repository's root |
 
 - **Names.** The generic `buddy-<x>` names are left to others: the
@@ -153,7 +172,7 @@ release publishes nine crates of one version:
 - **Versions.** The workspace's crates are `[workspace.dependencies]` in
   the root `Cargo.toml`: a path for the workspace and `version =
   "=X.Y.Z"` for crates.io. A new version changes `[workspace.package]`
-  and these eight lines (`tests/release_gate.rs` checks they agree).
+  and these nine lines (`tests/release_gate.rs` checks they agree).
 - **What a package holds** (`include` in each `Cargo.toml`): the code,
   `README.md` and `LICENSE` (a copy of the root's - a symlink would be a
   text file in a Windows checkout; `tests/release_gate.rs` checks the
@@ -195,7 +214,7 @@ release publishes nine crates of one version:
   sandbox. It can now, so every crate is verified. Before the first
   publish of a version its crates are not on crates.io yet; the dry run
   is `cargo publish --workspace --dry-run --locked` (cargo 1.90 and
-  later), which packs all nine and builds each against the others'
+  later), which packs all ten and builds each against the others'
   packed `.crate` files (a local overlay of the registry) - so the dry
   run, too, builds every crate from its package.
 - **In the sandbox** each upload to crates.io needs the host's approval
@@ -240,6 +259,10 @@ gh attestation verify FILE --repo c0decave/axross-android-buddy
 ## The companion
 
 The companion app (axross-android-companion) is released from its own
-repository (its `release.yml`: a signed APK on a `vX.Y.Z` tag). The buddy
-pins the companion release it needs by SHA-256 (`setup.rs`); a buddy
-release waits for that companion release and its pin.
+repository (its `release.yml`: a signed APK and the phone audio's helper
+jar on a `vX.Y.Z` tag, their `SHA256SUMS` signed with the companion
+release key). The buddy pins the companion release it needs by SHA-256
+(`setup.rs`: `NEEDED_RELEASE`, `PINNED`) and the helper jar
+(`src/audio/helper.rs`: `PINNED`); a buddy release waits for that
+companion release and both pins - `--features release` does not compile
+without them.

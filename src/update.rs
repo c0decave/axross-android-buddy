@@ -187,7 +187,39 @@ impl Version {
 
     /// This program's version.
     pub fn current() -> Version {
-        Version::parse(env!("CARGO_PKG_VERSION")).unwrap_or(Version(0, 0, 0))
+        Version::of_build(env!("CARGO_PKG_VERSION"))
+    }
+
+    /// A build's version (`CARGO_PKG_VERSION`). A pre-release `X.Y.Z-<pre>`
+    /// (0.2.0-preview.1) counts as just below `X.Y.Z` - the newest version
+    /// under it -, so the full release X.Y.Z is offered to it and the full
+    /// release before (0.1.2) never is (no downgrade). Releases themselves
+    /// stay strict ([`Version::parse`]: a pre-release is never offered).
+    pub fn of_build(text: &str) -> Version {
+        if let Some(v) = Version::parse(text) {
+            return v;
+        }
+        text.split_once('-')
+            .filter(|(_, pre)| {
+                !pre.is_empty()
+                    && pre
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            })
+            .and_then(|(core, _)| Version::parse(core))
+            .map(Version::just_below)
+            .unwrap_or(Version(0, 0, 0))
+    }
+
+    /// The newest version below this one (each part at most six digits).
+    fn just_below(self) -> Version {
+        const MAX: u32 = 999_999;
+        match self {
+            Version(x, y, z) if z > 0 => Version(x, y, z - 1),
+            Version(x, y, 0) if y > 0 => Version(x, y - 1, MAX),
+            Version(x, 0, 0) if x > 0 => Version(x - 1, MAX, MAX),
+            _ => Version(0, 0, 0),
+        }
     }
 }
 
@@ -1569,6 +1601,22 @@ mod tests {
         assert!(Version(0, 2, 0) > Version(0, 1, 9));
         assert!(Version(1, 0, 0) > Version(0, 99, 99));
         assert!(Version::current() >= Version(0, 1, 1));
+    }
+
+    #[test]
+    fn a_preview_is_just_below_its_release() {
+        let p = Version::of_build("0.2.0-preview.1");
+        assert!(p > Version(0, 1, 2), "0.1.2 would be offered: a downgrade");
+        assert!(p > Version(0, 1, 999));
+        assert!(p < Version(0, 2, 0), "0.2.0 must be offered to its preview");
+        assert_eq!(Version::of_build("1.2.3-rc.1"), Version(1, 2, 2));
+        assert_eq!(Version::of_build("1.0.0-rc1"), Version(0, 999_999, 999_999));
+        assert_eq!(Version::of_build("0.1.2"), Version(0, 1, 2));
+        assert_eq!(Version::of_build("0.1.2-"), Version(0, 0, 0));
+        assert_eq!(Version::of_build("0.1.2-a b"), Version(0, 0, 0));
+        assert_eq!(Version::of_build("nonsense"), Version(0, 0, 0));
+        // (releases stay strict: a pre-release tag is never offered)
+        assert!(Version::parse("v0.2.0-preview.1").is_none());
     }
 
     #[test]

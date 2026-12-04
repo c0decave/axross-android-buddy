@@ -144,4 +144,8 @@ for n in "${ORDER[@]}"; do
     done
     echo "== $n $VERSION is in the index"
 done
-echo "== published $VERSION: cargo install --locked axross-android-buddy"
+case "$VERSION" in
+    # (cargo install takes a pre-release only when it is named)
+    *-*) echo "== published $VERSION: cargo install --locked axross-android-buddy --version $VERSION" ;;
+    *) echo "== published $VERSION: cargo install --locked axross-android-buddy" ;;
+esac

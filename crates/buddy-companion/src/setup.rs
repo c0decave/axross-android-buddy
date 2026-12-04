@@ -43,13 +43,16 @@ pub const PINNED: &[(&str, &str)] = &[
     ),
 ];
 
-/// The companion release the live view needs (protocol 2, revisions 3 and
-/// 4: the screen, input and the messenger apps; 0.2.1 adds `optins.show`,
-/// the one tap that opens a switch that is off). A
-/// release of the buddy is refused while it is not in [`PINNED`] (review 2,
-/// N-M4): `cargo build --release --features release` fails then, and so
-/// does CI's release gate.
-pub const NEEDED_RELEASE: &str = "0.2.1";
+/// The companion release the live view needs (protocol 2, revisions 3 to
+/// 5: the screen, input and the messenger apps; 0.2.1 added `optins.show`,
+/// the one tap that opens a switch that is off; 0.3.0 revision 5 -
+/// `telephony.info` for the Modem tab, `messages.stats` and the chat copy -
+/// and the phone audio's helper). A release of the buddy is refused while
+/// it is not in [`PINNED`] (review 2, N-M4): `cargo build --release
+/// --features release` fails then, and so does CI's release gate. 0.3.0 is
+/// not released yet: its digest is pinned here once it is (debug builds
+/// and the tests run with the fakes until then).
+pub const NEEDED_RELEASE: &str = "0.3.0";
 
 const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());

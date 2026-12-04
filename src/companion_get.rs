@@ -540,7 +540,15 @@ mod tests {
             "https://github.com/c0decave/axross-android-companion/releases/download/v0.2.0/axross-android-companion-0.2.0.apk"
         );
         assert!(!u.contains("latest"));
-        assert!(pinned(NEEDED_RELEASE).is_some());
+        // (every pinned release has its digest; the one the live view needs
+        // is checked by the release gate - tests/release_gate.rs, src/lib.rs
+        // - as it is not pinned before the companion release is out)
+        for (v, _) in PINNED {
+            assert!(pinned(v).is_some(), "{v}");
+        }
+        if buddy_companion::setup::pinned(NEEDED_RELEASE) {
+            assert!(pinned(NEEDED_RELEASE).is_some());
+        }
     }
 
     #[test]
@@ -566,11 +574,16 @@ mod tests {
 
     #[test]
     fn a_wrong_apk_is_refused() {
-        let e = verify(b"not the companion", NEEDED_RELEASE).unwrap_err();
+        // (a pinned release: the newest one)
+        let e = verify(b"not the companion", PINNED[0].0).unwrap_err();
         assert!(
             e.contains("not the companion") && e.contains("not installed"),
             "{e}"
         );
+        // (a release with no pin - the one needed, before it is out - is
+        // refused too, whatever the APK)
+        let e = verify(b"anything", "9.9.9").unwrap_err();
+        assert!(e.contains("no SHA-256 pinned"), "{e}");
     }
 
     /// Review 8, N8-L3: a FIFO, a symlink to `/dev/zero` (or to anything)

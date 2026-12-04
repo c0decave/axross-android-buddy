@@ -6,7 +6,7 @@
 #
 # Usage: scripts/build_macos_app.sh BINARY VERSION OUTDIR THIRD_PARTY [NAME]
 #   BINARY       the macOS program (arm64, x86_64 or a universal one)
-#   VERSION      0.1.0
+#   VERSION      0.1.0 (or a pre-release, 0.2.0-preview.1)
 #   OUTDIR       where axross-android-buddy.app and NAME.dmg go
 #   THIRD_PARTY  THIRD_PARTY_LICENSES-macos.md
 #   NAME         the DMG's name (default axross-android-buddy-VERSION-macos)
@@ -49,7 +49,15 @@ install -m 0644 -- "$THIRD" "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 install -m 0644 -- "$APK" "$APP/Contents/Resources/$APK_NAME"
 install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$APP/Contents/Resources/COMPANION.txt"
 install -m 0644 -- "$JAR" "$APP/Contents/Resources/$JAR_NAME"
-sed -e "s/@VERSION@/$VERSION/g" -- "$HERE/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
+# (macOS takes the bundle's versions as numbers only, "X.Y.Z": a
+# pre-release, 0.2.0-preview.1, gives its X.Y.Z there; the DMG's name and
+# volume keep the whole version)
+BUNDLE_VERSION="${VERSION%%-*}"
+case "$BUNDLE_VERSION" in
+    [0-9]*.[0-9]*.[0-9]*) ;;
+    *) echo "::error::$VERSION has no X.Y.Z for the bundle" >&2; exit 1 ;;
+esac
+sed -e "s/@VERSION@/$BUNDLE_VERSION/g" -- "$HERE/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 echo ">>> $APP"
 if [ "${APP_ONLY:-0}" = 1 ]; then

@@ -16,6 +16,7 @@ use axross_android_buddy::companion_status::{Install, Perm};
 use axross_android_buddy::jobs::DeviceKey;
 use axross_android_buddy::ui::Tab;
 use buddy_adb::{Adb, Server};
+use buddy_companion::setup::NEEDED_RELEASE;
 use buddy_fake::{FakeCompanion, FakeServer, Phone};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
@@ -171,7 +172,10 @@ fn not_installed_offers_the_install() {
     assert_eq!(t.probe().install, Install::Missing);
     assert!(t.has("not installed"), "the reason said");
     // (the install: the APK beside the program, or the pinned download)
-    assert!(t.has("Install 0.2"), "an install offered");
+    assert!(
+        t.has(&format!("Install {NEEDED_RELEASE}")),
+        "an install offered"
+    );
     assert!(t.h.query_by_label("Uninstall…").is_none());
     // the Device info's line, and its way to the tab
     let key = t.key.clone();
@@ -198,7 +202,7 @@ fn older_than_needed_says_so_and_offers_the_update() {
     );
     assert!(p.older().is_some_and(|o| o.contains("0.2.0")));
     assert!(t.has("older than the"), "the older notice");
-    assert!(t.has("Update 0.2"));
+    assert!(t.has(&format!("Update {NEEDED_RELEASE}")));
 }
 
 #[test]
@@ -206,7 +210,7 @@ fn an_unknown_build_is_not_used_until_accepted() {
     let f = FakeServer::start();
     let phone = version(
         Phone::new("Pixel_9").with_companion(FakeCompanion::new()),
-        "0.2.1",
+        NEEDED_RELEASE,
     );
     let (mut t, _) = open(&f, phone, false);
     assert!(matches!(
@@ -264,7 +268,7 @@ fn connected_shows_revision_switches_and_sessions() {
         says_sessions: true,
         ..FakeCompanion::new()
     };
-    let phone = version(Phone::new("Pixel_9").with_companion(c), "0.2.1");
+    let phone = version(Phone::new("Pixel_9").with_companion(c), NEEDED_RELEASE);
     let (mut t, id) = open(&f, phone, true);
     assert!(t.probe().older().is_none());
     assert!(t.has("not tested yet"));
@@ -331,7 +335,7 @@ fn a_missing_permission_is_granted_on_a_click() {
     let f = FakeServer::start();
     let mut phone = version(
         Phone::new("Pixel_9").with_companion(FakeCompanion::new()),
-        "0.2.1",
+        NEEDED_RELEASE,
     );
     for p in &mut phone.packages {
         if p.name == PKG {
@@ -379,7 +383,7 @@ fn services_open_their_settings_pages() {
     let f = FakeServer::start();
     let mut phone = version(
         Phone::new("Pixel_9").with_companion(FakeCompanion::new()),
-        "0.2.1",
+        NEEDED_RELEASE,
     );
     phone.dumpsys.insert(
         "accessibility".into(),
@@ -436,7 +440,7 @@ fn the_uninstall_is_asked_first() {
     let f = FakeServer::start();
     let phone = version(
         Phone::new("Pixel_9").with_companion(FakeCompanion::new()),
-        "0.2.1",
+        NEEDED_RELEASE,
     );
     let (mut t, id) = open(&f, phone, true);
     t.click("Uninstall…");

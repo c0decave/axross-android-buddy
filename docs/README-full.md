@@ -8,12 +8,19 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: 0.1.2**
-> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.2),
-> [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer, the device list, the
-> screen and remote control, messenger apps, messages and contacts, the
-> file manager, the network view, certificates, apps, fastboot, Logcat,
-> the shell and device info work. Still to come: the DNS observer app, H.264
+> **Status: 0.2.0-preview.1**, a preview of 0.2.0
+> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.0-preview.1),
+> a GitHub pre-release; the last full release is
+> [0.1.2](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.2);
+> [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer
+> (USB and Wi-Fi), the device list (several phones at once), the screen
+> and remote control (with the phone's sound), messenger apps, messages
+> and contacts, the companion's tab, the file manager (phone to phone
+> too), the network view, the Modem tab, certificates, apps, fastboot,
+> Logcat, the shell and device info work. 0.2.0 needs the companion
+> 0.3.0, which is not released yet: until it is, the pinned download and
+> the phone audio's helper are not there (a development build of the
+> companion can be accepted per phone). Still to come: the DNS observer app, H.264
 > pictures and the rest of the [phase plan](SPEC.md#7-phase-plan).
 
 ## What it does now

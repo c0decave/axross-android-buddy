@@ -293,4 +293,9 @@ jobs:
       - name: The GitHub release, as a draft (signed and published by hand)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --title "axross-android-buddy $VERSION" --notes-file notes.md release/*
+        # (a pre-release version, X.Y.Z-<pre>, is made a GitHub pre-release:
+        # the program's updater never offers one - src/update.rs)
+        run: |
+          PRE=""
+          case "$VERSION" in *-*) PRE="--prerelease" ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft $PRE --title "axross-android-buddy $VERSION" --notes-file notes.md release/*

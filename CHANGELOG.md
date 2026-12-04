@@ -5,10 +5,18 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## Unreleased (0.2.0)
+## 0.2.0-preview.1 - unreleased
 
-Wireless ADB; the Modem tab; why messages are missing, and RCS chats; a tab of its own for the companion, wake and unlock from
-the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
+A preview of 0.2.0: Wireless ADB, a tab of its own for the companion,
+wake and unlock from the computer, the Modem tab, why messages are
+missing and RCS chats, the phone's sound on the computer, files from
+phone to phone and actions on several phones at once. It needs the
+companion 0.3.0 (protocol 2, revision 5, and the phone audio's helper),
+which is not released yet: until its SHA-256 and the helper's are pinned,
+a release build refuses to compile (debug builds and the tests use the
+fakes).
+
+### Wireless ADB
 
 - **Wireless ADB** ("Connect over Wi-Fi…" above the phone list): pair a
   phone by **QR code** or **pairing code** (Android 11+: Developer options
@@ -30,6 +38,9 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
   supply-chain baseline).
 - `scripts/third_party_licenses.py --output` writes again (a typo from the
   Python 3.9 rewrite).
+
+### The companion's tab, wake and unlock, Quit, ".."
+
 - **Companion tab** (the user: "there's no tab of its own for the
   companion"): per phone, everything about the companion in one place -
   installed or not, its version against the one needed ("older than
@@ -73,10 +84,9 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
   selected, copied, moved or deleted, and the sort, the filter and Ctrl+A
   leave it alone. The "Hidden files" box (off by default) says what it
   shows, and the shortcuts list names it.
-- **Tests:** the waits on workers in the GUI tests fail only after four
-  times their limit on a loaded machine (v0.1.2's release build missed
-  `until(5 s, "said")` once on ubuntu); every frame's CPU and wall budget
-  is still asserted.
+
+### The Modem tab
+
 - **The Modem tab** (docs/README-full.md, "The Modem tab"): the phone's
   radio without root - the SIMs, operator, network type 2G-5G, roaming,
   SIM state, registration, signal with a history graph, cells - from
@@ -103,6 +113,9 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
 - **Privacy mode** masks phone numbers and cell ids in the Modem tab too;
   the modem journal masks them always; the log never holds them.
 - New crate `axross-buddy-modem` (`buddy_modem`), no new dependency.
+
+### Why messages are missing, and RCS chats
+
 - **"Why are messages missing?"** in the Messages tab (companion 0.3.0,
   `messages.stats`): what the phone has ("On the phone: 5100 SMS, 250 MMS
   in 120 conversations"), what is shown, and what can't be read and why -
@@ -134,6 +147,9 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
   Android's store as the real one (restricted views, SIM filter, the
   paging with its ties, orphans: buddy-fake `telephony`), the root copy
   with the fake phone's `su`; the reader fuzzed with mutated databases.
+
+### Phone audio
+
 - **Phone audio here:** the phone's sound plays on this computer during
   the live view, as with scrcpy (Android 11+). Off by default and never
   remembered as on; it ends with the view. A small helper from the
@@ -156,6 +172,9 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
     `alsa-lib-devel`) and the program `libasound.so.2`.
   - A release build is refused until the helper's companion release is
     pinned (`src/audio/helper.rs`, `PINNED`).
+
+### Several phones
+
 - **Phone to phone in the Files tab.** The left pane's header picks what
   it shows: this computer, or any other connected phone. Between two
   phones a copy or a move is the normal two-pane one - F5 / F6, the
@@ -201,6 +220,23 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
   #3fa2 →").
 - A phone's connection that changes cancels every job that acts on it,
   in any phone's pane (a phone-to-phone job, a several-phones row).
+
+### The release, the tests
+
+- **A pre-release version** (`0.2.0-preview.1`): published as a GitHub
+  pre-release, which the program's updater never offers; a pre-release
+  build counts as just below its release (`update::Version::of_build`), so
+  0.2.0 is offered to it and 0.1.2 never is. `scripts/sign_release.py`
+  takes `vX.Y.Z-<pre>` tags and publishes them as pre-releases, never the
+  latest; the macOS bundle's versions are X.Y.Z (docs/RELEASING.md, "A
+  pre-release").
+- **The companion 0.3.0** is the release the live view needs
+  (`setup::NEEDED_RELEASE`); its digest and the audio helper's are pinned
+  once it is out.
+- **Tests:** the waits on workers in the GUI tests fail only after four
+  times their limit on a loaded machine (v0.1.2's release build missed
+  `until(5 s, "said")` once on ubuntu); every frame's CPU and wall budget
+  is still asserted.
 
 ## 0.1.2 - 2026-12-04
 

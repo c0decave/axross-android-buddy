@@ -20,6 +20,7 @@ pub mod network;
 pub mod screen;
 pub mod shell;
 pub mod update;
+pub mod views;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -105,6 +106,8 @@ pub struct Session {
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
     pub certs: certs::CertsPane,
+    /// The camera and app views of their own, each in a window.
+    pub views: views::ViewsPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -130,6 +133,7 @@ impl Session {
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
             certs: certs::CertsPane::default(),
+            views: views::ViewsPane::default(),
             notice: None,
         }
     }
@@ -147,6 +151,10 @@ impl Session {
         self.logcat.stop();
         self.shell.stop();
         self.screen.stop();
+        // (the camera off, the app displays removed: their helpers end with
+        // their sessions - and with the phone's connection)
+        self.views
+            .stop_all("The views of their own ended: the phone went away or was reopened.");
         self.messages.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
@@ -990,6 +998,12 @@ impl App {
                     );
                 });
         });
+        // the views' windows, whichever phone and tab is shown
+        let ctx = ui.ctx().clone();
+        for s in self.sessions.values_mut() {
+            let dev = s.ready().cloned();
+            s.views.show(&ctx, &self.jobs, &s.key, dev.as_ref());
+        }
         appearance::settings_window(&ui.ctx().clone(), self);
         self.conn_log_window(&ui.ctx().clone());
         update::notes_window(&ui.ctx().clone(), self);
@@ -1350,6 +1364,7 @@ impl App {
         match s.tab {
             Tab::Screen => {
                 s.screen.privacy = s.messages.privacy;
+                s.views.launcher(ui, &jobs, &key, &dev, &s.apps.list);
                 s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path);
                 // (its strip can turn privacy mode off: MR-M4)
                 s.messages.privacy = s.screen.privacy;

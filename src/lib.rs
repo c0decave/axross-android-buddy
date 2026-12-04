@@ -11,6 +11,8 @@ pub mod fastmode;
 pub mod fb;
 pub mod fileops;
 pub mod fonts;
+pub mod gamepad;
+pub mod hid;
 pub mod hub;
 pub mod jobs;
 pub mod link;
@@ -25,6 +27,7 @@ pub mod settings;
 pub mod texture;
 pub mod theme;
 pub mod update;
+pub mod views;
 
 // The release gate (review 2, N-M4): a release build (`--features release`)
 // does not compile while the companion release the live view needs has no

@@ -17,7 +17,7 @@ use egui::{Pos2, Rect, RichText, Sense, Ui, Vec2};
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs, Pane};
 use crate::link::{
-    self, Cmd2, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState, TouchPhase,
+    self, Cmd2, HidCmd, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState, TouchPhase,
 };
 use crate::ops;
 
@@ -122,6 +122,12 @@ pub struct ScreenPane {
     pub switch_card: Option<&'static str>,
     /// The card's switch was opened on the phone (its button was used).
     pub switch_opened: bool,
+    /// The fast mode: the keyboard and the gamepad as real HID devices
+    /// (asked for; open on the phone), and the keys held.
+    pub hid_keyboard: bool,
+    pub hid_gamepad: bool,
+    pub hid_open: (bool, bool),
+    keyboard: crate::hid::Keyboard,
 }
 
 impl Default for ScreenPane {
@@ -176,6 +182,10 @@ impl Default for ScreenPane {
             keep_awake: false,
             switch_card: None,
             switch_opened: false,
+            hid_keyboard: false,
+            hid_gamepad: false,
+            hid_open: (false, false),
+            keyboard: crate::hid::Keyboard::default(),
         }
     }
 }
@@ -226,6 +236,11 @@ impl ScreenPane {
         self.secure = None;
         self.switch_card = None;
         self.switch_opened = false;
+        // (the helper's devices go with its session; chosen anew each time)
+        self.hid_keyboard = false;
+        self.hid_gamepad = false;
+        self.hid_open = (false, false);
+        self.keyboard = crate::hid::Keyboard::default();
     }
 
     pub fn event(&mut self, ev: LinkEvent) {
@@ -276,6 +291,12 @@ impl ScreenPane {
             LinkEvent::Secure(n) => self.secure = n,
             LinkEvent::PhoneClipboard(t) => self.copy_out = Some(t),
             LinkEvent::Companion(c) => self.companion = c,
+            LinkEvent::Hid { keyboard, gamepad } => {
+                if !keyboard {
+                    self.keyboard = crate::hid::Keyboard::default();
+                }
+                self.hid_open = (keyboard, gamepad);
+            }
             LinkEvent::Notes(n) => {
                 if self
                     .reply_to
@@ -544,6 +565,7 @@ impl ScreenPane {
                 )
                 .color(pal.warn),
             );
+            self.hid_row(ui, jobs, dev);
             return;
         }
         if !self.fast_ask || self.link.is_some() {
@@ -611,6 +633,54 @@ impl ScreenPane {
                     }
                 });
             });
+    }
+
+    /// The fast mode's keyboard and gamepad as real HID devices on the
+    /// phone (its own keyboard layout, its own key repeat).
+    fn hid_row(&mut self, ui: &mut Ui, jobs: &Jobs, dev: &Device) {
+        if !self.info.as_ref().is_some_and(|i| i.hid) {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut self.hid_keyboard, "Keyboard as a real keyboard (HID)")
+                .on_hover_text(super::views::HID_KEYBOARD_HINT)
+                .changed()
+            {
+                if !self.hid_keyboard
+                    && let Some(r) = self.keyboard.release_all()
+                {
+                    self.send(Cmd2::Hid(HidCmd::Report(r)));
+                }
+                self.send(Cmd2::Hid(HidCmd::Keyboard(self.hid_keyboard)));
+            }
+            if crate::gamepad::SUPPORTED
+                && ui
+                    .checkbox(&mut self.hid_gamepad, "Gamepad (HID)")
+                    .on_hover_text(super::views::HID_GAMEPAD_HINT)
+                    .changed()
+            {
+                self.send(Cmd2::Hid(HidCmd::Gamepad(self.hid_gamepad)));
+            }
+            let (k, g) = self.hid_open;
+            if k || g {
+                ui.label(
+                    RichText::new(match (k, g) {
+                        (true, true) => "keyboard and gamepad on the phone",
+                        (true, false) => "keyboard on the phone",
+                        _ => "gamepad on the phone",
+                    })
+                    .weak(),
+                );
+            }
+            if k && ui
+                .small_button("Keyboard layout on the phone…")
+                .on_hover_text("Opens Android's physical keyboard settings on the phone")
+                .clicked()
+            {
+                super::views::open_keyboard_settings(jobs, dev.clone());
+            }
+        });
     }
 
     /// The picture's codec: JPEG, or H.264 through Cisco's OpenH264 once the
@@ -1015,12 +1085,25 @@ impl ScreenPane {
         }
     }
 
-    /// Typing into the view (it has the focus once clicked).
+    /// Typing into the view (it has the focus once clicked). With the HID
+    /// keyboard open, keys go as key positions - the phone types them with
+    /// its own layout - and nothing as text.
     fn keys(&mut self, ui: &Ui, response: &egui::Response) {
+        let hid = self.hid_open.0;
         if !response.has_focus() {
+            // (a key held when the focus went is let go on the phone)
+            if hid && let Some(r) = self.keyboard.release_all() {
+                self.send(Cmd2::Hid(HidCmd::Report(r)));
+            }
             return;
         }
         super::keys_lock::keep_keys(ui, response.id);
+        if hid {
+            for r in super::views::hid_reports(ui, &mut self.keyboard) {
+                self.send(Cmd2::Hid(HidCmd::Report(r)));
+            }
+            return;
+        }
         let events = ui.input(|i| i.events.clone());
         for e in events {
             match e {

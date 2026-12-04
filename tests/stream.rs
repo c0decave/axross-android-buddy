@@ -117,6 +117,12 @@ fn the_fast_mode_runs_only_when_chosen() {
         assert!(p.commands.iter().any(|c| c.starts_with("sha256sum ")));
         assert!(p.resolve(cleanup.as_bytes()).is_none(), "the jar stayed");
     }
+    // (measured once its pictures flow: the bench screen's H.264 is made on
+    // its first use, which takes a while on a busy machine)
+    let before = g.app.sessions[&key].screen.frames_shown;
+    g.until(Duration::from_secs(15), "the fast mode's pictures", |a| {
+        a.sessions[&key].screen.frames_shown >= before + 2
+    });
     let shown0 = g.app.sessions[&key].screen.frames_shown;
     g.for_time(Duration::from_secs(1));
     let shown = g.app.sessions[&key].screen.frames_shown - shown0;

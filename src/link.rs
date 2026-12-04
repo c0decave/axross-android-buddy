@@ -311,6 +311,9 @@ pub struct LinkInfo {
     /// The ADB fast mode runs (shell rights; the companion's switches do
     /// not apply).
     pub fast: bool,
+    /// The fast mode's helper can make HID devices (/dev/uhid): the
+    /// keyboard and the gamepad as real ones ([`Cmd2::Hid`]).
+    pub hid: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +348,23 @@ pub enum LinkEvent {
     /// name of `setup::SWITCHES`): the view offers to open it there. What
     /// was refused is not done later - the user repeats it.
     SwitchOff(&'static str),
+    /// The fast mode's HID keyboard and gamepad are open on the phone.
+    Hid {
+        keyboard: bool,
+        gamepad: bool,
+    },
+}
+
+/// The keyboard and the gamepad as real HID devices (the fast mode only).
+#[derive(Clone, Debug, PartialEq)]
+pub enum HidCmd {
+    /// The keyboard opened or closed on the phone.
+    Keyboard(bool),
+    /// The keyboard's report (crate::hid::Keyboard): never dropped as
+    /// late - a key let go must reach the phone.
+    Report([u8; crate::hid::KEYBOARD_REPORT]),
+    /// This computer's gamepad as the phone's, on or off.
+    Gamepad(bool),
 }
 
 /// Points are fractions (0..1) of the picture; the worker maps them to
@@ -397,6 +417,8 @@ pub enum Cmd2 {
     ShowSwitch(&'static str),
     /// A touch as it happens (when [`LinkInfo::touch`]): down, moves, up.
     Touch(TouchPhase, f32, f32),
+    /// The keyboard or gamepad as HID devices (when [`LinkInfo::hid`]).
+    Hid(HidCmd),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -568,6 +590,9 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             no_session: None,
             own_checked: None,
             h264_off: None,
+            hid_open: (false, false),
+            want_pad: false,
+            pad_stop: None,
         };
         sup.run();
         sup.emit(LinkEvent::State(LinkState::Stopped, String::new()));
@@ -684,6 +709,11 @@ struct Supervisor {
     /// H.264 could not be decoded here (why): JPEG for the rest of this
     /// view (crate::media's decoder gave it up).
     h264_off: Option<String>,
+    /// The fast mode's HID devices: open on the phone (keyboard, gamepad),
+    /// the gamepad wanted, its pump's stop.
+    hid_open: (bool, bool),
+    want_pad: bool,
+    pad_stop: Option<Arc<AtomicBool>>,
 }
 
 enum Outcome {
@@ -894,6 +924,7 @@ impl Supervisor {
             show_optin: h.has("optins.show"),
             touch: h.has("input.touch"),
             fast: false,
+            hid: false,
         };
         self.display = h.display.map(|d| (d.width, d.height));
         self.emit(LinkEvent::Info(self.info.clone()));
@@ -1283,7 +1314,7 @@ impl Supervisor {
             max_size: self.opts.params.max_size,
             ..Default::default()
         };
-        let fs = match crate::fastmode::start(&self.dev, &jar, params, &self.cancel) {
+        let fs = match crate::fastmode::start(&self.dev, &jar, params.clone(), &self.cancel) {
             Ok(f) => f,
             Err(e) if e.fatal => return Outcome::End(Some(e.msg)),
             Err(e) => return Outcome::Again(e.msg),
@@ -1304,6 +1335,7 @@ impl Supervisor {
             control: fs.has(wire::CAP_TOUCH),
             touch: fs.has(wire::CAP_TOUCH),
             fast: true,
+            hid: fs.has(wire::CAP_UHID),
             ..LinkInfo::default()
         };
         self.emit(LinkEvent::Info(self.info.clone()));
@@ -1374,14 +1406,68 @@ impl Supervisor {
             for e in errors {
                 self.emit(LinkEvent::Done("Fast mode".into(), Err(e)));
             }
+            self.fast_hid();
             // (a protected screen stays black in the helper's picture too -
             // FLAG_SECURE is never worked around: said as for the companion)
             self.check_secure();
         };
         on.store(false, Ordering::Release);
+        self.stop_pad();
         self.fast = None;
         self.touch_down = false;
+        if self.hid_open != (false, false) {
+            // (the helper removed them with its session)
+            self.hid_open = (false, false);
+            self.emit(LinkEvent::Hid {
+                keyboard: false,
+                gamepad: false,
+            });
+        }
         outcome
+    }
+
+    /// The fast mode's HID devices as the helper says they are; the
+    /// gamepad's pump started once its device is open.
+    fn fast_hid(&mut self) {
+        let Some(fs) = self.fast.as_ref() else { return };
+        let events: Vec<(u16, bool)> = fs.hid.try_iter().collect();
+        if events.is_empty() {
+            return;
+        }
+        for (id, open) in events {
+            match id {
+                crate::hid::KEYBOARD_ID => self.hid_open.0 = open,
+                crate::hid::GAMEPAD_ID => {
+                    if open && self.want_pad && self.pad_stop.is_none() {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let sender = self.fast.as_ref().unwrap().sender();
+                        match crate::gamepad::pump(sender, crate::hid::GAMEPAD_ID, stop.clone()) {
+                            Ok(()) => self.pad_stop = Some(stop),
+                            Err(e) => {
+                                self.emit(LinkEvent::Done("Gamepad".into(), Err(e)));
+                                if let Some(fs) = self.fast.as_ref() {
+                                    fs.send(&crate::fastmode::wire::Control::HidClose(id));
+                                }
+                            }
+                        }
+                    } else if !open {
+                        self.stop_pad();
+                    }
+                    self.hid_open.1 = open && self.pad_stop.is_some();
+                }
+                _ => {}
+            }
+        }
+        self.emit(LinkEvent::Hid {
+            keyboard: self.hid_open.0,
+            gamepad: self.hid_open.1,
+        });
+    }
+
+    fn stop_pad(&mut self) {
+        if let Some(s) = self.pad_stop.take() {
+            s.store(true, Ordering::Release);
+        }
     }
 
     fn take_cmds(&mut self, wait: Duration) {
@@ -1666,6 +1752,10 @@ impl Supervisor {
         }
         let (what, r): (String, Result<String, String>) = match c {
             c if self.fast.is_some() && fast_handles(&c) => self.fast_cmd(c),
+            Cmd2::Hid(_) => (
+                "Keyboard".into(),
+                Err("a keyboard or gamepad as a real one needs the fast mode".into()),
+            ),
             Cmd2::Touch(phase, x, y) => ("Touch".into(), self.touch(phase, x, y)),
             Cmd2::Tap(x, y) => {
                 let (x, y) = self.to_display(x, y);
@@ -1880,6 +1970,42 @@ impl Supervisor {
             Cmd2::Text(t) | Cmd2::Paste(t) => msgs.push(Control::Text(t)),
             // (Shift+Enter: META_SHIFT_ON)
             Cmd2::Enter { shift } => msgs.extend(key(66, if shift { 1 } else { 0 })),
+            Cmd2::Hid(h) => {
+                use crate::hid::{GAMEPAD, GAMEPAD_ID, KEYBOARD, KEYBOARD_ID};
+                match h {
+                    HidCmd::Keyboard(true) => msgs.push(Control::HidOpen {
+                        id: KEYBOARD_ID,
+                        kind: KEYBOARD,
+                    }),
+                    HidCmd::Keyboard(false) => msgs.push(Control::HidClose(KEYBOARD_ID)),
+                    HidCmd::Report(r) => msgs.push(Control::HidInput {
+                        id: KEYBOARD_ID,
+                        report: r.to_vec(),
+                    }),
+                    HidCmd::Gamepad(on) => {
+                        self.want_pad = on;
+                        if on {
+                            msgs.push(Control::HidOpen {
+                                id: GAMEPAD_ID,
+                                kind: GAMEPAD,
+                            });
+                        } else {
+                            self.stop_pad();
+                            msgs.push(Control::HidClose(GAMEPAD_ID));
+                        }
+                    }
+                }
+                // (quiet: a key needs no message)
+                let fs = self.fast.as_ref().unwrap();
+                return if msgs.iter().all(|m| fs.send(m)) {
+                    (what, Ok(String::new()))
+                } else {
+                    (
+                        what,
+                        Err("the fast mode's helper is behind: not done".into()),
+                    )
+                };
+            }
             _ => {}
         }
         let fs = self.fast.as_ref().unwrap();
@@ -3116,6 +3242,7 @@ fn fast_handles(c: &Cmd2) -> bool {
             | Cmd2::Text(_)
             | Cmd2::Paste(_)
             | Cmd2::Enter { .. }
+            | Cmd2::Hid(_)
     )
 }
 

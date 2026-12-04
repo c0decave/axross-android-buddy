@@ -20,6 +20,7 @@ pub mod messages;
 pub mod network;
 pub mod screen;
 pub mod shell;
+pub mod unlock;
 pub mod update;
 
 use std::collections::{BTreeMap, HashMap};
@@ -110,6 +111,8 @@ pub struct Session {
     pub network: network::NetworkPane,
     pub certs: certs::CertsPane,
     pub companion: companion_tab::CompanionPane,
+    /// Wake, unlock and lock (the Screen and Device info tabs).
+    pub unlock: unlock::UnlockPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -136,6 +139,7 @@ impl Session {
             network: network::NetworkPane::default(),
             certs: certs::CertsPane::default(),
             companion: companion_tab::CompanionPane::default(),
+            unlock: unlock::UnlockPane::default(),
             notice: None,
         }
     }
@@ -164,6 +168,8 @@ impl Session {
         self.shell.stop();
         self.screen.stop();
         self.messages.stop();
+        // (an unlock dialog's secret goes with the phone: overwritten)
+        self.unlock.dialog = None;
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -228,6 +234,10 @@ pub struct App {
     /// hides another's).
     pub companion_busy: std::collections::BTreeSet<DeviceKey>,
     pub companion_results: BTreeMap<DeviceKey, Result<String, String>>,
+    /// Wrong unlock attempts per phone (its serial) this run: after
+    /// `unlock::MAX_TRIES` the program offers no more (a replug does not
+    /// reset them; the phone unlocked does).
+    pub unlock_failed: BTreeMap<String, u8>,
     /// A thread that could not be started (said until dismissed).
     pub spawn_error: Option<String>,
     /// The number of the last question asked.
@@ -315,6 +325,7 @@ impl App {
             companion_bundle: None,
             companion_busy: Default::default(),
             companion_results: Default::default(),
+            unlock_failed: Default::default(),
             spawn_error: None,
             ask_seq: 0,
             appearance: appearance::Appearance::default(),
@@ -689,6 +700,12 @@ impl App {
             Event::Screenshot { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.info.shot(result);
+                }
+            }
+            Event::Unlock { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    let failed = self.unlock_failed.entry(key.serial.clone()).or_default();
+                    s.unlock.event(ev, failed);
                 }
             }
             Event::Companion { key, ev } => {
@@ -1431,6 +1448,7 @@ impl App {
         }
         match s.tab {
             Tab::Screen => {
+                s.unlock.buttons(ui, &jobs, &key, &dev);
                 s.screen.privacy = s.messages.privacy;
                 s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path);
                 // (its strip can turn privacy mode off: MR-M4)
@@ -1496,6 +1514,7 @@ impl App {
                     }
                     go = ui.link("Companion tab →").clicked();
                 });
+                s.unlock.buttons(ui, &jobs, &key, &dev);
                 ui.separator();
                 s.info
                     .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask);
@@ -1505,6 +1524,9 @@ impl App {
             }
         }
         let _ = identity;
+        // (the unlock dialog, whichever tab opened it)
+        let failed = self.unlock_failed.get(&key.serial).copied().unwrap_or(0);
+        s.unlock.dialog(ui.ctx(), &jobs, &key, &dev, failed);
         if let Some(parts) = ask {
             self.open_ask(&key, parts);
         }

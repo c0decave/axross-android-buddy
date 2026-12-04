@@ -183,6 +183,11 @@ pub enum Event {
         key: DeviceKey,
         result: Result<(Vec<u8>, egui::ColorImage), String>,
     },
+    /// Wake, lock and unlock (crate::unlock).
+    Unlock {
+        key: DeviceKey,
+        ev: crate::unlock::UnlockEvent,
+    },
     /// The Companion tab's workers (crate::companion_status).
     Companion {
         key: DeviceKey,

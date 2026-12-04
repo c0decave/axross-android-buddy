@@ -18,9 +18,11 @@ pub mod logfilter;
 pub mod messages;
 pub mod messenger;
 pub mod ops;
+pub mod secret;
 pub mod settings;
 pub mod texture;
 pub mod theme;
+pub mod unlock;
 pub mod update;
 
 // The release gate (review 2, N-M4): a release build (`--features release`)

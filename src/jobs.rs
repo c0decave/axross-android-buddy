@@ -183,6 +183,12 @@ pub enum Event {
         key: DeviceKey,
         result: Result<(Vec<u8>, egui::ColorImage), String>,
     },
+    /// The Backup tab's jobs (crate::ui::backup: media backup, export,
+    /// call log).
+    Backup {
+        key: DeviceKey,
+        ev: crate::ui::backup::BackupEvent,
+    },
     /// The custom themes read again (crate::theme::load_custom).
     Themes(Vec<crate::theme::Palette>, Vec<String>),
     /// The identity read for the question `seq`.

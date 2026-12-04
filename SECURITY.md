@@ -80,6 +80,32 @@ it on. What was refused is not done later - the user does it again.
 - Privacy mode (the Messages tab's switch, kept) masks numbers, names
   and texts in the Messages tab and the live view's notification mirror,
   and makes the live view's text fields password fields.
+- **Backups and exports hold personal data.** The media backup's folder
+  (`<folder>/<phone>`, 0700) holds the phone's photos and videos and a
+  manifest of their phone paths and SHA-256 (0600). An export's folder
+  (0700, every file 0600) holds messages, numbers, contact names and MMS
+  attachments, with a README saying so; the call log's CSV (0600) holds
+  numbers and names. On Linux and macOS no other user of the computer
+  can read them; on Windows they inherit the folder's access rules.
+  Anything that copies the folder elsewhere (a cloud sync of the home
+  folder, a backup tool) copies personal data: keep them out of synced
+  folders, and delete an export when it is no longer needed. Privacy
+  mode masks the call log's numbers and names on screen; an export is
+  always whole.
+- The phone's own data stay where they are: the media backup only reads
+  (it never deletes, moves or changes a file on the phone); the export
+  and the call log only read through the companion or the shell. The
+  backup's log lines are counts only, never a file's name or path; the
+  export's and the call log's are counts only.
+- The phone account ids of the call log (on many phones the SIM's ICCID)
+  are never shown, kept or exported: SIMs are numbered.
+- A restore writes SMS into the phone's message store only after a yes
+  here and the phone's user's yes on the phone; the companion holds the
+  default SMS role only because the user gave it, and the tab says to
+  give it back. A vCard handed to the phone's Contacts app waits in its
+  `Download/axross-share` folder (readable by apps with storage access)
+  until removed - on a click, or after an hour.
+
 - **Copy path** and Ctrl+C in the file manager put full paths on this
   computer's clipboard, as the user asked; clipboard managers and cloud
   clipboard sync may keep them.

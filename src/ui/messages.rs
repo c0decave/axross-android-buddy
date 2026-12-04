@@ -1883,8 +1883,11 @@ mod tests {
         };
         let mut out = ctx.run_ui(raw(), |ui| m.threads_view(ui));
         for _ in 0..2 {
+            // (no renderer here: the textures are let go)
+            out.textures_delta.clear();
             out = ctx.run_ui(raw(), |ui| m.threads_view(ui));
         }
+        out.textures_delta.clear();
         let p = painted(&out).join("\n");
         assert!(p.contains("Ada Example"), "{p}");
         assert!(p.contains("[SMS] by SMS"), "{p}");

@@ -162,6 +162,39 @@ view runs and released when the connection ends - an unplug or a crash of
 the program included - or after 10 minutes without renewal. No system
 setting is changed.
 
+## The modem's hard limits
+
+The Modem tab (docs/README-full.md, "The Modem tab") talks AT to a
+Pixel's modem as root. Some commands are **never sent, in any mode** -
+Research Mode included, a user's catalog file cannot lift it, and no
+setting turns it off:
+
+- no IMEI, MEID, serial number or MAC address is ever written (`AT+SNWRITE`,
+  `AT+EGMR=1,...`, `AT^PHYNUM`, `AT^CIMEI`, the IMEI-SHA/CPSHA writers, any
+  identity-named set form);
+- no raw NV write: `AT+GOOGSETNV` is refused in every form (set, exec,
+  read and test), wherever it stands in a line; the other vendors' raw NV
+  writers (`AT^NVWR`, `AT$QCNV`, ...) as well;
+- no factory or boot mode switch: `AT+GOOGSETFTM`'s set and exec forms
+  (its read form may run); the devinfo partition is only read (its report
+  and a TXT/JSON export are offered), never written, and boot modes are
+  never switched.
+
+A line is checked command by command after the modem's own reading of it
+(blanks outside quotes dropped, `;`-separated commands, and runs like
+`ATE0+GOOGSETNV=...` split), on the window's side, again on the worker,
+and once more right before a byte is written to the channel. Reading
+identities (`AT+CGSN`, `AT+GOOGGETIMEISHA`) is fine; their answers are
+masked until revealed.
+
+Research Mode is per session and never saved: off at every start and for
+a phone that comes back. Destructive commands and USSD codes always ask
+(the phone's serial typed, its identity checked again right before the
+command goes). A command that changes state is journaled with
+identifiers, phone numbers and cell ids masked - never its answer. The
+log never holds an IMEI, IMSI, ICCID, a phone number or a cell id; with
+privacy mode on, the tab masks them on screen too.
+
 ## The log
 
 `buddy.log` in the log folder - Linux `$XDG_STATE_HOME/axross-android-buddy/`

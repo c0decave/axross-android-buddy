@@ -493,6 +493,60 @@ Two sources, chosen for safety (decision D5 in section 14):
 
 ---
 
+### 4.7 Modem and AT commands (`buddy-modem`, the Modem tab)
+
+From the user's own research project (pixel-at-tool and its firmware analysis of the Pixel 6-8
+Shannon modems):
+
+- **Without root:** operator, technology (2G-5G NR, NSA), roaming, SIM state, signal (RSRP, RSRQ,
+  SINR, RSSI, the NR SS values), serving and neighbour cells (cell id, TAC/LAC, PCI, EARFCN/
+  NR-ARFCN, band) from `dumpsys telephony.registry` and `gsm.*` properties, and the companion's
+  `telephony.info` (protocol 2 revision 5, TelephonyManager; no location permission, so no cell
+  identities from there). Read every 2 s while the tab is shown; a signal history graph in the
+  theme's tokens.
+- **The AT channel on the phone:** `/dev/umts_router` only (IPC_RAW, EXYNOS_CH_ID_BT_DUN), as
+  root. **Decision:** no prebuilt `atctl` is pushed (no reproducible build the supply-chain gate
+  could check, and root code left on the phone); the phone runs a fixed relay of its own shell
+  (mksh, toybox `cat`) over one `exec:` stream - it checks the node, refuses when another process
+  has it open (one receive queue per channel), opens it once and copies both ways. Framing,
+  final result codes, total and idle deadlines, one command at a time and unsolicited codes are
+  `buddy_modem::frame` on the PC, by the research tool's rules. Never `/dev/umts_ipc*`,
+  `/dev/umts_dm0`, `/dev/oem_ipc*`. The transport per model (`buddy_modem::pixel`, the table in
+  README-full "The Modem tab"): the codename (`ro.product.device`) picks the row, `ro.soc.model` /
+  `ro.board.platform` give the Tensor generation, and the baseband version
+  (`gsm.version.baseband`: `g5123b-`, `g5300q-`, `g5400`, `g7250-`, ...) names the modem chip and
+  wins over the row. Tensor G1-G3 with Exynos 5123/5300: supported (confirmed). Tensor G4
+  (Exynos 5400; the 9a 5300): expected, "unverified", tried only when asked. Tensor G5
+  (MediaTek), the Qualcomm Pixels (QMI) and the Pixel Tablet (no modem): not supported, each with
+  its reason. Another phone with the node is "unverified". Android 10-17. Root is looked for
+  without asking (`id -u`, `which su`; `su` itself runs only at Connect): without it the tab says
+  the AT terminal needs root (Magisk; on the 0.4.0 roadmap) and the Radio view is what works.
+- **Serial modems on this computer:** `/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/cu.*`, `COMn`, raw
+  termios / Win32 (libc and windows-sys, already in the lock), exclusive; vendor presets
+  (3GPP 27.007/27.005, Quectel, Sierra, Huawei, MediaTek, Google) - reads only.
+- **The catalog:** the research tool's 1,269 commands embedded as a deterministic raw-deflate
+  resource (`crates/buddy-modem/data/`), searched on a worker; risk classes, evidence levels
+  A/B/C/D/T, arguments, firmware syntax, long descriptions, code references; the profiles
+  overview, radio, hardware, privacy; a user's catalog file in the research tool's TSV format.
+- **The gate:** read-only runs; sensitive runs with its answer hidden until revealed; active,
+  dangerous and unknown need gate A (typed serial, identity re-checked on the worker) and are
+  journaled; destructive always needs gate A. **Research Mode** is a switch of one session, never
+  saved, with a banner: it unmasks and skips gate A for active, dangerous and unknown - never for
+  destructive. **Not offered, in any mode:** commands that write a device identity (IMEI,
+  IMEI-SHA/CPSHA, MEID, serial number, MAC), raw NV writes that can do the same, and switching the
+  modem's factory mode; also no devinfo writes and no boot-mode switching (a read-only devinfo
+  report and its TXT/JSON export are offered). Reading identities is fine.
+- **Not offered, checked three times** (the GUI, the worker, `buddy_modem::frame` right before
+  the write), on the line as the modem reads it: blanks outside quotes dropped, `;` commands and
+  runs of basic commands with an extended one after them (`ATE0+GOOGSETNV=1`) split.
+  `AT+GOOGSETNV` is refused in every form, `AT+GOOGSETFTM` in its set and exec forms.
+- **Privacy:** IMEI, IMSI, ICCID, EID and the IMEI-SHA are masked on screen and in a copy unless
+  revealed or in Research Mode; never in a log; the journal holds the command masked (phone
+  numbers and cell ids too) and how it ended, never the answer; only an explicit export may hold
+  them unmasked. Privacy mode masks identifiers, phone numbers and cell ids / area codes on
+  screen, in a copy and in a masked export; Research Mode and Reveal do not lift it.
+- SMS PDUs (encode, decode, AT+CMGS after the prompt) and USSD (always asks).
+
 ## 5. Companion protocol extension: protocol 2, revision 3
 
 Everything below is an **addition old clients ignore**. The new frame kind is sent only on a
@@ -822,7 +876,7 @@ The same gate as amp: `security/supply-chain-cargo.toml`, a reviewed `cargo_base
 crate, crates at least 14 days old, RustSec and OSV, YARA. Actions are pinned by commit.
 `Cargo.lock` is committed. The gate **blocks** CI (review 1): the baseline is axross-amp's
 reviewed one for exactly the versions in this lock (every one of them was reviewed there); a
-new crate or version fails until it is reviewed. `own` lists all nine workspace crates.
+new crate or version fails until it is reviewed. `own` lists all eleven workspace crates.
 Licence lists are made and checked for each platform: `THIRD_PARTY_LICENSES.md` (Linux),
 `-windows.md`, `-macos.md` (the same crates for Apple silicon and Intel).
 

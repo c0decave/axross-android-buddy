@@ -16,6 +16,7 @@ pub mod info;
 pub mod keys_lock;
 pub mod logcat;
 pub mod messages;
+pub mod modem;
 pub mod network;
 pub mod screen;
 pub mod shell;
@@ -50,6 +51,7 @@ pub enum Tab {
     Messages,
     Files,
     Network,
+    Modem,
     Certs,
     Apps,
     Logcat,
@@ -58,11 +60,12 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Files,
         Tab::Network,
+        Tab::Modem,
         Tab::Certs,
         Tab::Apps,
         Tab::Logcat,
@@ -74,6 +77,7 @@ impl Tab {
             Tab::Screen => "Screen",
             Tab::Messages => "Messages",
             Tab::Network => "Network",
+            Tab::Modem => "Modem",
             Tab::Certs => "Certificates",
             Tab::Files => "Files",
             Tab::Apps => "Apps",
@@ -104,6 +108,7 @@ pub struct Session {
     pub screen: screen::ScreenPane,
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
+    pub modem: modem::ModemPane,
     pub certs: certs::CertsPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
@@ -129,6 +134,7 @@ impl Session {
             screen: screen::ScreenPane::default(),
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
+            modem: modem::ModemPane::new(modem::Side::Phone),
             certs: certs::CertsPane::default(),
             notice: None,
         }
@@ -148,6 +154,7 @@ impl Session {
         self.shell.stop();
         self.screen.stop();
         self.messages.stop();
+        self.modem.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -255,6 +262,10 @@ pub struct App {
     following: Option<DeviceKey>,
     /// The update (src/update.rs): set up by main only (`update::at_start`).
     pub update: update::UpdateUi,
+    /// The serial modems of this computer (crate::ui::modem), and whether
+    /// they are shown instead of a phone.
+    pub pc_modem: modem::ModemPane,
+    pub pc_modem_shown: bool,
 }
 
 impl App {
@@ -324,6 +335,8 @@ impl App {
             overlay_pending: Vec::new(),
             following: None,
             update: Default::default(),
+            pc_modem: modem::ModemPane::new(modem::Side::Pc),
+            pc_modem_shown: false,
         }
     }
 
@@ -640,6 +653,14 @@ impl App {
                     s.screen.event(ev);
                 }
             }
+            Event::Modem { key, ev } => match key {
+                Some(k) => {
+                    if let Some(s) = self.sessions.get_mut(&k) {
+                        s.modem.event(ev);
+                    }
+                }
+                None => self.pc_modem.event(ev),
+            },
             Event::Screenshot { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.info.shot(result);
@@ -703,6 +724,7 @@ impl App {
             s.files.carry_view(&old.files);
             s.shell.carry_view(&old.shell);
             s.logcat.carry_view(&old.logcat);
+            s.modem.carry_view(&old.modem);
             s.notice = Some(("The phone is back (connected again).".into(), false));
         }
         // (the job rows go along - their results come to them still, and
@@ -1222,6 +1244,13 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut Ui) {
+        if self.pc_modem_shown {
+            let jobs = self.jobs.clone();
+            let home = self.home.clone();
+            self.pc_modem.set_privacy(self.settings.privacy);
+            self.pc_modem.ui_pc(ui, &jobs, &home);
+            return;
+        }
         if let Some(k) = self.selected_fb.clone() {
             if let (Some(p), Some(fbt)) = (self.fb_panes.get_mut(&k), self.fastboot.clone()) {
                 p.ui(ui, &self.jobs, &fbt);
@@ -1346,6 +1375,11 @@ impl App {
                 _ => {}
             }
         }
+        // (the radio is read only while the tab is shown)
+        if s.tab != Tab::Modem {
+            s.modem.pause();
+        }
+        let twin_now = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
         match s.tab {
             Tab::Screen => {
                 s.screen.privacy = s.messages.privacy;
@@ -1355,6 +1389,27 @@ impl App {
             }
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
+            Tab::Modem => {
+                let trust = s
+                    .screen
+                    .use_companion
+                    .then_some(buddy_companion::setup::Trust {
+                        allow_unpinned: s.screen.allow_unpinned,
+                        allow_debug: false,
+                        accept: s.screen.accept,
+                    });
+                s.modem.set_privacy(s.messages.privacy);
+                s.modem.ui(
+                    ui,
+                    &jobs,
+                    &key,
+                    &dev,
+                    s.generation,
+                    &s.files.local_path,
+                    twin_now,
+                    trust,
+                )
+            }
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Files => s
                 .files
@@ -1640,6 +1695,7 @@ impl App {
         for s in self.sessions.values_mut() {
             s.stop_streams();
         }
+        self.pc_modem.stop();
         // (never waits: queued jobs end, running ones are cancelled - their
         // sockets shut at once; main joins the runtime after the window)
         self.jobs.begin_shutdown();

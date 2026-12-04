@@ -43,6 +43,20 @@ written fresh, and goes further.
     through `adb shell input` with the switch off.
   - Without the companion, the screen is mirrored slowly with `screencap`,
     and taps and typing go through `adb shell input`.
+- **Modem** ([the Modem tab](#the-modem-tab)). The phone's radio without
+  root - operator, 2G to 5G, roaming, SIM state, registration, signal
+  (RSRP, RSRQ, SINR, RSSI) with a history graph, the serving and neighbour
+  cells - and, as root on a Pixel 6-8 (Tensor G1-G3), an AT terminal to its
+  modem (`/dev/umts_router`; nothing is installed on the phone), or to a
+  serial modem on this computer. The model and its modem are detected and
+  the tab says what works on it and why. The research catalog of 1,269 modem
+  commands with risk classes and evidence levels, profiles, SMS PDUs and
+  USSD. Read-only commands run; sensitive answers stay hidden until you
+  reveal them; anything that changes state asks for the phone's serial
+  first and is journaled, destructive commands always. Research Mode (one
+  session, never saved) unmasks and skips those questions except for
+  destructive ones. Commands that write a device identity (IMEI, serial,
+  MAC) are never sent, in any mode.
 - **Messenger apps on the phone** (WhatsApp, Signal, Telegram, Threema,
   Element, the SMS app), used from the live view (companion revision 4;
   an older companion falls back where it can and says what needs it):
@@ -345,6 +359,132 @@ asks before the screen is shared). What was refused is never done later
 (no delayed taps): do it again. An older companion can't open its
 switches: the card then says which one to turn on in the app.
 
+## The Modem tab
+
+The Modem tab shows what the phone's radio does, and - with root, on the
+Pixels whose modem takes it - talks AT to the modem itself.
+
+**Without root** (any phone): the SIMs, the operator (name and MCC-MNC),
+the network type (2G to 5G, NSA said), roaming, the SIM's state, the
+registration (in service, emergency only, ...), the signal (RSRP, RSRQ,
+SINR, RSSI, the NR SS values) with a history graph, and the serving and
+neighbour cells where Android lists them. They come from `dumpsys
+telephony.registry`, the `gsm.*` properties and - when the companion is
+used and offers it (companion protocol 2 revision 5) - its
+`telephony.info`, which Android gives an app with READ_PHONE_STATE alone:
+no identifier, and no cell identities (those need the location
+permission, which the companion does not ask for). They are read every
+2 seconds while the tab is shown, never otherwise.
+
+**The AT terminal needs root** - Magisk, for example, or a userdebug build
+whose adbd runs as root. Without it the tab says so and Connect stays off;
+root support (Magisk) is on buddy's 0.4.0 roadmap. With root, buddy runs a
+small relay of the phone's own shell (`su -c`, mksh and toybox `cat`) to
+`/dev/umts_router` for one session: nothing is installed, and the relay
+refuses when another program has the node open. Never `/dev/umts_ipc*`
+(the RIL), `/dev/umts_dm0` (diagnostics) or `/dev/oem_ipc*`.
+
+**The model decides.** buddy reads `ro.product.device` (the codename),
+`ro.product.model`, `ro.soc.model` and `ro.board.platform` (the Tensor
+generation) and `gsm.version.baseband` (the modem firmware: `g5123b-...`
+is an Exynos 5123, `g5300q-...` an Exynos 5300, `g7250-...` a Qualcomm
+Snapdragon 765G's modem). The baseband names the modem chip and wins where
+it and the table differ (the tab says so). **Model and modem** in the tab
+shows the model, SoC, modem, baseband, the AT transport and why:
+
+- **Pixel 6 - 8 (Tensor G1 - G3)**: a Samsung Exynos (Shannon) modem; its
+  text AT channel is `/dev/umts_router` (IPC_RAW on the BT_DUN channel),
+  confirmed by the GS101 and Zuma device trees and the GS201 configuration;
+  the catalog's commands come from these phones' firmware. Supported, as
+  root.
+- **Pixel 9 / 9a (Tensor G4)**: Exynos 5400 (the 9a an Exynos 5300) with
+  the same driver family, so the channel is expected - but no G4 firmware
+  was analysed: "unverified", tried only when you tick "try anyway".
+- **Pixel 10 (Tensor G5)**: a MediaTek modem - no Shannon channel, and
+  MediaTek's AT path was not researched: not supported.
+- **Pixel 1 - 5a (Qualcomm)**: the modem speaks QMI to Android; there is
+  no text AT node buddy uses on the phone: not supported there. A rooted
+  phone in a USB modem configuration may show a serial modem on this
+  computer, which **Serial modems (this computer)** talks to.
+- **Pixel Tablet**: no cellular modem.
+
+Android 10 to 17 (API 29 - 37). The table (`crates/buddy-modem/src/pixel.rs`
+has the same; a test keeps them equal):
+
+| Model | Codename | SoC | Modem | AT channel | Status |
+|---|---|---|---|---|---|
+| Pixel | `sailfish` | Qualcomm Snapdragon 821 (MSM8996) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel XL | `marlin` | Qualcomm Snapdragon 821 (MSM8996) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 2 | `walleye` | Qualcomm Snapdragon 835 (MSM8998) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 2 XL | `taimen` | Qualcomm Snapdragon 835 (MSM8998) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 3 | `blueline` | Qualcomm Snapdragon 845 (SDM845) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 3 XL | `crosshatch` | Qualcomm Snapdragon 845 (SDM845) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 3a | `sargo` | Qualcomm Snapdragon 670 (SDM670) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 3a XL | `bonito` | Qualcomm Snapdragon 670 (SDM670) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 4 | `flame` | Qualcomm Snapdragon 855 (SM8150) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 4 XL | `coral` | Qualcomm Snapdragon 855 (SM8150) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 4a | `sunfish` | Qualcomm Snapdragon 730G (SM7150) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 4a (5G) | `bramble` | Qualcomm Snapdragon 765G (SM7250) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 5 | `redfin` | Qualcomm Snapdragon 765G (SM7250) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 5a | `barbet` | Qualcomm Snapdragon 765G (SM7250) | Qualcomm (in the Snapdragon) | none | not supported |
+| Pixel 6 | `oriole` | Google Tensor G1 (GS101) | Samsung Exynos 5123 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 6 Pro | `raven` | Google Tensor G1 (GS101) | Samsung Exynos 5123 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 6a | `bluejay` | Google Tensor G1 (GS101) | Samsung Exynos 5123 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 7 | `panther` | Google Tensor G2 (GS201) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 7 Pro | `cheetah` | Google Tensor G2 (GS201) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 7a | `lynx` | Google Tensor G2 (GS201) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel Fold | `felix` | Google Tensor G2 (GS201) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel Tablet | `tangorpro` | Google Tensor G2 (GS201) | none (no cellular modem) | none | not supported |
+| Pixel 8 | `shiba` | Google Tensor G3 (Zuma) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 8 Pro | `husky` | Google Tensor G3 (Zuma) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 8a | `akita` | Google Tensor G3 (Zuma) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` | supported (root) |
+| Pixel 9 | `tokay` | Google Tensor G4 (Zuma Pro) | Samsung Exynos 5400 (Shannon) | `/dev/umts_router` expected | unverified: only when asked (root) |
+| Pixel 9 Pro | `caiman` | Google Tensor G4 (Zuma Pro) | Samsung Exynos 5400 (Shannon) | `/dev/umts_router` expected | unverified: only when asked (root) |
+| Pixel 9 Pro XL | `komodo` | Google Tensor G4 (Zuma Pro) | Samsung Exynos 5400 (Shannon) | `/dev/umts_router` expected | unverified: only when asked (root) |
+| Pixel 9 Pro Fold | `comet` | Google Tensor G4 (Zuma Pro) | Samsung Exynos 5400 (Shannon) | `/dev/umts_router` expected | unverified: only when asked (root) |
+| Pixel 9a | `tegu` | Google Tensor G4 (Zuma Pro) | Samsung Exynos 5300 (Shannon) | `/dev/umts_router` expected | unverified: only when asked (root) |
+| Pixel 10 | `frankel` | Google Tensor G5 | MediaTek T900 | none | not supported |
+| Pixel 10 Pro | `blazer` | Google Tensor G5 | MediaTek T900 | none | not supported |
+| Pixel 10 Pro XL | `mustang` | Google Tensor G5 | MediaTek T900 | none | not supported |
+| Pixel 10 Pro Fold | `rango` | Google Tensor G5 | MediaTek T900 | none | not supported |
+
+The model knowledge comes from the author's Pixel modem research
+(pixel-at-tool's support matrix and transport analysis, its firmware audit
+of the g5123b and g5300q builds, and lexipwn NG's device check - a fork of
+Luxferre's Lexipwn).
+
+**The gate.** Every command passes it, on the window's side and again on
+the worker right before it is written:
+
+- read-only commands run; sensitive ones (IMEI, IMSI, ICCID reads) run
+  with the answer hidden until you press Reveal;
+- active, dangerous and unknown commands ask first: the phone's serial is
+  typed, the phone's identity is read when the question opens and checked
+  again right before the command goes; each is written to the journal of
+  modem changes (the command masked and how it ended, never the answer);
+- destructive commands and every USSD code always ask, in Research Mode
+  too; a destructive command is never part of a batch;
+- **never sent, in any mode** (SECURITY.md, "The modem's hard limits"):
+  commands that write an IMEI, MEID, serial number or MAC address; raw NV
+  writes - `AT+GOOGSETNV` in every form; switching the modem's factory mode
+  (`AT+GOOGSETFTM`'s set form). Writing the devinfo partition and switching
+  boot modes are not offered at all; reading devinfo and exporting the
+  report (TXT, JSON) is.
+
+**Research Mode** is a switch of this session - never saved, off at every
+start and for a phone that comes back - with a red banner: it unmasks and
+skips the question for active, dangerous and unknown commands. Destructive
+commands and USSD still ask; the never-sent list stays never sent.
+
+**Privacy mode** (the Messages tab's switch) masks here too: IMEI, IMSI,
+ICCID, phone numbers and cell ids (and area codes) on screen, in a copy
+and in a masked export - Research Mode and Reveal do not lift it. Logs
+never hold them, in any mode.
+
+Also in the tab: the research catalog of 1,269 commands (search,
+categories, risk and evidence levels, details, profiles), SMS PDUs
+(encode, decode, send in PDU mode - asked first) and USSD.
+
 ## Themes and designs
 
 **View → Theme** (or **View → Settings…**, with a preview of every theme)
@@ -634,7 +774,7 @@ committing one.
 | `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
 | `crates/buddy-companion` | The companion's protocol 2 client (revisions 3 and 4): the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen, input, the field token, the clipboard, the notification mirror. |
 | `crates/buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. |
-| `crates/buddy-modem` | The modem: the AT channel (a Pixel's `/dev/umts_router` through a shell relay as root; serial ports), one command at a time with its final codes, the embedded research catalog with the risk gate (identity writers never sent), masking, response parsers, `dumpsys telephony.registry`, SMS PDUs, USSD, a read-only devinfo report. |
+| `crates/buddy-modem` | The modem: Pixel model detection (SoC, modem, baseband, the AT transport per model), the AT channel (a Pixel's `/dev/umts_router` through a shell relay as root; serial ports), one command at a time with its final codes, the embedded research catalog with the risk gate (identity writers never sent), masking, response parsers, `dumpsys telephony.registry`, SMS PDUs, USSD, a read-only devinfo report. |
 | `crates/buddy-cert` | A minimal, fuzzed DER/X.509 reader for display, PEM, Android's CA file names; the phone's CA stores. |
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
 | `crates/buddy-media` | Picture decoders behind one trait (JPEG; H.264 later), the MJPEG AVI writer. |

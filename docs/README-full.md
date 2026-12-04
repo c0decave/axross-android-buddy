@@ -118,6 +118,8 @@ written fresh, and goes further.
     checkbox here; it ends with the connection, also after an unplug or a
     crash. Calls are answered or hung up with a
     tap; their audio stays on the phone.
+  - **Phone audio here** (off by default): the phone's sound on this
+    computer while the view runs - [Phone audio](#phone-audio).
   - Every part has its switch in the companion app on the phone. See
     [SECURITY](../SECURITY.md).
 - **Messages and contacts**, through the companion:
@@ -300,6 +302,58 @@ the PC folder, the window's size) are kept between runs, in the user's
 config folder. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
 
+## Phone audio
+
+The phone's sound plays on this computer while the live view runs, as
+with scrcpy (Android 11 or newer). Tick **Phone audio here** in the live
+view; it is off by default, off again at every start of the program, and
+ends with the view, an unplug or the program.
+
+- **How.** A small helper from the companion's release
+  (`axross-adb-audio-<version>.jar`, beside the program in the release
+  archive, or downloaded from the companion's GitHub release on a click)
+  is pushed to the phone and started over ADB with the shell's rights -
+  no app, no install, no consent dialog on the phone (ADB is the
+  boundary: only a computer the phone allowed for USB debugging can do
+  this). Its SHA-256 is pinned in this program and checked before every
+  push and again on the phone; it deletes its jar as it starts and exits
+  when the connection ends. Details: the companion's
+  [docs/ADB-AUDIO.md](https://github.com/c0decave/axross-android-companion/blob/main/docs/ADB-AUDIO.md).
+- **On the phone: keep playing or mute.**
+  - *keep playing* (Android 13+, the default): the phone plays on and the
+    sound is here too. Apps that refuse to be captured
+    (`allowAudioPlaybackCapture="false"`, e.g. some streaming apps) stay
+    on the phone only - Android enforces it.
+  - *mute*: the phone is quiet while its sound plays here. Android then
+    routes **all** of its sound here, also that of apps that ask not to be
+    captured. Android 11 and 12 can only do this (the remote submix, the
+    whole output); on Android 11 the phone must be unlocked when it
+    starts (the shell's own screen comes to the front for a moment - only
+    the app in front may record there).
+  - Never calls (voice communication) and never the microphone.
+- **The sound.** Raw PCM, 48 kHz stereo 16-bit (about 1.5 Mbit/s: fine
+  over USB and Wi-Fi; nothing to decode, no codec library). A jitter
+  buffer keeps 50 ms in hand, so the sound is about 60-80 ms behind the
+  phone (the buffer, the output device's 10 ms and the phone's 21 ms
+  capture blocks) - and behind the picture by about as much, steadily:
+  the two clocks' drift (phone and sound card, a few hundred ppm) is
+  absorbed by resampling up to 0.5 % faster or slower, inaudibly, so the
+  delay never grows. Late sound is dropped rather than played late; a
+  gap is silence, then the buffer fills again.
+- **Output and volume.** Any of this computer's outputs (ALSA on Linux -
+  PipeWire and PulseAudio through their ALSA plugins; CoreAudio on macOS;
+  WASAPI on Windows), System default unless chosen; the choice and the
+  volume (0-200 %) are kept. A chosen device that is unplugged stops the
+  phone audio and says so - the sound never jumps to another device by
+  itself.
+- **Connection.** A dropped connection is tried again (5 times, pauses of
+  0.5-8 s); the phone sending nothing for 3 s counts as dropped.
+- **Privacy.** Nothing is recorded: there is no way to save the sound,
+  and the view's recordings stay pictures only. The sound is never
+  logged; the log says only that phone audio started or stopped and why.
+- **Requirements.** Android 11 (keep playing: 13). Linux needs ALSA's
+  `libasound.so.2` (on every desktop).
+
 ## The companion app
 
 The live view with input, messages, the clipboard and notifications need
@@ -473,6 +527,8 @@ level.
   `ADB_SERVER_SOCKET` / `ANDROID_ADB_SERVER_PORT`, but only on loopback.
 - USB debugging on the phone, and this computer allowed on it.
 - A GPU with Vulkan, Metal or DirectX 12 (egui on wgpu).
+- Linux: ALSA's `libasound.so.2` (the phone audio's output; on every
+  desktop, PipeWire and PulseAudio included).
 - No network: the program talks to the adb server on this computer only.
   The exceptions are the update check, once you allowed it or ask by hand
   ([Updates](#updates)), and the companion's download, on an explicit click

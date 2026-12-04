@@ -136,7 +136,11 @@ fn the_quick_switches_build_settings_commands_in_one_place() {
     for shape in shapes {
         assert_eq!(flat.matches(shape).count(), 1, "{shape}");
     }
-    assert_eq!(n, shapes.len(), "a settings command outside the two helpers");
+    assert_eq!(
+        n,
+        shapes.len(),
+        "a settings command outside the two helpers"
+    );
     for sig in [
         "fnget_setting(dev:&Device,ns:&'staticstr,key:&'staticstr)",
         "fnput_setting(dev:&Device,ns:&'staticstr,key:&'staticstr,v:&str)",

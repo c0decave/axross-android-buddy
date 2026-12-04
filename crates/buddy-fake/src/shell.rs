@@ -284,7 +284,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         // (the helpers started with app_process, told apart by their main
         // class: the ADB fast mode's (crate::mirror), else the phone
         // audio's (crate::audio), which refuses any other)
-        if args.get(2).is_some_and(|m| m == crate::mirror::MAIN.as_bytes()) {
+        if args
+            .get(2)
+            .is_some_and(|m| m == crate::mirror::MAIN.as_bytes())
+        {
             return crate::mirror::app_process(slot, cp, &args[1..], &mut |b| sink.out(b));
         }
         return crate::audio::app_process(slot, cp, &args[1..], &mut |b| sink.out(b));

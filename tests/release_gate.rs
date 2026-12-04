@@ -123,7 +123,9 @@ fn the_release_build_refuses_every_empty_pin() {
         let before = &lib[..at];
         let assert_at = before.rfind("const _: () = assert!(").expect("an assert");
         assert!(
-            before[..assert_at].trim_end().ends_with("#[cfg(feature = \"release\")]"),
+            before[..assert_at]
+                .trim_end()
+                .ends_with("#[cfg(feature = \"release\")]"),
             "{gate}: not a release build's gate"
         );
     }
@@ -704,7 +706,9 @@ fn every_archive_ships_the_pinned_companion() {
         for (helper, var) in HELPERS {
             let jar = lines
                 .iter()
-                .position(|l| l.contains(&format!("scripts/fetch_companion.py --{helper} companion")))
+                .position(|l| {
+                    l.contains(&format!("scripts/fetch_companion.py --{helper} companion"))
+                })
                 .unwrap_or_else(|| panic!("{name}: the {helper} helper is not fetched"));
             assert!(
                 !lines[jar].contains("echo"),

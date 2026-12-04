@@ -16,10 +16,10 @@
 pub mod audio;
 pub mod chaos;
 pub mod companion;
-pub mod keyguard;
-pub mod modem;
 pub mod h264;
+pub mod keyguard;
 pub mod mirror;
+pub mod modem;
 mod phone;
 pub mod screen;
 mod shell;

@@ -114,6 +114,12 @@ pub struct Media {
     /// Since when the pictures have been black (a protected screen).
     pub black_since: Watch<Option<Instant>>,
     pub clock: Watch<Option<PhoneClock>>,
+    /// H.264 cannot be decoded here (why): no decoder, [`H264_GIVE_UP_KEYS`]
+    /// key frames in a row that did not decode, or no picture for
+    /// [`H264_GIVE_UP_AFTER`] while frames came. The link goes back to
+    /// JPEG (the companion) or ends the fast mode, and says so. Cleared by
+    /// a new decoder.
+    pub h264_broken: Watch<Option<String>>,
     seq: Arc<AtomicU64>,
 }
 
@@ -126,6 +132,7 @@ impl Media {
             recorder: Watch::new(None, None),
             black_since: Watch::new(None, None),
             clock: Watch::new(None, None),
+            h264_broken: Watch::new(None, None),
             seq: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -147,6 +154,11 @@ pub fn local_frame(kind: MediaType, data: Vec<u8>) -> MediaFrame {
         at: Instant::now(),
     }
 }
+
+/// Key frames in a row that did not decode: H.264 is given up.
+pub const H264_GIVE_UP_KEYS: u32 = 3;
+/// No H.264 picture for this long while frames came: given up.
+pub const H264_GIVE_UP_AFTER: Duration = Duration::from_secs(8);
 
 /// The decoder of one stream, on a thread of its own, until `on` is
 /// cleared or its input ends. Decode errors of H.264 mark the stream lost
@@ -181,11 +193,17 @@ struct Decoder {
     pipeline: Duration,
     latency: (Duration, u32),
     codec: &'static str,
+    // H.264's health: key frames in a row that failed, the last picture
+    // (or the first frame), and whether it was given up
+    h264_failed_keys: u32,
+    h264_good_at: Option<Instant>,
+    h264_given_up: bool,
 }
 
 // gui-worker: the decoder's own thread (spawn_decoder)
 impl Decoder {
     fn new(media: Media, gate: Arc<MediaGate>) -> Decoder {
+        media.h264_broken.set(None);
         let prev = media.slot.latest().map(|f| (f.seq, f.image.clone()));
         Decoder {
             media,
@@ -203,6 +221,9 @@ impl Decoder {
             pipeline: Duration::ZERO,
             latency: (Duration::ZERO, 0),
             codec: "",
+            h264_failed_keys: 0,
+            h264_good_at: None,
+            h264_given_up: false,
         }
     }
 
@@ -236,6 +257,7 @@ impl Decoder {
                     if matches!(kind, MediaType::H264 | MediaType::Config) {
                         self.h264 = None;
                         self.gate.lost();
+                        self.h264_failed(true, "the decoder failed");
                     }
                     log::warn!("live view: a picture's decoding panicked; let go");
                 }
@@ -272,8 +294,17 @@ impl Decoder {
             }
             MediaType::Config | MediaType::H264 => {
                 self.codec = "H.264";
+                if self.h264_given_up {
+                    // (said once; the link switches)
+                    return;
+                }
+                self.h264_good_at.get_or_insert(t);
                 if self.h264.is_none() {
                     self.h264 = buddy_media::decoder_for(Codec::H264);
+                    if self.h264.is_none() {
+                        self.give_up("no H.264 decoder here");
+                        return;
+                    }
                 }
                 match self.h264.as_mut() {
                     Some(d) => d.decode(&m.data, m.key, want),
@@ -287,6 +318,16 @@ impl Decoder {
             Ok(None) => {
                 if m.kind == MediaType::H264 {
                     self.decoded += 1;
+                    if m.key {
+                        self.h264_failed_keys = 0;
+                    }
+                    if want {
+                        // (a picture asked for and none made)
+                        self.h264_stalled(t);
+                    } else {
+                        // (decoded; only its picture not made)
+                        self.h264_good_at = Some(t);
+                    }
                 }
                 return;
             }
@@ -296,14 +337,50 @@ impl Decoder {
                     // (the stream is broken until a key frame: asked for)
                     self.gate.lost();
                     log::debug!("live view: an H.264 frame did not decode: {e}");
+                    self.h264_failed(m.key, "its key frames do not decode");
+                    self.h264_stalled(t);
                 }
                 return;
             }
         };
+        if m.kind == MediaType::H264 {
+            self.h264_failed_keys = 0;
+            self.h264_good_at = Some(Instant::now());
+        }
         self.decoded += 1;
         self.decode_time += t.elapsed();
         let jpeg = (m.kind == MediaType::Jpeg).then(|| Arc::new(m.data));
         self.publish(pic, jpeg, m.pts_us, m.at);
+    }
+
+    /// A key frame (or the decoder) failed: given up after
+    /// [`H264_GIVE_UP_KEYS`] in a row.
+    fn h264_failed(&mut self, key: bool, why: &str) {
+        if key {
+            self.h264_failed_keys += 1;
+            if self.h264_failed_keys >= H264_GIVE_UP_KEYS {
+                self.give_up(why);
+            }
+        }
+    }
+
+    /// Frames come, pictures do not: given up after [`H264_GIVE_UP_AFTER`].
+    fn h264_stalled(&mut self, now: Instant) {
+        if self
+            .h264_good_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= H264_GIVE_UP_AFTER)
+        {
+            self.give_up("no picture decoded for a while");
+        }
+    }
+
+    fn give_up(&mut self, why: &str) {
+        if !self.h264_given_up {
+            self.h264_given_up = true;
+            self.h264 = None;
+            log::warn!("live view: H.264 given up: {why}");
+            self.media.h264_broken.set(Some(why.to_owned()));
+        }
     }
 
     fn publish(&mut self, pic: Pic, jpeg: Option<Arc<Vec<u8>>>, pts_us: u64, arrived: Instant) {

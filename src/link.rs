@@ -305,7 +305,7 @@ pub struct LinkInfo {
     /// phone's user to tap ([`Cmd2::ShowSwitch`]); older ones can't.
     pub show_optin: bool,
     /// Touch goes as a stream (down, moves, up) - the fast mode's helper,
-    /// or the companion's input.touch (revision 5): the window sends
+    /// or the companion's input.touch (where it offers it): the window sends
     /// [`Cmd2::Touch`] instead of finished gestures.
     pub touch: bool,
     /// The ADB fast mode runs (shell rights; the companion's switches do
@@ -567,6 +567,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             stale: false,
             no_session: None,
             own_checked: None,
+            h264_off: None,
         };
         sup.run();
         sup.emit(LinkEvent::State(LinkState::Stopped, String::new()));
@@ -680,6 +681,9 @@ struct Supervisor {
     /// The companion's own screen was in front (or not) when last looked
     /// at, and when: typing does not ask again per key.
     own_checked: Option<(Instant, bool)>,
+    /// H.264 could not be decoded here (why): JPEG for the rest of this
+    /// view (crate::media's decoder gave it up).
+    h264_off: Option<String>,
 }
 
 enum Outcome {
@@ -941,7 +945,10 @@ impl Supervisor {
         // H.264 when the companion has it and a decoder is loaded (the
         // user's OpenH264), else JPEG
         let mut params = self.opts.params;
-        let h264 = self.opts.h264 && h.has("screen.h264") && buddy_media::h264_ready();
+        let h264 = self.opts.h264
+            && self.h264_off.is_none()
+            && h.has("screen.h264")
+            && buddy_media::h264_ready();
         params.codec = if h264 {
             remote::Codec::H264
         } else {
@@ -965,7 +972,8 @@ impl Supervisor {
         let screen = Arc::new(screen);
         let decoding = self.decoder(&screen);
         let mut said_silent = 0;
-        // (revision 5: the stream's clock - the latency from the encoder -
+        // (where the companion offers them - screen.clock, screen.adapt: the
+        // stream's clock - the latency from the encoder -
         // and live settings)
         let clocked = h.has("screen.clock");
         let mut clock_at: Option<Instant> = None;
@@ -979,6 +987,18 @@ impl Supervisor {
                 return Outcome::End(None);
             }
             self.take_cmds(Duration::from_millis(50));
+            // H.264 that does not decode here: JPEG from now on (a new
+            // stream - the phone asks for its screen once more: one
+            // consent is one stream)
+            if h264 && let Some(why) = self.media.h264_broken.get().as_ref().clone() {
+                let _ = remote::screen_stop(self.control.as_ref().unwrap());
+                decoding.store(false, Ordering::SeqCst);
+                self.stale = false;
+                log::warn!("live view: H.264 does not decode here ({why}): JPEG from now on");
+                let said = format!("H.264 could not be decoded here ({why}): JPEG from now on");
+                self.h264_off = Some(why);
+                return Outcome::Again(said);
+            }
             // a key frame, once per gap (the queue dropped, a decode failed)
             if screen.media_gate().take_key_request() {
                 let _ = remote::screen_keyframe(&screen);
@@ -1152,7 +1172,7 @@ impl Supervisor {
         on
     }
 
-    /// The phone's stream clock (revision 5's screen.clock): one round
+    /// The phone's stream clock (the companion's screen.clock): one round
     /// trip's middle.
     fn read_clock(&mut self, s: &Session) {
         let sent = Instant::now();
@@ -1265,10 +1285,8 @@ impl Supervisor {
         };
         let fs = match crate::fastmode::start(&self.dev, &jar, params, &self.cancel) {
             Ok(f) => f,
-            Err(e) if e.contains("not pinned") || e.contains("not the one pushed") => {
-                return Outcome::End(Some(e));
-            }
-            Err(e) => return Outcome::Again(e),
+            Err(e) if e.fatal => return Outcome::End(Some(e.msg)),
+            Err(e) => return Outcome::Again(e.msg),
         };
         self.media.clock.set(None);
         let on = Arc::new(AtomicBool::new(true));
@@ -1316,6 +1334,13 @@ impl Supervisor {
             if !fs.is_open() {
                 break Outcome::Again(fs.reason());
             }
+            // (the fast mode is H.264 only: one that does not decode here
+            // ends it, said - the view's other ways are the user's to start)
+            if let Some(why) = self.media.h264_broken.get().as_ref().clone() {
+                break Outcome::End(Some(format!(
+                    "fast mode: H.264 could not be decoded here ({why}) - start the view without the fast mode"
+                )));
+            }
             if fs.gate.take_key_request() {
                 fs.send(&wire::Control::Keyframe);
             }
@@ -1349,6 +1374,9 @@ impl Supervisor {
             for e in errors {
                 self.emit(LinkEvent::Done("Fast mode".into(), Err(e)));
             }
+            // (a protected screen stays black in the helper's picture too -
+            // FLAG_SECURE is never worked around: said as for the companion)
+            self.check_secure();
         };
         on.store(false, Ordering::Release);
         self.fast = None;
@@ -1879,7 +1907,7 @@ impl Supervisor {
         }
     }
 
-    /// A touch as it happens: the companion's input.touch (revision 5);
+    /// A touch as it happens: the companion's input.touch (its capability);
     /// over ADB a tap or a swipe made of it once it is up.
     fn touch(&mut self, phase: TouchPhase, fx: f32, fy: f32) -> Result<String, String> {
         if phase == TouchPhase::Down {
@@ -2985,7 +3013,7 @@ fn record(rx: Receiver<ViewFrame>, out: BufWriter<File>, fps: u32) -> Result<u32
     }
 }
 
-/// How often the phone's stream clock is read again (revision 5; the fast
+/// How often the phone's stream clock is read again (screen.clock; the fast
 /// mode's PING).
 pub const CLOCK_EVERY: Duration = Duration::from_secs(5);
 

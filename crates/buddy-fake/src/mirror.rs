@@ -38,6 +38,8 @@ pub struct FakeMirror {
     pub controls: Vec<(u8, Vec<u8>)>,
     /// Pictures a second it sends (at most).
     pub fps: u32,
+    /// Its stderr lines before READY (adbd's exec: mixes them in).
+    pub stderr_first: u32,
     socket: Option<String>,
     ended: Arc<AtomicBool>,
     key: Arc<AtomicBool>,
@@ -52,6 +54,7 @@ impl Default for FakeMirror {
             served: 0,
             controls: Vec::new(),
             fps: 60,
+            stderr_first: 1,
             socket: None,
             ended: Arc::new(AtomicBool::new(false)),
             key: Arc::new(AtomicBool::new(false)),
@@ -85,7 +88,7 @@ pub(crate) fn app_process(
         .iter()
         .filter_map(|w| w.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
         .collect();
-    let (version, ended, name) = {
+    let (version, ended, name, stderr_first) = {
         let mut p = slot.phone.lock().unwrap();
         let m = &mut p.mirror;
         m.starts += 1;
@@ -94,8 +97,15 @@ pub(crate) fn app_process(
             m.version.clone(),
             m.ended.clone(),
             kv.get("socket").cloned(),
+            m.stderr_first,
         )
     };
+    // (adbd's exec: gives stderr in the same stream: the helper's
+    // content-free failure lines may come before its answer - as on a
+    // phone whose framework lacks what a workaround fills in)
+    for _ in 0..stderr_first {
+        out(b"axross-adb-mirror: workarounds (NoSuchFieldException)\n")?;
+    }
     if kv.get("version") != Some(&version) {
         out(format!("ERROR version {version}\n").as_bytes())?;
         return Ok(2);

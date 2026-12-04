@@ -67,7 +67,7 @@ pub fn screen_keyframe(s: &Session) -> Result<(), Error> {
     s.call("screen.keyframe", json!({}), QUICK).map(|_| ())
 }
 
-/// Revision 5 (`screen.clock`): the stream's clock now (us), the clock of
+/// The capability `screen.clock`: the stream's clock now (us), the clock of
 /// MEDIA's `pts_us`.
 pub fn screen_clock(s: &Session) -> Result<u64, Error> {
     let r = s.call("screen.clock", json!({}), QUICK)?;
@@ -76,7 +76,7 @@ pub fn screen_clock(s: &Session) -> Result<u64, Error> {
         .ok_or_else(|| Error::Protocol("screen.clock: no time".into()))
 }
 
-/// A change of the running stream's settings (revision 5, `screen.adapt`).
+/// A change of the running stream's settings (the capability `screen.adapt`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Adaptation {
     pub bit_rate: Option<u32>,

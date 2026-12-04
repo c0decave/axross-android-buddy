@@ -469,6 +469,37 @@ fn random_hex16() -> String {
     buddy_companion::auth::nonce()[..16].to_owned()
 }
 
+/// Why the fast mode did not start: `fatal` - another try would fail the
+/// same way (no pin, a helper that is not the pinned one, a refusal);
+/// else a try later may work.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartError {
+    pub fatal: bool,
+    pub msg: String,
+}
+
+impl StartError {
+    pub fn fatal(msg: String) -> StartError {
+        StartError { fatal: true, msg }
+    }
+
+    pub fn again(msg: String) -> StartError {
+        StartError { fatal: false, msg }
+    }
+}
+
+impl From<String> for StartError {
+    fn from(msg: String) -> StartError {
+        StartError::again(msg)
+    }
+}
+
+impl std::fmt::Display for StartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
 /// Pushes the pinned helper, checks it on the phone, starts it and
 /// connects. On a worker.
 // gui-worker: the link's thread
@@ -477,9 +508,9 @@ pub fn start(
     jar: &[u8],
     params: FastParams,
     cancel: &Cancel,
-) -> Result<FastSession, String> {
+) -> Result<FastSession, StartError> {
     // the pin, before anything touches the phone
-    verify(jar)?;
+    verify(jar).map_err(StartError::fatal)?;
     let id = random_hex16();
     let path = format!("/data/local/tmp/axross-adb-mirror-{id}.jar");
     let socket = format!("axross-mirror-{}", random_hex16());
@@ -519,7 +550,9 @@ pub fn start(
         .is_ok_and(|o| o.stdout_text().split_whitespace().next() == Some(want.as_str()));
     if !ok {
         cleanup(dev);
-        return Err("fast mode: the helper on the phone is not the one pushed: not run".into());
+        return Err(StartError::fatal(
+            "fast mode: the helper on the phone is not the one pushed: not run".into(),
+        ));
     }
     let cmd = format!(
         "exec:CLASSPATH={path} app_process / {MAIN_CLASS} version={MIRROR_RELEASE} socket={socket} max_size={} bit_rate={} max_fps={} video=1 control=1 cleanup={path}",
@@ -535,29 +568,33 @@ pub fn start(
             &Ctl::until_cancelled().with_cancel(cancel),
         )
         .map_err(|e| format!("fast mode: starting the helper: {e}"))?;
-    // its first line: READY <name> or ERROR ...
+    // its answer: READY <name> or ERROR ... (adbd's exec: gives the
+    // helper's stderr in the same stream: its short "what failed" lines -
+    // "axross-adb-mirror: <what> (<class>)" - may come first and are
+    // passed over; see answer_line)
     process.set_ctl(Ctl::timeout(Duration::from_secs(15)).with_cancel(cancel));
-    let mut line = Vec::new();
-    let mut b = [0u8; 1];
-    while line.len() < 256 {
-        match process.read_some(&mut b) {
-            Ok(0) => break,
-            Ok(_) if b[0] == b'\n' => break,
-            Ok(_) => line.push(b[0]),
-            Err(e) => {
-                cleanup(dev);
-                return Err(format!("fast mode: the helper did not start: {e}"));
-            }
+    let line = match answer_line(&mut process) {
+        Ok(l) => l,
+        Err(e) => {
+            cleanup(dev);
+            return Err(format!("fast mode: the helper did not start: {e}").into());
         }
-    }
-    let line = String::from_utf8_lossy(&line).trim().to_owned();
+    };
     if line != format!("READY {socket}") {
         cleanup(dev);
         let shown: String = line.chars().filter(|c| !c.is_control()).take(120).collect();
+        // (a refusal is final - another try would be refused again; an end
+        // without an answer may be a moment's)
         return Err(if shown.is_empty() {
-            "fast mode: the helper ended at once (Android older than 8?)".into()
+            StartError::again(
+                "fast mode: the helper ended without an answer (Android older than 8?)".into(),
+            )
+        } else if let Some(v) = shown.strip_prefix("ERROR version ") {
+            StartError::fatal(format!(
+                "fast mode: the helper on the phone is version {v}, this program needs {MIRROR_RELEASE}"
+            ))
         } else {
-            format!("fast mode: the helper said: {shown}")
+            StartError::fatal(format!("fast mode: the helper said: {shown}"))
         });
     }
     process.set_ctl(Ctl::until_cancelled().with_cancel(cancel));
@@ -572,7 +609,7 @@ pub fn start(
             ) {
                 Ok(c) => break c,
                 Err(e) if Instant::now() > until => {
-                    return Err(format!("fast mode: the helper's socket: {e}"));
+                    return Err(format!("fast mode: the helper's socket: {e}").into());
                 }
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
@@ -584,17 +621,19 @@ pub fn start(
         .map_err(|e| format!("fast mode: {e}"))?;
     let (t, _, len, _) = wire::header(&head)?;
     if t != wire::HELLO || len > 256 {
-        return Err("fast mode: the helper did not say hello".into());
+        return Err(StartError::again(
+            "fast mode: the helper did not say hello".into(),
+        ));
     }
     let mut p = vec![0u8; len];
     sock.read_exact(&mut p)
         .map_err(|e| format!("fast mode: {e}"))?;
     let hello = wire::hello(&p)?;
     if hello.protocol != 1 {
-        return Err(format!(
+        return Err(StartError::fatal(format!(
             "fast mode: the helper speaks protocol {} (1 needed)",
             hello.protocol
-        ));
+        )));
     }
     sock.set_ctl(Ctl::until_cancelled().with_cancel(cancel));
     let closed = Arc::new(AtomicBool::new(false));
@@ -682,6 +721,68 @@ pub fn start(
     })
 }
 
+/// The helper's answer: the first line that is `READY ...` or `ERROR ...`.
+/// adbd's `exec:` gives the helper's stderr in the same stream, so its
+/// content-free failure lines may come before it: those are passed over -
+/// at most [`ANSWER_LINES`] lines and [`ANSWER_BYTES`] bytes, a line cut at
+/// 256 bytes. "" when the helper ended (or said too much) without one.
+// gui-worker: the link's thread (fast mode start)
+pub fn answer_line(r: &mut impl ReadSome) -> buddy_adb::Result<String> {
+    let mut line = Vec::new();
+    let (mut lines, mut total) = (0usize, 0usize);
+    let mut b = [0u8; 1];
+    loop {
+        let n = r.read_some(&mut b)?;
+        total += n;
+        if n == 1 && b[0] != b'\n' {
+            if line.len() < 256 {
+                line.push(b[0]);
+            }
+            if total > ANSWER_BYTES {
+                return Ok(String::new());
+            }
+            continue;
+        }
+        let text = String::from_utf8_lossy(&line).trim().to_owned();
+        if text.starts_with("READY ") || text.starts_with("ERROR") {
+            return Ok(text);
+        }
+        if n == 0 {
+            return Ok(String::new());
+        }
+        line.clear();
+        lines += 1;
+        if lines >= ANSWER_LINES || total > ANSWER_BYTES {
+            return Ok(String::new());
+        }
+    }
+}
+
+/// The most lines and bytes passed over before the helper's answer.
+pub const ANSWER_LINES: usize = 32;
+pub const ANSWER_BYTES: usize = 4096;
+
+/// A byte source the answer is read from (the helper's process; a test's
+/// bytes).
+pub trait ReadSome {
+    fn read_some(&mut self, b: &mut [u8]) -> buddy_adb::Result<usize>;
+}
+
+impl ReadSome for Conn {
+    fn read_some(&mut self, b: &mut [u8]) -> buddy_adb::Result<usize> {
+        Conn::read_some(self, b)
+    }
+}
+
+impl ReadSome for &[u8] {
+    fn read_some(&mut self, b: &mut [u8]) -> buddy_adb::Result<usize> {
+        let n = b.len().min(self.len());
+        b[..n].copy_from_slice(&self[..n]);
+        *self = &self[n..];
+        Ok(n)
+    }
+}
+
 // gui-worker: the helper's reader thread
 fn read_loop(
     rd: &mut Conn,
@@ -751,6 +852,39 @@ fn read_loop(
 #[cfg(test)]
 mod tests {
     use super::wire::*;
+
+    fn answer(b: &[u8]) -> String {
+        let mut r: &[u8] = b;
+        super::answer_line(&mut r).unwrap()
+    }
+
+    /// adbd's exec: mixes the helper's stderr into its stdout: failure
+    /// lines before the answer are passed over (the audio helper's rule).
+    #[test]
+    fn the_answer_line_passes_over_the_helpers_stderr() {
+        assert_eq!(
+            answer(b"READY axross-mirror-0123\n"),
+            "READY axross-mirror-0123"
+        );
+        assert_eq!(
+            answer(b"axross-adb-mirror: workarounds (NoSuchFieldException)\nWARNING: linker: x\r\nREADY s\n"),
+            "READY s"
+        );
+        assert_eq!(
+            answer(b"axross-adb-mirror: x\nERROR version 0.2.9\n"),
+            "ERROR version 0.2.9"
+        );
+        assert_eq!(answer(b"ERROR timeout"), "ERROR timeout");
+        // (no answer: the helper ended, or said too much before one)
+        assert_eq!(answer(b""), "");
+        assert_eq!(answer(b"Error: Could not find or load main class\n"), "");
+        let many = "noise\n".repeat(super::ANSWER_LINES) + "READY s\n";
+        assert_eq!(answer(many.as_bytes()), "");
+        let long = "x".repeat(super::ANSWER_BYTES + 10) + "\nREADY s\n";
+        assert_eq!(answer(long.as_bytes()), "");
+        // (a READY in the middle of a line is no answer)
+        assert_eq!(answer(b"noise READY s\n"), "");
+    }
 
     fn h(s: &str) -> Vec<u8> {
         let s: String = s.split_whitespace().collect();

@@ -59,6 +59,11 @@ pub struct FakeCompanion {
     pub inputs: Vec<(String, Value)>,
     pub clipboard: Option<String>,
     pub streams_started: u32,
+    /// The screen additions (screen.lowlatency, screen.adapt, screen.clock,
+    /// screen.maxage, input.touch) offered.
+    pub stream_extras: bool,
+    /// Each started stream's codec ("h264" or "jpeg"), in order.
+    pub codecs: Vec<String>,
     pub dropped: Arc<AtomicU64>,
     pub sent: Arc<AtomicU64>,
     // --- messages (protocol 2) ---
@@ -266,6 +271,8 @@ impl FakeCompanion {
             inputs: Vec::new(),
             clipboard: None,
             streams_started: 0,
+            stream_extras: false,
+            codecs: Vec::new(),
             dropped: Arc::new(AtomicU64::new(0)),
             sent: Arc::new(AtomicU64::new(0)),
             hub: Arc::new(Mutex::new(Vec::new())),
@@ -590,8 +597,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             caps.push("optins.show");
                         }
                     }
-                    if c.revision >= 5 {
-                        // (revision 5: the stream's latency and touch)
+                    if c.stream_extras {
+                        // (the screen additions a later companion offers -
+                        // the stream's latency and touch; by capability,
+                        // not by a revision number)
                         caps.extend([
                             "screen.lowlatency",
                             "screen.adapt",
@@ -895,6 +904,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                                 .unwrap_or("h264")
                                 == "h264";
                         let codec = if h264 { "h264" } else { "jpeg" };
+                        if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                            cc.codecs.push(codec.into());
+                        }
                         let _ = ctrl_tx.send(ok(&id, json!({"stream": sid})));
                         let _ = ctrl_tx.send(json_frame(&json!({"event": "screen.format", "data": {
                             "stream": sid, "codec": codec, "width": size.0, "height": size.1, "rotation": 0,
@@ -1008,7 +1020,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     }
                     ok(&id, json!({}))
                 }
-                // revision 5: the stream's clock, its live settings
+                // the screen additions: the stream's clock, its live settings
                 "screen.clock" => ok(&id, json!({"now_us": crate::screen::now_us()})),
                 "screen.adapt" => {
                     let mut p = slot.phone.lock().unwrap();

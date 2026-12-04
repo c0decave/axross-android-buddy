@@ -81,6 +81,14 @@ pub fn check_and_load() {
 // gui-worker: on a worker only
 fn load(path: &std::path::Path) {
     set(Status::Loading);
+    // (the library runs in this process: its file and folder must be the
+    // user's own, writable by no one else - the digest is checked on the
+    // bytes read, and nobody else can swap the file before the load)
+    if let Err(e) = private_enough(path) {
+        log::warn!("OpenH264: {e}");
+        set(Status::Failed(e));
+        return;
+    }
     match Library::load(path) {
         Ok(lib) => {
             buddy_media::set_h264(Some(std::sync::Arc::new(move || {
@@ -95,6 +103,37 @@ fn load(path: &std::path::Path) {
             set(Status::Failed(e));
         }
     }
+}
+
+/// The library's file is a regular file (no link) and it and its folder
+/// belong to this user and can be written by no one else (Unix; Windows'
+/// user profile is the user's own).
+// gui-worker: on a worker only (load)
+pub fn private_enough(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions
+        let me = unsafe { libc::geteuid() };
+        let file = std::fs::symlink_metadata(path).map_err(|e| format!("the library: {e}"))?;
+        if !file.file_type().is_file() {
+            return Err("the library is not a plain file: not loaded".into());
+        }
+        let dir = path
+            .parent()
+            .ok_or("the library has no folder")
+            .and_then(|d| std::fs::metadata(d).map_err(|_| "the library's folder can't be read"))?;
+        for (m, what) in [(&file, "file"), (&dir, "folder")] {
+            if m.uid() != me || m.mode() & 0o022 != 0 {
+                return Err(format!(
+                    "the library's {what} can be changed by another user: not loaded (delete it and download it again)"
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// The download (the user's click), checked, kept, loaded.
@@ -129,8 +168,23 @@ fn download() -> Result<PathBuf, String> {
     let lib = openh264::unpack(p, &bz2)?;
     let dir = path.parent().ok_or("no cache folder")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("the cache folder: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("the cache folder: {e}"))?;
+    }
+    // (written new, 0600, then renamed over the old one)
     let tmp = path.with_extension("part");
-    std::fs::write(&tmp, &lib).map_err(|e| format!("the cache folder: {e}"))?;
+    let _ = std::fs::remove_file(&tmp);
+    {
+        use std::io::Write;
+        let mut f =
+            crate::ops::private_create_new(&tmp).map_err(|e| format!("the cache folder: {e}"))?;
+        f.write_all(&lib)
+            .and_then(|()| f.sync_all())
+            .map_err(|e| format!("the cache folder: {e}"))?;
+    }
     std::fs::rename(&tmp, &path).map_err(|e| format!("the cache folder: {e}"))?;
     log::info!(
         "OpenH264 {} downloaded from {} and checked against its pinned SHA-256",
@@ -169,6 +223,30 @@ mod tests {
         assert!(LICENCE.contains("About The Cisco-Provided Binary of OpenH264 Video Codec"));
         assert!(LICENCE.contains(openh264::PROVIDED_BY));
         assert!(LICENCE.contains("AVC/H.264 Patent Portfolio License Conditions"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_library_others_can_change_is_not_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("buddy-h264-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let f = d.join("libopenh264.so");
+        std::fs::write(&f, b"x").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(private_enough(&f).is_ok());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(private_enough(&f).is_err());
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_enough(&f).is_err());
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let l = d.join("link.so");
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        assert!(private_enough(&l).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

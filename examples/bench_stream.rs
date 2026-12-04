@@ -110,7 +110,7 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     phone.bench = Some(screen.clone());
     let companion = FakeCompanion {
         fps: 60,
-        revision: 5,
+        stream_extras: true,
         ..FakeCompanion::new()
     };
     let mut fast = false;

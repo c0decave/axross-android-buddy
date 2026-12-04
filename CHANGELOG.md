@@ -8,9 +8,9 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 ## 0.2.0-preview.1 - unreleased
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast
-mode), the phone's screen dark while mirrored, quick switches and a one-
-click bug report (a Tools tab), Wireless ADB, a tab of its own for the
-companion, wake and unlock from the computer, the Modem tab, why
+mode), the phone's screen dark while mirrored, quick switches and a
+one-click bug report (a Tools tab), Wireless ADB, a tab of its own for
+the companion, wake and unlock from the computer, the Modem tab, why
 messages are missing and RCS chats, the phone's sound on the computer,
 files from phone to phone and actions on several phones at once. It
 needs the companion 0.3.0 (protocol 2, revision 5, and its ADB helpers'

@@ -7,6 +7,7 @@ pub mod fileops;
 pub mod files;
 pub mod fold;
 pub mod foldersync;
+pub mod health;
 pub mod identity;
 pub mod info;
 pub mod logcat;

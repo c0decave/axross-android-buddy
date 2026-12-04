@@ -218,9 +218,100 @@ pub fn read_google_messages(dev: &Device, cancel: &Cancel) -> Result<Bugle, Stri
     }
 }
 
+/// The Backup tab's export of RCS chats (`crate::export::RCS_SOURCE`,
+/// behind the export's own opt-in): Google Messages' database read through
+/// root, as above, and its RCS messages as the export's messages - only
+/// those: its SMS and MMS are Android's store's, which the companion
+/// exports already. RCS has no box of its own in the XML: a chat is an SMS,
+/// or an MMS when it carried attachments (named in its text; their files
+/// stay in Google Messages' folders, not copied). Ids and conversations not
+/// in Android's store are moved past the store's (from 2^40).
+// gui-worker: the export's job
+pub fn export_rcs(dev: &Device, cancel: &Cancel) -> Result<Vec<crate::export::ExMessage>, String> {
+    let b = read_google_messages(dev, cancel)?;
+    Ok(rcs_messages(&b))
+}
+
+/// The RCS messages of a read database, as the export's messages.
+pub fn rcs_messages(b: &Bugle) -> Vec<crate::export::ExMessage> {
+    use buddy_messages::model::Attachment;
+    use crate::export::{ExMessage, MsgKind};
+    const APART: u64 = 1 << 40;
+    let mut out = Vec::new();
+    for t in &b.threads {
+        let thread_id = if t.sms_thread_id != 0 {
+            t.sms_thread_id
+        } else {
+            APART + t.thread.id
+        };
+        for m in b.messages(t.thread.id) {
+            if m.kind != "rcs" {
+                continue;
+            }
+            let mut body = m.body.clone();
+            for a in &m.attachments {
+                let what = match a {
+                    Attachment::Picture => "picture".to_owned(),
+                    Attachment::Video => "video".to_owned(),
+                    Attachment::Audio => "audio".to_owned(),
+                    Attachment::File(n) if n.is_empty() => "file".to_owned(),
+                    Attachment::File(n) => n.clone(),
+                };
+                if !body.is_empty() {
+                    body.push('\n');
+                }
+                body.push_str(&format!("[{what}]"));
+            }
+            let kind = if m.attachments.is_empty() {
+                MsgKind::Sms
+            } else {
+                MsgKind::Mms
+            };
+            let role = if m.folder == "inbox" { "from" } else { "to" };
+            out.push(ExMessage {
+                kind,
+                id: APART + m.id,
+                thread_id,
+                address: m.address.clone(),
+                addrs: match kind {
+                    MsgKind::Mms => vec![(m.address.clone(), role.to_owned())],
+                    MsgKind::Sms => Vec::new(),
+                },
+                date: m.date,
+                date_sent: 0,
+                folder: m.folder.clone(),
+                read: true,
+                seen: true,
+                status: m.status.clone(),
+                body,
+                subject: None,
+                sub_id: -1,
+                locked: false,
+                m_type: None,
+                parts: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The export takes only the RCS messages (the store's SMS and MMS
+    /// come from the companion), apart from the store's ids.
+    #[test]
+    fn the_export_takes_the_rcs_messages_only() {
+        let data = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("crates/buddy-messages/tests/data/bugle_synthetic.db");
+        let b = bugle::read(&data, None).unwrap();
+        let rcs: u64 = b.threads.iter().map(|t| t.rcs).sum();
+        let ex = rcs_messages(&b);
+        assert!(rcs > 0);
+        assert_eq!(ex.len() as u64, rcs);
+        assert!(ex.iter().all(|m| m.id >= 1 << 40 && m.parts.is_empty()));
+    }
 
     #[test]
     fn the_copy_only_reads_google_messages_files() {

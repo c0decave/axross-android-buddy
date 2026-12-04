@@ -5,13 +5,16 @@
 pub mod adapt;
 pub mod audio;
 pub mod backoff;
+pub mod backup;
 pub mod bootroot;
 pub mod bugreport;
+pub mod calllog;
 pub mod companion_get;
 pub mod companion_status;
 pub mod connlog;
 pub mod detach;
 pub mod display;
+pub mod export;
 pub mod fastmode;
 pub mod fb;
 pub mod fileops;

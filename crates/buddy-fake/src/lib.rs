@@ -33,7 +33,7 @@ pub use wifi::MdnsMode;
 pub use companion::{Consent, FakeCompanion, FakeField};
 pub use keyguard::{FakeKeyguard, FakeLock};
 pub use modem::{FakeModem, Reply};
-pub use phone::{FakeLog, FakePackage, FakeSideload, Node, Phone};
+pub use phone::{FakeCall, FakeLog, FakePackage, FakeSideload, Node, Phone};
 pub use screen::BenchScreen;
 pub use tools::{FakeBugreport, FakeTools};
 

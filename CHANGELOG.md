@@ -9,9 +9,10 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast
 mode), the phone's screen dark while mirrored, quick switches and a
-one-click bug report (a Tools tab), a Boot and root tab (unlock, Magisk,
-TWRP, sideload, factory images, GSI), Wireless ADB, a tab of its own for
-the companion, wake and unlock from the computer, the Modem tab, why
+one-click bug report (a Tools tab), a Backup tab (media, messages,
+contacts, the call log), a Boot and root tab (unlock, Magisk, TWRP,
+sideload, factory images, GSI), Wireless ADB, a tab of its own for the
+companion, wake and unlock from the computer, the Modem tab, why
 messages are missing and RCS chats, the phone's sound on the computer,
 files from phone to phone and actions on several phones at once. It
 needs the companion 0.3.0 (protocol 2, revision 5, and its ADB helpers'
@@ -411,6 +412,57 @@ erases or weakens the phone); everything runs on workers.
 - New pins: Magisk v31.1 and v30.7 (SHA-256 and the signing certificate,
   `src/bootroot.rs`). No new crates: the ZIP reader is the project's own
   on `miniz_oxide`, which was in the lock already.
+
+### Backup
+
+A new **Backup** tab: the phone's photos and videos to this computer,
+its messages and contacts exported (and restored where Android allows),
+and its call log.
+
+- **Media backup, incremental and verified.** DCIM, the screenshots,
+  Movies and the WhatsApp, WhatsApp Business, Signal and Telegram media
+  folders (found per phone; any folder of the shared storage can be
+  added) are copied into `<folder>/<phone>/<source>/<original path>` - or
+  by year and month. A manifest per phone (path, size, time, SHA-256)
+  makes every later run copy only what is new or changed; a changed file
+  goes beside its old copy, and nothing is ever deleted or overwritten on
+  this computer - not when it is deleted on the phone either. Each copy
+  is hashed back from the disk and compared with the phone's
+  `sha256sum`; one that differs is removed again and copied next run.
+  Part files of its own, names that are one name on this computer
+  numbered (the file manager's fold). A run cut by an unplug or a cancel
+  goes on where it stopped; progress, speed, time left and Cancel; "What
+  would be copied" shows the plan first. The phone is only read
+  (listings, `sha256sum`, `readlink`, `stat`). "Run when this phone
+  connects" is off unless turned on.
+- **Messages and contacts export**, through the companion, every page:
+  the "SMS Backup & Restore" XML (with the MMS attachments in it), CSV and
+  a readable HTML page; contacts as vCard 3.0 or 4.0 and CSV; the MMS
+  attachments in a folder. The folder is 0700, every file 0600, with a
+  README that says it holds personal data. The XML and the vCards are
+  read back and counted before the export is done. What is not in it is
+  said, from the companion's `messages.stats` where it has them (0.3.0):
+  drafts and the outbox while the companion is not the default SMS app,
+  other SIMs' messages on Android 14+, RCS chats. **RCS chats** on a
+  rooted phone, behind their own opt-in: Google Messages' own database is
+  read as in the Messages tab (`rcs::export_rcs`, at `export::RCS_SOURCE`)
+  and its RCS messages exported with the rest - as SMS, or MMS naming
+  their attachments (the files stay on the phone).
+- **Restore**: SMS from such an XML file (this program's or the app's)
+  through the companion's restore - the phone asks its user, the
+  companion becomes the default SMS app for it (Android lets only that
+  app write messages) and skips what is there; the program says to make
+  the own messaging app the default again. Contacts: a .vcf is handed to
+  the phone's Contacts app (VIEW intent, media store URI), the user
+  confirms there; the file is removed from the phone on a click or after
+  an hour.
+- **Call log**, read only: number and name, kind (in, out, missed,
+  rejected, blocked, voicemail, answered elsewhere, video), date,
+  duration, SIM; filters, search, the privacy mode's masking, CSV
+  export. Read through the companion's `calls.list` (0.3.0, READ_CALL_LOG,
+  granted from here on a click) or, without it, through the ADB shell's
+  `content query` - the shell holds READ_CALL_LOG from Android 12 on;
+  where both are refused the tab says what is missing.
 
 ### The release, the tests
 

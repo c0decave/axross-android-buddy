@@ -486,6 +486,83 @@ written fresh, and goes further.
   - Restart into the system, the bootloader, recovery, fastbootd or
     sideload, asked first.
 
+- **Backup** (0.2.0): three views.
+  - **Media**: photos and videos to a folder on this computer, verified
+    and incremental. The phone's DCIM, Pictures/Screenshots, Movies and
+    the WhatsApp (Android 11+'s `Android/media/com.whatsapp/…` and the
+    older `WhatsApp/Media`), WhatsApp Business, Signal and Telegram
+    folders are looked for on each connect and listed with "not on this
+    phone" where missing; any folder of the shared storage can be added
+    (`/sdcard/…`; nothing outside it). Folders are resolved on the phone
+    first: two names for one folder count once, and a folder inside
+    another (Movies/Signal in Movies) is backed up with the outer one.
+    Hidden files and folders (a dot first: thumbnails, the trash, files
+    still being written) are left out.
+    - On this computer: `<folder>/<model> <id>/<source>/<path on the
+      phone>`, or `<source>/<year>/<year-month>/<name>` by the file's
+      date (UTC).
+    - A manifest per phone (`.buddy-backup/manifest.jsonl` in its folder,
+      0600) keeps each file's phone path, size, time and SHA-256: a later
+      run copies only files that are new, changed (copied beside the old
+      copy: `IMG_1 (2).jpg`) or whose copy is gone from this computer.
+      Nothing on this computer is deleted or overwritten; a file deleted
+      on the phone stays. A file already in a copy's place (an earlier
+      run's copy that was not verified yet, or one of yours) is hashed:
+      the same file is taken, another one stays and the phone's goes
+      beside it.
+    - Verified: every copy is read back from the disk and its SHA-256
+      compared with the phone's `sha256sum`; only then is it in the
+      manifest. A copy that differs is removed and copied next run. The
+      file manager's safety: a part file per copy (`.buddy-part-…`), put
+      in place only while its name is free; names that are one name on
+      this computer get a number.
+    - **What would be copied** lists the plan without copying; **Back up
+      now** shows progress, speed and time left, with **Cancel**. A run
+      cut by an unplug (or a cancel, or the program closed) goes on from
+      where it stopped next time (**Resume the backup**).
+    - **Run when this phone connects** (off unless you turn it on): once
+      each time the phone is connected and opened in the window.
+    - The phone is only read (sync listings and reads, `sha256sum`,
+      `readlink -f`, `stat`).
+  - **Messages & contacts**: an export into
+    `<folder>/<model> <id>/export-<date>-<time>/` (0700, files 0600)
+    through the companion, every page of the conversations, messages and
+    contacts: `sms-backup.xml` in the "SMS Backup & Restore" format (MMS
+    with their parts and the attachments' data), `messages.csv`,
+    `messages.html` (by conversation, pictures shown from the folder, no
+    script), `contacts.vcf` (vCard 3.0 or 4.0), `contacts.csv`,
+    `attachments/`, and `README.txt`. The XML and the vCards are read
+    back and counted before the export is called done. What is not in
+    it is listed (with companion 0.3.0's counts: SMS and MMS the phone
+    has but gives no app but the default SMS app, other SIMs' messages
+    on Android 14+, conversations that hold only RCS chats). RCS chats
+    are not in Android's message store; the root read of Google Messages
+    plugs in behind its own opt-in where the build has it.
+    - **Restore SMS**: an "SMS Backup & Restore" XML (this program's or
+      the app's) is read, counted, and - after you say yes here - given
+      to the companion's restore. Android lets only the default SMS app
+      write messages: the phone asks its user, the companion becomes the
+      default SMS app with their yes, adds only the SMS not on the phone
+      yet, and the tab says to make your messaging app the default again
+      (Android lets no app hand the role back by itself). MMS are not
+      restored. The SIM of each SMS is left to the phone.
+    - **Contacts into the phone**: a .vcf goes to the phone's
+      `Download/axross-share` and is opened in its Contacts app (a VIEW
+      intent with the media store's URI); you confirm the import there.
+      The file is removed again on a click, or after an hour at the next
+      import.
+  - **Call log**: read only - date, kind (incoming, outgoing, missed,
+    rejected, blocked, voicemail, answered elsewhere; video), number,
+    name, duration, SIM. Filters by kind and SIM, a search over numbers
+    and names, the privacy mode's masking, and **Export CSV** (the list
+    as filtered, 0600). Read through the companion's `calls.list`
+    (companion 0.3.0; it needs READ_CALL_LOG - **Grant READ_CALL_LOG**
+    grants it over ADB), else through the ADB shell's `content query
+    --uri content://call_log/calls`, which Android allows the shell from
+    Android 12 on. Where both are refused, the tab says what is missing.
+    SIMs are numbered as the log names them; a phone account's id (often
+    the SIM's ICCID) is never shown or kept.
+
 Settings (the trust switch, privacy mode, previews, the conflict rule,
 the PC folder, hidden files, the ".." row, the window's size) are kept
 between runs, in the user's config folder.

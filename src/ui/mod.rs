@@ -7,6 +7,7 @@
 pub mod appearance;
 pub mod apps;
 pub mod bootroot;
+pub mod backup;
 pub mod certs;
 pub mod companion;
 pub mod companion_tab;
@@ -67,10 +68,11 @@ pub enum Tab {
     Info,
     Tools,
     Boot,
+    Backup,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 13] = [
+    pub const ALL: [Tab; 14] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Companion,
@@ -84,6 +86,7 @@ impl Tab {
         Tab::Info,
         Tab::Tools,
         Tab::Boot,
+        Tab::Backup,
     ];
     fn label(self) -> &'static str {
         match self {
@@ -100,6 +103,7 @@ impl Tab {
             Tab::Info => "Device info",
             Tab::Tools => "Tools",
             Tab::Boot => "Boot and root",
+            Tab::Backup => "Backup",
         }
     }
 }
@@ -131,6 +135,8 @@ pub struct Session {
     pub unlock: unlock::UnlockPane,
     /// Quick switches and the bug report.
     pub tools: tools::ToolsPane,
+    /// Media backup, messages and contacts export, call log (0.2.0).
+    pub backup: backup::BackupPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -160,6 +166,7 @@ impl Session {
             companion: companion_tab::CompanionPane::default(),
             unlock: unlock::UnlockPane::default(),
             tools: tools::ToolsPane::default(),
+            backup: backup::BackupPane::default(),
             notice: None,
         }
     }
@@ -193,6 +200,7 @@ impl Session {
         self.modem.stop();
         // (a bug report needs the phone: cancelled, its part file removed)
         self.tools.stop();
+        self.backup.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -594,6 +602,16 @@ impl App {
                             self.follow_up(&key);
                             let s = self.sessions.get_mut(&key).unwrap();
                             s.files.start(&self.jobs, &key, s.device.as_ref().unwrap());
+                            // (its backup settings read; a run on connect
+                            // where the user turned it on)
+                            let serialno = s.identity.as_ref().map(|i| i.serialno.clone());
+                            s.backup.opened(
+                                &self.jobs,
+                                &key,
+                                s.device.as_ref().unwrap(),
+                                serialno.as_deref(),
+                                &s.entry.model,
+                            );
                         }
                         Err(e) => s.open_error = Some(e),
                     }
@@ -843,6 +861,12 @@ impl App {
             Event::Companion { key, ev } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.companion.event(ev);
+                }
+            }
+            Event::Backup { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    let dev = s.ready().cloned();
+                    s.backup.event(&self.jobs, &key, dev.as_ref(), ev);
                 }
             }
         }
@@ -1769,6 +1793,14 @@ impl App {
                 &s.files.local_path,
                 &mut ask,
             ),
+            Tab::Backup => {
+                let cx = backup::Ctx {
+                    privacy: s.messages.privacy,
+                    trust: backup::trust_of(&s.messages),
+                    pc_folder: &s.files.local_path,
+                };
+                s.backup.ui(ui, &jobs, &key, &dev, cx)
+            }
         }
         if let Some(t) = self.boot.open_tab.take() {
             s.tab = t;

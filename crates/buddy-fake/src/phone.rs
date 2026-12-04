@@ -170,7 +170,32 @@ pub struct Phone {
     /// The quick switches' settings, the screen-off helper, bug reports
     /// (crate::tools).
     pub tools: crate::tools::FakeTools,
+    /// The call log as `content query --uri content://call_log/calls`
+    /// gives it to the shell.
+    pub call_log: Vec<FakeCall>,
+    /// The shell may not read the call log (Android 11 and older):
+    /// "Permission Denial".
+    pub call_log_denied: bool,
+    /// `sha256sum` gives a wrong digest for these paths (a copy that a
+    /// verification must refuse).
+    pub sha_lies: BTreeSet<Vec<u8>>,
 }
+
+/// One call of the fake's call log (the provider's columns).
+#[derive(Clone, Debug, Default)]
+pub struct FakeCall {
+    pub id: u64,
+    pub number: Option<String>,
+    pub name: Option<String>,
+    /// CallLog.Calls.TYPE (1 in, 2 out, 3 missed, 5 rejected, 6 blocked).
+    pub kind: i64,
+    pub date: u64,
+    pub duration: u64,
+    /// The phone account (often a SIM's ICCID).
+    pub account: Option<String>,
+    pub video: bool,
+}
+
 
 /// A phone in recovery's "Apply update from ADB".
 #[derive(Clone, Debug, Default)]
@@ -428,6 +453,9 @@ impl Phone {
             stall_recv_at: None,
             install_fails: None,
             tools: Default::default(),
+            call_log: Vec::new(),
+            call_log_denied: false,
+            sha_lies: BTreeSet::new(),
         }
     }
 

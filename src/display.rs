@@ -118,6 +118,11 @@ pub fn hex(d: &[u8]) -> String {
 
 /// The bytes are the pinned helper, or why not.
 pub fn verify(jar: &[u8]) -> Result<(), String> {
+    // (or the helper a verified companion release's signed SHA256SUMS
+    // lists: src/companion_update.rs)
+    if crate::companion_update::jar_trusted("display", jar) {
+        return Ok(());
+    }
     let want = pin().ok_or_else(|| {
         format!(
             "the screen-off helper axross-adb-display {DISPLAY_RELEASE} is not pinned in this build yet"
@@ -373,7 +378,10 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
             "turning the screen off needs Android 8 or newer (this phone: API {sdk})"
         ));
     }
-    let jar = find_jar()?;
+    let jar = match crate::companion_update::phone_jar(dev, "display") {
+        Some(jar) => jar,
+        None => find_jar()?,
+    };
     verify(&jar)?;
     let path = format!("/data/local/tmp/axross-adb-display-{}.jar", random_hex16());
     let ctl = Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel);

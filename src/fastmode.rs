@@ -122,6 +122,11 @@ pub fn hex(d: &[u8]) -> String {
 
 /// The bytes are the pinned helper, or why not.
 pub fn verify(jar: &[u8]) -> Result<(), String> {
+    // (or the helper a verified companion release's signed SHA256SUMS
+    // lists: src/companion_update.rs)
+    if crate::companion_update::jar_trusted("mirror", jar) {
+        return Ok(());
+    }
     let want = pin().ok_or_else(|| {
         format!("the fast mode's helper {MIRROR_RELEASE} is not pinned in this build")
     })?;

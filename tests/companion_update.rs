@@ -297,6 +297,12 @@ fn a_signed_release_is_offered_downloaded_kept_and_its_jars_trusted() {
     assert!(cu::jar_listed("0.3.1", name, jar));
     assert!(!cu::jar_listed("0.3.1", name, b"PK\x03\x04 another jar"));
     assert!(!cu::jar_listed("0.3.0", name, jar));
+    // and the helpers' own check takes it, beside their pins
+    assert!(cu::jar_trusted("audio", jar));
+    assert!(!cu::jar_trusted("mirror", jar));
+    assert!(axross_android_buddy::audio::helper::verify(jar).is_ok());
+    assert!(axross_android_buddy::fastmode::verify(jar).is_err());
+    assert!(axross_android_buddy::audio::helper::verify(b"PK\x03\x04 another jar").is_err());
 }
 
 #[test]

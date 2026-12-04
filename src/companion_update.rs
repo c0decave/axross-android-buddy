@@ -722,6 +722,36 @@ pub fn jar_listed(version: &str, name: &str, jar: &[u8]) -> bool {
     setup::verified_file(version, name).is_some_and(|d| d == get::sha256(jar))
 }
 
+/// Whether *jar* is a helper of *kind* (`axross-adb-<kind>-X.Y.Z.jar`)
+/// that the signed `SHA256SUMS` of a verified companion release lists:
+/// trusted beside the helper's own hash pin (audio::helper, fastmode,
+/// display `verify`).
+pub fn jar_trusted(kind: &str, jar: &[u8]) -> bool {
+    let d = get::sha256(jar);
+    let prefix = format!("axross-adb-{kind}-");
+    setup::verified().iter().any(|r| {
+        r.files
+            .iter()
+            .any(|(n, h)| *h == d && n.starts_with(&prefix) && n.ends_with(".jar"))
+    })
+}
+
+// gui-worker: the helpers' workers only
+/// The helper of *kind* for this phone: the jar of the verified companion
+/// release installed on it, from the cache folder, checked against that
+/// release's signed `SHA256SUMS` (None: the phone's companion is no
+/// verified release, or its jar is not kept - the helper's own pinned jar
+/// is then looked for).
+pub fn phone_jar(dev: &Device, kind: &str) -> Option<Vec<u8>> {
+    let p = read_phone(dev, false, &Cancel::new()).ok()??;
+    let v = p.version.filter(|_| p.known)?.to_string();
+    let jar = cached_jar(&v, kind).map(|(_, b)| b);
+    if jar.is_some() {
+        log::info!("{kind} helper: the one of the companion {v} on the phone (signed SHA256SUMS)");
+    }
+    jar
+}
+
 // gui-worker: the helpers' workers only
 /// The helper of *kind* (`audio`, `mirror`, `display`) of the verified
 /// companion release *version*, from the cache folder, checked against its

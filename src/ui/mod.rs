@@ -378,6 +378,11 @@ impl App {
             self.settings.window = Some(size);
         }
         self.keep_settings();
+        // Ctrl+Q (⌘Q on macOS): Quit, as the File menu's - asked first
+        // while a change is written
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.request_quit(ctx);
+        }
         // closing while a fastboot change is written: asked first
         if ctx.input(|i| i.viewport().close_requested()) && self.busy() && !self.allow_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -918,6 +923,7 @@ impl App {
             appearance::notice_bar(ui, self);
             update::bar(ui, self);
             ui.horizontal_wrapped(|ui| {
+                self.file_menu(ui);
                 appearance::view_menu(ui, self);
                 update::help_menu(ui, self);
                 ui.separator();
@@ -995,6 +1001,25 @@ impl App {
         update::notes_window(&ui.ctx().clone(), self);
         self.ask_dialog(ui.ctx());
         self.quit_dialog(&ui.ctx().clone());
+    }
+
+    /// The File menu: the settings, and Quit (Ctrl+Q / ⌘Q).
+    fn file_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("File", |ui| {
+            if ui.button("Settings…").clicked() {
+                self.appearance.settings_open = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Quit").shortcut_text(files::shortcut("Ctrl+Q")))
+                .on_hover_text("Closes the window - asked first while a change is written")
+                .clicked()
+            {
+                ui.close();
+                self.request_quit(&ui.ctx().clone());
+            }
+        });
     }
 
     /// The connection log: why phones were lost or the server went, newest
@@ -1175,6 +1200,17 @@ impl App {
     /// CA overlay.
     pub fn busy(&self) -> bool {
         self.fb_panes.values().any(|p| p.busy()) || self.jobs.critical() > 0
+    }
+
+    /// Quit (the File menu, Ctrl+Q / ⌘Q): the window closes - or, while a
+    /// change is written that quitting would cut off, the question
+    /// "quit-busy" comes first, as for the window's own close button.
+    pub fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.busy() && !self.allow_quit {
+            self.quit_ask = true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn quit_dialog(&mut self, ctx: &egui::Context) {
@@ -1653,6 +1689,58 @@ impl Drop for App {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// The keyboard's shortcuts (Help → Keyboard shortcuts), as this
+/// platform names its keys.
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+Q", "Quit (asked first while a change is written)"),
+    (
+        "Ctrl+0 / Ctrl++ / Ctrl+-",
+        "The UI's scale: 100 %, larger, smaller",
+    ),
+    ("Tab", "Files: the other pane"),
+    (
+        "Arrows, Page Up/Down",
+        "Files: move in the list (Shift: select)",
+    ),
+    (
+        "Home / End",
+        "Files: the first row (the \"..\" row) / the last",
+    ),
+    ("Enter", "Files: open the folder or file (\"..\": up)"),
+    ("Backspace, Alt+Up", "Files: up one folder"),
+    ("Alt+Left / Alt+Right", "Files: back / forward"),
+    ("F5 / F6", "Files: copy / move to the other side"),
+    ("F2 / F7", "Files: rename / new folder"),
+    ("Del, F8", "Files: delete (asked first)"),
+    ("Ctrl+A / Ctrl+R", "Files: select all / refresh"),
+    ("Ctrl+C / Ctrl+X / Ctrl+V", "Files: copy / cut / paste"),
+    ("Alt+Enter", "Files: properties"),
+    ("Ctrl+Shift+C", "Files: copy the path"),
+    ("Ctrl+I", "Files: install the APK on this phone"),
+];
+
+/// The shortcuts as a list (the Help menu's), and where the hidden files
+/// are shown.
+pub fn shortcuts(ui: &mut Ui) {
+    egui::Grid::new("shortcuts")
+        .num_columns(2)
+        .striped(true)
+        .show(ui, |ui| {
+            for (keys, what) in SHORTCUTS {
+                ui.label(RichText::new(files::shortcut(keys)).monospace());
+                ui.label(*what);
+                ui.end_row();
+            }
+        });
+    ui.separator();
+    ui.label(
+        RichText::new(
+            "Hidden files (names with a dot first): the \"Hidden files\" box above the Files tab's panes. The \"..\" row: Settings → File manager.",
+        )
+        .weak(),
+    );
 }
 
 /// Earlier fastboot changes, as their journals say (an unfinished one

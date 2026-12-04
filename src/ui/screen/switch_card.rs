@@ -38,6 +38,10 @@ pub fn names(switch: &str) -> (&'static str, &'static str) {
             "Keeping the screen on",
             "Keep the screen on while the computer controls it",
         ),
+        "chat_copy" => (
+            "The chat copy",
+            "Keep a copy of new chat messages for the computer",
+        ),
         _ => ("A switch", "the switch"),
     }
 }
@@ -52,6 +56,7 @@ pub fn is_on(i: &LinkInfo, switch: &str) -> bool {
         "share" => i.share,
         "notifications" => i.notifications,
         "keep_awake" => i.keep_awake,
+        "chat_copy" => i.chat_copy,
         _ => false,
     }
 }
@@ -116,4 +121,18 @@ pub fn card(ui: &mut Ui, switch: &str, can_open: bool, opened: bool) -> Option<C
             ui.label(RichText::new(hint).color(pal.notice_text));
         });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every switch the companion has is named (the Companion tab lists
+    /// them all) - none falls back to "A switch".
+    #[test]
+    fn every_switch_has_its_name() {
+        for s in buddy_companion::setup::SWITCHES {
+            let (what, label) = super::names(s);
+            assert_ne!(what, "A switch", "{s}");
+            assert_ne!(label, "the switch", "{s}");
+        }
+    }
 }

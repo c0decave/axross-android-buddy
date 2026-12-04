@@ -95,7 +95,7 @@ fn main() {
         session(a).device.is_some()
     });
 
-    let shots: [(&str, &str, Shot); 8] = [
+    let shots: [(&str, &str, Shot); 10] = [
         ("screen", "dark", Shot::Screen),
         ("files", "light", Shot::Files),
         ("apps", "neon-dusk", Shot::Apps),
@@ -103,6 +103,8 @@ fn main() {
         ("companion", "light", Shot::Companion),
         ("network", "light", Shot::Network),
         ("certificates", "neon-dusk", Shot::Certs),
+        ("modem", "dark", Shot::Modem),
+        ("phones", "light", Shot::Phones),
         ("settings", "dark", Shot::Settings),
     ];
     for (name, theme, shot) in shots {
@@ -133,6 +135,8 @@ enum Shot {
     Companion,
     Network,
     Certs,
+    Modem,
+    Phones,
     Settings,
 }
 
@@ -255,6 +259,13 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
         let app = &mut h.state_mut().app;
         app.settings.theme = theme.into();
         app.appearance.settings_open = matches!(shot, Shot::Settings);
+        // (0.2.0) the several-phones view: both phones checked
+        app.multi.open = matches!(shot, Shot::Phones);
+        app.multi.checked = if app.multi.open {
+            app.sessions.keys().cloned().collect()
+        } else {
+            Default::default()
+        };
         let s = session_mut(app);
         s.tab = match shot {
             Shot::Screen | Shot::Settings => Tab::Screen,
@@ -264,6 +275,8 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             Shot::Companion => Tab::Companion,
             Shot::Network => Tab::Network,
             Shot::Certs => Tab::Certs,
+            Shot::Modem => Tab::Modem,
+            Shot::Phones => Tab::Files,
         };
     }
     settle(h);
@@ -408,15 +421,26 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             // (the demo's companion is the test suite's fake APK, not the
             // release: shown as the release it stands for, its pinned
             // digest - what a user of the release sees)
+            // - or, while the release the program needs is not out yet (a
+            // preview), as the development build a user accepted)
             {
+                use buddy_companion::setup::{NEEDED_RELEASE, PACKAGE, PINNED};
                 let s = session_mut(&mut h.state_mut().app);
                 let p = s.companion.probe.as_mut().unwrap();
-                let (release, sha256) = buddy_companion::setup::PINNED[0];
-                p.install = Install::Release {
-                    package: buddy_companion::setup::PACKAGE.into(),
-                    sha256: sha256.into(),
-                    release,
-                };
+                match PINNED.iter().find(|(v, _)| *v == NEEDED_RELEASE) {
+                    Some(&(release, sha256)) => {
+                        p.install = Install::Release {
+                            package: PACKAGE.into(),
+                            sha256: sha256.into(),
+                            release,
+                        }
+                    }
+                    None => {
+                        if let Install::Unknown { accepted, .. } = &mut p.install {
+                            *accepted = true;
+                        }
+                    }
+                }
             }
             h.get_by_label("Test the connection").click();
             steps_until(h, "the test", |a| {
@@ -436,6 +460,36 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
         Shot::Certs => {
             until_label(h, "Meridian Global Root R3");
             h.get_by_label_contains("Meridian Global Root R3").click();
+        }
+        Shot::Modem => {
+            // (the radio without root: dumpsys and the gsm.* properties of
+            // the demo phone - a test network, MCC 001)
+            steps_until(h, "the radio read", |a| {
+                let m = &session(a).modem;
+                m.info.is_some() && m.history.len() >= 2
+            });
+        }
+        Shot::Phones => {
+            steps_until(h, "the PC folder listed", |a| {
+                !a.multi.local.items.is_empty()
+            });
+            // (two photos picked: "Push 2 item(s) to each phone's folder")
+            let app = &mut h.state_mut().app;
+            for (n, name) in ["first-snow.jpg", "harbour-at-dusk.jpg"].iter().enumerate() {
+                let i = app
+                    .multi
+                    .local
+                    .items
+                    .iter()
+                    .position(|e| e.name == *name)
+                    .expect("the photo listed");
+                let m = if n == 0 {
+                    egui::Modifiers::NONE
+                } else {
+                    egui::Modifiers::COMMAND
+                };
+                app.multi.local.click(i, m);
+            }
         }
     }
 }
@@ -522,6 +576,7 @@ fn demo_phone(screen_jpeg: Vec<u8>) -> Phone {
     sdcard(&mut p);
     cacerts(&mut p);
     network(&mut p);
+    radio(&mut p);
     p.packages.retain(|x| x.name == "com.android.settings");
     p.packages.extend(apps());
     p.log = log();
@@ -540,6 +595,19 @@ fn demo_phone(screen_jpeg: Vec<u8>) -> Phone {
         share: false,
         keep_awake_optin: false,
         can_show_optin: true,
+        // (0.3.0: revision 5 - the radio's state for the Modem tab; the
+        // fake says revision 5 with it)
+        telephony_info: Some(json!({
+            "subscriptions": [{
+                "sub_id": 1, "slot_index": 0, "operator_name": "Demo Mobile",
+                "operator_numeric": "00101", "sim_state": "ready", "roaming": false,
+                "data_network_type": "lte", "voice_network_type": "lte",
+                "override_network_type": null,
+                "signal": {"level": 3, "lte": {"rsrp": -96, "rsrq": -11, "rssnr": 14, "rssi": -65},
+                           "nr": null, "gsm": null, "wcdma": null}
+            }],
+            "cells": null, "cells_reason": "no_location_permission"
+        })),
         ..FakeCompanion::new()
     };
     let mut p = p.with_companion(c);
@@ -1043,6 +1111,29 @@ fn messages() -> std::collections::BTreeMap<u64, Vec<Value>> {
 }
 
 // --------------------------------------------------------------- network
+
+/// The radio the Modem tab reads without root: an invented operator on
+/// the test network (MCC 001, MNC 01), LTE (tests/modem_gui.rs's dumpsys).
+fn radio(p: &mut Phone) {
+    p.dumpsys
+        .insert("telephony.registry".into(), RADIO_REGISTRY.into());
+    for (k, v) in [
+        ("gsm.operator.alpha", "Demo Mobile"),
+        ("gsm.operator.numeric", "00101"),
+        ("gsm.network.type", "LTE"),
+        ("gsm.sim.state", "READY"),
+    ] {
+        p.props.insert(k.into(), v.into());
+    }
+}
+
+const RADIO_REGISTRY: &str = "last known state:
+  Phone Id=0
+  mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=0(IN_SERVICE), mChannelNumber=1300, mOperatorAlphaLong=Demo Mobile, mOperatorAlphaShort=Demo, getRilVoiceRadioTechnology=14(LTE), getRilDataRadioTechnology=14(LTE), isUsingCarrierAggregation=false, mNetworkRegistrationInfos=[NetworkRegistrationInfo{ domain=PS transportType=WWAN registrationState=HOME roamingType=NOT_ROAMING accessNetworkTechnology=LTE rejectCause=0 emergencyEnabled=false availableServices=[DATA] cellIdentity=CellIdentityLte:{ mCi=*** mPci=*** mTac=*** mEarfcn=1300 mBands=[3] mBandwidth=20000 mMcc=001 mMnc=01 mAlphaLong=Demo Mobile mAlphaShort=Demo mAdditionalPlmns={} mCsgInfo=null} nrState=NONE rRplmn=00101 isUsingCarrierAggregation=false}], mNrFrequencyRange=0}
+  mSignalStrength=SignalStrength:{mCdma=CellSignalStrengthCdma: cdmaDbm=2147483647 cdmaEcio=2147483647 evdoDbm=2147483647 evdoEcio=2147483647 evdoSnr=2147483647 level=0,mGsm=CellSignalStrengthGsm: rssi=2147483647 ber=2147483647 mTa=2147483647 mLevel=0,mWcdma=CellSignalStrengthWcdma: ss=2147483647 ber=2147483647 rscp=2147483647 ecno=2147483647 level=0,mTdscdma=CellSignalStrengthTdscdma: rssi=2147483647 ber=2147483647 rscp=2147483647 level=0,mLte=CellSignalStrengthLte: rssi=-65 rsrp=-96 rsrq=-11 rssnr=14 cqiTableIndex=2147483647 cqi=2147483647 ta=2147483647 level=3 parametersUseForLevel=0,mNr=CellSignalStrengthNr:{ csiRsrp = 2147483647 csiRsrq = 2147483647 csiCqiTableIndex = 2147483647 csiCqiReport = [] ssRsrp = 2147483647 ssRsrq = 2147483647 ssSinr = 2147483647 level = 0 parametersUseForLevel = 0 timingAdvance = 2147483647 },primary=CellSignalStrengthLte,voice RAT=13,data RAT=13}
+  mCellInfo=[CellInfoLte:{mRegistered=YES mTimeStamp=1234567890ns mCellConnectionStatus=1 CellIdentityLte:{ mCi=26893313 mPci=287 mTac=48003 mEarfcn=1300 mBands=[3] mBandwidth=20000 mMcc=001 mMnc=01 mAlphaLong=Demo Mobile mAlphaShort=Demo mAdditionalPlmns={} mCsgInfo=null} CellSignalStrengthLte: rssi=-65 rsrp=-96 rsrq=-11 rssnr=14 cqiTableIndex=2147483647 cqi=2147483647 ta=2147483647 level=3 parametersUseForLevel=0}, CellInfoLte:{mRegistered=NO mTimeStamp=1234567890ns mCellConnectionStatus=0 CellIdentityLte:{ mCi=2147483647 mPci=101 mTac=2147483647 mEarfcn=6300 mBands=[] mBandwidth=2147483647 mMcc=null mMnc=null mAlphaLong= mAlphaShort= mAdditionalPlmns={} mCsgInfo=null} CellSignalStrengthLte: rssi=2147483647 rsrp=-110 rsrq=-14 rssnr=2147483647 cqiTableIndex=2147483647 cqi=2147483647 ta=2147483647 level=1 parametersUseForLevel=0}]
+  mTelephonyDisplayInfo=TelephonyDisplayInfo {network=LTE, overrideNetwork=NONE, isRoaming=false}
+";
 
 fn network(p: &mut Phone) {
     // (addresses from the documentation ranges: 192.0.2.0/24,

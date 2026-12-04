@@ -230,6 +230,7 @@ impl CompanionPane {
                     "share" => o.share,
                     "notifications" => o.notifications,
                     "keep_awake" => o.keep_awake,
+                    "chat_copy" => o.chat_copy,
                     _ => false,
                 };
                 (*s, on)

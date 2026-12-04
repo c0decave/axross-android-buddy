@@ -298,6 +298,8 @@ pub struct LinkInfo {
     pub clipboard_clear: bool,
     pub keep_awake_cap: bool,
     pub keep_awake: bool,
+    /// Revision 5: the chat copy's switch (the Messages tab's RCS chats).
+    pub chat_copy: bool,
     /// Review 5: input.check - an editing key is checked against the
     /// typing run's field before it goes.
     pub check: bool,
@@ -888,6 +890,7 @@ impl Supervisor {
             clipboard_clear: h.has("clipboard.clear"),
             keep_awake_cap: h.has("keep_awake"),
             keep_awake: h.optins.keep_awake,
+            chat_copy: h.optins.chat_copy,
             check: h.has("input.check"),
             key: h.has("input.key"),
             show_optin: h.has("optins.show"),
@@ -1280,6 +1283,7 @@ impl Supervisor {
         self.info.share = b("share", self.info.share);
         self.info.notifications = b("notifications", self.info.notifications);
         self.info.keep_awake = b("keep_awake", self.info.keep_awake);
+        self.info.chat_copy = b("chat_copy", self.info.chat_copy);
         if self.info.keep_awake != before.keep_awake {
             // (switched off: the companion let the lock go; on: asked for
             // at the next tick, not after AWAKE_RENEW)

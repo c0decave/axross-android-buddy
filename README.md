@@ -24,6 +24,10 @@ in Rust (egui); the window never hangs.
   </tr>
   <tr>
     <td><img src="docs/screenshots/companion.png" alt="Companion: the companion app's status, switches, permissions and services on the phone (Light theme)"></td>
+    <td><img src="docs/screenshots/modem.png" alt="Modem: the phone's radio without root - operator, LTE, signal with its history, the serving and neighbour cells"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/phones.png" alt="Several phones: two phones checked, two photos picked to push to each one (Light theme)"></td>
     <td></td>
   </tr>
 </table>

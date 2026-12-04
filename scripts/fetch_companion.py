@@ -2,15 +2,16 @@
 crates/buddy-companion/src/setup.rs names as NEEDED_RELEASE, downloaded from
 its GitHub release by its tag and checked against the SHA-256 PINNED there
 for it. A mismatch (or any failure) fails the release - nothing unchecked is
-ever packed. With --audio or --mirror: an ADB helper's jar instead, a
-release asset of the companion - the phone audio's
-(axross-adb-audio-<AUDIO_RELEASE>.jar, pinned in src/audio/helper.rs) or
-the ADB fast mode's (axross-adb-mirror-<MIRROR_RELEASE>.jar, pinned in
-src/fastmode.rs).
+ever packed. With --audio, --mirror or --display: an ADB helper's jar
+instead, a release asset of the companion - the phone audio's
+(axross-adb-audio-<AUDIO_RELEASE>.jar, pinned in src/audio/helper.rs), the
+ADB fast mode's (axross-adb-mirror-<MIRROR_RELEASE>.jar, src/fastmode.rs)
+or the screen-off helper (axross-adb-display-<DISPLAY_RELEASE>.jar,
+src/display.rs).
 
-    python3 scripts/fetch_companion.py [--audio | --mirror] OUTDIR
+    python3 scripts/fetch_companion.py [--audio | --mirror | --display] OUTDIR
         writes OUTDIR/<the file> and prints its path
-    python3 scripts/fetch_companion.py [--audio | --mirror] --check FILE
+    python3 scripts/fetch_companion.py [--audio | --mirror | --display] --check FILE
         exits 1 unless FILE is the pinned release (no network)
 """
 
@@ -29,6 +30,7 @@ SETUP = ROOT / "crates" / "buddy-companion" / "src" / "setup.rs"
 HELPERS = {
     "audio": (ROOT / "src" / "audio" / "helper.rs", "AUDIO_RELEASE", "the phone audio's helper"),
     "mirror": (ROOT / "src" / "fastmode.rs", "MIRROR_RELEASE", "the fast mode's helper"),
+    "display": (ROOT / "src" / "display.rs", "DISPLAY_RELEASE", "the screen-off helper"),
 }
 REPOSITORY = "c0decave/axross-android-companion"
 MAX_BYTES = 64 << 20

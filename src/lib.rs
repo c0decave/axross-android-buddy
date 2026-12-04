@@ -5,10 +5,12 @@
 pub mod adapt;
 pub mod audio;
 pub mod backoff;
+pub mod bugreport;
 pub mod companion_get;
 pub mod companion_status;
 pub mod connlog;
 pub mod detach;
+pub mod display;
 pub mod fastmode;
 pub mod fb;
 pub mod fileops;
@@ -28,6 +30,7 @@ pub mod ops;
 pub mod rcs;
 pub mod secret;
 pub mod settings;
+pub mod switches;
 pub mod texture;
 pub mod theme;
 pub mod unlock;
@@ -60,6 +63,12 @@ const _: () = assert!(
 const _: () = assert!(
     buddy_media::openh264::pinned_for(buddy_media::openh264::TARGET),
     "OpenH264 is not pinned for this platform (buddy_media::openh264::PLATFORMS): run scripts/pin_openh264.py before a release"
+);
+// ... nor while the screen-off helper has none (display::PINNED).
+#[cfg(feature = "release")]
+const _: () = assert!(
+    display::pinned(display::DISPLAY_RELEASE),
+    "the screen-off helper (display::DISPLAY_RELEASE) is not in display::PINNED: pin its SHA-256 before a release"
 );
 pub mod ui;
 

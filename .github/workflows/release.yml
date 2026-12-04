@@ -102,7 +102,7 @@ jobs:
         run: python3 scripts/glibc_floor.py target/release/axross-android-buddy 2.34
       - name: The third-party licences as checked in are Cargo.lock's
         run: python3 scripts/third_party_licenses.py --target x86_64-unknown-linux-gnu --check THIRD_PARTY_LICENSES.md
-      - name: The companion APK and the ADB helpers the release ships (the phone audio's, the fast mode's; its GitHub release by tag, checked against the pinned SHA-256s - a mismatch fails the release)
+      - name: The companion APK and the ADB helpers the release ships (the phone audio's, the fast mode's, the screen-off one; its GitHub release by tag, checked against the pinned SHA-256s - a mismatch fails the release)
         # (the fetch's own failure fails the step: a command substitution
         # inside echo hid it - 012-security I5)
         run: |
@@ -116,6 +116,9 @@ jobs:
           jar=$(python3 scripts/fetch_companion.py --mirror companion)
           test -s "$jar"
           echo "MIRROR_JAR=$jar" >> "$GITHUB_ENV"
+          jar=$(python3 scripts/fetch_companion.py --display companion)
+          test -s "$jar"
+          echo "DISPLAY_JAR=$jar" >> "$GITHUB_ENV"
       - name: Packed (the program, the companion APK, LICENSE, the third-party licences, the desktop entry)
         run: scripts/pack_release.sh target/release/axross-android-buddy "axross-android-buddy-$VERSION-linux-x86_64" dist THIRD_PARTY_LICENSES.md linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -154,7 +157,7 @@ jobs:
           lipo -info pack/axross-android-buddy
           lipo -info pack/axross-android-buddy | grep -q arm64
           lipo -info pack/axross-android-buddy | grep -q x86_64
-      - name: The companion APK and the ADB helpers the release ships (the phone audio's, the fast mode's; its GitHub release by tag, checked against the pinned SHA-256s - a mismatch fails the release)
+      - name: The companion APK and the ADB helpers the release ships (the phone audio's, the fast mode's, the screen-off one; its GitHub release by tag, checked against the pinned SHA-256s - a mismatch fails the release)
         # (the fetch's own failure fails the step: a command substitution
         # inside echo hid it - 012-security I5)
         run: |
@@ -168,6 +171,9 @@ jobs:
           jar=$(python3 scripts/fetch_companion.py --mirror companion)
           test -s "$jar"
           echo "MIRROR_JAR=$jar" >> "$GITHUB_ENV"
+          jar=$(python3 scripts/fetch_companion.py --display companion)
+          test -s "$jar"
+          echo "DISPLAY_JAR=$jar" >> "$GITHUB_ENV"
       - name: Packed (the binary, the companion APK, LICENSE, the third-party licences)
         run: scripts/pack_release.sh pack/axross-android-buddy "axross-android-buddy-$VERSION-macos-universal" dist THIRD_PARTY_LICENSES-macos.md
       - name: axross-android-buddy.app in a DMG
@@ -214,7 +220,7 @@ jobs:
           if ($deps -match '(?i)VCRUNTIME140') { Write-Error "linked against VCRUNTIME140.dll"; exit 1 }
       - name: The third-party licences as checked in are Cargo.lock's
         run: python scripts/third_party_licenses.py --target x86_64-pc-windows-msvc --check THIRD_PARTY_LICENSES-windows.md
-      - name: The companion APK and the ADB helpers the release ships (the phone audio's, the fast mode's; its GitHub release by tag, checked against the pinned SHA-256s - a mismatch fails the release)
+      - name: The companion APK and the ADB helpers the release ships (the phone audio's, the fast mode's, the screen-off one; its GitHub release by tag, checked against the pinned SHA-256s - a mismatch fails the release)
         shell: bash
         run: |
           set -euo pipefail
@@ -227,6 +233,9 @@ jobs:
           jar=$(python scripts/fetch_companion.py --mirror companion)
           test -s "$jar"
           echo "MIRROR_JAR=$jar" >> "$GITHUB_ENV"
+          jar=$(python scripts/fetch_companion.py --display companion)
+          test -s "$jar"
+          echo "DISPLAY_JAR=$jar" >> "$GITHUB_ENV"
       # (the README, SECURITY.md and CHANGELOG.md with their links into the
       # repository as GitHub URLs at the tag: scripts/release_docs.py, as
       # for Linux and macOS)
@@ -242,6 +251,8 @@ jobs:
           $jar = Split-Path $env:AUDIO_JAR -Leaf
           Copy-Item $env:MIRROR_JAR "pack/$name/"
           $mjar = Split-Path $env:MIRROR_JAR -Leaf
+          Copy-Item $env:DISPLAY_JAR "pack/$name/"
+          $djar = Split-Path $env:DISPLAY_JAR -Leaf
           Copy-Item docs/OPENH264-BINARY-LICENSE.txt "pack/$name/"
           Copy-Item THIRD_PARTY_LICENSES-windows.md "pack/$name/THIRD_PARTY_LICENSES.md"
           python scripts/release_docs.py "pack/$name"
@@ -250,7 +261,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Error "a link of the packed documents points at nothing"; exit 1 }
           Compress-Archive -Path "pack/$name" -DestinationPath "dist/$name.zip"
           $files = (Get-ChildItem "pack/$name").Name
-          foreach ($f in "axross-android-buddy.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "SECURITY.md", "CHANGELOG.md", "COMPANION.txt", $apk, $jar, $mjar, "OPENH264-BINARY-LICENSE.txt") {
+          foreach ($f in "axross-android-buddy.exe", "LICENSE", "THIRD_PARTY_LICENSES.md", "README.md", "SECURITY.md", "CHANGELOG.md", "COMPANION.txt", $apk, $jar, $mjar, $djar, "OPENH264-BINARY-LICENSE.txt") {
             if ($files -notcontains $f) { Write-Error "$f missing from the zip"; exit 1 }
           }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

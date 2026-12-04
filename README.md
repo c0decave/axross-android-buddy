@@ -1,11 +1,13 @@
 # axross-android-buddy
 
 Full control of an Android phone from the desktop: its live screen with
-mouse and keyboard (and its sound, if you like), files both ways and
-from phone to phone, actions on several phones at once, apps, messages,
-a modem view, Logcat, a shell, the network, certificates and device
-info - over USB or Wi-Fi debugging, for Linux, macOS and Windows. Written
-in Rust (egui); the window never hangs.
+mouse and keyboard (and its sound, if you like; the phone's own screen
+can stay dark while mirrored), files both ways and from phone to phone,
+actions on several phones at once, apps, messages, a modem view, Logcat,
+a shell, the network, certificates and device info, quick switches (dark
+mode, animations, display size, radios - restored with one click) and a
+one-click bug report - over USB or Wi-Fi debugging, for Linux, macOS and
+Windows. Written in Rust (egui); the window never hangs.
 
 ![The live screen with remote control](docs/screenshots/screen.png)
 

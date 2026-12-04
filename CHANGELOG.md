@@ -8,14 +8,15 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 ## 0.2.0-preview.1 - unreleased
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast
-mode), Wireless ADB, a tab of its own for the companion,
-wake and unlock from the computer, the Modem tab, why messages are
-missing and RCS chats, the phone's sound on the computer, files from
-phone to phone and actions on several phones at once. It needs the
-companion 0.3.0 (protocol 2, revision 5, and its ADB helpers' jars),
-which is not released yet: until its SHA-256 and each helper's are
-pinned, a release build refuses to compile (debug builds and the tests
-use the fakes).
+mode), the phone's screen dark while mirrored, quick switches and a one-
+click bug report (a Tools tab), Wireless ADB, a tab of its own for the
+companion, wake and unlock from the computer, the Modem tab, why
+messages are missing and RCS chats, the phone's sound on the computer,
+files from phone to phone and actions on several phones at once. It
+needs the companion 0.3.0 (protocol 2, revision 5, and its ADB helpers'
+jars), which is not released yet: until its SHA-256 and each helper's
+are pinned, a release build refuses to compile (debug builds and the
+tests use the fakes).
 
 ### Wireless ADB
 
@@ -305,6 +306,44 @@ includes them.
   an H.264 test stream of its own (I_PCM + P_Skip, with a decoder for that
   subset) and the fast mode's helper.
 
+### Tools: the phone's screen off, quick switches, a bug report
+
+- **Phone screen off while mirroring** (as scrcpy's `--turn-screen-off`):
+  a "📴 Phone screen off" toggle in the live view's toolbar turns the
+  phone's own display dark while the view goes on here, and back on at
+  any time; the setting "Turn the phone's screen off when the view
+  starts" (off by default) does it by itself. The display comes back when
+  the toggle is turned off, the view stops or fails, the phone is
+  unplugged, or the program quits - and if the program crashes or the
+  cable goes, the phone's side does it. A small helper from the
+  companion's release (`axross-adb-display`, pinned by SHA-256, checked
+  before every push and on the phone, deleted at once) sets the display's
+  power the way scrcpy does per Android version (8-9: the built-in
+  display; 10-13: every physical display through SurfaceControl; 14+:
+  DisplayControl); a guard process on the phone restores it should the
+  helper itself die. The phone's power button wins (the toggle goes off).
+  [Phone screen off](docs/README-full.md#phone-screen-off-while-mirroring).
+- **Quick switches** (the new **Tools** tab): dark theme, animations,
+  display size (with reset), font size, screen timeout, "Stay awake while
+  charging", "Show taps", "Pointer location", "Show layout bounds", "Debug
+  GPU overdraw", the developer options (shown, and opened on the phone),
+  Wi-Fi, Bluetooth, mobile data and airplane mode. Each shows the phone's
+  value, read on a worker; a change is one click and is read back - one
+  the phone does not allow from ADB is said so, with the reason where it
+  is known (airplane mode before Android 11, the dark theme before 10,
+  Wi-Fi and airplane mode over wireless debugging, which they would cut).
+  **Restore what buddy changed** puts every switch back as it was before
+  buddy's first change, from a journal per phone (`switch-journal.json`
+  beside the settings, 0600) - also after a restart or a crash.
+  [Quick switches](docs/README-full.md#quick-switches).
+- **One-click bug report** (Tools tab): `bugreportz -p` on the phone (what
+  `adb bugreport` runs) with its progress, then the ZIP copied into a
+  folder of yours (0600, a new name, never over a file; a size estimate
+  from the phone's earlier reports), the phone's copy deleted if you wish
+  (on by default). Cancel at any time; nothing half is left. A notice
+  says what a bug report holds; it is never uploaded anywhere.
+  [Bug report](docs/README-full.md#bug-report), SECURITY.md.
+
 ### The release, the tests
 
 - **A pre-release version** (`0.2.0-preview.1`): published as a GitHub
@@ -316,9 +355,11 @@ includes them.
   pre-release").
 - **The companion 0.3.0** is the release the live view needs
   (`setup::NEEDED_RELEASE`); its digest and each ADB helper's are pinned
-  once it is out. The release archives carry the helpers' jars beside the
-  program (`scripts/fetch_companion.py --audio | --mirror`, each checked
-  against its pin), and the release gate refuses while any pin is empty.
+  once it is out. The release archives carry the three helpers' jars
+  beside the program (`scripts/fetch_companion.py --audio | --mirror |
+  --display`, each checked against its pin), and the release gate refuses
+  while any of the four pins (the APK, the audio, mirror and display
+  jars) - or OpenH264's for the platform - is empty.
 - **Tests:** the waits on workers in the GUI tests fail only after four
   times their limit on a loaded machine (v0.1.2's release build missed
   `until(5 s, "said")` once on ubuntu); every frame's CPU and wall budget

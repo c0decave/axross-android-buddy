@@ -6,6 +6,7 @@
 //! the view.
 
 pub mod audio_row;
+pub mod screen_off;
 pub mod switch_card;
 
 use std::path::Path;
@@ -125,6 +126,8 @@ pub struct ScreenPane {
     pub switch_opened: bool,
     /// Phone audio here (off by default; goes with the live view).
     pub audio: audio_row::AudioPane,
+    /// The phone's own display off while the view runs (crate::display).
+    pub screen_off: screen_off::ScreenOff,
 }
 
 impl Default for ScreenPane {
@@ -180,6 +183,7 @@ impl Default for ScreenPane {
             switch_card: None,
             switch_opened: false,
             audio: audio_row::AudioPane::default(),
+            screen_off: Default::default(),
         }
     }
 }
@@ -232,6 +236,15 @@ impl ScreenPane {
         self.secure = None;
         self.switch_card = None;
         self.switch_opened = false;
+        // (the phone's display back on: the helper ends with the view)
+        self.screen_off.stop();
+    }
+
+    /// The screen-off helper started or ended as the toggle and the view
+    /// say (every frame, whichever tab shows: ui::App::logic).
+    pub fn tick_screen_off(&mut self, jobs: &Jobs, dev: Option<&Device>) {
+        let link = self.link.as_ref().map(|l| l.id);
+        self.screen_off.tick(jobs, dev, link, self.state);
     }
 
     pub fn event(&mut self, ev: LinkEvent) {
@@ -368,6 +381,7 @@ impl ScreenPane {
         self.audio.ui(ui, jobs, key, dev, live);
         self.fast_notice(ui, jobs, key, dev);
         self.codec_row(ui, jobs);
+        self.screen_off.row(ui, jobs);
         self.messenger_bar(ui, pc);
         if let Some(t) = &self.secure {
             let pal = crate::theme::palette(ui.ctx());
@@ -431,6 +445,8 @@ impl ScreenPane {
             } else if ui.button("⏹ Stop").clicked() {
                 self.stop();
             }
+            let can = self.link.is_some() && screen_off::live(self.state);
+            self.screen_off.toggle(ui, can);
             ui.separator();
             for (label, action) in [
                 ("◀ Back", "back"),

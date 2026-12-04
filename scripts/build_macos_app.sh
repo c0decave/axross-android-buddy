@@ -14,8 +14,9 @@
 # against its pin when it was downloaded (scripts/fetch_companion.py) - into
 # the .app's Resources (where the program looks for it) and beside the .app
 # in the DMG, with packaging/COMPANION.txt.
-# AUDIO_JAR and MIRROR_JAR (required): the ADB helpers - the phone audio's
-# (scripts/fetch_companion.py --audio) and the fast mode's (--mirror) - into
+# AUDIO_JAR, MIRROR_JAR and DISPLAY_JAR (required): the ADB helpers - the
+# phone audio's (scripts/fetch_companion.py --audio), the fast mode's
+# (--mirror) and the screen-off one (--display) - into
 # the .app's Resources (where the program looks for them), with Cisco's
 # OpenH264 binary licence.
 # APP_ONLY=1 builds the .app alone (no hdiutil: for a check on any system).
@@ -37,8 +38,10 @@ case "$APK_NAME" in
 esac
 AUDIO="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
 MIRROR="${MIRROR_JAR:?MIRROR_JAR: the fast mode helper the release ships (scripts/fetch_companion.py --mirror)}"
+DISPLAY="${DISPLAY_JAR:?DISPLAY_JAR: the screen-off helper the release ships (scripts/fetch_companion.py --display)}"
 AUDIO_NAME="$(basename -- "$AUDIO")"
 MIRROR_NAME="$(basename -- "$MIRROR")"
+DISPLAY_NAME="$(basename -- "$DISPLAY")"
 case "$AUDIO_NAME" in
     axross-adb-audio-*.jar) ;;
     *) echo "::error::$AUDIO_NAME is not the audio helper's name" >&2; exit 1 ;;
@@ -46,6 +49,10 @@ esac
 case "$MIRROR_NAME" in
     axross-adb-mirror-*.jar) ;;
     *) echo "::error::$MIRROR_NAME is not the fast mode helper's name" >&2; exit 1 ;;
+esac
+case "$DISPLAY_NAME" in
+    axross-adb-display-*.jar) ;;
+    *) echo "::error::$DISPLAY_NAME is not the screen-off helper's name" >&2; exit 1 ;;
 esac
 
 APP="$OUTDIR/axross-android-buddy.app"
@@ -57,6 +64,7 @@ install -m 0644 -- "$THIRD" "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 install -m 0644 -- "$APK" "$APP/Contents/Resources/$APK_NAME"
 install -m 0644 -- "$AUDIO" "$APP/Contents/Resources/$AUDIO_NAME"
 install -m 0644 -- "$MIRROR" "$APP/Contents/Resources/$MIRROR_NAME"
+install -m 0644 -- "$DISPLAY" "$APP/Contents/Resources/$DISPLAY_NAME"
 install -m 0644 -- "$HERE/docs/OPENH264-BINARY-LICENSE.txt" "$APP/Contents/Resources/OPENH264-BINARY-LICENSE.txt"
 install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$APP/Contents/Resources/COMPANION.txt"
 # (macOS takes the bundle's versions as numbers only, "X.Y.Z": a

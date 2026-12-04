@@ -82,6 +82,53 @@ fn the_helper_and_openh264_are_pinned_for_a_release() {
     }
 }
 
+/// The screen-off helper is pinned for a release too (src/lib.rs refuses
+/// to compile otherwise) - with the companion APK, the audio helper and
+/// the fast mode's helper above, all four of the companion release's
+/// files.
+#[test]
+fn the_screen_off_helper_is_pinned_for_a_release() {
+    use axross_android_buddy::display::{DISPLAY_RELEASE, PINNED, pinned};
+    assert!(
+        PINNED
+            .iter()
+            .all(|(_, d)| d.len() == 64 && d.bytes().all(|c| c.is_ascii_hexdigit()))
+    );
+    let ok = pinned(DISPLAY_RELEASE);
+    if cfg!(feature = "release") || std::env::var("BUDDY_RELEASE_GATE").as_deref() == Ok("1") {
+        assert!(
+            ok,
+            "the screen-off helper {DISPLAY_RELEASE} is not pinned: no release"
+        );
+    } else if !ok {
+        eprintln!(
+            "release gate: the screen-off helper {DISPLAY_RELEASE} is not pinned yet - a release is refused"
+        );
+    }
+}
+
+/// The four pins a release needs are each refused at compile time by
+/// src/lib.rs's release gate (`--features release`).
+#[test]
+fn the_release_build_refuses_every_empty_pin() {
+    let lib = file("src/lib.rs");
+    for gate in [
+        "buddy_companion::setup::pinned(buddy_companion::setup::NEEDED_RELEASE)",
+        "audio::helper::pinned(audio::helper::AUDIO_RELEASE)",
+        "fastmode::pinned(fastmode::MIRROR_RELEASE)",
+        "display::pinned(display::DISPLAY_RELEASE)",
+        "buddy_media::openh264::pinned_for(buddy_media::openh264::TARGET)",
+    ] {
+        let at = lib.find(gate).unwrap_or_else(|| panic!("no gate {gate}"));
+        let before = &lib[..at];
+        let assert_at = before.rfind("const _: () = assert!(").expect("an assert");
+        assert!(
+            before[..assert_at].trim_end().ends_with("#[cfg(feature = \"release\")]"),
+            "{gate}: not a release build's gate"
+        );
+    }
+}
+
 /// Review 2, N-L9: the tests' "any companion" switch is off in a release.
 #[test]
 fn the_tests_trust_switch_is_debug_only() {
@@ -606,7 +653,11 @@ fn every_archive_packs_the_documents_with_working_links() {
 
 /// The ADB helpers a release ships beside the program: each one's
 /// fetch_companion.py flag and the variable that carries its jar.
-const HELPERS: [(&str, &str); 2] = [("audio", "AUDIO_JAR"), ("mirror", "MIRROR_JAR")];
+const HELPERS: [(&str, &str); 3] = [
+    ("audio", "AUDIO_JAR"),
+    ("mirror", "MIRROR_JAR"),
+    ("display", "DISPLAY_JAR"),
+];
 
 /// Every platform's archive carries the companion APK the program needs:
 /// downloaded by its tag and checked against the pinned SHA-256
@@ -788,6 +839,10 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         axross_android_buddy::fastmode::jar_name(axross_android_buddy::fastmode::MIRROR_RELEASE);
     let mirror = tmp.join(&mirror_name);
     std::fs::write(&mirror, b"PK stand-in").unwrap();
+    let display_name =
+        axross_android_buddy::display::jar_name(axross_android_buddy::display::DISPLAY_RELEASE);
+    let display = tmp.join(&display_name);
+    std::fs::write(&display, b"PK stand-in").unwrap();
     let name = format!("axross-android-buddy-{v}-linux-x86_64");
     let out = tmp.join("dist");
     let st = Command::new("bash")
@@ -800,6 +855,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .env("COMPANION_APK", &apk)
         .env("AUDIO_JAR", &jar)
         .env("MIRROR_JAR", &mirror)
+        .env("DISPLAY_JAR", &display)
         .status()
         .expect("bash");
     assert!(st.success(), "pack_release.sh failed");
@@ -819,6 +875,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         "COMPANION.txt",
         jar_name.as_str(),
         mirror_name.as_str(),
+        display_name.as_str(),
         "OPENH264-BINARY-LICENSE.txt",
     ] {
         assert!(x.join(&name).join(f).is_file(), "{f} is not in the tarball");
@@ -836,6 +893,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .env("COMPANION_APK", &apk)
         .env("AUDIO_JAR", &jar)
         .env("MIRROR_JAR", &mirror)
+        .env("DISPLAY_JAR", &display)
         .status()
         .expect("bash");
     assert!(st.success(), "build_macos_app.sh failed");
@@ -856,7 +914,11 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
             .join(&apk_name)
             .is_file()
     );
-    for (jar, what) in [(&jar_name, "audio"), (&mirror_name, "fast mode")] {
+    for (jar, what) in [
+        (&jar_name, "audio"),
+        (&mirror_name, "fast mode"),
+        (&display_name, "screen-off"),
+    ] {
         assert!(
             stage
                 .join("axross-android-buddy.app/Contents/Resources")

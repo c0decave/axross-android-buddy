@@ -17,6 +17,11 @@ pub(crate) trait Sink {
     fn input(&mut self, n: usize) -> io::Result<Vec<u8>>;
     /// Blocks until the client closes the stream.
     fn wait_closed(&mut self);
+    /// Some input as it comes (exec only): Ok(None) when nothing came
+    /// within `wait`, Ok(Some(0)) at its end (crate::tools' display helper).
+    fn input_some(&mut self, _buf: &mut [u8], _wait: Duration) -> io::Result<Option<usize>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 struct V2<'a>(&'a mut Peer);
@@ -72,6 +77,24 @@ impl Sink for Raw<'_> {
     fn wait_closed(&mut self) {
         let mut b = [0u8; 256];
         while matches!(self.peer.stream.read(&mut b), Ok(n) if n > 0) {}
+    }
+    fn input_some(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<Option<usize>> {
+        self.peer.stream.set_read_timeout(Some(wait))?;
+        let r = self.peer.stream.read(buf);
+        let _ = self.peer.stream.set_read_timeout(None);
+        match r {
+            Ok(n) => Ok(Some(n)),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            // (a reset is an end too: the client went)
+            Err(_) => Ok(Some(0)),
+        }
     }
 }
 
@@ -251,6 +274,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         .commands
         .push(words.iter().map(|w| s(w)).collect::<Vec<_>>().join(" "));
     let ph = &slot.phone;
+    // (the switches, the screen-off helper, bug reports: crate::tools)
+    if let Some(r) = crate::tools::run(slot, &name, args, sink) {
+        return r;
+    }
     if let Some(cp) = name.strip_prefix("CLASSPATH=")
         && args.first().is_some_and(|a| a == b"app_process")
     {

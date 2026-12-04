@@ -25,6 +25,7 @@ pub mod screen;
 mod shell;
 mod sync;
 pub mod telephony;
+pub mod tools;
 mod wifi;
 
 pub use wifi::MdnsMode;
@@ -34,6 +35,7 @@ pub use keyguard::{FakeKeyguard, FakeLock};
 pub use modem::{FakeModem, Reply};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
 pub use screen::BenchScreen;
+pub use tools::{FakeBugreport, FakeTools};
 
 /// The 1x1 PNG the fake's screencap gives.
 pub fn phone_png() -> &'static [u8] {

@@ -274,6 +274,10 @@ const STREAMS: &[&str] = &[
     "modem",
     "modem-info",
     "audio",
+    // (the screen-off helper for as long as the display is off; a bug
+    // report for minutes: src/display.rs, src/bugreport.rs)
+    "display",
+    "bugreport",
 ];
 
 /// Changes the user asked for: closing the program does not cancel them -
@@ -323,6 +327,8 @@ const INTERACTIVE: &[&str] = &[
     "modem-ports",
     "modem-devinfo",
     "audio-devices",
+    "switches",
+    "bugreport-estimate",
 ];
 
 /// A local listing written off after this (a dead network mount blocks a

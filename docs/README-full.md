@@ -622,6 +622,107 @@ ends with the view, an unplug or the program.
 - **Requirements.** Android 11 (keep playing: 13). Linux needs ALSA's
   `libasound.so.2` (on every desktop).
 
+## Phone screen off while mirroring
+
+The phone's own display dark while its screen is mirrored here, as with
+scrcpy's `--turn-screen-off`: the phone is not locked and does not sleep,
+the view and control go on, only its panel is off - for a phone on the
+desk, to save its battery and keep its screen from others' eyes.
+
+- **📴 Phone screen off** in the live view's toolbar turns it off and on
+  at any time, while the view shows the phone's screen (not while the
+  phone asks for the capture's consent: that needs its screen). **Turn
+  the phone's screen off when the view starts** (under the toolbar, off by
+  default, kept in the settings) does it once the first picture comes.
+- **It comes back on** when you untick the toggle, stop the view, the view
+  fails, the phone is unplugged, or the program quits. When the program
+  crashes or the cable goes, the phone does it itself: the helper turns
+  the display on when its connection ends, and should the helper itself
+  be killed, its guard (a second small process on the phone, in a session
+  of its own) does. The phone's power button always works: pressed twice,
+  Android lights the display - the toggle then goes off and says so.
+- **How**, per Android version (the way scrcpy does it, through the
+  platform's display power call as the shell): Android 8-9 the built-in
+  display; Android 10-13 every physical display (a foldable's both);
+  Android 14 and newer through the system server's DisplayControl.
+  Android 15's `cmd display power-off` is not used: scrcpy found it
+  unreliable, and nothing would turn the display back on after a crash.
+- **The helper** is `axross-adb-display-<version>.jar`, a release asset of
+  the axross companion (built reproducibly in its CI, its docs/ADB-DISPLAY.md).
+  The program finds it beside itself (the release archives carry it) or
+  downloads it from the companion's GitHub release with a click; it is
+  checked against the SHA-256 pinned in this build before it is pushed,
+  again on the phone before it runs, and it deletes itself from the phone
+  as it starts. It needs no install, no permission and no companion
+  switch. Until the companion release with the helper is out, the toggle
+  says it is not available in this build.
+- **Limits:** if the phone's system restarts, Android sets the display up
+  anew (on). Some phones keep the touch screen active while the panel is
+  off - a touch on the dark phone still reaches the app. Keep the screen
+  on (the checkbox in the view) as well, or the phone's screen timeout
+  locks it as usual.
+
+## Quick switches
+
+The **Tools** tab: the phone's switches you change most while testing or
+demoing, each with the phone's value as read, and changed with a click.
+
+| Switch | How (as the shell) | Note |
+|---|---|---|
+| Dark theme | `cmd uimode night yes/no` | Android 10+ |
+| Display size | `wm density <dpi>` / `wm density reset` | Android's steps of the phone's own density, or a number |
+| Font size | `settings put system font_scale` | 85-130 % |
+| Screen timeout | `settings put system screen_off_timeout` | 15 s - 30 min |
+| Animations | the three animation scales, 0 or 1 | |
+| Stay awake while charging | `settings put global stay_on_while_plugged_in 7` | |
+| Show taps, Pointer location | `settings put system show_touches` / `pointer_location` | |
+| Show layout bounds, Debug GPU overdraw | `setprop debug.layout` / `debug.hwui.overdraw`, apps told to redraw | |
+| Developer options | shown; **Open developer options** opens them on the phone | turning them off could end USB debugging: not offered |
+| Wi-Fi | `cmd wifi set-wifi-enabled` (Android 11+), `svc wifi` before | not over wireless debugging (it would cut the connection) |
+| Bluetooth | `cmd bluetooth_manager` (Android 13+), `svc bluetooth` before | Android 8+ |
+| Mobile data | `svc data` | |
+| Airplane mode | `cmd connectivity airplane-mode` | Android 11+ (older ones let only the system); not over wireless debugging |
+
+- Every change is **read back**: a phone that does not let the shell
+  change a switch (some makers lock the radios) is said as "not allowed
+  from ADB on this phone", and the value shown stays the phone's. A switch
+  this Android or this connection can't change is greyed, with why; the
+  radios then get **Open on the phone**.
+- **Restore what buddy changed** puts back every switch buddy changed on
+  this phone, as it was before buddy's first change. The originals are
+  kept in `switch-journal.json` beside the settings (0600), per phone (by
+  its android_id, never its serial), so a restore works after a restart
+  or a crash too; restored switches are forgotten. A change made on the
+  phone in between is overwritten - the button's tip lists what it will
+  touch.
+
+## Bug report
+
+The **Tools** tab: **🐞 Make a bug report** asks the phone for a full bug
+report (`bugreportz -p`, what `adb bugreport` runs - Android 7 and newer)
+and saves it as a ZIP on this computer.
+
+- **Progress:** the phone's own gathering (one to several minutes), then
+  the copy. **Cancel** ends it at once; a partial file is removed. Android
+  may still finish the report in the background and keep it in its bug
+  report folder, which only the shell and the system can read - with
+  "delete the phone's copy" on, buddy deletes a finished one it knows of.
+- **Where:** the folder you choose (the Files tab's by default, kept in
+  the settings), as `bugreport-<phone>-<date and time>.zip` - the phone by
+  its hashed serial, never the serial; a new name when one exists, never
+  over a file. Written readable by you only (0600 on Linux and macOS) and
+  renamed into place only when whole and checked (a ZIP, the phone's
+  size).
+- **Size:** estimated before you start, from the phone's earlier reports,
+  else the usual 10-40 MB.
+- **The phone's copy** is deleted once the ZIP is here (on by default).
+- **Privacy:** a bug report holds personal data - the system and app logs
+  (which may hold parts of messages, e-mail addresses, phone numbers),
+  account names, recent locations, Wi-Fi networks, Bluetooth devices,
+  installed apps. buddy never uploads it anywhere and never logs its
+  content; share it only with people you trust. SECURITY.md, "Bug
+  reports".
+
 ## The companion app
 
 The live view with input, messages, the clipboard and notifications need

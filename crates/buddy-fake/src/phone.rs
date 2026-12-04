@@ -162,6 +162,9 @@ pub struct Phone {
     pub stall_recv_at: Option<(usize, u64)>,
     /// Every `pm install` refused with this reason ("Failure [...]").
     pub install_fails: Option<String>,
+    /// The quick switches' settings, the screen-off helper, bug reports
+    /// (crate::tools).
+    pub tools: crate::tools::FakeTools,
 }
 
 impl Default for Phone {
@@ -316,6 +319,7 @@ impl Phone {
             stall_send_at: None,
             stall_recv_at: None,
             install_fails: None,
+            tools: Default::default(),
         }
     }
 

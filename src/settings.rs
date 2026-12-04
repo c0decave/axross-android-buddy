@@ -54,6 +54,13 @@ pub struct Settings {
     #[serde(deserialize_with = "lenient_f32")]
     pub audio_volume: f32,
     pub audio_keep_playing: bool,
+    /// The phone's own display off when the live view starts (crate::display;
+    /// the view's toggle turns it on or off at any time). Off by default.
+    pub screen_off: bool,
+    /// The bug report's folder on this computer (the Files tab's when unset).
+    pub bugreport_folder: Option<PathBuf>,
+    /// The phone's copy of a bug report deleted once it is here.
+    pub bugreport_delete_copy: bool,
     /// The check for a new version once a day, at the start (src/update.rs):
     /// None until the user answered the question at the first start - no
     /// check without that yes.
@@ -141,6 +148,9 @@ impl Default for Settings {
             audio_device: None,
             audio_volume: 1.0,
             audio_keep_playing: true,
+            screen_off: false,
+            bugreport_folder: None,
+            bugreport_delete_copy: true,
             update_check: None,
             update_checked: None,
             update_skip: None,

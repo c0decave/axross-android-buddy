@@ -350,7 +350,7 @@ fn a_missing_permission_is_named_and_granted_on_a_click() {
     }
     until(&ctx, &mut app, "the refusal said", |a| {
         a.sessions[&key].notice.as_ref().is_some_and(|(t, err)| {
-            *err && t.contains("hard-restricted") && t.contains("Companion pane")
+            *err && t.contains("hard-restricted") && t.contains("Companion tab")
         })
     });
     // never another permission

@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod apps;
 pub mod certs;
 pub mod companion;
+pub mod companion_tab;
 pub mod devices;
 pub mod fastboot;
 pub mod filelist;
@@ -48,6 +49,7 @@ pub const SPINNER_DELAY: Duration = Duration::from_millis(300);
 pub enum Tab {
     Screen,
     Messages,
+    Companion,
     Files,
     Network,
     Certs,
@@ -58,9 +60,10 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Screen,
         Tab::Messages,
+        Tab::Companion,
         Tab::Files,
         Tab::Network,
         Tab::Certs,
@@ -73,6 +76,7 @@ impl Tab {
         match self {
             Tab::Screen => "Screen",
             Tab::Messages => "Messages",
+            Tab::Companion => "Companion",
             Tab::Network => "Network",
             Tab::Certs => "Certificates",
             Tab::Files => "Files",
@@ -105,6 +109,7 @@ pub struct Session {
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
     pub certs: certs::CertsPane,
+    pub companion: companion_tab::CompanionPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -130,7 +135,18 @@ impl Session {
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
             certs: certs::CertsPane::default(),
+            companion: companion_tab::CompanionPane::default(),
             notice: None,
+        }
+    }
+
+    /// What the companion is trusted as on this phone: a release, or the
+    /// build the user accepted here this run (the tests' fakes: any).
+    pub fn trust(&self) -> buddy_companion::setup::Trust {
+        buddy_companion::setup::Trust {
+            allow_unpinned: self.screen.allow_unpinned || self.messages.allow_unpinned,
+            allow_debug: false,
+            accept: self.screen.accept.or(self.messages.accept),
         }
     }
 
@@ -178,6 +194,8 @@ pub enum AskAction {
     Delete(Vec<Vec<u8>>),
     /// The package, and the user it goes for.
     Uninstall(String, u32),
+    /// The companion (its package, the user), from the Companion tab.
+    UninstallCompanion(String, u32),
     /// APKs installed with "allow older version".
     InstallDowngrade(ops::ApkSource),
     /// A move between this computer and the phone (its sources removed
@@ -418,6 +436,13 @@ impl App {
             Event::CompanionBundle(p) => self.companion_bundle = p,
             Event::CompanionInstalled { key, result } => {
                 self.companion_busy.remove(&key);
+                // (the Companion tab reads the phone again)
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.companion.stale = true;
+                    if result.is_ok() {
+                        s.companion.hello = None;
+                    }
+                }
                 self.companion_results.insert(key, result);
             }
             Event::Opened { key, result } => {
@@ -532,6 +557,22 @@ impl App {
                         Pane::Messages => {
                             s.messages
                                 .granted(&self.jobs, &key, s.device.as_ref(), &what, &result)
+                        }
+                        Pane::Companion => {
+                            // (an uninstall: the last install's outcome is
+                            // no longer what is on the phone)
+                            if what.starts_with("Uninstall") && result.is_ok() {
+                                self.companion_results.remove(&key);
+                            }
+                            let trust = s.trust();
+                            s.companion.after(
+                                &self.jobs,
+                                &key,
+                                s.device.as_ref(),
+                                trust,
+                                &what,
+                                &result,
+                            )
                         }
                         Pane::Info | Pane::Screen | Pane::Certs => {}
                     }
@@ -648,6 +689,11 @@ impl App {
             Event::Screenshot { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.info.shot(result);
+                }
+            }
+            Event::Companion { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.companion.event(ev);
                 }
             }
         }
@@ -1403,9 +1449,60 @@ impl App {
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
             Tab::Logcat => s.logcat.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Shell => s.shell.ui(ui, &jobs, &key, &dev),
-            Tab::Info => s
-                .info
-                .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+            Tab::Companion => {
+                let trust = s.trust();
+                let twin =
+                    buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
+                let v = companion_view(
+                    &s.screen,
+                    &s.messages,
+                    self.companion_bundle.as_deref(),
+                    self.companion_busy.contains(&key),
+                    self.companion_results.get(&key),
+                    twin,
+                    trust,
+                );
+                match s.companion.ui(ui, &jobs, &key, &dev, &v, &mut ask) {
+                    Some(companion_tab::Out::Install(from))
+                        if !twin && !self.companion_busy.contains(&key) =>
+                    {
+                        self.companion_busy.insert(key.clone());
+                        self.companion_results.remove(&key);
+                        ops::companion_install(&jobs, key.clone(), dev.clone(), from);
+                    }
+                    Some(companion_tab::Out::Accept(d)) => {
+                        // (as the Screen tab's button: this build, this
+                        // phone, this run - never saved)
+                        s.screen.accept = Some(d);
+                        s.messages.accept = Some(d);
+                        s.companion.hello = None;
+                        s.companion.stale = true;
+                    }
+                    _ => {}
+                }
+            }
+            Tab::Info => {
+                // the companion in one line, and the way to its tab
+                let trust = s.trust();
+                s.companion.ensure(&jobs, &key, &dev, trust);
+                let v = companion_view(&s.screen, &s.messages, None, false, None, false, trust);
+                let (line, warn) = s.companion.summary(&v);
+                let mut go = false;
+                ui.horizontal_wrapped(|ui| {
+                    if warn {
+                        ui.colored_label(crate::theme::palette(ui.ctx()).warn, line);
+                    } else {
+                        ui.label(line);
+                    }
+                    go = ui.link("Companion tab →").clicked();
+                });
+                ui.separator();
+                s.info
+                    .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask);
+                if go {
+                    s.tab = Tab::Companion;
+                }
+            }
         }
         let _ = identity;
         if let Some(parts) = ask {
@@ -1636,6 +1733,14 @@ impl App {
                 );
                 return;
             }
+            AskAction::UninstallCompanion(package, user) => (
+                Pane::Companion,
+                ops::Change::Uninstall {
+                    package,
+                    user,
+                    identity,
+                },
+            ),
             AskAction::Uninstall(package, user) => (
                 Pane::Apps,
                 ops::Change::Uninstall {
@@ -1768,6 +1873,35 @@ pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
             ui.label(RichText::new(&x.title).monospace().small())
                 .on_hover_text(x.path.display().to_string());
         });
+    }
+}
+
+/// What the Companion tab (and the Device info's line) are given of the
+/// window's state.
+#[allow(clippy::too_many_arguments)]
+fn companion_view<'a>(
+    screen: &'a screen::ScreenPane,
+    messages: &'a messages::MessagesPane,
+    bundled: Option<&'a std::path::Path>,
+    busy: bool,
+    result: Option<&'a Result<String, String>>,
+    twin: bool,
+    trust: buddy_companion::setup::Trust,
+) -> companion_tab::View<'a> {
+    companion_tab::View {
+        bundled,
+        busy,
+        result,
+        twin,
+        trust,
+        link: screen
+            .link
+            .as_ref()
+            .map(|_| (screen.state, screen.detail.as_str(), screen.info.as_ref())),
+        messages: messages
+            .handle
+            .as_ref()
+            .map(|_| (messages.connected, messages.detail.as_str())),
     }
 }
 

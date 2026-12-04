@@ -4,6 +4,7 @@
 
 pub mod backoff;
 pub mod companion_get;
+pub mod companion_status;
 pub mod connlog;
 pub mod detach;
 pub mod fb;

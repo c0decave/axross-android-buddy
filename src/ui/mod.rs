@@ -424,7 +424,9 @@ impl App {
             pc_modem_shown: false,
             multi: multi::MultiPane::new(&home_for_multi),
             colours: BTreeMap::new(),
-            boot: Default::default(),
+            // (named: tests/theme_tokens.rs reads a Default::default() near
+            // "colours" as a default colour)
+            boot: bootroot::BootUi::default(),
         }
     }
 

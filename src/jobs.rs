@@ -163,6 +163,11 @@ pub enum Event {
         key: DeviceKey,
         result: Result<crate::ops::NetworkRead, String>,
     },
+    /// The Health tab's workers (crate::health).
+    Health {
+        key: DeviceKey,
+        ev: crate::health::HealthEvent,
+    },
     Messages {
         key: DeviceKey,
         /// Which worker (a restarted one's late events are not the new one's).

@@ -19,6 +19,7 @@ pub mod fastmode;
 pub mod fb;
 pub mod fileops;
 pub mod fonts;
+pub mod health;
 pub mod hub;
 pub mod jobs;
 pub mod link;

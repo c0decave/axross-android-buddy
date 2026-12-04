@@ -179,6 +179,14 @@ pub struct Phone {
     /// `sha256sum` gives a wrong digest for these paths (a copy that a
     /// verification must refuse).
     pub sha_lies: BTreeSet<Vec<u8>>,
+    /// The CPU cores `/proc/stat`, `ps` and the cpufreq files show
+    /// (crate::health).
+    pub cpus: u16,
+    /// Reads of `/proc/stat`, `ps` and the CPU frequencies so far: each
+    /// shows more CPU time than the last.
+    pub health_reads: u64,
+    /// What `df` prints, where a phone has its own (else the fake's).
+    pub df: Option<String>,
 }
 
 /// One call of the fake's call log (the provider's columns).
@@ -456,6 +464,9 @@ impl Phone {
             call_log: Vec::new(),
             call_log_denied: false,
             sha_lies: BTreeSet::new(),
+            cpus: 8,
+            health_reads: 0,
+            df: None,
         }
     }
 

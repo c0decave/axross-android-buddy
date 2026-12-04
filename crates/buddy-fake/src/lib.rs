@@ -17,6 +17,7 @@ pub mod audio;
 pub mod chaos;
 pub mod companion;
 pub mod h264;
+pub mod health;
 pub mod keyguard;
 pub mod mirror;
 pub mod modem;

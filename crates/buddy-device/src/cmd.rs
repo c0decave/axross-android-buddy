@@ -49,6 +49,14 @@ impl Cmd {
         Ok(self)
     }
 
+    /// Its error output dropped (` 2>/dev/null`): a read that may find no
+    /// such file on this phone, whose message would otherwise come mixed
+    /// into the output where the phone has no shell_v2 (device health).
+    pub fn quiet(mut self) -> Cmd {
+        self.0.extend_from_slice(b" 2>/dev/null");
+        self
+    }
+
     /// `;` and the next command.
     pub fn then(mut self, next: Cmd) -> Cmd {
         self.0.extend_from_slice(b"; ");

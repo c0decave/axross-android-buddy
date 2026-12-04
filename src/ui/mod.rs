@@ -15,6 +15,7 @@ pub mod devices;
 pub mod fastboot;
 pub mod filelist;
 pub mod files;
+pub mod health;
 pub mod info;
 pub mod keys_lock;
 pub mod logcat;
@@ -65,6 +66,7 @@ pub enum Tab {
     Apps,
     Logcat,
     Shell,
+    Health,
     Info,
     Tools,
     Boot,
@@ -72,7 +74,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 14] = [
+    pub const ALL: [Tab; 15] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Companion,
@@ -83,6 +85,7 @@ impl Tab {
         Tab::Apps,
         Tab::Logcat,
         Tab::Shell,
+        Tab::Health,
         Tab::Info,
         Tab::Tools,
         Tab::Boot,
@@ -100,6 +103,7 @@ impl Tab {
             Tab::Apps => "Apps",
             Tab::Logcat => "Logcat",
             Tab::Shell => "Shell",
+            Tab::Health => "Health",
             Tab::Info => "Device info",
             Tab::Tools => "Tools",
             Tab::Boot => "Boot and root",
@@ -137,6 +141,8 @@ pub struct Session {
     pub tools: tools::ToolsPane,
     /// Media backup, messages and contacts export, call log (0.2.0).
     pub backup: backup::BackupPane,
+    /// Device health (0.2.0): battery, storage, CPU, signal.
+    pub health: health::HealthPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -167,6 +173,7 @@ impl Session {
             unlock: unlock::UnlockPane::default(),
             tools: tools::ToolsPane::default(),
             backup: backup::BackupPane::default(),
+            health: health::HealthPane::default(),
             notice: None,
         }
     }
@@ -201,6 +208,7 @@ impl Session {
         // (a bug report needs the phone: cancelled, its part file removed)
         self.tools.stop();
         self.backup.stop();
+        self.health.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -263,6 +271,8 @@ pub enum AskAction {
     /// A boot-and-root action over ADB (src/ui/bootroot.rs); an app's
     /// data restored needs the typed serial.
     Boot(bootroot::BootAction),
+    /// The Health tab: an app's cache or every app's freed.
+    HealthCache(crate::health::CacheAction),
 }
 
 /// The least room (points) the tabs lay out in; a smaller window scrolls.
@@ -501,6 +511,18 @@ impl App {
             s.logcat.tick(&self.jobs, &s.key);
             if more || s.logcat.waiting() {
                 ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        // the battery history goes on while another tab shows (once the
+        // Health tab was opened and "Keep recording" is on)
+        let shown = self.selected.clone();
+        for s in self.sessions.values_mut() {
+            if shown.as_ref() == Some(&s.key) && s.tab == Tab::Health {
+                continue;
+            }
+            let dev = s.ready().cloned();
+            if let Some(d) = s.health.background(&self.jobs, &s.key, dev.as_ref()) {
+                ctx.request_repaint_after(d.max(Duration::from_millis(250)));
             }
         }
         self.dropped_files(ctx);
@@ -775,6 +797,13 @@ impl App {
             Event::Network { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.network.loaded(result);
+                }
+            }
+            Event::Health { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key)
+                    && let Some(n) = s.health.event(ev)
+                {
+                    s.notice = Some(n);
                 }
             }
             Event::Messages { key, worker, ev } => {
@@ -1588,6 +1617,7 @@ impl App {
         let mut outs: Vec<files::FilesOut> = Vec::new();
         let up_row = self.settings.show_up_row;
         let journal = crate::switches::journal_path(&self.settings_file);
+        let settings_file = self.settings_file.clone();
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1803,11 +1833,17 @@ impl App {
                 };
                 s.backup.ui(ui, &jobs, &key, &dev, cx)
             }
+            Tab::Health => s.health.ui(ui, &jobs, &key, &dev, &settings_file, &mut ask),
         }
         if let Some(t) = self.boot.open_tab.take() {
             s.tab = t;
         }
         let _ = identity;
+        // a folder of the Health tab's storage scan, opened in Files
+        if let Some(p) = s.health.open_folder.take() {
+            s.tab = Tab::Files;
+            s.files.open_phone_folder(&jobs, &key, &dev, &p);
+        }
         // (the unlock dialog, whichever tab opened it)
         let failed = self.unlock_failed.get(&key.serial).copied().unwrap_or(0);
         s.unlock.dialog(ui.ctx(), &jobs, &key, &dev, failed);
@@ -2383,6 +2419,11 @@ impl App {
                 }
                 let jobs = self.jobs.clone();
                 self.boot.run_action(&jobs, dev, identity, a);
+                return;
+            }
+            AskAction::HealthCache(what) => {
+                s.notice = Some(("Working…".into(), false));
+                crate::health::cache_change(&self.jobs, ask.key, dev, what, identity);
                 return;
             }
         };

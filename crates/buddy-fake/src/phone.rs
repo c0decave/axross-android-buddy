@@ -126,6 +126,14 @@ pub struct Phone {
     /// lanes really ran side by side: a count, never a stopwatch).
     pub sync_open: usize,
     pub sync_peak: usize,
+    /// The CPU cores `/proc/stat`, `ps` and the cpufreq files show
+    /// (crate::health).
+    pub cpus: u16,
+    /// Reads of `/proc/stat`, `ps` and the CPU frequencies so far: each
+    /// shows more CPU time than the last.
+    pub health_reads: u64,
+    /// What `df` prints, where a phone has its own (else the fake's).
+    pub df: Option<String>,
 }
 
 impl Default for Phone {
@@ -264,6 +272,9 @@ impl Phone {
             hard_restricted: Vec::new(),
             sync_open: 0,
             sync_peak: 0,
+            cpus: 8,
+            health_reads: 0,
+            df: None,
         }
     }
 

@@ -226,6 +226,19 @@ fn words(s: &[u8], status: i32) -> Vec<Vec<u8>> {
     out
 }
 
+/// The health services' default answers (a phone's own `dumpsys` map
+/// wins: it is asked first).
+fn health_dumpsys(service: &[u8]) -> Option<&'static str> {
+    Some(match service {
+        b"thermalservice" => crate::health::THERMAL_MODERN,
+        b"diskstats" => crate::health::DISKSTATS_MODERN,
+        b"meminfo" => crate::health::MEMINFO_MODERN,
+        b"telephony.registry" => crate::health::RADIO_MODERN,
+        b"batterystats" => crate::health::BATTERYSTATS_MODERN,
+        _ => return None,
+    })
+}
+
 fn s(w: &[u8]) -> String {
     String::from_utf8_lossy(w).into_owned()
 }
@@ -316,9 +329,18 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 let special: Option<Vec<u8>> = match a.as_slice() {
                     _ if given.is_some() => given,
                     b"/proc/meminfo" => Some(
-                        b"MemTotal:        7864320 kB\nMemFree:          524288 kB\nMemAvailable:    3145728 kB\n"
+                        b"MemTotal:        7864320 kB\nMemFree:          524288 kB\nMemAvailable:    3145728 kB\nBuffers:           65536 kB\nCached:          2097152 kB\nSwapCached:        12288 kB\nSwapTotal:       4194300 kB\nSwapFree:        2959733 kB\n"
                             .to_vec(),
                     ),
+                    b"/proc/stat" => {
+                        let mut p = ph.lock().unwrap();
+                        p.health_reads += 1;
+                        Some(crate::health::proc_stat(p.cpus, p.health_reads).into_bytes())
+                    }
+                    a if a.starts_with(b"/sys/devices/system/cpu/") => {
+                        let p = ph.lock().unwrap();
+                        crate::health::cpu_sysfs(p.cpus, p.health_reads, a).map(String::into_bytes)
+                    }
                     b"/proc/uptime" => Some(b"12345.67 23456.78\n".to_vec()),
                     b"/proc/net/tcp" => Some(
                         b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:13AD 00000000:0000 0A 00000000:00000000 00:00000000 00000000  2000        0 1 1\n   1: 0F02000A:C350 4A7D2B8E:01BB 01 00000000:00000000 00:00000000 00000000 10123        0 2 1\n"
@@ -718,6 +740,69 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.out(t.as_bytes())?;
             Ok(0)
         }
+        "dumpsys" if args.len() == 1 && health_dumpsys(&args[0]).is_some() => {
+            sink.out(health_dumpsys(&args[0]).unwrap_or_default().as_bytes())?;
+            Ok(0)
+        }
+        // toybox ps (Android 8 and later): `ps -A -o PID,USER,RSS,TIME+,NAME`
+        "ps" if args.iter().any(|a| a == b"-o") => {
+            let mut p = ph.lock().unwrap();
+            p.health_reads += 1;
+            let t = crate::health::ps(p.health_reads);
+            drop(p);
+            sink.out(t.as_bytes())?;
+            Ok(0)
+        }
+        // toolbox top (Android 7 and older)
+        "top" => {
+            sink.out(crate::health::top_old().as_bytes())?;
+            Ok(0)
+        }
+        "du" => {
+            let depth = args
+                .iter()
+                .position(|a| a == b"-d")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|d| s(d).parse().ok());
+            let root = operands(args)
+                .into_iter()
+                .rfind(|a| !a.iter().all(u8::is_ascii_digit))
+                .unwrap_or_default();
+            let t = crate::health::du(&ph.lock().unwrap(), &root, depth);
+            match t {
+                Some(t) => {
+                    sink.out(t.as_bytes())?;
+                    Ok(0)
+                }
+                None => {
+                    sink.err(format!("du: {}: No such file or directory\n", s(&root)).as_bytes())?;
+                    Ok(1)
+                }
+            }
+        }
+        "find" => {
+            let root = args.first().cloned().unwrap_or_default();
+            let min = args
+                .iter()
+                .position(|a| a == b"-size")
+                .and_then(|i| args.get(i + 1))
+                .map(|a| s(a))
+                .and_then(|a| a.trim_start_matches('+').trim_end_matches('k').parse().ok())
+                .unwrap_or(0);
+            let t = crate::health::find_big(&ph.lock().unwrap(), &root, min);
+            match t {
+                Some(t) => {
+                    sink.out(t.as_bytes())?;
+                    Ok(0)
+                }
+                None => {
+                    sink.err(
+                        format!("find: {}: No such file or directory\n", s(&root)).as_bytes(),
+                    )?;
+                    Ok(1)
+                }
+            }
+        }
         "dumpsys" if args.first().map(|a| a.as_slice()) == Some(b"connectivity") => {
             sink.out(b"NetworkProvider{...}\nActive default network: 100\nCurrent Networks:\n  NetworkAgentInfo{network{100}  handle{...}  ni{WIFI CONNECTED}  Score(...)  Transports: WIFI Capabilities: INTERNET&NOT_VPN\n")?;
             Ok(0)
@@ -799,7 +884,15 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         "df" => {
+            if let Some(t) = ph.lock().unwrap().df.clone() {
+                sink.out(t.as_bytes())?;
+                return Ok(0);
+            }
             sink.out(b"Filesystem     1K-blocks     Used Available Use% Mounted on\n/dev/block/dm-48 115282340 61234560 53916980  54% /data\n/dev/fuse      115282340 61234560 53916980  54% /storage/emulated\n")?;
+            // (all of them when no folder is named)
+            if operands(args).is_empty() {
+                sink.out(b"/dev/block/dm-6    5683028  5664916     1728  100% /\ntmpfs              3863268     1404   3861864   1% /dev\n/dev/block/dm-7    1234567   987654    246913  80% /vendor\n/dev/fuse         62498048 20832682  41665366  34% /storage/1234-ABCD\n/dev/block/loop12      232      232         0 100% /apex/com.android.tzdata@1\n")?;
+            }
             Ok(0)
         }
         "wm" => {
@@ -828,6 +921,18 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
     let sub = args.first().map(|a| s(a)).unwrap_or_default();
     let has = |f: &[u8]| args.iter().any(|a| a == f);
     match sub.as_str() {
+        "help" => {
+            let sdk = ph
+                .lock()
+                .unwrap()
+                .props
+                .get("ro.build.version.sdk")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(35);
+            sink.out(crate::health::pm_help(sdk).as_bytes())?;
+            Ok(0)
+        }
+        "trim-caches" => Ok(0),
         "list" => {
             let p = ph.lock().unwrap();
             let mut out = String::new();

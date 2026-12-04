@@ -15,6 +15,7 @@
 
 pub mod chaos;
 pub mod companion;
+pub mod health;
 mod phone;
 mod shell;
 mod sync;

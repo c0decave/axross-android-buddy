@@ -28,6 +28,26 @@ fn the_companion_the_live_view_needs_is_pinned_for_a_release() {
     }
 }
 
+/// Companion updates (src/companion_update.rs): a release is refused while
+/// no companion release key is pinned in security/companion-keys.txt (the
+/// build itself refuses too, src/lib.rs).
+#[test]
+fn the_companion_release_key_is_pinned_for_a_release() {
+    let ok = axross_android_buddy::companion_update::key_pinned();
+    assert_eq!(
+        ok,
+        !axross_android_buddy::companion_update::trusted_keys().is_empty()
+    );
+    if cfg!(feature = "release") || std::env::var("BUDDY_RELEASE_GATE").as_deref() == Ok("1") {
+        assert!(
+            ok,
+            "no companion release key in security/companion-keys.txt: no release"
+        );
+    } else if !ok {
+        eprintln!("release gate: no companion release key pinned yet - a release is refused");
+    }
+}
+
 /// Review 2, N-L9: the tests' "any companion" switch is off in a release.
 #[test]
 fn the_tests_trust_switch_is_debug_only() {

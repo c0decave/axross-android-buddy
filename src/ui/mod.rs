@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod apps;
 pub mod certs;
 pub mod companion;
+pub mod companion_update;
 pub mod devices;
 pub mod fastboot;
 pub mod filelist;
@@ -255,6 +256,8 @@ pub struct App {
     following: Option<DeviceKey>,
     /// The update (src/update.rs): set up by main only (`update::at_start`).
     pub update: update::UpdateUi,
+    /// Companion updates from this computer (src/companion_update.rs).
+    pub companion_update: companion_update::Updater,
 }
 
 impl App {
@@ -278,6 +281,9 @@ impl App {
         // (the program's own fonts: every symbol it draws, on every system)
         crate::fonts::install(ctx);
         let (jobs, rx) = Jobs::new(ctx);
+        // (verified newer companion releases kept on this computer: read,
+        // their signatures checked again, on the first lookup - a worker's)
+        buddy_companion::setup::set_loader(crate::companion_update::load_cache);
         // (the companion's APK beside the program, for the install card)
         ops::companion_bundle(&jobs);
         // (another phone's APKs a quit left in the staging folder)
@@ -324,6 +330,7 @@ impl App {
             overlay_pending: Vec::new(),
             following: None,
             update: Default::default(),
+            companion_update: Default::default(),
         }
     }
 
@@ -371,6 +378,7 @@ impl App {
         }
         self.dropped_files(ctx);
         update::poll(self);
+        companion_update::tick(self);
         if let Some(size) = ctx
             .input(|i| i.viewport().inner_rect)
             .and_then(|r| window_to_save(r, ctx.zoom_factor()))
@@ -1364,9 +1372,34 @@ impl App {
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
             Tab::Logcat => s.logcat.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Shell => s.shell.ui(ui, &jobs, &key, &dev),
-            Tab::Info => s
-                .info
-                .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+            Tab::Info => {
+                let idle = companion_update::idle(s, self.companion_busy.contains(&key));
+                match companion_update::section(
+                    ui,
+                    &self.companion_update,
+                    &mut self.settings,
+                    &key,
+                    idle,
+                ) {
+                    Some(companion_update::Out::Check) => companion_update::start_check(
+                        &mut self.companion_update,
+                        &jobs,
+                        &mut self.settings,
+                        true,
+                    ),
+                    Some(companion_update::Out::Update) if idle => companion_update::start_install(
+                        &mut self.companion_update,
+                        &jobs,
+                        &key,
+                        &dev,
+                        false,
+                    ),
+                    _ => {}
+                }
+                ui.separator();
+                s.info
+                    .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask)
+            }
         }
         let _ = identity;
         if let Some(parts) = ask {

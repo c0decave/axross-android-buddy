@@ -5,6 +5,23 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased
+
+- **Companion updates from this computer.** The companion app keeps no
+  internet permission; the buddy fetches a newer companion from its GitHub
+  releases and installs it over ADB - by hand (Device info → Companion
+  updates: **Check now**, then "Update available: X → Y" and **Update**),
+  and, once turned on, automatically when a phone connects (never during
+  a live session: it waits until the live view and Messages stop). A
+  release is trusted when its `SHA256SUMS` is signed with the companion
+  release key, its version line names the release, the APK's SHA-256 is
+  the signed one and its signing certificate the companion's - and only
+  as an update over a companion signed with that certificate, never a
+  downgrade. The companion APKs pinned by SHA-256 stay trusted; the
+  helpers' jars listed in a verified release's `SHA256SUMS` are trusted
+  for a phone with that release. The automatic check runs at most once a
+  day and only after your yes to update checks.
+
 ## 0.1.2 - 2026-12-04
 
 The file manager reworked: copy and move every way, drag and drop, a

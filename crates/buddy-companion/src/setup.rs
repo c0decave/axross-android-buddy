@@ -1,7 +1,8 @@
 //! Finding the companion on the phone, checking it is a known release
 //! (its APK's SHA-256 pinned - never "signed with the right key", axross
-//! review M2:N-H1), starting it with a token (only the shell can), and
-//! connecting with retries.
+//! review M2:N-H1 - or listed in a newer release's `SHA256SUMS` signed
+//! with the companion release key, [`VerifiedRelease`]), starting it with
+//! a token (only the shell can), and connecting with retries.
 
 use std::time::{Duration, Instant};
 
@@ -50,6 +51,96 @@ pub const PINNED: &[(&str, &str)] = &[
 /// N-M4): `cargo build --release --features release` fails then, and so
 /// does CI's release gate.
 pub const NEEDED_RELEASE: &str = "0.2.1";
+
+/// The SHA-256 of the certificate the companion's release APKs are signed
+/// with (APK Signature Scheme v2/v3; `apksigner verify --print-certs`, the
+/// companion's `COMPANION_CERT_SHA256`). A newer release delivered from the
+/// computer (src/companion_update.rs) is installed only when its APK is
+/// signed with it, and only over an installed companion signed with it.
+pub const CERT_SHA256: &str = "fa7336c9bd014dc7f9e88f01d28cd7c0b928f9f5f2e2af3edf7d6315187b110d";
+
+/// A companion release verified at run time: its `SHA256SUMS` signed with
+/// the companion release key, its APK's certificate the pinned one
+/// (src/companion_update.rs). Trusted beside [`PINNED`] - the hash pins
+/// stay a trusted set of their own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedRelease {
+    pub version: &'static str,
+    /// The APK's SHA-256.
+    pub apk: [u8; 32],
+    /// Every file the signed `SHA256SUMS` lists (the helpers' jars too).
+    pub files: Vec<(String, [u8; 32])>,
+}
+
+static VERIFIED: std::sync::RwLock<Vec<VerifiedRelease>> = std::sync::RwLock::new(Vec::new());
+static LOADER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+static LOADED: std::sync::Once = std::sync::Once::new();
+/// At most this many releases are kept (each one's version string lives
+/// as long as the program).
+const MAX_VERIFIED: usize = 64;
+
+/// What reads the verified releases kept on this computer (the cache,
+/// signatures checked again): run once, on the first lookup - a worker's,
+/// never the window's. Set once at the start.
+pub fn set_loader(load: fn()) {
+    let _ = LOADER.set(load);
+}
+
+fn ensure_loaded() {
+    if let Some(load) = LOADER.get() {
+        LOADED.call_once(*load);
+    }
+}
+
+/// Adds (or replaces) a verified release.
+pub fn add_verified(version: &str, apk: [u8; 32], files: Vec<(String, [u8; 32])>) {
+    let mut list = VERIFIED.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(r) = list.iter_mut().find(|r| r.version == version) {
+        r.apk = apk;
+        r.files = files;
+        return;
+    }
+    if list.len() >= MAX_VERIFIED {
+        return;
+    }
+    // (bounded above: a few strings for the program's life)
+    let version: &'static str = Box::leak(version.to_owned().into_boxed_str());
+    list.push(VerifiedRelease {
+        version,
+        apk,
+        files,
+    });
+}
+
+/// The verified releases known now (the cache read first, once).
+pub fn verified() -> Vec<VerifiedRelease> {
+    ensure_loaded();
+    VERIFIED.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The release an APK digest (hex) is: pinned, else verified.
+pub fn release_of(sha256: &str) -> Option<&'static str> {
+    if let Some((v, _)) = PINNED.iter().find(|(_, d)| *d == sha256) {
+        return Some(v);
+    }
+    let digest = digest_bytes(sha256)?;
+    verified()
+        .iter()
+        .find(|r| r.apk == digest)
+        .map(|r| r.version)
+}
+
+/// A file's digest in the signed `SHA256SUMS` of verified release
+/// `version` (a helper's jar).
+pub fn verified_file(version: &str, name: &str) -> Option<[u8; 32]> {
+    verified()
+        .iter()
+        .find(|r| r.version == version)?
+        .files
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, d)| *d)
+}
 
 const fn same(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -203,7 +294,8 @@ pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
                 "sha256sum gave no digest".into(),
             )));
         }
-        let release = PINNED.iter().find(|(_, d)| *d == sha256).map(|(v, _)| *v);
+        // (a pinned release, or one verified by its signed SHA256SUMS)
+        let release = release_of(&sha256);
         if release.is_none() && !trust.takes_unpinned(&sha256) {
             return Err(SetupError::NotTrusted { sha256 });
         }

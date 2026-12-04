@@ -1,0 +1,14 @@
+# The public halves of the keys that sign axross-android-companion's
+# releases (SHA256SUMS.sig: Ed25519 over the release's exact SHA256SUMS):
+# one base64 key per line, a comment after it - the companion repository's
+# security/release-keys.txt lists the same. This program installs a
+# companion release newer than the ones pinned in
+# crates/buddy-companion/src/setup.rs (PINNED) only when its SHA256SUMS is
+# signed with one of these keys (src/companion_update.rs).
+#
+# >>> PLACEHOLDER - COMPANION RELEASE KEY <<<
+# The lead adds the companion release key's line below (in the companion
+# repository: `python3 scripts/sign_release.py pubkey --key
+# PATH/companion-release-key` prints "<base64>  companion-release-signing").
+# Until then no newer companion is ever trusted, and a release build
+# (`--features release`) does not compile (src/lib.rs).

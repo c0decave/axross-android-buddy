@@ -1,7 +1,7 @@
 [package]
 name = "axross-buddy-media"
 version.workspace = true
-description = "The screen stream's pictures: decoders behind one trait (JPEG now, H.264 later) and an MJPEG AVI writer for recordings"
+description = "The screen stream's pictures (decoders behind one trait, an MJPEG AVI writer for recordings) and the phone audio's jitter buffer and resampler"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

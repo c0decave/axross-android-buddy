@@ -5,7 +5,7 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.1.2 - unreleased
+## 0.1.2 - 2026-12-04
 
 The file manager reworked: copy and move every way, drag and drop, a
 right-click menu with "Install on Android", and an APK browser in the

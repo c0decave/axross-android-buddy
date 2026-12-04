@@ -17,9 +17,13 @@
 //!   process may have changed it), and only by the phone it was made on;
 //! - status events matched by `client_ref`, never by `send_id`.
 
+pub mod bugle;
+pub mod chats;
 pub mod model;
 pub mod outbox;
 pub mod send;
+pub mod sqlite;
+pub mod stats;
 
 pub use model::{Attachment, Contact, Message, Thread};
 pub use outbox::{Claim, Entry, Lease, Outbox, Phase, State, Summary};

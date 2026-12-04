@@ -161,6 +161,8 @@ pub struct OptIns {
     pub notifications: bool,
     /// Review 4: the screen kept on while the computer controls it.
     pub keep_awake: bool,
+    /// Revision 5: the SMS apps' chat notifications (RCS) kept on the phone.
+    pub chat_copy: bool,
 }
 
 /// The companion's send store (revision 1, 2): what proves "never accepted".
@@ -306,6 +308,7 @@ impl Hello {
                 share: b(optins, "share"),
                 notifications: b(optins, "notifications"),
                 keep_awake: b(optins, "keep_awake"),
+                chat_copy: b(optins, "chat_copy"),
             },
             accessibility: b(r.get("accessibility"), "enabled"),
             display,

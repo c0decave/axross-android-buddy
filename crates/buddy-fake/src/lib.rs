@@ -18,6 +18,7 @@ pub mod companion;
 mod phone;
 mod shell;
 mod sync;
+pub mod telephony;
 
 pub use companion::{Consent, FakeCompanion, FakeField};
 pub use phone::{FakeLog, FakePackage, Node, Phone};

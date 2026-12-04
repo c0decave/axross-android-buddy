@@ -17,6 +17,7 @@ pub mod logfilter;
 pub mod messages;
 pub mod messenger;
 pub mod ops;
+pub mod rcs;
 pub mod settings;
 pub mod texture;
 pub mod theme;

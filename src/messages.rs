@@ -19,12 +19,16 @@ use buddy_adb::Cancel;
 use buddy_companion::setup::{self, SetupError, Trust};
 use buddy_companion::{Session, Token};
 use buddy_device::Device;
+use buddy_messages::bugle::Bugle;
+use buddy_messages::chats::ChatMessage;
+use buddy_messages::stats::PhoneStats;
 use buddy_messages::{
     Claim, Contact, Entry, Message, Outbox, Stored, Thread, apply_event_stored, cancel_queued,
     queue, resolve, send_again, send_leased,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::jobs::{DeviceKey, Event, Jobs};
 
@@ -59,6 +63,16 @@ pub enum MsgCmd {
     SendAgain(String),
     Check(String),
     Forget(String),
+    /// What the phone has and what can't be read, and why (revision 5's
+    /// `messages.stats`: counts only).
+    Stats,
+    /// The companion's chat copy (revision 5, switch `chat_copy`).
+    Chats,
+    /// Google Messages' own database through root (asked already: the
+    /// tab's question) - src/rcs.rs.
+    ReadRcs,
+    /// The companion's screen at one of its switches, for the user to tap.
+    ShowSwitch(&'static str),
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +132,13 @@ pub enum MsgEvent {
         permission: String,
     },
     Done(String, Result<String, String>),
+    /// `messages.stats` (Err: why it can't be had - an older companion).
+    Stats(Result<Box<PhoneStats>, String>),
+    /// The chat copy, newest first (Err: why not - the switch off, an
+    /// older companion).
+    Chats(Result<Vec<ChatMessage>, String>),
+    /// Google Messages' database as read through root.
+    Rcs(Result<Arc<Bugle>, String>),
 }
 
 /// What the worker reads.
@@ -126,6 +147,9 @@ pub enum Load {
     Threads,
     Contacts,
     Messages(u64),
+    Stats,
+    Chats,
+    Rcs,
 }
 
 /// Which page of a conversation [`MsgEvent::Messages`] is.
@@ -189,6 +213,9 @@ pub const MESSAGES_PAGE: u64 = 500;
 /// The most messages of one conversation the tab keeps ("Load older"
 /// stops there).
 pub const MESSAGES_CAP: usize = 5000;
+/// The chat copy's page and the most read of it (the companion keeps 5000).
+pub const CHATS_PAGE: u64 = 1000;
+pub const CHATS_CAP: usize = 5000;
 
 /// New messages: read again at most this often (one SMS gives the
 /// companion's watcher up to three `messages.changed`: MR-L6).
@@ -301,6 +328,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandl
             threads_shown: 0,
             contacts_shown: 0,
             reconnect_now: false,
+            stats_due: false,
+            rcs_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         w.run();
     });
@@ -345,6 +374,11 @@ struct Worker {
     contacts_shown: usize,
     /// The user asked to connect now (Reload while not connected).
     reconnect_now: bool,
+    /// `messages.stats` to be asked once the lists are read (it scans the
+    /// whole store on the phone: after the pages, not before them).
+    stats_due: bool,
+    /// Google Messages' database is being read (one read at a time).
+    rcs_busy: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// A list being read page by page.
@@ -529,6 +563,7 @@ impl Worker {
                     // conversation asked for while not connected: MR-M1)
                     self.start_threads();
                     self.start_contacts();
+                    self.stats_due = true;
                     if let Some(t) = self.open_thread {
                         self.load_messages(t, Part::Open, None);
                     }
@@ -635,6 +670,11 @@ impl Worker {
                     "Send".into(),
                     Err("not connected to the companion: nothing was sent".into()),
                 )),
+                MsgCmd::Stats => self.emit(MsgEvent::Stats(Err(NOT_YET.into()))),
+                MsgCmd::Chats => self.emit(MsgEvent::Chats(Err(NOT_YET.into()))),
+                // (root and ADB only: no companion needed)
+                MsgCmd::ReadRcs => self.read_rcs(),
+                MsgCmd::ShowSwitch(s) => self.show_switch(s),
             }
         }
     }
@@ -673,6 +713,10 @@ impl Worker {
                 }
             }
             self.page();
+            if self.stats_due && self.threads_job.is_none() && self.contacts_job.is_none() {
+                self.stats_due = false;
+                self.stats();
+            }
         }
     }
 
@@ -907,6 +951,7 @@ impl Worker {
                 self.reloaded_at = Some(Instant::now());
                 self.start_threads();
                 self.start_contacts();
+                self.stats_due = true;
                 if let Some(t) = self.open_thread {
                     self.load_messages(t, Part::Refresh, None);
                 }
@@ -922,7 +967,129 @@ impl Worker {
             MsgCmd::SendAgain(r) => self.send_again(&r),
             MsgCmd::Check(r) => self.resolve_ref(&r),
             MsgCmd::Forget(r) => self.forget(&r),
+            MsgCmd::Stats => self.stats(),
+            MsgCmd::Chats => self.chats(),
+            MsgCmd::ReadRcs => self.read_rcs(),
+            MsgCmd::ShowSwitch(s) => self.show_switch(s),
         }
+    }
+
+    /// `messages.stats` (revision 5): what the phone has, what can't be
+    /// read and why - counts only.
+    fn stats(&mut self) {
+        let has = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.hello.has("messages.stats"));
+        if !has {
+            self.emit(MsgEvent::Stats(Err(
+                "this companion can't count what the phone has: update it (0.3.0 or later) to see what is missing and why".into(),
+            )));
+            return;
+        }
+        self.emit(MsgEvent::Loading(Load::Stats));
+        let r = self.call("messages.stats", json!({})).and_then(|v| {
+            PhoneStats::parse(&v)
+                .map(Box::new)
+                .ok_or_else(|| "the companion's counts can't be read".to_owned())
+        });
+        self.emit(MsgEvent::Stats(r));
+    }
+
+    /// The chat copy, page by page (newest first, at most [`CHATS_CAP`]).
+    fn chats(&mut self) {
+        let has = self.session.as_ref().is_some_and(|s| s.hello.has("chats"));
+        if !has {
+            self.emit(MsgEvent::Chats(Err(
+                "this companion keeps no chat copy: update it (0.3.0 or later)".into(),
+            )));
+            return;
+        }
+        self.emit(MsgEvent::Loading(Load::Chats));
+        let mut all: Vec<ChatMessage> = Vec::new();
+        let mut before = 0u64;
+        loop {
+            let r = self.session.as_ref().ok_or("not connected").map_err(str::to_owned).and_then(|s| {
+                s.call(
+                    "chats.list",
+                    json!({"limit": CHATS_PAGE, "before": before}),
+                    Duration::from_secs(30),
+                )
+                .map_err(|e| match e {
+                    buddy_companion::Error::Remote { code, .. } if code == "opt_in_required" => {
+                        "the chat copy is off on the phone: turn on \"Keep a copy of new chat messages\" in the companion app (it keeps new chats from then on)".to_owned()
+                    }
+                    e => e.to_string(),
+                })
+            });
+            match r {
+                Ok(v) => {
+                    let (page, next) = buddy_messages::chats::parse_page(&v);
+                    all.extend(page);
+                    match next {
+                        Some(n) if n < before || before == 0 => {
+                            if all.len() >= CHATS_CAP {
+                                break;
+                            }
+                            before = n;
+                        }
+                        _ => break,
+                    }
+                }
+                Err(e) => {
+                    self.emit(MsgEvent::Chats(Err(e)));
+                    return;
+                }
+            }
+        }
+        all.truncate(CHATS_CAP);
+        self.emit(MsgEvent::Chats(Ok(all)));
+    }
+
+    /// Google Messages' database through root, on a job of its own (a
+    /// copy of a large database takes a while: this worker keeps serving).
+    fn read_rcs(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.rcs_busy.swap(true, Ordering::SeqCst) {
+            self.emit(MsgEvent::Done(
+                "Google Messages".into(),
+                Err("it is being read already".into()),
+            ));
+            return;
+        }
+        self.emit(MsgEvent::Loading(Load::Rcs));
+        let (key, worker, dev, cancel, busy) = (
+            self.key.clone(),
+            self.id,
+            self.dev.clone(),
+            self.cancel.child(),
+            self.rcs_busy.clone(),
+        );
+        self.jobs.spawn("rcs", move |jobs| {
+            let r = crate::rcs::read_google_messages(&dev, &cancel).map(Arc::new);
+            busy.store(false, Ordering::SeqCst);
+            jobs.send(
+                Event::Messages {
+                    key,
+                    worker,
+                    ev: MsgEvent::Rcs(r),
+                },
+                Some(&cancel),
+            );
+        });
+    }
+
+    /// The companion's screen at a switch (its capability `optins.show`).
+    fn show_switch(&mut self, switch: &'static str) {
+        let r = setup::find(&self.dev, self.trust)
+            .map_err(|e| e.to_string())
+            .and_then(|inst| {
+                setup::show_optin(&self.dev, &inst, switch).map_err(|e| e.to_string())
+            });
+        self.emit(MsgEvent::Done(
+            "On the phone".into(),
+            r.map(|_| "the companion app shows the switch: turn it on there".into()),
+        ));
     }
 
     /// Refuses a send for the reason, if there is one.

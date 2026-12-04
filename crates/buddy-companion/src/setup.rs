@@ -287,6 +287,8 @@ pub const SWITCHES: &[&str] = &[
     "share",
     "notifications",
     "keep_awake",
+    // revision 5: the SMS apps' chats (RCS) kept from their notifications
+    "chat_copy",
 ];
 
 /// The companion's own screen, opened at one of its switches and that

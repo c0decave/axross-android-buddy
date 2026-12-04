@@ -510,7 +510,7 @@ fn device_service(mut peer: Peer, slot: &Slot, service: &[u8]) -> io::Result<()>
             return companion::serve(&mut peer, slot);
         }
         if mirror::listening(slot, name) {
-            return mirror::serve(&mut peer, slot);
+            return mirror::serve(&mut peer, slot, name);
         }
         // an echo service: what comes is sent back
         let mut b = [0u8; 4096];

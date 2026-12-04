@@ -762,7 +762,11 @@ fn the_automatic_mode_waits_for_a_live_session_to_end() {
         "LIVE1",
         phone_with(&signed_apk(&w.signer, "0.2.0"), "0.2.0"),
     );
+    // (the automatic mode is turned on once the live view runs: the phone
+    // is read and, idle, updated within a few frames of opening - before a
+    // test could start the view)
     let mut settings = auto_settings();
+    settings.companion_auto_update = false;
     // (the companion's session refused by the fake: the link stays open
     // as the live view, which is all this test needs)
     settings.use_companion = false;
@@ -780,6 +784,7 @@ fn the_automatic_mode_waits_for_a_live_session_to_end() {
         s.tab = Tab::Screen;
         let dev = s.device.clone().unwrap();
         s.screen.start(&app.jobs, &key, &dev);
+        app.settings.companion_auto_update = true;
     }
     until(&mut h, "the update known", |a| {
         let key = a.selected.clone().unwrap();

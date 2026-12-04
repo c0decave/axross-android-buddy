@@ -83,6 +83,8 @@ pub struct Phone {
     pub abstract_sockets: BTreeSet<String>,
     /// Whether `su` gives root.
     pub su: bool,
+    /// The scripts run with `su -c` (buddy's RCS copy), as given.
+    pub su_scripts: Vec<String>,
     /// `settings get secure android_id` (each phone made has its own).
     pub android_id: String,
     /// `settings get secure android_id` answers "null" this many times
@@ -269,6 +271,7 @@ impl Phone {
             installed: Vec::new(),
             abstract_sockets: BTreeSet::new(),
             su: false,
+            su_scripts: Vec::new(),
             sessions: Default::default(),
             companion: None,
             wifi_ip: Some("192.168.1.50".into()),

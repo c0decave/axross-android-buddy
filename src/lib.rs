@@ -19,6 +19,7 @@ pub mod messages;
 pub mod messenger;
 pub mod modem;
 pub mod ops;
+pub mod rcs;
 pub mod secret;
 pub mod settings;
 pub mod texture;

@@ -59,6 +59,24 @@ pub enum View {
     Contacts,
 }
 
+/// Where the conversations shown come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Android's SMS/MMS store, through the companion.
+    Phone,
+    /// The companion's chat copy: what the SMS app's notifications showed
+    /// (RCS among it), kept from when its switch went on.
+    ChatCopy,
+    /// Google Messages' own database, read through root (RCS, SMS, MMS).
+    Root,
+}
+
+/// Said in the chat copy's view, above its conversations.
+pub const CHAT_COPY_NOTE: &str = "The chat copy: messages as Google Messages' (or Samsung Messages') notifications showed them, kept by the companion from the moment its switch \"Keep a copy of new chat messages\" went on - RCS chats among them, SMS too. Older messages, and messages read on the phone before they were notified, are not in it.";
+
+/// Said in the root view, above its conversations.
+pub const ROOT_NOTE: &str = "Google Messages' own database, read through root: RCS chats, SMS and MMS together, read-only. The copy was deleted on the phone and here; what is shown stays in memory until the program ends.";
+
 /// The one question before a send.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Confirm {
@@ -130,6 +148,28 @@ pub struct MessagesPane {
     pub contacts_total: Option<u64>,
     /// Where the page before the oldest message shown starts.
     pub older: Option<Before>,
+    /// Where the conversations shown come from (Android's store, the chat
+    /// copy, Google Messages' database).
+    pub source: Source,
+    /// The conversations of the chat copy or of Google Messages' database
+    /// (the source chosen), as the list shows them.
+    pub src_threads: Vec<Thread>,
+    /// `messages.stats`: what the phone has and why some can't be read.
+    pub stats: Option<buddy_messages::stats::PhoneStats>,
+    pub stats_error: Option<String>,
+    pub loading_stats: bool,
+    /// "Why are messages missing?" opened.
+    pub show_why: bool,
+    /// The chat copy as read.
+    pub chats: Vec<buddy_messages::chats::ChatMessage>,
+    pub chats_error: Option<String>,
+    pub loading_chats: bool,
+    /// Google Messages' database as read through root (memory only).
+    pub rcs: Option<std::sync::Arc<buddy_messages::bugle::Bugle>>,
+    pub rcs_error: Option<String>,
+    pub loading_rcs: bool,
+    /// The question before the root read is open.
+    pub rcs_ask: bool,
 }
 
 impl Default for MessagesPane {
@@ -168,6 +208,19 @@ impl Default for MessagesPane {
             threads_more: false,
             contacts_total: None,
             older: None,
+            source: Source::Phone,
+            src_threads: Vec::new(),
+            stats: None,
+            stats_error: None,
+            loading_stats: false,
+            show_why: false,
+            chats: Vec::new(),
+            chats_error: None,
+            loading_chats: false,
+            rcs: None,
+            rcs_error: None,
+            loading_rcs: false,
+            rcs_ask: false,
         }
     }
 }
@@ -266,15 +319,78 @@ impl MessagesPane {
         }
     }
 
-    /// A conversation opened: its newest messages asked for.
+    /// A conversation opened: its newest messages asked for (the chat
+    /// copy's and Google Messages' are here already).
     fn open_thread(&mut self, t: &Thread) {
         self.selected = Some(t.id);
         self.messages.clear();
         self.older = None;
         self.to = t.addresses.join(", ");
-        if self.cmd(MsgCmd::Messages(t.id)) {
-            self.loading_messages = true;
+        match self.source {
+            Source::Phone => {
+                if self.cmd(MsgCmd::Messages(t.id)) {
+                    self.loading_messages = true;
+                }
+            }
+            Source::ChatCopy => {
+                self.loading_messages = false;
+                self.messages = buddy_messages::chats::messages(&self.chats, t.id);
+            }
+            Source::Root => {
+                self.loading_messages = false;
+                if let Some(b) = &self.rcs {
+                    self.messages = b.messages(t.id);
+                }
+            }
         }
+    }
+
+    /// Another source picked: its conversations shown, nothing opened; the
+    /// chat copy read when it is picked (each time: it grows).
+    pub fn set_source(&mut self, s: Source) {
+        if self.source == s && s != Source::ChatCopy {
+            return;
+        }
+        if self.source != s {
+            self.selected = None;
+            self.messages.clear();
+            self.older = None;
+            self.loading_messages = false;
+            if let Some(h) = &self.handle {
+                let _ = h.send(MsgCmd::Close);
+            }
+        }
+        self.source = s;
+        self.refresh_src_threads();
+        if s == Source::ChatCopy && self.connected && !self.loading_chats && self.cmd(MsgCmd::Chats)
+        {
+            self.loading_chats = true;
+        }
+    }
+
+    fn refresh_src_threads(&mut self) {
+        self.src_threads = match self.source {
+            Source::Phone => Vec::new(),
+            Source::ChatCopy => buddy_messages::chats::threads(&self.chats),
+            Source::Root => self
+                .rcs
+                .as_ref()
+                .map(|b| {
+                    b.threads
+                        .iter()
+                        .map(|t| {
+                            let mut th = t.thread.clone();
+                            // (what the conversation holds, in its row)
+                            if th.snippet.is_empty() {
+                                th.snippet =
+                                    format!("{} SMS, {} MMS, {} chat", t.sms, t.mms, t.rcs);
+                            }
+                            th
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
     }
 
     /// A number picked (a contact's): its conversation opened when there
@@ -382,6 +498,9 @@ impl MessagesPane {
             MsgEvent::Loading(l) => match l {
                 Load::Threads => self.loading_threads = true,
                 Load::Contacts => self.loading_contacts = true,
+                Load::Stats => self.loading_stats = true,
+                Load::Chats => self.loading_chats = true,
+                Load::Rcs => self.loading_rcs = true,
                 Load::Messages(t) => {
                     if Some(t) == self.selected {
                         self.loading_messages = true;
@@ -440,6 +559,47 @@ impl MessagesPane {
             } => {
                 if !self.missing.iter().any(|(_, p)| *p == permission) {
                     self.missing.push((package, permission));
+                }
+            }
+            MsgEvent::Stats(r) => {
+                self.loading_stats = false;
+                match r {
+                    Ok(s) => {
+                        // (RCS likely: said at once, not behind a click)
+                        if s.rcs_likely() && self.stats.is_none() {
+                            self.show_why = true;
+                        }
+                        self.stats = Some(*s);
+                        self.stats_error = None;
+                    }
+                    Err(e) => self.stats_error = Some(e),
+                }
+            }
+            MsgEvent::Chats(r) => {
+                self.loading_chats = false;
+                match r {
+                    Ok(c) => {
+                        self.chats = c;
+                        self.chats_error = None;
+                    }
+                    Err(e) => self.chats_error = Some(e),
+                }
+                if self.source == Source::ChatCopy {
+                    self.refresh_src_threads();
+                    if let Some(t) = self.selected {
+                        self.messages = buddy_messages::chats::messages(&self.chats, t);
+                    }
+                }
+            }
+            MsgEvent::Rcs(r) => {
+                self.loading_rcs = false;
+                match r {
+                    Ok(b) => {
+                        self.rcs = Some(b);
+                        self.rcs_error = None;
+                        self.set_source(Source::Root);
+                    }
+                    Err(e) => self.rcs_error = Some(e),
                 }
             }
             MsgEvent::SendEnded(client_ref) => {
@@ -618,6 +778,10 @@ impl MessagesPane {
         privacy_banner(ui, &mut self.privacy);
         self.notice_line(ui);
         self.missing_card(ui, jobs, key, dev);
+        if self.view == View::Threads {
+            self.source_row(ui);
+            self.why_card(ui);
+        }
         if !self.corrupt.is_empty() {
             error_label(
                 ui,
@@ -633,6 +797,162 @@ impl MessagesPane {
             View::Contacts => self.contacts_view(ui),
         }
         self.dialogs(ui.ctx());
+    }
+
+    /// Where the conversations come from: Android's store, the chat copy,
+    /// Google Messages' database (root; asked before it is read).
+    fn source_row(&mut self, ui: &mut Ui) {
+        let mut pick = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Show:");
+            if ui
+                .selectable_label(self.source == Source::Phone, "SMS/MMS (Android's store)")
+                .on_hover_text("What the companion reads from Android's SMS/MMS store")
+                .clicked()
+            {
+                pick = Some(Source::Phone);
+            }
+            if ui
+                .selectable_label(
+                    self.source == Source::ChatCopy,
+                    "Chat copy (RCS, from notifications)",
+                )
+                .on_hover_text(CHAT_COPY_NOTE)
+                .clicked()
+            {
+                pick = Some(Source::ChatCopy);
+            }
+            let label = if self.loading_rcs {
+                "Google Messages (root): reading…".to_owned()
+            } else if self.rcs.is_some() {
+                "Google Messages (root)".to_owned()
+            } else {
+                "Google Messages (root)…".to_owned()
+            };
+            if ui
+                .add_enabled(
+                    !self.loading_rcs,
+                    egui::Button::selectable(self.source == Source::Root, label),
+                )
+                .on_hover_text(crate::rcs::NOTICE)
+                .clicked()
+            {
+                if self.rcs.is_some() {
+                    pick = Some(Source::Root);
+                } else {
+                    self.rcs_ask = true;
+                }
+            }
+        });
+        if let Some(s) = pick {
+            self.set_source(s);
+        }
+        let weak = |ui: &mut Ui, t: &str| {
+            ui.add(egui::Label::new(RichText::new(t).weak()).wrap());
+        };
+        match self.source {
+            Source::Phone => {}
+            Source::ChatCopy => {
+                weak(ui, CHAT_COPY_NOTE);
+                if let Some(e) = self.chats_error.clone() {
+                    error_label(ui, &format!("Chat copy: {e}"));
+                    if e.contains("is off on the phone")
+                        && ui
+                            .button("Show the switch on the phone")
+                            .on_hover_text(
+                                "Opens the companion app at the switch: turn it on there",
+                            )
+                            .clicked()
+                    {
+                        self.cmd(MsgCmd::ShowSwitch("chat_copy"));
+                    }
+                } else if self.loading_chats {
+                    weak(ui, "Reading the chat copy…");
+                }
+            }
+            Source::Root => {
+                weak(ui, ROOT_NOTE);
+                if let Some(b) = &self.rcs {
+                    let c = &b.counts;
+                    weak(
+                        ui,
+                        &format!(
+                            "Read: {} conversations, {} chat (RCS) messages, {} SMS, {} MMS{}{}.",
+                            c.conversations,
+                            c.rcs,
+                            c.sms,
+                            c.mms,
+                            if c.left_out > 0 {
+                                format!("; {} left out", c.left_out)
+                            } else {
+                                String::new()
+                            },
+                            if c.damaged > 0 {
+                                format!("; {} damaged parts of the copy skipped", c.damaged)
+                            } else {
+                                String::new()
+                            }
+                        ),
+                    );
+                }
+            }
+        }
+        if let Some(e) = self.rcs_error.clone() {
+            error_label(ui, &format!("Google Messages (root): {e}"));
+        }
+    }
+
+    /// "Why are messages missing?": what the phone has, what is shown, what
+    /// can't be read and why (`messages.stats`, counts only) - opened by
+    /// itself when RCS is likely.
+    fn why_card(&mut self, ui: &mut Ui) {
+        if self.source != Source::Phone || !self.connected {
+            return;
+        }
+        let rcs = self.stats.as_ref().is_some_and(|s| s.rcs_likely());
+        let header = if rcs {
+            "Why are messages missing? (RCS likely)"
+        } else {
+            "Why are messages missing?"
+        };
+        let mut open = self.show_why;
+        let resp = egui::CollapsingHeader::new(header)
+            .id_salt("why-missing")
+            .open(Some(open))
+            .show(ui, |ui| match (&self.stats, &self.stats_error) {
+                (Some(s), _) => {
+                    let e = s.explain(self.threads.len());
+                    ui.label(&e.summary);
+                    ui.label(&e.shown);
+                    for r in &e.reasons {
+                        ui.add(egui::Label::new(format!("• {r}")).wrap());
+                    }
+                    if e.reasons.is_empty() {
+                        ui.label(
+                            "Nothing is held back: every SMS and MMS of Android's store is shown.",
+                        );
+                    }
+                    if e.rcs_likely {
+                        ui.add(
+                            egui::Label::new(RichText::new(
+                                "RCS chats can be shown two ways: \"Chat copy\" keeps new chats from the notifications from now on (a switch in the companion app); \"Google Messages (root)\" reads them all from its database, on a rooted phone.",
+                            ).strong())
+                            .wrap(),
+                        );
+                    }
+                }
+                (None, Some(e)) => {
+                    ui.add(egui::Label::new(RichText::new(e).weak()).wrap());
+                    ui.add(egui::Label::new(RichText::new(NO_SMS).weak()).wrap());
+                }
+                (None, None) => {
+                    ui.label(RichText::new("Counting what the phone has…").weak());
+                }
+            });
+        if resp.header_response.clicked() {
+            open = !open;
+        }
+        self.show_why = open;
     }
 
     /// A permission the companion lacks: what it is for, how it is granted
@@ -812,6 +1132,23 @@ impl MessagesPane {
     /// What the conversation list says above (or instead of) its rows:
     /// loading, empty, not connected, more than kept (MR-M2, MR-M3).
     fn threads_state(&self) -> Option<String> {
+        match self.source {
+            Source::Phone => {}
+            Source::ChatCopy => {
+                return (self.src_threads.is_empty() && !self.loading_chats).then(|| {
+                    "No chat messages kept: the companion keeps them only while its switch \"Keep a copy of new chat messages\" is on, from then on.".into()
+                });
+            }
+            Source::Root => {
+                return self.src_threads.is_empty().then(|| {
+                    if self.loading_rcs {
+                        "Reading Google Messages' database…".into()
+                    } else {
+                        "Not read: click \"Google Messages (root)…\" above.".into()
+                    }
+                });
+            }
+        }
         let n = self.threads.len();
         if n == 0 {
             return Some(if self.loading_threads {
@@ -856,6 +1193,9 @@ impl MessagesPane {
         if !self.messages.is_empty() {
             return None;
         }
+        if self.source != Source::Phone {
+            return Some("No messages kept for this conversation.".into());
+        }
         // (a failed read is not an empty conversation)
         Some(if self.errors.iter().any(|(w, _)| w == "Messages") {
             "The messages could not be read (the error above says why).".into()
@@ -878,13 +1218,24 @@ impl MessagesPane {
             // last message - each line cut to the width on its own)
             let pad = cols[0].spacing().button_padding.y;
             let row_h = cols[0].text_style_height(&egui::TextStyle::Body) * 2.0 + 2.0 * pad + 2.0;
+            // (the source chosen: Android's store, the chat copy, Google
+            // Messages' database)
+            let list = if self.source == Source::Phone {
+                &self.threads
+            } else {
+                &self.src_threads
+            };
             egui::ScrollArea::vertical()
                 .id_salt("threads")
                 .auto_shrink([false, false])
                 .max_height((cols[0].available_height() - compose_h).max(80.0))
-                .show_rows(&mut cols[0], row_h, self.threads.len(), |ui, range| {
-                    for t in &self.threads[range] {
-                        let title = if self.privacy {
+                .show_rows(&mut cols[0], row_h, list.len(), |ui, range| {
+                    for t in &list[range] {
+                        let title = if self.privacy && t.addresses.is_empty() && !t.title.is_empty()
+                        {
+                            // (the chat copy knows names only: hidden too)
+                            "•••".to_owned()
+                        } else if self.privacy {
                             t.addresses
                                 .iter()
                                 .map(|a| masked_number(a))
@@ -968,6 +1319,15 @@ impl MessagesPane {
                             }
                         }
                         let at = when(m.date);
+                        // (Google Messages' database: which kind each is)
+                        if self.source == Source::Root {
+                            let tag = match m.kind.as_str() {
+                                "rcs" => "[chat] ",
+                                "mms" => "[MMS] ",
+                                _ => "[SMS] ",
+                            };
+                            text = format!("{tag}{text}");
+                        }
                         let line = if at.is_empty() {
                             format!("{} {text}", if mine { "→" } else { "←" })
                         } else {
@@ -1176,6 +1536,40 @@ impl MessagesPane {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.rcs_ask {
+            let mut answer = None;
+            let modal = egui::Modal::new(egui::Id::unique("msg-rcs-root")).show(ctx, |ui| {
+                ui.set_max_width(480.0);
+                ui.heading("Read Google Messages' database (root)?");
+                ui.add(egui::Label::new(crate::rcs::NOTICE).wrap());
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel");
+                    if ui.memory(|m| m.focused().is_none()) {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        answer = Some(false);
+                    }
+                    if ui.button(RichText::new("Read it").strong()).clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if modal.should_close() && answer.is_none() {
+                answer = Some(false);
+            }
+            match answer {
+                Some(true) => {
+                    self.rcs_ask = false;
+                    self.rcs_error = None;
+                    if self.cmd(MsgCmd::ReadRcs) {
+                        self.loading_rcs = true;
+                    }
+                }
+                Some(false) => self.rcs_ask = false,
+                None => {}
+            }
+        }
         if let Some(c) = self.confirm.clone() {
             let mut answer = None;
             let modal = egui::Modal::new(egui::Id::unique("msg-send")).show(ctx, |ui| {
@@ -1410,6 +1804,94 @@ mod tests {
             ],
             ..MessagesPane::default()
         }
+    }
+
+    /// "Why are messages missing?": the counts, what can't be read and why,
+    /// and - Google Messages the SMS app, conversations with nothing in the
+    /// store - "RCS likely" with the two ways to RCS.
+    #[test]
+    fn why_messages_are_missing_is_said_with_rcs_likely() {
+        let stats = buddy_messages::stats::PhoneStats::parse(&serde_json::json!({
+            "android": {"sdk_int": 35, "release": "15"}, "default_sms_app": false,
+            "default_sms_package": "com.google.android.apps.messaging", "restricted": true,
+            "sub_filter": true, "profile": {"managed": false, "profiles": 1}, "read_sms_op": "allow",
+            "threads": {"total": 3, "message_count_sum": 4, "count_zero": 1, "empty": 1,
+                        "none_readable": 0, "partly_readable": 1},
+            "sms": {"total": 3, "by_type": {"1": 2, "2": 1}}, "mms": {"total": 0, "by_box": {}, "by_type": {}},
+            "orphans": {"threads": 0, "messages": 0}, "hidden": 1,
+            "chat_copy": {"on": false, "kept": 0}}))
+        .unwrap();
+        let m = MessagesPane {
+            connected: true,
+            show_why: true,
+            stats: Some(stats),
+            ..pane(false)
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([900.0, 700.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.why_card(ui), m);
+        h.run();
+        let p = painted(h.output()).join("\n");
+        assert!(p.contains("Why are messages missing? (RCS likely)"), "{p}");
+        assert!(p.contains("3 SMS, 0 MMS in 3 conversations"), "{p}");
+        assert!(p.contains("Not readable: 1 message"), "{p}");
+        assert!(p.contains("Google Messages is the default SMS app"), "{p}");
+        assert!(p.contains("Chat copy"), "{p}");
+    }
+
+    /// Google Messages' database (root): chats and SMS in one conversation,
+    /// each bubble saying which it is.
+    #[test]
+    fn the_root_view_says_which_kind_each_message_is() {
+        let msg = |id: u64, kind: &str, folder: &str, body: &str| Message {
+            kind: kind.into(),
+            id,
+            date: 1_764_150_000_000 + id,
+            folder: folder.into(),
+            address: String::new(),
+            body: body.into(),
+            status: String::new(),
+            attachments: Vec::new(),
+        };
+        let mut m = MessagesPane {
+            connected: true,
+            source: Source::Root,
+            src_threads: vec![Thread {
+                id: 1 << 62,
+                date: 0,
+                unread: 0,
+                snippet: "1 SMS, 0 MMS, 1 chat".into(),
+                title: "Ada Example".into(),
+                addresses: vec!["+15555550101".into()],
+            }],
+            ..MessagesPane::default()
+        };
+        m.selected = Some(1 << 62);
+        m.messages = vec![
+            msg(1, "sms", "inbox", "by SMS"),
+            msg(2, "rcs", "sent", "by chat"),
+        ];
+        // (the bubbles' arrows need the program's own fonts)
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw(), |ui| m.threads_view(ui));
+        for _ in 0..2 {
+            // (no renderer here: the textures are let go)
+            out.textures_delta.clear();
+            out = ctx.run_ui(raw(), |ui| m.threads_view(ui));
+        }
+        out.textures_delta.clear();
+        let p = painted(&out).join("\n");
+        assert!(p.contains("Ada Example"), "{p}");
+        assert!(p.contains("[SMS] by SMS"), "{p}");
+        assert!(p.contains("[chat] by chat"), "{p}");
     }
 
     /// A conversation row shows the name with the unread count, and below

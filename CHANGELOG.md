@@ -7,7 +7,7 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased (0.2.0)
 
-Wireless ADB; the Modem tab; a tab of its own for the companion, wake and unlock from
+Wireless ADB; the Modem tab; why messages are missing, and RCS chats; a tab of its own for the companion, wake and unlock from
 the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
 
 - **Wireless ADB** ("Connect over Wi-Fi…" above the phone list): pair a
@@ -103,6 +103,37 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
 - **Privacy mode** masks phone numbers and cell ids in the Modem tab too;
   the modem journal masks them always; the log never holds them.
 - New crate `axross-buddy-modem` (`buddy_modem`), no new dependency.
+- **"Why are messages missing?"** in the Messages tab (companion 0.3.0,
+  `messages.stats`): what the phone has ("On the phone: 5100 SMS, 250 MMS
+  in 120 conversations"), what is shown, and what can't be read and why -
+  counts only. Read from AOSP's TelephonyProvider: an app that is not the
+  default SMS app gets Android's restricted views (since Android 6: only
+  received and sent SMS, only downloaded MMS - no drafts, outbox, failed,
+  queued, or MMS not downloaded); since Android 14 every app sees only the
+  SIMs of its own user or profile; a READ_SMS app-op set to "ignore" gives
+  empty lists. With Google Messages (or Samsung Messages) as the SMS app
+  and conversations with nothing in Android's store, the card opens by
+  itself: **RCS likely**. An older companion: the tab says to update it.
+- **Orphaned messages** (a thread id that names no conversation, which an
+  app can write) were never listed: companion 0.3.0 lists them as
+  conversations of their own; MMS delivery and read reports are no longer
+  shown as empty messages.
+- **RCS chats** (`Show:` above the conversations):
+  - **Chat copy**: the companion's new switch "Keep a copy of new chat
+    messages for the computer" (off by default; "Show the switch on the
+    phone" opens it) keeps what Google Messages' notifications show, from
+    then on, encrypted on the phone; shown here by conversation.
+  - **Google Messages (root)**: on a rooted phone, on the click and its
+    question, Google Messages' own database is copied with `su`, pulled,
+    read here and deleted on the phone and here; RCS chats, SMS and MMS
+    are shown together (`[chat]`, `[SMS]`, `[MMS]`), read-only, in memory
+    only. Read by a new pure-Rust, read-only SQLite reader with
+    write-ahead-log support (crates/buddy-messages: `sqlite`, `bugle`) -
+    no new dependency.
+- Tests: `tests/messages_missing.rs` against a fake companion that reads
+  Android's store as the real one (restricted views, SIM filter, the
+  paging with its ties, orphans: buddy-fake `telephony`), the root copy
+  with the fake phone's `su`; the reader fuzzed with mutated databases.
 
 ## 0.1.2 - 2026-12-04
 

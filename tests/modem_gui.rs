@@ -932,7 +932,7 @@ fn devinfo_is_read_masked_and_never_written() {
 fn the_companions_telephony_info_is_merged() {
     let f = FakeServer::start();
     let c = buddy_fake::FakeCompanion {
-        telephony: Some(serde_json::json!({
+        telephony_info: Some(serde_json::json!({
             "subscriptions": [{
                 "sub_id": 1, "slot_index": 0, "operator_name": "Companion Net",
                 "operator_numeric": "00101", "sim_state": "ready", "roaming": false,

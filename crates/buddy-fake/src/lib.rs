@@ -20,6 +20,7 @@ pub mod modem;
 mod phone;
 mod shell;
 mod sync;
+pub mod telephony;
 mod wifi;
 
 pub use wifi::MdnsMode;

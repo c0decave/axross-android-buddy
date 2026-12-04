@@ -157,6 +157,34 @@ written fresh, and goes further.
     each message with its time (UTC). The companion lists what Android
     lets a non-default SMS app read: drafts, queued and failed messages
     are not in it.
+  - **Why are messages missing?** (companion 0.3.0): a card says what
+    the phone has ("On the phone: 5100 SMS, 250 MMS in 120
+    conversations"), what is shown, and what can't be read and why -
+    counts only, never a text or a number: Android's restricted views
+    for an app that is not the default SMS app (since Android 6: only
+    received and sent SMS, only downloaded MMS), Android 14's filter by
+    SIM and profile (a work profile's SIM), a READ_SMS app-op set to
+    "ignore", delivery reports, and conversations with nothing in
+    Android's store. When Google Messages (or Samsung Messages) is the
+    SMS app and such conversations exist, the card opens by itself:
+    **RCS likely**. Messages whose thread id names no conversation (an
+    app that wrote its own) are listed as conversations of their own.
+  - **RCS chats**, two ways (`Show:` above the conversations):
+    - **Chat copy (RCS, from notifications):** with the companion's
+      switch "Keep a copy of new chat messages for the computer" on (off
+      by default; "Show the switch on the phone" opens it there), the
+      companion keeps what Google Messages' and Samsung Messages'
+      notifications show - from then on, never older ones; at most 5,000
+      messages and 30 days, encrypted on the phone, deleted when the
+      switch goes off. Shown as conversations by their titles, read-only.
+    - **Google Messages (root):** on a rooted phone, and only on this
+      click and its question, Google Messages' own database (`bugle_db`
+      and its log) is copied with `su` into a private folder on the phone,
+      pulled, read here and deleted - on the phone and here - and its RCS
+      chats, SMS and MMS are shown together, each bubble marked `[chat]`,
+      `[SMS]` or `[MMS]`, read-only, in memory until the program ends.
+      Google Messages' files are only read, never written. Attachments'
+      files are not copied (named only).
   - **Contacts:** a name or a number opens the conversation with that
     number (compared as Android does: `+49 151 …` and `0151 …` are one),
     else starts a new message to it; a number several accounts added is

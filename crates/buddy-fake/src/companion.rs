@@ -151,11 +151,20 @@ pub struct FakeCompanion {
     /// After input.enter the focus moves here (the app took Enter as
     /// "done" or "next").
     pub focus_after_enter: Option<Option<FakeField>>,
-    // --- revision 5 ---
+    // --- revision 5 (the radio's state) ---
     /// `telephony.info`'s answer: Some advertises the capability
     /// `telephony.info` (and revision 5) and answers with it; None (the
-    /// default) is a companion before revision 5.
-    pub telephony: Option<Value>,
+    /// default) is a companion before revision 5, or one of revision 5
+    /// without an answer (`unknown_method`).
+    pub telephony_info: Option<Value>,
+    // --- revision 5 (messages missing, RCS) ---
+    /// Android's store with its views and filters (None: `threads` and
+    /// `messages` above answer as they are, as before).
+    pub telephony: Option<crate::telephony::FakeTelephony>,
+    /// The chat copy's switch and what it kept (chats.list's messages,
+    /// newest first).
+    pub chat_copy: bool,
+    pub chats: Vec<Value>,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -196,7 +205,8 @@ impl FakeCompanion {
     pub fn optins(&self) -> Value {
         json!({"screen": self.screen, "control": self.control, "clipboard": self.clipboard_optin,
                "clipboard_read": self.clipboard_read, "share": self.share,
-               "notifications": self.notifications_optin, "keep_awake": self.keep_awake_optin})
+               "notifications": self.notifications_optin, "keep_awake": self.keep_awake_optin,
+               "chat_copy": self.chat_copy})
     }
 
     /// The phone's user tapped a switch in the app: it is set, and every
@@ -210,6 +220,7 @@ impl FakeCompanion {
             "share" => self.share = on,
             "notifications" => self.notifications_optin = on,
             "keep_awake" => self.keep_awake_optin = on,
+            "chat_copy" => self.chat_copy = on,
             _ => return,
         }
         let f = json_frame(&json!({"event": "optins.changed", "data": self.optins()}));
@@ -306,6 +317,9 @@ impl FakeCompanion {
             enter_sent: None,
             focus_after_enter: None,
             telephony: None,
+            telephony_info: None,
+            chat_copy: false,
+            chats: Vec::new(),
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -589,9 +603,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             caps.push("optins.show");
                         }
                     }
-                    if c.telephony.is_some() {
-                        // (revision 5: the radio's state)
+                    // (revision 5: the radio's state; messages missing, RCS)
+                    if c.revision >= 5 || c.telephony_info.is_some() {
                         caps.push("telephony.info");
+                    }
+                    if c.revision >= 5 {
+                        caps.extend(["messages.stats", "chats"]);
                     }
                     let name = {
                         let mut p = slot.phone.lock().unwrap();
@@ -605,7 +622,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     ok(
                         &id,
                         json!({
-                        "protocol": 2, "revision": if c.telephony.is_some() { c.revision.max(5) } else { c.revision }, "app": "axross-android-companion",
+                        "protocol": 2, "revision": if c.telephony_info.is_some() { c.revision.max(5) } else { c.revision }, "app": "axross-android-companion",
                         "app_version": "0.2.0", "app_version_code": 200, "package": PACKAGE,
                         "android": {"sdk_int": 35, "release": "15"},
                         "capabilities": caps,
@@ -656,6 +673,56 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     "permission_denied",
                     json!({"permission": "READ_CONTACTS"}),
                 ),
+                // revision 5's companion over Android's store (views,
+                // filters, orphans, MessageOrder): crate::telephony
+                "threads.list" if c.telephony.is_some() => ok(
+                    &id,
+                    c.telephony
+                        .as_ref()
+                        .unwrap()
+                        .threads_list(&params, c.revision),
+                ),
+                "messages.list" if c.telephony.is_some() => ok(
+                    &id,
+                    c.telephony
+                        .as_ref()
+                        .unwrap()
+                        .messages_list(&params, c.revision),
+                ),
+                "messages.stats" if c.revision >= 5 => match &c.telephony {
+                    Some(t) => {
+                        let mut s = t.stats();
+                        s["chat_copy"] =
+                            json!({"on": c.chat_copy, "kept": c.chats.len(), "listening": true});
+                        ok(&id, s)
+                    }
+                    None => err(&id, "internal", Value::Null),
+                },
+                "chats.list" if c.revision >= 5 => {
+                    if !c.chat_copy {
+                        err(&id, "opt_in_required", json!({"optin": "chat_copy"}))
+                    } else {
+                        let before = params.get("before").and_then(Value::as_u64).unwrap_or(0);
+                        let lim = params
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(500)
+                            .clamp(1, 1000) as usize;
+                        let rest: Vec<Value> = c
+                            .chats
+                            .iter()
+                            .filter(|m| before == 0 || m["id"].as_u64().unwrap_or(0) < before)
+                            .cloned()
+                            .collect();
+                        let page: Vec<Value> = rest.iter().take(lim).cloned().collect();
+                        let next = (rest.len() > lim).then(|| page.last().map(|m| m["id"].clone()));
+                        ok(
+                            &id,
+                            json!({"messages": page, "next": next.flatten(), "kept": c.chats.len(),
+                                   "keep_days": 30, "max": 5000, "listening": true}),
+                        )
+                    }
+                }
                 // (pages as the companion does: offset, limit, next_offset;
                 // its default and largest limits)
                 "threads.list" => {
@@ -1134,7 +1201,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     ok(&id, json!({}))
                 }
                 // --- revision 5 ---
-                "telephony.info" => match &c.telephony {
+                "telephony.info" => match &c.telephony_info {
                     Some(t) => ok(&id, t.clone()),
                     None => err(&id, "unknown_method", Value::Null),
                 },

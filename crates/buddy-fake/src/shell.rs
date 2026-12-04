@@ -256,6 +256,8 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             run_script(slot, &args[1], sink)
         }
         "true" => Ok(0),
+        // (the fake's files have no owners or modes: nothing to change)
+        "umask" | "chown" | "chmod" => Ok(0),
         "false" => Ok(1),
         "echo" => {
             let mut line = args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ");
@@ -819,6 +821,12 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                         Ok(2)
                     }
                 };
+            }
+            // a script run as root (buddy's RCS copy: src/rcs.rs - it
+            // starts with umask): the phone's commands, as root
+            if cmd.starts_with("umask ") {
+                ph.lock().unwrap().su_scripts.push(cmd.clone());
+                return run_script(slot, cmd.as_bytes(), sink);
             }
             if let Some(dir) = cmd.strip_prefix("ls ") {
                 let p = ph.lock().unwrap();

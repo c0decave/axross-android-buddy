@@ -3,6 +3,7 @@
 //! every change is measured against.
 
 pub mod backoff;
+pub mod bootroot;
 pub mod companion_get;
 pub mod connlog;
 pub mod detach;

@@ -58,6 +58,16 @@ pub struct FbPane {
     pub ask: Option<FbAsk>,
     pub running: Option<Running>,
     pub notice: Option<(String, bool)>,
+    /// The last change that ended: (its description, whether it worked) -
+    /// what a boot-and-root wizard waits for.
+    pub last: Option<(String, bool)>,
+    /// The buttons asked for a wizard (src/ui/bootroot.rs): the unlock
+    /// wizard, the relock check.
+    pub want_unlock: bool,
+    pub want_relock: bool,
+    /// The relock check passed (or its expert override was typed): the
+    /// next lock question may open. Without it a lock is refused here.
+    pub relock_ok: bool,
 }
 
 impl FbPane {
@@ -79,6 +89,10 @@ impl FbPane {
             ask: None,
             running: None,
             notice: None,
+            last: None,
+            want_unlock: false,
+            want_relock: false,
+            relock_ok: false,
         }
     }
 
@@ -129,6 +143,7 @@ impl FbPane {
                 let j = journal
                     .map(|p| format!(" (journal: {})", p.display()))
                     .unwrap_or_default();
+                self.last = Some((what.clone(), result.is_ok()));
                 self.notice = Some(match result {
                     Ok(t) => (format!("Done: {what}. {t}{j}"), false),
                     Err(e) => (format!("{what}: {e}{j}"), true),
@@ -142,6 +157,17 @@ impl FbPane {
 
     /// Asks for a change: the snapshot is taken now, as the question opens.
     pub fn ask_for(&mut self, change: Change) {
+        // (a lock only after the relock check: SECURITY.md "Relocking")
+        if matches!(change, Change::Flashing(Lock::Lock | Lock::LockCritical))
+            && !std::mem::take(&mut self.relock_ok)
+        {
+            self.notice = Some((
+                "Locking goes through the relock check (Boot and root): it refuses unless the phone runs the maker's unchanged software.".into(),
+                true,
+            ));
+            self.want_relock = true;
+            return;
+        }
         let Some(vars) = &self.vars else { return };
         let identity = Identity::of(
             &FbDevice {
@@ -373,10 +399,10 @@ impl FbPane {
                 }
                 ui.separator();
                 if ui.button("Unlock bootloader…").clicked() {
-                    self.ask_for(Change::Flashing(Lock::Unlock));
+                    self.want_unlock = true;
                 }
-                if ui.button("Lock bootloader…").clicked() {
-                    self.ask_for(Change::Flashing(Lock::Lock));
+                if ui.button("Lock bootloader (stock check)…").clicked() {
+                    self.want_relock = true;
                 }
             });
         });

@@ -124,6 +124,17 @@ pub fn list(app: &mut App, ui: &mut Ui) {
     if let Some(k) = choose {
         app.selected = Some(k);
         app.selected_fb = None;
+        app.pc_modem_shown = false;
+    }
+    // (modems on this computer: serial ports, no phone needed)
+    ui.separator();
+    if ui
+        .selectable_label(app.pc_modem_shown, "Serial modems (this computer)")
+        .on_hover_text("An AT terminal to a USB modem or a phone in modem mode")
+        .clicked()
+    {
+        app.pc_modem_shown = true;
+        app.selected_fb = None;
     }
     if let Some(a) = wifi_act {
         super::wifi::row_action(app, a);
@@ -178,6 +189,7 @@ fn fastboot_list(app: &mut App, ui: &mut Ui) {
     }
     if let Some(k) = choose {
         app.selected_fb = Some(k);
+        app.pc_modem_shown = false;
     }
     ui.separator();
 }

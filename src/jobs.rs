@@ -193,6 +193,12 @@ pub enum Event {
         key: DeviceKey,
         ev: crate::companion_status::CompanionEvent,
     },
+    /// The Modem tab's workers (crate::modem): a phone's, or (None) the
+    /// serial modems of this computer.
+    Modem {
+        key: Option<DeviceKey>,
+        ev: crate::modem::ModemEvent,
+    },
     /// The custom themes read again (crate::theme::load_custom).
     Themes(Vec<crate::theme::Palette>, Vec<String>),
     /// Wireless debugging's workers (crate::wifi).
@@ -247,6 +253,8 @@ const STREAMS: &[&str] = &[
     "messages",
     "shell",
     "wifi-mdns",
+    "modem",
+    "modem-info",
 ];
 
 /// Changes the user asked for: closing the program does not cancel them -
@@ -262,6 +270,7 @@ const DETACHED: &[&str] = &[
     "save",
     "screenshot-save",
     "delete",
+    "modem-export",
 ];
 
 /// Short reads the user waits for (a listing, opening a phone, a pane's
@@ -288,6 +297,12 @@ const INTERACTIVE: &[&str] = &[
     "drives",
     "companion-probe",
     "companion-test",
+    "modem-catalog",
+    "modem-search",
+    "modem-detect",
+    "modem-identity",
+    "modem-ports",
+    "modem-devinfo",
 ];
 
 /// A local listing written off after this (a dead network mount blocks a

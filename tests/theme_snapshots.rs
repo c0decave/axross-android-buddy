@@ -108,6 +108,7 @@ fn the_main_screens_in_every_theme() {
         ("logcat", Some(Tab::Logcat)),
         ("info", Some(Tab::Info)),
         ("certs", Some(Tab::Certs)),
+        ("modem", Some(Tab::Modem)),
         ("settings", None),
     ];
     for (id, _) in theme::BUILT_IN.iter().filter(|(id, _)| *id != "system") {

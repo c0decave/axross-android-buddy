@@ -135,6 +135,10 @@ pub struct Phone {
     pub keyguard: Option<crate::FakeKeyguard>,
     /// `settings get secure <name>`'s answers beyond the defaults.
     pub secure_settings: BTreeMap<String, String>,
+    /// The modem behind `/dev/umts_router` (crate::modem), when it has one.
+    pub modem: Option<crate::FakeModem>,
+    /// The devinfo partition's 8192 bytes, read by `su` (crate::modem).
+    pub devinfo: Option<Vec<u8>>,
 }
 
 impl Default for Phone {
@@ -277,10 +281,19 @@ impl Phone {
             sync_peak: 0,
             keyguard: None,
             secure_settings: BTreeMap::new(),
+            modem: None,
+            devinfo: None,
         }
     }
 
     /// The companion installed (its APK, its package), not running yet.
+    /// A Pixel with a modem behind `/dev/umts_router` and root.
+    pub fn with_modem(mut self, m: crate::FakeModem) -> Phone {
+        self.modem = Some(m);
+        self.su = true;
+        self
+    }
+
     pub fn with_companion(mut self, c: crate::FakeCompanion) -> Phone {
         self.files.insert(
             crate::companion::APK_PATH.to_vec(),

@@ -7,7 +7,7 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased (0.2.0)
 
-Wireless ADB; a tab of its own for the companion, wake and unlock from
+Wireless ADB; the Modem tab; a tab of its own for the companion, wake and unlock from
 the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
 
 - **Wireless ADB** ("Connect over Wi-Fi…" above the phone list): pair a
@@ -77,6 +77,32 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
   times their limit on a loaded machine (v0.1.2's release build missed
   `until(5 s, "said")` once on ubuntu); every frame's CPU and wall budget
   is still asserted.
+- **The Modem tab** (docs/README-full.md, "The Modem tab"): the phone's
+  radio without root - the SIMs, operator, network type 2G-5G, roaming,
+  SIM state, registration, signal with a history graph, cells - from
+  dumpsys, the `gsm.*` properties and the companion's `telephony.info`
+  (protocol 2 revision 5, where the companion offers it); with root, an
+  AT terminal to a Pixel's modem through a relay of the phone's own shell
+  (nothing installed), or to a serial modem on this computer; the research
+  catalog of 1,269 AT commands with risk classes, SMS PDUs, USSD, a
+  read-only devinfo report.
+- **Pixel models:** the model, SoC (Tensor G1-G5, Qualcomm), modem
+  (Exynos 5123/5300/5400, MediaTek, Qualcomm) and baseband are detected,
+  and the tab says per model what works and why: Pixel 6-8 supported,
+  Pixel 9 unverified (only when asked), Pixel 10, the Qualcomm Pixels and
+  the Pixel Tablet not supported. A table in the long README.
+- **Without root** the tab says the AT terminal needs root (Magisk; on
+  the 0.4.0 roadmap) and Connect stays off; root is looked for without
+  asking on the phone.
+- **Hard limits:** never an IMEI, MEID, serial or MAC write; `AT+GOOGSETNV`
+  refused in every form; no factory or boot mode switch (`AT+GOOGSETFTM`'s
+  set form), no devinfo write - in any mode, checked on the line as the
+  modem reads it (blanks, `;`, `ATE0+...` runs) three times, the last
+  right before the write. Destructive commands and USSD always ask.
+  Research Mode is per session, never saved.
+- **Privacy mode** masks phone numbers and cell ids in the Modem tab too;
+  the modem journal masks them always; the log never holds them.
+- New crate `axross-buddy-modem` (`buddy_modem`), no new dependency.
 
 ## 0.1.2 - 2026-12-04
 

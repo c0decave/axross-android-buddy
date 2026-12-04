@@ -17,6 +17,7 @@ pub mod info;
 pub mod keys_lock;
 pub mod logcat;
 pub mod messages;
+pub mod modem;
 pub mod network;
 pub mod screen;
 pub mod shell;
@@ -54,6 +55,7 @@ pub enum Tab {
     Companion,
     Files,
     Network,
+    Modem,
     Certs,
     Apps,
     Logcat,
@@ -62,12 +64,13 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 10] = [
+    pub const ALL: [Tab; 11] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Companion,
         Tab::Files,
         Tab::Network,
+        Tab::Modem,
         Tab::Certs,
         Tab::Apps,
         Tab::Logcat,
@@ -80,6 +83,7 @@ impl Tab {
             Tab::Messages => "Messages",
             Tab::Companion => "Companion",
             Tab::Network => "Network",
+            Tab::Modem => "Modem",
             Tab::Certs => "Certificates",
             Tab::Files => "Files",
             Tab::Apps => "Apps",
@@ -110,6 +114,7 @@ pub struct Session {
     pub screen: screen::ScreenPane,
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
+    pub modem: modem::ModemPane,
     pub certs: certs::CertsPane,
     pub companion: companion_tab::CompanionPane,
     /// Wake, unlock and lock (the Screen and Device info tabs).
@@ -138,6 +143,7 @@ impl Session {
             screen: screen::ScreenPane::default(),
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
+            modem: modem::ModemPane::new(modem::Side::Phone),
             certs: certs::CertsPane::default(),
             companion: companion_tab::CompanionPane::default(),
             unlock: unlock::UnlockPane::default(),
@@ -171,6 +177,7 @@ impl Session {
         self.messages.stop();
         // (an unlock dialog's secret goes with the phone: overwritten)
         self.unlock.dialog = None;
+        self.modem.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -286,6 +293,10 @@ pub struct App {
     pub update: update::UpdateUi,
     /// "Connect over Wi-Fi…" and the Wi-Fi phones' state (ui::wifi).
     pub wifi: wifi::WifiPanel,
+    /// The serial modems of this computer (crate::ui::modem), and whether
+    /// they are shown instead of a phone.
+    pub pc_modem: modem::ModemPane,
+    pub pc_modem_shown: bool,
 }
 
 impl App {
@@ -357,6 +368,8 @@ impl App {
             following: None,
             update: Default::default(),
             wifi: Default::default(),
+            pc_modem: modem::ModemPane::new(modem::Side::Pc),
+            pc_modem_shown: false,
         }
     }
 
@@ -703,6 +716,14 @@ impl App {
                     s.screen.event(ev);
                 }
             }
+            Event::Modem { key, ev } => match key {
+                Some(k) => {
+                    if let Some(s) = self.sessions.get_mut(&k) {
+                        s.modem.event(ev);
+                    }
+                }
+                None => self.pc_modem.event(ev),
+            },
             Event::Screenshot { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.info.shot(result);
@@ -782,6 +803,7 @@ impl App {
             s.files.carry_view(&old.files);
             s.shell.carry_view(&old.shell);
             s.logcat.carry_view(&old.logcat);
+            s.modem.carry_view(&old.modem);
             s.notice = Some(("The phone is back (connected again).".into(), false));
         }
         // (the job rows go along - their results come to them still, and
@@ -1337,6 +1359,13 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut Ui) {
+        if self.pc_modem_shown {
+            let jobs = self.jobs.clone();
+            let home = self.home.clone();
+            self.pc_modem.set_privacy(self.settings.privacy);
+            self.pc_modem.ui_pc(ui, &jobs, &home);
+            return;
+        }
         if let Some(k) = self.selected_fb.clone() {
             if let (Some(p), Some(fbt)) = (self.fb_panes.get_mut(&k), self.fastboot.clone()) {
                 p.ui(ui, &self.jobs, &fbt);
@@ -1462,6 +1491,11 @@ impl App {
                 _ => {}
             }
         }
+        // (the radio is read only while the tab is shown)
+        if s.tab != Tab::Modem {
+            s.modem.pause();
+        }
+        let twin_now = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
         match s.tab {
             Tab::Screen => {
                 s.unlock.buttons(ui, &jobs, &key, &dev);
@@ -1472,6 +1506,27 @@ impl App {
             }
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
+            Tab::Modem => {
+                let trust = s
+                    .screen
+                    .use_companion
+                    .then_some(buddy_companion::setup::Trust {
+                        allow_unpinned: s.screen.allow_unpinned,
+                        allow_debug: false,
+                        accept: s.screen.accept,
+                    });
+                s.modem.set_privacy(s.messages.privacy);
+                s.modem.ui(
+                    ui,
+                    &jobs,
+                    &key,
+                    &dev,
+                    s.generation,
+                    &s.files.local_path,
+                    twin_now,
+                    trust,
+                )
+            }
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Files => {
                 s.files.up_row = up_row;
@@ -1823,6 +1878,7 @@ impl App {
             s.stop_streams();
         }
         wifi::close(self, &self.ctx.clone());
+        self.pc_modem.stop();
         // (never waits: queued jobs end, running ones are cancelled - their
         // sockets shut at once; main joins the runtime after the window)
         self.jobs.begin_shutdown();

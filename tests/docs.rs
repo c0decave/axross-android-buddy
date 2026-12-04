@@ -219,3 +219,25 @@ fn leaving_the_terminal_is_documented() {
     assert!(file("src/main.rs").contains("-f, --foreground"));
     assert!(flat(&file("CHANGELOG.md")).contains("Started from a terminal, the program leaves it"));
 }
+
+/// The Modem section's Pixel table is the code's (buddy_modem::pixel),
+/// row for row; the hard limits are in SECURITY.md and the long README.
+#[test]
+fn the_modem_docs_match_the_code() {
+    let readme = file(FULL);
+    let table = buddy_modem::pixel::markdown_table();
+    assert!(
+        readme.contains(&table),
+        "README-full's Pixel table differs from pixel::markdown_table():\n{table}"
+    );
+    let security = flat(&file("SECURITY.md"));
+    for claim in [
+        "AT+GOOGSETNV",
+        "AT+GOOGSETFTM",
+        "no IMEI, MEID, serial number or MAC address is ever written",
+        "Research Mode is per session and never saved",
+    ] {
+        assert!(security.contains(claim), "SECURITY.md: {claim}");
+    }
+    assert!(flat(&readme).contains("The AT terminal needs root"));
+}

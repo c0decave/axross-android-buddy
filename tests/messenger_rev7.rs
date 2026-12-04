@@ -11,6 +11,12 @@ use axross_android_buddy::ui::Tab;
 use buddy_adb::{Adb, Server};
 use buddy_fake::{FakeCompanion, FakeField, FakeServer, Phone};
 
+/// How much longer than its limit a wait on the workers may take before it
+/// fails (v0.1.2's release build: `until(5 s, "said")` missed on a loaded
+/// ubuntu runner, the program at fault nowhere). The limits stay the
+/// expected times; only the failure is put off.
+const WAIT_SLACK: u32 = 4;
+
 struct Gui {
     ctx: egui::Context,
     app: App,
@@ -56,7 +62,15 @@ impl Gui {
     fn until(&mut self, limit: Duration, what: &str, mut done: impl FnMut(&App) -> bool) {
         let t = Instant::now();
         while !done(&self.app) {
-            assert!(t.elapsed() < limit, "not within {limit:?}: {what}");
+            // (a wait on the workers - their threads, not this one: a
+            // loaded machine, as a release build's CI runner, slows them
+            // without a fault here; the limit is stretched by WAIT_SLACK,
+            // while every frame's CPU time stays asserted - the freeze rule)
+            assert!(
+                t.elapsed() < limit * WAIT_SLACK,
+                "not within {:?}: {what}",
+                limit * WAIT_SLACK
+            );
             self.frame();
         }
     }

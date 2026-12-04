@@ -220,7 +220,9 @@ fn a_still_screen_wakes_the_window_not_at_all() {
         .unwrap()
         .sent
         .load(std::sync::atomic::Ordering::Relaxed);
-    g.for_time(Duration::from_secs(1));
+    // (two seconds: a slow runner - macOS CI - got 8 pictures from the
+    // fake in one; the point is that none of them wakes the window)
+    g.for_time(Duration::from_secs(2));
     let s = &g.app.sessions[&key].screen;
     let sent = f
         .phone(id)

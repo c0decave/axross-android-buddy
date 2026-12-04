@@ -386,6 +386,15 @@ fn a_new_address_is_found_by_the_phones_id() {
             .iter()
             .any(|e| e.serial == "192.168.1.77:40111" && e.state.usable())
     });
+    // (the known phone's address is kept when its worker says so - a
+    // frame or more after the device list: macOS CI looked in between)
+    g.until(Duration::from_secs(10), "the new address kept", |a| {
+        a.settings
+            .wifi_phones
+            .first()
+            .and_then(|k| k.last_addr.as_deref())
+            == Some("192.168.1.77:40111")
+    });
     let k = &g.app.settings.wifi_phones[0];
     assert_eq!(k.last_addr.as_deref(), Some("192.168.1.77:40111"));
     assert_eq!(k.guid.as_deref(), Some(GUID), "still the same phone");

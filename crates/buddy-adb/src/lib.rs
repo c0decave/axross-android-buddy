@@ -20,6 +20,7 @@ pub mod guard;
 pub mod host;
 pub mod live;
 pub mod shell;
+pub mod sideload;
 pub mod sync;
 pub mod text;
 

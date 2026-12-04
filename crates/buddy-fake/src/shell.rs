@@ -480,6 +480,53 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
+        "ls" => {
+            let mut status = 0;
+            for dir in operands(args) {
+                let p = ph.lock().unwrap();
+                if !p.files.contains_key(&dir) {
+                    drop(p);
+                    sink.err(format!("ls: {}: No such file or directory\n", s(&dir)).as_bytes())?;
+                    status = 1;
+                    continue;
+                }
+                let mut t = String::new();
+                for (name, _) in p.children(&dir) {
+                    t.push_str(&String::from_utf8_lossy(&name));
+                    t.push('\n');
+                }
+                drop(p);
+                sink.out(t.as_bytes())?;
+            }
+            Ok(status)
+        }
+        "touch" => {
+            let mut p = ph.lock().unwrap();
+            for t in operands(args) {
+                p.files.entry(t).or_insert_with(|| Node::file(b""));
+            }
+            Ok(0)
+        }
+        "chmod" | "chown" | "restorecon" => Ok(0),
+        "setprop" if args.len() == 2 => {
+            ph.lock().unwrap().props.insert(s(&args[0]), s(&args[1]));
+            Ok(0)
+        }
+        "magisk"
+            if ph
+                .lock()
+                .unwrap()
+                .files
+                .contains_key(b"/data/adb/magisk".as_slice()) =>
+        {
+            match args.first().map(|a| a.as_slice()) {
+                Some(b"-v") => sink.out(b"31.1:MAGISK:R\n")?,
+                Some(b"-V") => sink.out(b"31100\n")?,
+                _ => sink.out(b"magisk: fake\n")?,
+            }
+            Ok(0)
+        }
+        "tar" => fake_tar(slot, args, sink),
         "rm" => {
             let mut p = ph.lock().unwrap();
             for t in operands(args) {
@@ -684,6 +731,16 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 sink.err(b"su: not found\n")?;
                 return Ok(127);
             }
+            // a rooted phone of the boot-and-root tests: `su -c <script>`
+            // runs the script (as root: /data/adb readable)
+            if ph.lock().unwrap().root_shell && args.first().map(|a| a.as_slice()) == Some(b"-c") {
+                let script = args.get(1).cloned().unwrap_or_default();
+                if script == b"id -u" {
+                    sink.out(b"0\n")?;
+                    return Ok(0);
+                }
+                return run_script(slot, &script, sink);
+            }
             // `su -c "ls <dir>"`: a listing as root (a missing folder fails,
             // as there); anything else answers "0" (`id -u`)
             let cmd = args.get(1).map(|a| s(a)).unwrap_or_default();
@@ -854,6 +911,18 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             }
             drop(p);
             sink.out(out.as_bytes())?;
+            Ok(0)
+        }
+        "resolve-activity" => {
+            let name = args.last().map(|a| s(a)).unwrap_or_default();
+            if !ph.lock().unwrap().packages.iter().any(|p| p.name == name) {
+                sink.out(b"No activity found\n")?;
+                return Ok(0);
+            }
+            sink.out(
+                format!("priority=0 preferredOrder=0 match=0x108000 specificIndex=-1 isDefault=false\n{name}/.ui.MainActivity\n")
+                    .as_bytes(),
+            )?;
             Ok(0)
         }
         "path" => {
@@ -1125,4 +1194,83 @@ fn logcat(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32>
     }
     sink.wait_closed();
     Ok(0)
+}
+
+/// The fakes' `tar`: `-cf <out> -C <dir> <name>` and `-xf <in> -C <dir>`,
+/// in a format of their own ("FAKETAR1", then `<path>\t<len>\n<bytes>`).
+fn fake_tar(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
+    let ph = &slot.phone;
+    let flag = args.first().map(|a| s(a)).unwrap_or_default();
+    let f = args.get(1).cloned().unwrap_or_default();
+    let dir = args
+        .iter()
+        .position(|a| a == b"-C")
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+        .unwrap_or_default();
+    let mut p = ph.lock().unwrap();
+    if flag.contains('c') {
+        let name = args.last().cloned().unwrap_or_default();
+        let mut root = dir.clone();
+        root.push(b'/');
+        root.extend_from_slice(&name);
+        if !p.files.contains_key(&root) {
+            drop(p);
+            sink.err(b"tar: no such file\n")?;
+            return Ok(1);
+        }
+        let mut out = b"FAKETAR1\n".to_vec();
+        let prefix = {
+            let mut x = dir.clone();
+            x.push(b'/');
+            x
+        };
+        for (path, node) in p.files.iter() {
+            if (path == &root || path.starts_with(&[root.as_slice(), b"/"].concat()))
+                && let Node::File { data, .. } = node
+            {
+                let rel = &path[prefix.len()..];
+                out.extend_from_slice(rel);
+                out.extend_from_slice(format!("\t{}\n", data.len()).as_bytes());
+                out.extend_from_slice(data);
+            }
+        }
+        p.files.insert(f, Node::file(&out));
+        return Ok(0);
+    }
+    if flag.contains('x') {
+        let Some(Node::File { data, .. }) = p.files.get(&f).cloned() else {
+            drop(p);
+            sink.err(b"tar: no such archive\n")?;
+            return Ok(1);
+        };
+        let Some(mut rest) = data.strip_prefix(b"FAKETAR1\n") else {
+            drop(p);
+            sink.err(b"tar: not an archive\n")?;
+            return Ok(1);
+        };
+        while !rest.is_empty() {
+            let nl = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
+            let head = String::from_utf8_lossy(&rest[..nl]).into_owned();
+            let (rel, len) = head.split_once('\t').unwrap_or((&head, "0"));
+            let len: usize = len.parse().unwrap_or(0);
+            let body = &rest[nl + 1..nl + 1 + len];
+            let mut path = dir.clone();
+            path.push(b'/');
+            path.extend_from_slice(rel.as_bytes());
+            let mut at = 1;
+            while let Some(i) = path[at..].iter().position(|&c| c == b'/') {
+                p.files
+                    .entry(path[..at + i].to_vec())
+                    .or_insert_with(Node::dir);
+                at += i + 1;
+            }
+            p.files.insert(path, Node::file(body));
+            rest = &rest[nl + 1 + len..];
+        }
+        return Ok(0);
+    }
+    drop(p);
+    sink.err(b"tar: usage\n")?;
+    Ok(1)
 }

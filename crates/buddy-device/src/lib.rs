@@ -2,6 +2,7 @@
 //! Commands are built from argv with [`cmd::Cmd`] - every argument quoted,
 //! names checked against strict patterns - never from spliced text.
 
+pub mod bootroot;
 pub mod cmd;
 pub mod fileops;
 pub mod files;
@@ -14,6 +15,7 @@ pub mod net;
 pub mod packages;
 pub mod preview;
 pub mod transfer;
+pub mod twrp;
 
 use std::time::Duration;
 

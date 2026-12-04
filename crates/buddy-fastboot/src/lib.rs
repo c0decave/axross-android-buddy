@@ -14,8 +14,12 @@
 //!   stamp re-checked right before the run, and the identity check
 //!   ([`Identity`]) that refuses when the phone is not the one asked about.
 
+pub mod avb;
+pub mod factory;
 pub mod image;
+pub mod plan;
 pub mod run;
+pub mod zip;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -224,6 +228,21 @@ pub enum Change {
     Format(String),
     Flashing(Lock),
     Boot(PathBuf),
+    /// `fastboot update <image zip>` (flash-all's last step): every image
+    /// of the archive, the dynamic partitions through fastbootd, then a
+    /// restart; `-w` (erase the data) only when `wipe`.
+    Update {
+        zip: PathBuf,
+        wipe: bool,
+    },
+    /// vbmeta written with verity and verification turned off (a GSI on an
+    /// unlocked bootloader only, by an explicit choice).
+    FlashVbmetaDisabled {
+        image: PathBuf,
+        slot: Option<Slot>,
+    },
+    /// `fastboot -w`: the user data erased.
+    Wipe,
 }
 
 /// Partitions that may be flashed without typing the serial (axross's
@@ -257,6 +276,7 @@ pub fn needs_typed_serial(c: &Change, image_warnings: bool) -> bool {
     match c {
         Change::Reboot(_) | Change::SetActive(_) | Change::Boot(_) => image_warnings,
         Change::Erase(_) | Change::Format(_) | Change::Flashing(_) => true,
+        Change::Update { .. } | Change::FlashVbmetaDisabled { .. } | Change::Wipe => true,
         Change::Flash {
             partition, slot, ..
         } => {
@@ -322,6 +342,29 @@ impl Change {
                 .into(),
             ],
             Change::Boot(img) => vec!["boot".into(), abs(img)?],
+            Change::Update { zip, wipe } => {
+                let mut v = Vec::new();
+                if *wipe {
+                    v.push("-w".to_owned());
+                }
+                v.push("update".into());
+                v.push(abs(zip)?);
+                v
+            }
+            Change::FlashVbmetaDisabled { image, slot } => {
+                let mut v = vec![
+                    "--disable-verity".to_owned(),
+                    "--disable-verification".into(),
+                    "flash".into(),
+                ];
+                if let Some(s) = slot {
+                    v.push(s.arg().into());
+                }
+                v.push("vbmeta".into());
+                v.push(abs(image)?);
+                v
+            }
+            Change::Wipe => vec!["-w".into()],
         })
     }
 
@@ -341,7 +384,12 @@ impl Change {
                 let bytes = std::fs::metadata(image).map(|m| m.len()).unwrap_or(0);
                 Duration::from_secs(120 + bytes / SLOW_LINK)
             }
-            Change::Erase(_) | Change::Format(_) => Duration::from_secs(600),
+            Change::Update { zip, .. } => {
+                let bytes = std::fs::metadata(zip).map(|m| m.len()).unwrap_or(0);
+                Duration::from_secs(600 + bytes / SLOW_LINK)
+            }
+            Change::FlashVbmetaDisabled { .. } => Duration::from_secs(120),
+            Change::Erase(_) | Change::Format(_) | Change::Wipe => Duration::from_secs(600),
             Change::Flashing(_) => Duration::from_secs(300),
             _ => Duration::from_secs(60),
         }
@@ -373,6 +421,20 @@ impl Change {
                 }
             },
             Change::Boot(i) => format!("start {} once (nothing is written)", i.display()),
+            Change::Update { zip, wipe } => format!(
+                "write every image of {} (fastboot update){}",
+                zip.display(),
+                if *wipe {
+                    " and ERASE all the phone's data"
+                } else {
+                    ", the data kept"
+                }
+            ),
+            Change::FlashVbmetaDisabled { image, .. } => format!(
+                "write {} to vbmeta with verity and verification turned OFF (the phone no longer checks what it starts)",
+                image.display()
+            ),
+            Change::Wipe => "erase all the phone's data (fastboot -w)".into(),
         }
     }
 }

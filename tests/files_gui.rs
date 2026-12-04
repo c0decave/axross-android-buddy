@@ -437,8 +437,14 @@ fn two_phones_install_on_the_one_chosen() {
     steps(&mut h, 4);
     h.get_by_label("Install on Android").click();
     steps(&mut h, 4);
-    assert!(has(&h, "Pixel 9 (TWO1)"), "no choice of phone");
-    h.get_by_label("Galaxy S30 (TWO2)").click();
+    // (each phone by its model and a short hash of its serial, 0.2.0)
+    assert!(
+        h.query_all_by_label_contains("Pixel 9 · #")
+            .next()
+            .is_some(),
+        "no choice of phone"
+    );
+    h.get_by_label_contains("Galaxy S30 · #").click();
     until(&mut h, "installed on the second phone", |_| {
         !installed(&f, b).is_empty()
     });

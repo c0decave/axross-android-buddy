@@ -185,6 +185,12 @@ pub enum Event {
     },
     /// The custom themes read again (crate::theme::load_custom).
     Themes(Vec<crate::theme::Palette>, Vec<String>),
+    /// One phone's part of an action on several phones (crate::multi).
+    Multi {
+        run: u64,
+        key: DeviceKey,
+        ev: crate::multi::MultiEv,
+    },
     /// The identity read for the question `seq`.
     AskIdentity {
         key: DeviceKey,
@@ -200,6 +206,11 @@ pub enum ListTo {
     Files,
     /// The Apps tab's "Install APK…" browser.
     Picker,
+    /// The Files tab's left pane showing another phone: its listing number
+    /// (an earlier phone's late listing never lands there).
+    Peer(u64),
+    /// The several-phones view's browser of this computer.
+    Multi,
 }
 
 /// Which pane an action belongs to.

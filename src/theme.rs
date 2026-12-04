@@ -345,6 +345,25 @@ pub fn all_built_in() -> Vec<Palette> {
 // --- contrast -----------------------------------------------------------------------------
 
 /// WCAG relative luminance.
+/// The phones' colours when several are connected (src/ui/phones.rs): one
+/// per phone, told apart on the light and the dark themes - a dot and a bar
+/// beside its name, never its text.
+pub const PHONE_COLOURS: [Color32; 8] = [
+    Color32::from_rgb(0x2f, 0x7d, 0xe1),
+    Color32::from_rgb(0xe0, 0x7b, 0x00),
+    Color32::from_rgb(0x2e, 0x9d, 0x4f),
+    Color32::from_rgb(0xc2, 0x40, 0x9a),
+    Color32::from_rgb(0x1a, 0x9a, 0xa0),
+    Color32::from_rgb(0x7b, 0x5c, 0xd6),
+    Color32::from_rgb(0xa0, 0x66, 0x2a),
+    Color32::from_rgb(0xd0, 0x45, 0x3b),
+];
+
+/// Phone colour `i` (they repeat after eight phones).
+pub fn phone_colour(i: usize) -> Color32 {
+    PHONE_COLOURS[i % PHONE_COLOURS.len()]
+}
+
 pub fn luminance(c: Color32) -> f64 {
     let f = |v: u8| {
         let c = v as f64 / 255.0;

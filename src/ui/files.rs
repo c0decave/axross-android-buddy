@@ -1,4 +1,8 @@
-//! The file manager: this computer on the left, the phone on the right.
+//! The file manager: this computer on the left, the phone on the right -
+//! or, picked in the left pane's header, another connected phone on the
+//! left (0.2.0): then a copy or a move between the panes goes from phone
+//! to phone, streamed through this computer (buddy_device::between), with
+//! the same drops, menus, conflicts, checks and job rows.
 //!
 //! - Copy and move inside each side and across (F5 copy, F6 move to the
 //!   other pane; Ctrl+C / Ctrl+X / Ctrl+V; drag and drop between the panes
@@ -29,20 +33,23 @@ use buddy_device::info::human_bytes;
 use egui::{Key, Modifiers, RichText, Ui};
 
 use super::filelist::{self, Entry, Listing, TableOut};
+use super::phones::{self, PhoneTag};
 use super::{AskAction, AskOut, delayed_spinner, error_label};
-use crate::fileops::{Dest, FileJob, Srcs};
+use crate::fileops::{Dest, FileJob, OtherPhone, Srcs};
 use crate::jobs::{DeviceKey, Jobs, ListTo, Pane};
 use crate::ops::{self, ApkSource, LocalEntry};
 
 /// The ended job rows kept (the oldest go first).
 pub const MAX_ENDED_ROWS: usize = 50;
 
-/// Rows dragged from a pane: the side they came from and their paths.
+/// Rows dragged from a pane: the side they came from and their paths
+/// (`peer`: the other phone, dragged from the left pane showing it).
 #[derive(Clone, Debug)]
 pub struct DragFiles {
     pub from: Side,
     pub pc: Vec<PathBuf>,
     pub phone: Vec<Vec<u8>>,
+    pub peer: Option<Box<OtherPhone>>,
 }
 
 pub struct TransferRow {
@@ -55,23 +62,21 @@ pub struct TransferRow {
     pub open: bool,
     /// It touches the phone (a change of the phone's connection cancels it).
     pub phone: bool,
+    /// The other phones it touches (a change of theirs cancels it too).
+    pub others: Vec<DeviceKey>,
+    /// The phones it acts on, as the row marks them: (colour, name).
+    pub marks: Vec<(usize, String)>,
     /// When it started (its speed and the time left: SPEC 4.2).
     pub started: Instant,
 }
 
+/// A pane: this computer (left), the phone (right), or another phone shown
+/// in the left pane ([`FilesPane::peer`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
     Pc,
     Phone,
-}
-
-impl Side {
-    fn other(self) -> Side {
-        match self {
-            Side::Pc => Side::Phone,
-            Side::Phone => Side::Pc,
-        }
-    }
+    Other,
 }
 
 /// Files copied or cut (Ctrl+C / Ctrl+X), for a paste.
@@ -88,8 +93,55 @@ pub enum FilesOut {
     Install { target: DeviceKey, src: ApkSource },
 }
 
-/// The other phones an install can go to: (key, name).
-pub type Phones = [(DeviceKey, String)];
+/// The connected phones as the window names them (this one among them).
+pub type Phones = [PhoneTag];
+
+/// The left pane showing another phone (0.2.0: phone to phone). Its
+/// device comes from the window each frame (None while that phone is not
+/// ready: gone, or opening).
+pub struct PeerView {
+    pub key: DeviceKey,
+    pub name: String,
+    pub colour: usize,
+    pub dev: Option<Device>,
+    pub path: Vec<u8>,
+    edit: String,
+    pub listing: Listing<RemoteEntry>,
+    hist: History<Vec<u8>>,
+    fresh: bool,
+    /// Which listing is the wanted one (an earlier phone's never lands).
+    pub seq: u64,
+    /// Its first listing was asked for.
+    started: bool,
+}
+
+impl PeerView {
+    fn new(t: &PhoneTag, path: Vec<u8>) -> PeerView {
+        PeerView {
+            key: t.key.clone(),
+            name: t.name(),
+            colour: t.colour,
+            dev: t.dev.clone(),
+            edit: String::from_utf8_lossy(&path).into_owned(),
+            path,
+            listing: Listing::default(),
+            hist: History::default(),
+            fresh: true,
+            seq: row_id(),
+            started: false,
+        }
+    }
+
+    /// The phone as a job's end (None while it is not ready).
+    pub fn phone(&self) -> Option<Box<OtherPhone>> {
+        Some(Box::new(OtherPhone {
+            key: self.key.clone(),
+            name: self.name.clone(),
+            dev: self.dev.clone()?,
+            identity: None,
+        }))
+    }
+}
 
 /// Back and forward through the folders seen.
 struct History<T> {
@@ -177,6 +229,10 @@ pub struct FilesPane {
     again_with: Option<(Jobs, DeviceKey)>,
     /// Under Wayland winit takes no drop from the desktop: said in the pane.
     wayland: bool,
+    /// Another phone in the left pane, instead of this computer (0.2.0).
+    pub peer: Option<PeerView>,
+    /// The connected phones, as the window gave them this frame.
+    tags: Vec<PhoneTag>,
 }
 
 /// The file the preview shows (or a rename's).
@@ -184,6 +240,8 @@ pub struct FilesPane {
 enum Target {
     Phone(Vec<u8>, u64),
     Pc(PathBuf),
+    /// A file of the other phone (the left pane's).
+    Other(Vec<u8>, u64),
 }
 
 /// A preview as shown: a texture, or lines (laid out only when visible).
@@ -323,7 +381,90 @@ impl FilesPane {
             // Wayland where WAYLAND_DISPLAY is set)
             wayland: cfg!(all(unix, not(target_os = "macos")))
                 && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
+            peer: None,
+            tags: Vec::new(),
         }
+    }
+
+    /// The left pane: this computer, or the other phone it shows.
+    pub fn left(&self) -> Side {
+        if self.peer.is_some() {
+            Side::Other
+        } else {
+            Side::Pc
+        }
+    }
+
+    /// The pane across from `s`.
+    fn opposite(&self, s: Side) -> Side {
+        match s {
+            Side::Phone => self.left(),
+            Side::Pc | Side::Other => Side::Phone,
+        }
+    }
+
+    /// The left pane shows another phone (`Some`) or this computer (`None`);
+    /// the other phone's folder is its storage at first.
+    pub fn show_left(&mut self, t: Option<&PhoneTag>) {
+        match t {
+            Some(t) if self.peer.as_ref().is_some_and(|p| p.key == t.key) => {}
+            Some(t) => {
+                self.peer = Some(PeerView::new(t, b"/sdcard".to_vec()));
+                self.focus = Side::Other;
+            }
+            None => {
+                self.peer = None;
+                if self.focus == Side::Other {
+                    self.focus = Side::Pc;
+                }
+            }
+        }
+        // (a preview of the pane that went is no longer asked for)
+        self.preview_target = None;
+    }
+
+    /// The phones of this frame: the other phone's device (ready or not)
+    /// and its name taken from them; its first listing asked for once it
+    /// is ready.
+    fn sync_peer(&mut self, jobs: &Jobs, key: &DeviceKey, tags: &Phones) {
+        self.tags = tags.to_vec();
+        if self.focus == Side::Pc && self.peer.is_some() {
+            self.focus = Side::Other;
+        }
+        if self.focus == Side::Other && self.peer.is_none() {
+            self.focus = Side::Pc;
+        }
+        let Some(p) = &mut self.peer else { return };
+        match tags.iter().find(|t| t.key == p.key) {
+            Some(t) => {
+                p.dev = t.dev.clone();
+                p.name = t.name();
+                p.colour = t.colour;
+            }
+            None => p.dev = None,
+        }
+        if !p.started && p.dev.is_some() {
+            p.started = true;
+            let path = p.path.clone();
+            self.list_peer(jobs, key, path);
+        }
+    }
+
+    /// How this pane's own phone is named (its tag), for rows and questions.
+    fn own_name(&self, key: &DeviceKey) -> String {
+        self.tags
+            .iter()
+            .find(|t| &t.key == key)
+            .map(PhoneTag::name)
+            .unwrap_or_else(|| "the phone".into())
+    }
+
+    /// A phone's (colour, name) for a job row's marks.
+    fn mark_of(&self, key: &DeviceKey) -> Option<(usize, String)> {
+        self.tags
+            .iter()
+            .find(|t| &t.key == key)
+            .map(|t| (t.colour, t.name()))
     }
 
     /// Where the view of a phone that came back stood (chaos BUG-10): the
@@ -399,6 +540,63 @@ impl FilesPane {
         }
     }
 
+    /// Lists a folder of the other phone (the left pane's).
+    fn list_peer(&mut self, jobs: &Jobs, key: &DeviceKey, path: Vec<u8>) {
+        let Some(p) = &mut self.peer else { return };
+        if path != p.path {
+            p.listing.going();
+        }
+        p.fresh |= path != p.path;
+        p.edit = String::from_utf8_lossy(&path).into_owned();
+        p.path = path.clone();
+        let Some(dev) = p.dev.clone() else {
+            // (listed once it is ready again)
+            p.started = false;
+            return;
+        };
+        p.seq = row_id();
+        p.listing.loading_since = Some(Instant::now());
+        ops::list_remote(jobs, key.clone(), dev, path, ListTo::Peer(p.seq));
+    }
+
+    /// Goes to a folder of the other phone (kept in its history).
+    fn go_peer(&mut self, jobs: &Jobs, key: &DeviceKey, path: Vec<u8>) {
+        if let Some(p) = &mut self.peer
+            && path != p.path
+        {
+            p.hist.back.push(p.path.clone());
+            p.hist.fwd.clear();
+        }
+        self.list_peer(jobs, key, path);
+    }
+
+    /// The other phone's listing (`seq`: the one asked for last).
+    pub fn peer_listed(
+        &mut self,
+        seq: u64,
+        path: Vec<u8>,
+        result: Result<filelist::Prepared<RemoteEntry>, String>,
+    ) {
+        let Some(p) = &mut self.peer else { return };
+        if seq != p.seq || path != p.path {
+            return;
+        }
+        p.listing.loading_since = None;
+        match result {
+            Ok(items) => {
+                if p.listing.items.is_empty() || p.fresh {
+                    p.listing.set_prepared(items);
+                } else {
+                    p.listing.refresh_prepared(items);
+                }
+                p.listing.dir = path;
+                p.fresh = false;
+                p.listing.error = None;
+            }
+            Err(e) => p.listing.failed(path, e),
+        }
+    }
+
     fn list_remote(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
         if path != self.remote_path {
             // (until the new folder's listing comes, nothing is selected -
@@ -444,6 +642,14 @@ impl FilesPane {
                     self.list_remote(jobs, key, dev, p);
                 }
             }
+            Side::Other => {
+                if let Some(v) = &mut self.peer
+                    && let Some(p) = v.hist.back.pop()
+                {
+                    v.hist.fwd.push(v.path.clone());
+                    self.list_peer(jobs, key, p);
+                }
+            }
         }
     }
 
@@ -461,6 +667,14 @@ impl FilesPane {
                     self.list_remote(jobs, key, dev, p);
                 }
             }
+            Side::Other => {
+                if let Some(v) = &mut self.peer
+                    && let Some(p) = v.hist.fwd.pop()
+                {
+                    v.hist.back.push(v.path.clone());
+                    self.list_peer(jobs, key, p);
+                }
+            }
         }
     }
 
@@ -475,6 +689,12 @@ impl FilesPane {
                 let up = files::parent(&self.remote_path);
                 self.go_remote(jobs, key, dev, up);
             }
+            Side::Other => {
+                if let Some(v) = &self.peer {
+                    let up = files::parent(&v.path);
+                    self.go_peer(jobs, key, up);
+                }
+            }
         }
     }
 
@@ -482,6 +702,11 @@ impl FilesPane {
         match side {
             Side::Pc => self.list_local(jobs, key, self.local_path.clone()),
             Side::Phone => self.list_remote(jobs, key, dev, self.remote_path.clone()),
+            Side::Other => {
+                if let Some(p) = self.peer.as_ref().map(|v| v.path.clone()) {
+                    self.list_peer(jobs, key, p);
+                }
+            }
         }
     }
 
@@ -492,6 +717,9 @@ impl FilesPane {
         self.list_local(jobs, key, self.local_path.clone());
         if let Some(d) = dev {
             self.list_remote(jobs, key, d, self.remote_path.clone());
+        }
+        if let Some(p) = self.peer.as_ref().map(|v| v.path.clone()) {
+            self.list_peer(jobs, key, p);
         }
     }
 
@@ -602,6 +830,16 @@ impl FilesPane {
         }
     }
 
+    /// The jobs that touch the phone `other` (not this pane's own: a
+    /// phone-to-phone job's other end) cancelled - its connection changed.
+    pub fn cancel_jobs_on(&mut self, other: &DeviceKey) {
+        for t in &self.transfers {
+            if t.result.is_none() && t.others.contains(other) {
+                t.cancel.cancel();
+            }
+        }
+    }
+
     pub fn cancel_all(&mut self) {
         for t in &self.transfers {
             if t.result.is_none() {
@@ -618,6 +856,16 @@ impl FilesPane {
     }
 
     fn new_row_for(&mut self, label: String, phone: bool) -> (u64, Cancel) {
+        self.new_row_with(label, phone, Vec::new(), Vec::new())
+    }
+
+    fn new_row_with(
+        &mut self,
+        label: String,
+        phone: bool,
+        others: Vec<DeviceKey>,
+        marks: Vec<(usize, String)>,
+    ) -> (u64, Cancel) {
         // (at most 50 ended rows kept: a day of drops is no longer laid out
         // every frame - 012-robustness L7)
         let ended = self.transfers.iter().filter(|t| t.result.is_some()).count();
@@ -642,6 +890,8 @@ impl FilesPane {
             result: None,
             open: false,
             phone,
+            others,
+            marks,
             started: Instant::now(),
         });
         (id, cancel)
@@ -649,14 +899,41 @@ impl FilesPane {
 
     /// A delete (asked already) as a row of the job list, with its Cancel.
     pub fn start_delete(&mut self, jobs: &Jobs, key: &DeviceKey, what: ops::DeleteWhat) {
-        let label = match &what {
-            ops::DeleteWhat::Pc(v) => format!("Delete {} item(s) on this computer", v.len()),
-            ops::DeleteWhat::Phone { paths, .. } => {
-                format!("Delete {} item(s) on the phone", paths.len())
+        self.start_delete_on(jobs, key, what, None);
+    }
+
+    /// As [`FilesPane::start_delete`]; `on`: the phone it deletes on when
+    /// that is not this pane's own (the left pane's other phone).
+    pub fn start_delete_on(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        what: ops::DeleteWhat,
+        on: Option<&DeviceKey>,
+    ) {
+        let label = match (&what, on) {
+            (ops::DeleteWhat::Pc(v), _) => {
+                format!("Delete {} item(s) on this computer", v.len())
             }
+            (ops::DeleteWhat::Phone { paths, .. }, None) => {
+                format!("Delete {} item(s) on {}", paths.len(), self.own_name(key))
+            }
+            (ops::DeleteWhat::Phone { paths, .. }, Some(o)) => format!(
+                "Delete {} item(s) on {}",
+                paths.len(),
+                self.mark_of(o)
+                    .map(|m| m.1)
+                    .unwrap_or_else(|| "the other phone".into())
+            ),
         };
-        let phone = matches!(what, ops::DeleteWhat::Phone { .. });
-        let (id, cancel) = self.new_row_for(label, phone);
+        let phone = matches!(what, ops::DeleteWhat::Phone { .. }) && on.is_none();
+        let others: Vec<DeviceKey> = on.into_iter().cloned().collect();
+        let marks = match (&what, on) {
+            (ops::DeleteWhat::Pc(_), _) => Vec::new(),
+            (_, Some(o)) => self.mark_of(o).into_iter().collect(),
+            (_, None) => self.mark_of(key).into_iter().collect(),
+        };
+        let (id, cancel) = self.new_row_with(label, phone, others, marks);
         ops::delete_job(jobs, key.clone(), id, what, cancel);
     }
 
@@ -671,8 +948,19 @@ impl FilesPane {
         job: FileJob,
         identity: Option<buddy_device::identity::Identity>,
     ) {
-        let phone = !matches!((&job.srcs, &job.dest), (Srcs::Pc(_), Dest::Pc(_)));
-        let (id, cancel) = self.new_row_for(job.label(), phone);
+        let job = job.normalized(key);
+        let phone = matches!(job.srcs, Srcs::Phone(_)) || matches!(job.dest, Dest::Phone(_));
+        let others = job.others();
+        // (the row marks each phone it acts on, by its colour and name)
+        let mut marks: Vec<(usize, String)> = Vec::new();
+        if phone {
+            marks.extend(self.mark_of(key));
+        }
+        for o in &others {
+            marks.extend(self.mark_of(o));
+        }
+        let label = job.label_as(&self.own_name(key));
+        let (id, cancel) = self.new_row_with(label, phone, others, marks);
         ops::file_job(jobs, key.clone(), dev.cloned(), id, job, identity, cancel);
     }
 
@@ -689,6 +977,14 @@ impl FilesPane {
         if job.count() == 0 {
             return;
         }
+        let job = job.normalized(key);
+        // (the other phone not ready - gone, or opening: nothing starts)
+        if self.peer.as_ref().is_some_and(|p| p.dev.is_none())
+            && (matches!(job.srcs, Srcs::Other(..)) || matches!(job.dest, Dest::Other(..)))
+        {
+            self.note = Some("The other phone is not ready: nothing was done.".into());
+            return;
+        }
         if job.moving && job.crosses() {
             let names = match &job.srcs {
                 Srcs::Pc(v) => v
@@ -696,7 +992,7 @@ impl FilesPane {
                     .take(5)
                     .map(|p| shown_path(p.as_os_str().to_string_lossy().as_bytes(), 100))
                     .collect(),
-                Srcs::Phone(v) => v
+                Srcs::Phone(v) | Srcs::Other(_, v) => v
                     .iter()
                     .take(5)
                     .map(|p| shown_path(p, 100))
@@ -706,9 +1002,17 @@ impl FilesPane {
             if job.count() > 5 {
                 list.push_str(&format!("\n… and {} more", job.count() - 5));
             }
-            let (from, to) = match job.dest {
-                Dest::Phone(_) => ("this computer", "the phone"),
-                Dest::Pc(_) => ("the phone", "this computer"),
+            // (each phone by its name: two phones are never both "the phone")
+            let own = self.own_name(key);
+            let from = match &job.srcs {
+                Srcs::Pc(_) => "this computer".to_owned(),
+                Srcs::Phone(_) => own.clone(),
+                Srcs::Other(o, _) => o.name.clone(),
+            };
+            let to = match &job.dest {
+                Dest::Pc(_) => "this computer".to_owned(),
+                Dest::Phone(_) => own.clone(),
+                Dest::Other(o, _) => o.name.clone(),
             };
             *ask = Some((
                 "Move".into(),
@@ -756,17 +1060,33 @@ impl FilesPane {
     }
 
     /// The question after a drop from the desktop: copied to the phone's
-    /// folder, or this computer's, or not at all.
+    /// folder (or the other phone's, when the left pane shows one), or this
+    /// computer's, or not at all.
     fn drop_choice_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         let Some(paths) = &self.drop_choice else {
             return;
         };
         let n = paths.len();
         let mut go: Option<Option<Side>> = None;
+        let own = self.own_name(key);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Copy {n} file(s) from the desktop to:"));
-                let phone = format!("the phone: {}", shown_path(&self.remote_path, 60));
+                if let Some(p) = &self.peer
+                    && p.dev.is_some()
+                    && ui
+                        .button(format!("{}: {}", p.name, shown_path(&p.path, 60)))
+                        .clicked()
+                {
+                    go = Some(Some(Side::Other));
+                }
+                // (one phone: "the phone"; with another in the left pane,
+                // each by its name)
+                let phone = if self.peer.is_some() {
+                    format!("{own}: {}", shown_path(&self.remote_path, 60))
+                } else {
+                    format!("the phone: {}", shown_path(&self.remote_path, 60))
+                };
                 let pc = format!(
                     "this computer: {}",
                     shown_path(self.local_path.as_os_str().to_string_lossy().as_bytes(), 60)
@@ -787,6 +1107,21 @@ impl FilesPane {
         {
             match to {
                 Some(Side::Phone) => self.push_paths(jobs, key, dev, paths),
+                Some(Side::Other) => {
+                    if let Some((o, p)) = self
+                        .peer
+                        .as_ref()
+                        .and_then(|v| Some((v.phone()?, v.path.clone())))
+                    {
+                        let job = FileJob {
+                            srcs: Srcs::Pc(paths),
+                            dest: Dest::Other(o, p),
+                            moving: false,
+                            conflict: self.conflict,
+                        };
+                        self.start_job(jobs, key, None, job, None);
+                    }
+                }
                 Some(Side::Pc) => {
                     let job = FileJob {
                         srcs: Srcs::Pc(paths),
@@ -841,6 +1176,21 @@ impl FilesPane {
                         .collect(),
                 )
             }
+            Side::Other => {
+                let Some(v) = &mut self.peer else {
+                    return Srcs::Pc(Vec::new());
+                };
+                let Some(o) = v.phone() else {
+                    return Srcs::Pc(Vec::new());
+                };
+                let sel = v.listing.selection();
+                let paths = sel
+                    .iter()
+                    .filter_map(|&i| v.listing.items.get(i))
+                    .map(|e| files::join(&v.listing.dir, &e.name))
+                    .collect();
+                Srcs::Other(o, paths)
+            }
         }
     }
 
@@ -848,6 +1198,11 @@ impl FilesPane {
         match side {
             Side::Pc => Dest::Pc(self.local_path.clone()),
             Side::Phone => Dest::Phone(self.remote_path.clone()),
+            Side::Other => match self.peer.as_ref().and_then(|v| Some((v.phone()?, v))) {
+                Some((o, v)) => Dest::Other(o, v.path.clone()),
+                // (not ready: nowhere - the job refuses)
+                None => Dest::Pc(PathBuf::new()),
+            },
         }
     }
 
@@ -863,7 +1218,7 @@ impl FilesPane {
         let srcs = self.srcs(self.focus);
         let job = FileJob {
             srcs,
-            dest: self.here(self.focus.other()),
+            dest: self.here(self.opposite(self.focus)),
             moving,
             conflict: self.conflict,
         };
@@ -880,7 +1235,7 @@ impl FilesPane {
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join("\n"),
-            Srcs::Phone(v) if !v.is_empty() => v
+            Srcs::Phone(v) | Srcs::Other(_, v) if !v.is_empty() => v
                 .iter()
                 .map(|p| String::from_utf8_lossy(p).into_owned())
                 .collect::<Vec<_>>()
@@ -932,6 +1287,28 @@ impl FilesPane {
                     self.ask_local_delete = Some(v);
                 }
             }
+            Side::Other => {
+                if let Srcs::Other(o, paths) = self.srcs(Side::Other)
+                    && !paths.is_empty()
+                {
+                    let mut names: Vec<String> =
+                        paths.iter().take(5).map(|p| shown_path(p, 100)).collect();
+                    if paths.len() > 5 {
+                        names.push(format!("… and {} more", paths.len() - 5));
+                    }
+                    *ask = Some((
+                        format!("Delete on {}", o.name),
+                        format!(
+                            "Delete {} item(s) on {}, folders with everything in them? This cannot be undone.\n\n{}",
+                            paths.len(),
+                            o.name,
+                            names.join("\n")
+                        ),
+                        "Delete".into(),
+                        AskAction::DeleteOther(o, paths),
+                    ));
+                }
+            }
         }
     }
 
@@ -963,6 +1340,22 @@ impl FilesPane {
                     self.rename = Some((side, Target::Pc(e.path.clone()), e.name.clone()));
                 }
             }
+            Side::Other => {
+                if let Some(v) = &self.peer
+                    && v.listing.selected.len() == 1
+                    && let Some(e) = v
+                        .listing
+                        .selected
+                        .first()
+                        .and_then(|&i| v.listing.items.get(i))
+                {
+                    self.rename = Some((
+                        side,
+                        Target::Other(files::join(&v.listing.dir, &e.name), 0),
+                        String::from_utf8_lossy(&e.name).into_owned(),
+                    ));
+                }
+            }
         }
     }
 
@@ -978,20 +1371,29 @@ impl FilesPane {
         out: &mut Vec<FilesOut>,
     ) {
         self.again_with = Some((jobs.clone(), key.clone()));
+        self.sync_peer(jobs, key, phones);
         self.local_silent();
         self.keys(ui, jobs, key, dev, ask, out);
         ui.horizontal_wrapped(|ui| {
+            // (with another phone on the left, the buttons name both phones)
+            let (to_right, to_left) = match &self.peer {
+                Some(p) => (
+                    format!("Copy to {} →", self.own_name(key)),
+                    format!("← Copy to {}", p.name),
+                ),
+                None => ("Copy to phone →".to_owned(), "← Save to PC".to_owned()),
+            };
             if ui
-                .button("Copy to phone →")
-                .on_hover_text("F5 with the PC side focused")
+                .button(to_right)
+                .on_hover_text("F5 with the left pane focused")
                 .clicked()
             {
-                self.focus = Side::Pc;
+                self.focus = self.left();
                 self.send_other(jobs, key, dev, false, ask);
             }
             if ui
-                .button("← Save to PC")
-                .on_hover_text("F5 with the phone side focused")
+                .button(to_left)
+                .on_hover_text("F5 with the right pane focused")
                 .clicked()
             {
                 self.focus = Side::Phone;
@@ -1011,6 +1413,10 @@ impl FilesPane {
             let one = match self.focus {
                 Side::Pc => self.local.selected.len() == 1,
                 Side::Phone => self.remote.selected.len() == 1,
+                Side::Other => self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|p| p.listing.selected.len() == 1),
             };
             if ui
                 .add_enabled(one, egui::Button::new("Rename"))
@@ -1022,6 +1428,10 @@ impl FilesPane {
             let any = match self.focus {
                 Side::Pc => !self.local.selected.is_empty(),
                 Side::Phone => !self.remote.selected.is_empty(),
+                Side::Other => self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|p| !p.listing.selected.is_empty()),
             };
             if ui
                 .add_enabled(any, egui::Button::new("Delete…"))
@@ -1040,10 +1450,11 @@ impl FilesPane {
             ui.selectable_value(&mut self.conflict, Conflict::Newer, "if newer");
             ui.separator();
             if ui
-                .button("Sync…")
+                .add_enabled(self.peer.is_none(), egui::Button::new("Sync…"))
                 .on_hover_text(
                     "Compare this computer's folder with the phone's and copy what differs",
                 )
+                .on_disabled_hover_text("Sync compares this computer with the phone: show this computer in the left pane")
                 .clicked()
                 && self.sync.is_none()
             {
@@ -1061,6 +1472,9 @@ impl FilesPane {
         });
         self.local.show_hidden = self.show_hidden;
         self.remote.show_hidden = self.show_hidden;
+        if let Some(p) = &mut self.peer {
+            p.listing.show_hidden = self.show_hidden;
+        }
         self.sync_dialog(ui, jobs, key, dev);
         self.drop_choice_ui(ui, jobs, key, dev);
         if self.wayland {
@@ -1091,7 +1505,8 @@ impl FilesPane {
         ui.columns(2, |cols| {
             cols[0].set_min_height(h);
             cols[1].set_min_height(h);
-            self.side_ui(&mut cols[0], jobs, key, dev, h, Side::Pc, ask, phones, out);
+            let left = self.left();
+            self.side_ui(&mut cols[0], jobs, key, dev, h, left, ask, phones, out);
             self.side_ui(
                 &mut cols[1],
                 jobs,
@@ -1117,6 +1532,10 @@ impl FilesPane {
         if phone {
             self.focus = Side::Phone;
             self.remote.click(i, Modifiers::NONE);
+        } else if let Some(p) = &mut self.peer {
+            // (the left pane shows another phone: its row)
+            self.focus = Side::Other;
+            p.listing.click(i, Modifiers::NONE);
         } else {
             self.focus = Side::Pc;
             self.local.click(i, Modifiers::NONE);
@@ -1126,6 +1545,11 @@ impl FilesPane {
     /// Goes to a folder on the phone (as the path bar).
     pub fn open_phone_folder(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: &[u8]) {
         self.go_remote(jobs, key, dev, path.to_vec());
+    }
+
+    /// Goes to a folder of the other phone (as its path bar; the tests).
+    pub fn open_other_folder(&mut self, jobs: &Jobs, key: &DeviceKey, path: &[u8]) {
+        self.go_peer(jobs, key, path.to_vec());
     }
 
     /// The two tables' areas the last frame (this computer's, the phone's).
@@ -1149,6 +1573,15 @@ impl FilesPane {
             Side::Pc if self.local.selected.len() == 1 => {
                 let e = self.local.items.get(*self.local.selected.first()?)?;
                 (!e.is_dir).then(|| Target::Pc(e.path.clone()))
+            }
+            Side::Other => {
+                let v = self.peer.as_ref()?;
+                if v.listing.selected.len() != 1 {
+                    return None;
+                }
+                let e = v.listing.items.get(*v.listing.selected.first()?)?;
+                (e.stat.is_file())
+                    .then(|| Target::Other(files::join(&v.listing.dir, &e.name), e.stat.size))
             }
             _ => None,
         }
@@ -1192,6 +1625,11 @@ impl FilesPane {
                 cancel,
             ),
             Target::Pc(path) => ops::preview_pc(jobs, key.clone(), self.preview_seq, path, cancel),
+            Target::Other(path, size) => {
+                if let Some(d) = self.peer.as_ref().and_then(|p| p.dev.clone()) {
+                    ops::preview_phone(jobs, key.clone(), d, self.preview_seq, path, size, cancel)
+                }
+            }
         }
     }
 
@@ -1411,7 +1849,7 @@ impl FilesPane {
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Tab))
             || ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Tab))
         {
-            self.focus = self.focus.other();
+            self.focus = self.opposite(self.focus);
             if let Some(r) = ui
                 .memory(|m| m.focused())
                 .and_then(|id| ui.ctx().read_response(id))
@@ -1485,6 +1923,11 @@ impl FilesPane {
             match side {
                 Side::Pc => self.local.select_all(),
                 Side::Phone => self.remote.select_all(),
+                Side::Other => {
+                    if let Some(p) = &mut self.peer {
+                        p.listing.select_all();
+                    }
+                }
             }
         }
         if k(Key::R, Modifiers::COMMAND) {
@@ -1502,6 +1945,7 @@ impl FilesPane {
         let page = match side {
             Side::Pc => self.local.page(),
             Side::Phone => self.remote.page(),
+            Side::Other => self.peer.as_ref().map_or(1, |p| p.listing.page()),
         };
         for (key_, delta) in [
             (Key::ArrowDown, 1),
@@ -1515,12 +1959,17 @@ impl FilesPane {
                 match side {
                     Side::Pc => self.local.step(delta, shift),
                     Side::Phone => self.remote.step(delta, shift),
+                    Side::Other => {
+                        if let Some(p) = &mut self.peer {
+                            p.listing.step(delta, shift);
+                        }
+                    }
                 }
             }
         }
         // switching sides: Ctrl+Left / Ctrl+Right
         if k(Key::ArrowLeft, Modifiers::COMMAND) {
-            self.focus = Side::Pc;
+            self.focus = self.left();
         }
         if k(Key::ArrowRight, Modifiers::COMMAND) {
             self.focus = Side::Phone;
@@ -1529,6 +1978,7 @@ impl FilesPane {
             let item = match side {
                 Side::Pc => self.local.cursor,
                 Side::Phone => self.remote.cursor,
+                Side::Other => self.peer.as_ref().and_then(|p| p.listing.cursor),
             };
             if let Some(i) = item {
                 self.open(jobs, key, dev, side, i);
@@ -1539,6 +1989,10 @@ impl FilesPane {
         let row = match side {
             Side::Pc => self.local.cursor.or(self.local.selected.first().copied()),
             Side::Phone => self.remote.cursor.or(self.remote.selected.first().copied()),
+            Side::Other => self
+                .peer
+                .as_ref()
+                .and_then(|p| p.listing.cursor.or(p.listing.selected.first().copied())),
         };
         if k(Key::Enter, Modifiers::ALT)
             && let Some(i) = row
@@ -1552,7 +2006,7 @@ impl FilesPane {
                     .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
                     .join("\n"),
-                Srcs::Phone(v) => v
+                Srcs::Phone(v) | Srcs::Other(_, v) => v
                     .iter()
                     .map(|p| String::from_utf8_lossy(p).into_owned())
                     .collect::<Vec<_>>()
@@ -1566,10 +2020,16 @@ impl FilesPane {
             && let Some(i) = row
             && let Some(src) = self.apks(side, i)
         {
-            out.push(FilesOut::Install {
-                target: key.clone(),
-                src,
-            });
+            // (on the phone of the pane the keyboard is in)
+            let target = match (side, &self.peer) {
+                (Side::Other, Some(p)) => p.key.clone(),
+                _ => key.clone(),
+            };
+            let src = match src {
+                ApkSource::Phone { paths, .. } => ApkSource::Phone { paths, from: None },
+                s => s,
+            };
+            out.push(FilesOut::Install { target, src });
         }
     }
 
@@ -1600,6 +2060,21 @@ impl FilesPane {
                 } else {
                     self.focus = Side::Phone;
                     self.remote.click(i, Modifiers::NONE);
+                    self.preview_on = true;
+                    self.preview_target = None;
+                }
+            }
+            Side::Other => {
+                let Some(v) = &mut self.peer else { return };
+                let Some(e) = v.listing.items.get(i) else {
+                    return;
+                };
+                if e.is_dir() {
+                    let p = files::join(&v.listing.dir, &e.name);
+                    self.go_peer(jobs, key, p);
+                } else {
+                    v.listing.click(i, Modifiers::NONE);
+                    self.focus = Side::Other;
                     self.preview_on = true;
                     self.preview_target = None;
                 }
@@ -1702,10 +2177,10 @@ impl FilesPane {
             let side = *side;
             let mut done = None;
             ui.horizontal(|ui| {
-                let l = ui.label(if side == Side::Phone {
-                    "New folder on the phone:"
-                } else {
-                    "New folder here:"
+                let l = ui.label(match side {
+                    Side::Phone => "New folder on the phone:",
+                    Side::Other => "New folder on the other phone:",
+                    Side::Pc => "New folder here:",
                 });
                 let r = ui.text_edit_singleline(name).labelled_by(l.id);
                 // (Enter first: a focus asked for again would hide its end)
@@ -1742,6 +2217,21 @@ impl FilesPane {
                             Pane::Files,
                             ops::Change::MkdirLocal(self.local_path.join(&name)),
                         ),
+                        // (on the other phone: its device does it, the
+                        // result comes to this pane)
+                        Side::Other => {
+                            if let Some(p) = &self.peer
+                                && let Some(d) = p.dev.clone()
+                            {
+                                ops::change(
+                                    jobs,
+                                    key.clone(),
+                                    d,
+                                    Pane::Files,
+                                    ops::Change::Mkdir(files::join(&p.path, name.as_bytes())),
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1770,6 +2260,7 @@ impl FilesPane {
                 if let Some(p) = problem {
                     self.note = Some(format!("Not renamed: {p}."));
                 } else if ok {
+                    let mut on = dev.clone();
                     let change = match from {
                         Target::Phone(from, _) => {
                             let to = files::join(&files::parent(&from), name.as_bytes());
@@ -1779,8 +2270,18 @@ impl FilesPane {
                             let to = from.with_file_name(&name);
                             ops::Change::RenameLocal { from, to }
                         }
+                        Target::Other(from, _) => {
+                            let Some(d) = self.peer.as_ref().and_then(|p| p.dev.clone()) else {
+                                self.note =
+                                    Some("The other phone is not ready: not renamed.".into());
+                                return;
+                            };
+                            on = d;
+                            let to = files::join(&files::parent(&from), name.as_bytes());
+                            ops::Change::Rename { from, to }
+                        }
                     };
-                    ops::change(jobs, key.clone(), dev.clone(), Pane::Files, change);
+                    ops::change(jobs, key.clone(), on, Pane::Files, change);
                 }
             }
         }
@@ -1793,6 +2294,7 @@ impl FilesPane {
             .id_salt(match side {
                 Side::Pc => "crumbs-pc",
                 Side::Phone => "crumbs-phone",
+                Side::Other => "crumbs-other",
             })
             .max_height(ui.spacing().interact_size.y + 4.0)
             .stick_to_right(true)
@@ -1835,16 +2337,16 @@ impl FilesPane {
                                 }
                             }
                         }
-                        Side::Phone => {
+                        Side::Phone | Side::Other => {
+                            let path = match (side, &self.peer) {
+                                (Side::Other, Some(p)) => &p.path,
+                                _ => &self.remote_path,
+                            };
                             if ui.small_button("/").clicked() {
                                 go = Some(Dest::Phone(b"/".to_vec()));
                             }
                             let mut acc = Vec::new();
-                            for part in self
-                                .remote_path
-                                .split(|&c| c == b'/')
-                                .filter(|p| !p.is_empty())
-                            {
+                            for part in path.split(|&c| c == b'/').filter(|p| !p.is_empty()) {
                                 acc.push(b'/');
                                 acc.extend_from_slice(part);
                                 if ui.small_button(show_bytes(part, 60)).clicked() {
@@ -1857,8 +2359,48 @@ impl FilesPane {
             });
         match go {
             Some(Dest::Pc(p)) => self.go_local(jobs, key, p),
+            Some(Dest::Phone(p)) if side == Side::Other => self.go_peer(jobs, key, p),
             Some(Dest::Phone(p)) => self.go_remote(jobs, key, dev, p),
-            None => {}
+            Some(Dest::Other(..)) | None => {}
+        }
+    }
+
+    /// The left pane's header: which source it shows - this computer, or
+    /// another connected phone (0.2.0) - picked here.
+    fn left_picker(&mut self, ui: &mut Ui, key: &DeviceKey, phones: &Phones) {
+        let shown = match &self.peer {
+            Some(p) => format!("● {}", p.name),
+            None => "This computer".to_owned(),
+        };
+        let mut pick: Option<Option<PhoneTag>> = None;
+        let r = egui::ComboBox::from_id_salt("left-source")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.peer.is_none(), "This computer")
+                    .clicked()
+                {
+                    pick = Some(None);
+                }
+                for t in phones.iter().filter(|t| &t.key != key) {
+                    let on = self.peer.as_ref().is_some_and(|p| p.key == t.key);
+                    let r = ui
+                        .horizontal(|ui| {
+                            ui.label(
+                                RichText::new("●").color(crate::theme::phone_colour(t.colour)),
+                            );
+                            ui.add_enabled(t.dev.is_some(), egui::Button::selectable(on, t.name()))
+                        })
+                        .inner;
+                    if r.clicked() {
+                        pick = Some(Some(t.clone()));
+                    }
+                }
+            });
+        r.response
+            .on_hover_text("What the left pane shows: this computer, or another connected phone (copy and move between two phones)");
+        if let Some(p) = pick {
+            self.show_left(p.as_ref());
         }
     }
 
@@ -1878,25 +2420,42 @@ impl FilesPane {
     ) {
         let pal = crate::theme::palette(ui.ctx());
         let focused = self.focus == side;
+        // (each phone's colour beside its name, and a bar of it along the
+        // pane: which phone is which, at a glance and in words)
+        let colour = match side {
+            Side::Pc => None,
+            Side::Phone => self.tags.iter().find(|t| &t.key == key).map(|t| t.colour),
+            Side::Other => self.peer.as_ref().map(|p| p.colour),
+        };
         ui.horizontal(|ui| {
-            let title = match side {
-                Side::Pc => "This computer",
-                Side::Phone => "Phone",
-            };
             // (the pane with the keyboard: a marker and words, never the
             // colour alone - 012-ui M4)
             if focused {
                 ui.label(RichText::new("▶").strong().color(pal.text_strong));
-                ui.label(RichText::new(title).strong().color(pal.text_strong));
+            }
+            match side {
+                Side::Pc | Side::Other => self.left_picker(ui, key, phones),
+                Side::Phone => {
+                    let name = self.own_name(key);
+                    match colour {
+                        Some(c) if self.peer.is_some() || phones.len() > 1 => {
+                            phones::strong(ui, c, &name)
+                        }
+                        _ => {
+                            ui.strong("Phone");
+                        }
+                    }
+                }
+            }
+            if focused {
                 ui.label(RichText::new("(keyboard)").small().color(pal.text_weak));
-            } else {
-                ui.strong(title);
             }
             delayed_spinner(
                 ui,
                 match side {
                     Side::Pc => self.local.loading_since,
                     Side::Phone => self.remote.loading_since,
+                    Side::Other => self.peer.as_ref().and_then(|p| p.listing.loading_since),
                 },
             );
         });
@@ -1910,6 +2469,9 @@ impl FilesPane {
                     !self.hist_remote.back.is_empty(),
                     !self.hist_remote.fwd.is_empty(),
                 ),
+                Side::Other => self.peer.as_ref().map_or((false, false), |p| {
+                    (!p.hist.back.is_empty(), !p.hist.fwd.is_empty())
+                }),
             };
             if icon_button(ui, can_back, "⏴", "Back", "Back (Alt+Left)").clicked() {
                 self.back(jobs, key, dev, side);
@@ -1966,9 +2528,34 @@ impl FilesPane {
                     .labelled_by(l.id)
                     .on_hover_text("Show only names with this in them");
                 }
+                Side::Other => {
+                    let mut go = None;
+                    if let Some(p) = &mut self.peer {
+                        let r = ui
+                            .add(egui::TextEdit::singleline(&mut p.edit).desired_width(path_w))
+                            .on_hover_text("The other phone's folder (Enter to go there)");
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            let to = p.edit.clone().into_bytes();
+                            if to.starts_with(b"/") {
+                                go = Some(to);
+                            }
+                        }
+                        let l = ui.label("Filter:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut p.listing.filter)
+                                .hint_text("name")
+                                .desired_width(filter_w),
+                        )
+                        .labelled_by(l.id)
+                        .on_hover_text("Show only names with this in them");
+                    }
+                    if let Some(to) = go {
+                        self.go_peer(jobs, key, to);
+                    }
+                }
             }
         });
-        if side == Side::Phone {
+        if side != Side::Pc {
             ui.horizontal_wrapped(|ui| {
                 for (label, path) in [
                     ("Storage", &b"/sdcard"[..]),
@@ -1977,7 +2564,11 @@ impl FilesPane {
                     ("tmp", b"/data/local/tmp"),
                 ] {
                     if ui.small_button(label).clicked() {
-                        self.go_remote(jobs, key, dev, path.to_vec());
+                        if side == Side::Other {
+                            self.go_peer(jobs, key, path.to_vec());
+                        } else {
+                            self.go_remote(jobs, key, dev, path.to_vec());
+                        }
                     }
                 }
             });
@@ -1985,55 +2576,91 @@ impl FilesPane {
         let err = match side {
             Side::Pc => self.local.error.clone(),
             Side::Phone => self.remote.error.clone(),
+            Side::Other => self.peer.as_ref().and_then(|p| p.listing.error.clone()),
         };
         if let Some(e) = err {
             error_label(ui, &e);
         }
+        if side == Side::Other && self.peer.as_ref().is_some_and(|p| p.dev.is_none()) {
+            ui.label(
+                RichText::new("This phone is not ready (gone, or opening): nothing is done on it until it is.")
+                    .color(pal.warn),
+            );
+        }
         // the desktop's files held over the window: the pane they would go to
         let os_hover = ui.input(|i| !i.raw.hovered_files.is_empty());
-        let table_h = (h - if side == Side::Phone { 120.0 } else { 96.0 }).max(80.0);
+        let table_h = (h - if side == Side::Pc { 96.0 } else { 120.0 }).max(80.0);
         let mut acts: Vec<Act> = Vec::new();
         let clip = self.clip.is_some();
-        let several = phones.len() > 1;
+        let several = phones.iter().filter(|t| t.dev.is_some()).count() > 1;
+        // (the menus name the pane across: "Copy to Pixel 7 · #3fa2")
+        let across = match self.opposite(side) {
+            Side::Pc => "this computer".to_owned(),
+            Side::Phone if self.peer.is_some() => self.own_name(key),
+            Side::Phone => "phone".to_owned(),
+            Side::Other => self
+                .peer
+                .as_ref()
+                .map(|p| p.name.clone())
+                .unwrap_or_default(),
+        };
         let t: TableOut<DragFiles> = {
+            let mut menu = |ui: &mut Ui, row: Option<filelist::MenuRow>| {
+                menu_ui(ui, side, &across, row, clip, several, phones, &mut acts);
+            };
             match side {
-                Side::Pc => {
-                    let mut menu = |ui: &mut Ui, row: Option<filelist::MenuRow>| {
-                        menu_ui(ui, side, row, clip, several, phones, &mut acts);
-                    };
-                    filelist::table(
+                Side::Pc => filelist::table(
+                    ui,
+                    &mut self.local,
+                    "pc-rows",
+                    table_h,
+                    focused,
+                    &mut menu,
+                    true,
+                ),
+                Side::Phone => filelist::table(
+                    ui,
+                    &mut self.remote,
+                    "phone-rows",
+                    table_h,
+                    focused,
+                    &mut menu,
+                    true,
+                ),
+                Side::Other => match &mut self.peer {
+                    Some(p) => filelist::table(
                         ui,
-                        &mut self.local,
-                        "pc-rows",
+                        &mut p.listing,
+                        "other-rows",
                         table_h,
                         focused,
                         &mut menu,
                         true,
-                    )
-                }
-                Side::Phone => {
-                    let mut menu = |ui: &mut Ui, row: Option<filelist::MenuRow>| {
-                        menu_ui(ui, side, row, clip, several, phones, &mut acts);
-                    };
-                    filelist::table(
-                        ui,
-                        &mut self.remote,
-                        "phone-rows",
-                        table_h,
-                        focused,
-                        &mut menu,
-                        true,
-                    )
-                }
+                    ),
+                    None => return,
+                },
             }
         };
         match side {
-            Side::Pc => {
+            Side::Pc | Side::Other => {
                 self.pc_area = t.rect;
             }
             Side::Phone => {
                 self.phone_area = t.rect;
             }
+        }
+        if let Some(c) = colour
+            && (self.peer.is_some() || phones.len() > 1)
+        {
+            // (a bar of the phone's colour along the pane's left edge)
+            let r = t.rect;
+            ui.painter().line_segment(
+                [
+                    r.left_top() - egui::vec2(4.0, 0.0),
+                    r.left_bottom() - egui::vec2(4.0, 0.0),
+                ],
+                egui::Stroke::new(3.0, crate::theme::phone_colour(c)),
+            );
         }
         // (winit says nothing of where the desktop's files are held - no
         // position on X11, Windows or macOS: the drop asks where they go,
@@ -2065,11 +2692,19 @@ impl FilesPane {
                     from: Side::Pc,
                     pc,
                     phone: Vec::new(),
+                    peer: None,
                 },
                 Srcs::Phone(phone) => DragFiles {
                     from: Side::Phone,
                     pc: Vec::new(),
                     phone,
+                    peer: None,
+                },
+                Srcs::Other(o, phone) => DragFiles {
+                    from: Side::Other,
+                    pc: Vec::new(),
+                    phone,
+                    peer: Some(o),
                 },
             };
             egui::DragAndDrop::set_payload(ui.ctx(), payload);
@@ -2099,6 +2734,10 @@ impl FilesPane {
         let (shown, all, sel, bytes) = match side {
             Side::Pc => self.local.stats(),
             Side::Phone => self.remote.stats(),
+            Side::Other => match &mut self.peer {
+                Some(p) => p.listing.stats(),
+                None => (0, 0, 0, 0),
+            },
         };
         ui.horizontal(|ui| {
             let mut t = if shown == all {
@@ -2143,16 +2782,29 @@ impl FilesPane {
                 Some(e) if e.is_dir() => Dest::Phone(files::join(&self.remote.dir, &e.name)),
                 _ => return,
             },
+            (Side::Other, Some(i)) => {
+                let Some(v) = &self.peer else { return };
+                let Some(o) = v.phone() else { return };
+                match v.listing.items.get(i) {
+                    Some(e) if e.is_dir() => Dest::Other(o, files::join(&v.listing.dir, &e.name)),
+                    _ => return,
+                }
+            }
             (s, None) => self.here(s),
         };
-        let srcs = match p.from {
-            Side::Pc => Srcs::Pc(p.pc.clone()),
-            Side::Phone => Srcs::Phone(p.phone.clone()),
+        let srcs = match (p.from, &p.peer) {
+            (Side::Pc, _) => Srcs::Pc(p.pc.clone()),
+            (Side::Phone, _) => Srcs::Phone(p.phone.clone()),
+            (Side::Other, Some(o)) => Srcs::Other(o.clone(), p.phone.clone()),
+            (Side::Other, None) => return,
         };
         // (onto itself, or into its own folder: nothing)
         let into_self = match (&srcs, &dest) {
             (Srcs::Pc(v), Dest::Pc(d)) => v.iter().any(|s| d.starts_with(s)),
             (Srcs::Phone(v), Dest::Phone(d)) => {
+                v.iter().any(|s| buddy_device::fileops::into_itself(s, d))
+            }
+            (Srcs::Other(a, v), Dest::Other(b, d)) if a == b => {
                 v.iter().any(|s| buddy_device::fileops::into_itself(s, d))
             }
             _ => false,
@@ -2164,6 +2816,9 @@ impl FilesPane {
         let same_folder = match (&srcs, &dest) {
             (Srcs::Pc(v), Dest::Pc(d)) => v.iter().all(|s| s.parent() == Some(d.as_path())),
             (Srcs::Phone(v), Dest::Phone(d)) => v.iter().all(|s| files::parent(s) == *d),
+            (Srcs::Other(a, v), Dest::Other(b, d)) if a == b => {
+                v.iter().all(|s| files::parent(s) == *d)
+            }
             _ => false,
         };
         let moving = drop_moves(p.from, side, m);
@@ -2199,6 +2854,7 @@ impl FilesPane {
         let at = |me: &Self, name: &[u8]| match side {
             Side::Pc => me.local.index_of(name),
             Side::Phone => me.remote.index_of(name),
+            Side::Other => me.peer.as_ref().and_then(|p| p.listing.index_of(name)),
         };
         let a = match a {
             Act::Open(n) => match at(self, &n) {
@@ -2247,6 +2903,11 @@ impl FilesPane {
             Act2::SelectAll => match side {
                 Side::Pc => self.local.select_all(),
                 Side::Phone => self.remote.select_all(),
+                Side::Other => {
+                    if let Some(p) = &mut self.peer {
+                        p.listing.select_all();
+                    }
+                }
             },
             Act2::Properties(i) => self.properties(jobs, key, dev, side, i),
             Act2::CopyPath(i) => {
@@ -2260,6 +2921,12 @@ impl FilesPane {
                         String::from_utf8_lossy(&files::join(&self.remote.dir, &e.name))
                             .into_owned()
                     }),
+                    Side::Other => self.peer.as_ref().and_then(|p| {
+                        p.listing.items.get(i).map(|e| {
+                            String::from_utf8_lossy(&files::join(&p.listing.dir, &e.name))
+                                .into_owned()
+                        })
+                    }),
                 };
                 if let Some(p) = p {
                     ctx.copy_text(p);
@@ -2268,13 +2935,23 @@ impl FilesPane {
             Act2::Install(target, i) => {
                 let src = self.apks(side, i);
                 if let Some(src) = src {
-                    let target = target.unwrap_or_else(|| key.clone());
+                    // (the APKs' own phone: this pane's, or the left pane's
+                    // other phone)
+                    let (home, home_dev) = match (side, &self.peer) {
+                        (Side::Other, Some(p)) => match &p.dev {
+                            Some(d) => (p.key.clone(), d.clone()),
+                            None => return,
+                        },
+                        _ => (key.clone(), dev.clone()),
+                    };
+                    let target = target.unwrap_or_else(|| home.clone());
                     // (another phone's install takes the APKs from this one)
                     let src = match src {
-                        ApkSource::Phone { paths, .. } if target != *key => ApkSource::Phone {
+                        ApkSource::Phone { paths, .. } if target != home => ApkSource::Phone {
                             paths,
-                            from: Some(dev.clone()),
+                            from: Some(home_dev),
                         },
+                        ApkSource::Phone { paths, .. } => ApkSource::Phone { paths, from: None },
                         s => s,
                     };
                     out.push(FilesOut::Install { target, src });
@@ -2297,6 +2974,15 @@ impl FilesPane {
                 .get(i)
                 .filter(|e| e.is_dir())
                 .map(|e| Dest::Phone(files::join(&self.remote.dir, &e.name))),
+            Side::Other => {
+                let v = self.peer.as_ref()?;
+                let o = v.phone()?;
+                v.listing
+                    .items
+                    .get(i)
+                    .filter(|e| e.is_dir())
+                    .map(|e| Dest::Other(o, files::join(&v.listing.dir, &e.name)))
+            }
         }
     }
 
@@ -2314,6 +3000,15 @@ impl FilesPane {
                 if let Some(e) = self.remote.items.get(i).filter(|e| e.is_dir()) {
                     return Some(ApkSource::Phone {
                         paths: vec![files::join(&self.remote.dir, &e.name)],
+                        from: None,
+                    });
+                }
+            }
+            Side::Other => {
+                let v = self.peer.as_ref()?;
+                if let Some(e) = v.listing.items.get(i).filter(|e| e.is_dir()) {
+                    return Some(ApkSource::Phone {
+                        paths: vec![files::join(&v.listing.dir, &e.name)],
                         from: None,
                     });
                 }
@@ -2336,15 +3031,20 @@ impl FilesPane {
                     });
                 (!pick.is_empty()).then_some(ApkSource::Pc(pick))
             }
-            Side::Phone => {
-                let sel = self.remote.selection();
+            Side::Phone | Side::Other => {
+                let list = match (side, &mut self.peer) {
+                    (Side::Other, Some(p)) => &mut p.listing,
+                    (Side::Other, None) => return None,
+                    _ => &mut self.remote,
+                };
+                let sel = list.selection();
                 let mut pick: Vec<Vec<u8>> = Vec::new();
                 for &k in sel.iter().chain(std::iter::once(&i)) {
-                    if let Some(e) = self.remote.items.get(k)
+                    if let Some(e) = list.items.get(k)
                         && !e.is_dir()
                         && filelist::is_apk(&e.name)
                     {
-                        let p = files::join(&self.remote.dir, &e.name);
+                        let p = files::join(&list.dir, &e.name);
                         if !pick.contains(&p) {
                             pick.push(p);
                         }
@@ -2388,11 +3088,19 @@ impl FilesPane {
                     ops::Place::Pc(e.path.clone()),
                 )
             }
-            Side::Phone => {
-                let Some(e) = self.remote.items.get(i) else {
+            Side::Phone | Side::Other => {
+                let (list, on) = match (side, &self.peer) {
+                    (Side::Other, Some(p)) => match &p.dev {
+                        Some(d) => (&p.listing, d.clone()),
+                        None => return,
+                    },
+                    (Side::Other, None) => return,
+                    _ => (&self.remote, dev.clone()),
+                };
+                let Some(e) = list.items.get(i) else {
                     return;
                 };
-                let path = files::join(&self.remote.dir, &e.name);
+                let path = files::join(&list.dir, &e.name);
                 (
                     Props {
                         id,
@@ -2408,7 +3116,7 @@ impl FilesPane {
                         total: None,
                         cancel: cancel.clone(),
                     },
-                    ops::Place::Phone(dev.clone(), path),
+                    ops::Place::Phone(on, path),
                 )
             }
         };
@@ -2519,6 +3227,12 @@ impl FilesPane {
             .show(ui, |ui| {
                 for t in self.transfers.iter().rev() {
                     ui.horizontal(|ui| {
+                        // (the phones it acts on, by their colours; the
+                        // label names them)
+                        for (c, name) in &t.marks {
+                            ui.label(RichText::new("●").color(crate::theme::phone_colour(*c)))
+                                .on_hover_text(name);
+                        }
                         ui.label(&t.label);
                         match &t.result {
                             None => {
@@ -2725,7 +3439,8 @@ enum Act2 {
 #[allow(clippy::too_many_arguments)]
 fn menu_ui(
     ui: &mut Ui,
-    side: Side,
+    _side: Side,
+    across: &str,
     row: Option<filelist::MenuRow>,
     clip: bool,
     several: bool,
@@ -2765,20 +3480,14 @@ fn menu_ui(
             );
             pick(
                 ui,
-                match side {
-                    Side::Pc => "Copy to phone",
-                    Side::Phone => "Copy to this computer",
-                },
+                &format!("Copy to {across}"),
                 "F5",
                 Act::ToOther(false),
                 true,
             );
             pick(
                 ui,
-                match side {
-                    Side::Pc => "Move to phone…",
-                    Side::Phone => "Move to this computer…",
-                },
+                &format!("Move to {across}…"),
                 "F6",
                 Act::ToOther(true),
                 true,
@@ -2811,9 +3520,18 @@ fn menu_ui(
                 };
                 if several {
                     ui.menu_button(label, |ui| {
-                        for (k, name) in phones {
-                            if ui.button(name).clicked() {
-                                acts.push(Act::Install(Some(k.clone()), i.clone()));
+                        for t in phones.iter().filter(|t| t.dev.is_some()) {
+                            let r = ui
+                                .horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("●")
+                                            .color(crate::theme::phone_colour(t.colour)),
+                                    );
+                                    ui.button(t.name())
+                                })
+                                .inner;
+                            if r.clicked() {
+                                acts.push(Act::Install(Some(t.key.clone()), i.clone()));
                                 ui.close();
                             }
                         }

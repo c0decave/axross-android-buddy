@@ -30,11 +30,35 @@ use buddy_device::transfer::{
     Fold, MAX_ITEMS, SAME_TIME, free_local_name, goes, split_ext, unique_name,
 };
 
-/// Where the sources of a job are.
+/// Another phone than the job's own (the `dev` a job runs with): the
+/// phone a pane shows beside it, one end of a phone-to-phone job. Told
+/// apart by its key (serial and transport: twins are two).
+#[derive(Clone, Debug)]
+pub struct OtherPhone {
+    pub key: crate::jobs::DeviceKey,
+    /// How the window names it ("Pixel 7 · #3fa2").
+    pub name: String,
+    pub dev: Device,
+    /// As read when a move was asked (checked again before anything is
+    /// removed); None for a copy.
+    pub identity: Option<Identity>,
+}
+
+impl PartialEq for OtherPhone {
+    fn eq(&self, o: &OtherPhone) -> bool {
+        self.key == o.key
+    }
+}
+
+impl Eq for OtherPhone {}
+
+/// Where the sources of a job are: this computer, the job's own phone, or
+/// another phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Srcs {
     Pc(Vec<PathBuf>),
     Phone(Vec<Vec<u8>>),
+    Other(Box<OtherPhone>, Vec<Vec<u8>>),
 }
 
 /// The folder a job copies or moves into.
@@ -42,6 +66,35 @@ pub enum Srcs {
 pub enum Dest {
     Pc(PathBuf),
     Phone(Vec<u8>),
+    Other(Box<OtherPhone>, Vec<u8>),
+}
+
+impl Srcs {
+    /// The phone's paths (None: this computer's).
+    pub fn phone_paths(&self) -> Option<&[Vec<u8>]> {
+        match self {
+            Srcs::Pc(_) => None,
+            Srcs::Phone(v) | Srcs::Other(_, v) => Some(v),
+        }
+    }
+
+    /// The other phone, when they are on one.
+    pub fn other(&self) -> Option<&OtherPhone> {
+        match self {
+            Srcs::Other(o, _) => Some(o),
+            _ => None,
+        }
+    }
+}
+
+impl Dest {
+    /// The other phone, when it is on one.
+    pub fn other(&self) -> Option<&OtherPhone> {
+        match self {
+            Dest::Other(o, _) => Some(o),
+            _ => None,
+        }
+    }
 }
 
 /// A copy or a move.
@@ -57,19 +110,42 @@ impl FileJob {
     pub fn count(&self) -> usize {
         match &self.srcs {
             Srcs::Pc(v) => v.len(),
-            Srcs::Phone(v) => v.len(),
+            Srcs::Phone(v) | Srcs::Other(_, v) => v.len(),
         }
     }
 
-    /// Between this computer and the phone.
-    pub fn crosses(&self) -> bool {
-        matches!(
-            (&self.srcs, &self.dest),
-            (Srcs::Pc(_), Dest::Phone(_)) | (Srcs::Phone(_), Dest::Pc(_))
-        )
+    /// The job with "another phone" that is the job's own phone (`own`)
+    /// called its own: a paste of a clip taken from a pane that showed
+    /// this phone beside another one.
+    pub fn normalized(mut self, own: &crate::jobs::DeviceKey) -> FileJob {
+        if let Srcs::Other(o, v) = &self.srcs
+            && &o.key == own
+        {
+            self.srcs = Srcs::Phone(v.clone());
+        }
+        if let Dest::Other(o, p) = &self.dest
+            && &o.key == own
+        {
+            self.dest = Dest::Phone(p.clone());
+        }
+        self
     }
 
-    /// Whether the phone's side changes (its listing is read again).
+    /// Between this computer and a phone, or between two phones.
+    pub fn crosses(&self) -> bool {
+        match (&self.srcs, &self.dest) {
+            (Srcs::Pc(_), Dest::Pc(_)) | (Srcs::Phone(_), Dest::Phone(_)) => false,
+            (Srcs::Other(a, _), Dest::Other(b, _)) => a.key != b.key,
+            _ => true,
+        }
+    }
+
+    /// Between two phones.
+    pub fn between_phones(&self) -> bool {
+        self.crosses() && !matches!(self.srcs, Srcs::Pc(_)) && !matches!(self.dest, Dest::Pc(_))
+    }
+
+    /// Whether the job's own phone changes (its listing is read again).
     pub fn touches_phone(&self) -> bool {
         matches!(self.dest, Dest::Phone(_)) || (self.moving && matches!(self.srcs, Srcs::Phone(_)))
     }
@@ -79,26 +155,60 @@ impl FileJob {
         matches!(self.dest, Dest::Pc(_)) || (self.moving && matches!(self.srcs, Srcs::Pc(_)))
     }
 
+    /// The other phones the job reads or writes (a change of their
+    /// connection cancels it).
+    pub fn others(&self) -> Vec<crate::jobs::DeviceKey> {
+        let mut v: Vec<crate::jobs::DeviceKey> = Vec::new();
+        for o in [self.srcs.other(), self.dest.other()].into_iter().flatten() {
+            if !v.contains(&o.key) {
+                v.push(o.key.clone());
+            }
+        }
+        v
+    }
+
     /// One line for the job list: "Move 3 item(s) → phone /sdcard/x".
     pub fn label(&self) -> String {
+        self.label_as("phone")
+    }
+
+    /// As [`FileJob::label`], the job's own phone called `own` ("Pixel 7
+    /// · #3fa2") and another by its name: two phones are never both "the
+    /// phone".
+    pub fn label_as(&self, own: &str) -> String {
         let what = if self.moving { "Move" } else { "Copy" };
         let into = match &self.dest {
             Dest::Pc(p) => format!("this computer {}", p.display()),
-            Dest::Phone(p) => format!("phone {}", buddy_adb::text::show_bytes(p, 80)),
+            Dest::Phone(p) => format!("{own} {}", buddy_adb::text::show_bytes(p, 80)),
+            Dest::Other(o, p) => format!("{} {}", o.name, buddy_adb::text::show_bytes(p, 80)),
+        };
+        let from = match &self.srcs {
+            Srcs::Other(o, _) if self.between_phones() => format!(" from {}", o.name),
+            Srcs::Phone(_) if self.between_phones() => format!(" from {own}"),
+            _ => String::new(),
         };
         let n = self.count();
         let one = match &self.srcs {
             Srcs::Pc(v) if n == 1 => v[0].file_name().map(|n| n.to_string_lossy().into_owned()),
-            Srcs::Phone(v) if n == 1 => {
+            Srcs::Phone(v) | Srcs::Other(_, v) if n == 1 => {
                 Some(buddy_adb::text::show_bytes(files::base_name(&v[0]), 60))
             }
             _ => None,
         };
         match one {
-            Some(name) => format!("{what} {} → {into}", buddy_adb::text::clean_line(&name, 60)),
-            None => format!("{what} {n} items → {into}"),
+            Some(name) => format!(
+                "{what} {}{from} → {into}",
+                buddy_adb::text::clean_line(&name, 60)
+            ),
+            None => format!("{what} {n} items{from} → {into}"),
         }
     }
+}
+
+/// One end of a job, as it runs.
+enum End<'a> {
+    Pc,
+    Phone(&'a Device, Option<&'a Identity>),
 }
 
 fn io_err(p: &Path, e: std::io::Error) -> AdbError {
@@ -158,18 +268,35 @@ pub fn run_into(
     report: &mut Report,
 ) -> Result<(), AdbError> {
     let phone = || dev.ok_or_else(|| AdbError::Refused("no phone".into()));
-    // (a move across the cable acts on the phone that was asked about)
+    let src = match &job.srcs {
+        Srcs::Pc(_) => End::Pc,
+        Srcs::Phone(_) => End::Phone(phone()?, identity),
+        Srcs::Other(o, _) => End::Phone(&o.dev, o.identity.as_ref()),
+    };
+    let dst = match &job.dest {
+        Dest::Pc(_) => End::Pc,
+        Dest::Phone(_) => End::Phone(phone()?, identity),
+        Dest::Other(o, _) => End::Phone(&o.dev, o.identity.as_ref()),
+    };
+    // (a move across the cable, or between two phones, acts on the phones
+    // that were asked about - each one checked again now)
     if job.moving && job.crosses() {
-        if let Some(i) = identity {
-            buddy_device::identity::verify(phone()?, i)?;
-        } else {
-            return Err(AdbError::Refused(
-                "a move across the cable is asked first".into(),
-            ));
+        for end in [&src, &dst] {
+            if let End::Phone(d, id) = end {
+                match id {
+                    Some(i) => buddy_device::identity::verify(d, i)?,
+                    None => {
+                        return Err(AdbError::Refused(
+                            "a move across the cable or between phones is asked first".into(),
+                        ));
+                    }
+                }
+            }
         }
     }
-    match (&job.srcs, &job.dest) {
-        (Srcs::Pc(srcs), Dest::Pc(dest)) => {
+    let phone_srcs = job.srcs.phone_paths().unwrap_or(&[]);
+    match (src, &job.srcs, dst, &job.dest) {
+        (End::Pc, Srcs::Pc(srcs), End::Pc, Dest::Pc(dest)) => {
             if job.moving {
                 move_local(srcs, dest, job.conflict, cancel, on_progress, report)
             } else {
@@ -184,45 +311,135 @@ pub fn run_into(
                 )
             }
         }
-        (Srcs::Phone(srcs), Dest::Phone(dest)) => {
-            let dev = phone()?;
-            if job.moving {
-                fileops::move_within_into(
-                    dev,
-                    srcs,
-                    dest,
-                    job.conflict,
-                    cancel,
-                    on_progress,
-                    report,
-                )
+        (End::Phone(a, ia), _, End::Phone(b, ib), Dest::Phone(dest) | Dest::Other(_, dest)) => {
+            if a.t == b.t {
+                // (one phone on both ends: inside it)
+                within(a, phone_srcs, dest, job, cancel, on_progress, report)
             } else {
-                fileops::copy_within_into(
-                    dev,
-                    srcs,
+                between_job(
+                    (a, ia),
+                    phone_srcs,
+                    (b, ib),
                     dest,
-                    &Opts::manager(job.conflict),
+                    job,
                     cancel,
                     on_progress,
                     report,
-                    &mut Vec::new(),
                 )
             }
         }
-        (Srcs::Pc(srcs), Dest::Phone(dest)) => {
-            push_job(phone()?, srcs, dest, job, cancel, on_progress, report)
+        (End::Pc, Srcs::Pc(srcs), End::Phone(b, _), Dest::Phone(dest) | Dest::Other(_, dest)) => {
+            push_job(b, srcs, dest, job, cancel, on_progress, report)
         }
-        (Srcs::Phone(srcs), Dest::Pc(dest)) => pull_job(
-            phone()?,
+        (End::Phone(a, ia), _, End::Pc, Dest::Pc(dest)) => {
+            pull_job(a, phone_srcs, dest, job, ia, cancel, on_progress, report)
+        }
+        _ => Err(AdbError::Refused("a job whose ends do not match".into())),
+    }
+}
+
+// gui-worker: a copy or move inside one phone (run_into's)
+fn within(
+    dev: &Device,
+    srcs: &[Vec<u8>],
+    dest: &[u8],
+    job: &FileJob,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+) -> Result<(), AdbError> {
+    if job.moving {
+        fileops::move_within_into(dev, srcs, dest, job.conflict, cancel, on_progress, report)
+    } else {
+        fileops::copy_within_into(
+            dev,
             srcs,
             dest,
-            job,
-            identity,
+            &Opts::manager(job.conflict),
             cancel,
             on_progress,
             report,
-        ),
+            &mut Vec::new(),
+        )
     }
+}
+
+/// The spool of a phone-to-phone job (a file sent again after B's
+/// connection broke goes through a private file here): a new 0700 folder,
+/// removed with the job. None where there is no private place: such a file
+/// fails instead.
+struct SpoolDir(Option<PathBuf>);
+
+impl Drop for SpoolDir {
+    // gui-worker: dropped by between_job, on the job's worker
+    fn drop(&mut self) {
+        if let Some(d) = &self.0 {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+}
+
+// gui-worker: phone A -> phone B (run_into's)
+#[allow(clippy::too_many_arguments)]
+fn between_job(
+    (a, ia): (&Device, Option<&Identity>),
+    srcs: &[Vec<u8>],
+    (b, ib): (&Device, Option<&Identity>),
+    dest: &[u8],
+    job: &FileJob,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&Progress),
+    report: &mut Report,
+) -> Result<(), AdbError> {
+    use buddy_device::between;
+    let dir = SpoolDir(crate::ops::staging("buddy-spool-").ok());
+    let spool = between::Spool {
+        dir: dir.0.clone(),
+        force: false,
+    };
+    if job.moving {
+        let (Some(ia), Some(ib)) = (ia, ib) else {
+            return Err(AdbError::Refused(
+                "a move between phones is asked first".into(),
+            ));
+        };
+        return between::move_between_into(
+            a,
+            ia,
+            srcs,
+            b,
+            ib,
+            dest,
+            job.conflict,
+            &spool,
+            cancel,
+            on_progress,
+            report,
+        );
+    }
+    // (one phone on two connections is no copy: refused)
+    between::two_phones(a, b)?;
+    let mut moved = Vec::new();
+    between::copy_between_into(
+        a,
+        srcs,
+        b,
+        dest,
+        &Opts::manager(job.conflict),
+        &spool,
+        cancel,
+        on_progress,
+        report,
+        &mut moved,
+    )?;
+    // (a copy is checked as a move is: B's size by STAT, the SHA-256 on
+    // both phones while the job is at most the hash limit)
+    let (hashed, bad) = between::verify(a, b, &moved, cancel)?;
+    for (p, why) in bad {
+        report.error(p, why);
+    }
+    report.hashed += hashed;
+    Ok(())
 }
 
 /// The copies to hash: all while the job is at most the hash limit, else

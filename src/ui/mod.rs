@@ -16,7 +16,9 @@ pub mod info;
 pub mod keys_lock;
 pub mod logcat;
 pub mod messages;
+pub mod multi;
 pub mod network;
+pub mod phones;
 pub mod screen;
 pub mod shell;
 pub mod update;
@@ -171,6 +173,20 @@ pub struct Ask {
     pub identity: Option<Identity>,
     /// Which question (the identity read answers this one only).
     pub seq: u64,
+    /// More phones the action acts on (a move between two phones, a delete
+    /// on the left pane's phone, an action on several phones): each named
+    /// in the question, its identity read as the first one's is.
+    pub more: Vec<AskPhone>,
+}
+
+/// A further phone a question names (0.2.0).
+#[derive(Clone)]
+pub struct AskPhone {
+    pub key: DeviceKey,
+    pub generation: u64,
+    pub name: String,
+    pub colour: usize,
+    pub identity: Option<Identity>,
 }
 
 #[derive(Clone)]
@@ -187,6 +203,10 @@ pub enum AskAction {
     Reboot(RebootTarget),
     /// Gate A: a CA into the system store until the next restart (root).
     SystemCa(Vec<u8>),
+    /// A delete on another phone (the Files tab's left pane showing it).
+    DeleteOther(Box<crate::fileops::OtherPhone>, Vec<Vec<u8>>),
+    /// An action on several phones (asked once for all of them).
+    Multi(crate::multi::MultiAct),
 }
 
 /// The least room (points) the tabs lay out in; a smaller window scrolls.
@@ -255,6 +275,10 @@ pub struct App {
     following: Option<DeviceKey>,
     /// The update (src/update.rs): set up by main only (`update::at_start`).
     pub update: update::UpdateUi,
+    /// The several-phones view (0.2.0).
+    pub multi: multi::MultiPane,
+    /// Each phone's colour (src/ui/phones.rs), kept while it is listed.
+    pub colours: BTreeMap<DeviceKey, usize>,
 }
 
 impl App {
@@ -283,6 +307,7 @@ impl App {
         // (another phone's APKs a quit left in the staging folder)
         jobs.spawn("sweep", |_| ops::sweep_apk_staging());
         let hub_cancel = Cancel::new();
+        let home_for_multi = home.clone();
         hub::start(&jobs, adb.clone(), hub_cancel.clone());
         crate::fb::start(&jobs, hub_cancel.clone(), settings.fastboot.clone());
         App {
@@ -324,7 +349,32 @@ impl App {
             overlay_pending: Vec::new(),
             following: None,
             update: Default::default(),
+            multi: multi::MultiPane::new(&home_for_multi),
+            colours: BTreeMap::new(),
         }
+    }
+
+    /// Every listed phone as the window names it: model, short hash, its
+    /// transport when a twin, its colour, its device when ready.
+    pub fn tags(&self) -> Vec<phones::PhoneTag> {
+        let dups = buddy_adb::devices::duplicate_serials(&self.devices);
+        self.sessions
+            .iter()
+            .filter(|(_, s)| s.present)
+            .map(|(k, s)| {
+                let twin = dups.contains(&k.serial);
+                let (model, tag) = phones::tag_of(k, &s.entry.model, twin);
+                phones::PhoneTag {
+                    key: k.clone(),
+                    model,
+                    tag,
+                    twin,
+                    colour: self.colours.get(k).copied().unwrap_or(0),
+                    dev: s.ready().cloned(),
+                    identity: s.identity.clone(),
+                }
+            })
+            .collect()
     }
 
     /// Everything but drawing: events, streams, debounced work.
@@ -383,17 +433,29 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.quit_ask = true;
         }
-        // the selected phone opened when it can be
-        if let Some(key) = self.selected.clone()
-            && let Some(s) = self.sessions.get_mut(&key)
-            && s.present
-            && s.entry.state.usable()
-            && s.device.is_none()
-            && !s.opening
-            && s.open_error.is_none()
-        {
-            s.opening = true;
-            ops::open_device(&self.jobs, self.adb.clone(), key);
+        // the selected phone opened when it can be - and the phone the
+        // Files tab's left pane shows, and the several-phones view's
+        let mut want: Vec<DeviceKey> = Vec::new();
+        if let Some(key) = self.selected.clone() {
+            if let Some(p) = self.sessions.get(&key).and_then(|s| s.files.peer.as_ref()) {
+                want.push(p.key.clone());
+            }
+            want.push(key);
+        }
+        if self.multi.open {
+            want.extend(self.multi.checked.iter().cloned());
+        }
+        for key in want {
+            if let Some(s) = self.sessions.get_mut(&key)
+                && s.present
+                && s.entry.state.usable()
+                && s.device.is_none()
+                && !s.opening
+                && s.open_error.is_none()
+            {
+                s.opening = true;
+                ops::open_device(&self.jobs, self.adb.clone(), key);
+            }
         }
     }
 
@@ -466,10 +528,12 @@ impl App {
                 to,
                 result,
             } => {
-                if let Some(s) = self.sessions.get_mut(&key) {
+                if to == crate::jobs::ListTo::Multi {
+                    self.multi.local_listed(path, result);
+                } else if let Some(s) = self.sessions.get_mut(&key) {
                     match to {
-                        crate::jobs::ListTo::Files => s.files.local_listed(path, result),
                         crate::jobs::ListTo::Picker => s.apps.picker_local_listed(path, result),
+                        _ => s.files.local_listed(path, result),
                     }
                 }
             }
@@ -481,8 +545,9 @@ impl App {
             } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     match to {
-                        crate::jobs::ListTo::Files => s.files.remote_listed(path, result),
                         crate::jobs::ListTo::Picker => s.apps.picker_remote_listed(path, result),
+                        crate::jobs::ListTo::Peer(seq) => s.files.peer_listed(seq, path, result),
+                        _ => s.files.remote_listed(path, result),
                     }
                 }
             }
@@ -608,13 +673,19 @@ impl App {
                 }
             }
             Event::Themes(list, notes) => self.appearance.set_custom(list, notes),
+            Event::Multi { run, key, ev } => self.multi.event(run, &key, ev),
             Event::AskIdentity { key, seq, result } => {
                 if let Some(ask) = &mut self.ask
-                    && ask.key == key
                     && ask.seq == seq
+                    && (ask.key == key || ask.more.iter().any(|m| m.key == key))
                 {
                     match result {
-                        Ok(i) => ask.identity = Some(i),
+                        Ok(i) if ask.key == key => ask.identity = Some(i),
+                        Ok(i) => {
+                            if let Some(m) = ask.more.iter_mut().find(|m| m.key == key) {
+                                m.identity = Some(i);
+                            }
+                        }
                         Err(e) => {
                             self.ask = None;
                             if let Some(s) = self.sessions.get_mut(&key) {
@@ -742,6 +813,10 @@ impl App {
             self.conn_log.push(Some(serial), text);
         }
         let mut seen = Vec::new();
+        // (the phones whose connection changed: the jobs of other panes
+        // that act on them are cancelled too - a phone-to-phone job, a
+        // several-phones row)
+        let mut moved: Vec<DeviceKey> = Vec::new();
         for e in &list {
             let key = DeviceKey::of(e);
             let changed = match self.gens.get(&key) {
@@ -767,6 +842,7 @@ impl App {
                 s.opening = false;
                 s.open_error = None;
                 s.stop_streams();
+                moved.push(key.clone());
             }
             s.entry = e.clone();
             s.present = true;
@@ -777,7 +853,14 @@ impl App {
                 s.present = false;
                 s.stop_streams();
                 self.gens.remove(key);
+                moved.push(key.clone());
             }
+        }
+        for k in &moved {
+            for s in self.sessions.values_mut() {
+                s.files.cancel_jobs_on(k);
+            }
+            self.multi.cancel_on(k);
         }
         // (chaos BUG-10) the selected phone left and its serial is back
         // under a new transport: follow it (its identity is checked once
@@ -802,10 +885,15 @@ impl App {
                 || Some(k) == followed.as_ref()
                 || s.files.transfers.iter().any(|t| t.result.is_none())
         });
+        // (every phone a question names: one changed, the question is void)
         if self.ask.as_ref().is_some_and(|a| {
-            self.sessions
-                .get(&a.key)
-                .is_none_or(|s| s.generation != a.generation || !s.present)
+            std::iter::once((&a.key, a.generation))
+                .chain(a.more.iter().map(|m| (&m.key, m.generation)))
+                .any(|(k, g)| {
+                    self.sessions
+                        .get(k)
+                        .is_none_or(|s| s.generation != g || !s.present)
+                })
         }) {
             // the phone asked about changed: the question is void
             if let Some(a) = self.ask.take()
@@ -820,6 +908,16 @@ impl App {
         if !list.is_empty() {
             self.server_down = None;
         }
+        // each listed phone a colour of its own (the lowest free), kept
+        // while it is listed
+        self.colours.retain(|k, _| seen.contains(k));
+        for k in &seen {
+            if !self.colours.contains_key(k) {
+                let taken: Vec<usize> = self.colours.values().copied().collect();
+                self.colours.insert(k.clone(), phones::free_colour(&taken));
+            }
+        }
+        self.multi.checked.retain(|k| seen.contains(k));
         self.devices = list;
         // one usable phone and nothing chosen: that one
         if self
@@ -1230,6 +1328,19 @@ impl App {
             }
             self.selected_fb = None;
         }
+        if self.multi.open {
+            let tags = self.tags();
+            let mut outs = Vec::new();
+            let jobs = self.jobs.clone();
+            self.multi.ui(ui, &jobs, &tags, &mut outs);
+            for o in outs {
+                match o {
+                    multi::MultiOut::Close => self.multi.open = false,
+                    multi::MultiOut::Run(act) => self.multi_run(act),
+                }
+            }
+            return;
+        }
         let Some(key) = self.selected.clone() else {
             ui.centered_and_justified(|ui| {
                 if self.server_down.is_some() {
@@ -1245,25 +1356,19 @@ impl App {
         };
         let jobs = self.jobs.clone();
         let mut ask = None;
-        // (the phones an install can go to: the usable ones, named)
-        let phones: Vec<(DeviceKey, String)> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| s.ready().is_some())
-            .map(|(k, s)| {
-                let name = if s.entry.model.is_empty() {
-                    k.serial.clone()
-                } else {
-                    format!("{} ({})", s.entry.model.replace('_', " "), k.serial)
-                };
-                (k.clone(), name)
-            })
-            .collect();
+        // (the connected phones, named and coloured: an install's targets,
+        // the Files tab's other pane)
+        let phones = self.tags();
+        let colour = self.colours.get(&key).copied().unwrap_or(0);
+        let several = phones.len() > 1;
         let mut outs: Vec<files::FilesOut> = Vec::new();
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
         ui.horizontal(|ui| {
+            if several {
+                ui.label(RichText::new("●").color(crate::theme::phone_colour(colour)));
+            }
             ui.strong(if s.entry.model.is_empty() {
                 s.entry.serial.clone()
             } else {
@@ -1384,7 +1489,50 @@ impl App {
     /// shares gets no destructive action - a reboot is not one.)
     pub fn open_ask(&mut self, key: &DeviceKey, parts: (String, String, String, AskAction)) {
         let (title, body, confirm, action) = parts;
-        let twin = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
+        let dups = buddy_adb::devices::duplicate_serials(&self.devices);
+        let twin = dups.contains(&key.serial);
+        // the further phones it acts on (a move between two phones, a
+        // delete on the left pane's): each must be ready, none a twin - the
+        // twin rules hold for every phone a change loses data on
+        let others: Vec<DeviceKey> = match &action {
+            AskAction::Move(job) => job.others(),
+            AskAction::DeleteOther(o, _) => vec![o.key.clone()],
+            _ => Vec::new(),
+        };
+        let mut more = Vec::new();
+        for k in &others {
+            let ready = self
+                .sessions
+                .get(k)
+                .and_then(|o| Some((o.ready().cloned()?, o.generation)));
+            let why = if dups.contains(&k.serial) {
+                Some(
+                    "Another device has that phone's serial: changes that lose data are off until only one is attached.",
+                )
+            } else if ready.is_none() {
+                Some("The other phone is not ready: nothing was done.")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                if let Some(s) = self.sessions.get_mut(key) {
+                    s.notice = Some((why.into(), true));
+                }
+                return;
+            }
+            let (dev, generation) = ready.expect("checked");
+            let t = self.tags().into_iter().find(|t| &t.key == k);
+            more.push((
+                AskPhone {
+                    key: k.clone(),
+                    generation,
+                    name: t.as_ref().map(|t| t.name()).unwrap_or_default(),
+                    colour: t.map(|t| t.colour).unwrap_or(0),
+                    identity: None,
+                },
+                dev,
+            ));
+        }
         let Some(s) = self.sessions.get_mut(key) else {
             return;
         };
@@ -1410,9 +1558,13 @@ impl App {
         if needs_identity {
             ops::ask_identity(&self.jobs, key.clone(), dev, seq);
         }
+        let generation = s.generation;
+        for (m, d) in &more {
+            ops::ask_identity(&self.jobs, m.key.clone(), d.clone(), seq);
+        }
         self.ask = Some(Ask {
             key: key.clone(),
-            generation: s.generation,
+            generation,
             title,
             body,
             confirm,
@@ -1421,7 +1573,110 @@ impl App {
             typed: String::new(),
             identity: None,
             seq,
+            more: more.into_iter().map(|(m, _)| m).collect(),
         });
+    }
+
+    /// An action on every checked phone (the several-phones view): run at
+    /// once, or - what loses data or interrupts - asked first, once, the
+    /// question naming every phone and reading each one's identity. A
+    /// phone whose serial another has gets nothing that loses data (its
+    /// row says so); a phone not ready gets a row that says that.
+    pub fn multi_run(&mut self, act: crate::multi::MultiAct) {
+        let tags = self.tags();
+        let picked: Vec<phones::PhoneTag> = tags
+            .into_iter()
+            .filter(|t| self.multi.checked.contains(&t.key))
+            .collect();
+        if picked.is_empty() {
+            self.multi.note = Some("No phone is checked: check them in the list.".into());
+            return;
+        }
+        // (the rows that do not run, and why)
+        let refused = |t: &phones::PhoneTag| -> Option<String> {
+            if t.dev.is_none() {
+                Some("not ready: nothing was done".into())
+            } else if t.twin && act.loses_data() {
+                Some("same serial twice: nothing that loses data runs on it (twin rules)".into())
+            } else {
+                None
+            }
+        };
+        if act.gated() {
+            let go: Vec<&phones::PhoneTag> =
+                picked.iter().filter(|t| refused(t).is_none()).collect();
+            let Some(first) = go.first() else {
+                self.multi.note =
+                    Some("None of the checked phones can take this: nothing was done.".into());
+                return;
+            };
+            let names: Vec<String> = picked.iter().map(|t| t.name()).collect();
+            let body = format!(
+                "{} on {} phone(s)? Each phone is checked again right before.{}\n\n{}",
+                act.label(),
+                go.len(),
+                if go.len() < picked.len() {
+                    format!(
+                        " {} of the checked phones are left out (not ready, or a twin).",
+                        picked.len() - go.len()
+                    )
+                } else {
+                    String::new()
+                },
+                names.join("\n")
+            );
+            self.ask_seq += 1;
+            let seq = self.ask_seq;
+            let mut more = Vec::new();
+            for t in go.iter().skip(1) {
+                let Some(s) = self.sessions.get(&t.key) else {
+                    continue;
+                };
+                if let Some(d) = s.ready() {
+                    ops::ask_identity(&self.jobs, t.key.clone(), d.clone(), seq);
+                }
+                more.push(AskPhone {
+                    key: t.key.clone(),
+                    generation: s.generation,
+                    name: t.name(),
+                    colour: t.colour,
+                    identity: None,
+                });
+            }
+            let Some(s) = self.sessions.get(&first.key) else {
+                return;
+            };
+            if let Some(d) = s.ready() {
+                ops::ask_identity(&self.jobs, first.key.clone(), d.clone(), seq);
+            }
+            self.ask = Some(Ask {
+                key: first.key.clone(),
+                generation: s.generation,
+                title: format!("{} - several phones", act.label()),
+                body,
+                confirm: match act {
+                    crate::multi::MultiAct::Reboot(_) => "Restart them".into(),
+                    _ => "Go ahead".into(),
+                },
+                action: AskAction::Multi(act),
+                typed_needed: false,
+                typed: String::new(),
+                identity: None,
+                seq,
+                more,
+            });
+            return;
+        }
+        let rows: Vec<_> = picked
+            .iter()
+            .map(|t| (t.key.clone(), t.colour, t.name(), refused(t).map(Err)))
+            .collect();
+        let (run, go) = self.multi.start_run(act.label(), rows);
+        for (k, cancel) in go {
+            if let Some(dev) = self.sessions.get(&k).and_then(|s| s.ready().cloned()) {
+                crate::multi::start(&self.jobs, run, k, dev, None, act.clone(), cancel);
+            }
+        }
     }
 
     /// Installs APKs on the phone `target` (the Files tab's "Install on
@@ -1482,10 +1737,47 @@ impl App {
             },
             s.entry.serial
         );
+        let first_colour = self.colours.get(&ask.key).copied().unwrap_or(0);
         let modal = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
             ui.set_max_width(460.0);
             ui.heading(&ask.title);
-            ui.label(format!("Phone: {phone}"));
+            if ask.more.is_empty() {
+                ui.label(format!("Phone: {phone}"));
+            } else {
+                // every phone it acts on: its colour, name, serial and
+                // transport, and whether it was checked (no ambiguity)
+                ui.label("Phones:");
+                let line = |ui: &mut Ui, c: usize, text: String, checked: bool| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("●").color(crate::theme::phone_colour(c)));
+                        ui.label(text);
+                        ui.label(
+                            RichText::new(if checked { "checked" } else { "checking…" })
+                                .small()
+                                .weak(),
+                        );
+                    });
+                };
+                let tid = |k: &DeviceKey| {
+                    k.transport_id
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "-".into())
+                };
+                line(
+                    ui,
+                    first_colour,
+                    format!("{phone} · transport {}", tid(&ask.key)),
+                    ask.identity.is_some(),
+                );
+                for m in &ask.more {
+                    line(
+                        ui,
+                        m.colour,
+                        format!("{} ({}) · transport {}", m.name, m.key.serial, tid(&m.key)),
+                        m.identity.is_some(),
+                    );
+                }
+            }
             ui.add_space(4.0);
             ui.label(&ask.body);
             if ask.typed_needed {
@@ -1499,7 +1791,8 @@ impl App {
             }
             ui.add_space(8.0);
             let typed_ok = !ask.typed_needed || ask.typed == s.entry.serial;
-            let checked = ask.identity.is_some() || matches!(ask.action, AskAction::Reboot(_));
+            let checked = (ask.identity.is_some() || matches!(ask.action, AskAction::Reboot(_)))
+                && ask.more.iter().all(|m| m.identity.is_some());
             if !checked {
                 ui.label(RichText::new("Checking the phone…").weak());
             }
@@ -1550,6 +1843,76 @@ impl App {
     }
 
     fn run_ask(&mut self, ask: Ask) {
+        // every further phone the question named: the same generation, ready,
+        // its identity read (checked again on the worker)
+        let mut more: Vec<(AskPhone, Device, Identity)> = Vec::new();
+        for m in &ask.more {
+            let ok = self.sessions.get(&m.key).and_then(|o| {
+                (o.generation == m.generation)
+                    .then(|| o.ready().cloned())
+                    .flatten()
+            });
+            match (ok, &m.identity) {
+                (Some(d), Some(i)) => more.push((m.clone(), d, i.clone())),
+                _ => {
+                    if let Some(s) = self.sessions.get_mut(&ask.key) {
+                        s.notice = Some((
+                            format!(
+                                "{} changed or is gone while asking: nothing was done.",
+                                m.name
+                            ),
+                            true,
+                        ));
+                    }
+                    self.multi.note =
+                        Some("A phone changed while asking: nothing was done.".into());
+                    return;
+                }
+            }
+        }
+        if let AskAction::Multi(act) = &ask.action {
+            let Some((dev, generation)) = self
+                .sessions
+                .get(&ask.key)
+                .and_then(|s| Some((s.ready().cloned()?, s.generation)))
+            else {
+                self.multi.note = Some("A phone is gone: nothing was done.".into());
+                return;
+            };
+            let Some(id) = ask.identity.clone() else {
+                return;
+            };
+            if generation != ask.generation {
+                self.multi.note = Some("A phone changed while asking: nothing was done.".into());
+                return;
+            }
+            let mut all = vec![(
+                ask.key.clone(),
+                self.colours.get(&ask.key).copied().unwrap_or(0),
+                dev,
+                id,
+            )];
+            for (m, d, i) in more {
+                all.push((m.key, m.colour, d, i));
+            }
+            let tags = self.tags();
+            let rows: Vec<_> = all
+                .iter()
+                .map(|(k, c, _, _)| {
+                    let name = tags
+                        .iter()
+                        .find(|t| &t.key == k)
+                        .map(|t| t.name())
+                        .unwrap_or_else(|| k.serial.clone());
+                    (k.clone(), *c, name, None)
+                })
+                .collect();
+            let (run, go) = self.multi.start_run(act.label(), rows);
+            for ((k, _, d, i), (_, cancel)) in all.into_iter().zip(go) {
+                crate::multi::start(&self.jobs, run, k, d, Some(i), act.clone(), cancel);
+            }
+            return;
+        }
         let Some(s) = self.sessions.get_mut(&ask.key) else {
             return;
         };
@@ -1612,13 +1975,45 @@ impl App {
             AskAction::InstallDowngrade(src) => {
                 (Pane::Apps, ops::Change::InstallDowngrade { src, identity })
             }
-            AskAction::Move(job) => {
+            AskAction::Move(mut job) => {
+                // (each other phone's end with the identity read when asked:
+                // the job checks it again before it starts and before
+                // anything is removed)
+                let id_of = |k: &DeviceKey| {
+                    more.iter()
+                        .find(|(m, _, _)| &m.key == k)
+                        .map(|(_, _, i)| i.clone())
+                };
+                if let crate::fileops::Srcs::Other(o, _) = &mut job.srcs {
+                    o.identity = id_of(&o.key);
+                }
+                if let crate::fileops::Dest::Other(o, _) = &mut job.dest {
+                    o.identity = id_of(&o.key);
+                }
                 s.notice = Some(("Moving… (the job list shows its progress)".into(), false));
                 let jobs = self.jobs.clone();
                 s.files
                     .start_job(&jobs, &ask.key, Some(&dev), job, Some(identity));
                 return;
             }
+            AskAction::DeleteOther(o, paths) => {
+                let Some((_, d, i)) = more.into_iter().find(|(m, _, _)| m.key == o.key) else {
+                    return;
+                };
+                let jobs = self.jobs.clone();
+                s.files.start_delete_on(
+                    &jobs,
+                    &ask.key,
+                    ops::DeleteWhat::Phone {
+                        dev: d,
+                        paths,
+                        identity: i,
+                    },
+                    Some(&o.key),
+                );
+                return;
+            }
+            AskAction::Multi(_) => return,
             AskAction::SystemCa(der) => {
                 if ask.typed_needed && ask.typed != s.entry.serial {
                     s.notice = Some((

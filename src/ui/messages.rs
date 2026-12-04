@@ -1871,11 +1871,21 @@ mod tests {
             msg(1, "sms", "inbox", "by SMS"),
             msg(2, "rcs", "sent", "by chat"),
         ];
-        let mut h = egui_kittest::Harness::builder()
-            .with_size([900.0, 500.0])
-            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
-        h.run();
-        let p = painted(h.output()).join("\n");
+        // (the bubbles' arrows need the program's own fonts)
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let raw = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 500.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw(), |ui| m.threads_view(ui));
+        for _ in 0..2 {
+            out = ctx.run_ui(raw(), |ui| m.threads_view(ui));
+        }
+        let p = painted(&out).join("\n");
         assert!(p.contains("Ada Example"), "{p}");
         assert!(p.contains("[SMS] by SMS"), "{p}");
         assert!(p.contains("[chat] by chat"), "{p}");

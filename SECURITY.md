@@ -50,6 +50,19 @@ it on. What was refused is not done later - the user does it again.
   messenger app whether Enter sends, right click as long press, keep the
   screen on, the fastboot program's path, and the update check's answer
   and dates. No message, number, name, clipboard or typed text.
+- Google Messages' database (the Messages tab's "Google Messages
+  (root)", only on that click and its question, only on a rooted phone):
+  `su` copies `bugle_db` and its `-wal` into
+  `/data/local/tmp/axross-rcs-<16 random hex>` (umask 077, then given to
+  the shell user for `adb pull`; Google Messages' own files are only
+  read with `cp`), the copy is pulled into a 0700 folder in this
+  computer's temporary folder, the phone's copy is deleted (as the shell
+  user, else with `su`), the copy here is read and deleted - also when
+  anything fails. What was read stays in memory until the program ends:
+  never written, never logged. The reader treats the file as hostile
+  (bounded, no `unsafe`, fuzzed).
+- The chat copy (`chats.list`) is read from the companion only while its
+  switch is on; it is shown, never written here.
 - The outbox (`outbox/<phone>/<send>.json`, 0600 in a 0700 folder under
   the state folder) holds a send's text and numbers while it is not done
   - written before it goes, so a send is never lost or sent twice. Once

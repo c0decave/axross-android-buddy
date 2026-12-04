@@ -10,19 +10,22 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 The live view, much faster: H.264 through Cisco's OpenH264, an ADB fast
 mode, a pipeline that never polls and decodes only what is shown, touch as
 it happens. Numbers from `cargo run --release --example bench_stream`
-(the fakes, a 1080x2400 phone; before = 0.1.1, after = this):
+(the fakes, a 1080x2400 phone; before = 0.1.1, after = this release's
+code, measured 2026-12-04):
 
 | mode | pictures/s | phone to display (median) | tap to picture (median) | CPU per picture |
 |---|---|---|---|---|
-| screenshots over ADB | 2.5 -> 7.9 | 19 -> 11 ms | 449 -> 134 ms | 13.0 -> 13.8 ms |
+| screenshots over ADB | 2.5 -> 9.2 | 19 -> 10 ms | 449 -> 151 ms | 13.0 -> 11.0 ms |
 | companion, JPEG | 20 -> 30 | 12 -> 10 ms | 50-101 -> 34 ms | 3.7 -> 2.0 ms |
-| companion, H.264 | new: 60 | 10 ms | 34 ms | 2.3 ms |
-| ADB fast mode | new: 60 | 10 ms | 50 ms | 2.3 ms |
+| companion, H.264 | new: 58 | 10 ms | 33 ms | 2.4 ms |
+| ADB fast mode | new: 60 | 11 ms | 34 ms | 2.5 ms |
 
-The window paints once per picture (44 -> 30 frames a second for a
-30-pictures stream) and not at all for a stream on another tab (40 -> 0.2
-frames a second). The H.264 rows decode with buddy-fake's fixture decoder,
-not OpenH264; the fakes run in the same process, so CPU includes them.
+The window paints once per picture (0.1.1: 44 frames a second for a
+30-pictures stream; now one frame per picture shown) and not at all for a
+stream on another tab (40 -> 0.2 frames a second). The GUI thread spends
+0.13-0.19 ms a frame on the view. The H.264 rows decode with buddy-fake's
+fixture decoder, not OpenH264; the fakes run in the same process, so CPU
+includes them.
 
 - **H.264 with Cisco's OpenH264…** (decision D2): on that click only,
   after a notice with Cisco's licence, Cisco's own OpenH264 2.7.0 for this

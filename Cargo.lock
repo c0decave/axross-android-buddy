@@ -490,6 +490,7 @@ dependencies = [
  "buddy-fake",
  "crossbeam-channel",
  "icu_normalizer",
+ "ring",
 ]
 
 [[package]]

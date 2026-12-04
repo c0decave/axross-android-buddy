@@ -20,6 +20,10 @@ name = "buddy_device"
 [dependencies]
 axross-buddy-adb.workspace = true
 crossbeam-channel = "0.5.17"
+# (in the lock and in all three licence lists already - the program, the
+# companion's and the certificates' crates use it: the SHA-256 of a file
+# streamed from one phone to another, src/between.rs)
+ring = "0.17.14"
 # (in the lock and in all three licence lists already, through eframe's url
 # and idna, with the same feature: NFD for the names that are one name on
 # the phone's storage and macOS - src/fold.rs)

@@ -96,9 +96,16 @@ impl LocalDir {
     // gui-worker: the root read runs on a job of its own (messages.rs, read_rcs)
     fn new(name: &str) -> std::io::Result<LocalDir> {
         let p = std::env::temp_dir().join(name);
-        let mut b = std::fs::DirBuilder::new();
+        // (0700 where the mode means something; Windows' temporary folder
+        // is the user's own)
         #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        let b = {
+            let mut b = std::fs::DirBuilder::new();
+            std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let b = std::fs::DirBuilder::new();
         b.create(&p)?;
         Ok(LocalDir(p))
     }

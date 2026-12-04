@@ -251,6 +251,12 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         .commands
         .push(words.iter().map(|w| s(w)).collect::<Vec<_>>().join(" "));
     let ph = &slot.phone;
+    if let Some(cp) = name.strip_prefix("CLASSPATH=")
+        && args.first().is_some_and(|a| a == b"app_process")
+    {
+        // (the helpers started with app_process: the phone audio's)
+        return crate::audio::app_process(slot, cp, &args[1..], &mut |b| sink.out(b));
+    }
     match name.as_str() {
         "sh" if args.first().map(|a| a.as_slice()) == Some(b"-c") && args.len() >= 2 => {
             run_script(slot, &args[1], sink)

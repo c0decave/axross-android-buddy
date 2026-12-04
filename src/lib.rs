@@ -4,6 +4,7 @@
 
 pub mod backoff;
 pub mod companion_get;
+pub mod companion_status;
 pub mod connlog;
 pub mod detach;
 pub mod fb;
@@ -17,9 +18,11 @@ pub mod logfilter;
 pub mod messages;
 pub mod messenger;
 pub mod ops;
+pub mod secret;
 pub mod settings;
 pub mod texture;
 pub mod theme;
+pub mod unlock;
 pub mod update;
 pub mod wifi;
 

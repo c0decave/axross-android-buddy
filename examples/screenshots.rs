@@ -95,11 +95,12 @@ fn main() {
         session(a).device.is_some()
     });
 
-    let shots: [(&str, &str, Shot); 7] = [
+    let shots: [(&str, &str, Shot); 8] = [
         ("screen", "dark", Shot::Screen),
         ("files", "light", Shot::Files),
         ("apps", "neon-dusk", Shot::Apps),
         ("messages", "dark", Shot::Messages),
+        ("companion", "light", Shot::Companion),
         ("network", "light", Shot::Network),
         ("certificates", "neon-dusk", Shot::Certs),
         ("settings", "dark", Shot::Settings),
@@ -129,6 +130,7 @@ enum Shot {
     Files,
     Apps,
     Messages,
+    Companion,
     Network,
     Certs,
     Settings,
@@ -259,6 +261,7 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             Shot::Files => Tab::Files,
             Shot::Apps => Tab::Apps,
             Shot::Messages => Tab::Messages,
+            Shot::Companion => Tab::Companion,
             Shot::Network => Tab::Network,
             Shot::Certs => Tab::Certs,
         };
@@ -377,7 +380,7 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             drag(
                 h,
                 r.right_bottom() - vec2(3.0, 3.0),
-                pos2(r.right() - 3.0, 650.0),
+                pos2(r.right() - 3.0, 780.0),
             );
         }
         Shot::Messages => {
@@ -395,6 +398,33 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             h.get_by_label_contains("Lena Fischer").click();
             steps_until(h, "the conversation", |a| {
                 session(a).messages.messages.len() > 4
+            });
+        }
+        Shot::Companion => {
+            use axross_android_buddy::companion_status::Install;
+            steps_until(h, "the companion read", |a| {
+                session(a).companion.probe.is_some()
+            });
+            // (the demo's companion is the test suite's fake APK, not the
+            // release: shown as the release it stands for, its pinned
+            // digest - what a user of the release sees)
+            {
+                let s = session_mut(&mut h.state_mut().app);
+                let p = s.companion.probe.as_mut().unwrap();
+                let (release, sha256) = buddy_companion::setup::PINNED[0];
+                p.install = Install::Release {
+                    package: buddy_companion::setup::PACKAGE.into(),
+                    sha256: sha256.into(),
+                    release,
+                };
+            }
+            h.get_by_label("Test the connection").click();
+            steps_until(h, "the test", |a| {
+                session(a)
+                    .companion
+                    .hello
+                    .as_ref()
+                    .is_some_and(|r| r.is_ok())
             });
         }
         Shot::Network => {
@@ -505,9 +535,49 @@ fn demo_phone(screen_jpeg: Vec<u8>) -> Phone {
         contacts: contacts(),
         threads: threads(),
         messages: messages(),
+        // (two switches off, as a phone's user leaves them: the Companion
+        // tab shows them with their way to the phone)
+        share: false,
+        keep_awake_optin: false,
+        can_show_optin: true,
         ..FakeCompanion::new()
     };
-    p.with_companion(c)
+    let mut p = p.with_companion(c);
+    for x in &mut p.packages {
+        if x.name == buddy_companion::setup::PACKAGE {
+            x.version_name = buddy_companion::setup::NEEDED_RELEASE.into();
+            x.version_code = 210;
+            x.runtime = [
+                ("READ_SMS", true),
+                ("SEND_SMS", true),
+                ("RECEIVE_SMS", true),
+                ("READ_CONTACTS", true),
+                ("READ_PHONE_STATE", false),
+                ("POST_NOTIFICATIONS", true),
+            ]
+            .iter()
+            .map(|(n, g)| (format!("android.permission.{n}"), *g))
+            .collect();
+        }
+    }
+    let pkg = buddy_companion::setup::PACKAGE;
+    p.dumpsys.insert(
+        "accessibility".into(),
+        format!("User state[\n    Enabled services:{{{{{pkg}/{pkg}.ControlService}}}}\n]\n"),
+    );
+    p.secure_settings.insert(
+        "enabled_notification_listeners".into(),
+        format!("{pkg}/{pkg}.NoteListener"),
+    );
+    p.secure_settings.insert(
+        "sms_default_application".into(),
+        "org.nimbus.messaging".into(),
+    );
+    p.dumpsys.insert(
+        "deviceidle whitelist".into(),
+        format!("system,com.android.shell,2000\nuser,{pkg},10200\n"),
+    );
+    p
 }
 
 /// A second device in the list: a tablet, no companion.

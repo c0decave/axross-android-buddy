@@ -833,10 +833,10 @@ impl Supervisor {
                     .filter(|v| !v.is_empty());
                 return Outcome::Mirror(match v {
                     Some(v) => format!(
-                        "the companion {} on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion pane)",
+                        "the companion {} on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion tab)",
                         buddy_adb::text::clean_line(&v, 40)
                     ),
-                    None => "the companion on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion pane)".into(),
+                    None => "the companion on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion tab)".into(),
                 });
             }
             Err(SetupError::NotInstalled) => {
@@ -844,7 +844,7 @@ impl Supervisor {
                     "The companion app is not installed".into(),
                 )));
                 return Outcome::Mirror(
-                    "the companion app is not installed - install it in the Companion pane".into(),
+                    "the companion app is not installed - install it in the Companion tab".into(),
                 );
             }
             Err(e) => return Outcome::Again(e.to_string()),
@@ -901,7 +901,7 @@ impl Supervisor {
         self.no_session = None;
         if !h.has("screen.jpeg") {
             return Outcome::Screenshots(
-                "the companion is too old for the live picture (revision 3 needed) - update it in the Companion pane; its clipboard and the rest still work".into(),
+                "the companion is too old for the live picture (revision 3 needed) - update it in the Companion tab; its clipboard and the rest still work".into(),
             );
         }
         if !h.optins.screen {

@@ -1304,7 +1304,7 @@ fn grant_companion(
                 || t.contains("not allowed")
             {
                 Err(buddy_adb::AdbError::Fail(format!(
-                    "Android refused {permission}: it is hard-restricted for an app installed outside ADB. Install the companion from the Companion pane (an install over ADB allows it), or on the phone: App info → the three-dot menu → \"Allow restricted settings\", then grant it there"
+                    "Android refused {permission}: it is hard-restricted for an app installed outside ADB. Install the companion from the Companion tab (an install over ADB allows it), or on the phone: App info → the three-dot menu → \"Allow restricted settings\", then grant it there"
                 )))
             } else {
                 Err(e)

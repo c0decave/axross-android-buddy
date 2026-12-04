@@ -195,6 +195,18 @@ the companion sessions and the jobs (labels only), never what was in them
   screen (its switches): those are turned on by the phone's user, on the
   phone. Over raw `adb shell input` this is no boundary against the ADB
   host itself (the companion's docs/SECURITY.md says so).
+- **Unlock…** types a PIN or password into the phone's lock screen, or
+  draws its pattern, over `adb shell input` - outside the companion and
+  its switches, as the lock screen is out of the companion's reach. It is
+  a strong capability of the ADB host. What you enter is held for the one
+  attempt only (moved out of the dialog's field, its undo history
+  removed, overwritten after), never logged, saved or shown; for that
+  moment it is a command line in the phone's shell. Nothing is tried
+  again by itself, and after two wrong tries the program stops offering
+  more for that phone: Android's lockout, and on some phones a wipe after
+  a set number of failures, count these tries too. There is no "remember
+  the PIN" (it would need the system's keyring; maybe later, as an
+  explicit opt-in).
 
 ## Network access
 

@@ -120,6 +120,13 @@ pub struct Listing<T> {
     pub desc: bool,
     pub filter: String,
     pub show_hidden: bool,
+    /// A ".." row above the entries (the pane sets it each frame: the
+    /// setting on, and the folder has a parent). It is no entry: never
+    /// selected, sorted or filtered, never an action's source or target -
+    /// a double click or Enter on it goes up.
+    pub up: bool,
+    /// The keyboard's row is the ".." row (then `cursor` is None).
+    pub up_cursor: bool,
     /// Made once per listing (see [`Prepared`]): the lower-cased names and
     /// the rows in each sort's order.
     lower: Vec<String>,
@@ -148,6 +155,8 @@ impl<T> Default for Listing<T> {
             desc: false,
             filter: String::new(),
             show_hidden: false,
+            up: false,
+            up_cursor: false,
             lower: Vec::new(),
             orders: Default::default(),
             dirs: 0,
@@ -247,6 +256,7 @@ impl<T: Entry> Listing<T> {
         self.selected.clear();
         self.anchor = None;
         self.cursor = None;
+        self.up_cursor = false;
     }
 
     /// Another folder is asked for: until its listing comes, nothing is
@@ -256,6 +266,7 @@ impl<T: Entry> Listing<T> {
         self.selected.clear();
         self.anchor = None;
         self.cursor = None;
+        self.up_cursor = false;
     }
 
     /// The listing failed: no rows of another folder stay under its path.
@@ -284,7 +295,9 @@ impl<T: Entry> Listing<T> {
             .map(|e| e.name_bytes().to_vec())
             .collect();
         let (anchor, cursor) = (name(self, self.anchor), name(self, self.cursor));
+        let up_cursor = self.up_cursor;
         self.set_prepared(p);
+        self.up_cursor = up_cursor;
         if picked.is_empty() && anchor.is_none() && cursor.is_none() {
             return;
         }
@@ -385,6 +398,16 @@ impl<T: Entry> Listing<T> {
             self.anchor = Some(item);
         }
         self.cursor = Some(item);
+        self.up_cursor = false;
+    }
+
+    /// The ".." row clicked, or the keyboard on it: the cursor there and
+    /// nothing selected (it is no entry - no action takes it).
+    pub fn cursor_up(&mut self) {
+        self.selected.clear();
+        self.anchor = None;
+        self.cursor = None;
+        self.up_cursor = true;
     }
 
     pub fn select_all(&mut self) {
@@ -393,19 +416,47 @@ impl<T: Entry> Listing<T> {
     }
 
     /// The keyboard: the cursor `delta` rows on (Shift: the selection
-    /// grows from the anchor).
+    /// grows from the anchor). [`HOME`] and [`END`] go to the first and
+    /// the last row; with the ".." row shown the first is that one, and
+    /// the cursor on it selects nothing.
     pub fn step(&mut self, delta: isize, shift: bool) {
         let n = self.view().len();
-        if n == 0 {
+        // (the rows as the keyboard walks them: ".." first when shown)
+        let top = usize::from(self.up);
+        let rows = n + top;
+        if rows == 0 {
             return;
         }
-        let here = self.cursor.and_then(|c| self.pos_of(c));
-        let to = match here {
-            None if delta < 0 => n - 1,
-            None => 0,
-            Some(p) => (p as isize + delta).clamp(0, n as isize - 1) as usize,
+        let here = if self.up && self.up_cursor {
+            Some(0)
+        } else {
+            self.cursor.and_then(|c| self.pos_of(c)).map(|p| p + top)
         };
-        let item = self.view()[to];
+        let last = rows as isize - 1;
+        let to = if delta <= HOME {
+            0
+        } else if delta >= END {
+            rows - 1
+        } else {
+            match here {
+                None if delta < 0 => rows - 1,
+                // (down from nowhere: the first entry, past "..")
+                None => top.min(rows - 1),
+                Some(p) => (p as isize + delta).clamp(0, last) as usize,
+            }
+        };
+        self.scroll_to_cursor = true;
+        if top == 1 && to == 0 {
+            if shift {
+                // (a range never takes "..": the cursor goes there only)
+                self.cursor = None;
+                self.up_cursor = true;
+            } else {
+                self.cursor_up();
+            }
+            return;
+        }
+        let item = self.view()[to - top];
         if shift {
             if self.anchor.is_none() {
                 self.anchor = here.map(|p| self.view[p]).or(Some(item));
@@ -414,7 +465,6 @@ impl<T: Entry> Listing<T> {
         } else {
             self.click(item, Modifiers::NONE);
         }
-        self.scroll_to_cursor = true;
     }
 
     /// How many rows a page is (the last frame's).
@@ -445,6 +495,11 @@ impl<T: Entry> Listing<T> {
         (shown, self.items.len(), self.selected.len(), bytes)
     }
 }
+
+/// [`Listing::step`]'s first row (Home) ...
+pub const HOME: isize = -(isize::MAX / 4);
+/// ... and its last (End).
+pub const END: isize = isize::MAX / 4;
 
 /// A date as the Date column shows it (UTC): `2026-11-29 16:35`.
 pub fn when(secs: i64) -> String {
@@ -486,6 +541,8 @@ pub fn perms(mode: u32) -> String {
 pub struct TableOut<P> {
     /// A row double-clicked (an entry of `items`).
     pub open: Option<usize>,
+    /// The ".." row double-clicked: up one folder.
+    pub up: bool,
     /// A drag started on this row (the selection holds it now): the
     /// caller sets the payload.
     pub drag_from: Option<usize>,
@@ -515,6 +572,55 @@ pub struct MenuRow {
 /// The menu a right click opens: on a row or the free space (None).
 pub type Menu<'a> = &'a mut dyn FnMut(&mut Ui, Option<MenuRow>);
 
+/// The ".." row: a folder's look, never selected; a click puts the
+/// keyboard's cursor on it, a double click goes up.
+fn up_row<P>(
+    ui: &mut Ui,
+    l: &mut Listing<impl Entry>,
+    focused: bool,
+    row_h: f32,
+    out: &mut TableOut<P>,
+) {
+    let pal = crate::theme::palette(ui.ctx());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover());
+    let resp = ui.interact(rect, ui.scope_id().with(("up-row", &l.dir)), Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::ListItem, true, ".. (up one folder)")
+    });
+    if resp.hovered() {
+        ui.painter().rect_stroke(
+            rect,
+            2.0,
+            egui::Stroke::new(1.0, pal.widget_stroke),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if focused && l.up_cursor {
+        ui.painter().rect_stroke(
+            rect.shrink(1.0),
+            2.0,
+            egui::Stroke::new(2.0, pal.text_strong),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ui.painter().text(
+        egui::pos2(rect.left() + 4.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        "🗀 ..",
+        font,
+        pal.row_dir,
+    );
+    let resp = resp.on_hover_text("Up one folder (double click, or Enter)");
+    if resp.double_clicked() {
+        out.up = true;
+        out.clicked = true;
+    } else if resp.clicked() || resp.secondary_clicked() {
+        out.clicked = true;
+        l.cursor_up();
+    }
+}
+
 /// The table: a header that sorts, the rows, the free space below.
 /// `menu`: a right click's menu; `drops`: whether rows and the free space
 /// take a dragged `P`.
@@ -538,6 +644,7 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
     let name_w = (width - size_w - date_w - type_w - 12.0).max(60.0);
     let mut out = TableOut {
         open: None,
+        up: false,
         drag_from: None,
         dropped: None,
         drop_hover: None,
@@ -580,7 +687,10 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
             }
         }
     });
-    let n = l.view().len();
+    // (the ".." row first, when shown: no entry, so the rows' positions
+    // are the view's plus one)
+    let top = usize::from(l.up);
+    let n = l.view().len() + top;
     let area = Rect::from_min_size(ui.cursor().min, vec2(width, height.max(row_h * 2.0)));
     out.rect = area;
     // the free space: behind the rows (they take what they cover)
@@ -592,7 +702,12 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
         .auto_shrink([false, false]);
     if l.scroll_to_cursor {
         l.scroll_to_cursor = false;
-        if let Some(p) = l.cursor.and_then(|c| l.pos_of(c)) {
+        let p = if l.up && l.up_cursor {
+            Some(0)
+        } else {
+            l.cursor.and_then(|c| l.pos_of(c)).map(|p| p + top)
+        };
+        if let Some(p) = p {
             let (top, bottom) = (l.seen.start, l.seen.end.max(l.seen.start + 1));
             if p <= top {
                 scroll =
@@ -610,8 +725,13 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
     let mut seen = 0..0;
     scroll.show_rows(ui, row_h, n, |ui, range| {
         seen = range.clone();
+        let mut range = range;
+        if top == 1 && range.start == 0 {
+            up_row(ui, l, focused, row_h, &mut out);
+            range.start = 1;
+        }
         // (the rows seen only: a copy of the view's part on the screen)
-        let shown: Vec<usize> = l.view()[range.clone()].to_vec();
+        let shown: Vec<usize> = l.view()[range.start - top..range.end - top].to_vec();
         for (pos, i) in range.zip(shown) {
             let e = &l.items[i];
             let sel = l.selected.contains(&i);
@@ -892,6 +1012,51 @@ mod tests {
         assert_eq!(l.selection(), vec![1, 4]);
         let (shown, all, sel, bytes) = l.stats();
         assert_eq!((shown, all, sel, bytes), (4, 5, 2, 30));
+    }
+
+    /// The ".." row: no entry - Home lands on it with nothing selected,
+    /// Down leaves it, a range never takes it, the filter and the sort
+    /// leave it first; without it Home is the first entry.
+    #[test]
+    fn the_up_row_is_no_entry() {
+        let mut l = Listing::<LocalEntry>::default();
+        l.set_items(vec![
+            entry("b.txt", false, 30, 3),
+            entry("a.txt", false, 10, 9),
+            entry("zdir", true, 0, 5),
+        ]);
+        l.up = true;
+        l.select_all();
+        assert_eq!(l.selected.len(), 3, "select all: the entries only");
+        l.step(HOME, false);
+        assert!(l.up_cursor && l.cursor.is_none() && l.selected.is_empty());
+        l.step(1, false);
+        assert!(!l.up_cursor);
+        assert_eq!(l.selection(), vec![2]); // zdir
+        l.step(-1, false);
+        assert!(l.up_cursor && l.selected.is_empty());
+        l.step(END, false);
+        assert_eq!(l.selection(), vec![0]); // b.txt, the last
+        l.step(HOME, true);
+        assert!(l.up_cursor, "Shift+Home: the cursor on ..");
+        assert!(l.selection().iter().all(|&i| i < 3));
+        l.sort = SortBy::Size;
+        l.desc = true;
+        l.filter = "nothing".into();
+        assert!(l.view().is_empty() && l.up);
+        // an empty folder: ".." only
+        l.filter.clear();
+        l.set_items(Vec::new());
+        l.step(1, false);
+        assert!(l.up_cursor);
+        // without the row: Home is the first entry
+        l.set_items(vec![entry("a", false, 1, 1), entry("b", false, 1, 1)]);
+        l.up = false;
+        l.sort = SortBy::Name;
+        l.desc = false;
+        l.step(HOME, false);
+        assert!(!l.up_cursor);
+        assert_eq!(l.selection(), vec![0]);
     }
 
     /// The same folder listed again (after a job): the selection stays on

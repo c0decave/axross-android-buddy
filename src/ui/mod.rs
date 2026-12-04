@@ -8,6 +8,7 @@ pub mod appearance;
 pub mod apps;
 pub mod certs;
 pub mod companion;
+pub mod companion_tab;
 pub mod devices;
 pub mod fastboot;
 pub mod filelist;
@@ -19,6 +20,7 @@ pub mod messages;
 pub mod network;
 pub mod screen;
 pub mod shell;
+pub mod unlock;
 pub mod update;
 pub mod wifi;
 
@@ -49,6 +51,7 @@ pub const SPINNER_DELAY: Duration = Duration::from_millis(300);
 pub enum Tab {
     Screen,
     Messages,
+    Companion,
     Files,
     Network,
     Certs,
@@ -59,9 +62,10 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Screen,
         Tab::Messages,
+        Tab::Companion,
         Tab::Files,
         Tab::Network,
         Tab::Certs,
@@ -74,6 +78,7 @@ impl Tab {
         match self {
             Tab::Screen => "Screen",
             Tab::Messages => "Messages",
+            Tab::Companion => "Companion",
             Tab::Network => "Network",
             Tab::Certs => "Certificates",
             Tab::Files => "Files",
@@ -106,6 +111,9 @@ pub struct Session {
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
     pub certs: certs::CertsPane,
+    pub companion: companion_tab::CompanionPane,
+    /// Wake, unlock and lock (the Screen and Device info tabs).
+    pub unlock: unlock::UnlockPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -131,7 +139,19 @@ impl Session {
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
             certs: certs::CertsPane::default(),
+            companion: companion_tab::CompanionPane::default(),
+            unlock: unlock::UnlockPane::default(),
             notice: None,
+        }
+    }
+
+    /// What the companion is trusted as on this phone: a release, or the
+    /// build the user accepted here this run (the tests' fakes: any).
+    pub fn trust(&self) -> buddy_companion::setup::Trust {
+        buddy_companion::setup::Trust {
+            allow_unpinned: self.screen.allow_unpinned || self.messages.allow_unpinned,
+            allow_debug: false,
+            accept: self.screen.accept.or(self.messages.accept),
         }
     }
 
@@ -149,6 +169,8 @@ impl Session {
         self.shell.stop();
         self.screen.stop();
         self.messages.stop();
+        // (an unlock dialog's secret goes with the phone: overwritten)
+        self.unlock.dialog = None;
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -179,6 +201,8 @@ pub enum AskAction {
     Delete(Vec<Vec<u8>>),
     /// The package, and the user it goes for.
     Uninstall(String, u32),
+    /// The companion (its package, the user), from the Companion tab.
+    UninstallCompanion(String, u32),
     /// APKs installed with "allow older version".
     InstallDowngrade(ops::ApkSource),
     /// A move between this computer and the phone (its sources removed
@@ -211,6 +235,10 @@ pub struct App {
     /// hides another's).
     pub companion_busy: std::collections::BTreeSet<DeviceKey>,
     pub companion_results: BTreeMap<DeviceKey, Result<String, String>>,
+    /// Wrong unlock attempts per phone (its serial) this run: after
+    /// `unlock::MAX_TRIES` the program offers no more (a replug does not
+    /// reset them; the phone unlocked does).
+    pub unlock_failed: BTreeMap<String, u8>,
     /// A thread that could not be started (said until dismissed).
     pub spawn_error: Option<String>,
     /// The number of the last question asked.
@@ -300,6 +328,7 @@ impl App {
             companion_bundle: None,
             companion_busy: Default::default(),
             companion_results: Default::default(),
+            unlock_failed: Default::default(),
             spawn_error: None,
             ask_seq: 0,
             appearance: appearance::Appearance::default(),
@@ -383,6 +412,11 @@ impl App {
             self.settings.window = Some(size);
         }
         self.keep_settings();
+        // Ctrl+Q (⌘Q on macOS): Quit, as the File menu's - asked first
+        // while a change is written
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+            self.request_quit(ctx);
+        }
         // closing while a fastboot change is written: asked first
         if ctx.input(|i| i.viewport().close_requested()) && self.busy() && !self.allow_quit {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -418,6 +452,13 @@ impl App {
             Event::CompanionBundle(p) => self.companion_bundle = p,
             Event::CompanionInstalled { key, result } => {
                 self.companion_busy.remove(&key);
+                // (the Companion tab reads the phone again)
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.companion.stale = true;
+                    if result.is_ok() {
+                        s.companion.hello = None;
+                    }
+                }
                 self.companion_results.insert(key, result);
             }
             Event::Opened { key, result } => {
@@ -532,6 +573,22 @@ impl App {
                         Pane::Messages => {
                             s.messages
                                 .granted(&self.jobs, &key, s.device.as_ref(), &what, &result)
+                        }
+                        Pane::Companion => {
+                            // (an uninstall: the last install's outcome is
+                            // no longer what is on the phone)
+                            if what.starts_with("Uninstall") && result.is_ok() {
+                                self.companion_results.remove(&key);
+                            }
+                            let trust = s.trust();
+                            s.companion.after(
+                                &self.jobs,
+                                &key,
+                                s.device.as_ref(),
+                                trust,
+                                &what,
+                                &result,
+                            )
                         }
                         Pane::Info | Pane::Screen | Pane::Certs => {}
                     }
@@ -649,6 +706,17 @@ impl App {
             Event::Screenshot { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.info.shot(result);
+                }
+            }
+            Event::Unlock { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    let failed = self.unlock_failed.entry(key.serial.clone()).or_default();
+                    s.unlock.event(ev, failed);
+                }
+            }
+            Event::Companion { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.companion.event(ev);
                 }
             }
         }
@@ -933,6 +1001,7 @@ impl App {
             appearance::notice_bar(ui, self);
             update::bar(ui, self);
             ui.horizontal_wrapped(|ui| {
+                self.file_menu(ui);
                 appearance::view_menu(ui, self);
                 update::help_menu(ui, self);
                 ui.separator();
@@ -1011,6 +1080,25 @@ impl App {
         update::notes_window(&ui.ctx().clone(), self);
         self.ask_dialog(ui.ctx());
         self.quit_dialog(&ui.ctx().clone());
+    }
+
+    /// The File menu: the settings, and Quit (Ctrl+Q / ⌘Q).
+    fn file_menu(&mut self, ui: &mut Ui) {
+        ui.menu_button("File", |ui| {
+            if ui.button("Settings…").clicked() {
+                self.appearance.settings_open = true;
+                ui.close();
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Quit").shortcut_text(files::shortcut("Ctrl+Q")))
+                .on_hover_text("Closes the window - asked first while a change is written")
+                .clicked()
+            {
+                ui.close();
+                self.request_quit(&ui.ctx().clone());
+            }
+        });
     }
 
     /// The connection log: why phones were lost or the server went, newest
@@ -1193,6 +1281,17 @@ impl App {
         self.fb_panes.values().any(|p| p.busy()) || self.jobs.critical() > 0
     }
 
+    /// Quit (the File menu, Ctrl+Q / ⌘Q): the window closes - or, while a
+    /// change is written that quitting would cut off, the question
+    /// "quit-busy" comes first, as for the window's own close button.
+    pub fn request_quit(&mut self, ctx: &egui::Context) {
+        if self.busy() && !self.allow_quit {
+            self.quit_ask = true;
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn quit_dialog(&mut self, ctx: &egui::Context) {
         if !self.quit_ask {
             return;
@@ -1276,6 +1375,7 @@ impl App {
             })
             .collect();
         let mut outs: Vec<files::FilesOut> = Vec::new();
+        let up_row = self.settings.show_up_row;
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1364,6 +1464,7 @@ impl App {
         }
         match s.tab {
             Tab::Screen => {
+                s.unlock.buttons(ui, &jobs, &key, &dev);
                 s.screen.privacy = s.messages.privacy;
                 s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path);
                 // (its strip can turn privacy mode off: MR-M4)
@@ -1372,19 +1473,76 @@ impl App {
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
-            Tab::Files => s
-                .files
-                .ui(ui, &jobs, &key, &dev, &mut ask, &phones, &mut outs),
+            Tab::Files => {
+                s.files.up_row = up_row;
+                s.files
+                    .ui(ui, &jobs, &key, &dev, &mut ask, &phones, &mut outs)
+            }
             Tab::Apps => s
                 .apps
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
             Tab::Logcat => s.logcat.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Shell => s.shell.ui(ui, &jobs, &key, &dev),
-            Tab::Info => s
-                .info
-                .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+            Tab::Companion => {
+                let trust = s.trust();
+                let twin =
+                    buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
+                let v = companion_view(
+                    &s.screen,
+                    &s.messages,
+                    self.companion_bundle.as_deref(),
+                    self.companion_busy.contains(&key),
+                    self.companion_results.get(&key),
+                    twin,
+                    trust,
+                );
+                match s.companion.ui(ui, &jobs, &key, &dev, &v, &mut ask) {
+                    Some(companion_tab::Out::Install(from))
+                        if !twin && !self.companion_busy.contains(&key) =>
+                    {
+                        self.companion_busy.insert(key.clone());
+                        self.companion_results.remove(&key);
+                        ops::companion_install(&jobs, key.clone(), dev.clone(), from);
+                    }
+                    Some(companion_tab::Out::Accept(d)) => {
+                        // (as the Screen tab's button: this build, this
+                        // phone, this run - never saved)
+                        s.screen.accept = Some(d);
+                        s.messages.accept = Some(d);
+                        s.companion.hello = None;
+                        s.companion.stale = true;
+                    }
+                    _ => {}
+                }
+            }
+            Tab::Info => {
+                // the companion in one line, and the way to its tab
+                let trust = s.trust();
+                s.companion.ensure(&jobs, &key, &dev, trust);
+                let v = companion_view(&s.screen, &s.messages, None, false, None, false, trust);
+                let (line, warn) = s.companion.summary(&v);
+                let mut go = false;
+                ui.horizontal_wrapped(|ui| {
+                    if warn {
+                        ui.colored_label(crate::theme::palette(ui.ctx()).warn, line);
+                    } else {
+                        ui.label(line);
+                    }
+                    go = ui.link("Companion tab →").clicked();
+                });
+                s.unlock.buttons(ui, &jobs, &key, &dev);
+                ui.separator();
+                s.info
+                    .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask);
+                if go {
+                    s.tab = Tab::Companion;
+                }
+            }
         }
         let _ = identity;
+        // (the unlock dialog, whichever tab opened it)
+        let failed = self.unlock_failed.get(&key.serial).copied().unwrap_or(0);
+        s.unlock.dialog(ui.ctx(), &jobs, &key, &dev, failed);
         if let Some(parts) = ask {
             self.open_ask(&key, parts);
         }
@@ -1613,6 +1771,14 @@ impl App {
                 );
                 return;
             }
+            AskAction::UninstallCompanion(package, user) => (
+                Pane::Companion,
+                ops::Change::Uninstall {
+                    package,
+                    user,
+                    identity,
+                },
+            ),
             AskAction::Uninstall(package, user) => (
                 Pane::Apps,
                 ops::Change::Uninstall {
@@ -1669,6 +1835,58 @@ impl Drop for App {
     }
 }
 
+/// The keyboard's shortcuts (Help → Keyboard shortcuts), as this
+/// platform names its keys.
+pub const SHORTCUTS: &[(&str, &str)] = &[
+    ("Ctrl+Q", "Quit (asked first while a change is written)"),
+    (
+        "Ctrl+0 / Ctrl++ / Ctrl+-",
+        "The UI's scale: 100 %, larger, smaller",
+    ),
+    ("Tab", "Files: the other pane"),
+    (
+        "Arrows, Page Up/Down",
+        "Files: move in the list (Shift: select)",
+    ),
+    (
+        "Home / End",
+        "Files: the first row (the \"..\" row) / the last",
+    ),
+    ("Enter", "Files: open the folder or file (\"..\": up)"),
+    ("Backspace, Alt+Up", "Files: up one folder"),
+    ("Alt+Left / Alt+Right", "Files: back / forward"),
+    ("F5 / F6", "Files: copy / move to the other side"),
+    ("F2 / F7", "Files: rename / new folder"),
+    ("Del, F8", "Files: delete (asked first)"),
+    ("Ctrl+A / Ctrl+R", "Files: select all / refresh"),
+    ("Ctrl+C / Ctrl+X / Ctrl+V", "Files: copy / cut / paste"),
+    ("Alt+Enter", "Files: properties"),
+    ("Ctrl+Shift+C", "Files: copy the path"),
+    ("Ctrl+I", "Files: install the APK on this phone"),
+];
+
+/// The shortcuts as a list (the Help menu's), and where the hidden files
+/// are shown.
+pub fn shortcuts(ui: &mut Ui) {
+    egui::Grid::new("shortcuts")
+        .num_columns(2)
+        .striped(true)
+        .show(ui, |ui| {
+            for (keys, what) in SHORTCUTS {
+                ui.label(RichText::new(files::shortcut(keys)).monospace());
+                ui.label(*what);
+                ui.end_row();
+            }
+        });
+    ui.separator();
+    ui.label(
+        RichText::new(
+            "Hidden files (names with a dot first): the \"Hidden files\" box above the Files tab's panes. The \"..\" row: Settings → File manager.",
+        )
+        .weak(),
+    );
+}
+
 /// Earlier fastboot changes, as their journals say (an unfinished one
 /// says so: it never told how it ended).
 pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
@@ -1697,6 +1915,35 @@ pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
     }
 }
 
+/// What the Companion tab (and the Device info's line) are given of the
+/// window's state.
+#[allow(clippy::too_many_arguments)]
+fn companion_view<'a>(
+    screen: &'a screen::ScreenPane,
+    messages: &'a messages::MessagesPane,
+    bundled: Option<&'a std::path::Path>,
+    busy: bool,
+    result: Option<&'a Result<String, String>>,
+    twin: bool,
+    trust: buddy_companion::setup::Trust,
+) -> companion_tab::View<'a> {
+    companion_tab::View {
+        bundled,
+        busy,
+        result,
+        twin,
+        trust,
+        link: screen
+            .link
+            .as_ref()
+            .map(|_| (screen.state, screen.detail.as_str(), screen.info.as_ref())),
+        messages: messages
+            .handle
+            .as_ref()
+            .map(|_| (messages.connected, messages.detail.as_str())),
+    }
+}
+
 /// The settings into a new phone's panes.
 fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.screen.use_companion = st.use_companion;
@@ -1706,6 +1953,7 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.show_hidden = st.show_hidden;
+    s.files.up_row = st.show_up_row;
     s.apps.last_pc_dir = st.apk_pc_folder.clone().filter(|p| p.is_absolute());
     s.apps.last_phone_dir = st
         .apk_phone_folder

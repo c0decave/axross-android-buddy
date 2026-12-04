@@ -57,6 +57,9 @@ pub struct Settings {
     pub update_skip: Option<String>,
     /// Files: hidden files (a dot first) shown.
     pub show_hidden: bool,
+    /// Files: a ".." row at the top of each pane's list (on by default; a
+    /// file from before 0.2.0 has none - it is on then too).
+    pub show_up_row: bool,
     /// Apps' "Install APK…": the last folder on this computer ...
     pub apk_pc_folder: Option<PathBuf>,
     /// ... and on the phone (as text; a path that is not UTF-8 is not kept).
@@ -129,6 +132,7 @@ impl Default for Settings {
             update_checked: None,
             update_skip: None,
             show_hidden: false,
+            show_up_row: true,
             apk_pc_folder: None,
             apk_phone_folder: None,
             wifi_phones: Vec::new(),

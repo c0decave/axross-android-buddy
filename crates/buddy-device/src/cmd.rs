@@ -67,6 +67,14 @@ impl Cmd {
         &self.0
     }
 
+    /// The command's bytes overwritten and emptied (one that carried a
+    /// secret, once it ran; best effort).
+    pub fn wipe(&mut self) {
+        self.0.iter_mut().for_each(|c| *c = 0);
+        std::hint::black_box(&self.0);
+        self.0.clear();
+    }
+
     /// How long the command is.
     pub fn len(&self) -> usize {
         self.0.len()

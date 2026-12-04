@@ -435,6 +435,8 @@ pub fn help_menu(ui: &mut Ui, app: &mut super::App) {
             env!("CARGO_PKG_VERSION")
         ));
         ui.separator();
+        ui.menu_button("Keyboard shortcuts", super::shortcuts);
+        ui.separator();
         let install = app.update.install.clone();
         match install {
             _ if !update::BUILT_IN => {

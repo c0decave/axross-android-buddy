@@ -183,6 +183,16 @@ pub enum Event {
         key: DeviceKey,
         result: Result<(Vec<u8>, egui::ColorImage), String>,
     },
+    /// Wake, lock and unlock (crate::unlock).
+    Unlock {
+        key: DeviceKey,
+        ev: crate::unlock::UnlockEvent,
+    },
+    /// The Companion tab's workers (crate::companion_status).
+    Companion {
+        key: DeviceKey,
+        ev: crate::companion_status::CompanionEvent,
+    },
     /// The custom themes read again (crate::theme::load_custom).
     Themes(Vec<crate::theme::Palette>, Vec<String>),
     /// Wireless debugging's workers (crate::wifi).
@@ -215,6 +225,9 @@ pub enum Pane {
     /// The Messages tab: a permission granted for the companion makes it
     /// read its lists again (buddy review "messages", MR-M1).
     Messages,
+    /// The Companion tab: a grant or an uninstall makes it read the
+    /// companion's state again.
+    Companion,
 }
 
 /// A number for a new worker of a pane (links, messages): its events carry
@@ -273,6 +286,8 @@ const INTERACTIVE: &[&str] = &[
     "themes",
     "screenshot",
     "drives",
+    "companion-probe",
+    "companion-test",
 ];
 
 /// A local listing written off after this (a dead network mount blocks a

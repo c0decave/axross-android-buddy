@@ -567,6 +567,20 @@ and its call log.
   times their limit on a loaded machine (v0.1.2's release build missed
   `until(5 s, "said")` once on ubuntu); every frame's CPU and wall budget
   is still asserted.
+- **Companion updates from this computer.** The companion app keeps no
+  internet permission; the buddy fetches a newer companion from its GitHub
+  releases and installs it over ADB - by hand (the Companion tab,
+  "Companion updates": **Check now**, then "Update available: X → Y" and
+  **Update**), and, once turned on, automatically when a phone connects
+  (never during a live session: it waits until the live view and Messages
+  stop). A release is trusted when its `SHA256SUMS` is signed with the
+  companion release key, its version line names the release, the APK's
+  SHA-256 is the signed one and its signing certificate the companion's -
+  and only as an update over a companion signed with that certificate,
+  never a downgrade. The companion APKs pinned by SHA-256 stay trusted;
+  the helpers' jars listed in a verified release's `SHA256SUMS` are
+  trusted for a phone with that release. The automatic check runs at most
+  once a day and only after your yes to update checks.
 
 ## 0.1.2 - 2026-12-04
 

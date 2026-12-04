@@ -11,7 +11,8 @@ edition.workspace = true
 rust-version.workspace = true
 # (what goes to crates.io: the program's code, its licence and the three
 # platforms' third-party licence lists - `cargo install` builds on each -
-# and the release keys the updater compiles in (src/update.rs). Not the
+# and the release keys the updaters compile in (src/update.rs,
+# src/companion_update.rs). Not the
 # tests, examples, pictures, docs, CI or packaging - docs/RELEASING.md,
 # "crates.io"; tests/release_gate.rs checks every file the code
 # include_str!s is in this list)
@@ -19,6 +20,7 @@ include = [
     "/src/**/*.rs",
     "/security/release-keys.txt",
     "/docs/OPENH264-BINARY-LICENSE.txt",
+    "/security/companion-keys.txt",
     "/LICENSE",
     "/README.md",
     "/CHANGELOG.md",

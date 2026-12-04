@@ -11,6 +11,7 @@ pub mod bootroot;
 pub mod certs;
 pub mod companion;
 pub mod companion_tab;
+pub mod companion_update;
 pub mod devices;
 pub mod fastboot;
 pub mod filelist;
@@ -366,6 +367,8 @@ pub struct App {
     /// Boot and root: the wizards (one open at a time, for one phone -
     /// shown with it over ADB and in fastboot mode).
     pub boot: bootroot::BootUi,
+    /// Companion updates from this computer (src/companion_update.rs).
+    pub companion_update: companion_update::Updater,
 }
 
 impl App {
@@ -389,6 +392,9 @@ impl App {
         // (the program's own fonts: every symbol it draws, on every system)
         crate::fonts::install(ctx);
         let (jobs, rx) = Jobs::new(ctx);
+        // (verified newer companion releases kept on this computer: read,
+        // their signatures checked again, on the first lookup - a worker's)
+        buddy_companion::setup::set_loader(crate::companion_update::load_cache);
         // (the companion's APK beside the program, for the install card)
         ops::companion_bundle(&jobs);
         // (another phone's APKs a quit left in the staging folder)
@@ -445,6 +451,7 @@ impl App {
             // (named: tests/theme_tokens.rs reads a Default::default() near
             // "colours" as a default colour)
             boot: bootroot::BootUi::default(),
+            companion_update: Default::default(),
         }
     }
 
@@ -536,6 +543,7 @@ impl App {
         self.dropped_files(ctx);
         update::poll(self);
         wifi::logic(self);
+        companion_update::tick(self);
         if let Some(size) = ctx
             .input(|i| i.viewport().inner_rect)
             .and_then(|r| window_to_save(r, ctx.zoom_factor()))
@@ -1786,6 +1794,31 @@ impl App {
                     twin,
                     trust,
                 );
+                // companion updates from this computer (src/companion_update.rs)
+                let idle = companion_update::idle(s, self.companion_busy.contains(&key));
+                match companion_update::section(
+                    ui,
+                    &self.companion_update,
+                    &mut self.settings,
+                    &key,
+                    idle,
+                ) {
+                    Some(companion_update::Out::Check) => companion_update::start_check(
+                        &mut self.companion_update,
+                        &jobs,
+                        &mut self.settings,
+                        true,
+                    ),
+                    Some(companion_update::Out::Update) if idle => companion_update::start_install(
+                        &mut self.companion_update,
+                        &jobs,
+                        &key,
+                        &dev,
+                        false,
+                    ),
+                    _ => {}
+                }
+                ui.separator();
                 match s.companion.ui(ui, &jobs, &key, &dev, &v, &mut ask) {
                     Some(companion_tab::Out::Install(from))
                         if !twin && !self.companion_busy.contains(&key) =>

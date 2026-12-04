@@ -11,6 +11,7 @@ pub mod bugreport;
 pub mod calllog;
 pub mod companion_get;
 pub mod companion_status;
+pub mod companion_update;
 pub mod connlog;
 pub mod detach;
 pub mod display;
@@ -77,6 +78,13 @@ const _: () = assert!(
 const _: () = assert!(
     display::pinned(display::DISPLAY_RELEASE),
     "the screen-off helper (display::DISPLAY_RELEASE) is not in display::PINNED: pin its SHA-256 before a release"
+);
+// ... nor while no companion release key is pinned (security/
+// companion-keys.txt): a newer companion could never be verified.
+#[cfg(feature = "release")]
+const _: () = assert!(
+    companion_update::key_pinned(),
+    "no companion release key in security/companion-keys.txt: pin the companion release key's public half before a release"
 );
 pub mod ui;
 

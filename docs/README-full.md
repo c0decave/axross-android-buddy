@@ -1011,6 +1011,21 @@ you want under *Computer control* - *Share the screen with the computer*,
 in Settings → Accessibility; the app has a button for it) - and click
 **Connect again** on the card.
 
+**Companion updates** come from this computer - the companion has no
+internet permission. **Companion tab → Companion updates → Check now** asks
+the companion's GitHub releases; a newer release shows "Update available:
+X → Y" with **Update**. It is installed only when its `SHA256SUMS` is
+signed with the companion release key pinned in the program, its version
+line names the release, the APK's SHA-256 is the signed one and its
+signing certificate the companion's, over a companion signed with that
+certificate and never as a downgrade (a companion signed otherwise must be
+uninstalled on the phone first: the section says so). With **Update the
+companion automatically when a phone connects** (off unless you turn it
+on) a verified release kept on this computer goes on without a click -
+never while the live view or Messages runs: it waits until they stop. The
+automatic check runs at most once a day, and only after your yes to update
+checks ([SECURITY: companion updates](../SECURITY.md#companion-updates)).
+
 When a tap, a swipe, a key, typing, a paste, the clipboard, a share, the
 notification mirror or the screen itself is refused because its switch is
 off, the Screen tab shows one card - "Remote control is off on the phone"

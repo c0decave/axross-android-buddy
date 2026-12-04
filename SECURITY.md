@@ -413,6 +413,36 @@ failure leaves the old program as it was. Packaged programs
 (`/etc/axross-android-buddy/no-update-check`, or a build without the
 feature `updater`) never update themselves.
 
+### Companion updates
+
+The companion app has no internet permission and never updates itself:
+this program delivers its updates (src/companion_update.rs). **Check now**
+(the Companion tab, "Companion updates") asks
+`api.github.com/repos/c0decave/axross-android-companion/releases`, and so
+does an automatic check at most once a day - only once you said yes to
+update checks. The same hosts, https, redirect, size, time-out and proxy
+rules as above; nothing is sent but the requests.
+
+Besides the companion APKs whose SHA-256 is pinned in the program
+(`crates/buddy-companion/src/setup.rs`, still trusted as they are), a newer
+companion release is installed only when all of these hold: its
+`SHA256SUMS` is signed (Ed25519, `SHA256SUMS.sig`) with the companion
+release key pinned in the program (`security/companion-keys.txt`, compiled
+in; a release build does not compile without it); the version line of
+`SHA256SUMS` (`# axross-android-companion X.Y.Z`) names that release; the
+APK's SHA-256 is the signed one; the APK's v2/v3 signing certificate is
+the pinned one (`setup::CERT_SHA256`, its signature and content digests
+checked); it is newer than the companion on the phone (never a downgrade:
+`pm install -r`, no `-d`); and the companion on the phone is signed with
+the pinned certificate too - otherwise the window says it must be
+uninstalled on the phone first, and nothing is done. A verified release is
+kept in the cache folder (0700, files 0600) and its signature and files
+are checked again before every use. The helpers' jars listed in the
+signed `SHA256SUMS` of the companion release on a phone are trusted for
+that phone. The automatic update is off until it is turned on; it takes a
+kept, verified release only, and never while the live view or Messages
+uses the companion (it waits until they stop).
+
 ### A proxy
 
 The download uses a proxy set in the environment, as many corporate

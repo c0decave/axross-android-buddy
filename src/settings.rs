@@ -69,6 +69,13 @@ pub struct Settings {
     pub update_checked: Option<u64>,
     /// A version the user skipped: not offered by the automatic check.
     pub update_skip: Option<String>,
+    /// Companion updates from this computer (src/companion_update.rs): a
+    /// verified newer companion is put on a phone when it connects, without
+    /// a click (never during a live session). Off unless the user turns it
+    /// on.
+    pub companion_auto_update: bool,
+    /// When the last automatic check for a newer companion began.
+    pub companion_checked: Option<u64>,
     /// Files: hidden files (a dot first) shown.
     pub show_hidden: bool,
     /// Files: a ".." row at the top of each pane's list (on by default; a
@@ -154,6 +161,8 @@ impl Default for Settings {
             update_check: None,
             update_checked: None,
             update_skip: None,
+            companion_auto_update: false,
+            companion_checked: None,
             show_hidden: false,
             show_up_row: true,
             apk_pc_folder: None,

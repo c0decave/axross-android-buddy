@@ -74,6 +74,7 @@ requirement here (section 12).
 | `buddy-media` (P1) | Stream decode: H.264 (openh264, bundled source), JPEG (zune-jpeg through image), YUV→RGBA, MP4 writer for recordings. | openh264, image |
 | `buddy-fastboot` (P3) | Fastboot through the platform `fastboot` binary (argv only, process group, journal). | std |
 | `buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. | buddy-adb, buddy-companion, ring, serde_json |
+| `buddy-modem` | The modem (4.7): AT links (the phone's `/dev/umts_router` through a shell relay as root, serial ports by termios/Win32), framing, the embedded research catalog and the risk gate, masking, parsers, telephony facts without root, SMS PDUs, USSD, a read-only devinfo report. | buddy-adb, buddy-device, miniz_oxide, serde_json, libc, windows-sys |
 | `buddy-cert` | A minimal DER/X.509 reader for display, PEM, Android's CA file names, the phone's CA stores. | buddy-adb, buddy-device, ring |
 | `buddy-rt` | The job runtime on std threads: hierarchical cancel and scopes (from buddy-adb), deadlines, the scheduler (classes, per-phone limits, an Interactive reserve, idempotency keys) and its worker pool. | buddy-adb, crossbeam-channel |
 | `axross-android-buddy` | The program: egui shell, Hub, DeviceWorkers, job runtime, settings, all panes. | everything above, eframe |

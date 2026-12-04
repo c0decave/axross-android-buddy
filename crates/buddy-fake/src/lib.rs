@@ -15,11 +15,13 @@
 
 pub mod chaos;
 pub mod companion;
+pub mod modem;
 mod phone;
 mod shell;
 mod sync;
 
 pub use companion::{Consent, FakeCompanion, FakeField};
+pub use modem::{FakeModem, Reply};
 pub use phone::{FakeLog, FakePackage, Node, Phone};
 
 /// The 1x1 PNG the fake's screencap gives.
@@ -482,6 +484,9 @@ fn device_service(mut peer: Peer, slot: &Slot, service: &[u8]) -> io::Result<()>
     }
     if let Some(cmd) = strip(service, b"exec:") {
         peer.okay()?;
+        if modem::is_relay(cmd) {
+            return modem::serve(&mut peer, slot, cmd);
+        }
         return shell::run_raw(&mut peer, slot, cmd, false);
     }
     if service == b"sync:" {

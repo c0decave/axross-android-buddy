@@ -126,6 +126,10 @@ pub struct Phone {
     /// lanes really ran side by side: a count, never a stopwatch).
     pub sync_open: usize,
     pub sync_peak: usize,
+    /// The modem behind `/dev/umts_router` (crate::modem), when it has one.
+    pub modem: Option<crate::FakeModem>,
+    /// The devinfo partition's 8192 bytes, read by `su` (crate::modem).
+    pub devinfo: Option<Vec<u8>>,
 }
 
 impl Default for Phone {
@@ -264,10 +268,19 @@ impl Phone {
             hard_restricted: Vec::new(),
             sync_open: 0,
             sync_peak: 0,
+            modem: None,
+            devinfo: None,
         }
     }
 
     /// The companion installed (its APK, its package), not running yet.
+    /// A Pixel with a modem behind `/dev/umts_router` and root.
+    pub fn with_modem(mut self, m: crate::FakeModem) -> Phone {
+        self.modem = Some(m);
+        self.su = true;
+        self
+    }
+
     pub fn with_companion(mut self, c: crate::FakeCompanion) -> Phone {
         self.files.insert(
             crate::companion::APK_PATH.to_vec(),

@@ -430,6 +430,7 @@ dependencies = [
  "axross-buddy-fastboot",
  "axross-buddy-media",
  "axross-buddy-messages",
+ "axross-buddy-modem",
  "axross-buddy-rt",
  "buddy-fake",
  "crossbeam-channel",
@@ -518,6 +519,19 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "axross-buddy-modem"
+version = "0.1.2"
+dependencies = [
+ "axross-buddy-adb",
+ "axross-buddy-device",
+ "buddy-fake",
+ "libc",
+ "miniz_oxide 0.8.9",
+ "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

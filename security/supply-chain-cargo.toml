@@ -16,6 +16,7 @@ own = [
     "axross-buddy-fastboot",
     "axross-buddy-media",
     "axross-buddy-messages",
+    "axross-buddy-modem",
     "axross-buddy-rt",
     "buddy-fake",
 ]

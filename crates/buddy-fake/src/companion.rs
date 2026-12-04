@@ -151,6 +151,11 @@ pub struct FakeCompanion {
     /// After input.enter the focus moves here (the app took Enter as
     /// "done" or "next").
     pub focus_after_enter: Option<Option<FakeField>>,
+    // --- revision 5 ---
+    /// `telephony.info`'s answer: Some advertises the capability
+    /// `telephony.info` (and revision 5) and answers with it; None (the
+    /// default) is a companion before revision 5.
+    pub telephony: Option<Value>,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -300,6 +305,7 @@ impl FakeCompanion {
             can_show_optin: true,
             enter_sent: None,
             focus_after_enter: None,
+            telephony: None,
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -583,6 +589,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             caps.push("optins.show");
                         }
                     }
+                    if c.telephony.is_some() {
+                        // (revision 5: the radio's state)
+                        caps.push("telephony.info");
+                    }
                     let name = {
                         let mut p = slot.phone.lock().unwrap();
                         let cc = p.companion.as_mut().unwrap();
@@ -595,7 +605,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     ok(
                         &id,
                         json!({
-                        "protocol": 2, "revision": c.revision, "app": "axross-android-companion",
+                        "protocol": 2, "revision": if c.telephony.is_some() { c.revision.max(5) } else { c.revision }, "app": "axross-android-companion",
                         "app_version": "0.2.0", "app_version_code": 200, "package": PACKAGE,
                         "android": {"sdk_int": 35, "release": "15"},
                         "capabilities": caps,
@@ -1123,6 +1133,11 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     cc.inputs.push((m.to_owned(), params.clone()));
                     ok(&id, json!({}))
                 }
+                // --- revision 5 ---
+                "telephony.info" => match &c.telephony {
+                    Some(t) => ok(&id, t.clone()),
+                    None => err(&id, "unknown_method", Value::Null),
+                },
                 _ => err(&id, "unknown_method", Value::Null),
             };
             if ctrl_tx.send(reply).is_err() {

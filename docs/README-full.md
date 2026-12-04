@@ -288,6 +288,43 @@ written fresh, and goes further.
     waiting" being the default; a flash left running keeps its journal.
 - **Shell.** Commands with stdout and stderr apart, the exit status, cancel
   and history.
+- **Health** (0.2.0), read through ADB as the shell user, no root, and
+  only while the tab shows (one shell command per tick, every 2-5 s):
+  - **Battery:** level, charger and charging state, temperature, voltage,
+    current now and average, charge counter; the battery's health
+    (full-charge against design capacity) and its cycle count where the
+    phone lets them be read. What a phone keeps to root is said as not
+    readable, never guessed. Where each value comes from shows on
+    hover.
+  - **Battery history** while connected: a sample every 10 s to 5 min,
+    kept in memory (three days at most) and charted; saved per phone on
+    this PC only when "Save on this PC" is ticked (a 0600 file named by a
+    hash, deleted when unticked).
+  - **Storage:** the volumes, Android's own breakdown and per-app sizes
+    (`dumpsys diskstats`, Android 8+), the largest folders and files of a
+    folder (a cancellable `du`/`find` scan), "Open in Files". Freeing
+    caches is asked first: every app's (`pm trim-caches`) or, on Android
+    14+, one app's (`pm clear --cache-only` - only where the phone's `pm
+    help` has that option, since an older `pm clear` would clear all of
+    the app's data).
+  - **CPU, memory, processes:** load per core, frequencies,
+    temperatures, memory, the processes by CPU or memory, with Force stop
+    (asked) and Kill background processes.
+  - **Signal:** each SIM's technology, dBm and bars with a history; the
+    Modem tab goes further.
+
+  What each Android version gives:
+
+  | | Android 5-7 | Android 8-9 | Android 10-13 | Android 14+ |
+  |---|---|---|---|---|
+  | Battery basics (`dumpsys battery`) | yes | yes | yes | yes, plus charging state/policy |
+  | Cycle count, capacities | sysfs if readable (rarely) | same | same; health HAL dump on 13+ | same, plus the battery broadcast's cycle count |
+  | Learned capacity, level history | batterystats ("Read more") | same | same | same |
+  | Temperatures | thermal zones if readable | same | thermal service | thermal service |
+  | Processes | toolbox `top` | toybox `ps` | toybox `ps` | toybox `ps` |
+  | Storage breakdown, per-app sizes | no | `dumpsys diskstats` | same | same |
+  | One app's cache cleared | no | no | no | `pm clear --cache-only` |
+  | Signal | old positional format | same | per technology | same |
 - **Device info** (and **Root?**: whether `su` gives root).
   - Model, Android version, patch level, fingerprint, boot state, battery,
     storage, memory, display and uptime.

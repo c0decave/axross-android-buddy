@@ -5,6 +5,50 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased (0.2.0)
+
+### Device health (a new Health tab)
+
+- **Battery:** level, status and charger (AC/USB/wireless/dock, the
+  charger's limit in W, Android 14's charging state such as "long life"),
+  temperature, voltage, current now and average, the charge counter. The
+  battery's **health** - full-charge against design capacity - and the
+  **cycle count** where the phone lets the shell read them: `dumpsys
+  battery`, the power supply's sysfs files (the standard's, Qualcomm's
+  `bms`, Samsung's `battery_cycle`), and on request ("Read more") the
+  health HAL's dump, batterystats' learned capacity and its level history,
+  and Android 14's battery broadcast. Every value says where it came from;
+  what no source gave is listed as not readable without root on this
+  phone - nothing is guessed.
+- **A battery history** while the phone is connected: a sample every 10 s
+  to 5 min (1 min by default), kept in memory (at most three days of
+  samples), charted (level, temperature, current, voltage). Optionally
+  saved per phone on this PC ("Save on this PC": a file named by a hash
+  of the phone's serial and android_id, 0600 in a 0700 folder, bounded;
+  unticking deletes it). Once the tab was opened, recording goes on while
+  other tabs show ("Keep recording while connected").
+- **Storage:** every volume's totals (`df`, Android 5's toolbox format
+  too); Android's own breakdown (media, apps, system, other, free) and
+  per-app sizes and caches (`dumpsys diskstats`, Android 8+); the largest
+  folders and files of any folder (`du` and `find` on a worker,
+  streamed, cancellable, bounded, depth 1-4) with "Open in Files" and
+  "Scan here". **Free all caches** (`pm trim-caches`) and, on Android 14+,
+  **Clear cache** of one app (`pm clear --cache-only`), both asked first
+  with the phone's identity checked; the per-app clear is only sent where
+  the phone's `pm help` names `--cache-only` (an older `pm clear` would
+  ignore the option and clear all of the app's data).
+- **CPU, memory, processes**, read every 2-5 s only while that view shows,
+  one shell command per tick: the load per core (`/proc/stat` between two
+  reads), current and highest frequencies, the temperatures (`dumpsys
+  thermalservice`, or the thermal zones on Android 9 and older), memory
+  (`/proc/meminfo`, and `dumpsys meminfo`'s summary on request), the
+  processes by CPU or memory (toybox `ps` on Android 8+, toolbox `top`
+  before) with **Force stop** (asked) and **Kill background processes**
+  (`am kill`) for apps.
+- **Signal:** each SIM slot's technology, dBm and bars with a history
+  (`dumpsys telephony.registry`; only the signal is taken from it - the
+  last caller's number and the cell identity it also holds are not).
+
 ## 0.1.2 - 2026-12-04
 
 The file manager reworked: copy and move every way, drag and drop, a

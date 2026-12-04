@@ -19,7 +19,9 @@ pub mod fastmode;
 pub mod fb;
 pub mod fileops;
 pub mod fonts;
+pub mod gamepad;
 pub mod health;
+pub mod hid;
 pub mod hub;
 pub mod jobs;
 pub mod link;
@@ -40,6 +42,7 @@ pub mod texture;
 pub mod theme;
 pub mod unlock;
 pub mod update;
+pub mod views;
 pub mod wifi;
 
 // The release gate (review 2, N-M4): a release build (`--features release`)

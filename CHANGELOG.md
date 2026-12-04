@@ -8,11 +8,12 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 ## 0.2.0-preview.1 - unreleased
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast
-mode), the phone's screen dark while mirrored, quick switches and a
-one-click bug report (a Tools tab), a Backup tab (media, messages,
-contacts, the call log), a Boot and root tab (unlock, Magisk, TWRP,
-sideload, factory images, GSI), Wireless ADB, a tab of its own for the
-companion, wake and unlock from the computer, the Modem tab, why
+mode), the phone's camera and apps in windows of their own, keyboard and
+gamepad as HID devices, the phone's screen dark while mirrored, quick
+switches and a one-click bug report (a Tools tab), a Backup tab (media,
+messages, contacts, the call log), a Boot and root tab (unlock, Magisk,
+TWRP, sideload, factory images, GSI), Wireless ADB, a tab of its own for
+the companion, wake and unlock from the computer, the Modem tab, why
 messages are missing and RCS chats, the phone's sound on the computer,
 files from phone to phone and actions on several phones at once. It
 needs the companion 0.3.0 (protocol 2, revision 5, and its ADB helpers'
@@ -280,6 +281,46 @@ includes them.
   protected screen stays black and is said, as with the companion. The
   helper comes with companion 0.3.0: until its SHA-256 is pinned here the
   fast mode is unavailable, and a release build is refused.
+- **Views of their own (scrcpy-style, roadmap 13)** - each from its own
+  notice in the Screen tab ("Views of their own: 📷 Camera… / 🗗 App in
+  its own window…"), each a session of the fast mode's helper with shell
+  rights (the companion's switches do not apply - said before it starts
+  and in its window), each in a window of its own (a native window where
+  the platform has them):
+  - **Camera** (Android 12+, as scrcpy's `--video-source=camera`): the
+    back, front or an external camera, its size automatic or chosen,
+    encoded as H.264 on the phone; another camera or size from the
+    window; a quarter turn for the sensor's orientation. The camera is
+    said to be on in its window ("● The phone's camera is on") and in the
+    Screen tab ("● camera on"); Android shows its own camera indicator
+    on the phone, and its camera access switch still applies. It goes off
+    when the window closes.
+  - **App in its own window** (Android 10+, as scrcpy's `--new-display`
+    with `--start-app`): the helper makes a display of its own on the
+    phone (its flags per Android version: 10, 13 and 14 differ), starts
+    the app there with `am start --display`, and input goes to that
+    display (`InputEvent.setDisplayId`). Several windows, each its own
+    display; closing one removes its display and the app's task on it.
+    The app is picked from the Apps tab's list or typed (a package name is
+    checked before it goes anywhere).
+  - **Keyboard and gamepad as real HID devices** (as scrcpy's
+    `--keyboard=uhid` / `--gamepad=uhid`), in an app window and in the
+    fast mode's live view: the helper makes them through the phone's
+    `/dev/uhid` (no USB access, works over Wi-Fi). The keyboard sends key
+    positions with their modifiers - the phone types with its own layout
+    setting for "axross keyboard" (a button opens that setting) and
+    repeats a held key itself; a key held when the focus goes, or when it
+    is turned off, is let go. The gamepad is this computer's first one,
+    read without a new crate: evdev on Linux, XInput on Windows (macOS:
+    not yet). AOA2 over USB was not chosen: it needs a USB crate and, on
+    Windows, a WinUSB driver, and does not work over Wi-Fi.
+  - Each view ends with its window, with the phone (unplugged, reopened:
+    the windows close and say why) and with the program; at most four per
+    phone, one camera at a time.
+  - The helper's protocol grew by CAMERAS, SOURCE and HID packets and the
+    CAMERA, HID_OPEN, HID_INPUT and HID_CLOSE messages (companion
+    `docs/ADB-MIRROR.md`; the byte vectors are tested on both sides); it
+    still needs companion 0.3.0's helper pinned before a release.
 - **The pipeline** (design 9.2): a queue of four that never waits (JPEG
   drops the oldest; H.264 drops to the next key frame and asks for one),
   one decoder thread that makes a picture of the newest frame only,

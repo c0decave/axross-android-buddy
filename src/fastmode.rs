@@ -217,6 +217,9 @@ pub mod wire {
     pub const STATS: u8 = 6;
     pub const BYE: u8 = 7;
     pub const ERROR: u8 = 8;
+    pub const CAMERAS: u8 = 9;
+    pub const SOURCE: u8 = 10;
+    pub const HID: u8 = 11;
 
     pub const CAP_VIDEO: u16 = 1;
     pub const CAP_TOUCH: u16 = 2;
@@ -225,6 +228,21 @@ pub mod wire {
     pub const CAP_SCROLL: u16 = 16;
     pub const CAP_ADAPT: u16 = 32;
     pub const CAP_CLOCK: u16 = 64;
+    /// The source is a camera (CAMERAS, CAMERA).
+    pub const CAP_CAMERA: u16 = 0x80;
+    /// The source is a display of the session's own (an app on it).
+    pub const CAP_DISPLAY: u16 = 0x100;
+    /// /dev/uhid could be opened: HID devices work.
+    pub const CAP_UHID: u16 = 0x200;
+
+    /// SOURCE's kinds.
+    pub const SOURCE_DISPLAY: u8 = 0;
+    pub const SOURCE_CAMERA: u8 = 1;
+    pub const SOURCE_APP: u8 = 2;
+
+    /// HID's events.
+    pub const HID_CLOSED: u8 = 0;
+    pub const HID_OPENED: u8 = 1;
 
     /// A packet's header: (type, flags, length, pts_us).
     pub fn header(h: &[u8; HEADER]) -> Result<(u8, u8, usize, u64), String> {
@@ -285,6 +303,128 @@ pub mod wire {
         })
     }
 
+    /// A camera's facing (CAMERAS, and the `camera_facing` argument).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum Facing {
+        Front = 0,
+        Back = 1,
+        External = 2,
+    }
+
+    impl Facing {
+        pub fn arg(self) -> &'static str {
+            match self {
+                Facing::Front => "front",
+                Facing::Back => "back",
+                Facing::External => "external",
+            }
+        }
+    }
+
+    /// One camera as CAMERAS lists it.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Camera {
+        pub id: String,
+        pub facing: Facing,
+        /// The sensor's orientation in degrees (the picture is unturned).
+        pub orientation: u16,
+        pub max_fps: u16,
+        /// (width, height), largest first.
+        pub sizes: Vec<(u16, u16)>,
+    }
+
+    /// A camera id as the helper takes it (no shell meaning, ever).
+    pub fn camera_id_ok(id: &str) -> bool {
+        (1..=32).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    }
+
+    /// CAMERAS (at most 16 cameras of at most 32 sizes: more is refused).
+    pub fn cameras(p: &[u8]) -> Result<Vec<Camera>, String> {
+        fn take<'a>(p: &'a [u8], i: &mut usize, n: usize) -> Result<&'a [u8], String> {
+            let s = p
+                .get(*i..*i + n)
+                .ok_or_else(|| "fast mode: a bad CAMERAS".to_owned())?;
+            *i += n;
+            Ok(s)
+        }
+        let bad = || "fast mode: a bad CAMERAS".to_owned();
+        let u16_at = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
+        let mut i = 0usize;
+        let count = take(p, &mut i, 1)?[0] as usize;
+        if count > 16 {
+            return Err(bad());
+        }
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let n = take(p, &mut i, 1)?[0] as usize;
+            let id = String::from_utf8(take(p, &mut i, n)?.to_vec()).map_err(|_| bad())?;
+            if !camera_id_ok(&id) {
+                return Err(bad());
+            }
+            let facing = match take(p, &mut i, 1)?[0] {
+                0 => Facing::Front,
+                1 => Facing::Back,
+                _ => Facing::External,
+            };
+            let orientation = u16_at(take(p, &mut i, 2)?);
+            let max_fps = u16_at(take(p, &mut i, 2)?);
+            let sizes_n = take(p, &mut i, 1)?[0] as usize;
+            if sizes_n > 32 {
+                return Err(bad());
+            }
+            let mut sizes = Vec::with_capacity(sizes_n);
+            for _ in 0..sizes_n {
+                let w = u16_at(take(p, &mut i, 2)?);
+                let h = u16_at(take(p, &mut i, 2)?);
+                sizes.push((w, h));
+            }
+            out.push(Camera {
+                id,
+                facing,
+                orientation,
+                max_fps,
+                sizes,
+            });
+        }
+        if i != p.len() {
+            return Err(bad());
+        }
+        Ok(out)
+    }
+
+    /// What is captured (SOURCE).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Source {
+        pub kind: u8,
+        /// The display shown (0: the main one; an app's display's id).
+        pub display: u32,
+        /// The camera's id, the app's package (empty for the main display).
+        pub name: String,
+    }
+
+    pub fn source(p: &[u8]) -> Result<Source, String> {
+        if p.len() < 5 || p.len() > 5 + 256 {
+            return Err("fast mode: a bad SOURCE".into());
+        }
+        Ok(Source {
+            kind: p[0],
+            display: u32::from_be_bytes([p[1], p[2], p[3], p[4]]),
+            name: String::from_utf8_lossy(&p[5..])
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect(),
+        })
+    }
+
+    /// HID: (the device's id, opened).
+    pub fn hid(p: &[u8]) -> Result<(u16, bool), String> {
+        if p.len() != 3 {
+            return Err("fast mode: a bad HID".into());
+        }
+        Ok((u16::from_be_bytes([p[0], p[1]]), p[2] == HID_OPENED))
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Touch {
         Down = 0,
@@ -322,6 +462,23 @@ pub mod wire {
         MaxSize(u16),
         Ping(u64),
         Bye,
+        /// Another camera (its id as CAMERAS names it), another size (0 x 0:
+        /// the helper picks one by max_size).
+        Camera {
+            id: String,
+            width: u16,
+            height: u16,
+        },
+        /// A HID device made (kind: crate::hid::KEYBOARD, GAMEPAD).
+        HidOpen {
+            id: u16,
+            kind: u8,
+        },
+        HidInput {
+            id: u16,
+            report: Vec<u8>,
+        },
+        HidClose(u16),
     }
 
     /// A fraction 0..1 as the wire's u16.
@@ -378,6 +535,24 @@ pub mod wire {
                 Control::MaxSize(s) => (7, s.to_be_bytes().to_vec()),
                 Control::Ping(v) => (8, v.to_be_bytes().to_vec()),
                 Control::Bye => (9, Vec::new()),
+                Control::Camera { id, width, height } => {
+                    let mut p = vec![id.len().min(32) as u8];
+                    p.extend_from_slice(&id.as_bytes()[..id.len().min(32)]);
+                    p.extend_from_slice(&width.to_be_bytes());
+                    p.extend_from_slice(&height.to_be_bytes());
+                    (10, p)
+                }
+                Control::HidOpen { id, kind } => {
+                    let mut p = id.to_be_bytes().to_vec();
+                    p.push(*kind);
+                    (11, p)
+                }
+                Control::HidInput { id, report } => {
+                    let mut p = id.to_be_bytes().to_vec();
+                    p.extend_from_slice(&report[..report.len().min(64)]);
+                    (12, p)
+                }
+                Control::HidClose(id) => (13, id.to_be_bytes().to_vec()),
             };
             let mut out = vec![t];
             out.extend_from_slice(&(p.len() as u16).to_be_bytes());
@@ -387,12 +562,53 @@ pub mod wire {
     }
 }
 
+/// What the helper shows: the main display, a camera (Android 12+) or a
+/// display of its own with one app on it (Android 10+).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Source {
+    #[default]
+    Display,
+    Camera {
+        /// A camera by its id (else by `facing`, else the first).
+        id: Option<String>,
+        facing: Option<wire::Facing>,
+        /// Its capture size (else the largest within max_size).
+        size: Option<(u32, u32)>,
+    },
+    App {
+        package: String,
+        /// The display's size (else the main display's) and density.
+        size: Option<(u32, u32)>,
+        dpi: Option<u32>,
+    },
+}
+
+/// The oldest Android (API level) for a camera and an app's display.
+pub const CAMERA_SDK: u32 = 31;
+pub const APP_SDK: u32 = 29;
+
+/// An Android package name as the helper takes it: at least two
+/// dot-separated parts of `[A-Za-z][A-Za-z0-9_]*`, at most 200 characters
+/// (it goes into the helper's command line: nothing else is let through).
+pub fn package_ok(p: &str) -> bool {
+    p.len() <= 200
+        && p.split('.').count() >= 2
+        && p.split('.').all(|part| {
+            let mut b = part.bytes();
+            b.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        })
+}
+
 /// What the helper is started with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FastParams {
     pub max_size: u32,
     pub bit_rate: u32,
     pub max_fps: u32,
+    pub source: Source,
+    /// Input (touch, keys, text, HID); off for a camera.
+    pub control: bool,
 }
 
 impl Default for FastParams {
@@ -401,8 +617,75 @@ impl Default for FastParams {
             max_size: 1280,
             bit_rate: 8_000_000,
             max_fps: 60,
+            source: Source::Display,
+            control: true,
         }
     }
+}
+
+/// The helper's arguments after `version=` and `socket=` (docs/ADB-MIRROR.md
+/// in the companion, "Start"): every value a number or checked here, so
+/// nothing in it means anything to adbd's shell. Err: a value that is not
+/// taken (a package or camera id that is not one).
+pub fn source_args(params: &FastParams) -> Result<String, String> {
+    let mut a = format!(
+        "max_size={} bit_rate={} max_fps={} video=1 control={}",
+        params.max_size,
+        params.bit_rate.clamp(250_000, 32_000_000),
+        params.max_fps.clamp(1, 60),
+        u8::from(params.control)
+    );
+    let size = |(w, h): (u32, u32)| format!("{w}x{h}");
+    match &params.source {
+        Source::Display => {}
+        Source::Camera {
+            id,
+            facing,
+            size: s,
+        } => {
+            a.push_str(" source=camera");
+            match (id, facing) {
+                (Some(id), _) => {
+                    if !wire::camera_id_ok(id) {
+                        return Err("not a camera id".into());
+                    }
+                    a.push_str(&format!(" camera_id={id}"));
+                }
+                (None, Some(f)) => a.push_str(&format!(" camera_facing={}", f.arg())),
+                (None, None) => {}
+            }
+            if let Some((w, h)) = *s {
+                if !(16..=8192).contains(&w)
+                    || !(16..=8192).contains(&h)
+                    || w % 8 != 0
+                    || h % 8 != 0
+                {
+                    return Err("not a camera size".into());
+                }
+                a.push_str(&format!(" camera_size={}", size((w, h))));
+            }
+        }
+        Source::App {
+            package,
+            size: s,
+            dpi,
+        } => {
+            if !package_ok(package) {
+                return Err("not an app's package name".into());
+            }
+            a.push_str(&format!(" source=app start_app={package}"));
+            if let Some((w, h)) = *s {
+                if !(200..=4096).contains(&w) || !(200..=4096).contains(&h) {
+                    return Err("not a display size".into());
+                }
+                a.push_str(&format!(" display_size={}", size((w, h))));
+            }
+            if let Some(d) = *dpi {
+                a.push_str(&format!(" display_dpi={}", d.clamp(72, 1000)));
+            }
+        }
+    }
+    Ok(a)
 }
 
 /// A running helper and its connection.
@@ -415,6 +698,11 @@ pub struct FastSession {
     pub pongs: Receiver<(u64, u64, Instant)>,
     /// The helper's ERROR packets (a control message it could not do).
     pub errors: Receiver<String>,
+    /// CAMERAS (a camera's session), SOURCE (what is shown), HID (a
+    /// device opened or closed: id, opened).
+    pub cameras: Arc<Mutex<Option<Vec<wire::Camera>>>>,
+    pub source: Arc<Mutex<Option<wire::Source>>>,
+    pub hid: Receiver<(u16, bool)>,
     ctl: Sender<Vec<u8>>,
     closed: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
@@ -445,6 +733,23 @@ impl FastSession {
 
     pub fn has(&self, cap: u16) -> bool {
         self.hello.caps & cap != 0
+    }
+
+    /// A sender of control messages for another thread (a gamepad's
+    /// reader): never waits either.
+    pub fn sender(&self) -> ControlSender {
+        ControlSender(self.ctl.clone())
+    }
+}
+
+/// Control messages from another thread than the session's owner.
+#[derive(Clone)]
+pub struct ControlSender(Sender<Vec<u8>>);
+
+impl ControlSender {
+    /// Never waits: a full queue drops it, said false.
+    pub fn send(&self, c: &wire::Control) -> bool {
+        self.0.try_send(c.bytes()).is_ok()
     }
 }
 
@@ -509,8 +814,10 @@ pub fn start(
     params: FastParams,
     cancel: &Cancel,
 ) -> Result<FastSession, StartError> {
-    // the pin, before anything touches the phone
+    // the pin, before anything touches the phone; and what it is asked to
+    // show, checked
     verify(jar).map_err(StartError::fatal)?;
+    let extra = source_args(&params).map_err(|e| StartError::fatal(format!("fast mode: {e}")))?;
     let id = random_hex16();
     let path = format!("/data/local/tmp/axross-adb-mirror-{id}.jar");
     let socket = format!("axross-mirror-{}", random_hex16());
@@ -555,10 +862,7 @@ pub fn start(
         ));
     }
     let cmd = format!(
-        "exec:CLASSPATH={path} app_process / {MAIN_CLASS} version={MIRROR_RELEASE} socket={socket} max_size={} bit_rate={} max_fps={} video=1 control=1 cleanup={path}",
-        params.max_size,
-        params.bit_rate.clamp(250_000, 32_000_000),
-        params.max_fps.clamp(1, 60)
+        "exec:CLASSPATH={path} app_process / {MAIN_CLASS} version={MIRROR_RELEASE} socket={socket} {extra} cleanup={path}"
     );
     let mut process = dev
         .adb
@@ -592,6 +896,15 @@ pub fn start(
         } else if let Some(v) = shown.strip_prefix("ERROR version ") {
             StartError::fatal(format!(
                 "fast mode: the helper on the phone is version {v}, this program needs {MIRROR_RELEASE}"
+            ))
+        } else if let Some(level) = shown.strip_prefix("ERROR android ") {
+            StartError::fatal(format!(
+                "this needs a newer Android on the phone (API level {level}: {})",
+                match level {
+                    "31" => "Android 12",
+                    "29" => "Android 10",
+                    _ => "newer",
+                }
             ))
         } else {
             StartError::fatal(format!("fast mode: the helper said: {shown}"))
@@ -642,23 +955,33 @@ pub fn start(
     let gate = Arc::new(MediaGate::default());
     let (pong_tx, pong_rx) = bounded(8);
     let (err_tx, err_rx) = bounded(16);
+    let (hid_tx, hid_rx) = bounded(16);
     let format = Arc::new(Mutex::new(None));
+    let cameras = Arc::new(Mutex::new(None));
+    let source = Arc::new(Mutex::new(None));
     // the reader
     {
         let mut rd = sock
             .try_clone(Ctl::until_cancelled().with_cancel(cancel))
             .map_err(|e| format!("fast mode: {e}"))?;
-        let (closed, reason, gate, format, mrx) = (
+        let (closed, reason, gate, mrx) = (
             closed.clone(),
             reason.clone(),
             gate.clone(),
-            format.clone(),
             media_rx.clone(),
         );
+        let to = Shared {
+            format: format.clone(),
+            cameras: cameras.clone(),
+            source: source.clone(),
+            pongs: pong_tx,
+            errors: err_tx,
+            hid: hid_tx,
+        };
         std::thread::Builder::new()
             .name("buddy-fast-reader".into())
             .spawn(move || {
-                let why = read_loop(&mut rd, &media_tx, &mrx, &gate, &format, &pong_tx, &err_tx);
+                let why = read_loop(&mut rd, &media_tx, &mrx, &gate, &to);
                 *reason.lock().unwrap() = Some(why);
                 closed.store(true, Ordering::Release);
             })
@@ -711,6 +1034,9 @@ pub fn start(
         gate,
         pongs: pong_rx,
         errors: err_rx,
+        cameras,
+        source,
+        hid: hid_rx,
         ctl: ctl_tx,
         closed,
         reason,
@@ -783,15 +1109,23 @@ impl ReadSome for &[u8] {
     }
 }
 
+/// Where the reader puts what is not a picture.
+struct Shared {
+    format: Arc<Mutex<Option<wire::Format>>>,
+    cameras: Arc<Mutex<Option<Vec<wire::Camera>>>>,
+    source: Arc<Mutex<Option<wire::Source>>>,
+    pongs: Sender<(u64, u64, Instant)>,
+    errors: Sender<String>,
+    hid: Sender<(u16, bool)>,
+}
+
 // gui-worker: the helper's reader thread
 fn read_loop(
     rd: &mut Conn,
     media: &Sender<MediaFrame>,
     media_rx: &Receiver<MediaFrame>,
     gate: &MediaGate,
-    format: &Mutex<Option<wire::Format>>,
-    pongs: &Sender<(u64, u64, Instant)>,
-    errors: &Sender<String>,
+    to: &Shared,
 ) -> String {
     let mut head = [0u8; wire::HEADER];
     loop {
@@ -824,13 +1158,27 @@ fn read_loop(
                 },
             ),
             wire::FORMAT => match wire::format(&p) {
-                Ok(f) => *format.lock().unwrap() = Some(f),
+                Ok(f) => *to.format.lock().unwrap() = Some(f),
+                Err(e) => return e,
+            },
+            wire::CAMERAS => match wire::cameras(&p) {
+                Ok(c) => *to.cameras.lock().unwrap() = Some(c),
+                Err(e) => return e,
+            },
+            wire::SOURCE => match wire::source(&p) {
+                Ok(s) => *to.source.lock().unwrap() = Some(s),
+                Err(e) => return e,
+            },
+            wire::HID => match wire::hid(&p) {
+                Ok(h) => {
+                    let _ = to.hid.try_send(h);
+                }
                 Err(e) => return e,
             },
             wire::PONG if p.len() >= 16 => {
                 let echo = u64::from_be_bytes(p[..8].try_into().unwrap());
                 let now = u64::from_be_bytes(p[8..16].try_into().unwrap());
-                let _ = pongs.try_send((echo, now, Instant::now()));
+                let _ = to.pongs.try_send((echo, now, Instant::now()));
             }
             wire::BYE => {
                 let why: String = String::from_utf8_lossy(&p).chars().take(80).collect();
@@ -842,7 +1190,7 @@ fn read_loop(
                     .filter(|c| !c.is_control())
                     .take(120)
                     .collect();
-                let _ = errors.try_send(why);
+                let _ = to.errors.try_send(why);
             }
             _ => {}
         }
@@ -960,6 +1308,179 @@ mod tests {
         assert_eq!(c(Control::MaxSize(720)), h("07 0002 02d0"));
         assert_eq!(c(Control::Ping(0x2a)), h("08 0008 000000000000002a"));
         assert_eq!(c(Control::Bye), h("09 0000"));
+    }
+
+    /// The camera, app-display and HID vectors (the companion's WireTest
+    /// has the same bytes).
+    #[test]
+    fn view_byte_vectors() {
+        let hello_bytes = h("01 00 0000000d 0000000000000000 41584d52 0001 02c1 302e332e30");
+        let hl = hello(&hello_bytes[14..]).unwrap();
+        assert_eq!(hl.caps, CAP_VIDEO | CAP_CLOCK | CAP_CAMERA | CAP_UHID);
+        let cams =
+            h("09 00 00000011 0000000000000000 01 01 30 01 005a 001e 02 0780 0438 0280 01e0");
+        let (t, _, len, _) = header(cams[..14].try_into().unwrap()).unwrap();
+        assert_eq!((t, len), (CAMERAS, 17));
+        assert_eq!(
+            cameras(&cams[14..]).unwrap(),
+            vec![Camera {
+                id: "0".into(),
+                facing: Facing::Back,
+                orientation: 90,
+                max_fps: 30,
+                sizes: vec![(1920, 1080), (640, 480)],
+            }]
+        );
+        assert_eq!(cameras(&[0]).unwrap(), vec![]);
+        let src = h("0a 00 00000006 0000000000000000 01 00000000 30");
+        assert_eq!(
+            source(&src[14..]).unwrap(),
+            Source {
+                kind: SOURCE_CAMERA,
+                display: 0,
+                name: "0".into()
+            }
+        );
+        let app = h("0a 00 00000014 0000000000000000 02 00000007 636f6d2e6578616d706c652e617070");
+        assert_eq!(
+            source(&app[14..]).unwrap(),
+            Source {
+                kind: SOURCE_APP,
+                display: 7,
+                name: "com.example.app".into()
+            }
+        );
+        let hp = h("0b 00 00000003 0000000000000000 0001 01");
+        assert_eq!(hid(&hp[14..]).unwrap(), (1, true));
+        assert_eq!(hid(&h("000f 00")).unwrap(), (15, false));
+        let c = |m: Control| m.bytes();
+        assert_eq!(
+            c(Control::Camera {
+                id: "1".into(),
+                width: 1280,
+                height: 720
+            }),
+            h("0a 0006 01 31 0500 02d0")
+        );
+        assert_eq!(
+            c(Control::HidOpen {
+                id: 1,
+                kind: crate::hid::KEYBOARD
+            }),
+            h("0b 0003 0001 01")
+        );
+        assert_eq!(
+            c(Control::HidInput {
+                id: 1,
+                report: h("02 00 04 00 00 00 00 00")
+            }),
+            h("0c 000a 0001 02 00 04 00 00 00 00 00")
+        );
+        assert_eq!(c(Control::HidClose(1)), h("0d 0002 0001"));
+    }
+
+    #[test]
+    fn view_packets_are_checked() {
+        // a count past the end, a size count over 32, trailing bytes, a bad id
+        assert!(cameras(&h("01")).is_err());
+        assert!(cameras(&h("11")).is_err());
+        assert!(cameras(&h("01 01 30 01 005a 001e 21")).is_err());
+        assert!(cameras(&h("00 00")).is_err());
+        assert!(cameras(&h("01 01 2f 01 005a 001e 00")).is_err());
+        assert!(cameras(&h("01 00 01 005a 001e 00")).is_err());
+        assert!(source(&h("01 0000")).is_err());
+        assert!(hid(&h("0001")).is_err());
+        assert!(camera_id_ok("0") && camera_id_ok("front_1") && !camera_id_ok(""));
+        assert!(!camera_id_ok("0;reboot") && !camera_id_ok(&"1".repeat(33)));
+    }
+
+    #[test]
+    fn the_helpers_arguments() {
+        use super::{FastParams, Source, package_ok, source_args};
+        let p = FastParams::default();
+        assert_eq!(
+            source_args(&p).unwrap(),
+            "max_size=1280 bit_rate=8000000 max_fps=60 video=1 control=1"
+        );
+        let cam = FastParams {
+            control: false,
+            max_fps: 30,
+            source: Source::Camera {
+                id: None,
+                facing: Some(Facing::Front),
+                size: Some((1280, 720)),
+            },
+            ..FastParams::default()
+        };
+        assert_eq!(
+            source_args(&cam).unwrap(),
+            "max_size=1280 bit_rate=8000000 max_fps=30 video=1 control=0 source=camera camera_facing=front camera_size=1280x720"
+        );
+        let by_id = FastParams {
+            source: Source::Camera {
+                id: Some("2".into()),
+                facing: Some(Facing::Back),
+                size: None,
+            },
+            ..FastParams::default()
+        };
+        assert!(
+            source_args(&by_id)
+                .unwrap()
+                .ends_with(" source=camera camera_id=2")
+        );
+        let app = FastParams {
+            source: Source::App {
+                package: "org.example.notes".into(),
+                size: Some((1080, 1920)),
+                dpi: Some(5000),
+            },
+            ..FastParams::default()
+        };
+        assert!(source_args(&app).unwrap().ends_with(
+            " source=app start_app=org.example.notes display_size=1080x1920 display_dpi=1000"
+        ));
+        // nothing that is not a package, a camera id or a size gets through
+        for bad in [
+            "notes",
+            "org.example;reboot",
+            "org.example notes",
+            "org..x",
+            "1org.x",
+            "org.x$(id)",
+            "",
+        ] {
+            assert!(!package_ok(bad), "{bad}");
+            let p = FastParams {
+                source: Source::App {
+                    package: bad.into(),
+                    size: None,
+                    dpi: None,
+                },
+                ..FastParams::default()
+            };
+            assert!(source_args(&p).is_err(), "{bad}");
+        }
+        assert!(package_ok("com.Whats_App2.x"));
+        assert!(!package_ok(&format!("a.{}", "b".repeat(200))));
+        let bad_cam = FastParams {
+            source: Source::Camera {
+                id: Some("0 ;rm".into()),
+                facing: None,
+                size: None,
+            },
+            ..FastParams::default()
+        };
+        assert!(source_args(&bad_cam).is_err());
+        let odd = FastParams {
+            source: Source::Camera {
+                id: None,
+                facing: None,
+                size: Some((1920, 1081)),
+            },
+            ..FastParams::default()
+        };
+        assert!(source_args(&odd).is_err());
     }
 
     #[test]

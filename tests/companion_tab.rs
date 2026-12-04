@@ -282,7 +282,12 @@ fn connected_shows_revision_switches_and_sessions() {
     let opens =
         t.h.query_all_by_label("Open the switch on the phone")
             .count();
-    assert_eq!(opens, 7, "one per switch");
+    // (setup::SWITCHES: 8 with revision 5's chat copy)
+    assert_eq!(
+        opens,
+        buddy_companion::setup::SWITCHES.len(),
+        "one per switch"
+    );
     // (the Remote control row's button: the second switch)
     t.h.query_all_by_label("Open the switch on the phone")
         .nth(1)

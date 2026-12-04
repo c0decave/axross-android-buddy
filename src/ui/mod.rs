@@ -12,6 +12,7 @@ pub mod devices;
 pub mod fastboot;
 pub mod filelist;
 pub mod files;
+pub mod health;
 pub mod info;
 pub mod keys_lock;
 pub mod logcat;
@@ -54,11 +55,12 @@ pub enum Tab {
     Apps,
     Logcat,
     Shell,
+    Health,
     Info,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 9] = [
+    pub const ALL: [Tab; 10] = [
         Tab::Screen,
         Tab::Messages,
         Tab::Files,
@@ -67,6 +69,7 @@ impl Tab {
         Tab::Apps,
         Tab::Logcat,
         Tab::Shell,
+        Tab::Health,
         Tab::Info,
     ];
     fn label(self) -> &'static str {
@@ -79,6 +82,7 @@ impl Tab {
             Tab::Apps => "Apps",
             Tab::Logcat => "Logcat",
             Tab::Shell => "Shell",
+            Tab::Health => "Health",
             Tab::Info => "Device info",
         }
     }
@@ -105,6 +109,8 @@ pub struct Session {
     pub messages: messages::MessagesPane,
     pub network: network::NetworkPane,
     pub certs: certs::CertsPane,
+    /// Device health (0.2.0): battery, storage, CPU, signal.
+    pub health: health::HealthPane,
     /// The last result, for the status line (text, is an error).
     pub notice: Option<(String, bool)>,
 }
@@ -130,6 +136,7 @@ impl Session {
             messages: messages::MessagesPane::default(),
             network: network::NetworkPane::default(),
             certs: certs::CertsPane::default(),
+            health: health::HealthPane::default(),
             notice: None,
         }
     }
@@ -148,6 +155,7 @@ impl Session {
         self.shell.stop();
         self.screen.stop();
         self.messages.stop();
+        self.health.stop();
         // (only the jobs that touch the phone: a copy on this computer goes
         // on through a USB hiccup - 012-robustness L4)
         self.files.cancel_phone_jobs();
@@ -187,6 +195,8 @@ pub enum AskAction {
     Reboot(RebootTarget),
     /// Gate A: a CA into the system store until the next restart (root).
     SystemCa(Vec<u8>),
+    /// The Health tab: an app's cache or every app's freed.
+    HealthCache(crate::health::CacheAction),
 }
 
 /// The least room (points) the tabs lay out in; a smaller window scrolls.
@@ -367,6 +377,18 @@ impl App {
             s.logcat.tick(&self.jobs, &s.key);
             if more || s.logcat.waiting() {
                 ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        // the battery history goes on while another tab shows (once the
+        // Health tab was opened and "Keep recording" is on)
+        let shown = self.selected.clone();
+        for s in self.sessions.values_mut() {
+            if shown.as_ref() == Some(&s.key) && s.tab == Tab::Health {
+                continue;
+            }
+            let dev = s.ready().cloned();
+            if let Some(d) = s.health.background(&self.jobs, &s.key, dev.as_ref()) {
+                ctx.request_repaint_after(d.max(Duration::from_millis(250)));
             }
         }
         self.dropped_files(ctx);
@@ -586,6 +608,13 @@ impl App {
             Event::Network { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.network.loaded(result);
+                }
+            }
+            Event::Health { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key)
+                    && let Some(n) = s.health.event(ev)
+                {
+                    s.notice = Some(n);
                 }
             }
             Event::Messages { key, worker, ev } => {
@@ -1260,6 +1289,7 @@ impl App {
             })
             .collect();
         let mut outs: Vec<files::FilesOut> = Vec::new();
+        let settings_file = self.settings_file.clone();
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1364,11 +1394,17 @@ impl App {
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
             Tab::Logcat => s.logcat.ui(ui, &jobs, &key, &dev, &s.files.local_path),
             Tab::Shell => s.shell.ui(ui, &jobs, &key, &dev),
+            Tab::Health => s.health.ui(ui, &jobs, &key, &dev, &settings_file, &mut ask),
             Tab::Info => s
                 .info
                 .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
         }
         let _ = identity;
+        // a folder of the Health tab's storage scan, opened in Files
+        if let Some(p) = s.health.open_folder.take() {
+            s.tab = Tab::Files;
+            s.files.open_phone_folder(&jobs, &key, &dev, &p);
+        }
         if let Some(parts) = ask {
             self.open_ask(&key, parts);
         }
@@ -1628,6 +1664,11 @@ impl App {
                     return;
                 }
                 (Pane::Certs, ops::Change::SystemCa { der, identity })
+            }
+            AskAction::HealthCache(what) => {
+                s.notice = Some(("Working…".into(), false));
+                crate::health::cache_change(&self.jobs, ask.key, dev, what, identity);
+                return;
             }
         };
         s.notice = Some(("Working…".into(), false));

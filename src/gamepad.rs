@@ -490,14 +490,14 @@ mod sys {
     impl Reader {
         pub fn new() -> Reader {
             let mut get = None;
-            for dll in [&b"xinput1_4.dll\0"[..], &b"xinput9_1_0.dll\0"[..]] {
+            for dll in [c"xinput1_4.dll", c"xinput9_1_0.dll"] {
                 // SAFETY: NUL-terminated names; a system DLL by its name
-                let m = unsafe { LoadLibraryA(dll.as_ptr()) };
+                let m = unsafe { LoadLibraryA(dll.as_ptr().cast()) };
                 if m.is_null() {
                     continue;
                 }
                 // SAFETY: as above
-                let f = unsafe { GetProcAddress(m, b"XInputGetState\0".as_ptr()) };
+                let f = unsafe { GetProcAddress(m, c"XInputGetState".as_ptr().cast()) };
                 if !f.is_null() {
                     // SAFETY: XInputGetState has this signature
                     get = Some(unsafe { std::mem::transmute::<*mut c_void, GetState>(f) });

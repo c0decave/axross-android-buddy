@@ -43,6 +43,9 @@ written fresh, and goes further.
     through `adb shell input` with the switch off.
   - Without the companion, the screen is mirrored slowly with `screencap`,
     and taps and typing go through `adb shell input`.
+  - **Wake, Unlock…, Lock** (also on the Device info tab): the phone's
+    screen turned on, unlocked or locked over ADB - see
+    [Unlocking the phone](#unlocking-the-phone-from-the-computer).
 - **Messenger apps on the phone** (WhatsApp, Signal, Telegram, Threema,
   Element, the SMS app), used from the live view (companion revision 4;
   an older companion falls back where it can and says what needs it):
@@ -160,6 +163,44 @@ written fresh, and goes further.
     phone's send store showing it was never accepted (with no clock
     involved). Only then is "Send again" offered, and it asks.
   - A process killed mid-send and two windows on one phone are tested.
+- **Companion tab.** Everything about the companion on this phone in one
+  place (the Device info tab has a one-line summary with a link to it):
+  - **Status:** installed or not; its version against the one this
+    program needs ("older than needed" said); the build - a release whose
+    SHA-256 is pinned, or an unknown build, used only once you accept it
+    for this phone (until the program ends); the protocol revision and the
+    capabilities from its `hello`; connected, or why not (not installed,
+    not a known release, older, the handshake's error - the reason, never
+    a bare "no companion"); the last error.
+  - **Install, update, reinstall** from the APK beside the program or the
+    pinned download from GitHub (checked against its SHA-256 before
+    anything touches the phone), and **Uninstall…**, asked first with the
+    phone's identity checked.
+  - **Switches** (screen, remote control, the clipboard both ways, sharing
+    files, the notification mirror, keeping the screen on), each on or
+    off - live from the live view's session, else from the last test -
+    with **Open the switch on the phone**: the companion opens at that
+    switch and you tap it there; nothing is switched from the computer.
+    Remote control stays off until you turn it on there (one tap).
+  - **Android permissions** of the companion (READ_SMS, SEND_SMS,
+    RECEIVE_SMS, READ_CONTACTS, READ_PHONE_STATE, POST_NOTIFICATIONS) as
+    `dumpsys package` reads them, with **Grant over ADB** - on that click
+    only - and, on Android 13 and later, the hint for "Allow restricted
+    settings" (an install from this tab, over ADB, is not restricted).
+  - **Services:** its accessibility service (needed for remote control),
+    its notification listener, its battery-optimisation exemption and the
+    default SMS app, each with **Open the settings page on the phone**
+    (an `am start` of the right Settings screen for the phone's Android
+    version: Accessibility; Notification access from 4.3; Battery
+    optimisation from 6.0; Default apps from 7.0, Wireless & networks on
+    4.4-6.0). You change them there.
+  - **Diagnostics:** **Test the connection** (the companion started with
+    a new token, the handshake, `hello` read, the session closed again),
+    the sessions open (the live view's, the Messages tab's, the test's),
+    and **Copy diagnostics**: versions, revision, capabilities, switches,
+    permissions and services to the clipboard - no serial, number, name or
+    other app.
+  - Every read and action runs on a worker; the window never waits.
 - **Files.** Two panes, this computer and the phone:
   - copy and move inside each side and across: the buttons, F5 (copy) and
     F6 (move) to the other pane, Ctrl+C / Ctrl+X / Ctrl+V between panes
@@ -199,6 +240,13 @@ written fresh, and goes further.
     with several connected, the one chosen. An APK on the phone is
     installed from its path, or from a copy in `/data/local/tmp` where the
     package manager can't read it;
+  - a **".." row** at the top of each pane's list (on by default;
+    Settings → File manager → "Show a .. row"): a double click or Enter on
+    it goes up one folder, Home lands on it. It is never shown at a root
+    (`/`, a drive), and it is no entry: never selected, copied, moved or
+    deleted, and the sort, the filter and Ctrl+A leave it alone;
+  - **hidden files** (names with a dot first) are off by default: the
+    "Hidden files" box above the panes shows them, and is kept;
   - columns that sort (name, size, date, type), hidden files on or off, a
     breadcrumb, back, forward, up, refresh, a filter, a double click opens
     or previews, and the keyboard: arrows (Shift for a range), Home, End,
@@ -289,6 +337,9 @@ written fresh, and goes further.
 - **Shell.** Commands with stdout and stderr apart, the exit status, cancel
   and history.
 - **Device info** (and **Root?**: whether `su` gives root).
+  - The companion in one line (its version, connected or not, switches
+    off, permissions missing) and a link to the Companion tab; **Wake,
+    Unlock…, Lock**.
   - Model, Android version, patch level, fingerprint, boot state, battery,
     storage, memory, display and uptime.
   - A screenshot, which can be saved.
@@ -296,8 +347,13 @@ written fresh, and goes further.
     sideload, asked first.
 
 Settings (the trust switch, privacy mode, previews, the conflict rule,
-the PC folder, the window's size) are kept between runs, in the user's
-config folder. Earlier fastboot changes are listed at start-up, and one
+the PC folder, hidden files, the ".." row, the window's size) are kept
+between runs, in the user's config folder.
+
+**Quit:** File → Quit, or Ctrl+Q (⌘Q on macOS). While a change runs that
+quitting would cut off (a fastboot change, the system CA overlay) it asks
+first, as the window's close button does. **Help → Keyboard shortcuts**
+lists the keys. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
 
 ## The companion app
@@ -323,6 +379,9 @@ the **Screen** and **Messages** tabs show a card:
   To go without the proxy, start the program with `NO_PROXY=*`
   ([SECURITY: a proxy](../SECURITY.md#a-proxy)).
 
+The **Companion tab** has the same install (and update, reinstall and
+uninstall) for every phone, whether a tab needed it or not.
+
 Either way the APK's SHA-256 must be the one pinned in the program before
 anything touches the phone; it is installed with `pm install -r` (never a
 downgrade). Then open **axross companion** on the phone and turn on what
@@ -344,6 +403,43 @@ live view refused for the screen switch goes on by itself (Android still
 asks before the screen is shared). What was refused is never done later
 (no delayed taps): do it again. An older companion can't open its
 switches: the card then says which one to turn on in the app.
+
+## Unlocking the phone from the computer
+
+The live view's toolbar and the Device info tab have **Wake**, **Unlock…**
+and **Lock**:
+
+- **Wake** turns the screen on (`input keyevent KEYCODE_WAKEUP`).
+- **Lock** turns it off (`KEYCODE_SLEEP`); only if the screen is still on
+  after it (`dumpsys power`) is the power key sent.
+- **Unlock…** wakes the phone and reads its lock screen (`dumpsys window
+  policy`: showing, secure; `dumpsys lock_settings`: PIN, password or
+  pattern). A lock screen without a secret (swipe) goes at once (`wm
+  dismiss-keyguard`; a swipe up before Android 8). For a PIN or a password
+  a small dialog asks for it: it is typed with `input text` and Enter -
+  plain ASCII only, anything else is refused. For a pattern the dialog has
+  a 3×3 grid to draw on; it is sent as one gesture (`input motionevent`,
+  Android 10 or later) at the place `uiautomator dump` reads for the
+  phone's pattern view - when that place can't be read, nothing is drawn
+  (never a guessed place). Fingerprint and face can't be given from a
+  computer.
+
+**Security.** This goes through `adb shell input`, not through the
+companion: the lock screen is out of reach of the companion's
+accessibility service, so its switches don't apply. It needs USB
+debugging, and it is a strong capability: whoever can use this program
+with the phone attached can type into its lock screen. What you type or
+draw is held only for the one attempt - moved out of the dialog's field
+(its undo history removed too), put into one command, then overwritten -
+and is never logged, saved or shown (an error that echoes the command is
+shown with it hidden). It does pass through the phone's shell as a command
+line for that moment. An attempt is never repeated by itself; after **two
+wrong tries** the program stops offering more for that phone (until it is
+unlocked on the phone): Android counts the tries too - it locks the phone
+out for a while after repeated wrong ones, and some phones are wiped after
+a set number. There is no "remember the PIN": that would need the
+system's keyring (a new dependency with its own review) and may come
+later as an explicit opt-in.
 
 ## Themes and designs
 

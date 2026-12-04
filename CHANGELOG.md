@@ -5,6 +5,59 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased (0.2.0)
+
+A tab of its own for the companion, wake and unlock from the computer,
+Quit with Ctrl+Q, and a ".." row in the file manager.
+
+- **Companion tab** (the user: "there's no tab of its own for the
+  companion"): per phone, everything about the companion in one place -
+  installed or not, its version against the one needed ("older than
+  needed"), the build (a pinned release, or an unknown build and whether
+  it was accepted, with **Accept this build…** here too), the protocol
+  revision and capabilities from `hello`, connected or why not (the U1
+  reasons), the last error; **install / update / reinstall** (the APK
+  beside the program or the pinned download) and **Uninstall…** (asked
+  first, identity checked); the **switches** with their state and **Open
+  the switch on the phone** (nothing is switched from here; remote
+  control stays off until the phone's user turns it on, one tap); its
+  **Android permissions** from `dumpsys package` with **Grant over ADB**
+  (click only) and the Android 13+ "restricted settings" hint; the
+  **services** - accessibility, notification listener, battery
+  exemption, default SMS app - each with **Open the settings page on the
+  phone** (the Settings screen per Android version); **Test the
+  connection** (handshake and `hello`), the open sessions, and **Copy
+  diagnostics** (versions, revision, switches, permissions - no serial,
+  number, name or other app). Everything on workers. The Device info tab
+  has a one-line summary with a link to the tab. The reasons that said
+  "the Companion pane" name the tab now.
+- **Wake, Unlock…, Lock** in the live view's toolbar and on the Device
+  info tab (the user: "there is no unlock button"), over `adb shell
+  input`: Wake (`KEYCODE_WAKEUP`), Lock (`KEYCODE_SLEEP`, the power key
+  only if the screen stays on), Unlock - a swipe lock goes at once; a PIN
+  or password is asked for and typed (`input text` and Enter, ASCII
+  only); a pattern is drawn on a 3×3 grid and sent as one gesture (`input
+  motionevent`, Android 10+) where `uiautomator dump` finds the phone's
+  pattern view - never at a guessed place. The secret is held for the one
+  attempt only, never logged, saved or shown (an error that echoes it
+  shows it hidden); no attempt is repeated by itself, and after two wrong
+  tries the program offers no more for that phone (Android's lockout and
+  wipe-after-N policies count them too). Needs USB debugging; works
+  whatever the companion's switches say - said in the dialog.
+- **Quit:** File → Quit and **Ctrl+Q** (⌘Q on macOS), through the same
+  question as the window's close button while a change is written.
+  **Help → Keyboard shortcuts** lists the keys.
+- **Files: a ".." row** at the top of each pane's list (on by default;
+  Settings → File manager → "Show a .. row", kept): double click or Enter
+  goes up, Home lands on it; never at a root (`/`, a drive), never
+  selected, copied, moved or deleted, and the sort, the filter and Ctrl+A
+  leave it alone. The "Hidden files" box (off by default) says what it
+  shows, and the shortcuts list names it.
+- **Tests:** the waits on workers in the GUI tests fail only after four
+  times their limit on a loaded machine (v0.1.2's release build missed
+  `until(5 s, "said")` once on ubuntu); every frame's CPU and wall budget
+  is still asserted.
+
 ## 0.1.2 - 2026-12-04
 
 The file manager reworked: copy and move every way, drag and drop, a

@@ -20,6 +20,10 @@ macOS and Windows. Written in Rust (egui); the window never hangs.
     <td><img src="docs/screenshots/certificates.png" alt="Certificates: the phone's CA store (Neon Dusk theme)"></td>
     <td><img src="docs/screenshots/settings.png" alt="Settings: the themes with a preview each"></td>
   </tr>
+  <tr>
+    <td><img src="docs/screenshots/companion.png" alt="Companion: the companion app's status, switches, permissions and services on the phone (Light theme)"></td>
+    <td></td>
+  </tr>
 </table>
 
 <sub>The phone in the pictures is invented: a demo phone of the test suite's
@@ -98,7 +102,8 @@ The live screen, taps and typing, the clipboard and SMS go through the
 [axross companion 0.2.1](https://github.com/c0decave/axross-android-companion/releases/tag/v0.2.1).
 Its APK is in the release archive beside the program: when a phone has no
 companion (or an older one), the **Screen** and **Messages** tabs offer
-**Install from this download**. The program trusts only the released APK
+**Install from this download** - and the **Companion** tab has it always,
+with the companion's status, switches, permissions and services. The program trusts only the released APK
 (its SHA-256 is pinned) and checks it before it installs it. Without the
 bundled APK it offers **Download from GitHub and install** - on that click
 only, from the companion's release by its tag (besides the update check

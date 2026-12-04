@@ -317,3 +317,50 @@ end, and nothing is installed or logged.
   stdout; its stderr "what failed" lines, which adbd mixes in, are passed
   over and never logged.
 
+## Views of their own: the camera, app windows, HID devices
+
+The camera view, the app windows and the HID keyboard and gamepad are
+**sessions of the fast mode's helper** (above): the same pinned helper,
+pushed and checked the same way, with **ADB's shell rights**, so the
+companion's switches and consents do not apply to them either.
+
+- **Explicit, each time.** Each starts only from its own notice's button
+  in the Screen tab (the HID boxes from their own tick); none is
+  remembered or started by anything else. The notice says that it runs
+  with shell rights and that the companion's switches do not apply; the
+  window says it again while it runs.
+- **The camera.** The helper opens a camera through Camera2 under the
+  shell's identity (`com.android.shell`) - Android 12 and later only. The
+  phone shows **Android's own camera indicator** (the green dot, and the
+  camera in its privacy dashboard) while it is open, and the phone's
+  "Camera access" switch still applies (off: the camera is refused or its
+  picture stays black). On the computer, the camera's window and the
+  Screen tab say "camera on" while it runs. The camera closes when its
+  window closes, when the phone goes, when the program ends - and when
+  the helper's connection ends for any reason (the helper exits). The
+  picture is shown, never stored (a recording is only ever the live
+  view's, on your click) and never logged.
+- **App windows.** The helper makes a display of its own on the phone
+  (never a "secure" one: protected windows stay black there too) and
+  starts the app you chose on it with `am start --display`; the app's
+  package is checked here and in the helper (letters, digits, `_` and
+  dots only) before it goes anywhere, and never passes through a shell
+  as text. Input from the window goes only to that display. Closing the
+  window removes the display and the app's task on it.
+- **HID devices.** The helper makes a keyboard and a gamepad through the
+  phone's `/dev/uhid` with report descriptors of its own (the computer
+  only names the kind). They exist only while the session runs: closing
+  the box, the window or the connection removes them (the kernel removes
+  a UHID device when its file is closed, also when the helper dies). Keys
+  are sent as they are pressed and let go - never logged, never kept; a
+  key held when the focus goes is let go. A HID keyboard types into
+  whatever has the focus on the phone, like a USB keyboard would - the
+  lock screen included.
+- **No USB access.** AOA2 HID over USB (scrcpy's `--keyboard=aoa`) was
+  not built: it needs direct USB access beside adb (a new USB crate, a
+  WinUSB driver on Windows); UHID through the helper needs neither.
+- **The gamepad** is read from this computer's own input devices (Linux:
+  the first `/dev/input/event*` with gamepad buttons; Windows: XInput),
+  only while its box is ticked; nothing else of this computer's input is
+  read.
+

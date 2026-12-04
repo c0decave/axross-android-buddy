@@ -52,6 +52,39 @@ written fresh, and goes further.
     with the companion. The helper comes with the companion 0.3.0
     release: until its SHA-256 is pinned in this program the fast mode
     is not available (and no release of the program is made).
+  - **Views of their own** (scrcpy-style), each started from its own
+    notice in the Screen tab and shown in a window of its own; each is a
+    session of the fast mode's helper, so the same holds: shell rights,
+    the companion's switches do not apply (said before and while), the
+    helper pinned, nothing installed, H.264 needed.
+    - **📷 Camera…** (Android 12+): the back, front or an external camera
+      at an automatic or chosen size, switched from its window; **⟳ Turn**
+      turns the picture a quarter (it is the sensor's). While it runs the
+      window says "● The phone's camera is on" and the Screen tab "●
+      camera on"; on the phone Android shows its own camera indicator (the
+      green dot) and its "Camera access" switch still applies. Closing the
+      window turns the camera off. One camera at a time.
+    - **🗗 App in its own window…** (Android 10+): one app - picked from
+      the Apps tab's list or typed as its package - on a display of its
+      own on the phone, with your taps, the wheel, keys and typing going
+      to that display and nowhere else; Back, Home and Apps buttons act
+      there. Several app windows at once (up to four views per phone),
+      each with its own display. The display is made like the phone's
+      screen or as a portrait, landscape or tablet one; it does not turn
+      (an app that wants the other orientation is shown letterboxed).
+      Closing the window removes the display and the app's task on it.
+    - **Keyboard as a real keyboard (HID)** (in an app window and in the
+      fast mode): your keyboard becomes a USB keyboard on the phone
+      ("axross keyboard"), made through the phone's `/dev/uhid` by the
+      helper - so it works over Wi-Fi too. The phone types with its own
+      layout setting for it (**Keyboard layout on the phone…** opens it;
+      set it once), every character and dead key included, and repeats a
+      held key itself. **Gamepad (HID)**: this computer's first gamepad as
+      "axross gamepad" (Linux: evdev; Windows: XInput; macOS: not yet).
+      Where the phone's Android does not let the shell open `/dev/uhid`,
+      the boxes are not offered.
+    - Each view ends with its window, when the phone goes (its windows
+      close and the Screen tab says why), and with the program.
   - **Screenshots over ADB** without the companion: raw `screencap` (no
     PNG made on the phone), two in flight, decoded here.
   - Every way, the pictures are decoded off the GUI thread straight into

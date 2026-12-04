@@ -418,7 +418,7 @@ fn expand_folder(dev: &Device, src: &ApkSource) -> buddy_adb::Result<Option<ApkS
 
 // gui-worker: an install of APKs from anywhere (install_apks' and the
 // downgrade's workers)
-fn install_from(
+pub(crate) fn install_from(
     dev: &Device,
     src: &ApkSource,
     opts: packages::InstallOptions,
@@ -528,15 +528,26 @@ pub fn one_app(names: &[Vec<u8>]) -> bool {
 /// program's cache folder, new and 0700 on Unix.
 // gui-worker: install_from's
 fn apk_staging() -> buddy_adb::Result<PathBuf> {
+    staging("buddy-apk-")
+}
+
+/// A new private folder (0700 on Unix) under the program's cache folder,
+/// named `prefix` and a random part: another phone's APKs before their
+/// install, a phone-to-phone file sent again (the spool). Never a folder
+/// that was there, never the shared /tmp (012-security I3, 012-privacy L6);
+/// what a quit left is swept at the next start.
+// gui-worker: apk_staging, the phone-to-phone jobs
+pub fn staging(prefix: &str) -> buddy_adb::Result<PathBuf> {
     let base = crate::companion_get::cache_dir()
         .and_then(|d| d.parent().map(|p| p.join("apk-staging")))
         .ok_or_else(|| {
             buddy_adb::AdbError::Refused(
-                "no private cache folder (no home folder): another phone's APKs are not staged in a shared one".into(),
+                "no private cache folder (no home folder): nothing is staged in a shared one"
+                    .into(),
             )
         })?;
     fs::create_dir_all(&base).map_err(|e| buddy_adb::AdbError::Local(e.to_string()))?;
-    let dir = base.join(format!("buddy-apk-{}", &buddy_adb::shell::marker()[..12]));
+    let dir = base.join(format!("{prefix}{}", &buddy_adb::shell::marker()[..12]));
     private_dir(&dir).map_err(|e| buddy_adb::AdbError::Local(format!("{}: {e}", dir.display())))?;
     Ok(dir)
 }
@@ -557,7 +568,8 @@ pub fn sweep_apk_staging() {
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|d| d > Duration::from_secs(3600));
-        if old && e.file_name().to_string_lossy().starts_with("buddy-apk-") {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if old && (n.starts_with("buddy-apk-") || n.starts_with("buddy-spool-")) {
             let _ = fs::remove_dir_all(e.path());
         }
     }

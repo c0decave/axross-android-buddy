@@ -2,6 +2,7 @@
 //! Commands are built from argv with [`cmd::Cmd`] - every argument quoted,
 //! names checked against strict patterns - never from spliced text.
 
+pub mod between;
 pub mod cmd;
 pub mod fileops;
 pub mod files;

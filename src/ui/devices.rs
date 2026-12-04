@@ -55,10 +55,16 @@ pub fn list(app: &mut App, ui: &mut Ui) {
     let n = unique_prefix_len(&serials);
     let mut choose = None;
     let mut wifi_act = None;
+    let mut toggle: Option<DeviceKey> = None;
+    let several = app.devices.len() > 1;
     egui::ScrollArea::vertical().show(ui, |ui| {
         for e in &app.devices {
             let key = DeviceKey::of(e);
-            let selected = app.selected.as_ref() == Some(&key);
+            let selected =
+                app.selected.as_ref() == Some(&key) && !app.multi.open && !app.pc_modem_shown;
+            // (with several phones: a box to act on many at once, and each
+            // phone's colour - the same in the panes and the job list)
+            let colour = app.colours.get(&key).copied().unwrap_or(0);
             let title = if e.model.is_empty() {
                 short_serial(&e.serial, n)
             } else {
@@ -76,7 +82,30 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                 .into_iter()
                 .map(crate::connlog::line)
                 .collect();
-            let r = ui.selectable_label(selected, title).on_hover_text(format!(
+            let r = ui
+                .horizontal(|ui| {
+                    if several {
+                        let mut on = app.multi.checked.contains(&key);
+                        let c = ui
+                            .add_enabled(e.state.usable(), egui::Checkbox::without_text(&mut on))
+                            .on_hover_text("Act on this phone with others (several phones)");
+                        c.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::CheckBox,
+                                e.state.usable(),
+                                on,
+                                "Act on this phone with others",
+                            )
+                        });
+                        if c.changed() {
+                            toggle = Some(key.clone());
+                        }
+                        ui.label(RichText::new("●").color(crate::theme::phone_colour(colour)));
+                    }
+                    ui.selectable_label(selected, title)
+                })
+                .inner;
+            let r = r.on_hover_text(format!(
                 "Serial: {}\nTransport: {}\nProduct: {}\nUSB: {}{}",
                 e.serial,
                 e.transport_id.map(|t| t.to_string()).unwrap_or("-".into()),
@@ -121,10 +150,34 @@ pub fn list(app: &mut App, ui: &mut Ui) {
             ui.add_space(2.0);
         }
     });
+    if let Some(k) = toggle
+        && !app.multi.checked.remove(&k)
+    {
+        app.multi.checked.insert(k);
+    }
+    if several {
+        let n = app.multi.checked.len();
+        ui.add_space(4.0);
+        if ui
+            .add_enabled(
+                n > 0,
+                egui::Button::selectable(app.multi.open, format!("Act on {n} checked phone(s)…")),
+            )
+            .on_hover_text(
+                "Install, push files, take screenshots or restart on all checked phones at once",
+            )
+            .clicked()
+        {
+            app.multi.open = true;
+            app.selected_fb = None;
+            app.pc_modem_shown = false;
+        }
+    }
     if let Some(k) = choose {
         app.selected = Some(k);
         app.selected_fb = None;
         app.pc_modem_shown = false;
+        app.multi.open = false;
     }
     // (modems on this computer: serial ports, no phone needed)
     ui.separator();
@@ -135,6 +188,7 @@ pub fn list(app: &mut App, ui: &mut Ui) {
     {
         app.pc_modem_shown = true;
         app.selected_fb = None;
+        app.multi.open = false;
     }
     if let Some(a) = wifi_act {
         super::wifi::row_action(app, a);

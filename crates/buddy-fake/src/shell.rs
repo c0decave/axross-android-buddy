@@ -530,25 +530,21 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
-        "sha256sum" => {
-            let mut status = 0;
-            for a in operands(args) {
-                let data = match ph.lock().unwrap().resolve(&a) {
-                    Some((_, Node::File { data, .. })) => Some(data.clone()),
-                    _ => None,
-                };
-                match data {
-                    Some(d) => sink.out(
-                        format!("{}  {}\n", crate::companion::sha256_hex(&d), s(&a)).as_bytes(),
-                    )?,
-                    None => {
-                        sink.err(b"sha256sum: no such file\n")?;
-                        status = 1;
-                    }
-                }
-            }
-            Ok(status)
+        // (a phone without its own `sha256sum` on the path, or without
+        // toybox: the hash's fallbacks - between.rs)
+        "sha256sum" if ph.lock().unwrap().no_sha256sum => {
+            sink.err(b"/system/bin/sh: sha256sum: inaccessible or not found\n")?;
+            Ok(127)
         }
+        "sha256sum" => sha256sum(ph, args, sink),
+        "toybox" if ph.lock().unwrap().no_toybox => {
+            sink.err(b"/system/bin/sh: toybox: inaccessible or not found\n")?;
+            Ok(127)
+        }
+        "toybox" if args.first().map(|a| a.as_slice()) == Some(b"sha256sum") => {
+            sha256sum(ph, &args[1..], sink)
+        }
+        "toybox" if !args.is_empty() => run_one(slot, args, sink),
         "mkdir" => {
             let mut p = ph.lock().unwrap();
             // without -p an existing folder (or a missing parent) fails, as
@@ -972,6 +968,30 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
     }
 }
 
+fn sha256sum(
+    ph: &std::sync::Arc<std::sync::Mutex<crate::Phone>>,
+    args: &[Vec<u8>],
+    sink: &mut dyn Sink,
+) -> io::Result<i32> {
+    let mut status = 0;
+    for a in operands(args) {
+        let data = match ph.lock().unwrap().resolve(&a) {
+            Some((_, Node::File { data, .. })) => Some(data.clone()),
+            _ => None,
+        };
+        match data {
+            Some(d) => {
+                sink.out(format!("{}  {}\n", crate::companion::sha256_hex(&d), s(&a)).as_bytes())?
+            }
+            None => {
+                sink.err(b"sha256sum: no such file\n")?;
+                status = 1;
+            }
+        }
+    }
+    Ok(status)
+}
+
 fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
     let ph = &slot.phone;
     let sub = args.first().map(|a| s(a)).unwrap_or_default();
@@ -1151,6 +1171,20 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 sink.out(b"Failure [DELETE_FAILED_INTERNAL_ERROR]\n")?;
                 Ok(1)
             }
+        }
+        "install" if ph.lock().unwrap().install_fails.is_some() => {
+            let why = ph.lock().unwrap().install_fails.clone().unwrap_or_default();
+            // (the APK is read all the same, as pm does before it refuses)
+            if let Some(size) = args
+                .iter()
+                .position(|a| a == b"-S")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|a| s(a).parse::<usize>().ok())
+            {
+                sink.input(size)?;
+            }
+            sink.out(format!("Failure [{why}]\n").as_bytes())?;
+            Ok(1)
         }
         "install" => {
             let size = args

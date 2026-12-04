@@ -143,6 +143,20 @@ pub struct Phone {
     pub modem: Option<crate::FakeModem>,
     /// The devinfo partition's 8192 bytes, read by `su` (crate::modem).
     pub devinfo: Option<Vec<u8>>,
+    /// No `sha256sum` on the path (toybox's still there).
+    pub no_sha256sum: bool,
+    /// No toybox (with `no_sha256sum`: no hash on the phone at all).
+    pub no_toybox: bool,
+    /// A SEND's connection dropped once it has this many bytes (once: a
+    /// connection's hiccup in the middle of a file).
+    pub break_send_at: Option<usize>,
+    /// A SEND waits this long (ms) once it has this many bytes (once: a
+    /// window to pull the cable in the middle of a file).
+    pub stall_send_at: Option<(usize, u64)>,
+    /// A RECV waits this long (ms) once it has sent this many bytes (once).
+    pub stall_recv_at: Option<(usize, u64)>,
+    /// Every `pm install` refused with this reason ("Failure [...]").
+    pub install_fails: Option<String>,
 }
 
 impl Default for Phone {
@@ -289,6 +303,12 @@ impl Phone {
             secure_settings: BTreeMap::new(),
             modem: None,
             devinfo: None,
+            no_sha256sum: false,
+            no_toybox: false,
+            break_send_at: None,
+            stall_send_at: None,
+            stall_recv_at: None,
+            install_fails: None,
         }
     }
 

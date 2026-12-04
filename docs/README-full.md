@@ -21,7 +21,25 @@ written fresh, and goes further.
 - **Several phones at once.** Each one is kept apart by its ADB transport,
   not by its serial alone, so two phones that report the same serial stay
   two phones. Labels are shortened to the shortest prefix that tells the
-  serials apart.
+  serials apart. Each phone has a colour of its own while it is listed -
+  a dot beside its name in the device list, the panes, the job rows and
+  the questions - and a name: its model and a short hash of its serial
+  (`Pixel 7 · #3fa2`), with its transport when two phones share a serial
+  (the colour is never the only sign).
+  - **Act on several phones** (0.2.0): with two or more connected, a box
+    beside each phone in the list and **Act on N checked phone(s)…** open
+    a view of their own: pick files on this computer, then **Install N
+    APK(s) on each** (one app's base and splits, or apps one by one; an
+    installed app is replaced), **Push N item(s) to each phone's folder**
+    (with the conflict rule), **Screenshot each** (PNG files in the folder
+    shown, named by each phone's hashed serial, 0600) or **Restart
+    each…**. Every phone gets a row with its progress and result; one
+    that fails fails alone. A restart and a push that overwrites are asked
+    once: the question lists every phone with its serial and transport,
+    reads each one's identity (yes is off until all are read) and each job
+    checks it again right before. A phone whose serial another device has
+    gets nothing that loses data (its row says why); a restart is allowed
+    and checked by its transport. A phone not ready gets a row saying so.
 - **Without a cable** (0.2.0): pairing by QR code or pairing code
   (Android 11+), known phones reconnected after a drop, `adb tcpip` for
   older phones - see [Wireless](#wireless).
@@ -262,6 +280,26 @@ written fresh, and goes further.
     are said, never copied out of sight. Dragging out of the window to
     the desktop is not possible (winit 0.30 has no drag source): copy to
     the PC pane instead;
+  - **phone to phone** (0.2.0): the left pane's header picks what it
+    shows - this computer, or any other connected phone (opened for it
+    if it was not). Then the two panes are two phones, and every way of
+    copying and moving works between them as between this computer and a
+    phone: F5/F6, the buttons (named after both phones), Ctrl+C/X/V, drag
+    and drop, the right click, the conflict rules, progress, cancel and
+    errors per file. The files are streamed: phone A's sync `RECV` feeds
+    phone B's `SEND` through a bounded buffer of 1 MiB, nothing written on
+    this computer; only a file whose stream to B broke while B is still
+    there is sent again from a private spool file here (removed at once).
+    Each copy is checked on both phones: B's size, and the SHA-256 of A's
+    file and B's copy (`sha256sum`, toybox's, or the file read back)
+    against the stream's own, while the job is at most 512 MiB and always
+    for a renamed name. A move between phones is asked first, naming both
+    phones; it removes from A only what B has whole and verified, with
+    both phones checked again before. Names that are one name on B's
+    storage get a number. A phone shown twice (USB and Wi-Fi at once) is
+    one phone: a job between it and itself is refused. Sync, which
+    compares this computer with the phone, is off while the left pane
+    shows a phone;
   - a move across the cable is asked first. Each file is copied and
     verified (its size, and its SHA-256 on both sides while the job is at
     most 512 MiB); only then is its source removed, and only if the whole

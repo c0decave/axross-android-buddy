@@ -156,6 +156,51 @@ the computer, Quit with Ctrl+Q, and a ".." row in the file manager.
     `alsa-lib-devel`) and the program `libasound.so.2`.
   - A release build is refused until the helper's companion release is
     pinned (`src/audio/helper.rs`, `PINNED`).
+- **Phone to phone in the Files tab.** The left pane's header picks what
+  it shows: this computer, or any other connected phone. Between two
+  phones a copy or a move is the normal two-pane one - F5 / F6, the
+  buttons, Ctrl+C / Ctrl+X / Ctrl+V, drag and drop, the right click, the
+  conflict rules (skip, overwrite, rename, if newer), the progress, the
+  cancel and the errors per file. The files are streamed: phone A's
+  sync `RECV` feeds phone B's `SEND` through a bounded buffer (16 blocks
+  of 64 KiB) - nothing of them is written on this computer. A file whose
+  stream broke on B's side while B is still there (a connection's
+  hiccup) is sent once more from a private file of this computer (0700
+  folder under the program's cache, removed after; a quit's leftovers are
+  swept at the next start).
+- **Checked on both phones.** B's size by STAT, and the SHA-256 of A's
+  file and of B's copy (`sha256sum`, toybox's where that is missing, the
+  file read back where the phone has neither) against the SHA-256 of the
+  bytes that went - for copies too, while the job is at most 512 MiB, and
+  always for a name given a number. A move removes from A only what B has
+  whole and verified, only when the whole copy went without an error,
+  each file looked at again first (size and time); both phones are
+  checked to be the ones asked about before anything starts and again
+  before A loses anything. The move's question names both phones. Names
+  that are one name on B's storage (case, full folding, NFC/NFD) get a
+  number across the whole job. Parts on B are the job's own. A root, a
+  link, a phone that restarted meanwhile: refused as in 0.1.2.
+- **One phone on two connections** (USB and Wi-Fi: two serials, one
+  storage) is never copied onto itself: such a job is refused.
+- **Several phones at once.** With two or more phones connected, a box
+  beside each in the device list, and **Act on N checked phone(s)…**:
+  install APKs, push files and folders to one folder of each, take a
+  screenshot of each (saved by each phone's hashed serial), or restart
+  each. A row per phone with its progress and its result - one phone's
+  failure is its own. A restart and a push that overwrites are asked
+  once, the question listing every phone with its serial, its transport
+  and whether it was checked; each phone's identity is checked again
+  right before. A phone whose serial another one has gets nothing that
+  loses data (its row says so); its restart is checked by its transport.
+- **Which phone is which.** Each phone has a colour of its own while it
+  is listed - a dot beside its name in the device list, the panes' headers
+  and a bar along each pane, the job rows and the questions - and a name:
+  its model and a short hash of its serial (`Pixel 7 · #3fa2`), with its
+  transport where two phones share a serial. The colour is never the only
+  sign. Job rows and the toolbar name both phones ("Copy to Pixel 7 ·
+  #3fa2 →").
+- A phone's connection that changes cancels every job that acts on it,
+  in any phone's pane (a phone-to-phone job, a several-phones row).
 
 ## 0.1.2 - 2026-12-04
 

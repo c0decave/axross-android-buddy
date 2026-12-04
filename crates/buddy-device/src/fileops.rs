@@ -84,24 +84,34 @@ pub fn into_itself(src: &[u8], dest: &[u8]) -> bool {
     d == s || (d.starts_with(&s) && d.get(s.len()) == Some(&b'/'))
 }
 
-/// The SHA-256 of each file on the phone (`sha256sum`), lower-case hex;
-/// None where the phone gave none.
+/// The SHA-256 of each file on the phone (`sha256sum`; where that gave
+/// none, toybox's own - a phone whose `sha256sum` is not on the path or is
+/// another tool's), lower-case hex; None where the phone gave none.
 pub fn sha256_many(
     dev: &Device,
     paths: &[Vec<u8>],
     cancel: &Cancel,
 ) -> Result<Vec<Option<String>>> {
+    let parse = |o: &[u8]| {
+        let hex: Vec<u8> = o.iter().copied().take(64).collect();
+        (hex.len() == 64 && hex.iter().all(u8::is_ascii_hexdigit))
+            .then(|| String::from_utf8_lossy(&hex).to_ascii_lowercase())
+    };
     let out = files::sections(dev, paths, cancel, |p| {
         Cmd::new("sha256sum").lit("--").path(p)
     })?;
-    Ok(out
-        .into_iter()
-        .map(|o| {
-            let hex: Vec<u8> = o.iter().copied().take(64).collect();
-            (hex.len() == 64 && hex.iter().all(u8::is_ascii_hexdigit))
-                .then(|| String::from_utf8_lossy(&hex).to_ascii_lowercase())
-        })
-        .collect())
+    let mut sums: Vec<Option<String>> = out.iter().map(|o| parse(o)).collect();
+    let missing: Vec<usize> = (0..sums.len()).filter(|&k| sums[k].is_none()).collect();
+    if !missing.is_empty() {
+        let again: Vec<Vec<u8>> = missing.iter().map(|&k| paths[k].clone()).collect();
+        let out = files::sections(dev, &again, cancel, |p| {
+            Cmd::new("toybox").lit("sha256sum").lit("--").path(p)
+        })?;
+        for (k, o) in missing.into_iter().zip(out) {
+            sums[k] = parse(&o);
+        }
+    }
+    Ok(sums)
 }
 
 /// Whether two paths are on one file system (`stat -L -c %d`); None when

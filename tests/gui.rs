@@ -1620,6 +1620,7 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
         typed: typed.into(),
         identity: identity.clone(),
         seq: 0,
+        more: Vec::new(),
     };
     g.app.ask = Some(ask("CERT2"));
     g.app.ask_yes();

@@ -54,3 +54,26 @@ pub fn verify(dev: &Device, expected: &Identity) -> Result<()> {
     }
     Ok(())
 }
+
+/// As [`verify`] for what loses no data on a phone whose serial another
+/// one has (a restart: the twin rules, SPEC 2.2): the same phone, booted
+/// the same time, still listed under its serial on the same transport -
+/// another device with that serial beside it is allowed.
+pub fn verify_by_transport(dev: &Device, expected: &Identity) -> Result<()> {
+    let now = read(dev)?;
+    if &now != expected {
+        return Err(AdbError::Refused(
+            "the phone is not the one asked about (it changed or restarted)".into(),
+        ));
+    }
+    let list = dev.adb.devices(&Ctl::timeout(Duration::from_secs(5)))?;
+    if !list
+        .iter()
+        .any(|e| e.serial == expected.serial && e.transport_id == expected.transport_id)
+    {
+        return Err(AdbError::Refused(
+            "the phone was reconnected (its transport is another)".into(),
+        ));
+    }
+    Ok(())
+}

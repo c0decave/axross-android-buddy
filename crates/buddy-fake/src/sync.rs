@@ -148,11 +148,26 @@ fn serve_open(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 };
                 match content {
                     Ok(c) => {
+                        let mut sent = 0usize;
                         for chunk in c.chunks(64 * 1024) {
                             let mut r = b"DATA".to_vec();
                             r.extend_from_slice(&le32(chunk.len() as u32));
                             r.extend_from_slice(chunk);
                             peer.send(&r)?;
+                            sent += chunk.len();
+                            let stall = {
+                                let mut p = slot.phone.lock().unwrap();
+                                match p.stall_recv_at {
+                                    Some((n, ms)) if sent >= n => {
+                                        p.stall_recv_at = None;
+                                        Some(ms)
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let Some(ms) = stall {
+                                std::thread::sleep(std::time::Duration::from_millis(ms));
+                            }
                         }
                         let mut r = b"DONE".to_vec();
                         r.extend_from_slice(&le32(0));
@@ -187,6 +202,28 @@ fn serve_open(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                             let mut b = vec![0u8; n as usize];
                             peer.read_exact(&mut b)?;
                             content.extend_from_slice(&b);
+                            // (the tests' hiccup and stall in a file's middle)
+                            let (cut, stall) = {
+                                let mut p = slot.phone.lock().unwrap();
+                                let cut = p.break_send_at.is_some_and(|k| content.len() >= k);
+                                if cut {
+                                    p.break_send_at = None;
+                                }
+                                let stall = match p.stall_send_at {
+                                    Some((k, ms)) if content.len() >= k => {
+                                        p.stall_send_at = None;
+                                        Some(ms)
+                                    }
+                                    _ => None,
+                                };
+                                (cut, stall)
+                            };
+                            if cut {
+                                return Ok(());
+                            }
+                            if let Some(ms) = stall {
+                                std::thread::sleep(std::time::Duration::from_millis(ms));
+                            }
                         }
                         b"DONE" => {
                             mtime = n;

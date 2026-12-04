@@ -19,6 +19,7 @@ pub mod logfilter;
 pub mod messages;
 pub mod messenger;
 pub mod modem;
+pub mod multi;
 pub mod ops;
 pub mod rcs;
 pub mod secret;

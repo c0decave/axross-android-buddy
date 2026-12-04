@@ -51,6 +51,37 @@ fn the_audio_helper_is_pinned_for_a_release() {
     }
 }
 
+/// The fast mode's helper and Cisco's OpenH264 for this platform are
+/// pinned for a release too (src/lib.rs refuses to compile otherwise).
+#[test]
+fn the_helper_and_openh264_are_pinned_for_a_release() {
+    use axross_android_buddy::fastmode::{MIRROR_RELEASE, pinned as helper_pinned};
+    use buddy_media::openh264::{TARGET, pinned_for};
+    let helper = helper_pinned(MIRROR_RELEASE);
+    let h264 = pinned_for(TARGET);
+    if cfg!(feature = "release") || std::env::var("BUDDY_RELEASE_GATE").as_deref() == Ok("1") {
+        assert!(
+            helper,
+            "the fast mode's helper {MIRROR_RELEASE} is not pinned: no release"
+        );
+        assert!(
+            h264,
+            "OpenH264 is not pinned for {TARGET}: no release (scripts/pin_openh264.py)"
+        );
+    } else {
+        if !helper {
+            eprintln!(
+                "release gate: the fast mode's helper {MIRROR_RELEASE} is not pinned yet - a release is refused"
+            );
+        }
+        if !h264 {
+            eprintln!(
+                "release gate: OpenH264 is not pinned for {TARGET} yet - a release is refused"
+            );
+        }
+    }
+}
+
 /// Review 2, N-L9: the tests' "any companion" switch is off in a release.
 #[test]
 fn the_tests_trust_switch_is_debug_only() {
@@ -573,6 +604,10 @@ fn every_archive_packs_the_documents_with_working_links() {
     }
 }
 
+/// The ADB helpers a release ships beside the program: each one's
+/// fetch_companion.py flag and the variable that carries its jar.
+const HELPERS: [(&str, &str); 2] = [("audio", "AUDIO_JAR"), ("mirror", "MIRROR_JAR")];
+
 /// Every platform's archive carries the companion APK the program needs:
 /// downloaded by its tag and checked against the pinned SHA-256
 /// (scripts/fetch_companion.py - a mismatch fails the release) before any
@@ -606,45 +641,55 @@ fn every_archive_ships_the_pinned_companion() {
             .position(|l| l.contains("COMPANION_APK="))
             .unwrap_or_else(|| panic!("{name}: COMPANION_APK is not set"));
         assert!(exported >= fetched, "{name}: set before it was fetched");
-        // the phone audio's helper the same way
-        let jar = lines
-            .iter()
-            .position(|l| l.contains("scripts/fetch_companion.py --audio companion"))
-            .unwrap_or_else(|| panic!("{name}: the audio helper is not fetched"));
-        assert!(
-            !lines[jar].contains("echo"),
-            "{name}: the helper's fetch inside an echo"
-        );
-        let jar_set = lines
-            .iter()
-            .position(|l| l.contains("AUDIO_JAR="))
-            .unwrap_or_else(|| panic!("{name}: AUDIO_JAR is not set"));
-        assert!(
-            jar_set >= jar,
-            "{name}: AUDIO_JAR set before it was fetched"
-        );
         let packed = lines
             .iter()
             .position(|l| l.contains("pack_release.sh") || l.contains("Compress-Archive"))
             .unwrap_or_else(|| panic!("{name}: no packing"));
         assert!(
-            fetched < packed && jar < packed,
-            "{name}: packed before the companion and the audio helper were fetched"
+            fetched < packed,
+            "{name}: packed before the companion was fetched"
         );
+        // each ADB helper the same way
+        for (helper, var) in HELPERS {
+            let jar = lines
+                .iter()
+                .position(|l| l.contains(&format!("scripts/fetch_companion.py --{helper} companion")))
+                .unwrap_or_else(|| panic!("{name}: the {helper} helper is not fetched"));
+            assert!(
+                !lines[jar].contains("echo"),
+                "{name}: the {helper} helper's fetch inside an echo"
+            );
+            let jar_set = lines
+                .iter()
+                .position(|l| l.contains(&format!("{var}=")))
+                .unwrap_or_else(|| panic!("{name}: {var} is not set"));
+            assert!(jar_set >= jar, "{name}: {var} set before it was fetched");
+            assert!(
+                jar < packed,
+                "{name}: packed before the {helper} helper was fetched"
+            );
+        }
     }
     let win = job(&wf, "windows");
     assert!(win.contains("Copy-Item $env:COMPANION_APK"));
-    assert!(win.contains("Copy-Item $env:AUDIO_JAR"));
     for script in ["scripts/pack_release.sh", "scripts/build_macos_app.sh"] {
         let s = file(script);
         assert!(
             s.contains("APK=\"${COMPANION_APK:?"),
             "{script} does not require the companion APK"
         );
+    }
+    for (helper, var) in HELPERS {
         assert!(
-            s.contains("JAR=\"${AUDIO_JAR:?"),
-            "{script} does not require the audio helper"
+            win.contains(&format!("Copy-Item $env:{var}")),
+            "the Windows zip does not get the {helper} helper"
         );
+        for script in ["scripts/pack_release.sh", "scripts/build_macos_app.sh"] {
+            assert!(
+                file(script).contains(&format!("=\"${{{var}:?")),
+                "{script} does not require the {helper} helper ({var})"
+            );
+        }
     }
     file("packaging/COMPANION.txt");
 }
@@ -733,12 +778,16 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
     );
     let apk = tmp.join(&apk_name);
     std::fs::write(&apk, b"PK stand-in").unwrap();
-    // (and for the phone audio's helper)
+    // (and for the ADB helpers: the phone audio's, the fast mode's)
     let jar_name = axross_android_buddy::audio::helper::jar_name(
         axross_android_buddy::audio::helper::AUDIO_RELEASE,
     );
     let jar = tmp.join(&jar_name);
     std::fs::write(&jar, b"PK stand-in").unwrap();
+    let mirror_name =
+        axross_android_buddy::fastmode::jar_name(axross_android_buddy::fastmode::MIRROR_RELEASE);
+    let mirror = tmp.join(&mirror_name);
+    std::fs::write(&mirror, b"PK stand-in").unwrap();
     let name = format!("axross-android-buddy-{v}-linux-x86_64");
     let out = tmp.join("dist");
     let st = Command::new("bash")
@@ -750,6 +799,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .arg("linux")
         .env("COMPANION_APK", &apk)
         .env("AUDIO_JAR", &jar)
+        .env("MIRROR_JAR", &mirror)
         .status()
         .expect("bash");
     assert!(st.success(), "pack_release.sh failed");
@@ -764,7 +814,13 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .expect("tar");
     assert!(st.success());
     links_work(&x.join(&name), &tag);
-    for f in [apk_name.as_str(), "COMPANION.txt", jar_name.as_str()] {
+    for f in [
+        apk_name.as_str(),
+        "COMPANION.txt",
+        jar_name.as_str(),
+        mirror_name.as_str(),
+        "OPENH264-BINARY-LICENSE.txt",
+    ] {
         assert!(x.join(&name).join(f).is_file(), "{f} is not in the tarball");
     }
     // the DMG's folder (hdiutil left out)
@@ -779,6 +835,7 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
         .env("STAGE_ONLY", "1")
         .env("COMPANION_APK", &apk)
         .env("AUDIO_JAR", &jar)
+        .env("MIRROR_JAR", &mirror)
         .status()
         .expect("bash");
     assert!(st.success(), "build_macos_app.sh failed");
@@ -799,13 +856,15 @@ fn a_packed_archive_and_the_dmg_have_working_links() {
             .join(&apk_name)
             .is_file()
     );
-    assert!(
-        stage
-            .join("axross-android-buddy.app/Contents/Resources")
-            .join(&jar_name)
-            .is_file(),
-        "the audio helper is not in the .app's Resources"
-    );
+    for (jar, what) in [(&jar_name, "audio"), (&mirror_name, "fast mode")] {
+        assert!(
+            stage
+                .join("axross-android-buddy.app/Contents/Resources")
+                .join(jar)
+                .is_file(),
+            "the {what} helper is not in the .app's Resources"
+        );
+    }
     links_work(&stage, &tag);
     let _ = std::fs::remove_dir_all(&tmp);
 }

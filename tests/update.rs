@@ -643,7 +643,7 @@ fn a_redirect_off_the_allow_list_is_not_followed() {
     }
     .serve();
     let e = run_install(&source, &inst).unwrap_err();
-    assert!(e.contains("not GitHub"), "{e}");
+    assert!(e.contains("not an allowed host"), "{e}");
     let source = Fake {
         latest_redirect: Some("https://evil.example/latest".into()),
         ..Fake::good()
@@ -651,7 +651,7 @@ fn a_redirect_off_the_allow_list_is_not_followed() {
     .serve();
     let e = check(&web(), &source, Version::current(), &inst).unwrap_err();
     assert!(
-        e.contains("not an http address") || e.contains("not GitHub"),
+        e.contains("not an http address") || e.contains("not an allowed host"),
         "{e}"
     );
     unchanged(&d, HERE);

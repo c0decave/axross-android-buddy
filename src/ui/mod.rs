@@ -1338,6 +1338,7 @@ impl App {
             st.audio_device = s.screen.audio.device.clone();
             st.audio_volume = s.screen.audio.volume;
             st.audio_keep_playing = s.screen.audio.keep_playing;
+            st.h264 = s.screen.h264;
             st.privacy = s.messages.privacy;
             st.preview = s.files.preview_on;
             st.conflict = match s.files.conflict {
@@ -2416,6 +2417,7 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
         1.0
     };
     s.screen.audio.keep_playing = st.audio_keep_playing;
+    s.screen.h264 = st.h264;
     s.messages.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.show_hidden = st.show_hidden;

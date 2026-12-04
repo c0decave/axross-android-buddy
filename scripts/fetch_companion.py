@@ -2,13 +2,15 @@
 crates/buddy-companion/src/setup.rs names as NEEDED_RELEASE, downloaded from
 its GitHub release by its tag and checked against the SHA-256 PINNED there
 for it. A mismatch (or any failure) fails the release - nothing unchecked is
-ever packed. With --audio: the phone audio's helper instead
-(axross-adb-audio-<AUDIO_RELEASE>.jar, a release asset of the companion,
-pinned in src/audio/helper.rs).
+ever packed. With --audio or --mirror: an ADB helper's jar instead, a
+release asset of the companion - the phone audio's
+(axross-adb-audio-<AUDIO_RELEASE>.jar, pinned in src/audio/helper.rs) or
+the ADB fast mode's (axross-adb-mirror-<MIRROR_RELEASE>.jar, pinned in
+src/fastmode.rs).
 
-    python3 scripts/fetch_companion.py [--audio] OUTDIR
+    python3 scripts/fetch_companion.py [--audio | --mirror] OUTDIR
         writes OUTDIR/<the file> and prints its path
-    python3 scripts/fetch_companion.py [--audio] --check FILE
+    python3 scripts/fetch_companion.py [--audio | --mirror] --check FILE
         exits 1 unless FILE is the pinned release (no network)
 """
 
@@ -22,7 +24,12 @@ from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 SETUP = ROOT / "crates" / "buddy-companion" / "src" / "setup.rs"
-AUDIO = ROOT / "src" / "audio" / "helper.rs"
+# The ADB helpers: the file that pins each one, its release constant, and
+# what it is called in a message.
+HELPERS = {
+    "audio": (ROOT / "src" / "audio" / "helper.rs", "AUDIO_RELEASE", "the phone audio's helper"),
+    "mirror": (ROOT / "src" / "fastmode.rs", "MIRROR_RELEASE", "the fast mode's helper"),
+}
 REPOSITORY = "c0decave/axross-android-companion"
 MAX_BYTES = 64 << 20
 HOSTS = {"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"}
@@ -41,26 +48,27 @@ def needed():
     return version, pins[version]
 
 
-def needed_audio():
-    """(version, sha256) of the phone audio's helper the program pins."""
-    text = AUDIO.read_text(encoding="utf-8")
-    m = re.search(r'pub const AUDIO_RELEASE: &str = "([^"]+)";', text)
+def needed_helper(helper):
+    """(version, sha256) of the ADB helper the program pins."""
+    path, const, what = HELPERS[helper]
+    text = path.read_text(encoding="utf-8")
+    m = re.search(r'pub const ' + const + r': &str = "([^"]+)";', text)
     if not m:
-        raise SystemExit("no AUDIO_RELEASE in src/audio/helper.rs")
+        raise SystemExit(f"no {const} in {path.relative_to(ROOT)}")
     version = m.group(1)
     block = text.split("pub const PINNED", 1)[1].split(";", 1)[0]
     pins = dict(re.findall(r'\(\s*"([0-9][^"]*)",\s*"([0-9a-f]{64})",?\s*\)', block))
     if version not in pins:
-        raise SystemExit(f"no SHA-256 pinned for the audio helper {version}")
+        raise SystemExit(f"no SHA-256 pinned for {what} {version}")
     return version, pins[version]
 
 
-AUDIO_MODE = False
+HELPER = None  # (None: the companion APK)
 
 
 def name(version):
-    if AUDIO_MODE:
-        return f"axross-adb-audio-{version}.jar"
+    if HELPER:
+        return f"axross-adb-{HELPER}-{version}.jar"
     return f"axross-android-companion-{version}.apk"
 
 
@@ -79,7 +87,7 @@ class OnlyGitHub(urllib.request.HTTPRedirectHandler):
 def check(data, sha):
     have = hashlib.sha256(data).hexdigest()
     if have != sha:
-        what = "the audio helper" if AUDIO_MODE else "the companion APK"
+        what = HELPERS[HELPER][2] if HELPER else "the companion APK"
         raise SystemExit(f"{what}'s SHA-256 is {have}, not the pinned {sha}: refused")
 
 
@@ -87,14 +95,17 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("target")
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--audio", action="store_true")
+    which = ap.add_mutually_exclusive_group()
+    for h in HELPERS:
+        which.add_argument(f"--{h}", dest="helper", action="store_const", const=h)
     a = ap.parse_args()
-    global AUDIO_MODE
-    AUDIO_MODE = a.audio
-    version, sha = needed_audio() if AUDIO_MODE else needed()
+    global HELPER
+    HELPER = a.helper
+    version, sha = needed_helper(HELPER) if HELPER else needed()
     if a.check:
         check(Path(a.target).read_bytes(), sha)
-        print(f"{a.target}: the {'audio helper' if AUDIO_MODE else 'companion'} {version}, as pinned")
+        what = HELPERS[HELPER][2] if HELPER else "the companion"
+        print(f"{a.target}: {what} {version}, as pinned")
         return
     opener = urllib.request.build_opener(OnlyGitHub)
     with opener.open(url(version), timeout=60) as r:

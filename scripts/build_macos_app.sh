@@ -14,8 +14,10 @@
 # against its pin when it was downloaded (scripts/fetch_companion.py) - into
 # the .app's Resources (where the program looks for it) and beside the .app
 # in the DMG, with packaging/COMPANION.txt.
-# AUDIO_JAR (required): the phone audio's helper (scripts/fetch_companion.py
-# --audio) - into the .app's Resources (where the program looks for it).
+# AUDIO_JAR and MIRROR_JAR (required): the ADB helpers - the phone audio's
+# (scripts/fetch_companion.py --audio) and the fast mode's (--mirror) - into
+# the .app's Resources (where the program looks for them), with Cisco's
+# OpenH264 binary licence.
 # APP_ONLY=1 builds the .app alone (no hdiutil: for a check on any system).
 # STAGE_ONLY=1 builds the DMG's folder as OUTDIR/NAME.dmg-folder and stops
 # before hdiutil (the release test checks what the DMG would hold).
@@ -33,11 +35,17 @@ case "$APK_NAME" in
     axross-android-companion-*.apk) ;;
     *) echo "::error::$APK_NAME is not a companion APK's name" >&2; exit 1 ;;
 esac
-JAR="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
-JAR_NAME="$(basename -- "$JAR")"
-case "$JAR_NAME" in
+AUDIO="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
+MIRROR="${MIRROR_JAR:?MIRROR_JAR: the fast mode helper the release ships (scripts/fetch_companion.py --mirror)}"
+AUDIO_NAME="$(basename -- "$AUDIO")"
+MIRROR_NAME="$(basename -- "$MIRROR")"
+case "$AUDIO_NAME" in
     axross-adb-audio-*.jar) ;;
-    *) echo "::error::$JAR_NAME is not the audio helper's name" >&2; exit 1 ;;
+    *) echo "::error::$AUDIO_NAME is not the audio helper's name" >&2; exit 1 ;;
+esac
+case "$MIRROR_NAME" in
+    axross-adb-mirror-*.jar) ;;
+    *) echo "::error::$MIRROR_NAME is not the fast mode helper's name" >&2; exit 1 ;;
 esac
 
 APP="$OUTDIR/axross-android-buddy.app"
@@ -47,8 +55,10 @@ install -m 0755 -- "$BINARY" "$APP/Contents/MacOS/axross-android-buddy"
 install -m 0644 -- "$HERE/LICENSE" "$APP/Contents/Resources/LICENSE"
 install -m 0644 -- "$THIRD" "$APP/Contents/Resources/THIRD_PARTY_LICENSES.md"
 install -m 0644 -- "$APK" "$APP/Contents/Resources/$APK_NAME"
+install -m 0644 -- "$AUDIO" "$APP/Contents/Resources/$AUDIO_NAME"
+install -m 0644 -- "$MIRROR" "$APP/Contents/Resources/$MIRROR_NAME"
+install -m 0644 -- "$HERE/docs/OPENH264-BINARY-LICENSE.txt" "$APP/Contents/Resources/OPENH264-BINARY-LICENSE.txt"
 install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$APP/Contents/Resources/COMPANION.txt"
-install -m 0644 -- "$JAR" "$APP/Contents/Resources/$JAR_NAME"
 # (macOS takes the bundle's versions as numbers only, "X.Y.Z": a
 # pre-release, 0.2.0-preview.1, gives its X.Y.Z there; the DMG's name and
 # volume keep the whole version)

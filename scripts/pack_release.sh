@@ -8,10 +8,14 @@
 #
 # The companion APK the release ships (COMPANION_APK, checked against its
 # pin by scripts/fetch_companion.py when it was downloaded) goes beside the
-# program, with packaging/COMPANION.txt; so does the phone audio's helper
-# (AUDIO_JAR, scripts/fetch_companion.py --audio).
+# program, with packaging/COMPANION.txt; so do the ADB helpers' jars - the
+# phone audio's (AUDIO_JAR, scripts/fetch_companion.py --audio) and the ADB
+# fast mode's (MIRROR_JAR, --mirror), each checked against its pin when it
+# was downloaded - and Cisco's OpenH264 binary licence (the program
+# downloads Cisco's binary only on the user's click; its licence asks that
+# its text be where licences are shown).
 #
-# Usage: COMPANION_APK=FILE AUDIO_JAR=FILE scripts/pack_release.sh BINARY NAME OUTDIR THIRD_PARTY [linux]
+# Usage: COMPANION_APK=FILE AUDIO_JAR=FILE MIRROR_JAR=FILE scripts/pack_release.sh BINARY NAME OUTDIR THIRD_PARTY [linux]
 #   BINARY       the built program
 #   NAME         the archive's name without .tar.gz (and its folder's)
 #   OUTDIR       where NAME.tar.gz goes
@@ -31,11 +35,17 @@ case "$APK_NAME" in
     axross-android-companion-*.apk) ;;
     *) echo "::error::$APK_NAME is not a companion APK's name" >&2; exit 1 ;;
 esac
-JAR="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
-JAR_NAME="$(basename -- "$JAR")"
-case "$JAR_NAME" in
+AUDIO="${AUDIO_JAR:?AUDIO_JAR: the phone audio helper the release ships (scripts/fetch_companion.py --audio)}"
+MIRROR="${MIRROR_JAR:?MIRROR_JAR: the fast mode helper the release ships (scripts/fetch_companion.py --mirror)}"
+AUDIO_NAME="$(basename -- "$AUDIO")"
+MIRROR_NAME="$(basename -- "$MIRROR")"
+case "$AUDIO_NAME" in
     axross-adb-audio-*.jar) ;;
-    *) echo "::error::$JAR_NAME is not the audio helper's name" >&2; exit 1 ;;
+    *) echo "::error::$AUDIO_NAME is not the audio helper's name" >&2; exit 1 ;;
+esac
+case "$MIRROR_NAME" in
+    axross-adb-mirror-*.jar) ;;
+    *) echo "::error::$MIRROR_NAME is not the fast mode helper's name" >&2; exit 1 ;;
 esac
 
 STAGE="$(mktemp -d)"
@@ -47,7 +57,9 @@ install -m 0644 -- "$HERE/LICENSE" "$DIR/LICENSE"
 install -m 0644 -- "$THIRD" "$DIR/THIRD_PARTY_LICENSES.md"
 install -m 0644 -- "$APK" "$DIR/$APK_NAME"
 install -m 0644 -- "$HERE/packaging/COMPANION.txt" "$DIR/COMPANION.txt"
-install -m 0644 -- "$JAR" "$DIR/$JAR_NAME"
+install -m 0644 -- "$AUDIO" "$DIR/$AUDIO_NAME"
+install -m 0644 -- "$MIRROR" "$DIR/$MIRROR_NAME"
+install -m 0644 -- "$HERE/docs/OPENH264-BINARY-LICENSE.txt" "$DIR/OPENH264-BINARY-LICENSE.txt"
 PYTHON="$(command -v python3 || command -v python)"
 "$PYTHON" "$HERE/scripts/release_docs.py" "$DIR"
 if [ "$KIND" = linux ]; then
@@ -59,6 +71,6 @@ tar -C "$STAGE" -czf "$OUTDIR/$NAME.tar.gz" "$NAME"
 echo ">>> $OUTDIR/$NAME.tar.gz"
 LISTED="$(tar -tzf "$OUTDIR/$NAME.tar.gz")"
 echo "$LISTED"
-for f in "$(basename -- "$BINARY")" LICENSE THIRD_PARTY_LICENSES.md README.md SECURITY.md CHANGELOG.md "$APK_NAME" COMPANION.txt "$JAR_NAME"; do
+for f in "$(basename -- "$BINARY")" LICENSE THIRD_PARTY_LICENSES.md README.md SECURITY.md CHANGELOG.md "$APK_NAME" COMPANION.txt "$AUDIO_NAME" "$MIRROR_NAME" OPENH264-BINARY-LICENSE.txt; do
     grep -qx -- "$NAME/$f" <<<"$LISTED" || { echo "::error::$f missing from $NAME.tar.gz" >&2; exit 1; }
 done

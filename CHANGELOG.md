@@ -7,14 +7,15 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## 0.2.0-preview.1 - unreleased
 
-A preview of 0.2.0: Wireless ADB, a tab of its own for the companion,
+A preview of 0.2.0: the live view much faster (H.264, the ADB fast
+mode), Wireless ADB, a tab of its own for the companion,
 wake and unlock from the computer, the Modem tab, why messages are
 missing and RCS chats, the phone's sound on the computer, files from
 phone to phone and actions on several phones at once. It needs the
-companion 0.3.0 (protocol 2, revision 5, and the phone audio's helper),
-which is not released yet: until its SHA-256 and the helper's are pinned,
-a release build refuses to compile (debug builds and the tests use the
-fakes).
+companion 0.3.0 (protocol 2, revision 5, and its ADB helpers' jars),
+which is not released yet: until its SHA-256 and each helper's are
+pinned, a release build refuses to compile (debug builds and the tests
+use the fakes).
 
 ### Wireless ADB
 
@@ -221,6 +222,89 @@ fakes).
 - A phone's connection that changes cancels every job that acts on it,
   in any phone's pane (a phone-to-phone job, a several-phones row).
 
+### The live view, much faster
+
+The live view, much faster: H.264 through Cisco's OpenH264, an ADB fast
+mode, a pipeline that never polls and decodes only what is shown, touch as
+it happens. Numbers from `cargo run --release --example bench_stream`
+(the fakes, a 1080x2400 phone; before = 0.1.1, after = this release's
+code, measured 2026-12-04 on the perf-stream branch):
+
+| mode | pictures/s | phone to display (median) | tap to picture (median) | CPU per picture |
+|---|---|---|---|---|
+| screenshots over ADB | 2.5 -> 9.2 | 19 -> 10 ms | 449 -> 151 ms | 13.0 -> 11.0 ms |
+| companion, JPEG | 20 -> 30 | 12 -> 10 ms | 50-101 -> 34 ms | 3.7 -> 2.0 ms |
+| companion, H.264 | new: 58 | 10 ms | 33 ms | 2.4 ms |
+| ADB fast mode | new: 60 | 11 ms | 34 ms | 2.5 ms |
+
+The window paints once per picture (0.1.1: 44 frames a second for a
+30-pictures stream; now one frame per picture shown) and not at all for a
+stream on another tab (40 -> 0.2 frames a second). The GUI thread spends
+0.13-0.19 ms a frame on the view. The H.264 rows decode with buddy-fake's
+fixture decoder, not OpenH264; the fakes run in the same process, so CPU
+includes them.
+
+- **H.264 with Cisco's OpenH264…** (decision D2): on that click only,
+  after a notice with Cisco's licence, Cisco's own OpenH264 2.7.0 for this
+  computer from ciscobinary.openh264.org (https, that host only), its
+  `.bz2` and the library pinned by SHA-256 per platform, unpacked by the
+  program's own bzip2 decoder, loaded at run time and checked again before
+  every load; a switch turns it off and on ("OpenH264 Video Codec provided
+  by Cisco Systems, Inc."). The licence ships in every archive
+  (OPENH264-BINARY-LICENSE.txt). The pins are written by
+  `scripts/pin_openh264.py`; all six platforms' were checked again against
+  the SHA-256 files Cisco publishes beside its binaries. A release build
+  refuses to compile without them for its platform. The library is kept
+  0600 in a 0700 folder, and one that is a link or that another user
+  could change is not loaded.
+- **JPEG stays the fallback:** without OpenH264, with its switch off, or
+  when H.264 does not decode here (no decoder, three key frames in a row
+  that fail, or no picture for 8 s while frames come) - then the view
+  starts a JPEG stream by itself and says why (the phone asks for its
+  screen once more: one consent is one stream).
+- **Fast mode over ADB…** - an explicit choice with a notice each time:
+  the companion's `axross-adb-mirror` helper, pinned by SHA-256, checked
+  before every push and on the phone, run with `app_process` and shell
+  rights for the session (it deletes itself; nothing is installed):
+  MediaCodec H.264 at up to 60 pictures a second, input through the
+  InputManager, touch streamed. The companion's switches do not apply,
+  and the view says so while it runs. The release archives carry the
+  helper; "Get the helper" downloads it from the companion's GitHub
+  release (pinned). The helper's stderr lines, which adbd mixes in before
+  its `READY`, are passed over (a helper that warned first no longer
+  fails to start); a helper that refuses is said with its reason at once.
+  H.264 that does not decode ends the fast mode with the reason; a
+  protected screen stays black and is said, as with the companion. The
+  helper comes with companion 0.3.0: until its SHA-256 is pinned here the
+  fast mode is unavailable, and a release build is refused.
+- **The pipeline** (design 9.2): a queue of four that never waits (JPEG
+  drops the oldest; H.264 drops to the next key frame and asks for one),
+  one decoder thread that makes a picture of the newest frame only,
+  decoded straight into the texture's pixel layout (no conversion, no
+  copy on the GUI thread), the texture written in place and only in the
+  rows that changed, an unchanged picture not handed over at all, and no
+  33 ms polling repaint: the window paints when a picture comes.
+- **The companion's stream:** H.264 at up to 60 pictures a second with
+  companion 0.2.0 and 0.2.1, once OpenH264 is there. Where a companion
+  offers the screen additions (by capability - no released companion has
+  them yet; companion 0.3.0's protocol revision 5 is the Modem tab's and
+  the messages'), the bit rate and size adapt to dropped pictures,
+  latency and decode time (`screen.adapt`), the phone-to-picture latency
+  is measured (`screen.clock`), and touch goes as it happens
+  (`input.touch`).
+- **Screenshots over ADB** (no companion): raw `screencap` instead of PNG
+  (nothing to compress on the phone), two in flight, decoded here; PNG
+  only where the raw format is not one this program reads.
+- **Input:** a drag's moves are merged when they wait; the status line
+  shows the input-to-picture time of the last tap.
+- **Recording** keeps the real time (a still screen repeats its picture)
+  and records H.264 streams too (JPEG made by the recorder).
+- **Benchmarks:** `examples/bench_stream.rs` (fps, latency, tap-to-photon,
+  CPU, memory per mode) and `examples/bench_app.rs` (start-up, idle frames
+  per tab, a 5000-entry listing, pull/push); buddy-fake has a bench screen,
+  an H.264 test stream of its own (I_PCM + P_Skip, with a decoder for that
+  subset) and the fast mode's helper.
+
 ### The release, the tests
 
 - **A pre-release version** (`0.2.0-preview.1`): published as a GitHub
@@ -231,8 +315,10 @@ fakes).
   latest; the macOS bundle's versions are X.Y.Z (docs/RELEASING.md, "A
   pre-release").
 - **The companion 0.3.0** is the release the live view needs
-  (`setup::NEEDED_RELEASE`); its digest and the audio helper's are pinned
-  once it is out.
+  (`setup::NEEDED_RELEASE`); its digest and each ADB helper's are pinned
+  once it is out. The release archives carry the helpers' jars beside the
+  program (`scripts/fetch_companion.py --audio | --mirror`, each checked
+  against its pin), and the release gate refuses while any pin is empty.
 - **Tests:** the waits on workers in the GUI tests fail only after four
   times their limit on a loaded machine (v0.1.2's release build missed
   `until(5 s, "said")` once on ubuntu); every frame's CPU and wall budget

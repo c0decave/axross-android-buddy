@@ -455,6 +455,7 @@ dependencies = [
  "axross-buddy-modem",
  "axross-buddy-rt",
  "buddy-fake",
+ "bytemuck",
  "cpal",
  "crossbeam-channel",
  "dirs",
@@ -530,7 +531,13 @@ dependencies = [
 name = "axross-buddy-media"
 version = "0.2.0-preview.1"
 dependencies = [
+ "bytemuck",
  "image",
+ "libloading",
+ "log",
+ "ring",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

@@ -786,6 +786,34 @@ The companion already implements both codecs (`screen.start {codec}`); the clien
 - **Recording:** H.264 access units go into MP4 (avc1, our own small ISO-BMFF writer:
   ftyp/moov/mdat with a fragmented-MP4 option so a crash keeps what was written). Files are 0600.
 
+**Done (perf-stream, 2026-12):**
+
+- H.264 through Cisco's OpenH264 **2.7.0** binary (`crates/buddy-media/src/openh264.rs`): the
+  `.bz2` from `ciscobinary.openh264.org` on the user's click (after a notice with Cisco's
+  licence, `docs/OPENH264-BINARY-LICENSE.txt`), its SHA-256 and the library's pinned per
+  platform (`scripts/pin_openh264.py` writes them; a release build refuses to compile
+  without them for its target), unpacked by our own bzip2 decoder, the library's SHA-256 and
+  version checked again before every `dlopen` (libloading). Errors are not concealed
+  (`ERROR_CON_DISABLE`): a damaged picture waits for the next key frame, which is asked for.
+- The pipeline (`src/media.rs`, design 9.2): a queue of four that never waits (JPEG drops
+  the oldest; H.264 drops to the next key frame, `MediaGate`), one decoder thread per stream
+  that makes a picture of the newest frame only, pictures in egui's `Color32` layout
+  (`buddy_media::Px`) so the decoded buffer becomes the texture's image without a copy, a
+  `FrameSlot` that wakes the window once, the texture written in place (`set_partial`) and
+  only in the rows that changed; an unchanged picture is not handed over. No polling repaint.
+- Recording stays MJPEG AVI (the recorder encodes JPEG from H.264 pictures, at the stream's
+  real time); MP4 is not done.
+- H.264 that does not decode here (no decoder, `H264_GIVE_UP_KEYS` key frames in a row,
+  nothing for `H264_GIVE_UP_AFTER` while frames come) is given up by the decoder
+  (`Media::h264_broken`): the companion's view starts a JPEG stream instead (said; the phone
+  asks for its screen again), the fast mode ends with the reason.
+- The ADB fast mode: axross-android-companion's `docs/ADB-MIRROR.md` (branch screen-helper,
+  companion 0.3.0). The helper's answer line is the first `READY`/`ERROR` line: adbd's
+  `exec:` mixes its stderr in, so lines before it are passed over (at most 32 lines, 4 KiB),
+  as for the audio helper. The companion's screen additions (`screen.adapt`, `screen.clock`,
+  `input.touch`) are used by capability; their protocol revision is still to be numbered
+  (revision 5 is taken by telephony.info and messages.stats).
+
 ---
 
 ### 6.1 Themes and designs

@@ -19,3 +19,12 @@ name = "buddy_media"
 
 [dependencies]
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "bmp"] }
+# (all four in the lock and the reviewed baseline already: image's JPEG
+# decoder used directly - RGBA out, no conversion; the pixels' layout for
+# the textures; OpenH264 loaded at run time; SHA-256 of its pins)
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std", "x86", "neon"] }
+zune-core = { version = "0.5.3", default-features = false, features = ["std"] }
+bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
+libloading = "0.8.9"
+ring = "0.17.14"
+log = "0.4.35"

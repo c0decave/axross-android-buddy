@@ -156,8 +156,11 @@ the tabs are its **Screen**, **Messages**, **Files**, **Network**,
 phone: click to tap, drag to swipe, type to type. **View → Settings…**
 picks the theme.
 
-Without the companion the screen is mirrored slowly over ADB, and taps go
-through `adb shell input`.
+Without the companion the screen is mirrored with screenshots over ADB,
+and taps go through `adb shell input`; **Fast mode over ADB…** (your
+explicit choice: a helper with shell rights, the companion's switches do
+not apply) streams it at up to 60 pictures a second. **H.264 with Cisco's
+OpenH264…** makes the view smoother (a download from Cisco on that click).
 
 ### 7. Updates
 

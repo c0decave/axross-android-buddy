@@ -78,6 +78,11 @@ pub struct Phone {
     pub screencap: Vec<u8>,
     /// The phone-audio helper (crate::audio).
     pub audio: crate::audio::FakeAudio,
+    /// A bench screen (examples/bench_stream.rs): `screencap` and the
+    /// companion's stream give its numbered pictures instead.
+    pub bench: Option<std::sync::Arc<crate::screen::BenchScreen>>,
+    /// The ADB fast mode's helper (crate::mirror).
+    pub mirror: crate::mirror::FakeMirror,
     pub reboots: Vec<String>,
     /// Commands run (as the fake parsed them, words joined by spaces).
     pub commands: Vec<String>,
@@ -283,6 +288,8 @@ impl Phone {
             boot_id: "8b2c6a0e-0000-4000-8000-00000000b007".into(),
             screencap: PNG_1X1.to_vec(),
             audio: Default::default(),
+            bench: None,
+            mirror: Default::default(),
             reboots: Vec::new(),
             commands: Vec::new(),
             installed: Vec::new(),

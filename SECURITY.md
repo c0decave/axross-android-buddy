@@ -278,8 +278,9 @@ the companion sessions and the jobs (labels only), never what was in them
 ## Network access
 
 The program talks to the adb server on this computer and to nothing on the
-network - with two exceptions: the update check, only once you allowed it
-([Updates](#updates)), and, on an explicit click only, **Download from
+network - with these exceptions: the update check, only once you allowed it
+([Updates](#updates)), and, each on an explicit click only, the OpenH264
+download and the fast mode's helper (below) and **Download from
 GitHub and install** on the companion card fetches the companion APK from
 its GitHub release by its tag
 (`https://github.com/c0decave/axross-android-companion/releases/download/v0.3.0/axross-android-companion-0.3.0.apk`).
@@ -302,6 +303,21 @@ Pairing makes the phone trust this computer's ADB key; pairing codes and
 QR passwords are never logged or saved. `adb tcpip` (for old phones, on a
 click, with a warning) leaves the phone listening for ADB on the network
 until it restarts - the phone still asks before it trusts another computer.
+
+**H.264 with Cisco's OpenH264…** (the Screen tab), after a notice with
+Cisco's licence and its own click, downloads Cisco's OpenH264 2.7.0 for
+this computer from `https://ciscobinary.openh264.org/` - that host only,
+https only, at most 16 MB - checks the `.bz2` and the library in it
+against the SHA-256 pinned in the program (the six platforms' pins were
+compared with the SHA-256 files Cisco publishes beside its binaries),
+keeps the library in the cache folder (0600, in a 0700 folder on Unix),
+and checks it again before every load; a library file that is a link, or
+that another user could change (its file or folder writable by group or
+others, or not the user's own), is not loaded. It decodes the live view's
+pictures only; if it fails on a stream, the view goes back to JPEG.
+**Get the helper** in the fast mode's notice downloads the fast mode's
+helper from the companion's GitHub release (the GitHub rules
+above, its own pinned SHA-256).
 
 ### Updates
 
@@ -355,3 +371,37 @@ networks need:
   it.
 - **To turn it off:** start the program with `NO_PROXY=*` (for example
   `NO_PROXY=* axross-android-buddy`), or without the proxy variables.
+
+## The ADB fast mode
+
+**Fast mode over ADB…** is your explicit choice, with a notice each time:
+the companion's `axross-adb-mirror` helper (pinned SHA-256, checked before
+every push and again with `sha256sum` on the phone) runs for the session
+in `/data/local/tmp` with ADB's shell rights. It reads the screen and
+injects input without the companion: **the companion's switches and
+Android's screen-capture consent do not apply**, and the phone shows no
+notice - the view says so while it runs. It listens on an abstract socket
+with a random name and takes only a peer with the shell's (or root's)
+uid; it deletes its jar once started, the program removes it again at the
+end, and nothing is installed or logged.
+
+- **Explicit opt-in, never a fallback:** the fast mode starts only from
+  its notice's own button, each time; it is not remembered, and no failure
+  of the companion or of H.264 starts it.
+- **Shell rights:** the helper can do what `adb shell` can - read the
+  screen, inject any input - so it bypasses the companion's phone-side
+  switches and consents. Use it only on your own phone; the companion's
+  model (the phone's user decides) does not hold while it runs.
+- **What it still keeps:** it creates its virtual display without the
+  "secure" flag, so protected windows (FLAG_SECURE) stay black - the view
+  says so as with the companion, never works around it.
+- **The helper's pin:** the program refuses a helper whose SHA-256 is not
+  the one compiled in; until the companion 0.3.0 release that carries it
+  is out, no SHA-256 is pinned and the fast mode is unavailable (a
+  release build of the program refuses to compile). Debug builds and the
+  tests use a fake helper with a test pin (`BUDDY_MIRROR_TEST_PIN`, read
+  in debug builds only).
+- **Its output:** only its answer line (`READY`/`ERROR`) is read from its
+  stdout; its stderr "what failed" lines, which adbd mixes in, are passed
+  over and never logged.
+

@@ -17,7 +17,9 @@ use egui::{Pos2, Rect, RichText, Sense, Ui, Vec2};
 
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs, Pane};
-use crate::link::{self, Cmd2, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState};
+use crate::link::{
+    self, Cmd2, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState, TouchPhase,
+};
 use crate::ops;
 
 /// A press held this long without moving is a long press.
@@ -28,6 +30,8 @@ pub const TAP_SLOP: f32 = 0.015;
 struct Press {
     since: Instant,
     points: Vec<(f32, f32)>,
+    /// Sent as a touch stream (down went at the press).
+    streamed: bool,
 }
 
 pub struct ScreenPane {
@@ -35,7 +39,28 @@ pub struct ScreenPane {
     texture: Option<egui::TextureHandle>,
     /// The picture shown: its sequence number (only ever grows).
     pub shown_seq: u64,
+    /// The slot's version last taken.
+    slot_seen: u64,
+    /// The link's number of the picture in the texture (its bands are
+    /// against it; 0 after a start).
+    media_seq: u64,
+    /// Input sent, waiting for the next picture: tap-to-photon, roughly
+    /// (the time from the input to the first picture shown after it).
+    input_at: std::cell::Cell<Option<Instant>>,
+    /// The last tap-to-photon, in ms.
+    pub tap_to_photon: Option<u32>,
+    /// The ADB fast mode's notice is open (it starts only from there).
+    fast_ask: bool,
+    /// The OpenH264 notice is open (the download starts only from there).
+    h264_ask: bool,
+    /// The view runs in the fast mode.
+    pub fast: bool,
+    /// The user's H.264 switch (settings): the companion streams H.264 when
+    /// OpenH264 is loaded.
+    pub h264: bool,
     pub frames_shown: u64,
+    /// The picture shown (the benchmark reads it: examples/bench_stream.rs).
+    pub shown_image: Option<Arc<egui::ColorImage>>,
     pub size: [u32; 2],
     last_jpeg: Option<Arc<Vec<u8>>>,
     pub state: LinkState,
@@ -108,7 +133,16 @@ impl Default for ScreenPane {
             link: None,
             texture: None,
             shown_seq: 0,
+            slot_seen: 0,
+            media_seq: 0,
+            input_at: std::cell::Cell::new(None),
+            tap_to_photon: None,
+            fast_ask: false,
+            h264_ask: false,
+            fast: false,
+            h264: true,
             frames_shown: 0,
+            shown_image: None,
             size: [0, 0],
             last_jpeg: None,
             state: LinkState::Stopped,
@@ -171,9 +205,13 @@ impl ScreenPane {
         }
         opts.use_companion = self.use_companion;
         opts.keep_awake = self.keep_awake;
+        opts.fast = self.fast;
+        opts.h264 = self.h264;
         opts.trust.allow_unpinned |= self.allow_unpinned;
         opts.trust.accept = self.accept;
         self.state = LinkState::Starting;
+        self.slot_seen = 0;
+        self.media_seq = 0;
         self.link = Some(link::start(jobs, key.clone(), dev.clone(), opts));
         self.enter_sent = None;
     }
@@ -185,6 +223,8 @@ impl ScreenPane {
         // (the phone audio goes with the view)
         self.audio.stop();
         self.adb_control = false;
+        // (the fast mode is chosen anew each time: never kept)
+        self.fast = false;
         self.state = LinkState::Stopped;
         // (the mirror's notifications are memory only: gone with the view)
         self.mirror = false;
@@ -257,50 +297,60 @@ impl ScreenPane {
 
     pub fn send(&self, c: Cmd2) {
         if let Some(l) = &self.link {
+            if c.input_name().is_some() && self.input_at.get().is_none() {
+                self.input_at.set(Some(Instant::now()));
+            }
             l.send(c);
         }
     }
 
     /// The newest picture into the texture (the upload only: decoded on
-    /// the worker). The old one stays until then.
+    /// the worker, in the texture's own layout). The texture is kept and
+    /// written in place; a picture that changed in a band of rows since
+    /// the one shown writes only those rows. The old one stays until then.
     fn take_frame(&mut self, ctx: &egui::Context) {
         let Some(l) = &self.link else { return };
-        let mut newest = None;
-        while let Ok(f) = l.frames.try_recv() {
-            newest = Some(f);
-        }
-        let Some(f) = newest else { return };
-        if f.seq <= self.shown_seq {
+        // (later pictures wake the window again)
+        l.repaint.frame_start();
+        let Some(f) = l.media.slot.take_if_newer(&mut self.slot_seen) else {
             return;
-        }
+        };
         // (the shared picture as it is: never copied here, also while a
         // recording holds it too)
-        let image = f.image;
-        if !crate::texture::fits(ctx, &image) {
+        if !crate::texture::fits(ctx, &f.image) {
             // (a picture the GPU can't take: skipped, never a panic)
             return;
         }
+        let opts = egui::TextureOptions::LINEAR;
         match &mut self.texture {
-            Some(t) => t.set(image, egui::TextureOptions::LINEAR),
-            None => {
-                self.texture =
-                    Some(ctx.load_texture("live-view", image, egui::TextureOptions::LINEAR))
-            }
+            Some(t) if t.size() == f.image.size => match &f.band {
+                Some((y, band)) if f.prev_seq == self.media_seq && self.media_seq != 0 => {
+                    t.set_partial([0, *y], band.clone(), opts)
+                }
+                _ => t.set_partial([0, 0], f.image.clone(), opts),
+            },
+            Some(t) => t.set(f.image.clone(), opts),
+            None => self.texture = Some(ctx.load_texture("live-view", f.image.clone(), opts)),
         }
-        self.shown_seq = f.seq;
+        self.shown_image = Some(f.image.clone());
+        self.media_seq = f.seq;
+        // (the pane's own count: it only grows, across restarts too)
+        self.shown_seq += 1;
         self.frames_shown += 1;
         self.size = f.size;
+        if let Some(t) = self.input_at.take() {
+            self.tap_to_photon = Some(t.elapsed().as_millis().min(60_000) as u32);
+        }
         if f.jpeg.is_some() {
-            self.last_jpeg = f.jpeg;
+            self.last_jpeg = f.jpeg.clone();
+        } else {
+            self.last_jpeg = None;
         }
     }
 
     pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, pc: &Path) {
+        // (no polling: a picture wakes the window when it is ready)
         self.take_frame(ui.ctx());
-        if self.link.is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(33));
-        }
         if let Some(t) = self.copy_out.take() {
             // (this computer's clipboard; never logged or kept)
             ui.ctx().copy_text(t);
@@ -316,6 +366,8 @@ impl ScreenPane {
         self.toolbar(ui, jobs, key, dev, pc);
         let live = self.link.is_some();
         self.audio.ui(ui, jobs, key, dev, live);
+        self.fast_notice(ui, jobs, key, dev);
+        self.codec_row(ui, jobs);
         self.messenger_bar(ui, pc);
         if let Some(t) = &self.secure {
             let pal = crate::theme::palette(ui.ctx());
@@ -366,6 +418,16 @@ impl ScreenPane {
                 }
                 ui.checkbox(&mut self.use_companion, "through the companion")
                     .on_hover_text("Off: screenshots over ADB only (slow, no companion needed)");
+                if ui
+                    .button("Fast mode over ADB…")
+                    .on_hover_text(
+                        "Up to 60 pictures a second over ADB alone: a helper with shell rights, \
+                         the companion's switches do not apply - you are asked first",
+                    )
+                    .clicked()
+                {
+                    self.fast_ask = true;
+                }
             } else if ui.button("⏹ Stop").clicked() {
                 self.stop();
             }
@@ -477,6 +539,194 @@ impl ScreenPane {
         });
     }
 
+    /// The fast mode: asked for with what it means (it bypasses the
+    /// companion's switches, as "Mirror with ADB screenshots" does), said
+    /// while it runs.
+    fn fast_notice(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let pal = crate::theme::palette(ui.ctx());
+        if self.info.as_ref().is_some_and(|i| i.fast) && self.link.is_some() {
+            ui.label(
+                RichText::new(
+                    "Fast mode: a helper with ADB's shell rights mirrors and steers this phone - \
+                     the companion's switches and Android's capture consent do not apply.",
+                )
+                .color(pal.warn),
+            );
+            return;
+        }
+        if !self.fast_ask || self.link.is_some() {
+            return;
+        }
+        let h264 = crate::openh264_get::status() == crate::openh264_get::Status::Ready && self.h264;
+        egui::Frame::new()
+            .fill(pal.notice_bg)
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(
+                        "The fast mode pushes a small helper to the phone (/data/local/tmp; it \
+                         removes itself, nothing is installed) and runs it with ADB's shell \
+                         rights: it reads the screen and taps, swipes and types by itself. The \
+                         companion's switches and Android's screen-capture consent do not apply, \
+                         and the phone shows no notice that its screen is shared. Use it only on \
+                         your own phone.",
+                    )
+                    .color(pal.notice_text),
+                );
+                if !h264 {
+                    ui.label(
+                        RichText::new("It needs H.264: turn on OpenH264 below first.")
+                            .color(pal.warn),
+                    );
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            h264,
+                            egui::Button::new("Start the fast mode (shell rights)"),
+                        )
+                        .clicked()
+                    {
+                        self.fast_ask = false;
+                        self.fast = true;
+                        self.start(jobs, key, dev);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.fast_ask = false;
+                    }
+                    if ui
+                        .small_button("Get the helper")
+                        .on_hover_text(format!(
+                            "{} from the companion's GitHub release (pinned SHA-256); \
+                             a release of this program carries it already",
+                            crate::fastmode::jar_name(crate::fastmode::MIRROR_RELEASE)
+                        ))
+                        .clicked()
+                    {
+                        let key = key.clone();
+                        jobs.spawn("fast-helper", move |jobs| {
+                            let r = crate::fastmode::download()
+                                .map(|p| format!("kept in {}", p.display()));
+                            jobs.send(
+                                crate::jobs::Event::Link {
+                                    key,
+                                    link: 0,
+                                    ev: LinkEvent::Done("Fast mode's helper".into(), r),
+                                },
+                                None,
+                            );
+                        });
+                    }
+                });
+            });
+    }
+
+    /// The picture's codec: JPEG, or H.264 through Cisco's OpenH264 once the
+    /// user downloaded it (asked first, Cisco's licence shown; a switch to
+    /// turn it off and on again; Cisco's line where the switch is).
+    fn codec_row(&mut self, ui: &mut Ui, jobs: &Jobs) {
+        use crate::openh264_get::{LICENCE, Status, status};
+        use buddy_media::openh264::{PROVIDED_BY, VERSION_TEXT};
+        static CHECKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let st = status();
+        if st == Status::Unknown && !CHECKED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            jobs.spawn("openh264-check", |_| crate::openh264_get::check_and_load());
+        }
+        let pal = crate::theme::palette(ui.ctx());
+        ui.horizontal_wrapped(|ui| {
+            match &st {
+                Status::Ready => {
+                    ui.checkbox(&mut self.h264, "H.264")
+                        .on_hover_text("From the next start of the view; off: JPEG");
+                    ui.label(RichText::new(PROVIDED_BY).weak());
+                }
+                Status::NotPinned => {
+                    ui.label(
+                        RichText::new("JPEG (this build has no pinned OpenH264 for this computer)")
+                            .weak(),
+                    );
+                }
+                Status::Downloading | Status::Loading | Status::Unknown => {
+                    ui.label(RichText::new("H.264: getting OpenH264 ready…").weak());
+                }
+                Status::Absent | Status::Failed(_) => {
+                    if ui
+                        .button("H.264 with Cisco's OpenH264…")
+                        .on_hover_text("Smoother and lighter than JPEG; asks first")
+                        .clicked()
+                    {
+                        self.h264_ask = true;
+                    }
+                    if let Status::Failed(e) = &st {
+                        error_label(ui, &format!("OpenH264: {e}"));
+                    }
+                }
+            }
+            if let Some(l) = &self.link {
+                let s = l.media.stats.get();
+                if !s.codec.is_empty() {
+                    let mut t = format!(
+                        "{} · {:.0} pictures/s · {:.0} kbit/s · decoding {:.1} ms",
+                        s.codec, s.fps, s.kbps, s.decode_ms
+                    );
+                    if let Some(lat) = s.latency_ms {
+                        t.push_str(&format!(" · phone to picture {lat:.0} ms"));
+                    }
+                    if let Some(tp) = self.tap_to_photon {
+                        t.push_str(&format!(" · input to picture {tp} ms"));
+                    }
+                    if s.dropped > 0 {
+                        t.push_str(&format!(" · {} let go", s.dropped));
+                    }
+                    ui.label(RichText::new(t).weak().small());
+                }
+            }
+        });
+        if self.h264_ask && matches!(st, Status::Absent | Status::Failed(_)) {
+            egui::Frame::new()
+                .fill(pal.notice_bg)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "H.264 needs Cisco's OpenH264 decoder. On your click this program \
+                             downloads Cisco's own build of OpenH264 {VERSION_TEXT} for this \
+                             computer from ciscobinary.openh264.org - and from nowhere else - \
+                             checks it against the SHA-256 built into this program, and keeps it \
+                             in its cache folder. It is used only for the live view, and you can \
+                             turn it off here at any time. {PROVIDED_BY}"
+                        ))
+                        .color(pal.notice_text),
+                    );
+                    egui::CollapsingHeader::new("Cisco's licence for the OpenH264 binary").show(
+                        ui,
+                        |ui| {
+                            egui::ScrollArea::vertical()
+                                .max_height(220.0)
+                                .show(ui, |ui| ui.label(RichText::new(LICENCE).small()));
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                crate::companion_get::CAN_DOWNLOAD,
+                                egui::Button::new("Download from ciscobinary.openh264.org"),
+                            )
+                            .clicked()
+                        {
+                            self.h264_ask = false;
+                            jobs.spawn("openh264-download", |_| {
+                                crate::openh264_get::download_and_load()
+                            });
+                        }
+                        if ui.button("Not now").clicked() {
+                            self.h264_ask = false;
+                        }
+                    });
+                });
+        }
+    }
+
     fn restart(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         self.stop();
         self.start(jobs, key, dev);
@@ -515,6 +765,16 @@ impl ScreenPane {
                 {
                     self.use_companion = false;
                     self.restart(jobs, key, dev);
+                }
+                if ui
+                    .button("Fast mode over ADB…")
+                    .on_hover_text(
+                        "A helper with shell rights: the companion's switches do not apply",
+                    )
+                    .clicked()
+                {
+                    self.stop();
+                    self.fast_ask = true;
                 }
             });
         }
@@ -678,29 +938,47 @@ impl ScreenPane {
         )
     }
 
-    /// Press, move, release: a tap, a long press or a swipe.
+    /// Press, move, release: a tap, a long press or a swipe - or, where
+    /// the link takes it ([`LinkInfo::touch`]: the fast mode, the
+    /// companion's input.touch), the touch itself as it happens (down,
+    /// the moves - at most one a frame, the link sends only the newest of
+    /// those waiting - up).
     fn pointer(&mut self, ui: &Ui, response: &egui::Response, rect: Rect) {
         let down = response.is_pointer_button_down_on();
         let pos = ui.input(|i| i.pointer.interact_pos());
+        let stream = self.info.as_ref().is_some_and(|i| i.touch);
         if down {
             response.request_focus();
             if let Some(p) = pos {
                 let f = Self::frac(rect, p);
+                let mut send = None;
                 match &mut self.press {
                     None => {
                         self.press = Some(Press {
                             since: Instant::now(),
                             points: vec![f],
-                        })
+                            streamed: stream,
+                        });
+                        if stream {
+                            send = Some(Cmd2::Touch(TouchPhase::Down, f.0, f.1));
+                        }
                     }
                     Some(pr) => {
                         let last = *pr.points.last().unwrap();
-                        if (f.0 - last.0).abs() + (f.1 - last.1).abs() > 0.004
-                            && pr.points.len() < 256
-                        {
+                        let moved = (f.0 - last.0).abs() + (f.1 - last.1).abs();
+                        if pr.streamed && moved > 0.001 {
+                            pr.points.push(f);
+                            if pr.points.len() > 256 {
+                                pr.points.remove(1);
+                            }
+                            send = Some(Cmd2::Touch(TouchPhase::Move, f.0, f.1));
+                        } else if moved > 0.004 && pr.points.len() < 256 {
                             pr.points.push(f);
                         }
                     }
+                }
+                if let Some(c) = send {
+                    self.send(c);
                 }
             }
         } else if let Some(pr) = self.press.take() {
@@ -708,7 +986,9 @@ impl ScreenPane {
             let first = pr.points[0];
             let last = *pr.points.last().unwrap();
             let moved = (last.0 - first.0).abs().max((last.1 - first.1).abs());
-            let cmd = if moved < TAP_SLOP {
+            let cmd = if pr.streamed {
+                Cmd2::Touch(TouchPhase::Up, last.0, last.1)
+            } else if moved < TAP_SLOP {
                 if ms >= LONG_PRESS_MS {
                     Cmd2::LongPress(first.0, first.1, ms as u64)
                 } else {

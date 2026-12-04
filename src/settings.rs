@@ -76,6 +76,9 @@ pub struct Settings {
     /// when read (crate::wifi::KnownPhone::valid).
     #[serde(deserialize_with = "lenient_known")]
     pub wifi_phones: Vec<crate::wifi::KnownPhone>,
+    /// H.264 through Cisco's OpenH264, once the user downloaded it (the
+    /// switch Cisco's licence asks for: on, off, on again).
+    pub h264: bool,
 }
 
 /// The known Wi-Fi phones: entries of the wrong kind, or not valid, are
@@ -146,6 +149,7 @@ impl Default for Settings {
             apk_pc_folder: None,
             apk_phone_folder: None,
             wifi_phones: Vec::new(),
+            h264: true,
         }
     }
 }

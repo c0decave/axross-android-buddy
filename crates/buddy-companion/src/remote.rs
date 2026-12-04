@@ -29,7 +29,7 @@ impl Default for StreamParams {
         StreamParams {
             codec: Codec::Jpeg,
             max_size: 1280,
-            max_fps: 20,
+            max_fps: 30,
             quality: 70,
             bit_rate: 4_000_000,
         }
@@ -65,6 +65,51 @@ pub fn screen_stop(s: &Session) -> Result<(), Error> {
 
 pub fn screen_keyframe(s: &Session) -> Result<(), Error> {
     s.call("screen.keyframe", json!({}), QUICK).map(|_| ())
+}
+
+/// The capability `screen.clock`: the stream's clock now (us), the clock of
+/// MEDIA's `pts_us`.
+pub fn screen_clock(s: &Session) -> Result<u64, Error> {
+    let r = s.call("screen.clock", json!({}), QUICK)?;
+    r.get("now_us")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::Protocol("screen.clock: no time".into()))
+}
+
+/// A change of the running stream's settings (the capability `screen.adapt`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Adaptation {
+    pub bit_rate: Option<u32>,
+    pub max_size: Option<u32>,
+    pub max_fps: Option<u32>,
+}
+
+pub fn screen_adapt(s: &Session, a: Adaptation) -> Result<(), Error> {
+    let mut p = serde_json::Map::new();
+    if let Some(b) = a.bit_rate {
+        p.insert("bit_rate".into(), json!(b.clamp(250_000, 32_000_000)));
+    }
+    if let Some(m) = a.max_size {
+        p.insert(
+            "max_size".into(),
+            json!(if m == 0 { 0 } else { m.clamp(320, 4096) }),
+        );
+    }
+    if let Some(f) = a.max_fps {
+        p.insert("max_fps".into(), json!(f.clamp(1, 60)));
+    }
+    s.call("screen.adapt", Value::Object(p), QUICK).map(|_| ())
+}
+
+/// Revision 5 (`input.touch`): a touch as it happens - "down", "move",
+/// "up" or "cancel" at a point; answered at once, not when played.
+pub fn touch(s: &Session, action: &str, x: u32, y: u32) -> Result<(), Error> {
+    s.call(
+        "input.touch",
+        json!({"action": action, "point": [x, y]}),
+        gesture_timeout(0),
+    )
+    .map(|_| ())
 }
 
 /// A gesture is answered once Android has played it: its time plus a margin.

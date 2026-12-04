@@ -254,7 +254,12 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
     if let Some(cp) = name.strip_prefix("CLASSPATH=")
         && args.first().is_some_and(|a| a == b"app_process")
     {
-        // (the helpers started with app_process: the phone audio's)
+        // (the helpers started with app_process, told apart by their main
+        // class: the ADB fast mode's (crate::mirror), else the phone
+        // audio's (crate::audio), which refuses any other)
+        if args.get(2).is_some_and(|m| m == crate::mirror::MAIN.as_bytes()) {
+            return crate::mirror::app_process(slot, cp, &args[1..], &mut |b| sink.out(b));
+        }
         return crate::audio::app_process(slot, cp, &args[1..], &mut |b| sink.out(b));
     }
     match name.as_str() {
@@ -450,6 +455,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         // (the phone's input: recorded in `commands`; a lock screen, when
         // the phone has one, takes it)
         "input" => {
+            // (a bench screen shows the touch: tap-to-photon)
+            if let Some(b) = ph.lock().unwrap().bench.clone() {
+                b.touch();
+            }
             let a: Vec<String> = args.iter().map(|x| s(x)).collect();
             let r = match ph.lock().unwrap().keyguard.as_mut() {
                 Some(k) => k.input(&a),
@@ -956,8 +965,36 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         "screencap" => {
-            let png = ph.lock().unwrap().screencap.clone();
-            sink.out(&png)?;
+            let png = args.iter().any(|a| a == b"-p");
+            let bench = ph.lock().unwrap().bench.clone();
+            if let Some(b) = bench {
+                // (the bench screen's next picture, stamped as it leaves)
+                let i = b.next_index();
+                let out = if png {
+                    b.encoded(1, b.width, b.height, |p| {
+                        buddy_media::encode_png(p).unwrap()
+                    })[i]
+                        .clone()
+                } else {
+                    b.raw(i)
+                };
+                b.stamp(i);
+                sink.out(&out)?;
+                return Ok(0);
+            }
+            if png {
+                let png = ph.lock().unwrap().screencap.clone();
+                sink.out(&png)?;
+            } else {
+                // (raw: the phone's picture as raw pixels; one this fake
+                // cannot read goes as it is - a format the buddy does not
+                // know, which then asks for PNG)
+                let png = ph.lock().unwrap().screencap.clone();
+                match buddy_media::decode_png(&png) {
+                    Ok(p) => sink.out(&crate::screen::screencap_raw(&p))?,
+                    Err(_) => sink.out(&png)?,
+                }
+            }
             Ok(0)
         }
         "logcat" => logcat(slot, args, sink),

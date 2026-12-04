@@ -216,6 +216,23 @@ fn new_version() -> Version {
 /// The update's run of the new program ([`version_test`]) for the
 /// version it says ([`new_version`]).
 fn tester(p: &Path, _offered: Version) -> Result<(), String> {
+    // (on Windows the new program is this build: a pre-release one,
+    // 0.2.0-preview.1, says a version no release has - version_test takes
+    // only X.Y.Z, as releases are - so its answer is checked here)
+    if cfg!(windows) && env!("CARGO_PKG_VERSION").contains('-') {
+        let out = std::process::Command::new(p)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("the new program does not run here ({e})"))?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        let want = concat!("axross-android-buddy ", env!("CARGO_PKG_VERSION"));
+        return if out.status.success() && said.trim() == want {
+            Ok(())
+        } else {
+            Err(format!("the new program does not start here: {said:?}"))
+        };
+    }
     version_test(p, new_version())
 }
 

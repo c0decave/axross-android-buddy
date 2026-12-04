@@ -31,9 +31,17 @@ not OpenH264; the fakes run in the same process, so CPU includes them.
   program's own bzip2 decoder, loaded at run time and checked again before
   every load; a switch turns it off and on ("OpenH264 Video Codec provided
   by Cisco Systems, Inc."). The licence ships in every archive
-  (OPENH264-BINARY-LICENSE.txt). JPEG stays the fallback. The pins are
-  written by `scripts/pin_openh264.py` where Cisco's host is reachable; a
-  release build refuses to compile without them for its platform.
+  (OPENH264-BINARY-LICENSE.txt). The pins are written by
+  `scripts/pin_openh264.py`; all six platforms' were checked again against
+  the SHA-256 files Cisco publishes beside its binaries. A release build
+  refuses to compile without them for its platform. The library is kept
+  0600 in a 0700 folder, and one that is a link or that another user
+  could change is not loaded.
+- **JPEG stays the fallback:** without OpenH264, with its switch off, or
+  when H.264 does not decode here (no decoder, three key frames in a row
+  that fail, or no picture for 8 s while frames come) - then the view
+  starts a JPEG stream by itself and says why (the phone asks for its
+  screen once more: one consent is one stream).
 - **Fast mode over ADB…** - an explicit choice with a notice each time:
   the companion's `axross-adb-mirror` helper, pinned by SHA-256, checked
   before every push and on the phone, run with `app_process` and shell
@@ -42,7 +50,13 @@ not OpenH264; the fakes run in the same process, so CPU includes them.
   InputManager, touch streamed. The companion's switches do not apply,
   and the view says so while it runs. The release archives carry the
   helper; "Get the helper" downloads it from the companion's GitHub
-  release (pinned).
+  release (pinned). The helper's stderr lines, which adbd mixes in before
+  its `READY`, are passed over (a helper that warned first no longer
+  fails to start); a helper that refuses is said with its reason at once.
+  H.264 that does not decode ends the fast mode with the reason; a
+  protected screen stays black and is said, as with the companion. The
+  helper comes with companion 0.3.0: until its SHA-256 is pinned here the
+  fast mode is unavailable, and a release build is refused.
 - **The pipeline** (design 9.2): a queue of four that never waits (JPEG
   drops the oldest; H.264 drops to the next key frame and asks for one),
   one decoder thread that makes a picture of the newest frame only,
@@ -50,12 +64,14 @@ not OpenH264; the fakes run in the same process, so CPU includes them.
   copy on the GUI thread), the texture written in place and only in the
   rows that changed, an unchanged picture not handed over at all, and no
   33 ms polling repaint: the window paints when a picture comes.
-- **The companion's stream** (revision 5, companion 0.3.0, used when it is
-  there): H.264 at up to 60 pictures a second, the bit rate and size
-  adapted to dropped pictures, latency and decode time (`screen.adapt`),
-  the phone-to-picture latency measured (`screen.clock`), touch as it
-  happens (`input.touch`). With companion 0.2.0 the view works as before
-  (H.264 too, once OpenH264 is there).
+- **The companion's stream:** H.264 at up to 60 pictures a second with
+  companion 0.2.0 and 0.2.1, once OpenH264 is there. Where a companion
+  offers the screen additions (by capability - no released companion has
+  them yet; companion 0.3.0's protocol revision 5 is the Modem tab's and
+  the messages'), the bit rate and size adapt to dropped pictures,
+  latency and decode time (`screen.adapt`), the phone-to-picture latency
+  is measured (`screen.clock`), and touch goes as it happens
+  (`input.touch`).
 - **Screenshots over ADB** (no companion): raw `screencap` instead of PNG
   (nothing to compress on the phone), two in flight, decoded here; PNG
   only where the raw format is not one this program reads.

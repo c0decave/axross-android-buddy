@@ -711,8 +711,16 @@ The companion already implements both codecs (`screen.start {codec}`); the clien
   only in the rows that changed; an unchanged picture is not handed over. No polling repaint.
 - Recording stays MJPEG AVI (the recorder encodes JPEG from H.264 pictures, at the stream's
   real time); MP4 is not done.
-- The ADB fast mode and companion revision 5: axross-android-companion's
-  `docs/ADB-MIRROR.md` and `docs/PROTOCOL.md` section 13.
+- H.264 that does not decode here (no decoder, `H264_GIVE_UP_KEYS` key frames in a row,
+  nothing for `H264_GIVE_UP_AFTER` while frames come) is given up by the decoder
+  (`Media::h264_broken`): the companion's view starts a JPEG stream instead (said; the phone
+  asks for its screen again), the fast mode ends with the reason.
+- The ADB fast mode: axross-android-companion's `docs/ADB-MIRROR.md` (branch screen-helper,
+  companion 0.3.0). The helper's answer line is the first `READY`/`ERROR` line: adbd's
+  `exec:` mixes its stderr in, so lines before it are passed over (at most 32 lines, 4 KiB),
+  as for the audio helper. The companion's screen additions (`screen.adapt`, `screen.clock`,
+  `input.touch`) are used by capability; their protocol revision is still to be numbered
+  (revision 5 is taken by telephony.info and messages.stats).
 
 ---
 

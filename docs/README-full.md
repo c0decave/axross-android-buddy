@@ -24,15 +24,20 @@ written fresh, and goes further.
   serials apart.
 - **Screen.** The phone's screen live, three ways:
   - **Through the axross companion** (0.2.1: protocol 2, revisions 3 and
-    4, and `optins.show`; the screen additions of companion 0.3.0 -
-    `screen.adapt`, `screen.clock`, `input.touch` - are used where it has
-    them): JPEG
-    pictures, or **H.264** once you turned on Cisco's OpenH264 (below) -
-    the companion's hardware encoder with low-latency settings, up to 60
-    pictures a second. With revision 5 the stream adapts its bit rate and
-    size to what the link and this computer manage, a lost picture asks
-    for a key frame at once, and a touch goes to the phone as it happens
-    (down, the moves, up) instead of as a finished gesture.
+    4, and `optins.show`): JPEG pictures, or **H.264** once you turned on
+    Cisco's OpenH264 (below) - the companion's hardware encoder, up to 60
+    pictures a second. A lost picture asks for a key frame at once. If
+    H.264 does not decode on this computer (no decoder, three key frames
+    in a row that fail, or no picture for 8 s), the view goes back to JPEG
+    by itself and says so; the phone asks for its screen once more (one
+    consent is one stream).
+  - Where a companion offers the screen additions `screen.adapt`,
+    `screen.clock` and `input.touch` (by capability; no released companion
+    has them yet - companion 0.3.0's protocol revision 5 is the Modem
+    tab's and the messages'), the stream adapts its bit rate and size to
+    what the link and this computer manage, the phone-to-picture latency
+    is measured, and a touch goes to the phone as it happens (down, the
+    moves, up) instead of as a finished gesture.
   - **Fast mode over ADB…** - your explicit choice, asked for with a
     notice each time: a small helper (axross-adb-mirror, built from source
     in the companion's repository, pinned by SHA-256 and checked before
@@ -42,7 +47,11 @@ written fresh, and goes further.
     input itself. Nothing is installed; the helper deletes itself. It
     needs no companion - and therefore **none of the companion's switches
     or Android's capture consent apply**, which the view says while it
-    runs. It needs OpenH264.
+    runs. It needs OpenH264; if H.264 does not decode here, the fast mode
+    ends and says why. A protected screen (FLAG_SECURE) stays black, as
+    with the companion. The helper comes with the companion 0.3.0
+    release: until its SHA-256 is pinned in this program the fast mode
+    is not available (and no release of the program is made).
   - **Screenshots over ADB** without the companion: raw `screencap` (no
     PNG made on the phone), two in flight, decoded here.
   - Every way, the pictures are decoded off the GUI thread straight into
@@ -52,7 +61,7 @@ written fresh, and goes further.
     when a picture comes and never polls. The last picture stays until a
     new one has decoded, so reconnects never blank the view. The line
     under the toolbar shows the codec, pictures a second, the bit rate,
-    the decode time, the phone-to-picture latency (revision 5, fast mode)
+    the decode time, the phone-to-picture latency (fast mode, screen.clock)
     and the input-to-picture time of your last tap.
   - **H.264 with Cisco's OpenH264…**: on that click only, after a notice
     with Cisco's licence, the program downloads Cisco's own OpenH264

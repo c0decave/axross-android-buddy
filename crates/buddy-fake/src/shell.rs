@@ -406,9 +406,17 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         "sha256sum" => {
             let mut status = 0;
             for a in operands(args) {
-                let data = match ph.lock().unwrap().resolve(&a) {
-                    Some((_, Node::File { data, .. })) => Some(data.clone()),
-                    _ => None,
+                let data = {
+                    let p = ph.lock().unwrap();
+                    match p.resolve(&a) {
+                        Some((_, Node::File { data, .. })) if p.sha_lies.contains(&a) => {
+                            let mut d = data.clone();
+                            d.push(b'!');
+                            Some(d)
+                        }
+                        Some((_, Node::File { data, .. })) => Some(data.clone()),
+                        _ => None,
+                    }
                 };
                 match data {
                     Some(d) => sink.out(
@@ -751,6 +759,43 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         "monkey" => Ok(0),
         // the media store's row of a file: `content query --uri
         // content://media/external/file --projection _id --where _data='<path>'`
+        // the call log, as the shell user reads it (Android 12+)
+        "content"
+            if args
+                .windows(2)
+                .any(|w| w[0] == b"--uri" && w[1] == b"content://call_log/calls") =>
+        {
+            let p = ph.lock().unwrap();
+            if p.call_log_denied {
+                let msg = b"Error while accessing provider:call_log\njava.lang.SecurityException: Permission Denial: opening provider com.android.providers.contacts.CallLogProvider from ProcessRecord{1 2:com.android.shell/2000} (pid=2, uid=2000) requires android.permission.READ_CALL_LOG or android.permission.WRITE_CALL_LOG\n";
+                drop(p);
+                sink.err(msg)?;
+                return Ok(1);
+            }
+            let calls = p.call_log.clone();
+            drop(p);
+            if calls.is_empty() {
+                sink.out(b"No result found.\n")?;
+                return Ok(0);
+            }
+            let n = |o: &Option<String>| o.clone().unwrap_or_else(|| "NULL".into());
+            let mut out = String::new();
+            for (k, c) in calls.iter().enumerate() {
+                out.push_str(&format!(
+                    "Row: {k} _id={}, date={}, duration={}, type={}, subscription_id={}, features={}, number={}, name={}\n",
+                    c.id,
+                    c.date,
+                    c.duration,
+                    c.kind,
+                    n(&c.account),
+                    u8::from(c.video),
+                    n(&c.number),
+                    n(&c.name)
+                ));
+            }
+            sink.out(out.as_bytes())?;
+            Ok(0)
+        }
         "content" if args.first().map(|a| a.as_slice()) == Some(b"query") => {
             let w = args
                 .windows(2)

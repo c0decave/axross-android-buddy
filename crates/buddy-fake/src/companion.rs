@@ -151,6 +151,21 @@ pub struct FakeCompanion {
     /// After input.enter the focus moves here (the app took Enter as
     /// "done" or "next").
     pub focus_after_enter: Option<Option<FakeField>>,
+    // --- buddy 0.2.0: exports, the restore, the call log ---
+    /// MMS parts' data by part id (mms.part_data): (mime, bytes).
+    pub part_data: std::collections::BTreeMap<u64, (String, Vec<u8>)>,
+    /// Revision 5's messages.stats answer (None: no such capability).
+    pub stats: Option<Value>,
+    /// The call log as calls.list gives it (None: no such capability,
+    /// as every companion before the calllog branch).
+    pub calls: Option<Vec<Value>>,
+    /// What the phone's user answers a restore: "approved", "denied",
+    /// "not_default_sms_app", "expired", or "never" (no answer).
+    pub restore_answer: String,
+    /// The SMS a restore wrote (as the chunks gave them).
+    pub restored: Vec<Value>,
+    /// The SMS on the phone a restore skips (address, date, box, body).
+    pub restore_have: Vec<(String, u64, String, String)>,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -300,6 +315,12 @@ impl FakeCompanion {
             can_show_optin: true,
             enter_sent: None,
             focus_after_enter: None,
+            part_data: Default::default(),
+            stats: None,
+            calls: None,
+            restore_answer: "approved".into(),
+            restored: Vec::new(),
+            restore_have: Vec::new(),
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -549,6 +570,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "contacts",
                         "threads",
                         "messages",
+                        "mms.parts",
+                        "mms.part_data",
+                        "backup.restore",
                         "sms.send",
                         "sms.status",
                         "subscribe",
@@ -561,6 +585,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "input.expiry",
                         "clipboard.set",
                     ];
+                    if c.stats.is_some() {
+                        caps.push("messages.stats");
+                    }
+                    if c.calls.is_some() {
+                        caps.push("calls.list");
+                    }
                     if c.revision >= 4 {
                         // (revision 4: messenger apps)
                         caps.extend([
@@ -640,6 +670,118 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 ),
                 "threads.list" | "messages.list" if c.denied.iter().any(|d| d == "READ_SMS") => {
                     err(&id, "permission_denied", json!({"permission": "READ_SMS"}))
+                }
+                "mms.part_data" if c.denied.iter().any(|d| d == "READ_SMS") => {
+                    err(&id, "permission_denied", json!({"permission": "READ_SMS"}))
+                }
+                // (the blob first, then the answer that names it)
+                "mms.part_data" => {
+                    let part = params.get("part_id").and_then(Value::as_u64).unwrap_or(0);
+                    match c.part_data.get(&part) {
+                        Some((mime, bytes)) => {
+                            let blob = 100 + (part as u32 % 1000);
+                            for (k, chunk) in bytes.chunks(64 * 1024).enumerate() {
+                                let last = (k + 1) * 64 * 1024 >= bytes.len();
+                                let mut b = ((chunk.len() + 6) as u32).to_be_bytes().to_vec();
+                                b.push(2);
+                                b.extend_from_slice(&blob.to_be_bytes());
+                                b.push(u8::from(last));
+                                b.extend_from_slice(chunk);
+                                let _ = ctrl_tx.send(b);
+                            }
+                            if bytes.is_empty() {
+                                let mut b = 6u32.to_be_bytes().to_vec();
+                                b.push(2);
+                                b.extend_from_slice(&blob.to_be_bytes());
+                                b.push(1);
+                                let _ = ctrl_tx.send(b);
+                            }
+                            ok(
+                                &id,
+                                json!({"part_id": part, "data": {"blob": blob, "size": bytes.len(), "mime": mime}}),
+                            )
+                        }
+                        None => err(&id, "not_found", Value::Null),
+                    }
+                }
+                "messages.stats" => match &c.stats {
+                    Some(v) => ok(&id, v.clone()),
+                    None => err(&id, "unknown_method", Value::Null),
+                },
+                "calls.list" => match &c.calls {
+                    None => err(&id, "unknown_method", Value::Null),
+                    Some(_) if c.denied.iter().any(|d| d == "READ_CALL_LOG") => err(
+                        &id,
+                        "permission_denied",
+                        json!({"permission": "READ_CALL_LOG"}),
+                    ),
+                    Some(all) => {
+                        let (page, next) = fake_page(all, &params, 500);
+                        ok(
+                            &id,
+                            json!({"calls": page, "total": all.len(), "next_offset": next}),
+                        )
+                    }
+                },
+                // the restore: asked on the phone (the answer comes as an
+                // event), then chunks, then its end
+                "backup.restore.begin" => {
+                    let _ = ctrl_tx.send(ok(
+                        &id,
+                        json!({"restore_id": 1, "state": "waiting_for_user"}),
+                    ));
+                    if c.restore_answer != "never" {
+                        let _ = ctrl_tx.send(json_frame(&json!({"event": "backup.restore.state",
+                            "data": {"restore_id": 1, "state": c.restore_answer}})));
+                    }
+                    continue;
+                }
+                "backup.restore.chunk" if c.restore_answer != "approved" => {
+                    err(&id, "bad_request", json!({"field": "restore_id"}))
+                }
+                "backup.restore.chunk" => {
+                    let items = params
+                        .get("items")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let (mut ins, mut skip, mut rej) = (0u64, 0u64, 0u64);
+                    let mut p = slot.phone.lock().unwrap();
+                    let cc = p.companion.as_mut().unwrap();
+                    for it in items {
+                        let s =
+                            |k: &str| it.get(k).and_then(Value::as_str).unwrap_or("").to_owned();
+                        if s("kind") != "sms" || it.get("box").and_then(Value::as_str).is_none() {
+                            rej += 1;
+                            continue;
+                        }
+                        let k = (
+                            s("address"),
+                            it.get("date").and_then(Value::as_u64).unwrap_or(0),
+                            s("box"),
+                            s("body"),
+                        );
+                        if cc.restore_have.contains(&k) {
+                            skip += 1;
+                        } else {
+                            cc.restore_have.push(k);
+                            cc.restored.push(it.clone());
+                            ins += 1;
+                        }
+                    }
+                    drop(p);
+                    ok(
+                        &id,
+                        json!({"inserted": ins, "skipped": skip, "rejected": rej}),
+                    )
+                }
+                "backup.restore.end" => {
+                    let n = c.restored.len();
+                    ok(
+                        &id,
+                        json!({"inserted": n, "skipped": 0, "rejected": 0,
+                               "previous_default_sms_package": "com.google.android.apps.messaging"}),
+                    )
                 }
                 "contacts.list" if c.denied.iter().any(|d| d == "READ_CONTACTS") => err(
                     &id,

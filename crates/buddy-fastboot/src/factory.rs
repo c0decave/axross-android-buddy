@@ -233,9 +233,19 @@ pub fn image_zip(
     }
     let out = work.join(e.base());
     let mut z = Zip::open(outer)?;
+    let limit = z.disk_limit();
+    if e.size > limit {
+        return Err(Error::Refused(format!(
+            "{} says it is {} MiB, more than its archive can hold ({} MiB): not a factory image",
+            e.name,
+            e.size >> 20,
+            limit >> 20
+        )));
+    }
+    crate::zip::check_room(work, e.size)?;
     {
         let mut f = File::create(&out).map_err(|x| Error::Io(format!("{}: {x}", out.display())))?;
-        z.extract(&e, &mut f, u64::MAX, cancel, progress)?;
+        z.extract(&e, &mut f, limit, cancel, progress)?;
     }
     Ok(ImageZip::Extracted(Zip::open(&out)?, out))
 }
@@ -277,11 +287,25 @@ impl ImageZip {
         }
     }
 
-    /// One entry by its base name (`boot.img`), whole into `out`.
+    /// One entry by its base name (`boot.img`), whole into `out`: at most
+    /// [`crate::zip::MAX_IN_MEMORY`] bytes (boot-type and vbmeta images;
+    /// review 0.2.0 security L3) - a larger one is refused before it is
+    /// inflated. [`ImageZip::extract_named_limited`] takes another limit.
     pub fn extract_named(
         &mut self,
         base: &str,
         out: &mut dyn std::io::Write,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<u64> {
+        self.extract_named_limited(base, out, crate::zip::MAX_IN_MEMORY, cancel)
+    }
+
+    /// [`ImageZip::extract_named`] with a limit of the caller's.
+    pub fn extract_named_limited(
+        &mut self,
+        base: &str,
+        out: &mut dyn std::io::Write,
+        max: u64,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<u64> {
         let e = self
@@ -290,7 +314,7 @@ impl ImageZip {
             .find(|e| e.name == base || e.base() == base)
             .cloned()
             .ok_or_else(|| Error::Refused(format!("the image archive has no {base}")))?;
-        self.extract(&e, out, u64::MAX, cancel, &mut |_| {})
+        self.extract(&e, out, max, cancel, &mut |_| {})
     }
 }
 

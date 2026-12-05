@@ -92,6 +92,63 @@ impl<R: Read + Seek> Seek for Window<R> {
     }
 }
 
+/// The most an entry read into memory may hold unless a caller says more:
+/// boot, init_boot, vendor_boot and vbmeta images are far smaller (review
+/// 0.2.0 security L3: a deflate bomb declaring 50 GiB is refused before a
+/// byte is inflated).
+pub const MAX_IN_MEMORY: u64 = 512 << 20;
+/// An entry extracted to disk may be at most this many times the archive
+/// it comes from ...
+pub const MAX_RATIO: u64 = 8;
+/// ... and never more than this.
+pub const MAX_ON_DISK: u64 = 16 << 30;
+/// What is kept free beside an extraction (the system and other programs).
+pub const DISK_MARGIN: u64 = 256 << 20;
+
+/// The free bytes of the file system holding `dir`, where it can be told
+/// (Unix: statvfs; elsewhere None - then nothing is checked up front and a
+/// full disk ends the write with its own error).
+pub fn free_space(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+        // SAFETY: `c` is a NUL-terminated path, `st` a writable statvfs.
+        let rc = unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) };
+        if rc != 0 {
+            return None;
+        }
+        // SAFETY: statvfs returned 0, so it filled `st`.
+        let st = unsafe { st.assume_init() };
+        // (the field types differ between the Unix targets)
+        #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+        let (avail, size) = (st.f_bavail as u64, st.f_frsize as u64);
+        Some(avail.saturating_mul(size))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Refuses an extraction of `need` bytes into `dir` when the disk has not
+/// that much room (plus [`DISK_MARGIN`]).
+pub fn check_room(dir: &Path, need: u64) -> Result<()> {
+    if let Some(free) = free_space(dir)
+        && free < need.saturating_add(DISK_MARGIN)
+    {
+        return Err(Error::Refused(format!(
+            "not enough free disk space in {}: {} MiB needed, {} MiB free",
+            dir.display(),
+            need.saturating_add(DISK_MARGIN) >> 20,
+            free >> 20
+        )));
+    }
+    Ok(())
+}
+
 pub struct Zip<R> {
     r: R,
     pub len: u64,
@@ -139,6 +196,15 @@ fn name_ok(n: &str) -> bool {
         && !n.contains('\\')
         && !n.starts_with('/')
         && !n.split('/').any(|p| p == "..")
+}
+
+impl<R> Zip<R> {
+    /// The most one entry of this archive may be written out as (see
+    /// [`MAX_RATIO`], [`MAX_ON_DISK`]): an entry declaring more is refused
+    /// before it is inflated.
+    pub fn disk_limit(&self) -> u64 {
+        self.len.saturating_mul(MAX_RATIO).min(MAX_ON_DISK)
+    }
 }
 
 impl<R: Read + Seek> Zip<R> {

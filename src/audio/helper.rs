@@ -205,6 +205,17 @@ pub fn download() -> Result<PathBuf, String> {
     }
 }
 
+/// The jitter buffer made again for audio at `rate` (the helper's FORMAT)
+/// when it was made for another, keeping its delay target.
+pub fn fit_rate(jitter: &Mutex<Jitter>, rate: u32) {
+    let mut j = jitter.lock().unwrap();
+    if j.in_rate() != rate {
+        let ms = (j.target_frames() as u64 * 1000 / u64::from(j.in_rate().max(1))) as u32;
+        log::info!("phone audio: the helper sends {rate} Hz: the buffer made for it");
+        *j = Jitter::new(rate, ms);
+    }
+}
+
 /// The wire (docs/ADB-AUDIO.md in the companion; its byte vectors are
 /// tested on both sides).
 pub mod wire {
@@ -715,6 +726,9 @@ pub fn start(
             gaps.clone(),
         );
         let channels = format.channels as usize;
+        // (the buffer at the rate the helper said, never the 48 kHz assumed
+        // before it spoke: review 020-correctness L3)
+        fit_rate(&jitter, format.rate);
         std::thread::Builder::new()
             .name("buddy-audio-reader".into())
             .spawn(move || {
@@ -872,6 +886,20 @@ fn read_loop(
 mod tests {
     use super::wire::*;
     use super::*;
+
+    /// (review 020-correctness L3) a FORMAT of 44.1 kHz is played at 44.1
+    /// kHz (never 9 % fast), with the same delay target.
+    #[test]
+    fn the_buffer_follows_the_helpers_rate() {
+        let j = Mutex::new(Jitter::new(buddy_media::audio::PHONE_RATE, 120));
+        fit_rate(&j, 44_100);
+        let g = j.lock().unwrap();
+        assert_eq!(g.in_rate(), 44_100);
+        assert_eq!(g.target_frames(), 44_100 * 120 / 1000);
+        drop(g);
+        fit_rate(&j, 44_100);
+        assert_eq!(j.lock().unwrap().in_rate(), 44_100);
+    }
 
     fn h(s: &str) -> Vec<u8> {
         let s: String = s.split_whitespace().collect();

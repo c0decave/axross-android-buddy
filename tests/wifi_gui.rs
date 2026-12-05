@@ -181,8 +181,12 @@ fn the_wifi_panel_pairs_shows_and_disconnects() {
         )
     });
 
-    // Disconnect (the device list's)
-    h.query_all_by_label("Disconnect").next().unwrap().click();
+    // Disconnect (the phone table's; pressed as a screen reader does: the
+    // Wi-Fi window lies over the table)
+    h.query_all_by_label("Disconnect")
+        .next()
+        .unwrap()
+        .click_accesskit();
     until(&mut h, &mut n, "disconnected", |h| {
         !app(h).devices.iter().any(|e| e.serial.contains(GUID))
     });

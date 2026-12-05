@@ -50,33 +50,41 @@ pub fn list(app: &mut App, ui: &mut Ui) {
     let mut wifi_act = None;
     let mut toggle: Option<DeviceKey> = None;
     let several = app.devices.len() > 1;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        for e in &app.devices {
-            let key = DeviceKey::of(e);
-            let selected =
-                app.selected.as_ref() == Some(&key) && !app.multi.open && !app.pc_modem_shown;
-            // (with several phones: a box to act on many at once, and each
-            // phone's colour - the same in the panes and the job list)
-            let colour = app.colours.get(&key).copied().unwrap_or(0);
-            let title = if e.model.is_empty() {
-                short_serial(&e.serial, n)
-            } else {
-                format!(
-                    "{}  ·  {}",
-                    e.model.replace('_', " "),
-                    short_serial(&e.serial, n)
-                )
-            };
-            // (with the last reasons from the connection log: why it was
-            // lost, the server restarted, ...)
-            let recent: Vec<String> = app
-                .conn_log
-                .about(&e.serial, 3)
-                .into_iter()
-                .map(crate::connlog::line)
-                .collect();
-            let r = ui
-                .horizontal(|ui| {
+    let pal = crate::theme::palette(ui.ctx());
+    // (one row a phone, in columns - the design's table, review 0.2.0 UI
+    // L7: its box and colour among several, its name (a click opens it),
+    // the serial whole in mono, its state as a word, its connection)
+    egui::ScrollArea::horizontal().show(ui, |ui| {
+        egui::Grid::new("all-phones-table")
+            .num_columns(if several { 6 } else { 4 })
+            .spacing(egui::vec2(16.0, 8.0))
+            .min_row_height(32.0)
+            .show(ui, |ui| {
+                if several {
+                    ui.label("");
+                    ui.label("");
+                }
+                for h in ["Phone", "Serial", "State", "Connection"] {
+                    let r = ui.label(crate::ui::kit::medium(h).color(pal.muted).small());
+                    r.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, h)
+                    });
+                }
+                ui.end_row();
+                for e in &app.devices {
+                    let key = DeviceKey::of(e);
+                    let selected = app.selected.as_ref() == Some(&key)
+                        && !app.multi.open
+                        && !app.pc_modem_shown;
+                    let colour = app.colours.get(&key).copied().unwrap_or(0);
+                    // (with the last reasons from the connection log: why it
+                    // was lost, the server restarted, ...)
+                    let recent: Vec<String> = app
+                        .conn_log
+                        .about(&e.serial, 3)
+                        .into_iter()
+                        .map(crate::connlog::line)
+                        .collect();
                     if several {
                         let mut on = app.multi.checked.contains(&key);
                         let c = ui
@@ -93,59 +101,65 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                         if c.changed() {
                             toggle = Some(key.clone());
                         }
-                        ui.label(RichText::new("●").color(crate::theme::phone_colour(colour)));
+                        ui.label(RichText::new("●").color(crate::theme::phone_colour(colour)))
+                            .on_hover_text("This phone's colour among the phones connected");
                     }
-                    ui.selectable_label(selected, title)
-                })
-                .inner;
-            let r = r.on_hover_text(format!(
-                "Serial: {}\nTransport: {}\nProduct: {}\nUSB: {}{}",
-                e.serial,
-                e.transport_id.map(|t| t.to_string()).unwrap_or("-".into()),
-                e.product,
-                e.usb,
-                if recent.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        "\n\nLast changes (View → Connection log):\n{}",
-                        recent.join("\n")
-                    )
-                }
-            ));
-            if r.clicked() {
-                choose = Some(key.clone());
-            }
-            ui.horizontal(|ui| {
-                ui.add_space(12.0);
-                // (a state chip: a word, never the colour alone)
-                let kind = if e.state.usable() {
-                    crate::ui::kit::Chip::Ok
-                } else {
-                    crate::ui::kit::Chip::Warn
-                };
-                crate::ui::kit::chip(ui, kind, e.state.label());
-                if dups.contains(&e.serial) {
-                    ui.label(
-                        RichText::new("same serial twice")
-                            .small()
-                            .color(crate::theme::palette(ui.ctx()).bad),
-                    )
-                    .on_hover_text(
-                        "Two phones report this serial. Both are kept apart by their transport; \
-                         actions that lose data check the phone again before they run.",
-                    );
-                } else if placeholder_serial(&e.serial) {
-                    ui.label(RichText::new("placeholder serial").small().weak())
-                        .on_hover_text("This serial is not unique to one phone.");
+                    let name = if e.model.is_empty() {
+                        short_serial(&e.serial, n)
+                    } else {
+                        e.model.replace('_', " ")
+                    };
+                    let r = ui.selectable_label(selected, name).on_hover_text(format!(
+                        "Open this phone\nSerial: {}\nTransport: {}\nProduct: {}\nUSB: {}{}",
+                        e.serial,
+                        e.transport_id.map(|t| t.to_string()).unwrap_or("-".into()),
+                        e.product,
+                        e.usb,
+                        if recent.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "\n\nLast changes (View → Connection log):\n{}",
+                                recent.join("\n")
+                            )
+                        }
+                    ));
+                    if r.clicked() {
+                        choose = Some(key.clone());
+                    }
+                    ui.label(crate::ui::kit::measured(&e.serial).color(pal.ink_2));
+                    ui.horizontal(|ui| {
+                        // (a state chip: a word, never the colour alone)
+                        let kind = if e.state.usable() {
+                            crate::ui::kit::Chip::Ok
+                        } else {
+                            crate::ui::kit::Chip::Warn
+                        };
+                        crate::ui::kit::chip(ui, kind, e.state.label());
+                        if dups.contains(&e.serial) {
+                            ui.label(RichText::new("same serial twice").small().color(pal.bad))
+                                .on_hover_text(
+                                    "Two phones report this serial. Both are kept apart by their transport; \
+                                     actions that lose data check the phone again before they run.",
+                                );
+                        } else if placeholder_serial(&e.serial) {
+                            ui.label(RichText::new("placeholder serial").small().weak())
+                                .on_hover_text("This serial is not unique to one phone.");
+                        }
+                    });
+                    // Wi-Fi or USB, the signal, the same phone on both
+                    ui.horizontal(|ui| {
+                        let shown = super::wifi::row(app, ui, e);
+                        if let Some(a) = shown {
+                            wifi_act = Some(a);
+                        }
+                        if e.serial.starts_with("emulator-") {
+                            ui.label(RichText::new("Emulator").small().weak());
+                        }
+                    });
+                    ui.end_row();
                 }
             });
-            // Wi-Fi or USB, the signal, the same phone on both
-            if let Some(a) = super::wifi::row(app, ui, e) {
-                wifi_act = Some(a);
-            }
-            ui.add_space(2.0);
-        }
     });
     if let Some(k) = toggle
         && !app.multi.checked.remove(&k)

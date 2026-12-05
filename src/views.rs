@@ -188,6 +188,9 @@ fn run(
         touch_down: false,
         pad_stop: None,
         want_pad: false,
+        stale: false,
+        alive_at: None,
+        said_silent: 0,
     };
     let why = s.run(media, cmds, cancel);
     on.store(false, Ordering::Release);
@@ -211,6 +214,13 @@ struct Session<'a> {
     /// The gamepad's pump runs (its stop).
     pad_stop: Option<Arc<AtomicBool>>,
     want_pad: bool,
+    /// The helper went quiet (the heartbeat, review 020-robustness M1):
+    /// the picture is stale, input is dropped and said.
+    stale: bool,
+    /// When the heartbeat's last PING went.
+    alive_at: Option<Instant>,
+    /// The silence last said (whole seconds).
+    said_silent: u64,
 }
 
 impl Session<'_> {
@@ -240,6 +250,9 @@ impl Session<'_> {
             }
             if self.fs.gate.take_key_request() {
                 self.fs.send(&wire::Control::Keyframe);
+            }
+            if let Some(why) = self.heartbeat() {
+                return why;
             }
             // what the helper said, published when it changed
             let cams = self.fs.cameras.lock().unwrap().clone();
@@ -285,8 +298,83 @@ impl Session<'_> {
         }
     }
 
+    /// The heartbeat (review 020-robustness M1), as the fast mode's (and
+    /// the companion's live view's, chaos BUG-06/BUG-15): a quiet helper
+    /// is asked; unanswered, the picture is stale (said in the window,
+    /// input dropped and what was queued for the phone too); still quiet,
+    /// the view ends (Some: why).
+    // gui-worker: the view's worker
+    fn heartbeat(&mut self) -> Option<String> {
+        use crate::link::{HELPER_GIVE_UP, HELPER_PING_AFTER, STALE_AFTER};
+        if !self.fs.has(wire::CAP_CLOCK) {
+            // (a helper that answers no PING: a still picture is no sign)
+            return None;
+        }
+        let silent = self.fs.silent_for();
+        if silent >= HELPER_PING_AFTER
+            && self
+                .alive_at
+                .is_none_or(|t| t.elapsed() >= HELPER_PING_AFTER)
+        {
+            self.alive_at = Some(Instant::now());
+            self.fs.send(&wire::Control::Ping(1));
+        }
+        if silent >= HELPER_GIVE_UP {
+            self.fs.drop_queued();
+            log::info!(
+                "view: no answer from the helper for {} s: ended",
+                silent.as_secs()
+            );
+            return Some("no answer from the phone".into());
+        }
+        if silent >= STALE_AFTER {
+            self.fs.drop_queued();
+            let secs = silent.as_secs();
+            if !self.stale || secs != self.said_silent {
+                if !self.stale {
+                    log::info!("view: the heartbeat went unanswered ({secs} s silent)");
+                }
+                self.stale = true;
+                self.said_silent = secs;
+                let n = format!(
+                    "no answer from the phone for {secs} s: the picture is stale, input is paused"
+                );
+                self.info.update(|v| ViewInfo {
+                    notice: Some(n.clone()),
+                    ..v.clone()
+                });
+            }
+        } else if self.stale {
+            log::info!("view: the phone answers again");
+            self.stale = false;
+            self.info.update(|v| ViewInfo {
+                notice: None,
+                ..v.clone()
+            });
+        }
+        None
+    }
+
     // gui-worker: the view's worker
     fn cmd(&mut self, c: ViewCmd) {
+        // (input made while the phone does not answer is never done late,
+        // on whatever the phone shows by then - review 020-robustness M1)
+        if self.stale
+            && matches!(
+                c,
+                ViewCmd::Touch(..)
+                    | ViewCmd::Scroll(..)
+                    | ViewCmd::Key(_)
+                    | ViewCmd::Text(_)
+                    | ViewCmd::KeyReport(_)
+            )
+        {
+            self.info.update(|v| ViewInfo {
+                notice: Some("input paused: the phone does not answer - not done".into()),
+                ..v.clone()
+            });
+            return;
+        }
         use wire::{Control, Touch, frac};
         let fs = &self.fs;
         match c {

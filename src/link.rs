@@ -252,6 +252,13 @@ pub const SWITCH_FRESH: Duration = Duration::from_secs(1);
 /// mirror takes about half of one.)
 pub const INPUT_QUEUE_EXPIRY: Duration = Duration::from_secs(1);
 
+/// The fast mode's and the views' heartbeat (review 020-robustness M1): a
+/// helper silent this long is asked (PING), ...
+pub const HELPER_PING_AFTER: Duration = Duration::from_secs(2);
+/// ... and silent this long its session ends and is made again (the
+/// picture is called stale from [`STALE_AFTER`] on).
+pub const HELPER_GIVE_UP: Duration = Duration::from_secs(15);
+
 /// Read silence on the screen session after which the picture counts as
 /// stale: the heartbeat's ping went and was not answered at once.
 pub const STALE_AFTER: Duration =
@@ -1352,6 +1359,9 @@ impl Supervisor {
         self.state(LinkState::Streaming, "fast mode over ADB");
         self.backoff.up();
         let mut ping_at: Option<Instant> = None;
+        let mut alive_at: Option<Instant> = None;
+        let mut said_silent = 0u64;
+        self.stale = false;
         let mut adapt = crate::adapt::Adapt::new(
             buddy_companion::remote::StreamParams {
                 codec: remote::Codec::H264,
@@ -1386,9 +1396,55 @@ impl Supervisor {
                 fs.send(&wire::Control::Ping(0));
             }
             let mut clock = None;
-            for (_, now_us, at) in fs.pongs.try_iter() {
-                if let Some(sent) = ping_at {
+            for (echo, now_us, at) in fs.pongs.try_iter() {
+                if echo == 0
+                    && let Some(sent) = ping_at
+                {
                     clock = Some(crate::media::PhoneClock::from_round_trip(sent, at, now_us));
+                }
+            }
+            // (review 020-robustness M1) the heartbeat, as the companion's
+            // live view has it (chaos BUG-06/BUG-15): a helper that sent
+            // nothing for HELPER_PING_AFTER is asked (it answers a PING at
+            // once, before any picture); unanswered until STALE_AFTER, the
+            // picture is stale - never "Streaming" over it - input is
+            // paused and what was queued for the phone dropped; silent
+            // until HELPER_GIVE_UP, the session ends and is made again
+            if fs.has(wire::CAP_CLOCK) {
+                let silent = fs.silent_for();
+                if silent >= HELPER_PING_AFTER
+                    && alive_at.is_none_or(|t: Instant| t.elapsed() >= HELPER_PING_AFTER)
+                {
+                    alive_at = Some(Instant::now());
+                    fs.send(&wire::Control::Ping(1));
+                }
+                if silent >= HELPER_GIVE_UP {
+                    let secs = silent.as_secs();
+                    log::info!("fast mode: no answer from the helper for {secs} s: made again");
+                    fs.drop_queued();
+                    break Outcome::Again(format!("no answer from the phone for {secs} s"));
+                }
+                if silent >= STALE_AFTER {
+                    let secs = silent.as_secs();
+                    if !self.stale {
+                        log::info!("fast mode: the heartbeat went unanswered ({secs} s silent)");
+                    }
+                    let dropped = fs.drop_queued();
+                    if dropped > 0 {
+                        log::info!("fast mode: {dropped} queued control messages dropped");
+                    }
+                    if !self.stale || secs != said_silent {
+                        self.stale = true;
+                        said_silent = secs;
+                        self.state(
+                            LinkState::Reconnecting,
+                            format!("no answer from the phone for {secs} s"),
+                        );
+                    }
+                } else if self.stale {
+                    log::info!("fast mode: the phone answers again");
+                    self.stale = false;
+                    self.state(LinkState::Streaming, "fast mode over ADB");
                 }
             }
             let errors: Vec<String> = fs.errors.try_iter().collect();
@@ -1417,6 +1473,7 @@ impl Supervisor {
             self.check_secure();
         };
         on.store(false, Ordering::Release);
+        self.stale = false;
         self.stop_pad();
         self.fast = None;
         self.touch_down = false;

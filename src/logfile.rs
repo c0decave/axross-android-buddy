@@ -225,23 +225,52 @@ pub fn own_target(target: &str) -> bool {
 }
 
 /// A line made safe for the file: control characters out, cut to a
-/// length; what looks like a file path (unless allowed) or a phone number
-/// (six digits or more in a run, with + or spaces) replaced.
+/// length; what looks like a file path (unless allowed), a phone number
+/// (six digits or more in a run, with + or spaces - also spread over
+/// words: "+1 555 000 9876"), an address (IP, with a zone; a MAC), an
+/// identifier (IMEI, ICCID with its trailing F) or a wireless-debugging
+/// service name (`adb-<serial>-…`, hashed as serials are) replaced - also
+/// as the value of a `key=value` (review 0.2.0 privacy I1).
 pub fn scrub(line: &str) -> String {
     let paths = PATHS.load(Ordering::SeqCst) && log::max_level() >= LevelFilter::Trace;
     let mut out = String::with_capacity(line.len().min(LINE_MAX));
-    for word in line.split(' ') {
+    let words: Vec<&str> = line.split(' ').collect();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
         if !out.is_empty() {
             out.push(' ');
         }
+        // (a number spread over words: "+1 555 000 9876", "555 000 9876")
+        let run = spread_number(&words[i..]);
+        if run > 0 {
+            out.push_str("<number>");
+            if let Some(tail) = words[i + run - 1]
+                .rfind(|c: char| c.is_ascii_digit())
+                .map(|k| &words[i + run - 1][k + 1..])
+            {
+                out.push_str(tail);
+            }
+            i += run;
+            continue;
+        }
+        i += 1;
         let core = word.trim_matches(|c: char| "()[]{}\"',;:".contains(c));
-        let digits = core.chars().filter(char::is_ascii_digit).count();
-        let numberish = digits >= 6
-            && core
-                .chars()
-                .all(|c| c.is_ascii_digit() || "+-./".contains(c))
-            && !core.contains("..")
-            && core.matches('.').count() < 3;
+        // (a key=value: the value is what may be private)
+        let (key, value) = match core.split_once('=') {
+            Some((k, v)) if !k.is_empty() && !v.is_empty() => (Some(k), v),
+            _ => (None, core),
+        };
+        // (what goes before a replaced value: "number=" of "number=+1555…")
+        let before = match key {
+            Some(_) => &word[..word.find('=').map_or(0, |k| k + 1)],
+            None => "",
+        };
+        if let Some(r) = sensitive(value) {
+            out.push_str(before);
+            out.push_str(r);
+            continue;
+        }
         let pathish = !paths
             && core.len() > 1
             && !core.contains("://")
@@ -249,18 +278,9 @@ pub fn scrub(line: &str) -> String {
                 || core.matches('\\').count() >= 1
                 || core.starts_with('~')
                 || (core.starts_with('/') && core.len() > 1));
-        // (an address - a phone on Wi-Fi, 192.168.1.20:5555 - as a serial:
-        // never in the file; the program logs them hashed already)
-        // (loopback - the adb server's own - is no one's address)
-        let address = core
-            .parse::<std::net::IpAddr>()
-            .ok()
-            .or_else(|| buddy_adb::wifi::tcp_addr(core).map(|a| a.ip()))
-            .is_some_and(|ip| !ip.is_loopback());
-        if address {
-            out.push_str("<address>");
-        } else if numberish && (core.starts_with('+') || digits >= 7) {
-            out.push_str("<number>");
+        if let Some(s) = mdns_serial(value) {
+            out.push_str(before);
+            out.push_str(&s);
         } else if pathish {
             // (a path may go on after a space - "Bank Statements/2026
             // tax.apk": the rest of the line goes with it, never a word
@@ -284,6 +304,99 @@ pub fn scrub(line: &str) -> String {
         s.push('…');
     }
     s
+}
+
+/// What a word (or a key=value's value) is replaced with, if it is an
+/// address, a number or an identifier.
+fn sensitive(core: &str) -> Option<&'static str> {
+    let digits = core.chars().filter(char::is_ascii_digit).count();
+    let numberish = digits >= 6
+        && core
+            .chars()
+            .all(|c| c.is_ascii_digit() || "+-./".contains(c))
+        && !core.contains("..")
+        && core.matches('.').count() < 3;
+    // (an address - a phone on Wi-Fi, 192.168.1.20:5555 - as a serial:
+    // never in the file; the program logs them hashed already; an IPv6
+    // address with its zone, fe80::1%wlan0)
+    // (loopback - the adb server's own - is no one's address)
+    let unzoned = core.split_once('%').map_or(core, |(a, _)| a);
+    let address = unzoned
+        .parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| buddy_adb::wifi::tcp_addr(core).map(|a| a.ip()))
+        .is_some_and(|ip| !ip.is_loopback());
+    if address || mac(core) {
+        Some("<address>")
+    } else if (numberish && (core.starts_with('+') || digits >= 7))
+        // (an IMEI, IMSI or ICCID - its trailing F too)
+        || buddy_modem::mask::identifiers(core) != core
+    {
+        Some("<number>")
+    } else {
+        None
+    }
+}
+
+/// A MAC address: six pairs of hex digits by `:` or `-`.
+fn mac(core: &str) -> bool {
+    [':', '-'].iter().any(|&sep| {
+        let parts: Vec<&str> = core.split(sep).collect();
+        parts.len() == 6
+            && parts
+                .iter()
+                .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_hexdigit()))
+    })
+}
+
+/// A wireless-debugging service name carries the phone's serial
+/// (`adb-<serial>-<random>`, with `._adb-tls-connect._tcp` and the like):
+/// hashed as serials are.
+fn mdns_serial(core: &str) -> Option<String> {
+    let name = core.split("._adb").next().unwrap_or(core);
+    let rest = name.strip_prefix("adb-")?;
+    let (serial_part, _) = rest.rsplit_once('-')?;
+    (!serial_part.is_empty()).then(|| serial(serial_part))
+}
+
+/// How many words from the first make one number spread over words (0:
+/// none): two or more groups of digits, the first maybe with a `+`, the
+/// last maybe with punctuation after it; 7 digits or more in all, and a
+/// `+` or three groups.
+fn spread_number(words: &[&str]) -> usize {
+    let mut n = 0;
+    let mut digits = 0;
+    let plus = words.first().is_some_and(|w| w.starts_with('+'));
+    for (k, w) in words.iter().enumerate() {
+        let w = if k == 0 {
+            w.strip_prefix('+').unwrap_or(w)
+        } else {
+            w
+        };
+        let body = w.trim_end_matches(|c: char| ",;:.)".contains(c));
+        let body = if k == 0 {
+            body.trim_start_matches('(')
+        } else {
+            body
+        };
+        if body.is_empty() || body.len() > 8 || !body.chars().all(|c| c.is_ascii_digit()) {
+            break;
+        }
+        digits += body.len();
+        n += 1;
+        if body.len() != w.len() && k > 0 {
+            // (punctuation after it: the number ends here)
+            break;
+        }
+        if body.len() != w.trim_start_matches('(').len() && k == 0 {
+            break;
+        }
+    }
+    if n >= 2 && digits >= 7 && (plus || n >= 3) {
+        n
+    } else {
+        0
+    }
 }
 
 /// "2026-12-02T17:03:12.123Z".
@@ -485,6 +598,49 @@ mod tests {
         assert_eq!(s, "wifi: connected to <address> was at <address> <address>");
         assert!(!scrub("a\nb\u{1b}[31m").contains('\n'));
         assert_eq!(scrub(&"x".repeat(5000)).chars().count(), LINE_MAX + 1);
+    }
+
+    /// Review 0.2.0 privacy I1: what the scrubber kept before.
+    #[test]
+    fn the_scrubbers_gaps_are_closed() {
+        for (line, canary) in [
+            ("sent number=+15550009876 ok", "15550009876"),
+            ("to +1 555 000 9876 now", "555 000"),
+            ("to 555 000 9876, then", "000 9876"),
+            ("bt peer aa:bb:cc:dd:ee:ff gone", "aa:bb"),
+            ("bt peer AA-BB-CC-DD-EE-0F gone", "AA-BB"),
+            ("sim 8949020000012345678F read", "894902"),
+            ("sim iccid=8949020000012345678F read", "894902"),
+            ("imei 490154203237518 read", "4901542"),
+            ("link fe80::1%wlan0 up", "fe80"),
+            ("peer=192.168.1.20:5555 up", "192.168"),
+            (
+                "mdns adb-R58M12345XYZ-a1B2c3._adb-tls-connect._tcp found",
+                "R58M12345XYZ",
+            ),
+            (
+                "serial=adb-R58M12345XYZ-a1B2c3._adb-tls-connect._tcp",
+                "R58M12345XYZ",
+            ),
+        ] {
+            let s = scrub(line);
+            assert!(!s.contains(canary), "{line:?} -> {s:?}");
+        }
+        assert_eq!(scrub("number=+15550009876"), "number=<number>");
+        assert_eq!(scrub("to +1 555 000 9876, then"), "to <number>, then");
+        assert_eq!(
+            scrub("mdns adb-R58M12345XYZ-a1B2c3._adb-tls-connect._tcp"),
+            format!("mdns {}", serial("R58M12345XYZ"))
+        );
+        // (what is no one's: kept)
+        for keep in [
+            "12 frames in 10 s at 60 fps",
+            "jobs=3 lanes=8 level=debug",
+            "version 0.2.0 at 127.0.0.1:5037",
+            "a picture 1280x720, 2 of 3",
+        ] {
+            assert_eq!(scrub(keep), keep);
+        }
     }
 
     #[test]

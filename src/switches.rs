@@ -250,14 +250,44 @@ pub fn over_network(serial: &str) -> bool {
 
 // ---------------------------------------------------------------- parsing
 
-/// `cmd uimode night`'s answer: "Night mode: yes" -> "yes".
+/// `cmd uimode night`'s answer: "Night mode: yes" -> "yes". Android 13+
+/// names a custom schedule `custom_schedule` or `custom_bedtime`, 11-12
+/// `custom` (review 0.2.0 correctness F3).
 pub fn parse_night(out: &str) -> Option<String> {
     let v = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("Night mode:"))?
         .trim();
-    (!v.is_empty() && v.len() < 20 && v.chars().all(|c| c.is_ascii_alphanumeric()))
+    (!v.is_empty() && v.len() < 24 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
         .then(|| v.to_owned())
+}
+
+/// A night mode that is a custom schedule (its times are kept by Android
+/// apart from the mode).
+pub fn custom_night(v: &str) -> bool {
+    matches!(v, "custom" | "custom_schedule" | "custom_bedtime")
+}
+
+/// Wi-Fi is on by `wifi_on`'s meaning (WifiSettingsStore): 1 on, 2 on in
+/// airplane mode; 0 off, 3 off because airplane mode is on.
+fn wifi_on(v: &str) -> bool {
+    matches!(v, "1" | "2")
+}
+
+/// Bluetooth is on by `bluetooth_on`'s meaning (BluetoothManagerService):
+/// 1 on; 0 off, 2 off now because airplane mode is on (it comes back with
+/// airplane mode off).
+fn bluetooth_on(v: &str) -> bool {
+    v == "1"
+}
+
+/// A radio's value read as on or off by its own meaning.
+fn radio_on(id: &str, v: &str) -> bool {
+    match id {
+        "wifi" => wifi_on(v),
+        "bluetooth" => bluetooth_on(v),
+        _ => v != "0" && v != "null" && !v.is_empty(),
+    }
 }
 
 /// `wm density`'s answer: (physical, override).
@@ -299,7 +329,7 @@ fn is_number(v: &str) -> bool {
 /// journal asks for is checked before it reaches the shell).
 pub fn valid(id: &str, v: &str) -> bool {
     match id {
-        "dark" => matches!(v, "yes" | "no" | "auto"),
+        "dark" => matches!(v, "yes" | "no" | "auto") || custom_night(v),
         "animations" => {
             let parts: Vec<&str> = v.split(',').collect();
             parts.len() == 3 && parts.iter().all(|p| *p == "null" || is_number(p))
@@ -340,6 +370,8 @@ pub fn current(id: &str, raw: &str) -> Current {
                 "yes" => "on".to_owned(),
                 "no" => "off".to_owned(),
                 "auto" => "automatic (by the time of day)".to_owned(),
+                "custom" | "custom_schedule" => "on a custom schedule".to_owned(),
+                "custom_bedtime" => "at bedtime".to_owned(),
                 o => o.to_owned(),
             },
             Some(raw == "yes"),
@@ -395,10 +427,18 @@ pub fn current(id: &str, raw: &str) -> Current {
             match raw {
                 "1" => "on".to_owned(),
                 "2" => "on (in airplane mode)".to_owned(),
-                "3" => "off, scanning on".to_owned(),
+                "3" => "off (airplane mode)".to_owned(),
                 _ => "off".to_owned(),
             },
-            Some(matches!(raw, "1" | "2")),
+            Some(wifi_on(raw)),
+        ),
+        "bluetooth" => (
+            match raw {
+                "1" => "on".to_owned(),
+                "2" => "off (airplane mode; on again after it)".to_owned(),
+                _ => "off".to_owned(),
+            },
+            Some(bluetooth_on(raw)),
         ),
         _ => (
             if flag(raw) { "on".into() } else { "off".into() },
@@ -427,12 +467,14 @@ pub fn toggle_value(id: &str, on: bool) -> String {
 
 // ---------------------------------------------------------------- commands
 
-fn get_setting(dev: &Device, ns: &'static str, key: &'static str) -> Result<String, String> {
+fn get_setting(dev: &Device, ns: &'static str, key: &str) -> Result<String, String> {
+    let cmd = Cmd::new("settings")
+        .lit("get")
+        .lit(ns)
+        .arg(key)
+        .map_err(|e| e.to_string())?;
     let out = dev
-        .run(
-            &Cmd::new("settings").lit("get").lit(ns).lit(key),
-            &Ctl::timeout(buddy_device::SHORT),
-        )
+        .run(&cmd, &Ctl::timeout(buddy_device::SHORT))
         .map_err(|e| e.to_string())?;
     if out.status != 0 {
         return Err(text_of(&out));
@@ -518,6 +560,9 @@ pub fn sdk(dev: &Device) -> Result<u32, String> {
 /// One switch's raw value.
 // gui-worker: the switches' worker
 pub fn read_raw(dev: &Device, id: &str) -> Result<String, String> {
+    if id == "data" {
+        return read_mobile_data(dev);
+    }
     if let Some((ns, key)) = setting_of(id) {
         return get_setting(dev, ns, key);
     }
@@ -551,6 +596,32 @@ pub fn read_raw(dev: &Device, id: &str) -> Result<String, String> {
         }
         _ => Err(format!("no such switch: {id}")),
     }
+}
+
+/// Mobile data as `svc data` changes it: on a phone with more than one SIM
+/// (a physical SIM and an eSIM - every Pixel since the 3) telephony keeps
+/// it per subscription, `mobile_data<subId>` of the default data
+/// subscription (`multi_sim_data_call`); the legacy `mobile_data` is the
+/// one-SIM phone's (review 0.2.0 correctness L5).
+// gui-worker: the switches' worker
+fn read_mobile_data(dev: &Device) -> Result<String, String> {
+    let sub = get_setting(dev, "global", "multi_sim_data_call")?;
+    if let Some(sub) = data_subscription(&sub) {
+        let v = get_setting(dev, "global", &format!("mobile_data{sub}"))?;
+        if v != "null" {
+            return Ok(v);
+        }
+    }
+    get_setting(dev, "global", "mobile_data")
+}
+
+/// The default data subscription `multi_sim_data_call` names (a positive
+/// number; "null", -1 or anything else: none).
+pub fn data_subscription(v: &str) -> Option<u32> {
+    v.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| n > 0 && n < 1_000_000)
 }
 
 // gui-worker: the switches' worker
@@ -659,7 +730,8 @@ pub fn write_raw(dev: &Device, sdk: u32, id: &str, v: &str) -> Result<(), String
                 .map_err(|e| e.to_string())?,
         ),
         "wifi" | "bluetooth" | "data" | "airplane" => {
-            let on = v != "0" && v != "null";
+            // (by the value's meaning: wifi_on 3 and bluetooth_on 2 are off)
+            let on = radio_on(id, v);
             let word = |a: &'static str, b: &'static str| if on { a } else { b };
             let cmd = match id {
                 "wifi" if sdk >= 30 => Cmd::new("cmd")
@@ -691,11 +763,12 @@ pub fn write_raw(dev: &Device, sdk: u32, id: &str, v: &str) -> Result<(), String
 /// Whether a value read back is the one asked for.
 pub fn took(id: &str, asked: &str, now: &str) -> bool {
     match id {
-        "wifi" | "bluetooth" | "data" | "airplane" | "stay_awake" | "show_taps" | "pointer" => {
-            let on = |v: &str| v != "0" && v != "null" && !v.is_empty();
-            // (wifi_on 2: on in airplane mode)
-            on(asked) == on(now)
-                && (asked == "null" || asked == now || id == "wifi" || id == "stay_awake")
+        // (by meaning: Wi-Fi 1 and 2 are on, 0 and 3 off; Bluetooth 2 is
+        // off now - review 0.2.0 correctness F3)
+        "wifi" | "bluetooth" => radio_on(id, asked) == radio_on(id, now),
+        "data" | "airplane" | "stay_awake" | "show_taps" | "pointer" => {
+            let on = |v: &str| radio_on(id, v);
+            on(asked) == on(now) && (asked == "null" || asked == now || id == "stay_awake")
         }
         "font" => match (asked.parse::<f32>(), now.parse::<f32>()) {
             (Ok(a), Ok(b)) => (a - b).abs() < 0.001,
@@ -739,6 +812,15 @@ pub fn phone_id(dev: &Device, serial: &str) -> String {
     }
 }
 
+/// Why a switch can't be changed from the value it has now, because the
+/// restore could not put that value back: a custom dark-theme schedule on
+/// Android 11-12 (`custom`: its shell takes only yes, no and auto there).
+pub fn no_way_back(id: &str, before: &str, sdk: u32) -> Option<String> {
+    (id == "dark" && custom_night(before) && sdk < 33).then(|| {
+        "the dark theme runs on a custom schedule, which Android 11 and 12 can't be given back from ADB - change it on the phone".into()
+    })
+}
+
 /// A change: the original into the journal first (its first change only),
 /// then the value, then read back.
 // gui-worker: the switches' worker
@@ -757,6 +839,9 @@ pub fn change(
         return Err(format!("not a value for this switch: {:?}", c.value));
     }
     let before = read_raw(dev, c.id)?;
+    if let Some(why) = no_way_back(c.id, &before, sdk) {
+        return Err(why);
+    }
     let id = phone_id(dev, serial);
     Journal::update(journal, |j| {
         j.phones

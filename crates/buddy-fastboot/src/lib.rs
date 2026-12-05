@@ -15,6 +15,7 @@
 //!   ([`Identity`]) that refuses when the phone is not the one asked about.
 
 pub mod avb;
+pub mod bootimg;
 pub mod factory;
 pub mod image;
 pub mod plan;

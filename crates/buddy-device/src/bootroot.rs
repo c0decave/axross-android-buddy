@@ -3,11 +3,15 @@
 //!
 //! - the properties (`getprop`) the unlock wizard and the relock check read;
 //! - the relock check's report ([`stock_report`]): a user build with
-//!   release keys, dm-verity enforcing, no trace of Magisk, KernelSU or
-//!   APatch (their apps, `su` binaries, properties, mounts) - anything that
-//!   is not, or that cannot be told, refuses the lock;
+//!   release keys, dm-verity enforcing, "OEM unlocking" still allowed, no
+//!   trace of Magisk, KernelSU or APatch (their apps, `su` binaries,
+//!   properties, mounts) - anything that is not, or that cannot be told,
+//!   refuses the lock. These properties alone can't tell the maker's build
+//!   from a custom OS built with release keys, or a patched boot image
+//!   whose root app is gone: the wizard needs the factory image too (its
+//!   vbmeta, and the boot images compared in fastbootd);
 //! - Magisk's steps: the image pushed to Download, the app opened, the
-//!   newest `magisk_patched-*.img` found;
+//!   patched image found - made after the push, by the Magisk app;
 //! - Dynamic System Updates (a GSI started next to the installed system);
 //! - root extras: Magisk modules (enable, disable, remove at the next
 //!   restart - Magisk's own marker files), an app's data saved and put
@@ -218,6 +222,22 @@ pub fn stock_report(i: &StockInputs) -> StockReport {
             format!("the lock state is not reported (ro.boot.flash.locked={locked:?}, ro.boot.vbmeta.device_state={state:?})"),
         ),
     }
+    // (review 0.2.0 security M3) a lock that fails to start the phone can
+    // only be undone while "OEM unlocking" stays allowed
+    let oem = p("sys.oem_unlock_allowed");
+    r.push(
+        "OEM unlocking",
+        match oem.as_str() {
+            "1" => Verdict::Pass,
+            "0" => Verdict::Fail,
+            _ => Verdict::Unknown,
+        },
+        match oem.as_str() {
+            "1" => "allowed: if the locked phone does not start, it can be unlocked again".to_owned(),
+            "0" => "off (Developer options → OEM unlocking): if the lock leaves the phone unable to start, it can't be unlocked again - turn it on first".to_owned(),
+            _ => format!("not reported (sys.oem_unlock_allowed={oem:?}): whether the phone could be unlocked again is not known"),
+        },
+    );
     // the build
     let ty = p("ro.build.type");
     r.push(
@@ -417,25 +437,165 @@ pub fn push_to_download(
     Ok(p)
 }
 
-/// The newest `magisk_patched*.img` in Download: (path, mtime, size).
-pub fn newest_patched(dev: &Device) -> Result<Option<(Vec<u8>, i64, u64)>> {
+/// The phone's clock (seconds since 1970): the wizard reads it right
+/// before the stock image is copied, so a patched image older than the
+/// copy is never taken (review 0.2.0 security H1).
+pub fn phone_now(dev: &Device) -> Result<i64> {
+    dev.run_ok(&Cmd::new("date").lit("+%s"), &Ctl::timeout(SHORT))?
+        .stdout_text()
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| AdbError::Fail("the phone did not say its time".into()))
+}
+
+/// A `magisk_patched*.img` in Download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patched {
+    pub path: Vec<u8>,
+    pub name: String,
+    pub mtime: i64,
+    pub size: u64,
+    /// The app the phone's media store names as its maker (None: the
+    /// phone can't say - Android 9 and older).
+    pub owner: Option<String>,
+}
+
+/// The `magisk_patched*.img` files in Download (regular files only).
+pub fn patched_images(dev: &Device) -> Result<Vec<Patched>> {
     let mut s = buddy_adb::Sync::open(&dev.adb, &dev.t, &dev.features, &Ctl::timeout(SHORT))?;
     let list = s.list(DOWNLOAD, 10_000)?;
     s.quit();
-    let best = list
+    Ok(list
         .into_iter()
         .filter(|e| {
             let n = String::from_utf8_lossy(&e.name).to_ascii_lowercase();
             n.starts_with("magisk_patched") && n.ends_with(".img")
         })
         .filter(|e| e.stat.is_file())
-        .max_by_key(|e| e.stat.mtime);
-    Ok(best.map(|e| {
-        let mut p = DOWNLOAD.to_vec();
-        p.push(b'/');
-        p.extend_from_slice(&e.name);
-        (p, e.stat.mtime, e.stat.size)
-    }))
+        .map(|e| {
+            let mut p = DOWNLOAD.to_vec();
+            p.push(b'/');
+            p.extend_from_slice(&e.name);
+            Patched {
+                path: p,
+                name: String::from_utf8_lossy(&e.name).into_owned(),
+                mtime: e.stat.mtime,
+                size: e.stat.size,
+                owner: None,
+            }
+        })
+        .collect())
+}
+
+/// `content query`'s rows of `_display_name` and `owner_package_name` (in
+/// that order): (name, owner; None for NULL).
+pub fn parse_media_owners(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("Row: ") else {
+            continue;
+        };
+        let Some(rest) = rest
+            .split_once(' ')
+            .map(|(_, r)| r)
+            .and_then(|r| r.strip_prefix("_display_name="))
+        else {
+            continue;
+        };
+        let Some((name, owner)) = rest.rsplit_once(", owner_package_name=") else {
+            continue;
+        };
+        let owner = owner.trim();
+        out.push((
+            name.to_owned(),
+            (owner != "NULL" && !owner.is_empty()).then(|| owner.to_owned()),
+        ));
+    }
+    out
+}
+
+/// Which app made each `magisk_patched*` file of Download, as the phone's
+/// media store says (Android 10+: `owner_package_name`). None when the
+/// phone has no such column (Android 9 and older); an error when it should
+/// have one and does not answer.
+pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<Vec<(String, Option<String>)>>> {
+    let out = dev.run(
+        &Cmd::new("content")
+            .lit("query")
+            .lit("--uri")
+            .lit("content://media/external/downloads")
+            .lit("--projection")
+            .lit("_display_name:owner_package_name")
+            .lit("--where")
+            .lit("_display_name LIKE 'magisk_patched%'"),
+        &Ctl::timeout(SHORT),
+    )?;
+    let text = out.stdout_text();
+    if sdk < 29 {
+        // (no owner column before Android 10)
+        return Ok(None);
+    }
+    if out.status != 0
+        || text.contains("Error while accessing provider")
+        || text.contains("Exception")
+    {
+        return Err(AdbError::Fail(
+            "the phone's media store did not say which app made the patched image".into(),
+        ));
+    }
+    Ok(Some(parse_media_owners(&text)))
+}
+
+/// The patched image to flash, by the rules of review 0.2.0 security H1:
+/// made after this run's copy of the stock image (`since`, the phone's
+/// clock), and - where the phone can say (Android 10+) - made by the Magisk
+/// app (its media-store owner). The newest of those; an error that says
+/// why when there is none. (The image is then compared with the stock
+/// image - the same header and kernel, another ramdisk - before it can be
+/// flashed: src/bootroot.rs.)
+pub fn pick_patched(
+    mut found: Vec<Patched>,
+    since: i64,
+    owners: Option<&[(String, Option<String>)]>,
+) -> std::result::Result<Patched, String> {
+    if found.is_empty() {
+        return Err(
+            "no magisk_patched-*.img in Download yet: patch the image in Magisk first".into(),
+        );
+    }
+    found.sort_by_key(|p| std::cmp::Reverse(p.mtime));
+    let fresh: Vec<Patched> = found.into_iter().filter(|p| p.mtime >= since).collect();
+    if fresh.is_empty() {
+        return Err("the magisk_patched images in Download are older than this run's copy of the stock image: patch the copied image in Magisk again (an older patched image may be of another build)".into());
+    }
+    let Some(owners) = owners else {
+        return Ok(fresh[0].clone());
+    };
+    let owner_of = |name: &str| -> Option<Option<String>> {
+        owners
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, o)| o.clone())
+    };
+    for p in &fresh {
+        if let Some(Some(o)) = owner_of(&p.name)
+            && o == MAGISK_PACKAGE
+        {
+            let mut p = p.clone();
+            p.owner = Some(o);
+            return Ok(p);
+        }
+    }
+    let p = &fresh[0];
+    let who = match owner_of(&p.name) {
+        Some(Some(o)) => format!("names {o} as its maker"),
+        Some(None) => "names no app as its maker".into(),
+        None => "does not know the file".into(),
+    };
+    Err(format!(
+        "{} in Download was not made by the Magisk app ({MAGISK_PACKAGE}): the phone's media store {who}. It is not flashed - any app can put a file into Download. Delete it, and patch the image in Magisk again (a hidden Magisk app: restore it first, Magisk → Settings → Restore the app).",
+        p.name
+    ))
 }
 
 /// Opens an app by its launcher activity.
@@ -627,14 +787,88 @@ pub fn module_set(dev: &Device, id: &str, a: ModuleAction) -> Result<()> {
     Ok(())
 }
 
-/// The temporary file an app's data passes through on the phone.
-fn tmp_tar(package: &str) -> String {
-    format!("/data/local/tmp/buddy-data-{package}.tar")
+/// The private folder an app's data passes through on the phone
+/// (`/data/local/tmp/buddy-data-<16 hex>`: unguessable, made with umask
+/// 077, given to the shell user only for the pull, swept when a cut leaves
+/// it - files::sweep_tmp; review 0.2.0 security L2, privacy M2).
+fn tmp_dir() -> files::TmpHold {
+    files::TmpHold::new(&files::private_copy_name("buddy-data-"))
+}
+
+/// The lowest user id of an app (below: system services and shared system
+/// ids, whose data is never backed up or replaced with root here: review
+/// 0.2.0 security I3).
+pub const FIRST_APP_UID: u32 = 10_000;
+
+/// The installed app `package` (its user id checked: an app's, not the
+/// system's).
+fn app_uid(dev: &Device, package: &str, cancel: &Cancel) -> Result<u32> {
+    let p = crate::packages::list(dev, cancel)?
+        .into_iter()
+        .find(|p| p.name == package)
+        .ok_or_else(|| {
+            AdbError::Refused(format!("{package} is not installed: install its APK first"))
+        })?;
+    let uid = p
+        .uid
+        .ok_or_else(|| AdbError::Fail("the app's user id is not known".into()))?;
+    if uid < FIRST_APP_UID {
+        return Err(AdbError::Refused(format!(
+            "{package} is part of the system (user id {uid}): its data is not saved or replaced here"
+        )));
+    }
+    Ok(uid)
+}
+
+/// This program's own leftovers of an earlier app-data backup or restore
+/// (a cut cable, a crash) removed with root: the private copies in
+/// `/data/local/tmp` and unfinished restore folders in `/data/data`.
+fn sweep_leftovers(dev: &Device, cancel: &Cancel) {
+    let mut script = String::from("rm -rf /data/data/.buddy-restore-*");
+    if let Ok(left) = files::private_leftovers(dev, cancel)
+        && let Some(s) = files::private_leftovers_script(&left)
+    {
+        script = format!("{s} ; {script}");
+    }
+    if let Ok(c) = su(&script) {
+        let _ = dev.run(&c, &Ctl::cleanup(SHORT));
+    }
+}
+
+/// A folder of this computer made the user's alone (0700 on Unix).
+fn make_private(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| AdbError::Local(e.to_string()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// A new file of this computer, the user's alone (0600 on Unix), never
+/// over one there.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
 }
 
 /// An app's full backup: its APKs and `meta.json` (as the Apps tab's
 /// backup), plus `data.tar` - its private data, `/data/data/<package>`,
-/// read with `su` while the app is stopped.
+/// read with `su` while the app is stopped. The backup's folder is the
+/// user's alone (0700) and `data.tar` 0600: it holds the app's tokens,
+/// keys and chats (review 0.2.0 privacy M2). On the phone the archive is
+/// made in a private folder (umask 077, an unguessable name, given to the
+/// shell user only to be pulled) and deleted - also when the job is
+/// stopped; a cut cable's leftover is swept at the next connect.
 pub fn backup_full(
     dev: &Device,
     package: &str,
@@ -643,75 +877,169 @@ pub fn backup_full(
     progress: &mut dyn FnMut(&files::Progress),
 ) -> Result<PathBuf> {
     let package = cmd::package(package)?;
+    app_uid(dev, package, cancel)?;
+    sweep_leftovers(dev, cancel);
     let dir = crate::packages::backup(dev, package, into, cancel, progress)?;
-    let tmp = tmp_tar(package);
+    make_private(&dir)?;
+    let hold = tmp_dir();
+    let tmp = format!("/data/local/tmp/{}", hold.name());
+    let remote = format!("{tmp}/data.tar");
     let ctl = Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel);
     crate::packages::force_stop(dev, package)?;
     let r = (|| {
         dev.run_ok(
             &su(&format!(
-                "tar -cf {tmp} -C /data/data {package} && chmod 644 {tmp}"
+                "umask 077 && mkdir {tmp} && tar -cf {remote} -C /data/data {package} && chown -R 2000:2000 {tmp}"
             ))?,
             &ctl,
         )?;
-        files::pull(
-            dev,
-            tmp.as_bytes(),
-            &dir,
-            Conflict::Overwrite,
-            cancel,
-            progress,
-        )?;
-        let pulled = dir.join(format!("buddy-data-{package}.tar"));
-        std::fs::rename(&pulled, dir.join("data.tar")).map_err(|e| AdbError::Local(e.to_string()))
+        let part = dir.join(format!(
+            ".data.tar.part-{}",
+            &hold.name()["buddy-data-".len()..]
+        ));
+        let r = (|| {
+            let mut f = create_private(&part).map_err(|e| AdbError::Local(e.to_string()))?;
+            let total = files::stat(
+                dev,
+                remote.as_bytes(),
+                &Ctl::timeout(SHORT).with_cancel(cancel),
+            )?
+            .map(|s| s.size)
+            .ok_or_else(|| AdbError::Fail("the app's data was not saved on the phone".into()))?;
+            let ctl = Ctl::stall(files::STALL).with_cancel(cancel);
+            let mut s = buddy_adb::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+            s.recv(remote.as_bytes(), &mut f, &mut |done| {
+                progress(&files::Progress {
+                    bytes_done: done,
+                    bytes_total: total,
+                    files_done: 0,
+                    files_total: 1,
+                    current: "data.tar".into(),
+                })
+            })?;
+            s.quit();
+            f.sync_all().map_err(|e| AdbError::Local(e.to_string()))?;
+            drop(f);
+            std::fs::rename(&part, dir.join("data.tar")).map_err(|e| AdbError::Local(e.to_string()))
+        })();
+        if r.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        r
     })();
-    let _ = dev.run(&su(&format!("rm -f {tmp}"))?, &Ctl::timeout(SHORT));
+    // (deleted also when the job was stopped: a clean-up the job's cancel
+    // does not stop)
+    let _ = dev.run(&su(&format!("rm -rf {tmp}"))?, &Ctl::cleanup(SHORT));
+    drop(hold);
     r?;
     Ok(dir)
 }
 
+/// The package a full backup's `meta.json` names (the folder `data.tar`
+/// is in); None when it has none or names none.
+pub fn backup_package(tar: &Path) -> Option<String> {
+    let meta = std::fs::read(tar.parent()?.join("meta.json")).ok()?;
+    if meta.len() > 1 << 20 {
+        return None;
+    }
+    let text = String::from_utf8(meta).ok()?;
+    let at = text.find("\"package\"")? + "\"package\"".len();
+    let rest = text[at..].trim_start().strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let name = &rest[..rest.find('"')?];
+    cmd::is_package(name).then(|| name.to_owned())
+}
+
+/// A file read through, hashed on the way.
+struct Hashing<R> {
+    r: R,
+    hash: ring::digest::Context,
+}
+
+impl<R: std::io::Read> std::io::Read for Hashing<R> {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.r.read(b)?;
+        self.hash.update(&b[..n]);
+        Ok(n)
+    }
+}
+
 /// An app's data put back from a full backup's `data.tar` (the app must be
 /// installed: its user id is the one it has now). The app's present data
-/// is replaced.
+/// is replaced. Before anything is changed (review 0.2.0 security M2):
+/// - the backup's `meta.json` must name `package` (a backup of another app
+///   is refused), and the app must be an app (user id 10000 or above);
+/// - every member of the archive is checked here ([`crate::tarcheck`]):
+///   only `<package>` and what is under it, no absolute names, no `..`, no
+///   member through a link, no device nodes;
+/// - the archive is sent straight from the backup (no copy in a shared
+///   folder here) into a private folder on the phone, and the bytes sent
+///   must hash to the bytes checked.
+///
+/// On the phone, root extracts into a fresh folder of its own; only then
+/// is the app's folder replaced by the extracted one (a cut or a failure
+/// before that leaves the app's data as it was - robustness L2).
 pub fn restore_data(dev: &Device, package: &str, tar: &Path, cancel: &Cancel) -> Result<()> {
     let package = cmd::package(package)?;
-    let uid = crate::packages::list(dev, cancel)?
-        .into_iter()
-        .find(|p| p.name == package)
-        .ok_or_else(|| {
-            AdbError::Refused(format!("{package} is not installed: install its APK first"))
-        })?
-        .uid
-        .ok_or_else(|| AdbError::Fail("the app's user id is not known".into()))?;
-    let name = format!("buddy-data-{package}.tar");
-    let staged = std::env::temp_dir().join(format!("buddy-restore-{}", std::process::id()));
-    std::fs::create_dir_all(&staged).map_err(|e| AdbError::Local(e.to_string()))?;
-    let local = staged.join(&name);
-    std::fs::copy(tar, &local).map_err(|e| AdbError::Local(e.to_string()))?;
+    match backup_package(tar) {
+        Some(p) if p == package => {}
+        Some(p) => {
+            return Err(AdbError::Refused(format!(
+                "this backup is of {p}, not of {package}: pick {package}'s backup folder (or type {p})"
+            )));
+        }
+        None => {
+            return Err(AdbError::Refused(
+                "the backup's meta.json is missing or names no app: pick the folder a full backup made".into(),
+            ));
+        }
+    }
+    let local_err = |e: std::io::Error| AdbError::Local(e.to_string());
+    let checked = {
+        let mut f = std::fs::File::open(tar).map_err(local_err)?;
+        crate::tarcheck::check_app_tar(&mut f, package).map_err(AdbError::Refused)?
+    };
+    let uid = app_uid(dev, package, cancel)?;
+    sweep_leftovers(dev, cancel);
+    let hold = tmp_dir();
+    let tmp = format!("/data/local/tmp/{}", hold.name());
+    let remote = format!("{tmp}/data.tar");
+    let stage = format!(
+        "/data/data/.buddy-restore-{}",
+        &hold.name()["buddy-data-".len()..]
+    );
     let r = (|| {
-        files::push(
-            dev,
-            &local,
-            b"/data/local/tmp",
-            Conflict::Overwrite,
-            cancel,
-            &mut |_| {},
+        dev.run_ok(
+            &Cmd::new("sh")
+                .lit("-c")
+                .arg(&format!("umask 077 && mkdir {tmp}"))?,
+            &Ctl::timeout(SHORT).with_cancel(cancel),
         )?;
+        let file = std::fs::File::open(tar).map_err(local_err)?;
+        let mut input = Hashing {
+            r: std::io::BufReader::new(file),
+            hash: ring::digest::Context::new(&ring::digest::SHA256),
+        };
+        let ctl = Ctl::stall(files::STALL).with_cancel(cancel);
+        let mut s = buddy_adb::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+        let sent = s.send(remote.as_bytes(), 0o600, 0, &mut input, &mut |_| {})?;
+        s.quit();
+        if sent != checked.bytes || input.hash.finish().as_ref() != checked.sha256.as_slice() {
+            return Err(AdbError::Refused(
+                "the backup file changed while it was sent: nothing was restored".into(),
+            ));
+        }
         crate::packages::force_stop(dev, package)?;
-        let tmp = tmp_tar(package);
         dev.run_ok(
             &su(&format!(
-                "rm -rf /data/data/{package} && tar -xf {tmp} -C /data/data && chown -R {uid}:{uid} /data/data/{package} && restorecon -R /data/data/{package}"
+                "umask 077 && mkdir {stage} && tar -xf {remote} -C {stage} && rm -rf /data/data/{package} && mv {stage}/{package} /data/data/{package} && chown -R {uid}:{uid} /data/data/{package} && restorecon -R /data/data/{package}"
             ))?,
-            &Ctl::timeout(Duration::from_secs(600)).with_cancel(cancel),
+            &Ctl::timeout(Duration::from_secs(1800)).with_cancel(cancel),
         )?;
         Ok(())
     })();
-    let _ = dev.run(
-        &su(&format!("rm -f {}", tmp_tar(package)))?,
-        &Ctl::timeout(SHORT),
-    );
-    let _ = std::fs::remove_dir_all(&staged);
+    let _ = dev.run(&su(&format!("rm -rf {tmp} {stage}"))?, &Ctl::cleanup(SHORT));
+    drop(hold);
     r
 }
 

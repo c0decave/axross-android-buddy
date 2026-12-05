@@ -225,7 +225,7 @@ impl ViewWindow {
                 // on the phone too)
                 ui.label(
                     RichText::new(
-                        "● The phone's camera is on. Android shows its camera indicator on the phone; it goes off when you close this window.",
+                        "● The phone's camera is on. Android 12 and later show their camera indicator on the phone (older ones show none); it goes off when you close this window.",
                     )
                     .color(pal.bad)
                     .strong(),
@@ -697,8 +697,8 @@ impl ViewsPane {
                         ui.label(
                             RichText::new(format!(
                                 "The camera view shows a camera of the phone here (Android 12 or newer). {SHELL_RIGHTS} \
-                                 While the camera is on, Android shows its camera indicator (the green dot) on the \
-                                 phone, and the phone's \"Camera access\" switch still applies."
+                                 While the camera is on, Android 12 and later show their camera indicator (the green dot) on the \
+                                 phone (older Android shows none), and the phone's \"Camera access\" switch still applies."
                             ))
                             .color(pal.ink),
                         );

@@ -149,12 +149,48 @@ pub fn estimate(dev: &Device) -> Result<(u64, u64, String), String> {
     })
 }
 
+/// Part files of this program's bug reports (`.bugreport-….zip.part`)
+/// older than `age` in `dir`, removed: what a quit or a crash left
+/// mid-pull (review 020-robustness I3). Only regular files of that form;
+/// how many went.
+// gui-worker: the bug report's job
+pub fn sweep_parts(dir: &Path, age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut gone = 0;
+    for e in entries.flatten().take(100_000) {
+        let name = e.file_name();
+        let Some(n) = name.to_str() else { continue };
+        if !(n.starts_with(".bugreport-") && n.ends_with(".zip.part")) {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        let old = m
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a >= age);
+        if m.file_type().is_file() && old && std::fs::remove_file(e.path()).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
+}
+
 /// A free name in `dir` for the report: `<stem>.zip`, `<stem>-1.zip`, ...
 // gui-worker: the bug report's job
 fn create_target(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf, std::fs::File), String> {
     let meta = std::fs::metadata(dir).map_err(|e| format!("the folder {}: {e}", dir.display()))?;
     if !meta.is_dir() {
         return Err(format!("{} is not a folder", dir.display()));
+    }
+    // (an earlier run's leftovers out first)
+    let swept = sweep_parts(dir, std::time::Duration::from_secs(3600));
+    if swept > 0 {
+        log::info!("bug report: {swept} part files of earlier runs removed");
     }
     for n in 0..1000 {
         let name = if n == 0 {
@@ -520,6 +556,32 @@ mod tests {
     fn earlier_sizes() {
         let out = "total 2\n-rw------- 1 shell shell 23456789 2026-12-01 10:00 bugreport-a.zip\n-rw------- 1 shell shell 120 2026-12-01 10:00 dumpstate.txt\n";
         assert_eq!(parse_ls_sizes(out), vec![23_456_789]);
+    }
+
+    /// (review 020-robustness I3) a part file a quit left is removed at
+    /// the next report - only this program's form, only when old.
+    #[test]
+    fn old_part_files_are_swept() {
+        let d = std::env::temp_dir().join(format!("buddy-bugparts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in [
+            ".bugreport-abc-2026-01-01-000000.zip.part",
+            ".other.zip.part",
+            "bugreport-abc.zip",
+        ] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        assert_eq!(
+            sweep_parts(&d, std::time::Duration::from_secs(3600)),
+            0,
+            "young"
+        );
+        assert_eq!(sweep_parts(&d, std::time::Duration::ZERO), 1);
+        assert!(!d.join(".bugreport-abc-2026-01-01-000000.zip.part").exists());
+        assert!(d.join(".other.zip.part").exists());
+        assert!(d.join("bugreport-abc.zip").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

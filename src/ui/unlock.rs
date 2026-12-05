@@ -44,8 +44,10 @@ impl Dialog {
                 Mode::Text
             },
             kind,
-            text: String::new(),
-            pattern: Vec::new(),
+            // (room for the longest a field takes: typing never moves the
+            // text to a new buffer, leaving the old one unwiped)
+            text: String::with_capacity(MAX_TEXT * 4),
+            pattern: Vec::with_capacity(9),
             waiting: false,
             error: None,
         }
@@ -70,6 +72,10 @@ impl Dialog {
         }
     }
 }
+
+/// The longest PIN or password the field takes (the phone's own limit is
+/// lower; [`unlock::typable`] checks it).
+const MAX_TEXT: usize = 64;
 
 impl Drop for Dialog {
     fn drop(&mut self) {
@@ -97,6 +103,10 @@ pub struct UnlockPane {
     /// The dialog's text field was shown: its egui state (the undo
     /// history) is removed once the dialog is gone, however it went.
     field_shown: bool,
+    /// Privacy mode is on: the pattern grid shows no line and no taken dot
+    /// (a shared screen would show the pattern; review 0.2.0 privacy I3).
+    /// Set by the caller every frame from the program's privacy mode.
+    pub privacy: bool,
 }
 
 impl UnlockPane {
@@ -261,6 +271,7 @@ impl UnlockPane {
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut d.text)
                             .id(egui::Id::unique(FIELD))
+                            .char_limit(MAX_TEXT)
                             .password(true)
                             .desired_width(260.0)
                             .hint_text("PIN or password"),
@@ -278,7 +289,7 @@ impl UnlockPane {
                     );
                 }
                 Mode::Pattern => {
-                    pattern_grid(ui, &mut d.pattern, !d.waiting);
+                    pattern_grid(ui, &mut d.pattern, !d.waiting, self.privacy);
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!("{} dots", d.pattern.len())).weak(),
@@ -360,7 +371,11 @@ impl UnlockPane {
             }
         }
         if close {
-            self.dialog = None;
+            // (wiped here, not left to whenever the dialog is dropped)
+            if let Some(mut d) = self.dialog.take() {
+                wipe(&mut d.text);
+                wipe_bytes(&mut d.pattern);
+            }
             forget_field(ctx);
         }
     }
@@ -407,7 +422,9 @@ fn forget_field(ctx: &egui::Context) {
 
 /// The 3×3 grid a pattern is drawn on: a drag over the dots; a line over a
 /// dot between two takes it too (as Android does).
-fn pattern_grid(ui: &mut Ui, dots: &mut Vec<u8>, enabled: bool) {
+/// In privacy mode (`hide`) nothing drawn is shown: only the dots' count
+/// under it says a pattern is there.
+fn pattern_grid(ui: &mut Ui, dots: &mut Vec<u8>, enabled: bool, hide: bool) {
     let pal = crate::theme::palette(ui.ctx());
     let side = 180.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::drag());
@@ -439,14 +456,15 @@ fn pattern_grid(ui: &mut Ui, dots: &mut Vec<u8>, enabled: bool) {
     }
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, pal.raised);
-    for w in dots.windows(2) {
+    let shown: &[u8] = if hide { &[] } else { dots };
+    for w in shown.windows(2) {
         painter.line_segment(
             [centre(w[0]), centre(w[1])],
             egui::Stroke::new(4.0, pal.accent),
         );
     }
     for d in 1..=9u8 {
-        let on = dots.contains(&d);
+        let on = shown.contains(&d);
         painter.circle_filled(
             centre(d),
             if on { 10.0 } else { 6.0 },

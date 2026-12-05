@@ -32,6 +32,22 @@ use super::{AskAction, AskOut, delayed_spinner, error_label, gate_banner};
 use crate::bootroot::{self as job, ApkFrom, BootEvent, MAGISK_PINS, OtaInfo, Out};
 use crate::jobs::{DeviceKey, Jobs};
 
+/// The fastbootd comparison ran and every image it covers is the factory
+/// image's (a refused fetch is not a pass).
+pub fn compared_ok(lines: &[Line]) -> bool {
+    !lines.is_empty() && lines.iter().all(|l| l.verdict == Verdict::Pass)
+}
+
+/// Whether the relock wizard lets the lock go ahead: the stock check passed
+/// (with the factory image) and the boot images compared equal in
+/// fastbootd - or the expert override was typed (review 0.2.0 security M3).
+pub fn lock_allowed(w: &Wizard) -> bool {
+    w.override_ok
+        || w.report
+            .as_ref()
+            .is_some_and(|r| r.stock() && !r.already_locked && compared_ok(&w.fetch_lines))
+}
+
 /// The phrase the relock override must be typed with.
 pub const OVERRIDE_PHRASE: &str = "I accept the brick risk";
 
@@ -163,13 +179,23 @@ pub struct Wizard {
     pub override_text: String,
     pub override_ok: bool,
     pub fetch_lines: Vec<Line>,
+    /// The Fastboot pane's change count when the relock wizard first saw
+    /// it: a change after the check makes the check stale (review 0.2.0
+    /// security M3).
+    pub pane_changes: Option<(String, u64)>,
     // magisk
     pub tag: String,
     pub apk_file: String,
     pub apk_said: Option<String>,
     pub image: Option<(PathBuf, String)>,
     pub pushed: Option<String>,
+    /// The phone's clock right before the copy (a patched image must be
+    /// newer: review 0.2.0 security H1).
+    pub pushed_at: Option<i64>,
     pub patched: Option<PathBuf>,
+    /// What the flash question shows of the patched image (its name,
+    /// maker, time, SHA-256).
+    pub patched_info: Option<String>,
     pub both_slots: bool,
     // twrp
     pub twrp_img: String,
@@ -415,12 +441,25 @@ impl BootUi {
                 Err(e) => fail(w, e),
             },
             Out::Pushed(r) => match r {
-                Ok(p) => w.pushed = Some(p),
+                Ok((p, t)) => {
+                    w.pushed = Some(p);
+                    w.pushed_at = Some(t);
+                    // (a patched image fetched before is not of this copy)
+                    w.patched = None;
+                    w.patched_info = None;
+                }
                 Err(e) => fail(w, e),
             },
             Out::Patched(r) => match r {
-                Ok(p) => w.patched = Some(p),
-                Err(e) => fail(w, e),
+                Ok((p, info)) => {
+                    w.patched = Some(p);
+                    w.patched_info = Some(info);
+                }
+                Err(e) => {
+                    w.patched = None;
+                    w.patched_info = None;
+                    fail(w, e);
+                }
             },
             Out::Ota(r) => match r {
                 Ok(o) => w.ota = Some(o),
@@ -495,7 +534,13 @@ impl BootUi {
         match a {
             BootAction::Restore { package, tar } => {
                 let id = self.begin(&format!("put back the data of {package}"));
-                job::restore(jobs, id, dev, identity, package, tar);
+                // (a Stop button, and quitting asks first: review 0.2.0
+                // robustness L2)
+                let cancel = Cancel::new();
+                if let Some(j) = &mut self.job {
+                    j.cancel = Some(cancel.clone());
+                }
+                job::restore(jobs, id, dev, identity, package, tar, cancel);
             }
             BootAction::ModuleRemove(m) => {
                 let id = self.begin(&format!("remove the module {m}"));
@@ -749,18 +794,18 @@ impl BootUi {
             "Check the software (stock and verified)",
             w.report.is_some(),
         );
-        ui.label("Optional, and the strongest check: the factory image of the build the phone runs. Its vbmeta is compared with what the phone started, and in fastbootd its boot images with the phone's.");
+        ui.label("Needed for the lock: the factory image of the build the phone runs. Its vbmeta is compared with what the phone started, and in fastbootd its boot images with the phone's. Without it the check can't tell the maker's build from a custom OS or a patched boot image with its root app removed (only the expert override is left).");
         path_field(
             ui,
             "Factory image (.zip):",
             &mut w.factory_path,
-            "optional: /path/to/<device>-<build>-factory-<hash>.zip",
+            "/path/to/<device>-<build>-factory-<hash>.zip",
         );
         path_field(
             ui,
             "Its SHA-256:",
             &mut w.factory_sha,
-            "optional: as Google's page lists it",
+            "as Google's page lists it (recommended)",
         );
         let mut start = None;
         if ui
@@ -787,7 +832,7 @@ impl BootUi {
             } else if r.stock() {
                 ui.colored_label(
                     crate::theme::palette(ui.ctx()).ok,
-                    "Stock and verified: the lock may go ahead.",
+                    "Stock and verified so far: next the boot images are compared in fastbootd, then the lock may go ahead.",
                 );
             } else {
                 error_label(
@@ -1048,21 +1093,26 @@ impl BootUi {
             }));
         }
         heading(ui, 6, "Fetch the patched image", w.patched.is_some());
+        ui.label(RichText::new("Only an image Magisk made after the copy above is taken, and only when it is a patch of that image (the same header and kernel).").small().weak());
         if ui
             .add_enabled(
-                !busy && w.pushed.is_some(),
+                !busy && w.pushed.is_some() && w.pushed_at.is_some() && w.image.is_some(),
                 egui::Button::new("Fetch the newest magisk_patched image"),
             )
             .clicked()
+            && let (Some(since), Some((stock, _))) = (w.pushed_at, w.image.clone())
         {
             let work = w.work.clone();
             act = Some(Box::new(move |b: &mut BootUi| {
                 let id = b.begin("fetch the patched image");
-                job::fetch_patched(jobs, id, dev.clone(), work);
+                job::fetch_patched(jobs, id, dev.clone(), work, since, stock);
             }));
         }
         if let Some(p) = &w.patched {
             ui.label(format!("fetched: {}", p.display()));
+        }
+        if let Some(i) = &w.patched_info {
+            ui.label(RichText::new(i).small());
         }
         heading(ui, 7, "Restart into the bootloader", false);
         ui.label("The patched image is flashed in fastboot mode (the wizard goes on in the phone's Fastboot view).");
@@ -1443,7 +1493,7 @@ impl BootUi {
                     );
                 }
                 heading(ui, 2, "An app with its data", false);
-                ui.label(format!("Saves the app's APKs and its private data (/data/data/<package>, read with su while the app is stopped) into {}.", pc_dir.display()));
+                ui.label(format!("Saves the app's APKs and its private data (/data/data/<package>, read with su while the app is stopped) into {}. The data is personal (the app's accounts, keys, chats): its folder there is yours alone; keep it safe. Putting it back checks that the backup is this app's.", pc_dir.display()));
                 ui.horizontal(|ui| {
                     ui.label("Package:");
                     ui.add(
@@ -1465,7 +1515,11 @@ impl BootUi {
                     let p = pkg.clone();
                     act = Some(Box::new(move |b: &mut BootUi| {
                         let id = b.begin(&format!("back up {p}"));
-                        job::backup_full(jobs, id, dev.clone(), p, into);
+                        let cancel = Cancel::new();
+                        if let Some(j) = &mut b.job {
+                            j.cancel = Some(cancel.clone());
+                        }
+                        job::backup_full(jobs, id, dev.clone(), p, into, cancel);
                     }));
                 }
                 path_field(
@@ -1736,6 +1790,22 @@ impl BootUi {
             .as_ref()
             .and_then(|v| v.get("is-userspace"))
             .is_some_and(|v| v.trim() == "yes");
+        // (a change the pane ran after the check: the check no longer
+        // holds - review 0.2.0 security M3)
+        match &w.pane_changes {
+            Some((k, n)) if *k == serial && *n == pane.changes => {}
+            Some((k, _)) if *k == serial => {
+                w.report = None;
+                w.fetch_lines.clear();
+                w.override_ok = false;
+                w.notice = Some((
+                    "The phone was changed in the Fastboot pane after the stock check: run the check again before the lock.".into(),
+                    true,
+                ));
+                w.pane_changes = Some((serial.clone(), pane.changes));
+            }
+            _ => w.pane_changes = Some((serial.clone(), pane.changes)),
+        }
         let Some(report) = w.report.clone() else {
             ui.label("The stock check reads Android: restart into the system, then run it in the phone's Boot and root tab.");
             if ui
@@ -1762,11 +1832,16 @@ impl BootUi {
                 ui,
                 "The phone's boot images are not the factory image's: the lock is refused.",
             );
+        } else if !compared_ok(&w.fetch_lines) && !w.fetch_lines.is_empty() && !w.override_ok {
+            error_label(
+                ui,
+                "Not every boot image could be compared: the lock is refused (the expert override is left).",
+            );
         }
         heading(
             ui,
             3,
-            "Compare the boot images (optional, fastbootd)",
+            "Compare the boot images (fastbootd, needed)",
             !w.fetch_lines.is_empty(),
         );
         if w.factory_path.trim().is_empty() {
@@ -1802,18 +1877,14 @@ impl BootUi {
         {
             Self::ask_pane(w, pane, Change::Reboot(FbTarget::Fastbootd));
         }
-        if !report.stock() || fetch_bad {
+        if !report.stock() || !compared_ok(&w.fetch_lines) {
             Self::override_ui(ui, w);
         }
         Self::lock_button(ui, w, pane, busy, userspace);
     }
 
     fn lock_button(ui: &mut Ui, w: &mut Wizard, pane: &mut FbPane, busy: bool, userspace: bool) {
-        let fetch_bad = w.fetch_lines.iter().any(|l| l.verdict == Verdict::Fail);
-        let allowed = w.override_ok
-            || w.report
-                .as_ref()
-                .is_some_and(|r| r.stock() && !r.already_locked && !fetch_bad);
+        let allowed = lock_allowed(w);
         heading(ui, 4, "Lock", false);
         ui.label("The phone asks once more on its own screen: choose \"Lock the bootloader\" with the volume keys, press power. It erases all data, and from then on starts only the maker's signed software.");
         if userspace {
@@ -1884,6 +1955,9 @@ impl BootUi {
             return;
         }
         heading(ui, 8, &format!("Flash the patched image to {part}"), false);
+        if let Some(i) = &w.patched_info {
+            ui.label(RichText::new(i).small());
+        }
         ui.checkbox(&mut w.both_slots, "both slots (else only the active one)");
         let slot = if w.both_slots { Some(Slot::All) } else { None };
         let ready = Self::checked_in_pane(pane, &patched, &part, slot);

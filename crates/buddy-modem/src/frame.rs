@@ -179,13 +179,34 @@ pub fn check_command(command: &str) -> Option<&'static str> {
     if command.len() > MAX_COMMAND {
         return Some("the command is too long");
     }
-    if command
-        .bytes()
-        .any(|b| matches!(b, 0 | b'\r' | b'\n' | 0x1a | 0x1b))
-    {
-        return Some("a command is one line: no NUL, CR, LF, Ctrl-Z or ESC");
+    // (review 0.2.0 security M1) every control character: V.250 has the
+    // modem ignore C0 characters in a line and edit with backspace (S5), so
+    // `AT+GOOGSETN\x01V` or `AT+GOOGSETNX\x08V` is a command the checks
+    // would not see by its name. A message body has its own rule.
+    if command.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Some(
+            "a command is one line of printable characters: no control characters (tab, backspace, NUL, CR, LF, Ctrl-Z, ESC, DEL)",
+        );
     }
     None
+}
+
+/// Whether the line after `header` (an unsolicited code) is its body: a
+/// message's text or PDU after `+CMT:` and `+CBM:` (text and PDU mode),
+/// and after `+CDS:` in PDU mode (`+CDS: <length>`; in text mode a status
+/// report is one line). That body is shown and exported marked with
+/// [`crate::mask::BODY_MARK`], so privacy mode and a masked export hide it
+/// (review 0.2.0 privacy L2).
+pub fn body_follows(header: &str) -> bool {
+    let u = header.trim().to_ascii_uppercase();
+    if u.starts_with("+CMT:") || u.starts_with("+CBM:") {
+        return true;
+    }
+    if let Some(rest) = u.strip_prefix("+CDS:") {
+        let rest = rest.trim();
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    false
 }
 
 /// Whether a line is a final result code.
@@ -282,6 +303,8 @@ pub struct AtSession<L: Link> {
     /// Bytes read but not yet a whole line (between commands).
     pending: Vec<u8>,
     urcs: VecDeque<String>,
+    /// The next line is a message's body ([`body_follows`]).
+    body_next: bool,
 }
 
 impl<L: Link> AtSession<L> {
@@ -290,6 +313,7 @@ impl<L: Link> AtSession<L> {
             link,
             pending: Vec::new(),
             urcs: VecDeque::new(),
+            body_next: false,
         }
     }
 
@@ -326,9 +350,17 @@ impl<L: Link> AtSession<L> {
         while let Some(i) = self.pending.iter().position(|&b| b == b'\r' || b == b'\n') {
             let line: Vec<u8> = self.pending.drain(..=i).collect();
             let t = line_text(&line[..line.len() - 1]);
-            if !t.trim().is_empty() {
-                self.keep_urc(t.trim().to_owned());
+            let t = t.trim();
+            if t.is_empty() {
+                continue;
             }
+            if self.body_next {
+                self.body_next = false;
+                self.keep_urc(format!("{}{t}", crate::mask::BODY_MARK));
+                continue;
+            }
+            self.body_next = body_follows(t);
+            self.keep_urc(t.to_owned());
         }
         if self.pending.len() > 64 * 1024 {
             self.pending.clear();
@@ -411,6 +443,8 @@ impl<L: Link> AtSession<L> {
         let mut cur: Vec<u8> = Vec::new();
         let mut last_data: Option<Instant> = None;
         let mut first_line = true;
+        // (where a message body goes: beside its header)
+        let mut body_in_lines = false;
         loop {
             if stop() {
                 r.status = Status::Cancelled;
@@ -477,6 +511,17 @@ impl<L: Link> AtSession<L> {
                 if t.is_empty() {
                     continue;
                 }
+                if self.body_next {
+                    // (a message's body, whatever it says - even "OK")
+                    self.body_next = false;
+                    let m = format!("{}{t}", crate::mask::BODY_MARK);
+                    if body_in_lines {
+                        r.lines.push(m);
+                    } else {
+                        r.urcs.push(m);
+                    }
+                    continue;
+                }
                 if first_line && t.eq_ignore_ascii_case(command.trim()) {
                     r.echo = true;
                     first_line = false;
@@ -489,12 +534,15 @@ impl<L: Link> AtSession<L> {
                     done = true;
                     break;
                 }
+                self.body_next = body_follows(t);
                 if is_urc(t, command) {
+                    body_in_lines = false;
                     r.urcs.push(t.to_owned());
                     if r.urcs.len() > MAX_URCS {
                         r.urcs.remove(0);
                     }
                 } else if r.lines.len() < 100_000 {
+                    body_in_lines = true;
                     r.lines.push(t.to_owned());
                 }
             }

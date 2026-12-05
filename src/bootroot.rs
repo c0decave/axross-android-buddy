@@ -112,8 +112,11 @@ pub enum Out {
     Image(Result<(PathBuf, String), String>),
     /// Magisk downloaded or read, verified and installed.
     Apk(Result<String, String>),
-    Pushed(Result<String, String>),
-    Patched(Result<PathBuf, String>),
+    /// The image's path in Download and the phone's clock right before
+    /// the copy.
+    Pushed(Result<(String, i64), String>),
+    /// The patched image fetched, and what the flash question shows of it.
+    Patched(Result<(PathBuf, String), String>),
     Ota(Result<OtaInfo, String>),
     Sideloaded(Result<buddy_adb::sideload::Outcome, String>),
     Plan(Note),
@@ -236,6 +239,16 @@ pub fn stock(
         let run = || -> Result<StockReport, String> {
             let inputs = br::read_stock_inputs(&dev, &Cancel::new()).map_err(s)?;
             let mut r = br::stock_report(&inputs);
+            if factory_zip.is_none() {
+                // (properties alone pass a custom OS built with release
+                // keys, or a patched boot image whose root app is gone:
+                // review 0.2.0 security M3)
+                r.push(
+                    "Factory image",
+                    Verdict::Unknown,
+                    "not given: without it the check can't tell the maker's build from a custom OS signed with its own keys, or a boot image patched and with its root app removed",
+                );
+            }
             if let Some((path, sha)) = factory_zip {
                 make_work(&work)?;
                 let cancel = AtomicBool::new(false);
@@ -294,8 +307,22 @@ pub fn stock(
     });
 }
 
+/// The partitions fastbootd lets `fastboot fetch` read (AOSP fastboot's
+/// device commands: boot, init_boot, vendor_boot, vendor_kernel_boot,
+/// dtbo, recovery).
+pub const FETCHABLE: [&str; 6] = [
+    "boot",
+    "init_boot",
+    "vendor_boot",
+    "vendor_kernel_boot",
+    "dtbo",
+    "recovery",
+];
+
 /// In fastbootd: the current slot's boot images compared with the factory
-/// image's (`fastboot fetch`, where the phone allows it).
+/// image's (`fastboot fetch`) - every one the factory image carries; one
+/// that can't be fetched is "not compared", which refuses the lock as a
+/// difference does.
 pub fn compare_fetched(
     jobs: &Jobs,
     id: u64,
@@ -318,7 +345,10 @@ pub fn compare_fetched(
             let mut inner =
                 factory::image_zip(&f.path, &entry, &work, &cancel, &mut |_| {}).map_err(s)?;
             let mut lines = Vec::new();
-            for part in ["boot", "init_boot", "vendor_boot"] {
+            // (every partition of the factory image that fastbootd lets
+            // fetch: boot, init_boot, vendor_boot, vendor_kernel_boot,
+            // dtbo, recovery - review 0.2.0 security M3)
+            for part in FETCHABLE {
                 if !f.partitions.iter().any(|p| p == part) {
                     continue;
                 }
@@ -388,12 +418,17 @@ pub fn factory_prepare(jobs: &Jobs, id: u64, f: Factory, work: PathBuf, cancel: 
                     .find(name)
                     .cloned()
                     .ok_or_else(|| format!("{name} is gone"))?;
+                // (bounded by the archive's own size, and the disk's room
+                // checked first: a ZIP's declared sizes are its own word -
+                // review 0.2.0 security L3)
+                let lim = z.disk_limit();
+                buddy_fastboot::zip::check_room(&work, e.size.min(lim)).map_err(s)?;
                 let out = work.join(e.base());
                 let mut file =
                     std::fs::File::create(&out).map_err(|x| format!("{}: {x}", out.display()))?;
                 let total = e.size;
                 let mut last = 0u64;
-                z.extract(&e, &mut file, u64::MAX, &cancel, &mut |n| {
+                z.extract(&e, &mut file, lim, &cancel, &mut |n| {
                     if n - last >= 8 << 20 || n == total {
                         last = n;
                         send(jobs, id, Out::Progress(n, total, what.to_owned()));
@@ -600,8 +635,13 @@ fn download(_url: &str) -> Result<Vec<u8>, String> {
 
 pub fn push_image(jobs: &Jobs, id: u64, dev: Device, path: PathBuf) {
     jobs.spawn("boot-push", move |jobs| {
-        let r = br::push_to_download(&dev, &path, &Cancel::new(), &mut |_| {})
-            .map(|p| String::from_utf8_lossy(&p).into_owned())
+        // (the phone's clock before the copy: a patched image older than
+        // it is not this run's - review 0.2.0 security H1)
+        let r = br::phone_now(&dev)
+            .and_then(|t| {
+                br::push_to_download(&dev, &path, &Cancel::new(), &mut |_| {})
+                    .map(|p| (String::from_utf8_lossy(&p).into_owned(), t))
+            })
             .map_err(s);
         send(jobs, id, Out::Pushed(r));
     });
@@ -616,30 +656,86 @@ pub fn open_app(jobs: &Jobs, id: u64, dev: Device, package: &'static str) {
     });
 }
 
-/// The newest patched image pulled into the work folder.
-pub fn fetch_patched(jobs: &Jobs, id: u64, dev: Device, work: PathBuf) {
+/// The largest boot-type image read into memory to be compared.
+const MAX_BOOT_IMAGE: u64 = 256 << 20;
+
+/// The patched image pulled into the work folder - only one made after
+/// this run's copy (`since`, the phone's clock) by the Magisk app (the
+/// phone's media store says so, Android 10+), and only when it is a Magisk
+/// patch of the stock image `stock`: the same boot-image header and
+/// kernel, another ramdisk (review 0.2.0 security H1). The text the flash
+/// question shows: its name, maker, time and SHA-256.
+pub fn fetch_patched(jobs: &Jobs, id: u64, dev: Device, work: PathBuf, since: i64, stock: PathBuf) {
     jobs.spawn("boot-patched", move |jobs| {
-        let run = || -> Result<PathBuf, String> {
+        let run = || -> Result<(PathBuf, String), String> {
             make_work(&work)?;
-            let (remote, _, size) = br::newest_patched(&dev).map_err(s)?.ok_or(
-                "no magisk_patched-*.img in Download yet: patch the image in Magisk first",
-            )?;
-            if size < 4096 {
+            let found = br::patched_images(&dev).map_err(s)?;
+            let sdk = buddy_device::info::props(&dev, &["ro.build.version.sdk"])
+                .ok()
+                .and_then(|v| v.first().and_then(|(_, v)| v.trim().parse::<u32>().ok()))
+                .ok_or("the phone did not say its Android version")?;
+            let owners = if found.is_empty() {
+                None
+            } else {
+                br::media_owners(&dev, sdk).map_err(s)?
+            };
+            let p = br::pick_patched(found, since, owners.as_deref())?;
+            if p.size < 4096 {
                 return Err("the patched image is too small to be one".into());
             }
+            if p.size > MAX_BOOT_IMAGE {
+                return Err("the patched image is larger than 256 MiB: not a boot image".into());
+            }
+            let read = |path: &std::path::Path| -> Result<Vec<u8>, String> {
+                let len = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+                if len > MAX_BOOT_IMAGE {
+                    return Err(format!("{} is larger than 256 MiB", path.display()));
+                }
+                std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+            };
+            let stock_bytes = read(&stock)?;
             buddy_device::files::pull(
                 &dev,
-                &remote,
+                &p.path,
                 &work,
                 buddy_device::files::Conflict::Overwrite,
                 &Cancel::new(),
                 &mut |_| {},
             )
             .map_err(s)?;
-            let name =
-                String::from_utf8_lossy(remote.rsplit(|&c| c == b'/').next().unwrap_or(b"x"))
-                    .into_owned();
-            Ok(work.join(name))
+            let local = work.join(&p.name);
+            let patched = read(&local)?;
+            if let Err(e) = buddy_fastboot::image::magisk_patch_matches(&stock_bytes, &patched) {
+                let _ = std::fs::remove_file(&local);
+                return Err(format!(
+                    "{} is not a Magisk patch of the stock image copied in this run: {e}. It is not flashed.",
+                    p.name
+                ));
+            }
+            let sha: String = ring::digest::digest(&ring::digest::SHA256, &patched)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let when = format!(
+                "written {} (the phone's clock, UTC)",
+                &crate::logfile::timestamp(
+                    std::time::UNIX_EPOCH
+                        + Duration::from_secs(u64::try_from(p.mtime).unwrap_or(0))
+                )[..19]
+            )
+            .replace('T', " ");
+            let who = match &p.owner {
+                Some(o) => format!("made by {o}"),
+                None => "the phone (Android 9 or older) can't say which app made it".into(),
+            };
+            Ok((
+                local,
+                format!(
+                    "{}: {who}, {when}; checked against the stock image (the same header and kernel, a patched ramdisk); SHA-256 {sha}",
+                    p.name
+                ),
+            ))
         };
         send(jobs, id, Out::Patched(run()));
     });
@@ -706,12 +802,32 @@ pub fn sideload(jobs: &Jobs, id: u64, adb: Adb, t: Transport, path: PathBuf, can
             let size = f.metadata().map_err(s)?.len();
             let ctl = Ctl::stall(Duration::from_secs(120)).with_cancel(&cancel);
             let mut last = 0u64;
-            buddy_adb::sideload::sideload(&adb, &t, &mut f, size, &ctl, &mut |n, total| {
-                if n - last >= 4 << 20 || n >= total {
-                    last = n;
-                    send(jobs, id, Out::Progress(n, total, "sent".into()));
-                }
-            })
+            buddy_adb::sideload::sideload_with(
+                &adb,
+                &t,
+                &mut f,
+                size,
+                &ctl,
+                &mut |n, total| {
+                    if n - last >= 4 << 20 || n >= total {
+                        last = n;
+                        send(jobs, id, Out::Progress(n, total, "sent".into()));
+                    }
+                },
+                // (after the last block recovery installs, silent for
+                // minutes: no stall then - review 0.2.0 robustness L3)
+                &mut || {
+                    send(
+                        jobs,
+                        id,
+                        Out::Progress(
+                            size,
+                            size,
+                            "sent - the phone is installing: watch its screen".into(),
+                        ),
+                    )
+                },
+            )
             .map_err(s)
         };
         send(jobs, id, Out::Sideloaded(run()));
@@ -737,9 +853,11 @@ pub fn gsi_prepare(jobs: &Jobs, id: u64, path: PathBuf, sha: Option<[u8; 32]>, w
                 let Some(e) = z.entries.iter().find(|e| e.base() == name).cloned() else {
                     return Ok(None);
                 };
+                let lim = z.disk_limit();
+                buddy_fastboot::zip::check_room(&work, e.size.min(lim)).map_err(s)?;
                 let out = work.join(format!("gsi-{name}"));
                 let mut f = std::fs::File::create(&out).map_err(s)?;
-                z.extract(&e, &mut f, u64::MAX, &cancel, &mut |_| {})
+                z.extract(&e, &mut f, lim, &cancel, &mut |_| {})
                     .map_err(s)?;
                 Ok(Some(out))
             };
@@ -800,9 +918,16 @@ pub fn module_set(jobs: &Jobs, id: u64, dev: Device, module: String, a: ModuleAc
     });
 }
 
-pub fn backup_full(jobs: &Jobs, id: u64, dev: Device, package: String, into: PathBuf) {
+pub fn backup_full(
+    jobs: &Jobs,
+    id: u64,
+    dev: Device,
+    package: String,
+    into: PathBuf,
+    cancel: Cancel,
+) {
     jobs.spawn("boot-backup", move |jobs| {
-        let r = br::backup_full(&dev, &package, &into, &Cancel::new(), &mut |_| {})
+        let r = br::backup_full(&dev, &package, &into, &cancel, &mut |_| {})
             .map(|d| format!("{package}: APKs and data saved to {}", d.display()))
             .map_err(s);
         send(jobs, id, Out::Text(r));
@@ -818,10 +943,11 @@ pub fn restore(
     identity: buddy_device::identity::Identity,
     package: String,
     tar: PathBuf,
+    cancel: Cancel,
 ) {
     jobs.spawn("boot-restore", move |jobs| {
         let r = buddy_device::identity::verify(&dev, &identity)
-            .and_then(|_| br::restore_data(&dev, &package, &tar, &Cancel::new()))
+            .and_then(|_| br::restore_data(&dev, &package, &tar, &cancel))
             .map(|_| format!("{package}: data put back"))
             .map_err(s);
         send(jobs, id, Out::Text(r));

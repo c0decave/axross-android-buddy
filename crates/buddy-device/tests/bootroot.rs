@@ -83,7 +83,12 @@ fn magisk_steps_on_the_phone() {
     );
     assert!(br::open_app(&dev, "org.absent.app").is_err());
     // none patched yet
-    assert_eq!(br::newest_patched(&dev).unwrap(), None);
+    assert!(br::patched_images(&dev).unwrap().is_empty());
+    assert!(
+        br::pick_patched(Vec::new(), 0, None)
+            .unwrap_err()
+            .contains("no magisk_patched")
+    );
     {
         let ph = f.phone(id);
         let mut p = ph.lock().unwrap();
@@ -109,9 +114,46 @@ fn magisk_steps_on_the_phone() {
             );
         }
     }
-    let (p, _, size) = br::newest_patched(&dev).unwrap().unwrap();
-    assert!(String::from_utf8_lossy(&p).ends_with("magisk_patched-31100_new.img"));
-    assert_eq!(size, 8192);
+    // (review 0.2.0 security H1) only an image made after this run's copy,
+    // by the Magisk app
+    let found = br::patched_images(&dev).unwrap();
+    assert_eq!(found.len(), 2);
+    let since = 1_700_000_150;
+    let owners = br::media_owners(&dev, 35).unwrap().unwrap();
+    // (no maker known: refused)
+    let e = br::pick_patched(found.clone(), since, Some(&owners)).unwrap_err();
+    assert!(e.contains("not made by the Magisk app"), "{e}");
+    f.phone(id).lock().unwrap().media_owners = vec![
+        (
+            "magisk_patched-31100_new.img".into(),
+            Some("com.example.evil".into()),
+        ),
+        (
+            "magisk_patched-31100_old.img".into(),
+            Some(br::MAGISK_PACKAGE.into()),
+        ),
+    ];
+    let owners = br::media_owners(&dev, 35).unwrap().unwrap();
+    // (the newest is another app's, Magisk's own is older than the copy)
+    let e = br::pick_patched(found.clone(), since, Some(&owners)).unwrap_err();
+    assert!(e.contains("com.example.evil"), "{e}");
+    // (both older than the copy)
+    let e = br::pick_patched(found.clone(), 1_700_000_300, Some(&owners)).unwrap_err();
+    assert!(e.contains("older than this run's copy"), "{e}");
+    f.phone(id).lock().unwrap().media_owners[0].1 = Some(br::MAGISK_PACKAGE.into());
+    let owners = br::media_owners(&dev, 35).unwrap().unwrap();
+    let p = br::pick_patched(found.clone(), since, Some(&owners)).unwrap();
+    assert!(String::from_utf8_lossy(&p.path).ends_with("magisk_patched-31100_new.img"));
+    assert_eq!(
+        (p.size, p.owner.as_deref()),
+        (8192, Some(br::MAGISK_PACKAGE))
+    );
+    // (Android 9: the phone can't say; the time still counts)
+    assert_eq!(br::media_owners(&dev, 28).unwrap(), None);
+    assert_eq!(
+        br::pick_patched(found, since, None).unwrap().name,
+        "magisk_patched-31100_new.img"
+    );
     // DSU
     br::dsu_start(&dev, b"/sdcard/Download/gsi.zip", 8 << 30).unwrap();
     let cmds = f.phone(id).lock().unwrap().commands.join("\n");

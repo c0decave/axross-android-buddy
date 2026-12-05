@@ -68,6 +68,10 @@ pub struct FbPane {
     /// The relock check passed (or its expert override was typed): the
     /// next lock question may open. Without it a lock is refused here.
     pub relock_ok: bool,
+    /// How many changes other than a restart this pane ran (a relock
+    /// check older than the last one no longer holds: review 0.2.0
+    /// security M3).
+    pub changes: u64,
 }
 
 impl FbPane {
@@ -93,6 +97,7 @@ impl FbPane {
             want_unlock: false,
             want_relock: false,
             relock_ok: false,
+            changes: 0,
         }
     }
 
@@ -221,6 +226,9 @@ impl FbPane {
         }
         if ask.generation != self.generation || !self.present {
             return Err("The phone changed while asking: nothing was done.".into());
+        }
+        if !matches!(ask.change, Change::Reboot(_)) {
+            self.changes += 1;
         }
         let stop = Arc::new(AtomicBool::new(false));
         self.running = Some(Running {

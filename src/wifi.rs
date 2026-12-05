@@ -331,9 +331,13 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
     while t.elapsed() < within && !cancel.is_cancelled() {
         let ctl = Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel);
         // (the server connects by itself through its mDNS)
+        // (a platform-tools build may end the mDNS serial with the name's
+        // dot: the same transport - review 0.2.0 correctness I4)
         if let Ok(list) = adb.devices(&ctl)
-            && list.iter().any(|e| e.serial == service_serial)
-            && let Ok(r) = reached(adb, &service_serial, None, Some(&g), None, cancel)
+            && let Some(listed) = list
+                .iter()
+                .find(|e| e.serial.trim_end_matches('.') == service_serial)
+            && let Ok(r) = reached(adb, &listed.serial, None, Some(&g), None, cancel)
         {
             return PairDone {
                 guid,
@@ -500,16 +504,28 @@ pub fn disconnect(jobs: &Jobs, adb: Adb, serial: String) {
 /// mDNS sees it (wherever its address is now), else at its last address -
 /// and checked to be that phone either way.
 pub fn reconnect(jobs: &Jobs, adb: Adb, known: KnownPhone) {
-    jobs.spawn("wifi-reconnect", move |jobs| {
-        let cancel = Cancel::new();
-        let id = known.id();
-        let result = reconnect_now(&adb, &known, &cancel);
-        match &result {
-            Ok(_) => log::info!("wifi: {} reconnected", masked(&id)),
-            Err(e) => log::debug!("wifi: {} not reconnected: {e}", masked(&id)),
-        }
-        send(jobs, WifiEvent::Reconnect { id, result }, None);
-    });
+    let aborted_id = known.id();
+    jobs.spawn_or(
+        "wifi-reconnect",
+        move |jobs| {
+            let cancel = Cancel::new();
+            let id = known.id();
+            let result = reconnect_now(&adb, &known, &cancel);
+            match &result {
+                Ok(_) => log::info!("wifi: {} reconnected", masked(&id)),
+                Err(e) => log::debug!("wifi: {} not reconnected: {e}", masked(&id)),
+            }
+            send(jobs, WifiEvent::Reconnect { id, result }, None);
+        },
+        move |jobs| {
+            // (a try that panicked or never ran: the next one may start -
+            // review 020-robustness I4)
+            jobs.post(Event::Wifi(WifiEvent::Reconnect {
+                id: aborted_id,
+                result: Err("the reconnect ended by an internal error".into()),
+            }));
+        },
+    );
 }
 
 // gui-worker: called from the wifi-reconnect job only

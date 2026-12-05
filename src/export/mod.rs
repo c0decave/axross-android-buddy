@@ -1205,8 +1205,10 @@ pub fn read_restore_file(text: &str) -> Result<RestoreFile, String> {
                     return Err(format!("more than {MAX_RESTORE} SMS in one file"));
                 }
                 out.sms.push(RestoreSms {
-                    address: text("address").chars().take(256).collect(),
-                    body: text("body").chars().take(100_000).collect(),
+                    // (bounded as the companion counts: UTF-16 units, Java's
+                    // String length - review 0.2.0 correctness L6)
+                    address: utf16_prefix(&text("address"), 256),
+                    body: utf16_prefix(&text("body"), 100_000),
                     date,
                     date_sent: num("date_sent").unwrap_or(0),
                     folder,
@@ -1250,9 +1252,75 @@ pub struct Restored {
 /// 5 minutes).
 pub const ASK_LIMIT: Duration = Duration::from_secs(330);
 
+/// The longest prefix of `s` of at most `max` UTF-16 units (never a cut
+/// surrogate pair).
+pub fn utf16_prefix(s: &str, max: usize) -> String {
+    let mut units = 0;
+    let mut end = 0;
+    for (i, c) in s.char_indices() {
+        units += c.len_utf16();
+        if units > max {
+            break;
+        }
+        end = i + c.len_utf8();
+    }
+    s[..end].to_owned()
+}
+
+/// Ends a restore on the companion whatever way the restore stops (review
+/// 0.2.0 correctness F2, robustness M3): `backup.restore.end` sent once,
+/// best effort, on the restore's own session (the companion takes it only
+/// from there; a closed session ends it on the companion's side). With
+/// the end the companion asks the phone's user to make their messaging
+/// app the default again.
+struct EndGuard<'a> {
+    s: &'a Session,
+    id: u64,
+    ended: bool,
+}
+
+impl EndGuard<'_> {
+    // gui-worker: the restore's worker
+    fn end(&mut self) -> Option<Value> {
+        if self.ended {
+            return None;
+        }
+        self.ended = true;
+        if !self.s.is_open() {
+            return None;
+        }
+        call(self.s, "backup.restore.end", json!({"restore_id": self.id})).ok()
+    }
+}
+
+impl Drop for EndGuard<'_> {
+    // gui-worker: the restore's worker
+    fn drop(&mut self) {
+        let _ = self.end();
+    }
+}
+
+/// What the pane says after a restore that stopped once the phone's user
+/// had said yes: how many were written, and that the messaging app must
+/// be made the default again.
+fn stopped_after_yes(why: &str, done: &Restored) -> String {
+    let app = done
+        .previous_default
+        .as_deref()
+        .map(|p| format!(" ({p})"))
+        .unwrap_or_default();
+    format!(
+        "partly restored: {why}. {} SMS were written before it stopped ({} were there already). On the phone, make your messaging app{app} the default SMS app again (Settings › Apps › Default apps › SMS app) - the companion asks for it in a notification.",
+        done.inserted, done.skipped
+    )
+}
+
 /// Restores SMS through the companion: it asks the phone's user, becomes
 /// the default SMS app with their yes, inserts what is not there yet, and
-/// asks them at the end to make their own app the default again.
+/// asks them at the end to make their own app the default again. The end
+/// is sent on every way out after the start - an error, a cancel, the
+/// phone not answering - so the companion never stays the default SMS app
+/// with a restore nobody ends.
 // gui-worker: the restore's worker
 pub fn restore(
     dev: &Device,
@@ -1277,6 +1345,11 @@ pub fn restore(
         .get("restore_id")
         .and_then(Value::as_u64)
         .ok_or("the companion gave no restore id")?;
+    let mut guard = EndGuard {
+        s: &s,
+        id,
+        ended: false,
+    };
     on_state(RestoreState::Asking);
     let started = Instant::now();
     loop {
@@ -1314,16 +1387,23 @@ pub fn restore(
     }
     let mut done = Restored::default();
     let total = items.len() as u64;
+    let mut failed = None;
     for chunk in items.chunks(500) {
         if cancel.is_cancelled() {
             break;
         }
         let items: Vec<Value> = chunk.iter().map(RestoreSms::json).collect();
-        let v = call(
+        let v = match call(
             &s,
             "backup.restore.chunk",
             json!({"restore_id": id, "items": items}),
-        )?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        };
         let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
         done.inserted += n("inserted");
         done.skipped += n("skipped");
@@ -1333,23 +1413,33 @@ pub fn restore(
             total,
         });
     }
-    let v = call(&s, "backup.restore.end", json!({"restore_id": id}))?;
-    done.previous_default = v
-        .get("previous_default_sms_package")
-        .and_then(Value::as_str)
-        .filter(|p| crate::messenger::valid_package(p))
-        .map(str::to_owned);
+    let end = guard.end();
+    drop(guard);
+    if let Some(v) = &end {
+        done.previous_default = v
+            .get("previous_default_sms_package")
+            .and_then(Value::as_str)
+            .filter(|p| crate::messenger::valid_package(p))
+            .map(str::to_owned);
+    }
     log::info!(
-        "restore: {} inserted, {} skipped, {} rejected",
+        "restore: {} inserted, {} skipped, {} rejected{}",
         done.inserted,
         done.skipped,
-        done.rejected
+        done.rejected,
+        if end.is_some() { "" } else { " (not ended)" }
     );
     s.close();
+    if let Some(e) = failed {
+        return Err(stopped_after_yes(&e, &done));
+    }
     if cancel.is_cancelled() {
-        return Err(format!(
-            "cancelled after {} SMS were written",
-            done.inserted
+        return Err(stopped_after_yes("cancelled", &done));
+    }
+    if end.is_none() {
+        return Err(stopped_after_yes(
+            "the companion did not confirm the end",
+            &done,
         ));
     }
     Ok(done)

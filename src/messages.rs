@@ -1338,18 +1338,32 @@ impl Worker {
             self.cancel.child(),
             self.rcs_busy.clone(),
         );
-        self.jobs.spawn("rcs", move |jobs| {
-            let r = crate::rcs::read_google_messages(&dev, &cancel).map(Arc::new);
-            busy.store(false, Ordering::SeqCst);
-            jobs.send(
-                Event::Messages {
-                    key,
+        let (aborted_key, aborted_busy) = (key.clone(), busy.clone());
+        self.jobs.spawn_or(
+            "rcs",
+            move |jobs| {
+                let r = crate::rcs::read_google_messages(&dev, &cancel).map(Arc::new);
+                busy.store(false, Ordering::SeqCst);
+                jobs.send(
+                    Event::Messages {
+                        key,
+                        worker,
+                        ev: MsgEvent::Rcs(r),
+                    },
+                    Some(&cancel),
+                );
+            },
+            move |jobs| {
+                // (a read that panicked or never ran: "being read already"
+                // never for the rest of the run - review 020-robustness I4)
+                aborted_busy.store(false, Ordering::SeqCst);
+                jobs.post(Event::Messages {
+                    key: aborted_key,
                     worker,
-                    ev: MsgEvent::Rcs(r),
-                },
-                Some(&cancel),
-            );
-        });
+                    ev: MsgEvent::Rcs(Err("the read ended by an internal error".into())),
+                });
+            },
+        );
     }
 
     /// The companion's screen at a switch (its capability `optins.show`).

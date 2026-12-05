@@ -423,12 +423,53 @@ fn split_run(command: &str) -> Vec<String> {
 /// The hard limits: no IMEI, MEID, serial number or MAC write; no raw NV
 /// write - `AT+GOOGSETNV` in every form, wherever it stands in the line;
 /// no factory-mode switch (`AT+GOOGSETFTM`'s set and exec forms).
+///
+/// A line is looked at in three forms, and refused when any is (review
+/// 0.2.0 security M1): as it is, with every C0 control character and DEL
+/// removed (V.250 has the modem ignore them), and with backspace (S5,
+/// 0x08) and DEL applied as "delete the character before" - so
+/// `AT+GOOGSETN\x01V` and `AT+GOOGSETNX\x08V` are the raw NV write they
+/// are to the modem. Changing the editing characters (`ATS3=`, `ATS4=`,
+/// `ATS5=`) is not offered either. [`crate::frame::check_command`]
+/// refuses control characters in a command line besides.
 pub fn not_offered(line: &str) -> Option<&'static str> {
+    let control = |c: char| (c as u32) < 0x20 || c == '\x7f';
+    let stripped: String = line.chars().filter(|&c| !control(c)).collect();
+    let mut edited = String::with_capacity(line.len());
+    for c in line.chars() {
+        if c == '\x08' || c == '\x7f' {
+            edited.pop();
+        } else if !control(c) {
+            edited.push(c);
+        }
+    }
+    [line, stripped.as_str(), edited.as_str()]
+        .into_iter()
+        .find_map(not_offered_form)
+}
+
+fn not_offered_form(line: &str) -> Option<&'static str> {
     let canon = canonical(line);
     if canon.to_ascii_uppercase().contains("GOOGSETNV") {
         return Some(RAW_NV);
     }
     parts(&canon).iter().find_map(|c| not_offered_one(c))
+}
+
+const EDITING: &str = "it changes the modem's line-editing characters (S3, S4 or S5): a later line could then hide a command from buddy's checks, so buddy does not offer it";
+
+/// `ATS3=`, `ATS4=`, `ATS5=` (leading zeros too): the line end, the
+/// response separator and backspace.
+fn sets_editing(command: &str) -> bool {
+    let u = command.to_ascii_uppercase();
+    let Some(rest) = u.strip_prefix("ATS") else {
+        return false;
+    };
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let after = &rest[digits.len()..];
+    after.starts_with('=')
+        && !after.starts_with("=?")
+        && matches!(digits.trim_start_matches('0'), "3" | "4" | "5")
 }
 
 const IDENTITY: &str = "it writes a device identity (IMEI, IMEI-SHA, MEID, serial number or MAC address): buddy never does that - it is illegal in many countries and lets stolen phones evade blacklists";
@@ -479,6 +520,9 @@ const NV_WRITERS: &[&str] = &[
 ];
 
 fn not_offered_one(command: &str) -> Option<&'static str> {
+    if sets_editing(command) {
+        return Some(EDITING);
+    }
     let name = name_of(command);
     let form = form_of(command);
     let bare = name

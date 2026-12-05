@@ -111,6 +111,9 @@ pub fn start(jobs: &Jobs, cancel: Cancel, setting: Option<PathBuf>) {
         // (how earlier changes ended: said at the start; those that ended
         // over 30 days ago are removed first)
         buddy_fastboot::run::journal::prune(&journal_dir());
+        // (the AT terminal's journals too: kept 30 days as these - review
+        // 0.2.0 privacy L3)
+        buddy_fastboot::run::journal::prune(&crate::modem::journal_dir());
         send(jobs, FbEvent::Journals(journals(&journal_dir())));
         let fb = Fastboot::find(setting.as_deref());
         send(jobs, FbEvent::Found(fb.clone()));

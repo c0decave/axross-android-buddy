@@ -205,6 +205,12 @@ impl BackupPane {
         }
     }
 
+    /// An SMS restore runs (quitting asks first: review 0.2.0 robustness
+    /// M3).
+    pub fn restoring(&self) -> bool {
+        self.restoring.is_some()
+    }
+
     pub fn busy(&self) -> bool {
         self.running.is_some()
             || self.exporting.is_some()
@@ -383,56 +389,68 @@ impl BackupPane {
         });
         self.outcome = None;
         let (key, dev) = (key.clone(), dev.clone());
-        jobs.spawn("backup", move |jobs| {
-            let send = |ev| {
+        let aborted_key = key.clone();
+        jobs.spawn_or(
+            "backup",
+            move |jobs| {
+                let send = |ev| {
+                    jobs.send(
+                        Event::Backup {
+                            key: key.clone(),
+                            ev,
+                        },
+                        Some(&cancel),
+                    );
+                };
+                let plan = backup::plan(&dev, &id, &st.config, &cancel, &mut |s| {
+                    send(BackupEvent::Status(s.to_owned()))
+                });
+                if dry {
+                    jobs.send(
+                        Event::Backup {
+                            key: key.clone(),
+                            ev: BackupEvent::Planned(plan),
+                        },
+                        None,
+                    );
+                    return;
+                }
+                let r = plan.and_then(|plan| {
+                    // (marked unfinished first: a kill mid-run is seen next time)
+                    let mut st2 = st.clone();
+                    st2.interrupted = true;
+                    let _ = backup::save_state(&id, &st2);
+                    let mut last = Instant::now();
+                    let r = backup::run(&dev, plan, backup::LANES, &cancel, &mut |p| {
+                        if last.elapsed().as_millis() >= 100 || p.files_done == p.files_total {
+                            last = Instant::now();
+                            send(BackupEvent::Progress(p.clone()));
+                        }
+                    });
+                    if let Ok(o) = &r {
+                        st2.interrupted = o.stopped.is_some();
+                        st2.last = Some((o.summary(), backup::now_secs() as u64));
+                        let _ = backup::save_state(&id, &st2);
+                    }
+                    r
+                });
                 jobs.send(
                     Event::Backup {
-                        key: key.clone(),
-                        ev,
-                    },
-                    Some(&cancel),
-                );
-            };
-            let plan = backup::plan(&dev, &id, &st.config, &cancel, &mut |s| {
-                send(BackupEvent::Status(s.to_owned()))
-            });
-            if dry {
-                jobs.send(
-                    Event::Backup {
-                        key: key.clone(),
-                        ev: BackupEvent::Planned(plan),
+                        key,
+                        ev: BackupEvent::Done(r),
                     },
                     None,
                 );
-                return;
-            }
-            let r = plan.and_then(|plan| {
-                // (marked unfinished first: a kill mid-run is seen next time)
-                let mut st2 = st.clone();
-                st2.interrupted = true;
-                let _ = backup::save_state(&id, &st2);
-                let mut last = Instant::now();
-                let r = backup::run(&dev, plan, backup::LANES, &cancel, &mut |p| {
-                    if last.elapsed().as_millis() >= 100 || p.files_done == p.files_total {
-                        last = Instant::now();
-                        send(BackupEvent::Progress(p.clone()));
-                    }
+            },
+            move |jobs| {
+                // (a run that panicked or never ran: the pane is free again -
+                // review 020-robustness I4)
+                jobs.post(Event::Backup {
+                    key: aborted_key,
+                    ev: BackupEvent::Done(Err("the backup ended by an internal error".into())),
                 });
-                if let Ok(o) = &r {
-                    st2.interrupted = o.stopped.is_some();
-                    st2.last = Some((o.summary(), backup::now_secs() as u64));
-                    let _ = backup::save_state(&id, &st2);
-                }
-                r
-            });
-            jobs.send(
-                Event::Backup {
-                    key,
-                    ev: BackupEvent::Done(r),
-                },
-                None,
-            );
-        });
+            },
+        );
     }
 
     pub fn export(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, trust: Trust) {
@@ -996,6 +1014,9 @@ impl BackupPane {
                     None => "Now make your messaging app the default SMS app again on the phone (Settings → Apps → Default apps → SMS app).".into(),
                 });
             }
+            Some(Err(e)) if e.starts_with("partly restored") => {
+                error_label(ui, &format!("Partly {}", &e["partly ".len()..]));
+            }
             Some(Err(e)) => error_label(ui, &format!("Not restored: {e}")),
             None => {}
         }
@@ -1160,13 +1181,19 @@ impl BackupPane {
                 }
             }
         });
-        let shown = self.shown(log);
+        let shown = self.shown(log, cx.privacy);
         ui.horizontal_wrapped(|ui| {
             ui.label("Search:");
-            ui.add(
+            // (in privacy mode no search: its result would show whether a
+            // name or number is in the log - review 0.2.0 privacy I5)
+            ui.add_enabled(
+                !cx.privacy,
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("number or name")
                     .desired_width(200.0),
+            )
+            .on_disabled_hover_text(
+                "Privacy mode is on: a search would show whether a name or number is in the log.",
             );
             if self.calls_dir.is_empty() {
                 self.calls_dir = cx.pc_folder.display().to_string();
@@ -1262,8 +1289,8 @@ impl BackupPane {
     }
 
     /// The calls the filters and the search let through.
-    fn shown<'a>(&self, log: &'a CallLog) -> Vec<&'a crate::calllog::Call> {
-        let q = self.search.trim();
+    fn shown<'a>(&self, log: &'a CallLog, privacy: bool) -> Vec<&'a crate::calllog::Call> {
+        let q = if privacy { "" } else { self.search.trim() };
         log.calls
             .iter()
             .filter(|c| self.kind_filter.is_none_or(|k| c.kind == k))

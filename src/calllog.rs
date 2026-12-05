@@ -313,8 +313,11 @@ pub fn read_shell(dev: &Device, cancel: &Cancel) -> Result<Vec<Call>, CallError>
     Ok(from_shell(&text))
 }
 
-/// One page of the companion's `calls.list` as calls.
-pub fn from_companion(v: &Value, sims: &mut Vec<String>) -> Vec<Call> {
+/// One page of the companion's `calls.list` as calls, each with its raw
+/// account where the companion gave no SIM slot (labelled by
+/// [`label_accounts`] once every page is in: the same numbering as the
+/// shell's path - review 0.2.0 correctness I3).
+pub fn from_companion(v: &Value) -> Vec<(Call, Option<String>)> {
     v.get("calls")
         .and_then(Value::as_array)
         .into_iter()
@@ -326,25 +329,43 @@ pub fn from_companion(v: &Value, sims: &mut Vec<String>) -> Vec<Call> {
                     .map(|t| clean(t, max))
                     .unwrap_or_default()
             };
-            let sim = match c.get("sim_slot").and_then(Value::as_u64) {
-                Some(slot) if slot < 16 => format!("SIM {}", slot + 1),
-                _ => {
-                    let mut l = Sims(std::mem::take(sims));
-                    let t = l.label(c.get("account").and_then(Value::as_str));
-                    *sims = l.0;
-                    t
-                }
+            let (sim, account) = match c.get("sim_slot").and_then(Value::as_u64) {
+                Some(slot) if slot < 16 => (format!("SIM {}", slot + 1), None),
+                _ => (
+                    String::new(),
+                    c.get("account")
+                        .and_then(Value::as_str)
+                        .filter(|a| !a.is_empty() && a.len() <= 256)
+                        .map(str::to_owned),
+                ),
             };
-            Some(Call {
-                id: c.get("id").and_then(Value::as_u64)?,
-                number: s("number", 64),
-                name: s("name", 120),
-                kind: CallKind::from_name(&s("type", 32)),
-                date: c.get("date").and_then(Value::as_u64).unwrap_or(0),
-                duration: c.get("duration").and_then(Value::as_u64).unwrap_or(0),
-                sim,
-                video: c.get("video").and_then(Value::as_bool).unwrap_or(false),
-            })
+            Some((
+                Call {
+                    id: c.get("id").and_then(Value::as_u64)?,
+                    number: s("number", 64),
+                    name: s("name", 120),
+                    kind: CallKind::from_name(&s("type", 32)),
+                    date: c.get("date").and_then(Value::as_u64).unwrap_or(0),
+                    duration: c.get("duration").and_then(Value::as_u64).unwrap_or(0),
+                    sim,
+                    video: c.get("video").and_then(Value::as_bool).unwrap_or(false),
+                },
+                account,
+            ))
+        })
+        .collect()
+}
+
+/// The calls whose SIM is named by an account labelled in the accounts'
+/// fixed order (as the shell's path does); the accounts are then dropped.
+pub fn label_accounts(rows: Vec<(Call, Option<String>)>) -> Vec<Call> {
+    let mut sims = Sims::sorted(rows.iter().filter_map(|(_, a)| a.clone()).collect());
+    rows.into_iter()
+        .map(|(mut c, a)| {
+            if a.is_some() {
+                c.sim = sims.label(a.as_deref());
+            }
+            c
         })
         .collect()
 }
@@ -363,8 +384,8 @@ pub fn read_companion(
         return Ok(None);
     }
     let package = s.hello.package.clone();
-    let mut out: Vec<Call> = Vec::new();
-    let mut sims = Vec::new();
+    let mut out: Vec<(Call, Option<String>)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     let mut offset = 0u64;
     loop {
         if cancel.is_cancelled() {
@@ -388,10 +409,10 @@ pub fn read_companion(
             }
             Err(e) => return Err((CallError::Other(e.to_string()), None)),
         };
-        let page = from_companion(&v, &mut sims);
+        let page = from_companion(&v);
         let got = page.len();
         for c in page {
-            if !out.iter().any(|x| x.id == c.id) {
+            if seen.insert(c.0.id) {
                 out.push(c);
             }
         }
@@ -405,6 +426,7 @@ pub fn read_companion(
         }
     }
     s.close();
+    let mut out = label_accounts(out);
     out.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
     Ok(Some(out))
 }
@@ -530,7 +552,12 @@ pub fn write_csv(dir: &std::path::Path, calls: &[Call]) -> Result<std::path::Pat
     if !dir.is_absolute() {
         return Err("choose the folder on this computer it goes to".into());
     }
-    crate::backup::private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    // (the user's own folder keeps its mode - their home, a share, a
+    // project folder; only a folder made here is the user's alone. The
+    // file itself is 0600 either way: review 0.2.0 privacy L1)
+    if !dir.is_dir() {
+        crate::backup::private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
     let (y, mo, d, h, mi, s) = crate::backup::civil(crate::backup::now_secs());
     for k in 0..100 {
         let name = if k == 0 {
@@ -586,6 +613,51 @@ mod tests {
         ));
         assert!(!refused("No result found."));
         assert!(from_shell("No result found.\n").is_empty());
+    }
+
+    /// Review 0.2.0 correctness I3: the companion's pages give the same
+    /// SIM numbers as the shell's path, whatever account comes first.
+    #[test]
+    fn companion_accounts_are_numbered_as_the_shells() {
+        let page =
+            |calls: serde_json::Value| from_companion(&serde_json::json!({ "calls": calls }));
+        let mut rows = page(serde_json::json!([
+            {"id": 1, "type": "incoming", "date": 3, "account": "8"},
+        ]));
+        rows.extend(page(serde_json::json!([
+            {"id": 2, "type": "incoming", "date": 2, "account": "2"},
+            {"id": 3, "type": "incoming", "date": 1, "sim_slot": 1},
+        ])));
+        let calls = label_accounts(rows);
+        assert_eq!(calls[0].sim, "SIM 2", "subscription 8 after 2");
+        assert_eq!(calls[1].sim, "SIM 1");
+        assert_eq!(calls[2].sim, "SIM 2", "a slot is named by its slot");
+        let shell = from_shell(
+            "Row: 0 _id=1, date=3, duration=0, type=1, subscription_id=8, features=0, number=1, name=NULL\n\
+             Row: 1 _id=2, date=2, duration=0, type=1, subscription_id=2, features=0, number=1, name=NULL\n",
+        );
+        assert_eq!(shell[0].sim, calls[0].sim);
+        assert_eq!(shell[1].sim, calls[1].sim);
+    }
+
+    /// Review 0.2.0 privacy L1: the CSV is 0600, the user's folder keeps
+    /// its mode; a folder made for it is the user's alone.
+    #[cfg(unix)]
+    #[test]
+    fn the_csv_leaves_the_users_folder_as_it_was() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let d = std::env::temp_dir().join(format!("calllog-l1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let f = write_csv(&d, &[]).unwrap();
+        assert_eq!(mode(&d), 0o755, "the user's folder kept its mode");
+        assert_eq!(mode(&f), 0o600);
+        let made = d.join("new");
+        write_csv(&made, &[]).unwrap();
+        assert_eq!(mode(&made), 0o700);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

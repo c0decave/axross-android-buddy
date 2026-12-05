@@ -38,27 +38,45 @@ pub struct AndroidInfo {
     pub requires: Vec<Require>,
 }
 
+/// android-info.txt's lines, read as fastboot's `ParseRequirementLine`
+/// reads them: `require-for-product:<p> <var>=<values>`, or
+/// `[require|reject] <var>=<values>` - the keyword is optional in fastboot's
+/// pattern (`(require\s+|reject\s+)?\s*(\S+)\s*=\s*(.*)`), so a bare
+/// `<var>=<values>` line is a requirement too (review 0.2.0 correctness L7).
 pub fn parse_android_info(text: &str) -> AndroidInfo {
     let mut requires = Vec::new();
     for line in text.lines().take(256) {
         let l = line.trim();
-        let (head, rest) = match l.split_once(char::is_whitespace) {
-            Some(x) => x,
-            None => continue,
+        if l.is_empty() {
+            continue;
+        }
+        let word = |kw: &str| -> Option<&str> {
+            let rest = l.strip_prefix(kw)?;
+            rest.starts_with(char::is_whitespace)
+                .then(|| rest.trim_start())
         };
-        let (product, reject) = if head == "require" {
-            (None, false)
-        } else if head == "reject" {
-            (None, true)
-        } else if let Some(p) = head.strip_prefix("require-for-product:") {
-            (Some(p.to_owned()), false)
+        let (product, reject, rest) = if let Some(rest) = word("require") {
+            (None, false, rest)
+        } else if let Some(rest) = word("reject") {
+            (None, true, rest)
+        } else if let Some(after) = l.strip_prefix("require-for-product:") {
+            let after = after.trim_start();
+            let Some((p, rest)) = after.split_once(char::is_whitespace) else {
+                continue;
+            };
+            (Some(p.to_owned()), false, rest.trim_start())
         } else {
+            (None, false, l)
+        };
+        let Some((var, vals)) = rest.split_once('=') else {
             continue;
         };
-        let Some((var, vals)) = rest.trim().split_once('=') else {
+        let var = var.trim();
+        // (fastboot's name is one run of non-space characters)
+        if var.is_empty() || var.contains(char::is_whitespace) {
             continue;
-        };
-        let var = match var.trim() {
+        }
+        let var = match var {
             "board" => "product".to_owned(),
             v => v.to_owned(),
         };
@@ -77,6 +95,9 @@ pub fn parse_android_info(text: &str) -> AndroidInfo {
     AndroidInfo { requires }
 }
 
+/// fastboot's `CheckRequirement`: the phone's `getvar` value equals an
+/// option exactly, or starts with an option's text before its trailing `*`.
+/// Byte for byte - fastboot does not fold case there, so neither does this.
 fn value_matches(want: &str, have: &str) -> bool {
     match want.strip_suffix('*') {
         Some(prefix) => have.starts_with(prefix),
@@ -84,37 +105,85 @@ fn value_matches(want: &str, have: &str) -> bool {
     }
 }
 
+/// The same rule for a version taken from a FILE NAME of the factory ZIP.
+/// Google lower-cases those names (`radio-oriole-g5123b-145971-250103-b-
+/// 12866815.img`) while the version itself - in the image, in `getvar
+/// version-baseband` and in android-info.txt - has `-B-` (review 0.2.0
+/// correctness F1). fastboot never compares a file name (flash-all flashes
+/// the files, then `fastboot update` checks android-info against getvar),
+/// so the case of a name says nothing: compared without ASCII case.
+fn file_version_matches(want: &str, have: &str) -> bool {
+    match want.strip_suffix('*') {
+        Some(prefix) => have
+            .get(..prefix.len())
+            .is_some_and(|h| h.eq_ignore_ascii_case(prefix)),
+        None => want.eq_ignore_ascii_case(have),
+    }
+}
+
 impl Require {
-    /// Whether `have` (the phone's value) passes.
+    /// Whether `have` (the phone's `getvar` value) passes, exactly as
+    /// fastboot decides it.
     pub fn passes(&self, have: &str) -> bool {
         let hit = self.values.iter().any(|w| value_matches(w, have));
         hit != self.reject
     }
+
+    /// Whether a version read from one of the ZIP's file names passes (see
+    /// [`file_version_matches`]: case is not compared).
+    pub fn passes_file_name(&self, version: &str) -> bool {
+        let hit = self.values.iter().any(|w| file_version_matches(w, version));
+        hit != self.reject
+    }
 }
 
-/// `slider-1.2-8318357` against `slider-1.3-9009001`: by name, then the
-/// numbers in order. None when they are not comparable (other names, no
-/// numbers).
+/// `slider-1.2-8318357` against `slider-1.3-9009001`, or a radio's
+/// `g5123b-133710-240119-B-11284331` against `g5123b-145971-250103-b-
+/// 12866815`: by name, then part by part - numbers by value, words (the
+/// radio's `B`) must be the same word, without case. None when they are
+/// not comparable (other names or shapes, no numbers).
 pub fn version_cmp(a: &str, b: &str) -> Option<Ordering> {
-    let split = |s: &str| -> Option<(String, Vec<u64>)> {
+    #[derive(PartialEq, Eq)]
+    enum Part {
+        Num(u64),
+        Word(String),
+    }
+    let split = |s: &str| -> Option<(String, Vec<Part>)> {
         let mut parts = s.split('-');
         let name = parts.next()?.to_ascii_lowercase();
-        let nums: Vec<u64> = parts
-            .flat_map(|p| p.split('.'))
-            .map(|n| n.parse::<u64>())
-            .collect::<std::result::Result<_, _>>()
-            .ok()?;
-        if nums.is_empty() {
+        let mut v = Vec::new();
+        for p in parts.flat_map(|p| p.split('.')) {
+            if let Ok(n) = p.parse::<u64>() {
+                v.push(Part::Num(n));
+            } else if !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphabetic()) {
+                v.push(Part::Word(p.to_ascii_lowercase()));
+            } else {
+                return None;
+            }
+        }
+        if !v.iter().any(|p| matches!(p, Part::Num(_))) {
             return None;
         }
-        Some((name, nums))
+        Some((name, v))
     };
     let (na, va) = split(a)?;
     let (nb, vb) = split(b)?;
-    if na != nb {
+    if na != nb || va.len() != vb.len() {
         return None;
     }
-    Some(va.cmp(&vb))
+    let mut out = Ordering::Equal;
+    for (x, y) in va.iter().zip(&vb) {
+        match (x, y) {
+            (Part::Num(x), Part::Num(y)) => {
+                if out == Ordering::Equal {
+                    out = x.cmp(y);
+                }
+            }
+            (Part::Word(x), Part::Word(y)) if x == y => {}
+            _ => return None,
+        }
+    }
+    Some(out)
 }
 
 /// What a factory ZIP holds.
@@ -164,9 +233,19 @@ pub fn image_zip(
     }
     let out = work.join(e.base());
     let mut z = Zip::open(outer)?;
+    let limit = z.disk_limit();
+    if e.size > limit {
+        return Err(Error::Refused(format!(
+            "{} says it is {} MiB, more than its archive can hold ({} MiB): not a factory image",
+            e.name,
+            e.size >> 20,
+            limit >> 20
+        )));
+    }
+    crate::zip::check_room(work, e.size)?;
     {
         let mut f = File::create(&out).map_err(|x| Error::Io(format!("{}: {x}", out.display())))?;
-        z.extract(&e, &mut f, u64::MAX, cancel, progress)?;
+        z.extract(&e, &mut f, limit, cancel, progress)?;
     }
     Ok(ImageZip::Extracted(Zip::open(&out)?, out))
 }
@@ -208,11 +287,25 @@ impl ImageZip {
         }
     }
 
-    /// One entry by its base name (`boot.img`), whole into `out`.
+    /// One entry by its base name (`boot.img`), whole into `out`: at most
+    /// [`crate::zip::MAX_IN_MEMORY`] bytes (boot-type and vbmeta images;
+    /// review 0.2.0 security L3) - a larger one is refused before it is
+    /// inflated. [`ImageZip::extract_named_limited`] takes another limit.
     pub fn extract_named(
         &mut self,
         base: &str,
         out: &mut dyn std::io::Write,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<u64> {
+        self.extract_named_limited(base, out, crate::zip::MAX_IN_MEMORY, cancel)
+    }
+
+    /// [`ImageZip::extract_named`] with a limit of the caller's.
+    pub fn extract_named_limited(
+        &mut self,
+        base: &str,
+        out: &mut dyn std::io::Write,
+        max: u64,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<u64> {
         let e = self
@@ -221,7 +314,7 @@ impl ImageZip {
             .find(|e| e.name == base || e.base() == base)
             .cloned()
             .ok_or_else(|| Error::Refused(format!("the image archive has no {base}")))?;
-        self.extract(&e, out, u64::MAX, cancel, &mut |_| {})
+        self.extract(&e, out, max, cancel, &mut |_| {})
     }
 }
 
@@ -355,7 +448,7 @@ pub fn check(f: &Factory, vars: &BTreeMap<String, String>) -> Fit {
             }
             "version-bootloader" => match &f.bootloader {
                 Some((_, ver)) => {
-                    if !r.passes(ver) {
+                    if !r.passes_file_name(ver) {
                         fit.refusals.push(format!(
                             "the ZIP's bootloader {ver} is not the one its own android-info.txt asks for ({}): a broken or mixed-up download",
                             r.values.join(" or ")
@@ -377,7 +470,7 @@ pub fn check(f: &Factory, vars: &BTreeMap<String, String>) -> Fit {
             },
             "version-baseband" => match &f.radio {
                 Some((_, ver)) => {
-                    if !r.passes(ver) {
+                    if !r.passes_file_name(ver) {
                         fit.refusals.push(format!(
                             "the ZIP's radio {ver} is not the one its android-info.txt asks for ({})",
                             r.values.join(" or ")

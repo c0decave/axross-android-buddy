@@ -289,8 +289,8 @@ impl Supervisor {
         }
         // (the helper of the companion release on the phone, when it is a
         // verified one; else the pinned helper)
-        let Some(jar) =
-            crate::companion_update::phone_jar(&self.dev, "audio").or_else(helper::find_jar)
+        let Some(jar) = crate::companion_update::phone_jar(&self.dev, "audio", &self.cancel)
+            .or_else(helper::find_jar)
         else {
             self.emit(AudioEvent::NeedHelper);
             self.state(

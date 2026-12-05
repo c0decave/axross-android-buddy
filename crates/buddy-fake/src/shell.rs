@@ -943,7 +943,8 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             // a script run as root (buddy's RCS copy: src/rcs.rs - it
             // starts with umask): the phone's commands, as root
-            if cmd.starts_with("umask ") {
+            // (and a clean-up of its leftovers: `rm -rf -- <paths>`)
+            if cmd.starts_with("umask ") || cmd.starts_with("rm -rf -- /data/local/tmp/") {
                 ph.lock().unwrap().su_scripts.push(cmd.clone());
                 return run_script(slot, cmd.as_bytes(), sink);
             }
@@ -1107,6 +1108,44 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                     n(&c.number),
                     n(&c.name)
                 ));
+            }
+            sink.out(out.as_bytes())?;
+            Ok(0)
+        }
+        // the makers of Download's files (the Magisk wizard's patched image)
+        "content"
+            if args
+                .windows(2)
+                .any(|w| w[0] == b"--uri" && w[1] == b"content://media/external/downloads") =>
+        {
+            let p = ph.lock().unwrap();
+            let mut out = String::new();
+            let mut k = 0;
+            for (path, node) in p.files.iter() {
+                let Some(name) = path.strip_prefix(b"/sdcard/Download/") else {
+                    continue;
+                };
+                let name = String::from_utf8_lossy(name).into_owned();
+                if !matches!(node, Node::File { .. })
+                    || name.contains('/')
+                    || !name.starts_with("magisk_patched")
+                {
+                    continue;
+                }
+                let owner = p
+                    .media_owners
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .and_then(|(_, o)| o.clone())
+                    .unwrap_or_else(|| "NULL".into());
+                out.push_str(&format!(
+                    "Row: {k} _display_name={name}, owner_package_name={owner}\n"
+                ));
+                k += 1;
+            }
+            drop(p);
+            if out.is_empty() {
+                out = "No result found.\n".into();
             }
             sink.out(out.as_bytes())?;
             Ok(0)
@@ -1623,8 +1662,85 @@ fn base64(b: &[u8]) -> String {
     out
 }
 
+/// One ustar header block (checksum written).
+fn tar_header(name: &[u8], kind: u8, link: &[u8], size: usize) -> [u8; 512] {
+    let mut h = [0u8; 512];
+    h[..name.len().min(100)].copy_from_slice(&name[..name.len().min(100)]);
+    h[100..108].copy_from_slice(b"0000600\0");
+    h[108..116].copy_from_slice(b"0000000\0");
+    h[116..124].copy_from_slice(b"0000000\0");
+    h[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+    h[136..148].copy_from_slice(b"00000000000\0");
+    h[156] = kind;
+    h[157..157 + link.len().min(100)].copy_from_slice(&link[..link.len().min(100)]);
+    h[257..263].copy_from_slice(b"ustar\0");
+    h[263..265].copy_from_slice(b"00");
+    h[148..156].copy_from_slice(b"        ");
+    let sum: u32 = h.iter().map(|&c| u32::from(c)).sum();
+    h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    h
+}
+
+/// One member of a ustar archive (a GNU long name first when needed).
+fn tar_member(out: &mut Vec<u8>, name: &[u8], kind: u8, link: &[u8], data: &[u8]) {
+    if name.len() > 100 {
+        out.extend_from_slice(&tar_header(b"././@LongLink", b'L', b"", name.len() + 1));
+        let mut d = name.to_vec();
+        d.push(0);
+        d.resize(d.len().div_ceil(512) * 512, 0);
+        out.extend_from_slice(&d);
+    }
+    out.extend_from_slice(&tar_header(name, kind, link, data.len()));
+    let mut d = data.to_vec();
+    d.resize(d.len().div_ceil(512) * 512, 0);
+    out.extend_from_slice(&d);
+}
+
+/// The members of a ustar archive: (path, kind, link, data); None when it
+/// is not one.
+#[allow(clippy::type_complexity)]
+fn tar_members(mut b: &[u8]) -> Option<Vec<(Vec<u8>, u8, Vec<u8>, Vec<u8>)>> {
+    let field = |b: &[u8]| b[..b.iter().position(|&c| c == 0).unwrap_or(b.len())].to_vec();
+    let mut out = Vec::new();
+    let mut long = None;
+    while b.len() >= 512 {
+        let h = &b[..512];
+        b = &b[512..];
+        if h.iter().all(|&c| c == 0) {
+            return Some(out);
+        }
+        if &h[257..262] != b"ustar" {
+            return None;
+        }
+        let size = usize::from_str_radix(std::str::from_utf8(&field(&h[124..136])).ok()?.trim(), 8)
+            .ok()?;
+        let padded = size.div_ceil(512) * 512;
+        if b.len() < padded {
+            return None;
+        }
+        let data = b[..size].to_vec();
+        b = &b[padded..];
+        match h[156] {
+            b'L' => long = Some(field(&data)),
+            b'x' | b'g' => {}
+            kind => {
+                let prefix = field(&h[345..500]);
+                let name = long.take().unwrap_or_else(|| {
+                    if prefix.is_empty() {
+                        field(&h[..100])
+                    } else {
+                        [prefix.as_slice(), b"/", &field(&h[..100])].concat()
+                    }
+                });
+                out.push((name, kind, field(&h[157..257]), data));
+            }
+        }
+    }
+    None
+}
+
 /// The fakes' `tar`: `-cf <out> -C <dir> <name>` and `-xf <in> -C <dir>`,
-/// in a format of their own ("FAKETAR1", then `<path>\t<len>\n<bytes>`).
+/// in ustar (folders, files and links; no owners or modes).
 fn fake_tar(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
     let ph = &slot.phone;
     let flag = args.first().map(|a| s(a)).unwrap_or_default();
@@ -1646,22 +1762,23 @@ fn fake_tar(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.err(b"tar: no such file\n")?;
             return Ok(1);
         }
-        let mut out = b"FAKETAR1\n".to_vec();
+        let mut out = Vec::new();
         let prefix = {
             let mut x = dir.clone();
             x.push(b'/');
             x
         };
         for (path, node) in p.files.iter() {
-            if (path == &root || path.starts_with(&[root.as_slice(), b"/"].concat()))
-                && let Node::File { data, .. } = node
-            {
+            if path == &root || path.starts_with(&[root.as_slice(), b"/"].concat()) {
                 let rel = &path[prefix.len()..];
-                out.extend_from_slice(rel);
-                out.extend_from_slice(format!("\t{}\n", data.len()).as_bytes());
-                out.extend_from_slice(data);
+                match node {
+                    Node::File { data, .. } => tar_member(&mut out, rel, b'0', b"", data),
+                    Node::Dir { .. } => tar_member(&mut out, rel, b'5', b"", b""),
+                    Node::Symlink { target } => tar_member(&mut out, rel, b'2', target, b""),
+                }
             }
         }
+        out.extend_from_slice(&[0u8; 1024]);
         p.files.insert(f, Node::file(&out));
         return Ok(0);
     }
@@ -1671,20 +1788,15 @@ fn fake_tar(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.err(b"tar: no such archive\n")?;
             return Ok(1);
         };
-        let Some(mut rest) = data.strip_prefix(b"FAKETAR1\n") else {
+        let Some(members) = tar_members(&data) else {
             drop(p);
             sink.err(b"tar: not an archive\n")?;
             return Ok(1);
         };
-        while !rest.is_empty() {
-            let nl = rest.iter().position(|&c| c == b'\n').unwrap_or(rest.len());
-            let head = String::from_utf8_lossy(&rest[..nl]).into_owned();
-            let (rel, len) = head.split_once('\t').unwrap_or((&head, "0"));
-            let len: usize = len.parse().unwrap_or(0);
-            let body = &rest[nl + 1..nl + 1 + len];
+        for (rel, kind, link, body) in members {
             let mut path = dir.clone();
             path.push(b'/');
-            path.extend_from_slice(rel.as_bytes());
+            path.extend_from_slice(rel.strip_suffix(b"/").unwrap_or(&rel));
             let mut at = 1;
             while let Some(i) = path[at..].iter().position(|&c| c == b'/') {
                 p.files
@@ -1692,8 +1804,12 @@ fn fake_tar(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                     .or_insert_with(Node::dir);
                 at += i + 1;
             }
-            p.files.insert(path, Node::file(body));
-            rest = &rest[nl + 1 + len..];
+            let node = match kind {
+                b'5' => Node::dir(),
+                b'2' => Node::Symlink { target: link },
+                _ => Node::file(&body),
+            };
+            p.files.insert(path, node);
         }
         return Ok(0);
     }

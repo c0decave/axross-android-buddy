@@ -172,11 +172,126 @@ pub fn stat(dev: &Device, path: &[u8], ctl: &Ctl) -> Result<Option<FileStat>> {
     r
 }
 
+/// The prefixes of the private copies made in `/data/local/tmp` by a root
+/// read: Google Messages' database (`axross-rcs-<16 hex>`, src/rcs.rs) and
+/// an app's data (`buddy-data-<16 hex>`, bootroot::backup_full /
+/// restore_data).
+pub const PRIVATE_COPY_PREFIXES: &[&str] = &["axross-rcs-", "buddy-data-"];
+
+/// Whether `name` (in `/data/local/tmp`) is one of this program's private
+/// copies: a prefix of [`PRIVATE_COPY_PREFIXES`] and 16 lower-case hex
+/// digits - or the fixed name 0.2.0-preview.1 used for an app's data
+/// (`buddy-data-<package>.tar`).
+pub fn is_private_copy(name: &[u8]) -> bool {
+    let hex16 =
+        |r: &[u8]| r.len() == 16 && r.iter().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    PRIVATE_COPY_PREFIXES.iter().any(|p| {
+        name.strip_prefix(p.as_bytes()).is_some_and(|r| {
+            hex16(r)
+                || (*p == "buddy-data-"
+                    && r.strip_suffix(b".tar").is_some_and(|pkg| {
+                        std::str::from_utf8(pkg).is_ok_and(crate::cmd::is_package)
+                    }))
+        })
+    })
+}
+
+/// A fresh name for a private copy: `prefix` and 16 random hex digits
+/// (unguessable: nothing can prepare a folder of that name first).
+pub fn private_copy_name(prefix: &str) -> String {
+    let mut b = [0u8; 8];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).is_err() {
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        b = (t ^ u64::from(std::process::id()).rotate_left(32)).to_le_bytes();
+    }
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{prefix}{hex}")
+}
+
+/// The private copies this process is using right now (by name): a sweep
+/// never removes them.
+static HELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// A private copy in use: [`sweep_tmp`] and [`private_leftovers`] leave its
+/// name alone until this is dropped.
+#[derive(Debug)]
+pub struct TmpHold(String);
+
+impl TmpHold {
+    pub fn new(name: &str) -> TmpHold {
+        HELD.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name.to_owned());
+        TmpHold(name.to_owned())
+    }
+
+    pub fn name(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for TmpHold {
+    fn drop(&mut self) {
+        let mut h = HELD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(i) = h.iter().position(|n| n == &self.0) {
+            h.swap_remove(i);
+        }
+    }
+}
+
+fn held(name: &[u8]) -> bool {
+    HELD.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|n| n.as_bytes() == name)
+}
+
+/// The private copies an earlier read left in `/data/local/tmp` (a cut
+/// cable, a quit, a crash) that this process does not use: full paths.
+/// Their names are checked by [`is_private_copy`], so a root `rm -rf` of
+/// them is safe to write into a script.
+pub fn private_leftovers(dev: &Device, cancel: &Cancel) -> Result<Vec<Vec<u8>>> {
+    let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+    let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+    let list = s.list(b"/data/local/tmp", MAX_ENTRIES);
+    if s.usable() {
+        s.quit();
+    }
+    Ok(list?
+        .into_iter()
+        .filter(|e| is_private_copy(&e.name) && !held(&e.name))
+        .map(|e| join(b"/data/local/tmp", &e.name))
+        .collect())
+}
+
+/// The `su -c` script that removes `paths` (from [`private_leftovers`]:
+/// names already checked); None when there is nothing to remove.
+pub fn private_leftovers_script(paths: &[Vec<u8>]) -> Option<String> {
+    let names: Vec<String> = paths
+        .iter()
+        .filter_map(|p| p.strip_prefix(b"/data/local/tmp/"))
+        .filter(|n| is_private_copy(n))
+        .map(|n| format!("/data/local/tmp/{}", String::from_utf8_lossy(n)))
+        .collect();
+    (!names.is_empty()).then(|| format!("rm -rf -- {}", names.join(" ")))
+}
+
 /// What a cut cable or a quit left in /data/local/tmp, removed: the live
-/// view's phone recordings (`buddy-rec-*.mp4`, older than 10 minutes) and
-/// staged installs (`.buddy-install-*`, older than an hour) - never kept
-/// for whoever has ADB on the phone next (012-privacy L3, 012-robustness
-/// L3). Ages by the phone's own clock. Returns how many went.
+/// view's phone recordings (`buddy-rec-*.mp4`, older than 10 minutes),
+/// staged installs (`.buddy-install-*`, older than an hour) and - at any
+/// age, unless this process uses them - the private copies of a root read
+/// ([`is_private_copy`]: Google Messages' database, an app's data; review
+/// 0.2.0 privacy M3, robustness M2) - never kept for whoever has ADB on
+/// the phone next (012-privacy L3, 012-robustness L3). Runs when a phone is
+/// opened and when a live view starts. A private copy still owned by root
+/// (a read cut before it was given to the shell user) stays: the next root
+/// read removes it with root ([`private_leftovers`]). Ages by the phone's
+/// own clock. Returns how many went.
 pub fn sweep_tmp(dev: &Device, cancel: &Cancel) -> Result<usize> {
     let now = dev
         .run_ok(&Cmd::new("date").lit("+%s"), &Ctl::timeout(SHORT))?
@@ -192,6 +307,7 @@ pub fn sweep_tmp(dev: &Device, cancel: &Cancel) -> Result<usize> {
     }
     let mut files = Vec::new();
     let mut dirs = Vec::new();
+    let mut private = Vec::new();
     for e in list? {
         let age = now - e.stat.mtime;
         let n = &e.name;
@@ -199,15 +315,27 @@ pub fn sweep_tmp(dev: &Device, cancel: &Cancel) -> Result<usize> {
             files.push(join(b"/data/local/tmp", n));
         } else if n.starts_with(b".buddy-install-") && age > 3600 {
             dirs.push(join(b"/data/local/tmp", n));
+        } else if is_private_copy(n) && !held(n) {
+            private.push(join(b"/data/local/tmp", n));
         }
     }
-    let gone = files.len() + dirs.len();
+    let mut gone = files.len() + dirs.len();
     for (head, paths) in [
         (Cmd::new("rm").lit("-f").lit("--"), &files),
         (Cmd::new("rm").lit("-rf").lit("--"), &dirs),
     ] {
         for c in dev.with_paths(&head, paths)? {
             dev.run_ok(&c, &Ctl::timeout(SHORT).with_cancel(cancel))?;
+        }
+    }
+    // (one by one: a copy root still owns fails alone, the rest go)
+    for p in &private {
+        let c = Cmd::new("rm").lit("-rf").lit("--").path(p)?;
+        if dev
+            .run(&c, &Ctl::timeout(SHORT).with_cancel(cancel))
+            .is_ok_and(|o| o.status == 0)
+        {
+            gone += 1;
         }
     }
     Ok(gone)

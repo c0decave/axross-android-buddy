@@ -139,3 +139,54 @@ fn stop_in_the_middle() {
     assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
     assert_eq!(phone.lock().unwrap().sideload.as_ref().unwrap().ended, None);
 }
+
+/// (review 020-robustness L3) recovery installs for minutes after the last
+/// block, asking for nothing: that silence is no stall - the answer is
+/// waited for, and the caller is told the phone is installing.
+#[test]
+fn the_silence_while_the_phone_installs_is_no_stall() {
+    let (_f, adb, t, phone) = setup(FakeSideload {
+        done_delay_ms: 1500,
+        ..Default::default()
+    });
+    let data = package(65_536 * 2 + 10);
+    let mut installing = 0;
+    let r = buddy_adb::sideload::sideload_with(
+        &adb,
+        &t,
+        &mut Cursor::new(data.clone()),
+        data.len() as u64,
+        &Ctl::stall(Duration::from_millis(400)),
+        &mut |_, _| {},
+        &mut || installing += 1,
+    )
+    .unwrap();
+    assert_eq!(r, Outcome::Installed);
+    assert_eq!(installing, 1, "said once: the phone installs");
+    assert_eq!(
+        phone.lock().unwrap().sideload.as_ref().unwrap().received,
+        data
+    );
+}
+
+/// A stall before the last block still ends it.
+#[test]
+fn a_stall_before_the_last_block_still_ends_it() {
+    let (_f, adb, t, _) = setup(FakeSideload {
+        block_delay_ms: 1500,
+        ..Default::default()
+    });
+    let data = package(65_536 * 2 + 10);
+    let mut installing = 0;
+    let r = buddy_adb::sideload::sideload_with(
+        &adb,
+        &t,
+        &mut Cursor::new(data.clone()),
+        data.len() as u64,
+        &Ctl::stall(Duration::from_millis(400)),
+        &mut |_, _| {},
+        &mut || installing += 1,
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(installing, 0);
+}

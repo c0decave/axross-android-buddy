@@ -90,7 +90,7 @@ pub const BUGREPORT_DIR: &str = "/data/user_de/0/com.android.shell/files/bugrepo
 pub struct FakeTools {
     /// (namespace, key) -> value; missing reads "null".
     pub settings: BTreeMap<(String, String), String>,
-    /// `cmd uimode night`: "no", "yes" or "auto".
+    /// `cmd uimode night`: "no", "yes", "auto" or a custom schedule's word.
     pub night: String,
     pub density_physical: u32,
     pub density_override: Option<u32>,
@@ -223,7 +223,12 @@ pub(crate) fn run(
                     drop(p);
                     return Some(sink.err(b"Security exception\n").map(|_| 255));
                 }
-                if !matches!(*v, "yes" | "no" | "auto") {
+                // (Android 13+ names a custom schedule custom_schedule or
+                // custom_bedtime; 11-12 say custom)
+                if !matches!(
+                    *v,
+                    "yes" | "no" | "auto" | "custom" | "custom_schedule" | "custom_bedtime"
+                ) {
                     drop(p);
                     return Some(
                         sink.err(b"Error: mode must be 'yes', 'no', or 'auto'\n")
@@ -353,6 +358,13 @@ pub(crate) fn run(
 
 fn is_switch_key(ns: &str, key: &str) -> bool {
     SWITCH_KEYS.iter().any(|(n, k)| *n == ns && *k == key)
+        // (a multi-SIM phone: the default data subscription, and mobile
+        // data per subscription - telephony's GlobalSettingsHelper)
+        || (ns == "global"
+            && (key == "multi_sim_data_call"
+                || key
+                    .strip_prefix("mobile_data")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))))
 }
 
 /// A radio switch: changes its setting unless refused (then the command
@@ -363,7 +375,13 @@ fn radio(slot: &Slot, what: &str, key: &str, on: bool, _sink: &mut dyn Sink) -> 
     if p.tools.refuse.contains(what) {
         return Ok(0);
     }
-    p.tools.set("global", key, if on { "1" } else { "0" });
+    // (mobile data on a multi-SIM phone: `svc data` changes the default
+    // data subscription's own key, never the legacy one)
+    let key = match p.tools.get("global", "multi_sim_data_call") {
+        sub if key == "mobile_data" && sub.parse::<u32>().is_ok() => format!("mobile_data{sub}"),
+        _ => key.to_owned(),
+    };
+    p.tools.set("global", &key, if on { "1" } else { "0" });
     Ok(0)
 }
 

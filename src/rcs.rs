@@ -41,19 +41,11 @@ const PHONE_TMP: &str = "/data/local/tmp";
 /// What the user is told before the copy is made (the button's question).
 pub const NOTICE: &str = "Reads Google Messages' own database (bugle_db) through root: a copy is made on the phone with su, pulled to this computer, read here and deleted - on the phone and here. Your RCS chats, SMS and MMS are then shown read-only in this tab until the program ends; nothing is saved, nothing is written to Google Messages. The phone may ask to grant root (Magisk) - allow it once.";
 
-/// A random name for this copy's folders.
-fn name() -> String {
-    let mut b = [0u8; 8];
-    // (unguessable: another app can't prepare a folder of the same name)
-    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).is_err() {
-        let t = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        b = t.to_le_bytes();
-    }
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{PREFIX}{hex}")
+/// A random name for this copy's folders (unguessable: another app can't
+/// prepare a folder of the same name), held while it is in use so a sweep
+/// of leftovers never takes it (buddy_device::files::TmpHold).
+fn name() -> buddy_device::files::TmpHold {
+    buddy_device::files::TmpHold::new(&buddy_device::files::private_copy_name(PREFIX))
 }
 
 /// The command `su -c` runs: the copy into `dir` (umask 077: only root can
@@ -76,7 +68,10 @@ struct PhoneDir<'a> {
 impl Drop for PhoneDir<'_> {
     // gui-worker: the root read runs on a job of its own (messages.rs, read_rcs)
     fn drop(&mut self) {
-        let ctl = Ctl::timeout(Duration::from_secs(20));
+        // (a clean-up the job's cancel does not stop: a quit or a stopped
+        // read must still delete the copy - review 0.2.0 privacy M3; what a
+        // cut cable leaves, the next connect or root read sweeps)
+        let ctl = Ctl::cleanup(Duration::from_secs(10));
         let gone = Cmd::new("rm")
             .lit("-rf")
             .arg(&self.path)
@@ -160,7 +155,11 @@ fn as_root(how: Root, script: &str) -> Result<Cmd, String> {
 /// One copy: made, pulled, deleted on the phone, read, deleted here.
 // gui-worker: the root read runs on a job of its own (messages.rs, read_rcs)
 fn once(dev: &Device, how: Root, cancel: &Cancel) -> Result<Bugle, String> {
-    let n = name();
+    let hold = name();
+    let n = hold.name().to_owned();
+    // (what an earlier read left - a cut cable, a crash - goes first, with
+    // the root this read asks for anyway: a copy root still owns too)
+    sweep_leftovers(dev, how, cancel);
     let phone = PhoneDir {
         dev,
         path: format!("{PHONE_TMP}/{n}"),
@@ -198,6 +197,45 @@ fn once(dev: &Device, how: Root, cancel: &Cancel) -> Result<Bugle, String> {
     // (a copy that does not read: the database changed while it was
     // copied - marked, so it is made once more)
     bugle::read(&db, has_wal.then_some(wal.as_path())).map_err(|e| format!("{AGAIN}{e}"))
+}
+
+/// This program's private copies an earlier read left on the phone, removed
+/// as root (best effort: names checked by buddy_device::files).
+// gui-worker: the root read runs on a job of its own (messages.rs, read_rcs)
+pub fn sweep_leftovers(dev: &Device, how: Root, cancel: &Cancel) {
+    let Ok(left) = buddy_device::files::private_leftovers(dev, cancel) else {
+        return;
+    };
+    if let Some(script) = buddy_device::files::private_leftovers_script(&left)
+        && let Ok(c) = as_root(how, &script)
+    {
+        let _ = dev.run(
+            &c,
+            &Ctl::timeout(Duration::from_secs(20)).with_cancel(cancel),
+        );
+    }
+}
+
+/// This program's local copies a killed process left in the temporary
+/// folder (`axross-rcs-*` older than an hour: a kill skips `Drop`), removed
+/// at the start.
+// gui-worker: called from the startup job
+pub fn sweep_local_leftovers() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let n = e.file_name();
+        if buddy_device::files::is_private_copy(n.as_encoded_bytes())
+            && n.to_string_lossy().starts_with(PREFIX)
+            && e.file_type().is_ok_and(|t| t.is_dir())
+            && e.metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|a| a.as_secs() > 3600))
+        {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// The mark of an error a second copy may not have.
@@ -329,7 +367,7 @@ mod tests {
         for bad in ["rm ", "mv ", "sqlite3", ">", "am ", "pm ", "force-stop"] {
             assert!(!s.contains(bad), "{bad}");
         }
-        assert!(name().starts_with(PREFIX));
-        assert_eq!(name().len(), PREFIX.len() + 16);
+        assert!(name().name().starts_with(PREFIX));
+        assert_eq!(name().name().len(), PREFIX.len() + 16);
     }
 }

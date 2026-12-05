@@ -206,6 +206,30 @@ fn boot_img(tag: &str) -> Vec<u8> {
     v
 }
 
+/// A header v4 init_boot image (no kernel), one page of ramdisk: the stock
+/// one and Magisk's patch of it differ only there (review 0.2.0 H1).
+fn init_boot_v4(ramdisk: &[u8]) -> Vec<u8> {
+    let mut v = vec![0u8; 4096];
+    v[..8].copy_from_slice(b"ANDROID!");
+    v[12..16].copy_from_slice(&(ramdisk.len() as u32).to_le_bytes());
+    v[16..20].copy_from_slice(&((15u32 << 25) | (25 << 4) | 1).to_le_bytes());
+    v[20..24].copy_from_slice(&1584u32.to_le_bytes());
+    v[40..44].copy_from_slice(&4u32.to_le_bytes());
+    v.extend_from_slice(ramdisk);
+    v.resize(8192, 0);
+    v
+}
+
+/// A vbmeta digest as the phone reports it for the fakes' factory image.
+fn factory_vbmeta_digest() -> String {
+    let d = buddy_fastboot::avb::digest(&mut |name| {
+        assert_eq!(name, "vbmeta");
+        Ok(buddy_fastboot::avb::build(0, &[], "x"))
+    })
+    .unwrap();
+    hex(&d)
+}
+
 fn factory(dir: &Path, device: &str) -> PathBuf {
     let info = format!(
         "require board={device}\nrequire version-bootloader=slider-1.3-9009001\nrequire version-baseband=g5123b-130000-1\n"
@@ -218,7 +242,7 @@ fn factory(dir: &Path, device: &str) -> PathBuf {
         info: &info,
         images: vec![
             ("boot.img", boot_img("boot")),
-            ("init_boot.img", boot_img("init")),
+            ("init_boot.img", init_boot_v4(b"070701 stock ramdisk: init")),
             ("vbmeta.img", buddy_fastboot::avb::build(0, &[], "x")),
         ],
         inner_deflated: true,
@@ -402,13 +426,33 @@ fn the_wizards_in_the_window() {
     );
 
     // --- a stock phone: checked, then locked behind the typed serial ---
-    f.add_phone("ST1", pixel(false));
+    let mut st1 = pixel(false);
+    st1.props
+        .insert("ro.boot.vbmeta.digest".into(), factory_vbmeta_digest());
+    f.add_phone("ST1", st1);
     close_wizard(&mut h);
     open_phone(&mut h, "ST1");
     steps(&mut h, 2);
     h.get_by_label("Relock the bootloader (stock check)")
         .click_accesskit();
     steps(&mut h, 2);
+    // (review 0.2.0 security M3) without the factory image the properties
+    // alone are not enough
+    h.get_by_label("Run the stock check").click_accesskit();
+    idle(&mut h, "the stock check without a factory image");
+    steps(&mut h, 2);
+    {
+        let r = wizard(&mut h).report.clone().unwrap();
+        assert!(!r.stock(), "{:?}", r.lines);
+        assert!(
+            r.reasons().iter().any(|x| x.contains("Factory image")),
+            "{:?}",
+            r.reasons()
+        );
+    }
+    let st_zip = factory(&e.dir, "oriole");
+    wizard(&mut h).factory_path = st_zip.display().to_string();
+    steps(&mut h, 1);
     h.get_by_label("Run the stock check").click_accesskit();
     idle(&mut h, "the stock check");
     steps(&mut h, 2);
@@ -425,7 +469,76 @@ fn the_wizards_in_the_window() {
     // the same wizard, carried to the fastboot phone PX7 (the fakes' one
     // fastboot phone): its serial set to it, as a real phone has one
     wizard(&mut h).serial = "PX7".into();
+    {
+        // (the phone's boot images, as fastbootd's fetch gives them)
+        let mut st = fb_read(&e);
+        st["devices"][0]["images"] = json!({
+            "boot_a": hex(&boot_img("boot")),
+            "init_boot_a": hex(&init_boot_v4(b"070701 stock ramdisk: init")),
+        });
+        std::fs::write(&e.state, serde_json::to_vec(&st).unwrap()).unwrap();
+    }
     select_fb(&mut h);
+    steps(&mut h, 3);
+    // the lock waits for the boot images' comparison in fastbootd
+    h.get_by_label("Lock the bootloader…").click_accesskit();
+    steps(&mut h, 2);
+    assert!(
+        app(&mut h).fb_panes[&key].ask.is_none(),
+        "no lock before the comparison"
+    );
+    let confirm_pane = |h: &mut Harness<'_, State>| {
+        let a = app(h);
+        let p = a.fb_panes.get_mut(&key).unwrap();
+        let ask = p.ask.as_mut().expect("the pane's question");
+        if ask.typed_needed {
+            ask.typed = "PX7".into();
+        }
+        let (jobs, fbt) = (a.jobs.clone(), a.fastboot.clone().unwrap());
+        a.fb_panes
+            .get_mut(&key)
+            .unwrap()
+            .confirm(&jobs, &fbt)
+            .unwrap();
+    };
+    h.get_by_label("Restart into fastbootd to compare…")
+        .click_accesskit();
+    steps(&mut h, 2);
+    confirm_pane(&mut h);
+    until(&mut h, "in fastbootd", |a| {
+        a.fb_panes.values().all(|p| p.running.is_none())
+            && a.fb_panes.values().any(|p| {
+                p.vars
+                    .as_ref()
+                    .and_then(|v| v.get("is-userspace"))
+                    .is_some_and(|v| v == "yes")
+            })
+    });
+    steps(&mut h, 2);
+    h.get_by_label("Compare with the factory image")
+        .click_accesskit();
+    idle(&mut h, "the comparison");
+    steps(&mut h, 2);
+    {
+        let w = wizard(&mut h);
+        assert!(
+            axross_android_buddy::ui::bootroot::compared_ok(&w.fetch_lines),
+            "{:?}",
+            w.fetch_lines
+        );
+    }
+    h.get_by_label("Back to the bootloader…").click_accesskit();
+    steps(&mut h, 2);
+    confirm_pane(&mut h);
+    until(&mut h, "back in the bootloader", |a| {
+        a.fb_panes.values().all(|p| p.running.is_none())
+            && a.fb_panes.values().any(|p| {
+                p.vars
+                    .as_ref()
+                    .and_then(|v| v.get("is-userspace"))
+                    .is_some_and(|v| v == "no")
+            })
+    });
     steps(&mut h, 3);
     h.get_by_label("Lock the bootloader…").click_accesskit();
     steps(&mut h, 2);
@@ -571,28 +684,90 @@ fn the_wizards_in_the_window() {
     );
     h.get_by_label("Open Magisk on the phone").click_accesskit();
     idle(&mut h, "Magisk opened");
-    // Magisk writes its result (the fake: by hand)
-    {
+    // (review 0.2.0 security H1) a file another app planted - the newest,
+    // a valid boot image - is refused: the media store names its maker
+    let plant = |name: &str, img: &[u8], mtime: u32| {
         let ph = f.phone(magisk_id);
         let mut p = ph.lock().unwrap();
-        let mut img = boot_img("patched");
-        img.resize(8192, 0);
         for d in ["/sdcard/Download", "/storage/emulated/0/Download"] {
             p.files.insert(
-                format!("{d}/magisk_patched-31100_AbCdE.img").into_bytes(),
+                format!("{d}/{name}").into_bytes(),
                 Node::File {
-                    data: img.clone(),
+                    data: img.to_vec(),
                     mode: 0o660,
-                    mtime: 1_800_000_000,
+                    mtime,
                 },
             );
         }
+    };
+    plant(
+        "magisk_patched-31100_EvIl1.img",
+        &init_boot_v4(b"070701 an attacker's init"),
+        1_800_000_100,
+    );
+    f.phone(magisk_id).lock().unwrap().media_owners = vec![(
+        "magisk_patched-31100_EvIl1.img".into(),
+        Some("com.example.planter".into()),
+    )];
+    h.get_by_label("Fetch the newest magisk_patched image")
+        .click();
+    idle(&mut h, "the planted image");
+    {
+        let w = wizard(&mut h);
+        assert!(w.patched.is_none());
+        assert!(
+            w.notice
+                .as_ref()
+                .is_some_and(|(t, err)| *err && t.contains("not made by the Magisk app")),
+            "{:?}",
+            w.notice
+        );
     }
+    // Magisk's own patch of another image (not the stock one): refused by
+    // the comparison
+    plant(
+        "magisk_patched-31100_OtHeR.img",
+        &boot_img("another build's kernel"),
+        1_800_000_200,
+    );
+    f.phone(magisk_id).lock().unwrap().media_owners.push((
+        "magisk_patched-31100_OtHeR.img".into(),
+        Some("com.topjohnwu.magisk".into()),
+    ));
+    h.get_by_label("Fetch the newest magisk_patched image")
+        .click();
+    idle(&mut h, "another image's patch");
+    {
+        let w = wizard(&mut h);
+        assert!(w.patched.is_none());
+        assert!(
+            w.notice
+                .as_ref()
+                .is_some_and(|(t, err)| *err && t.contains("not a Magisk patch")),
+            "{:?}",
+            w.notice
+        );
+    }
+    // Magisk writes its result (the fake: by hand), after the copy
+    plant(
+        "magisk_patched-31100_AbCdE.img",
+        &init_boot_v4(b"070701 magiskinit .backup/.magisk init"),
+        1_800_000_300,
+    );
+    f.phone(magisk_id).lock().unwrap().media_owners.push((
+        "magisk_patched-31100_AbCdE.img".into(),
+        Some("com.topjohnwu.magisk".into()),
+    ));
     h.get_by_label("Fetch the newest magisk_patched image")
         .click_accesskit();
     idle(&mut h, "fetched");
     let patched = wizard(&mut h).patched.clone().unwrap();
     assert!(patched.ends_with("magisk_patched-31100_AbCdE.img"));
+    let info = wizard(&mut h).patched_info.clone().unwrap();
+    assert!(
+        info.contains("made by com.topjohnwu.magisk") && info.contains("SHA-256"),
+        "{info}"
+    );
     // in fastboot: checked, flashed behind the pane's question
     wizard(&mut h).serial = "PX7".into();
     select_fb(&mut h);

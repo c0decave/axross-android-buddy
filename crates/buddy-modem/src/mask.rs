@@ -13,10 +13,15 @@ pub const DOT: char = '•';
 /// The least digits of a run taken for an identifier.
 pub const MIN_RUN: usize = 14;
 
+/// What a message's body line (the line after `+CMT:`, `+CBM:` and a
+/// PDU-mode `+CDS:`) starts with as the session hands it on
+/// ([`crate::frame::body_follows`]): masked whole, as its header is.
+pub const BODY_MARK: &str = "\u{21b3} ";
+
 /// Codes that carry a caller's or a sender's number, or a message.
 const PRIVATE: &[&str] = &[
     "+CLIP:", "+CRING:", "+CCWA:", "+COLP:", "+CNUM:", "+CMT:", "+CDS:", "+CMGR:", "+CMGL:",
-    "+CBM:", "+CPBR:", "+CPBF:", "+CLCC:", "+CUSD:", "+CSCA:",
+    "+CBM:", "+CPBR:", "+CPBF:", "+CLCC:", "+CUSD:", "+CSCA:", "\u{21b3}",
 ];
 
 /// Whether the line carries a number or a message as a whole (masked
@@ -101,9 +106,13 @@ const REGISTRATION: &[&str] = &["+CREG:", "+CGREG:", "+CEREG:", "+C5GREG:"];
 pub const MIN_NUMBER: usize = 7;
 
 /// `line` as privacy mode shows it - and as a journal or a log may hold
-/// it: [`line`]'s identifiers, cell ids and area codes, and every run of
-/// [`MIN_NUMBER`]+ digits (a phone number) masked.
+/// it: [`line`]'s identifiers, cell ids and area codes, every run of
+/// [`MIN_NUMBER`]+ digits (a phone number, also written with blanks,
+/// dashes, dots, slashes or brackets) masked, and the secret or personal
+/// arguments of a command line ([`arguments`]: SIM PINs and PUKs, facility
+/// passwords, phonebook entries, message addresses).
 pub fn private_line(text: &str) -> String {
+    let text = &arguments(text);
     let l = line(text);
     let u = l.trim_start().to_ascii_uppercase();
     let l = match LOCATION.iter().find(|p| u.starts_with(*p)) {
@@ -139,30 +148,172 @@ fn quoted_masked(l: &str) -> String {
     out
 }
 
-/// Runs of [`MIN_NUMBER`]+ digits masked (all but the last two).
+/// The characters a phone number is written with between its digits.
+fn number_separator(c: char) -> bool {
+    matches!(c, ' ' | '-' | '.' | '/' | '(' | ')')
+}
+
+/// Runs of [`MIN_NUMBER`]+ digits masked (all but the last two), also when
+/// written with separators (`+1 555 000 9876`, `(555) 000-9876`: review
+/// 0.2.0 privacy L3); the separators stay.
 pub fn numbers(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < chars.len() {
         if chars[i].is_ascii_digit() {
+            // the run: digits, and separators between digits
             let mut j = i;
-            while j < chars.len() && chars[j].is_ascii_digit() {
-                j += 1;
-            }
-            if j - i >= MIN_NUMBER {
-                for _ in i..j - 2 {
-                    out.push(DOT);
+            let mut end = i;
+            let mut digits = 0;
+            while j < chars.len() {
+                if chars[j].is_ascii_digit() {
+                    digits += 1;
+                    j += 1;
+                    end = j;
+                } else if number_separator(chars[j]) {
+                    j += 1;
+                } else {
+                    break;
                 }
-                out.extend(&chars[j - 2..j]);
-            } else {
-                out.extend(&chars[i..j]);
             }
-            i = j;
+            if digits >= MIN_NUMBER {
+                let mut left = digits;
+                for &c in &chars[i..end] {
+                    if c.is_ascii_digit() {
+                        out.push(if left > 2 { DOT } else { c });
+                        left -= 1;
+                    } else {
+                        out.push(c);
+                    }
+                }
+            } else {
+                out.extend(&chars[i..end]);
+            }
+            i = end;
             continue;
         }
         out.push(chars[i]);
         i += 1;
+    }
+    out
+}
+
+/// How a command's argument is masked in a journal or a masked export.
+#[derive(Clone, Copy)]
+enum Arg {
+    /// A secret (a PIN, a PUK, a password): every character.
+    Secret,
+    /// A number or a name: a number's digits but the last two, a text's
+    /// every character.
+    Person,
+}
+
+/// Commands whose arguments are secrets or a person's data, and how each
+/// argument (by position) is masked; past the list's end, its last kind.
+const ARGUMENTS: &[(&str, &[Option<Arg>])] = &[
+    ("+CPIN2", &[Some(Arg::Secret)]),
+    ("+CPIN", &[Some(Arg::Secret)]),
+    ("^CPIN", &[Some(Arg::Secret)]),
+    // facility, old password, new password
+    ("+CPWD", &[None, Some(Arg::Secret)]),
+    // facility, mode, password, class
+    ("+CLCK", &[None, None, Some(Arg::Secret), None]),
+    // index, number, type, text
+    ("+CPBW", &[None, Some(Arg::Person), None, Some(Arg::Person)]),
+    // address (text mode) or length (PDU mode), type
+    ("+CMGW", &[Some(Arg::Person), None]),
+    ("+CMGS", &[Some(Arg::Person), None]),
+];
+
+fn mask_arg(arg: &str, how: Arg) -> String {
+    let inner = arg.trim();
+    let numeric = inner
+        .trim_matches('"')
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '+' || number_separator(c));
+    let digits = arg.chars().filter(char::is_ascii_digit).count();
+    let mut left = digits;
+    arg.chars()
+        .map(|c| match (how, c) {
+            (_, '"') => c,
+            (_, c) if c.is_whitespace() && !numeric => c,
+            (Arg::Person, c) if numeric && c.is_ascii_digit() => {
+                left -= 1;
+                if left >= 2 { DOT } else { c }
+            }
+            (Arg::Person, c) if numeric => c,
+            _ => DOT,
+        })
+        .collect()
+}
+
+/// The secret and personal arguments of a command line masked (review
+/// 0.2.0 security L1, privacy L3): `AT+CPIN="4711"`, `AT+CPWD="SC",
+/// "4711","0815"`, `AT+CLCK="SC",0,"4711"`, `AT+CPBW=1,"+15550009876",
+/// 145,"A Name"`, `AT+CMGW="+1 555 000 9876"` - in every command of the
+/// line, its name in any case.
+pub fn arguments(text: &str) -> String {
+    let upper = text.to_ascii_uppercase();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    'scan: while i < text.len() {
+        for (name, kinds) in ARGUMENTS {
+            if !upper[i..].starts_with(name) {
+                continue;
+            }
+            let after = i + name.len();
+            let rest = &text[after..];
+            let gap = rest.len() - rest.trim_start().len();
+            if !rest[gap..].starts_with('=') || rest[gap..].starts_with("=?") {
+                continue;
+            }
+            let args_at = after + gap + 1;
+            // the arguments: to the next unquoted `;` or the end
+            let mut end = args_at;
+            let mut quoted = false;
+            for (k, c) in text[args_at..].char_indices() {
+                if c == '"' {
+                    quoted = !quoted;
+                } else if c == ';' && !quoted {
+                    end = args_at + k;
+                    break;
+                }
+                end = args_at + k + c.len_utf8();
+            }
+            out.push_str(&text[i..args_at]);
+            // split at unquoted commas
+            let args = &text[args_at..end];
+            let mut start = 0;
+            let mut index = 0;
+            let mut quoted = false;
+            let mut pieces = Vec::new();
+            for (k, c) in args.char_indices() {
+                if c == '"' {
+                    quoted = !quoted;
+                } else if c == ',' && !quoted {
+                    pieces.push(&args[start..k]);
+                    start = k + 1;
+                }
+            }
+            pieces.push(&args[start..]);
+            for (n, piece) in pieces.iter().enumerate() {
+                if n > 0 {
+                    out.push(',');
+                }
+                let kind = kinds.get(index).or(kinds.last()).copied().flatten();
+                match kind {
+                    Some(how) => out.push_str(&mask_arg(piece, how)),
+                    None => out.push_str(piece),
+                }
+                index += 1;
+            }
+            i = end;
+            continue 'scan;
+        }
+        let c = text[i..].chars().next().unwrap_or(' ');
+        out.push(c);
+        i += c.len_utf8();
     }
     out
 }

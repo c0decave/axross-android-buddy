@@ -188,6 +188,8 @@ pub struct FakeCompanion {
     pub restore_answer: String,
     /// The SMS a restore wrote (as the chunks gave them).
     pub restored: Vec<Value>,
+    /// How many `backup.restore.end` the companion was sent.
+    pub restore_ends: u32,
     /// The SMS on the phone a restore skips (address, date, box, body).
     pub restore_have: Vec<(String, u64, String, String)>,
 }
@@ -354,6 +356,7 @@ impl FakeCompanion {
             calls: None,
             restore_answer: "approved".into(),
             restored: Vec::new(),
+            restore_ends: 0,
             restore_have: Vec::new(),
             // (each companion made has a store of its own, as each install
             // on a phone has)
@@ -872,6 +875,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 }
                 "backup.restore.end" => {
                     let n = c.restored.len();
+                    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                        cc.restore_ends += 1;
+                    }
                     ok(
                         &id,
                         json!({"inserted": n, "skipped": 0, "rejected": 0,

@@ -48,7 +48,7 @@ use crate::fileops::{self, Source, hash_limit};
 use crate::files::{self, MAX_ENTRIES, STALL, base_name, join, parent};
 use crate::identity::{self, Identity};
 use crate::transfer::{
-    Conflict, MAX_ITEMS, Opts, Progress, Report, free_remote_name, goes, mkdir_many, phone_fold,
+    Conflict, MAX_ITEMS, Opts, Progress, Report, goes, mkdir_many, numbered, phone_fold,
     unique_bytes,
 };
 use crate::{Cmd, Device, SHORT};
@@ -119,6 +119,95 @@ pub fn two_phones(a: &Device, b: &Device) -> Result<(Identity, Identity)> {
 pub const ONE_PHONE: &str = "the two panes show one phone (connected twice - over USB and over \
      Wi-Fi?): nothing was copied or removed. Copy inside it in one pane";
 
+/// A free name on B for `name` in `dir` (a "Rename"): numbered until B has
+/// no such name AND no other source of this plan was given it - the plan's
+/// own names do not exist on B yet, so B's STAT alone would hand two
+/// sources that fold together one name (review 0.2.0 correctness L2). The
+/// name given is taken in `taken`.
+fn free_name_on_b(
+    s: &mut Sync,
+    dir: &[u8],
+    name: &[u8],
+    taken: &mut HashSet<Vec<u8>>,
+    fold: crate::transfer::Fold,
+) -> Result<Vec<u8>> {
+    for k in 2..10_000 {
+        let c = numbered(name, k);
+        let key = fold.key_bytes(&c);
+        if taken.contains(&key) {
+            continue;
+        }
+        if s.stat(&join(dir, &c))?.is_none() {
+            taken.insert(key);
+            return Ok(c);
+        }
+    }
+    Err(AdbError::Refused("no free name".into()))
+}
+
+/// Whether `name` is a part file of this program's form: `.buddy-part-`
+/// and 16 hex digits (the PC->phone push's and this module's own).
+pub fn is_part_name(name: &[u8]) -> bool {
+    name.len() == b".buddy-part-".len() + 16
+        && name.starts_with(b".buddy-part-")
+        && name[b".buddy-part-".len()..]
+            .iter()
+            .all(u8::is_ascii_hexdigit)
+}
+
+/// The most folders [`sweep_parts`] looks into for one job.
+const SWEEP_FOLDERS: usize = 512;
+/// A part file older than this (by the phone's clock) is no live job's.
+const PART_AGE: i64 = 3600;
+
+/// This program's part files left in `folders` on `dev` by a job that was
+/// cut (B unplugged or out of Wi-Fi mid-copy: its parts stay hidden on B,
+/// review 0.2.0 robustness L5), removed when older than an hour - a live
+/// job's parts are written to or renamed within that. Folders that are
+/// not there are skipped; at most [`SWEEP_FOLDERS`] are looked into.
+/// Best effort: returns how many went.
+pub fn sweep_parts(dev: &Device, folders: &[Vec<u8>], cancel: &Cancel) -> Result<usize> {
+    let now = dev
+        .run_ok(&Cmd::new("date").lit("+%s"), &Ctl::timeout(SHORT))?
+        .stdout_text()
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| AdbError::Fail("the phone did not say its time".into()))?;
+    let ctl = Ctl::stall(STALL).with_cancel(cancel);
+    let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+    let mut seen = HashSet::new();
+    let mut old = Vec::new();
+    for dir in folders {
+        if seen.len() >= SWEEP_FOLDERS {
+            break;
+        }
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        if cancel.is_cancelled() {
+            return Err(AdbError::Cancelled);
+        }
+        let Ok(list) = s.list(dir, MAX_ENTRIES) else {
+            if !s.usable() {
+                s = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+            }
+            continue;
+        };
+        for e in list {
+            if is_part_name(&e.name) && e.stat.is_file() && now - e.stat.mtime > PART_AGE {
+                old.push(join(dir, &e.name));
+            }
+        }
+    }
+    if s.usable() {
+        s.quit();
+    }
+    for c in dev.with_paths(&Cmd::new("rm").lit("-f").lit("--"), &old)? {
+        dev.run_ok(&c, &Ctl::timeout(SHORT).with_cancel(cancel))?;
+    }
+    Ok(old.len())
+}
+
 /// One file to copy.
 #[derive(Clone, Debug)]
 struct Item {
@@ -168,7 +257,7 @@ fn plan(
             }
             let s = sb.as_mut().expect("opened");
             if s.stat(&top)?.is_some() {
-                top = join(dest, &free_remote_name(s, dest, &name)?);
+                top = join(dest, &free_name_on_b(s, dest, &name, &mut top_taken, fold)?);
                 report.renamed += 1;
             }
         }
@@ -254,6 +343,14 @@ pub fn copy_between_into(
         return Ok(());
     }
     let (dirs, items) = plan(a, b, srcs, dest, opts, cancel, report)?;
+    // (an earlier job's parts, left when B went away mid-copy: swept from
+    // the folders this one writes into, best effort)
+    let mut folders = vec![dest.to_vec()];
+    folders.extend(dirs.iter().cloned());
+    let _ = sweep_parts(b, &folders, cancel);
+    if cancel.is_cancelled() {
+        return Err(AdbError::Cancelled);
+    }
     mkdir_many(b, &dirs, cancel)?;
     report.folders += dirs.len() as u64;
     let mut p = Progress {

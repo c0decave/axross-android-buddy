@@ -200,9 +200,17 @@ pub fn download() -> Result<PathBuf, String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("the cache folder: {e}"))?;
         }
-        let tmp = path.with_extension("part");
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("the cache folder: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("the cache folder: {e}"))?;
+        // (a part file of its own, O_EXCL and 0600, then renamed: never
+        // written through a file someone put there - review 020-security I4)
+        let dir = path
+            .parent()
+            .ok_or("no cache folder to keep the helper in")?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("no cache folder to keep the helper in")?;
+        crate::companion_update::write_new(dir, name, &bytes)
+            .map_err(|e| format!("the cache folder: {e}"))?;
         Ok(path)
     }
     #[cfg(not(feature = "net"))]
@@ -712,6 +720,10 @@ pub struct FastSession {
     pub source: Arc<Mutex<Option<wire::Source>>>,
     pub hid: Receiver<(u16, bool)>,
     ctl: Sender<Vec<u8>>,
+    /// The writer's queue, for [`FastSession::drop_queued`].
+    ctl_rx: Receiver<Vec<u8>>,
+    /// When the helper's last packet came (any packet: a picture, a PONG).
+    last_packet: Arc<Mutex<Instant>>,
     closed: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     sock: Conn,
@@ -741,6 +753,18 @@ impl FastSession {
 
     pub fn has(&self, cap: u16) -> bool {
         self.hello.caps & cap != 0
+    }
+
+    /// How long the helper has sent nothing (no picture, no PONG): the
+    /// heartbeat's measure (review 020-robustness M1).
+    pub fn silent_for(&self) -> Duration {
+        self.last_packet.lock().unwrap().elapsed()
+    }
+
+    /// Control messages still queued for the writer, dropped: input made
+    /// before the phone went quiet is never done late. How many went.
+    pub fn drop_queued(&self) -> usize {
+        self.ctl_rx.try_iter().count()
     }
 
     /// A sender of control messages for another thread (a gamepad's
@@ -967,6 +991,7 @@ pub fn start(
     let format = Arc::new(Mutex::new(None));
     let cameras = Arc::new(Mutex::new(None));
     let source = Arc::new(Mutex::new(None));
+    let last_packet = Arc::new(Mutex::new(Instant::now()));
     // the reader
     {
         let mut rd = sock
@@ -979,6 +1004,7 @@ pub fn start(
             media_rx.clone(),
         );
         let to = Shared {
+            last_packet: last_packet.clone(),
             format: format.clone(),
             cameras: cameras.clone(),
             source: source.clone(),
@@ -997,6 +1023,7 @@ pub fn start(
     }
     // the writer: control messages in order, never on the caller's thread
     let (ctl_tx, ctl_rx) = bounded::<Vec<u8>>(256);
+    let queued = ctl_rx.clone();
     {
         let mut wr = sock
             .try_clone(Ctl::until_cancelled().with_cancel(cancel))
@@ -1046,6 +1073,8 @@ pub fn start(
         source,
         hid: hid_rx,
         ctl: ctl_tx,
+        ctl_rx: queued,
+        last_packet,
         closed,
         reason,
         sock,
@@ -1119,6 +1148,7 @@ impl ReadSome for &[u8] {
 
 /// Where the reader puts what is not a picture.
 struct Shared {
+    last_packet: Arc<Mutex<Instant>>,
     format: Arc<Mutex<Option<wire::Format>>>,
     cameras: Arc<Mutex<Option<Vec<wire::Camera>>>>,
     source: Arc<Mutex<Option<wire::Source>>>,
@@ -1148,6 +1178,7 @@ fn read_loop(
         if let Err(e) = rd.read_exact(&mut p) {
             return format!("the helper's connection ended ({e})");
         }
+        *to.last_packet.lock().unwrap() = Instant::now();
         match t {
             wire::CONFIG | wire::FRAME => gate.offer(
                 media,

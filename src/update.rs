@@ -1499,7 +1499,7 @@ pub fn cleanup(exe: &Path) {
 /// that cannot start here - a raised glibc floor - is never put in place).
 pub fn version_test(path: &Path, version: &SemVer) -> Result<(), String> {
     let spawn = || {
-        std::process::Command::new(path)
+        crate::detach::no_window(&mut std::process::Command::new(path))
             .arg("--version")
             .env_remove(crate::detach::MARKER)
             .stdin(std::process::Stdio::null())
@@ -1762,7 +1762,8 @@ pub fn restart_requested() -> Option<&'static PathBuf> {
 /// and error this one's: started from a terminal, it leaves it (or stays
 /// with `--foreground`), as any start does (src/detach.rs).
 pub fn restart(exe: &Path, args: &[String]) -> std::io::Result<()> {
-    std::process::Command::new(exe)
+    // (a window program: Windows opens no console for it either way)
+    crate::detach::no_window(&mut std::process::Command::new(exe))
         .args(args)
         .env_remove(crate::detach::MARKER)
         .spawn()

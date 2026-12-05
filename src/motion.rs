@@ -1,7 +1,8 @@
 //! Reduce motion (DESIGN.md 2.5): what the system says about animations,
 //! read once at the start on a worker - never on the GUI thread (it runs a
-//! small program: GNOME's `gsettings`, macOS's `defaults`, Windows' `reg`).
-//! The setting in Settings overrides it either way.
+//! small program: GNOME's `gsettings`, macOS's `defaults`; Windows asks
+//! user32 for its "Show animations" switch, no program). The setting in
+//! Settings overrides it either way.
 
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -10,13 +11,13 @@ use std::time::Duration;
 /// time and well.
 // gui-worker: only from `start`'s worker
 fn read(program: &str, args: &[&str]) -> Option<String> {
-    let mut child = Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    crate::detach::no_window(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
     let t = std::time::Instant::now();
     loop {
         match child.try_wait() {
@@ -42,7 +43,7 @@ fn read(program: &str, args: &[&str]) -> Option<String> {
 }
 
 /// What a reader's answer says: GNOME's "false" (animations off), macOS's
-/// "1" (reduce motion on), Windows' MinAnimate "0x0"/"0" (off).
+/// "1" (reduce motion on).
 pub fn parse(system: &str, answer: &str) -> Option<bool> {
     let a = answer.trim();
     match system {
@@ -56,12 +57,6 @@ pub fn parse(system: &str, answer: &str) -> Option<bool> {
             "0" => Some(false),
             _ => None,
         },
-        "windows" => {
-            // "    MinAnimate    REG_SZ    0"
-            let v = a.lines().find(|l| l.contains("MinAnimate"))?;
-            let last = v.split_whitespace().last()?;
-            Some(last == "0")
-        }
         _ => None,
     }
 }
@@ -76,16 +71,7 @@ pub fn system_says() -> Option<bool> {
         )?;
         parse("macos", &a)
     } else if cfg!(windows) {
-        let a = read(
-            "reg",
-            &[
-                "query",
-                "HKCU\\Control Panel\\Desktop\\WindowMetrics",
-                "/v",
-                "MinAnimate",
-            ],
-        )?;
-        parse("windows", &a)
+        windows_animations().map(|on| !on)
     } else {
         let a = read(
             "gsettings",
@@ -93,6 +79,28 @@ pub fn system_says() -> Option<bool> {
         )?;
         parse("gnome", &a)
     }
+}
+
+/// Windows' Settings → Accessibility → Visual effects → "Animation
+/// effects" (SPI_GETCLIENTAREAANIMATION): a user32 call, no program - a
+/// console program started from this window-only one would flash a
+/// console window (review 0.2.0 UI M3).
+#[cfg(windows)]
+fn windows_animations() -> Option<bool> {
+    const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, pv: *mut i32, ini: u32) -> i32;
+    }
+    let mut on: i32 = 1;
+    // SAFETY: a plain Win32 call writing one BOOL we own
+    let r = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &mut on, 0) };
+    (r != 0).then_some(on != 0)
+}
+
+#[cfg(not(windows))]
+fn windows_animations() -> Option<bool> {
+    None
 }
 
 /// Reads it on a worker; the answer comes as `Event::ReduceMotion`. Not in
@@ -114,12 +122,10 @@ mod tests {
         assert_eq!(super::parse("gnome", "false\n"), Some(true));
         assert_eq!(super::parse("gnome", "true"), Some(false));
         assert_eq!(super::parse("macos", "1"), Some(true));
+        // (Windows answers through user32, not a program's text)
         assert_eq!(
-            super::parse(
-                "windows",
-                "\nHKEY_CURRENT_USER\\Control Panel\\Desktop\\WindowMetrics\n    MinAnimate    REG_SZ    0\n"
-            ),
-            Some(true)
+            super::parse("windows", "    MinAnimate    REG_SZ    0"),
+            None
         );
         assert_eq!(super::parse("gnome", "maybe"), None);
     }

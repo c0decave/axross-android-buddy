@@ -25,6 +25,22 @@ use std::time::Duration;
 
 /// The marker of the detached child: the pipe's write end, by number.
 pub const MARKER: &str = "BUDDY_DETACHED";
+
+/// A child started without a console window of its own on Windows
+/// (CREATE_NO_WINDOW): this program has none (the window subsystem), so a
+/// console program it starts would open one, a black window flashing up.
+/// Every process this program starts goes through here
+/// (tests/no_console_window.rs); elsewhere it changes nothing.
+// gui-worker: sets a flag on a command; its callers start it on workers
+pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
 /// `BUDDY_FOREGROUND=1`: stay in the terminal.
 pub const FOREGROUND_ENV: &str = "BUDDY_FOREGROUND";
 /// How long the parent waits for the child's word.
@@ -258,6 +274,7 @@ mod unix {
         let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         let (r, w) = (high(r)?, high(w)?);
         let wfd = w.as_raw_fd();
+        // unix-only: (this module is cfg(unix))
         let mut cmd = Command::new(exe);
         cmd.args(args)
             .env(MARKER, wfd.to_string())

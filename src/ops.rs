@@ -1550,7 +1550,10 @@ pub fn open_folder(jobs: &Jobs, dir: PathBuf) {
         } else {
             "xdg-open"
         };
-        match std::process::Command::new(program).arg(&dir).status() {
+        match crate::detach::no_window(&mut std::process::Command::new(program))
+            .arg(&dir)
+            .status()
+        {
             Ok(_) => log::debug!("the log folder opened ({program})"),
             Err(e) => log::warn!("the log folder could not be opened with {program}: {e}"),
         }

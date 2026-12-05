@@ -423,9 +423,13 @@ mod sys {
             if n < 0 {
                 let e = std::io::Error::last_os_error();
                 if e.kind() != std::io::ErrorKind::WouldBlock {
-                    // (unplugged: looked for again)
+                    // (unplugged: looked for again - and one neutral
+                    // report, so nothing held stays pressed on the phone:
+                    // review 0.2.0 UI L10)
                     log::info!("gamepad: gone ({e})");
                     self.close();
+                    self.pad = Pad::default();
+                    return Some(Pad::default());
                 }
                 return None;
             }
@@ -531,6 +535,11 @@ mod sys {
                     g.right_trigger,
                     [g.thumb_lx, g.thumb_ly, g.thumb_rx, g.thumb_ry],
                 ));
+            }
+            // (no pad any more: one neutral report, so nothing held stays
+            // pressed on the phone - review 0.2.0 UI L10)
+            if self.last_packet.take().is_some() {
+                return Some(Pad::default());
             }
             None
         }

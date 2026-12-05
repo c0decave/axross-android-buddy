@@ -886,8 +886,11 @@ pub fn switch(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
         };
         let track = Rect::from_min_size(pos2(rect.left(), rect.center().y - 9.0), vec2(32.0, 18.0));
         let painter = ui.painter();
+        // (on: edged in accent strong - 3:1 and more on every ground in
+        // every theme, where the accent fill alone is 1.8:1 in Daylight:
+        // review 0.2.0 UI L4)
         let (fill, edge, thumb) = if value {
-            (p.accent, p.accent, p.accent_ink)
+            (p.accent, p.accent_strong, p.accent_ink)
         } else {
             (p.sunken, p.rule_strong, p.rule_strong)
         };

@@ -72,6 +72,51 @@ fn every_built_in_theme_reads_well() {
     }
 }
 
+/// The pairs the window draws beyond the checked list (review 0.2.0 UI
+/// L4): the status bar's states on the chrome, the accent as text on a
+/// hovered row and in a field, the focus ring and the edges on hovered
+/// rows and banners, the switch's "on" edge - every built-in theme, at its
+/// need (text 4.5:1, 7:1 in High contrast; graphics 3:1).
+#[test]
+fn the_windows_other_pairs_read_in_every_built_in_theme() {
+    let pairs: &[(&str, &str, f64)] = &[
+        ("bad", "chrome", 4.5),
+        ("warn", "chrome", 4.5),
+        ("ok", "chrome", 4.5),
+        ("accent_strong", "raised_2", 4.5),
+        ("accent_strong", "sunken", 4.5),
+        ("focus", "raised_2", 3.0),
+        ("focus", "warn_soft", 3.0),
+        ("focus", "bad_soft", 3.0),
+        ("focus", "cool_soft", 3.0),
+        ("rule_strong", "raised_2", 3.0),
+        ("rule_strong", "chrome", 3.0),
+        ("rule_strong", "warn_soft", 3.0),
+        ("rule_strong", "bad_soft", 3.0),
+        ("cool", "accent_soft", 4.5),
+        ("muted", "cool_soft", 4.5),
+        // the switch's "on" track: its edge (kit::switch), on a page and
+        // in a panel
+        ("accent_strong", "bg", 3.0),
+        ("accent_strong", "raised", 3.0),
+    ];
+    let mut bad = Vec::new();
+    for p in theme::all_built_in() {
+        for (a, b, need) in pairs {
+            let need = if p.high_contrast() && *need >= 4.5 {
+                7.0
+            } else {
+                *need
+            };
+            let r = theme::contrast(p.get(a).unwrap(), p.get(b).unwrap());
+            if r < need {
+                bad.push(format!("{}: {a} on {b} {r:.2} < {need}", p.name));
+            }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
 /// The design's tokens (build/tokens.mjs, OKLCH) and the hex values of
 /// Graphite, Daylight and High contrast agree (to one step of rounding).
 /// One deliberate change: the bad colour's hue is 15 (the design's 25),

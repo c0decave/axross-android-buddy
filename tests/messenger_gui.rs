@@ -112,7 +112,9 @@ fn a_dropped_file_is_shared_into_the_chosen_app() {
     until(&mut h, Duration::from_secs(5), "the share row", |h| {
         h.query_by_label("Share into WhatsApp").is_some()
     });
-    h.get_by_label("Share into WhatsApp").click();
+    // (as a screen reader presses it: the Screen page's side panel may
+    // hold it below the test window's fold - 0.2.0)
+    h.get_by_label("Share into WhatsApp").click_accesskit();
     let shared = |f: &FakeServer| {
         f.phone(id)
             .lock()

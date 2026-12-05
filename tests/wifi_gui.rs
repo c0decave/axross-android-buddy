@@ -137,13 +137,14 @@ fn the_wifi_panel_pairs_shows_and_disconnects() {
     assert!(has_text(&h, "Pair device with QR code"));
     assert!(has(&h, "New QR code"));
     let first = app(&h).wifi.qr.as_ref().unwrap().name.clone();
-    h.get_by_label("New QR code").click();
+    h.get_by_label("New QR code").click_accesskit();
     step(&mut h, &mut n);
     step(&mut h, &mut n);
     assert_ne!(app(&h).wifi.qr.as_ref().unwrap().name, first);
 
-    // the code tab: typed, paired, connected
-    h.get_by_label("Pairing code").click();
+    // the code tab: typed, paired, connected (pressed as a screen reader
+    // does: the dialog of the design may reach below the window)
+    h.get_by_label("Pairing code").click_accesskit();
     until(&mut h, &mut n, "the code tab", |h| {
         has(h, "IP address & port")
     });
@@ -151,7 +152,10 @@ fn the_wifi_panel_pairs_shows_and_disconnects() {
     app_mut(&mut h).wifi.pair_addr = "192.168.1.20:41001".into();
     app_mut(&mut h).wifi.pair_code = "123456".into();
     step(&mut h, &mut n);
-    h.get_by_label("Pair").click();
+    h.get_by_label("Pair").click_accesskit();
+    // (0.2.0: the phones' rows - Wi-Fi, the signal, Disconnect - are on
+    // the All phones page)
+    app_mut(&mut h).multi.open = true;
     until(&mut h, &mut n, "paired and connected", |h| {
         has_text(h, "Paired with") && h.query_all_by_label("Disconnect").next().is_some()
     });

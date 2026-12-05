@@ -3,6 +3,9 @@
 //! frame within a time budget while it reads, polls only while shown,
 //! the battery history saved per phone (0600) and read back, a force stop
 //! and freeing the caches asked first, a scanned folder opened in Files.
+// (0.2.0: buttons are pressed as a screen reader presses them -
+// click_accesskit - a page of the design's 32 pt rows may reach below the
+// test window's fold; what is asserted is unchanged)
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -126,7 +129,9 @@ fn click(h: &mut Harness<'_, State>, label: &str) {
         .query_all_by_label(label)
         .next()
         .unwrap_or_else(|| panic!("no {label:?}"));
-    n.click();
+    // (as a screen reader presses it: a page may reach below the window -
+    // the design's 32 pt rows)
+    n.click_accesskit();
     steps(h, 2);
 }
 
@@ -221,7 +226,7 @@ fn every_view_reads_and_acts() {
     let buttons: Vec<_> = h.query_all_by_label("Open in Files").collect();
     assert!(buttons.len() >= 2);
     // (the second row: the largest folder below)
-    buttons[1].click();
+    buttons[1].click_accesskit();
     steps(&mut h, 3);
     assert_eq!(session(&h).tab, Tab::Files);
     until(&mut h, "Files at the folder", |h| {

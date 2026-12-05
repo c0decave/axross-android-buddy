@@ -399,9 +399,21 @@ impl ScreenPane {
         }
         self.toolbar(ui, jobs, key, dev, pc);
         // (DESIGN: the live view in the middle, its controls in a side
-        // panel - typing, the clipboard, apps, audio, what runs with it)
+        // panel - typing, the clipboard, apps, audio, what runs with it;
+        // a narrow window has them above the view, in the page's scroll)
         let side_w = 320.0;
         let h = ui.available_height().max(360.0);
+        let narrow = ui.available_width() < 760.0;
+        if narrow {
+            crate::ui::kit::group_frame(ui).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.side_panel(ui, jobs, key, dev, pc);
+            });
+            self.banners(ui);
+            self.hints(ui, jobs, key, dev);
+            self.view(ui);
+            return;
+        }
         let main_w = (ui.available_width() - side_w - 16.0).max(240.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
@@ -420,29 +432,33 @@ impl ScreenPane {
                 |ui| {
                     crate::ui::kit::group_frame(ui).show(ui, |ui| {
                         ui.set_width(side_w - 24.0);
-                        // (both ways: a wide row - the audio's - is reached by
-                        // scrolling, never cut off)
+                        // (both ways: a wide row - the audio's - is reached
+                        // by scrolling, never cut off)
                         egui::ScrollArea::both()
                             .id_salt("screen-side")
                             .auto_shrink([false, false])
                             .max_height(h - 24.0)
-                            .show(ui, |ui| {
-                                crate::ui::kit::section(ui, "Type into the phone");
-                                self.text_row(ui);
-                                crate::ui::kit::hairline(ui);
-                                let live = self.link.is_some();
-                                self.audio.ui(ui, jobs, key, dev, live);
-                                self.fast_notice(ui, jobs, key, dev);
-                                self.codec_row(ui, jobs);
-                                self.screen_off.row(ui, jobs);
-                                crate::ui::kit::hairline(ui);
-                                crate::ui::kit::section(ui, "Open an app");
-                                self.messenger_bar(ui, pc);
-                            });
+                            .show(ui, |ui| self.side_panel(ui, jobs, key, dev, pc));
                     });
                 },
             );
         });
+    }
+
+    /// The side panel's content: typing, the audio, the codec, the
+    /// screen-off row, the apps.
+    fn side_panel(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, pc: &Path) {
+        crate::ui::kit::section(ui, "Type into the phone");
+        self.text_row(ui);
+        crate::ui::kit::hairline(ui);
+        let live = self.link.is_some();
+        self.audio.ui(ui, jobs, key, dev, live);
+        self.fast_notice(ui, jobs, key, dev);
+        self.codec_row(ui, jobs);
+        self.screen_off.row(ui, jobs);
+        crate::ui::kit::hairline(ui);
+        crate::ui::kit::section(ui, "Open an app");
+        self.messenger_bar(ui, pc);
     }
 
     /// The live view's notes: a protected screen, the last result, the

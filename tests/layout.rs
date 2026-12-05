@@ -172,7 +172,8 @@ fn check(px: [f32; 2], scale: f32, custom: usize) {
         }
     }
     // the app menu: the scale in it, in reach
-    h.get_by_label(axross_android_buddy::ui::appearance::MENU).click();
+    h.get_by_label(axross_android_buddy::ui::appearance::MENU)
+        .click();
     steps(&mut h, 4);
     let scale_slider = h
         .root()
@@ -412,7 +413,8 @@ fn the_scale_keys_and_the_reset() {
         st.density = "compact".into();
     }
     steps(&mut h, 2);
-    h.get_by_label(axross_android_buddy::ui::appearance::MENU).click();
+    h.get_by_label(axross_android_buddy::ui::appearance::MENU)
+        .click();
     steps(&mut h, 3);
     h.get_by_label("Reset appearance").click();
     steps(&mut h, 3);
@@ -495,7 +497,8 @@ fn every_input_and_preview_card_is_named() {
             unnamed.push(format!("{tab:?}: {u}"));
         }
     }
-    h.get_by_label(axross_android_buddy::ui::appearance::MENU).click();
+    h.get_by_label(axross_android_buddy::ui::appearance::MENU)
+        .click();
     steps(&mut h, 3);
     for u in h.unnamed_widgets() {
         unnamed.push(format!("View menu: {u}"));

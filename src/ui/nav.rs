@@ -192,9 +192,7 @@ pub fn restore(app: &mut App) {
     match (app.selected.clone(), found) {
         (Some(sel), found) => {
             let same = found.as_ref() == Some(&sel) || (found.is_none() && usable.len() == 1);
-            if same
-                && let (Some(t), Some(s)) = (tab, app.sessions.get_mut(&sel))
-            {
+            if same && let (Some(t), Some(s)) = (tab, app.sessions.get_mut(&sel)) {
                 s.tab = t;
             }
         }

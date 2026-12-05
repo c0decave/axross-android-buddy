@@ -6,6 +6,9 @@
 //! for a wrong hash or a wrong certificate, a factory image for another
 //! product, the plan's typed serial, a sideload - every frame within a
 //! time budget.
+// (0.2.0: buttons are pressed as a screen reader presses them -
+// click_accesskit - a page of the design's 32 pt rows may reach below the
+// test window's fold; what is asserted is unchanged)
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -247,9 +250,9 @@ fn the_wizards_in_the_window() {
         h.query_by_label_contains("These change how the phone starts")
             .is_some()
     );
-    h.get_by_label("Unlock the bootloader").click();
+    h.get_by_label("Unlock the bootloader").click_accesskit();
     steps(&mut h, 3);
-    h.get_by_label("Check the phone").click();
+    h.get_by_label("Check the phone").click_accesskit();
     until(&mut h, "the unlock check", |a| {
         a.boot.wizard.as_ref().is_some_and(|w| w.props.is_some()) && a.boot.job.is_none()
     });
@@ -260,14 +263,17 @@ fn the_wizards_in_the_window() {
             .is_some()
     );
     // the restart stays off until erase and backup are confirmed
-    h.get_by_label("Restart into the bootloader…").click();
+    h.get_by_label("Restart into the bootloader…")
+        .click_accesskit();
     steps(&mut h, 2);
     assert!(app(&mut h).ask.is_none());
     h.get_by_label("I understand that all data on the phone is erased")
-        .click();
-    h.get_by_label("I have a backup, or need none").click();
+        .click_accesskit();
+    h.get_by_label("I have a backup, or need none")
+        .click_accesskit();
     steps(&mut h, 2);
-    h.get_by_label("Restart into the bootloader…").click();
+    h.get_by_label("Restart into the bootloader…")
+        .click_accesskit();
     steps(&mut h, 2);
     assert!(app(&mut h).ask.is_some());
     app(&mut h).ask_yes();
@@ -288,7 +294,7 @@ fn the_wizards_in_the_window() {
     select_fb(&mut h);
     steps(&mut h, 3);
     h.get_by_label("Ask the bootloader (get_unlock_ability)")
-        .click();
+        .click_accesskit();
     idle(&mut h, "the ability");
     steps(&mut h, 2);
     assert_eq!(wizard(&mut h).ability, Some(Some(false)));
@@ -297,7 +303,7 @@ fn the_wizards_in_the_window() {
             .next()
             .is_some()
     );
-    h.get_by_label("Unlock the bootloader…").click();
+    h.get_by_label("Unlock the bootloader…").click_accesskit();
     steps(&mut h, 2);
     let key = fb_key(&mut h);
     assert!(
@@ -307,10 +313,10 @@ fn the_wizards_in_the_window() {
     // allowed: the unlock behind the typed serial
     fb_state(&e, pixel_vars("no", "1"));
     h.get_by_label("Ask the bootloader (get_unlock_ability)")
-        .click();
+        .click_accesskit();
     idle(&mut h, "the ability again");
     steps(&mut h, 2);
-    h.get_by_label("Unlock the bootloader…").click();
+    h.get_by_label("Unlock the bootloader…").click_accesskit();
     steps(&mut h, 2);
     {
         let a = app(&mut h);
@@ -341,9 +347,9 @@ fn the_wizards_in_the_window() {
     close_wizard(&mut h);
     steps(&mut h, 2);
     h.get_by_label("Relock the bootloader (stock check)")
-        .click();
+        .click_accesskit();
     steps(&mut h, 2);
-    h.get_by_label("Run the stock check").click();
+    h.get_by_label("Run the stock check").click_accesskit();
     idle(&mut h, "the stock check");
     steps(&mut h, 3);
     let r = wizard(&mut h).report.clone().unwrap();
@@ -353,23 +359,24 @@ fn the_wizards_in_the_window() {
             .next()
             .is_some()
     );
-    h.get_by_label("Restart into the bootloader…").click();
+    h.get_by_label("Restart into the bootloader…")
+        .click_accesskit();
     steps(&mut h, 2);
     assert!(
         app(&mut h).ask.is_none(),
         "no restart toward a lock on a rooted phone"
     );
     // the expert override needs its phrase, exactly
-    h.get_by_label("Lock anyway (experts)…").click();
+    h.get_by_label("Lock anyway (experts)…").click_accesskit();
     steps(&mut h, 2);
     wizard(&mut h).override_text = "i accept".into();
     steps(&mut h, 1);
-    h.get_by_label("Allow the lock").click();
+    h.get_by_label("Allow the lock").click_accesskit();
     steps(&mut h, 1);
     assert!(!wizard(&mut h).override_ok);
     wizard(&mut h).override_text = OVERRIDE_PHRASE.into();
     steps(&mut h, 1);
-    h.get_by_label("Allow the lock").click();
+    h.get_by_label("Allow the lock").click_accesskit();
     steps(&mut h, 2);
     assert!(wizard(&mut h).override_ok);
     let _ = rooted_id;
@@ -400,9 +407,9 @@ fn the_wizards_in_the_window() {
     open_phone(&mut h, "ST1");
     steps(&mut h, 2);
     h.get_by_label("Relock the bootloader (stock check)")
-        .click();
+        .click_accesskit();
     steps(&mut h, 2);
-    h.get_by_label("Run the stock check").click();
+    h.get_by_label("Run the stock check").click_accesskit();
     idle(&mut h, "the stock check");
     steps(&mut h, 2);
     assert!(
@@ -420,7 +427,7 @@ fn the_wizards_in_the_window() {
     wizard(&mut h).serial = "PX7".into();
     select_fb(&mut h);
     steps(&mut h, 3);
-    h.get_by_label("Lock the bootloader…").click();
+    h.get_by_label("Lock the bootloader…").click_accesskit();
     steps(&mut h, 2);
     {
         let a = app(&mut h);
@@ -454,16 +461,16 @@ fn the_wizards_in_the_window() {
     close_wizard(&mut h);
     open_phone(&mut h, "MG1");
     steps(&mut h, 2);
-    h.get_by_label("Root with Magisk").click();
+    h.get_by_label("Root with Magisk").click_accesskit();
     steps(&mut h, 2);
-    h.get_by_label("Read the build").click();
+    h.get_by_label("Read the build").click_accesskit();
     idle(&mut h, "the build");
     let zip = factory(&e.dir, "oriole");
     let other = factory(&e.dir, "raven");
     // another phone's factory image is refused
     wizard(&mut h).factory_path = other.display().to_string();
     steps(&mut h, 1);
-    h.get_by_label("Take out the boot image").click();
+    h.get_by_label("Take out the boot image").click_accesskit();
     idle(&mut h, "the wrong image");
     assert!(
         wizard(&mut h)
@@ -475,7 +482,7 @@ fn the_wizards_in_the_window() {
     wizard(&mut h).factory_path = zip.display().to_string();
     wizard(&mut h).factory_sha = "00".repeat(32);
     steps(&mut h, 1);
-    h.get_by_label("Take out the boot image").click();
+    h.get_by_label("Take out the boot image").click_accesskit();
     idle(&mut h, "the wrong digest");
     assert!(
         wizard(&mut h)
@@ -487,7 +494,7 @@ fn the_wizards_in_the_window() {
         buddy_fastboot::zip::sha256_file(&zip, &std::sync::atomic::AtomicBool::new(false)).unwrap();
     wizard(&mut h).factory_sha = hex(&sha);
     steps(&mut h, 1);
-    h.get_by_label("Take out the boot image").click();
+    h.get_by_label("Take out the boot image").click_accesskit();
     idle(&mut h, "the boot image");
     assert_eq!(
         wizard(&mut h).image.as_ref().map(|i| i.1.as_str()),
@@ -514,7 +521,8 @@ fn the_wizards_in_the_window() {
     }
     wizard(&mut h).apk_file = bad_p.display().to_string();
     steps(&mut h, 1);
-    h.get_by_label("Check and install this APK").click();
+    h.get_by_label("Check and install this APK")
+        .click_accesskit();
     idle(&mut h, "the impostor");
     assert!(
         wizard(&mut h)
@@ -525,7 +533,8 @@ fn the_wizards_in_the_window() {
     // the impostor's hash pinned: then its certificate refuses it
     // SAFETY: as above
     unsafe { std::env::set_var("BUDDY_MAGISK_TEST_PIN", hex(ring_sha(&impostor).as_slice())) };
-    h.get_by_label("Check and install this APK").click();
+    h.get_by_label("Check and install this APK")
+        .click_accesskit();
     idle(&mut h, "the impostor's certificate");
     assert!(
         wizard(&mut h)
@@ -543,7 +552,8 @@ fn the_wizards_in_the_window() {
     unsafe { std::env::set_var("BUDDY_MAGISK_TEST_PIN", hex(ring_sha(&good).as_slice())) };
     wizard(&mut h).apk_file = good_p.display().to_string();
     steps(&mut h, 1);
-    h.get_by_label("Check and install this APK").click();
+    h.get_by_label("Check and install this APK")
+        .click_accesskit();
     idle(&mut h, "the good APK");
     assert!(
         wizard(&mut h)
@@ -553,13 +563,13 @@ fn the_wizards_in_the_window() {
         "{:?}",
         wizard(&mut h).notice
     );
-    h.get_by_label("Copy it to Download").click();
+    h.get_by_label("Copy it to Download").click_accesskit();
     idle(&mut h, "pushed");
     assert_eq!(
         wizard(&mut h).pushed.as_deref(),
         Some("/sdcard/Download/init_boot.img")
     );
-    h.get_by_label("Open Magisk on the phone").click();
+    h.get_by_label("Open Magisk on the phone").click_accesskit();
     idle(&mut h, "Magisk opened");
     // Magisk writes its result (the fake: by hand)
     {
@@ -579,7 +589,7 @@ fn the_wizards_in_the_window() {
         }
     }
     h.get_by_label("Fetch the newest magisk_patched image")
-        .click();
+        .click_accesskit();
     idle(&mut h, "fetched");
     let patched = wizard(&mut h).patched.clone().unwrap();
     assert!(patched.ends_with("magisk_patched-31100_AbCdE.img"));
@@ -587,12 +597,12 @@ fn the_wizards_in_the_window() {
     wizard(&mut h).serial = "PX7".into();
     select_fb(&mut h);
     steps(&mut h, 2);
-    h.get_by_label("Check the image").click();
+    h.get_by_label("Check the image").click_accesskit();
     until(&mut h, "the image checked", move |a| {
         a.fb_panes.values().any(|p| p.checked.is_some())
     });
     steps(&mut h, 2);
-    h.get_by_label("Flash the patched image…").click();
+    h.get_by_label("Flash the patched image…").click_accesskit();
     steps(&mut h, 2);
     {
         let a = app(&mut h);
@@ -631,7 +641,7 @@ fn the_wizards_in_the_window() {
     steps(&mut h, 2);
     wizard(&mut h).factory_path = other.display().to_string();
     steps(&mut h, 1);
-    h.get_by_label("Read the factory image").click();
+    h.get_by_label("Read the factory image").click_accesskit();
     idle(&mut h, "the other factory image");
     until(&mut h, "the phone read again", |a| {
         a.fb_panes.values().all(|p| p.vars.is_some())
@@ -653,15 +663,15 @@ fn the_wizards_in_the_window() {
     wizard(&mut h).factory_path = zip.display().to_string();
     wizard(&mut h).factory_sha = hex(&sha);
     steps(&mut h, 1);
-    h.get_by_label("Read the factory image").click();
+    h.get_by_label("Read the factory image").click_accesskit();
     idle(&mut h, "the factory image");
     steps(&mut h, 2);
     h.get_by_label("Take out the bootloader, radio and images")
-        .click();
+        .click_accesskit();
     idle(&mut h, "the parts");
     steps(&mut h, 2);
     assert_eq!(wizard(&mut h).steps.len(), 5);
-    h.get_by_label("Flash the factory image…").click();
+    h.get_by_label("Flash the factory image…").click_accesskit();
     steps(&mut h, 2);
     assert!(
         h.query_by_label_contains("Everything this writes")
@@ -680,7 +690,7 @@ fn the_wizards_in_the_window() {
     }
     // (the question's frame gone first)
     steps(&mut h, 3);
-    h.get_by_label("Flash the factory image…").click();
+    h.get_by_label("Flash the factory image…").click_accesskit();
     steps(&mut h, 2);
     {
         let a = app(&mut h);
@@ -728,15 +738,15 @@ fn the_wizards_in_the_window() {
     std::fs::write(&twrp, boot_img("twrp")).unwrap();
     wizard(&mut h).twrp_img = twrp.display().to_string();
     steps(&mut h, 1);
-    h.get_by_label("Take this image").click();
+    h.get_by_label("Take this image").click_accesskit();
     steps(&mut h, 2);
     assert!(wizard(&mut h).twrp_ok.is_none(), "no SHA-256, not taken");
     wizard(&mut h).twrp_sha = "11".repeat(32);
     steps(&mut h, 1);
-    h.get_by_label("Take this image").click();
+    h.get_by_label("Take this image").click_accesskit();
     steps(&mut h, 2);
     h.get_by_label("Check the image (SHA-256, boot header)")
-        .click();
+        .click_accesskit();
     idle(&mut h, "the wrong digest");
     assert!(
         wizard(&mut h)
@@ -749,13 +759,13 @@ fn the_wizards_in_the_window() {
     wizard(&mut h).twrp_sha = hex(&tsha);
     steps(&mut h, 1);
     h.get_by_label("Check the image (SHA-256, boot header)")
-        .click();
+        .click_accesskit();
     idle(&mut h, "the digest");
     until(&mut h, "the image checked", |a| {
         a.fb_panes.values().any(|p| p.checked.is_some())
     });
     steps(&mut h, 2);
-    h.get_by_label("Boot TWRP once…").click();
+    h.get_by_label("Boot TWRP once…").click_accesskit();
     steps(&mut h, 2);
     {
         let a = app(&mut h);
@@ -811,7 +821,7 @@ fn the_wizards_in_the_window() {
     std::fs::write(&gsi_p, &gsi).unwrap();
     wizard(&mut h).gsi_path = gsi_p.display().to_string();
     steps(&mut h, 1);
-    h.get_by_label("Read the GSI").click();
+    h.get_by_label("Read the GSI").click_accesskit();
     idle(&mut h, "the GSI");
     steps(&mut h, 2);
     assert_eq!(
@@ -822,7 +832,7 @@ fn the_wizards_in_the_window() {
     wizard(&mut h).disable_vbmeta = true;
     steps(&mut h, 2);
     assert_eq!(wizard(&mut h).steps.len(), 4);
-    h.get_by_label("Flash the GSI…").click();
+    h.get_by_label("Flash the GSI…").click_accesskit();
     steps(&mut h, 2);
     {
         let a = app(&mut h);
@@ -852,11 +862,12 @@ fn the_wizards_in_the_window() {
     close_wizard(&mut h);
     select_adb(&mut h, "MG1");
     steps(&mut h, 2);
-    h.get_by_label("GSI and Dynamic System Updates").click();
+    h.get_by_label("GSI and Dynamic System Updates")
+        .click_accesskit();
     steps(&mut h, 2);
     wizard(&mut h).gsi_path = gsi_p.display().to_string();
     steps(&mut h, 1);
-    h.get_by_label("Start the DSU install").click();
+    h.get_by_label("Start the DSU install").click_accesskit();
     idle(&mut h, "DSU");
     let cmds = f.phone(magisk_id).lock().unwrap().commands.join("\n");
     assert!(
@@ -917,24 +928,24 @@ fn sideload_and_root_extras() {
         a.selected = Some(key);
     }
     steps(&mut h, 3);
-    h.get_by_label("Install an OTA package…").click();
+    h.get_by_label("Install an OTA package…").click_accesskit();
     steps(&mut h, 2);
     wizard(&mut h).ota_path = ota_p.display().to_string();
     wizard(&mut h).ota_sha = "ab".repeat(32);
     steps(&mut h, 1);
-    h.get_by_label("Check the package").click();
+    h.get_by_label("Check the package").click_accesskit();
     idle(&mut h, "the wrong digest");
     assert!(wizard(&mut h).ota.is_none());
     wizard(&mut h).ota_sha.clear();
     steps(&mut h, 1);
-    h.get_by_label("Check the package").click();
+    h.get_by_label("Check the package").click_accesskit();
     idle(&mut h, "the package");
     assert_eq!(
         wizard(&mut h).ota.as_ref().unwrap().pre_device,
         vec!["oriole"]
     );
     steps(&mut h, 2);
-    h.get_by_label("Send the package").click();
+    h.get_by_label("Send the package").click_accesskit();
     idle(&mut h, "sent");
     steps(&mut h, 2);
     assert!(
@@ -949,21 +960,21 @@ fn sideload_and_root_extras() {
     close_wizard(&mut h);
     open_phone(&mut h, "RX1");
     steps(&mut h, 2);
-    h.get_by_label("Root extras").click();
+    h.get_by_label("Root extras").click_accesskit();
     steps(&mut h, 2);
-    h.get_by_label("Check for root").click();
+    h.get_by_label("Check for root").click_accesskit();
     idle(&mut h, "root");
     assert_eq!(wizard(&mut h).root, Some(true));
     steps(&mut h, 2);
-    h.get_by_label("List the modules").click();
+    h.get_by_label("List the modules").click_accesskit();
     idle(&mut h, "modules");
     steps(&mut h, 2);
-    h.get_by_label("Turn off").click();
+    h.get_by_label("Turn off").click_accesskit();
     idle(&mut h, "module off");
     assert!(wizard(&mut h).modules.as_ref().unwrap()[0].disabled);
     steps(&mut h, 2);
     // removing asks first (gate B)
-    h.get_by_label("Remove…").click();
+    h.get_by_label("Remove…").click_accesskit();
     steps(&mut h, 2);
     assert!(app(&mut h).ask.is_some());
     until(&mut h, "its identity read", |a| {
@@ -976,7 +987,7 @@ fn sideload_and_root_extras() {
     wizard(&mut h).package = "org.example.notes".into();
     wizard(&mut h).restore_dir = dir.display().to_string();
     steps(&mut h, 2);
-    h.get_by_label("Put the data back…").click();
+    h.get_by_label("Put the data back…").click_accesskit();
     steps(&mut h, 2);
     assert!(app(&mut h).ask.as_ref().is_some_and(|q| q.typed_needed));
     let _ = rooted;

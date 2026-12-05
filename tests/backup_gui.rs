@@ -3,6 +3,9 @@
 //! a backup, an export and the call log - every frame within its time
 //! budget while the work runs on its jobs (the GUI never waits: SPEC
 //! section 9), and the privacy mode hiding numbers and names.
+// (0.2.0: buttons are pressed as a screen reader presses them -
+// click_accesskit - a page of the design's 32 pt rows may reach below the
+// test window's fold; what is asserted is unchanged)
 #![cfg(unix)]
 
 use std::path::PathBuf;
@@ -185,7 +188,7 @@ fn the_backup_tab_backs_up_exports_and_shows_the_call_log_without_a_slow_frame()
         let s = app_mut(&mut h).sessions.get_mut(&key).unwrap();
         s.messages.allow_unpinned = true;
     }
-    h.get_by_label("Backup").click();
+    h.get_by_label("Backup").click_accesskit();
     until(&mut h, &mut worst, "the backup settings read", |h| {
         app(h).sessions[&key].backup.state.is_some()
     });
@@ -195,9 +198,10 @@ fn the_backup_tab_backs_up_exports_and_shows_the_call_log_without_a_slow_frame()
         has_text(h, "not on this phone")
     });
     // the folder, the dry run
-    h.get_by_label("Use the Files tab's folder").click();
+    h.get_by_label("Use the Files tab's folder")
+        .click_accesskit();
     step(&mut h, &mut worst);
-    h.get_by_label("What would be copied").click();
+    h.get_by_label("What would be copied").click_accesskit();
     until(&mut h, &mut worst, "the plan", |h| {
         app(h).sessions[&key].backup.plan.is_some()
     });
@@ -207,7 +211,7 @@ fn the_backup_tab_backs_up_exports_and_shows_the_call_log_without_a_slow_frame()
         "a dry run writes nothing"
     );
     // the backup: many frames, each within its budget
-    h.get_by_label("Back up now").click();
+    h.get_by_label("Back up now").click_accesskit();
     step(&mut h, &mut worst);
     step(&mut h, &mut worst);
     assert!(has(&h, "Cancel"), "the run can be cancelled");
@@ -238,10 +242,10 @@ fn the_backup_tab_backs_up_exports_and_shows_the_call_log_without_a_slow_frame()
     });
 
     // the export
-    h.get_by_label("Messages & contacts").click();
+    h.get_by_label("Messages & contacts").click_accesskit();
     step(&mut h, &mut worst);
     assert!(has_text(&h, "personal data"));
-    h.get_by_label("Export").click();
+    h.get_by_label("Export").click_accesskit();
     until(&mut h, &mut worst, "the export", |h| {
         app(h).sessions[&key].backup.exported.is_some()
     });
@@ -256,9 +260,9 @@ fn the_backup_tab_backs_up_exports_and_shows_the_call_log_without_a_slow_frame()
     assert!(has_text(&h, "Not in the export"));
 
     // the call log, and the privacy mode
-    h.get_by_label("Call log").click();
+    h.get_by_label("Call log").click_accesskit();
     step(&mut h, &mut worst);
-    h.get_by_label("Read the call log").click();
+    h.get_by_label("Read the call log").click_accesskit();
     until(&mut h, &mut worst, "the call log", |h| {
         app(h).sessions[&key].backup.calls.is_some()
     });
@@ -284,7 +288,10 @@ fn the_backup_tab_backs_up_exports_and_shows_the_call_log_without_a_slow_frame()
         .messages
         .privacy = false;
     // (the filter comes first; the list's rows say "missed" too)
-    h.query_all_by_label("missed").next().unwrap().click();
+    h.query_all_by_label("missed")
+        .next()
+        .unwrap()
+        .click_accesskit();
     step(&mut h, &mut worst);
     step(&mut h, &mut worst);
     assert!(!has(&h, "Grace Hopper"));
@@ -310,17 +317,18 @@ fn a_phone_that_stops_answering_never_holds_a_frame_and_cancel_ends_the_wait() {
     until(&mut h, &mut worst, "the backup settings read", |h| {
         app(h).sessions[&key].backup.state.is_some()
     });
-    h.get_by_label("Use the Files tab's folder").click();
+    h.get_by_label("Use the Files tab's folder")
+        .click_accesskit();
     step(&mut h, &mut worst);
     // the phone stops answering its file reads
     f.phone(tid).lock().unwrap().sync_delay_us = 30_000_000;
-    h.get_by_label("What would be copied").click();
+    h.get_by_label("What would be copied").click_accesskit();
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(2) {
         step(&mut h, &mut worst);
     }
     assert!(has(&h, "Cancel"), "still waiting for the phone");
-    h.get_by_label("Cancel").click();
+    h.get_by_label("Cancel").click_accesskit();
     until(&mut h, &mut worst, "the cancel", |h| !has(h, "Cancel"));
     f.phone(tid).lock().unwrap().sync_delay_us = 0;
     let _ = std::fs::remove_dir_all(&home);

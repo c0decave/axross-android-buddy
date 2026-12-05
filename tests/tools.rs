@@ -796,6 +796,8 @@ mod kittest_ui {
                 .is_some_and(|s| s.device.is_some())
         });
         h.get_by_label("Quick tools").click();
+        // (0.2.0: the page's buttons pressed as a screen reader presses them -
+        // the design's 32 pt rows may reach below the test window's fold)
         until(&mut h, "read", |a| {
             a.sessions.values().next().unwrap().tools.snapshot.is_some()
         });
@@ -836,7 +838,10 @@ mod kittest_ui {
                 n += 1;
             }
         }
-        h.query_all_by_label("Turn on").nth(n).unwrap().click();
+        h.query_all_by_label("Turn on")
+            .nth(n)
+            .unwrap()
+            .click_accesskit();
         until(&mut h, "show taps on", |_| {
             f.phone(id)
                 .lock()
@@ -854,7 +859,7 @@ mod kittest_ui {
         });
         steps(&mut h, 3);
         h.get_by_label_contains("Restore what buddy changed (1)")
-            .click();
+            .click_accesskit();
         until(&mut h, "restored", |_| {
             f.phone(id)
                 .lock()
@@ -872,7 +877,7 @@ mod kittest_ui {
             a.sessions.values_mut().next().unwrap().tools.folder = dir.display().to_string();
         }
         steps(&mut h, 2);
-        h.get_by_label("🐞 Make a bug report").click();
+        h.get_by_label("🐞 Make a bug report").click_accesskit();
         until(&mut h, "saved", |a| {
             matches!(
                 a.sessions.values().next().unwrap().tools.bug_result,

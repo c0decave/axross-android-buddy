@@ -248,8 +248,9 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
         notice(ui, false, |ui| {
             ui.label(
                 RichText::new(
-                    "Check GitHub for new axross-android-buddy versions once a day? \
-                     Only the request is sent - nothing about you or your phones.",
+                    "Check GitHub for new axross-android-buddy versions - and for new releases \
+                     of the phone's companion app - once a day? Only the requests are sent - \
+                     nothing about you or your phones.",
                 )
                 .color(pal.notice_text),
             );
@@ -457,7 +458,7 @@ pub fn help_menu(ui: &mut Ui, app: &mut super::App) {
                 let mut daily = app.settings.update_check == Some(true);
                 if ui
                     .checkbox(&mut daily, "Check once a day")
-                    .on_hover_text("At the start, at most once a day, in the background")
+                    .on_hover_text("At the start, at most once a day, in the background: this program's releases and the companion app's")
                     .changed()
                 {
                     app.settings.update_check = Some(daily);

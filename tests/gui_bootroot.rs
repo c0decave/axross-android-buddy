@@ -710,7 +710,7 @@ fn the_wizards_in_the_window() {
         Some("com.example.planter".into()),
     )];
     h.get_by_label("Fetch the newest magisk_patched image")
-        .click();
+        .click_accesskit();
     idle(&mut h, "the planted image");
     {
         let w = wizard(&mut h);
@@ -735,7 +735,7 @@ fn the_wizards_in_the_window() {
         Some("com.topjohnwu.magisk".into()),
     ));
     h.get_by_label("Fetch the newest magisk_patched image")
-        .click();
+        .click_accesskit();
     idle(&mut h, "another image's patch");
     {
         let w = wizard(&mut h);

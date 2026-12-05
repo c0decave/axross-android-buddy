@@ -829,30 +829,37 @@ pub const INPUT_DEADLINE: Duration = Duration::from_millis(1500);
 #[derive(Debug)]
 pub struct HelperClock {
     epoch: Instant,
-    offset: Mutex<Option<i128>>,
+    /// `phone - here` in µs; [`NO_OFFSET`] until a PONG came (lock-free:
+    /// input is stamped on any thread, the GUI's too).
+    offset: std::sync::atomic::AtomicI64,
 }
+
+const NO_OFFSET: i64 = i64::MIN;
 
 impl HelperClock {
     pub fn new() -> HelperClock {
         HelperClock {
             epoch: Instant::now(),
-            offset: Mutex::new(None),
+            offset: std::sync::atomic::AtomicI64::new(NO_OFFSET),
         }
     }
 
     /// A PONG's phone time, as it came at `at`.
     pub fn pong(&self, phone_us: u64, at: Instant) {
         let here = at.saturating_duration_since(self.epoch).as_micros() as i128;
-        let o = i128::from(phone_us) - here;
-        let mut g = self.offset.lock().unwrap();
-        *g = Some(g.map_or(o, |old| old.max(o)));
+        let o =
+            (i128::from(phone_us) - here).clamp(i128::from(NO_OFFSET) + 1, i128::from(i64::MAX));
+        self.offset.fetch_max(o as i64, Ordering::AcqRel);
     }
 
     /// The helper's time `ahead` from now, once a PONG came.
     pub fn phone_time_in(&self, ahead: Duration) -> Option<u64> {
-        let o = (*self.offset.lock().unwrap())?;
+        let o = self.offset.load(Ordering::Acquire);
+        if o == NO_OFFSET {
+            return None;
+        }
         let here = self.epoch.elapsed().as_micros() as i128 + ahead.as_micros() as i128;
-        u64::try_from(here + o).ok()
+        u64::try_from(here + i128::from(o)).ok()
     }
 
     /// A control message's bytes; input preceded by its DEADLINE when the

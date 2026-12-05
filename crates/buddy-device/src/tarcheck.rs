@@ -309,11 +309,10 @@ pub fn check_app_tar(r: &mut dyn Read, package: &str) -> Result<Checked, String>
                 }
             }
         };
-        let raw_link = match (pax_link, long_link.take()) {
-            (Some(p), _) => p,
-            (None, Some(l)) => l,
-            (None, None) => field(&h[157..257]).to_vec(),
-        };
+        // (a link's target is never read: hard links are refused, and a
+        // symbolic link's target is not followed by the checks; the long
+        // link name is taken off so it never names the next member)
+        let _ = (pax_link, long_link.take());
         let path = normalize(&raw_name)?;
         let shown = String::from_utf8_lossy(&path)
             .chars()

@@ -271,7 +271,7 @@ fn the_sweep_leaves_a_held_restore_alone() {
             .lock()
             .unwrap()
             .files
-            .contains_key(&b"/data/local/tmp/buddy-data-aaaaaaaaaaaaaaaa/stage".to_vec()),
+            .contains_key(b"/data/local/tmp/buddy-data-aaaaaaaaaaaaaaaa/stage".as_slice()),
         "a held extraction was swept"
     );
     drop(hold);

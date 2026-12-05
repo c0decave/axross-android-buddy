@@ -1255,7 +1255,7 @@ impl Worker {
             .is_some_and(|s| s.hello.has("messages.stats"));
         if !has {
             self.emit(MsgEvent::Stats(Err(
-                "this companion can't count what the phone has: update it (0.3.0 or later) to see what is missing and why".into(),
+                "This companion can't count what the phone has: update it (0.3.0 or later) to see what is missing and why.".into(),
             )));
             return;
         }

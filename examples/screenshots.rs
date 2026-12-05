@@ -546,6 +546,8 @@ fn demo_phone(screen_jpeg: Vec<u8>) -> Phone {
     p.packages.retain(|x| x.name == "com.android.settings");
     p.packages.extend(apps());
     p.log = log();
+    let (threads, messages) = (threads(), messages());
+    let stats = demo_stats(&threads, &messages);
     let c = FakeCompanion {
         frames: Arc::new(vec![screen_jpeg]),
         frame_size: PHONE,
@@ -554,15 +556,18 @@ fn demo_phone(screen_jpeg: Vec<u8>) -> Phone {
         foreground: "com.android.launcher3".into(),
         focus: None,
         contacts: contacts(),
-        threads: threads(),
-        messages: messages(),
+        threads,
+        messages,
+        // (messages.stats: what the phone has, for the line under the
+        // conversations - a companion that answers it, as 0.3.0 does)
+        stats: Some(stats),
         // (two switches off, as a phone's user leaves them: the Companion
         // tab shows them with their way to the phone)
         share: false,
         keep_awake_optin: false,
         can_show_optin: true,
-        // (0.3.0: revision 5 - the radio's state for the Modem tab; the
-        // fake says revision 5 with it)
+        // (0.3.0: telephony.info - the radio's state for the Modem tab; the
+        // fake adds only that capability, its revision stays 4)
         telephony_info: Some(json!({
             "subscriptions": [{
                 "sub_id": 1, "slot_index": 0, "operator_name": "Demo Mobile",
@@ -1042,6 +1047,34 @@ fn conversations() -> Vec<(u64, usize, u32, Vec<(bool, &'static str, u64)>)> {
             )],
         ),
     ]
+}
+
+/// messages.stats for the demo: every conversation and message readable,
+/// nothing hidden (the shape the companion answers).
+fn demo_stats(threads: &[Value], messages: &std::collections::BTreeMap<u64, Vec<Value>>) -> Value {
+    let all: Vec<&Value> = messages.values().flatten().collect();
+    let kind = |k: &str| all.iter().filter(|m| m["kind"] == k).count();
+    let (sms, mms) = (kind("sms"), kind("mms"));
+    json!({
+        "android": {"sdk_int": 35, "release": "15"},
+        "default_sms_app": false,
+        "default_sms_package": "com.google.android.apps.messaging",
+        "restricted": true,
+        "sub_filter": true,
+        "profile": {"managed": false, "profiles": 1},
+        "read_sms_op": "allow",
+        "threads": {"total": threads.len(), "message_count_sum": all.len(),
+                    "count_zero": 0, "empty": 0, "none_readable": 0,
+                    "partly_readable": 0, "archived": 0, "no_recipients": 0},
+        "sms": {"total": sms, "by_type": {}, "sub_ids": {}, "date_zero": 0, "no_thread": 0},
+        "mms": {"total": mms, "listed": mms, "by_box": {}, "by_type": {}, "sub_ids": {},
+                "date_zero": 0, "no_thread": 0},
+        "orphans": {"threads": 0, "messages": 0},
+        "hidden": 0,
+        "vendor": {"deleted": null, "hidden": null},
+        "canonical_addresses": threads.len(),
+        "chat_copy": {"on": false, "kept": 0, "listening": true}
+    })
 }
 
 fn threads() -> Vec<Value> {

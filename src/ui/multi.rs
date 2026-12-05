@@ -222,7 +222,11 @@ impl MultiPane {
         let pal = crate::theme::palette(ui.ctx());
         ui.horizontal(|ui| {
             crate::ui::kit::section(ui, "Several phones");
-            if ui.button("Back to the phone").clicked() {
+            if ui
+                .button("Uncheck all")
+                .on_hover_text("Ends acting on several phones: every box unchecked")
+                .clicked()
+            {
                 out.push(MultiOut::Close);
             }
         });

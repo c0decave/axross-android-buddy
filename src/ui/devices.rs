@@ -125,7 +125,6 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                     crate::ui::kit::Chip::Warn
                 };
                 crate::ui::kit::chip(ui, kind, e.state.label());
-                ui.label(crate::ui::kit::meta(ui, super::nav::via(&e.serial)));
                 if dups.contains(&e.serial) {
                     ui.label(
                         RichText::new("same serial twice")

@@ -509,8 +509,8 @@ fn nav_row(
     key: Option<&str>,
 ) -> egui::Response {
     let p = kit::pal(ui);
-    // (28 pt: every page of 0.2.0 fits a 1280 x 800 window unscrolled)
-    let h = (kit::control_h(ui) - 4.0).max(24.0);
+    // (26 pt: every page of 0.2.0 fits a 1280 x 800 window unscrolled)
+    let h = (kit::control_h(ui) - 6.0).max(24.0);
     let sense = if enabled {
         Sense::click()
     } else {

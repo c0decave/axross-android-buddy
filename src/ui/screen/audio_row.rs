@@ -218,6 +218,9 @@ impl AudioPane {
             {
                 audio::list_devices(jobs, key.clone(), self.backend.clone());
             }
+            // (the volume on a line of its own: the slider, its value and its
+            // word stay together in a narrow side panel - 0.2.0)
+            ui.end_row();
             let mut pct = (self.volume * 100.0).round();
             if ui
                 .add(

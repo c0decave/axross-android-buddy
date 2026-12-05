@@ -401,7 +401,7 @@ impl ScreenPane {
         // (DESIGN: the live view in the middle, its controls in a side
         // panel - typing, the clipboard, apps, audio, what runs with it;
         // a narrow window has them above the view, in the page's scroll)
-        let side_w = 320.0;
+        let side_w = 400.0;
         let h = ui.available_height().max(360.0);
         let narrow = ui.available_width() < 760.0;
         if narrow {
@@ -414,12 +414,13 @@ impl ScreenPane {
             self.view(ui);
             return;
         }
-        let main_w = (ui.available_width() - side_w - 16.0).max(240.0);
+        let main_w = (ui.available_width() - side_w - 32.0).max(240.0);
         ui.horizontal_top(|ui| {
             ui.allocate_ui_with_layout(
                 egui::vec2(main_w, h),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
+                    ui.set_min_width(main_w);
                     self.banners(ui);
                     self.hints(ui, jobs, key, dev);
                     self.view(ui);
@@ -432,13 +433,15 @@ impl ScreenPane {
                 |ui| {
                     crate::ui::kit::group_frame(ui).show(ui, |ui| {
                         ui.set_width(side_w - 24.0);
-                        // (both ways: a wide row - the audio's - is reached
-                        // by scrolling, never cut off)
-                        egui::ScrollArea::both()
+                        // (rows wrap to the panel's width)
+                        egui::ScrollArea::vertical()
                             .id_salt("screen-side")
                             .auto_shrink([false, false])
                             .max_height(h - 24.0)
-                            .show(ui, |ui| self.side_panel(ui, jobs, key, dev, pc));
+                            .show(ui, |ui| {
+                                ui.set_max_width(side_w - 56.0);
+                                self.side_panel(ui, jobs, key, dev, pc)
+                            });
                     });
                 },
             );

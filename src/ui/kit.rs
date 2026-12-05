@@ -206,6 +206,8 @@ pub fn primary_icon_button(ui: &mut Ui, enabled: bool, i: Icon, label: &str) -> 
             .fill(if enabled { p.accent } else { p.raised })
             .stroke(Stroke::new(1.0, p.accent)),
     );
+    // (the label's room for the icon is spaces: the name is the label)
+    r.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, label));
     let ink = if enabled { p.accent_ink } else { p.muted };
     let ir = Rect::from_center_size(
         pos2(r.rect.left() + 12.0 + 8.0, r.rect.center().y),
@@ -236,6 +238,8 @@ pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
 pub fn icon_text_button(ui: &mut Ui, i: Icon, label: &str) -> Response {
     let p = pal(ui);
     let r = ui.add(egui::Button::new(medium(format!("      {label}"))));
+    // (the label's room for the icon is spaces: the name is the label)
+    r.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     let colour = if ui.is_enabled() { p.ink_2 } else { p.muted };
     let ir = Rect::from_center_size(
         pos2(r.rect.left() + 12.0 + 8.0, r.rect.center().y),

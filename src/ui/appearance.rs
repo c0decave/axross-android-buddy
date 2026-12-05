@@ -520,6 +520,44 @@ pub fn settings_page(ui: &mut Ui, app: &mut super::App) {
 
 fn appearance_section(ui: &mut Ui, app: &mut super::App) {
     let ctx = ui.ctx().clone();
+    // (the size first: the scale in reach however many themes - N3-M2)
+    let mut reset = false;
+    kit::panel(
+        ui,
+        "Size and motion",
+        |ui| {
+            if ui.button("Reset appearance").clicked() {
+                reset = true;
+            }
+        },
+        |ui| {
+            design_controls(ui, &mut app.settings);
+            ui.label(kit::meta(ui, "Ctrl+plus, Ctrl+minus, Ctrl+0: the scale"));
+            ui.add_space(kit::SPACE[2]);
+            let mut reduce = app.appearance.reduce_motion(&app.settings);
+            if kit::switch(ui, &mut reduce, "Reduce motion")
+                .on_hover_text(
+                    "No animations: switches and menus change at once, no pulsing or spinning \
+                     (follows the system where it says, until set here)",
+                )
+                .changed()
+            {
+                app.settings.reduce_motion = Some(reduce);
+            }
+            if app.settings.reduce_motion.is_some()
+                && ui
+                    .small_button("Follow the system again")
+                    .on_hover_text("Reduce motion as the system says")
+                    .clicked()
+            {
+                app.settings.reduce_motion = None;
+            }
+        },
+    );
+    if reset {
+        reset_appearance(&mut app.settings);
+    }
+    ui.add_space(kit::SPACE[4]);
     let reloading = app.appearance.reloading;
     let mut do_reload = false;
     kit::panel(
@@ -560,43 +598,6 @@ fn appearance_section(ui: &mut Ui, app: &mut super::App) {
     );
     if do_reload {
         reload(app);
-    }
-    ui.add_space(kit::SPACE[4]);
-    let mut reset = false;
-    kit::panel(
-        ui,
-        "Size and motion",
-        |ui| {
-            if ui.button("Reset appearance").clicked() {
-                reset = true;
-            }
-        },
-        |ui| {
-            design_controls(ui, &mut app.settings);
-            ui.label(kit::meta(ui, "Ctrl+plus, Ctrl+minus, Ctrl+0: the scale"));
-            ui.add_space(kit::SPACE[2]);
-            let mut reduce = app.appearance.reduce_motion(&app.settings);
-            if kit::switch(ui, &mut reduce, "Reduce motion")
-                .on_hover_text(
-                    "No animations: switches and menus change at once, no pulsing or spinning \
-                     (follows the system where it says, until set here)",
-                )
-                .changed()
-            {
-                app.settings.reduce_motion = Some(reduce);
-            }
-            if app.settings.reduce_motion.is_some()
-                && ui
-                    .small_button("Follow the system again")
-                    .on_hover_text("Reduce motion as the system says")
-                    .clicked()
-            {
-                app.settings.reduce_motion = None;
-            }
-        },
-    );
-    if reset {
-        reset_appearance(&mut app.settings);
     }
 }
 

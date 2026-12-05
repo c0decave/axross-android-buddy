@@ -689,7 +689,7 @@ mod kittest {
                     .is_some_and(|s| s.device.is_some())
             })
         });
-        h.get_by_label("Modem").click();
+        h.get_by_label("Modem/AT").click();
         until(
             &mut h,
             Duration::from_secs(20),
@@ -739,7 +739,7 @@ mod kittest {
                     .is_some_and(|s| s.device.is_some())
             })
         });
-        h.get_by_label("Modem").click();
+        h.get_by_label("Modem/AT").click();
         let t = Instant::now();
         loop {
             step(&mut h);

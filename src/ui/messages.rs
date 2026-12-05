@@ -3382,17 +3382,9 @@ fn highlight(
     style: &egui::Style,
 ) -> egui::text::LayoutJob {
     let font = egui::TextStyle::Body.resolve(style);
-    let plain = egui::TextFormat {
-        font_id: font.clone(),
-        color: p.ink,
-        ..Default::default()
-    };
-    let hit = egui::TextFormat {
-        font_id: font,
-        color: p.ink,
-        background: p.accent_soft,
-        ..Default::default()
-    };
+    let plain = egui::TextFormat::simple(font.clone(), p.ink);
+    let mut hit = egui::TextFormat::simple(font, p.ink);
+    hit.background = p.accent_soft;
     let mut job = egui::text::LayoutJob::default();
     let lower = line.to_lowercase();
     // (lower case can change lengths: then no marks, the line as it is)

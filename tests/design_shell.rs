@@ -56,7 +56,7 @@ fn until(h: &mut Harness<'_, State>, what: &str, done: impl Fn(&App) -> bool) {
     }
 }
 
-fn app(h: &Harness<'_, State>) -> &App {
+fn app<'a>(h: &'a Harness<'_, State>) -> &'a App {
     h.state().as_ref().unwrap()
 }
 
@@ -179,11 +179,13 @@ fn alt_digit_and_the_picker_switch_phones_and_each_keeps_its_page() {
     );
     // Alt+1: the first phone; its page
     h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Num1);
+    steps(&mut h, 2);
     until(&mut h, "the first opened", opened);
     let first = app(&h).selected.clone().unwrap();
     app_mut(&mut h).sessions.get_mut(&first).unwrap().tab = Tab::Network;
     // Alt+2: the second phone
     h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::Num2);
+    steps(&mut h, 2);
     until(&mut h, "the second opened", opened);
     let second = app(&h).selected.clone().unwrap();
     assert_ne!(first, second);

@@ -420,7 +420,9 @@ impl ScreenPane {
                 |ui| {
                     crate::ui::kit::group_frame(ui).show(ui, |ui| {
                         ui.set_width(side_w - 24.0);
-                        egui::ScrollArea::vertical()
+                        // (both ways: a wide row - the audio's - is reached by
+                        // scrolling, never cut off)
+                        egui::ScrollArea::both()
                             .id_salt("screen-side")
                             .auto_shrink([false, false])
                             .max_height(h - 24.0)

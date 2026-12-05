@@ -795,7 +795,7 @@ mod kittest_ui {
                 .next()
                 .is_some_and(|s| s.device.is_some())
         });
-        h.get_by_label("Tools").click();
+        h.get_by_label("Quick tools").click();
         until(&mut h, "read", |a| {
             a.sessions.values().next().unwrap().tools.snapshot.is_some()
         });

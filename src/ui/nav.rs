@@ -187,8 +187,18 @@ pub fn restore(app: &mut App) {
             .find(|k| crate::logfile::serial(&k.serial) == h)
             .cloned()
     });
-    match found {
-        Some(k) => {
+    // (a phone already chosen - the only one, or by hand - is kept: the
+    // start page never takes a choice back)
+    match (app.selected.clone(), found) {
+        (Some(sel), found) => {
+            let same = found.as_ref() == Some(&sel) || (found.is_none() && usable.len() == 1);
+            if same
+                && let (Some(t), Some(s)) = (tab, app.sessions.get_mut(&sel))
+            {
+                s.tab = t;
+            }
+        }
+        (None, Some(k)) => {
             app.selected = Some(k.clone());
             app.multi.open = false;
             if let (Some(t), Some(s)) = (tab, app.sessions.get_mut(&k)) {
@@ -197,14 +207,7 @@ pub fn restore(app: &mut App) {
         }
         // (several phones, none to come back to: no phone chosen - the
         // page is All phones)
-        None if usable.len() > 1 => app.selected = None,
-        None => {
-            if let (Some(t), Some(k)) = (tab, usable.first())
-                && let Some(s) = app.sessions.get_mut(k)
-            {
-                s.tab = t;
-            }
-        }
+        (None, None) => {}
     }
 }
 

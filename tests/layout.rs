@@ -2,7 +2,7 @@
 //! program's smallest window (720 x 480 px) and its default one (1200 x
 //! 780 px), at 90 % and at 150 % (kittest lays out in points: the pixel
 //! size divided by the scale), with no and with 32 custom themes: on every
-//! tab, in the View menu and in the Settings window, each actionable
+//! tab, in the app menu and in the Settings window, each actionable
 //! control is on the screen - or is brought there by scrolling to it (the
 //! accessibility action "scroll into view", which egui's scroll areas
 //! honour). And the scale is always reachable from the keyboard.
@@ -171,8 +171,8 @@ fn check(px: [f32; 2], scale: f32, custom: usize) {
             bad.push(format!("{tab:?}: {b}"));
         }
     }
-    // the View menu: the scale in it, in reach
-    h.get_by_label("View").click();
+    // the app menu: the scale in it, in reach
+    h.get_by_label(axross_android_buddy::ui::appearance::MENU).click();
     steps(&mut h, 4);
     let scale_slider = h
         .root()
@@ -181,7 +181,7 @@ fn check(px: [f32; 2], scale: f32, custom: usize) {
         .map(|n| n.rect());
     assert!(
         scale_slider.is_some_and(|r| screen.expand(0.5).contains_rect(r)),
-        "{px:?} at {scale}: the View menu's scale is out of reach ({scale_slider:?})"
+        "{px:?} at {scale}: the app menu's scale is out of reach ({scale_slider:?})"
     );
     assert!(h.query_by_label("Reset appearance").is_some());
     h.key_press(egui::Key::Escape);
@@ -412,7 +412,7 @@ fn the_scale_keys_and_the_reset() {
         st.density = "compact".into();
     }
     steps(&mut h, 2);
-    h.get_by_label("View").click();
+    h.get_by_label(axross_android_buddy::ui::appearance::MENU).click();
     steps(&mut h, 3);
     h.get_by_label("Reset appearance").click();
     steps(&mut h, 3);
@@ -464,7 +464,7 @@ fn the_scale_is_applied_when_the_slider_is_let_go() {
     f.close_streams(None);
 }
 
-/// Review 3, N3-L7: every input on every tab, in the View menu and in the
+/// Review 3, N3-L7: every input on every tab, in the app menu and in the
 /// Settings window has an accessible name, and so has every theme's
 /// preview card (a screen reader says which theme it chooses).
 #[test]
@@ -495,7 +495,7 @@ fn every_input_and_preview_card_is_named() {
             unnamed.push(format!("{tab:?}: {u}"));
         }
     }
-    h.get_by_label("View").click();
+    h.get_by_label(axross_android_buddy::ui::appearance::MENU).click();
     steps(&mut h, 3);
     for u in h.unnamed_widgets() {
         unnamed.push(format!("View menu: {u}"));

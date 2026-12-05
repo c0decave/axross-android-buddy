@@ -32,6 +32,22 @@ use super::{AskAction, AskOut, delayed_spinner, error_label, gate_banner};
 use crate::bootroot::{self as job, ApkFrom, BootEvent, MAGISK_PINS, OtaInfo, Out};
 use crate::jobs::{DeviceKey, Jobs};
 
+/// The fastbootd comparison ran and every image it covers is the factory
+/// image's (a refused fetch is not a pass).
+pub fn compared_ok(lines: &[Line]) -> bool {
+    !lines.is_empty() && lines.iter().all(|l| l.verdict == Verdict::Pass)
+}
+
+/// Whether the relock wizard lets the lock go ahead: the stock check passed
+/// (with the factory image) and the boot images compared equal in
+/// fastbootd - or the expert override was typed (review 0.2.0 security M3).
+pub fn lock_allowed(w: &Wizard) -> bool {
+    w.override_ok
+        || w.report
+            .as_ref()
+            .is_some_and(|r| r.stock() && !r.already_locked && compared_ok(&w.fetch_lines))
+}
+
 /// The phrase the relock override must be typed with.
 pub const OVERRIDE_PHRASE: &str = "I accept the brick risk";
 
@@ -163,6 +179,10 @@ pub struct Wizard {
     pub override_text: String,
     pub override_ok: bool,
     pub fetch_lines: Vec<Line>,
+    /// The Fastboot pane's change count when the relock wizard first saw
+    /// it: a change after the check makes the check stale (review 0.2.0
+    /// security M3).
+    pub pane_changes: Option<(String, u64)>,
     // magisk
     pub tag: String,
     pub apk_file: String,
@@ -774,18 +794,18 @@ impl BootUi {
             "Check the software (stock and verified)",
             w.report.is_some(),
         );
-        ui.label("Optional, and the strongest check: the factory image of the build the phone runs. Its vbmeta is compared with what the phone started, and in fastbootd its boot images with the phone's.");
+        ui.label("Needed for the lock: the factory image of the build the phone runs. Its vbmeta is compared with what the phone started, and in fastbootd its boot images with the phone's. Without it the check can't tell the maker's build from a custom OS or a patched boot image with its root app removed (only the expert override is left).");
         path_field(
             ui,
             "Factory image (.zip):",
             &mut w.factory_path,
-            "optional: /path/to/<device>-<build>-factory-<hash>.zip",
+            "/path/to/<device>-<build>-factory-<hash>.zip",
         );
         path_field(
             ui,
             "Its SHA-256:",
             &mut w.factory_sha,
-            "optional: as Google's page lists it",
+            "as Google's page lists it (recommended)",
         );
         let mut start = None;
         if ui
@@ -812,7 +832,7 @@ impl BootUi {
             } else if r.stock() {
                 ui.colored_label(
                     crate::theme::palette(ui.ctx()).ok,
-                    "Stock and verified: the lock may go ahead.",
+                    "Stock and verified so far: next the boot images are compared in fastbootd, then the lock may go ahead.",
                 );
             } else {
                 error_label(
@@ -1770,6 +1790,22 @@ impl BootUi {
             .as_ref()
             .and_then(|v| v.get("is-userspace"))
             .is_some_and(|v| v.trim() == "yes");
+        // (a change the pane ran after the check: the check no longer
+        // holds - review 0.2.0 security M3)
+        match &w.pane_changes {
+            Some((k, n)) if *k == serial && *n == pane.changes => {}
+            Some((k, _)) if *k == serial => {
+                w.report = None;
+                w.fetch_lines.clear();
+                w.override_ok = false;
+                w.notice = Some((
+                    "The phone was changed in the Fastboot pane after the stock check: run the check again before the lock.".into(),
+                    true,
+                ));
+                w.pane_changes = Some((serial.clone(), pane.changes));
+            }
+            _ => w.pane_changes = Some((serial.clone(), pane.changes)),
+        }
         let Some(report) = w.report.clone() else {
             ui.label("The stock check reads Android: restart into the system, then run it in the phone's Boot and root tab.");
             if ui
@@ -1796,11 +1832,16 @@ impl BootUi {
                 ui,
                 "The phone's boot images are not the factory image's: the lock is refused.",
             );
+        } else if !compared_ok(&w.fetch_lines) && !w.fetch_lines.is_empty() && !w.override_ok {
+            error_label(
+                ui,
+                "Not every boot image could be compared: the lock is refused (the expert override is left).",
+            );
         }
         heading(
             ui,
             3,
-            "Compare the boot images (optional, fastbootd)",
+            "Compare the boot images (fastbootd, needed)",
             !w.fetch_lines.is_empty(),
         );
         if w.factory_path.trim().is_empty() {
@@ -1836,18 +1877,14 @@ impl BootUi {
         {
             Self::ask_pane(w, pane, Change::Reboot(FbTarget::Fastbootd));
         }
-        if !report.stock() || fetch_bad {
+        if !report.stock() || !compared_ok(&w.fetch_lines) {
             Self::override_ui(ui, w);
         }
         Self::lock_button(ui, w, pane, busy, userspace);
     }
 
     fn lock_button(ui: &mut Ui, w: &mut Wizard, pane: &mut FbPane, busy: bool, userspace: bool) {
-        let fetch_bad = w.fetch_lines.iter().any(|l| l.verdict == Verdict::Fail);
-        let allowed = w.override_ok
-            || w.report
-                .as_ref()
-                .is_some_and(|r| r.stock() && !r.already_locked && !fetch_bad);
+        let allowed = lock_allowed(w);
         heading(ui, 4, "Lock", false);
         ui.label("The phone asks once more on its own screen: choose \"Lock the bootloader\" with the volume keys, press power. It erases all data, and from then on starts only the maker's signed software.");
         if userspace {

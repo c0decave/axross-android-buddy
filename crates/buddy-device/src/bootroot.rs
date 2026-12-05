@@ -3,11 +3,15 @@
 //!
 //! - the properties (`getprop`) the unlock wizard and the relock check read;
 //! - the relock check's report ([`stock_report`]): a user build with
-//!   release keys, dm-verity enforcing, no trace of Magisk, KernelSU or
-//!   APatch (their apps, `su` binaries, properties, mounts) - anything that
-//!   is not, or that cannot be told, refuses the lock;
+//!   release keys, dm-verity enforcing, "OEM unlocking" still allowed, no
+//!   trace of Magisk, KernelSU or APatch (their apps, `su` binaries,
+//!   properties, mounts) - anything that is not, or that cannot be told,
+//!   refuses the lock. These properties alone can't tell the maker's build
+//!   from a custom OS built with release keys, or a patched boot image
+//!   whose root app is gone: the wizard needs the factory image too (its
+//!   vbmeta, and the boot images compared in fastbootd);
 //! - Magisk's steps: the image pushed to Download, the app opened, the
-//!   newest `magisk_patched-*.img` found;
+//!   patched image found - made after the push, by the Magisk app;
 //! - Dynamic System Updates (a GSI started next to the installed system);
 //! - root extras: Magisk modules (enable, disable, remove at the next
 //!   restart - Magisk's own marker files), an app's data saved and put
@@ -218,6 +222,22 @@ pub fn stock_report(i: &StockInputs) -> StockReport {
             format!("the lock state is not reported (ro.boot.flash.locked={locked:?}, ro.boot.vbmeta.device_state={state:?})"),
         ),
     }
+    // (review 0.2.0 security M3) a lock that fails to start the phone can
+    // only be undone while "OEM unlocking" stays allowed
+    let oem = p("sys.oem_unlock_allowed");
+    r.push(
+        "OEM unlocking",
+        match oem.as_str() {
+            "1" => Verdict::Pass,
+            "0" => Verdict::Fail,
+            _ => Verdict::Unknown,
+        },
+        match oem.as_str() {
+            "1" => "allowed: if the locked phone does not start, it can be unlocked again".to_owned(),
+            "0" => "off (Developer options → OEM unlocking): if the lock leaves the phone unable to start, it can't be unlocked again - turn it on first".to_owned(),
+            _ => format!("not reported (sys.oem_unlock_allowed={oem:?}): whether the phone could be unlocked again is not known"),
+        },
+    );
     // the build
     let ty = p("ro.build.type");
     r.push(

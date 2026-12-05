@@ -239,6 +239,16 @@ pub fn stock(
         let run = || -> Result<StockReport, String> {
             let inputs = br::read_stock_inputs(&dev, &Cancel::new()).map_err(s)?;
             let mut r = br::stock_report(&inputs);
+            if factory_zip.is_none() {
+                // (properties alone pass a custom OS built with release
+                // keys, or a patched boot image whose root app is gone:
+                // review 0.2.0 security M3)
+                r.push(
+                    "Factory image",
+                    Verdict::Unknown,
+                    "not given: without it the check can't tell the maker's build from a custom OS signed with its own keys, or a boot image patched and with its root app removed",
+                );
+            }
             if let Some((path, sha)) = factory_zip {
                 make_work(&work)?;
                 let cancel = AtomicBool::new(false);
@@ -297,8 +307,22 @@ pub fn stock(
     });
 }
 
+/// The partitions fastbootd lets `fastboot fetch` read (AOSP fastboot's
+/// device commands: boot, init_boot, vendor_boot, vendor_kernel_boot,
+/// dtbo, recovery).
+pub const FETCHABLE: [&str; 6] = [
+    "boot",
+    "init_boot",
+    "vendor_boot",
+    "vendor_kernel_boot",
+    "dtbo",
+    "recovery",
+];
+
 /// In fastbootd: the current slot's boot images compared with the factory
-/// image's (`fastboot fetch`, where the phone allows it).
+/// image's (`fastboot fetch`) - every one the factory image carries; one
+/// that can't be fetched is "not compared", which refuses the lock as a
+/// difference does.
 pub fn compare_fetched(
     jobs: &Jobs,
     id: u64,
@@ -321,7 +345,10 @@ pub fn compare_fetched(
             let mut inner =
                 factory::image_zip(&f.path, &entry, &work, &cancel, &mut |_| {}).map_err(s)?;
             let mut lines = Vec::new();
-            for part in ["boot", "init_boot", "vendor_boot"] {
+            // (every partition of the factory image that fastbootd lets
+            // fetch: boot, init_boot, vendor_boot, vendor_kernel_boot,
+            // dtbo, recovery - review 0.2.0 security M3)
+            for part in FETCHABLE {
                 if !f.partitions.iter().any(|p| p == part) {
                     continue;
                 }

@@ -555,10 +555,50 @@ fn private_dir(dir: &Path) -> Result<(), String> {
     b.create(dir).map_err(|e| format!("the cache folder: {e}"))
 }
 
+// gui-worker: the companion update's workers only
+/// Part files of [`write_new`] (`.<name>.part-<pid>-<n>`) older than `age`
+/// in `dir`, removed: what a quit or a crash left (review 020-robustness
+/// I3). Only regular files of that form; how many went.
+pub fn sweep_parts(dir: &Path, age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let ours = |n: &str| {
+        n.starts_with('.')
+            && n.rsplit_once(".part-").is_some_and(|(_, tail)| {
+                tail.split_once('-').is_some_and(|(pid, k)| {
+                    !pid.is_empty()
+                        && !k.is_empty()
+                        && pid.bytes().all(|b| b.is_ascii_digit())
+                        && k.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+    };
+    let mut gone = 0;
+    for e in entries.flatten().take(10_000) {
+        let name = e.file_name();
+        if !name.to_str().is_some_and(ours) {
+            continue;
+        }
+        let Ok(m) = std::fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        let old = m
+            .modified()
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a >= age);
+        if m.file_type().is_file() && old && std::fs::remove_file(e.path()).is_ok() {
+            gone += 1;
+        }
+    }
+    gone
+}
+
 // gui-worker: the companion update's worker only (store)
 /// `bytes` to `dir/name`: a part file of its own (`O_EXCL`, 0600), synced,
-/// then renamed.
-fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
+/// then renamed (the helpers' downloads too: review 020-security I4).
+pub(crate) fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let part = dir.join(format!(
@@ -626,6 +666,7 @@ pub fn read_cache(root: &Path, keys: &[[u8; 32]]) -> Vec<Cached> {
             continue;
         };
         let dir = root.join(&name);
+        sweep_parts(&dir, std::time::Duration::from_secs(3600));
         let read = |n: &str, max: usize| {
             crate::settings::read_regular(&dir.join(n), max)
                 .ok()
@@ -974,6 +1015,27 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (review 020-robustness I3) a quit mid-write leaves a part file: the
+    /// next read of the cache removes it when old, and nothing else.
+    #[test]
+    fn old_part_files_are_swept() {
+        let d = std::env::temp_dir().join(format!("buddy-cuparts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for n in [
+            ".app.apk.part-123-0",
+            ".SHA256SUMS.part-9-17",
+            ".x.part-abc-1",
+            "app.apk",
+        ] {
+            std::fs::write(d.join(n), b"x").unwrap();
+        }
+        assert_eq!(sweep_parts(&d, std::time::Duration::from_secs(3600)), 0);
+        assert_eq!(sweep_parts(&d, std::time::Duration::ZERO), 2);
+        assert!(d.join(".x.part-abc-1").exists() && d.join("app.apk").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn the_keys_file_is_the_placeholder_or_a_key() {

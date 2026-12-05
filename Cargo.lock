@@ -443,7 +443,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "axross-android-buddy"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-adb",
  "axross-buddy-cert",
@@ -478,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-adb"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "buddy-fake",
  "log",
@@ -486,7 +486,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-cert"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-adb",
  "axross-buddy-device",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-companion"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-adb",
  "axross-buddy-device",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-device"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-adb",
  "buddy-fake",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-fastboot"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "buddy-fake",
  "libc",
@@ -532,7 +532,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-media"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "image",
@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-messages"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-adb",
  "axross-buddy-companion",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-modem"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-adb",
  "axross-buddy-device",
@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "axross-buddy-rt"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-adb",
  "crossbeam-channel",
@@ -643,7 +643,7 @@ dependencies = [
 
 [[package]]
 name = "buddy-fake"
-version = "0.2.0-preview.1"
+version = "0.2.0"
 dependencies = [
  "axross-buddy-media",
  "crossbeam-channel",

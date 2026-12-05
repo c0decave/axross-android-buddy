@@ -43,7 +43,7 @@ members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", 
 [workspace.package]
 # (one version for the program and its crates: the release workflow checks
 # the tag, this and CHANGELOG.md name the same one)
-version = "0.2.0-preview.1"
+version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/c0decave/axross-android-buddy"
@@ -63,15 +63,15 @@ rust-version = "1.99"
 # exact version for crates.io: "=" + the version above (tests/release_gate.rs
 # checks they agree; scripts/publish_crates.sh publishes them leaves first).
 [workspace.dependencies]
-axross-buddy-adb = { path = "crates/buddy-adb", version = "=0.2.0-preview.1" }
-axross-buddy-cert = { path = "crates/buddy-cert", version = "=0.2.0-preview.1" }
-axross-buddy-companion = { path = "crates/buddy-companion", version = "=0.2.0-preview.1" }
-axross-buddy-device = { path = "crates/buddy-device", version = "=0.2.0-preview.1" }
-axross-buddy-fastboot = { path = "crates/buddy-fastboot", version = "=0.2.0-preview.1" }
-axross-buddy-media = { path = "crates/buddy-media", version = "=0.2.0-preview.1" }
-axross-buddy-messages = { path = "crates/buddy-messages", version = "=0.2.0-preview.1" }
-axross-buddy-modem = { path = "crates/buddy-modem", version = "=0.2.0-preview.1" }
-axross-buddy-rt = { path = "crates/buddy-rt", version = "=0.2.0-preview.1" }
+axross-buddy-adb = { path = "crates/buddy-adb", version = "=0.2.0" }
+axross-buddy-cert = { path = "crates/buddy-cert", version = "=0.2.0" }
+axross-buddy-companion = { path = "crates/buddy-companion", version = "=0.2.0" }
+axross-buddy-device = { path = "crates/buddy-device", version = "=0.2.0" }
+axross-buddy-fastboot = { path = "crates/buddy-fastboot", version = "=0.2.0" }
+axross-buddy-media = { path = "crates/buddy-media", version = "=0.2.0" }
+axross-buddy-messages = { path = "crates/buddy-messages", version = "=0.2.0" }
+axross-buddy-modem = { path = "crates/buddy-modem", version = "=0.2.0" }
+axross-buddy-rt = { path = "crates/buddy-rt", version = "=0.2.0" }
 # (the tests' fake phones: a dev-dependency only, never published)
 buddy-fake = { path = "crates/buddy-fake" }
 

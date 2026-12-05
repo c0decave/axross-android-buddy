@@ -5,14 +5,28 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## Unreleased (0.2.0)
+## 0.2.0 - 2026-12-05
+
+The live view much faster (H.264, the ADB fast mode), the phone's camera
+and apps in windows of their own, keyboard and gamepad as HID devices,
+the phone's screen dark while mirrored, quick switches and a one-click
+bug report (a Tools tab), a Backup tab (media, messages, contacts, the
+call log), a Boot and root tab (unlock, Magisk, TWRP, sideload, factory
+images, GSI), a Health tab, Wireless ADB, a tab of its own for the
+companion with updates delivered from this computer, wake and unlock
+from the computer, the Modem tab, why messages are missing and RCS
+chats, the phone's sound on the computer, files from phone to phone and
+actions on several phones at once - and a new design. It needs the
+companion 0.3.1 (protocol 2, revision 5, and its ADB helpers' jars).
+
+### Since 0.2.0-preview.1
 
 The fixes of four independent reviews of 0.2.0-preview.1 (security,
 privacy, robustness, correctness). With the companion 0.3.1 an
 interrupted SMS restore also ends on the phone when the connection is
 gone; 0.3.0 still works.
 
-### A new design (Hallmark): amber is you, blue is the phone
+#### A new design (Hallmark): amber is you, blue is the phone
 
 - **The look:** one rule for colour everywhere - the accent marks what you
   do and choose (the one main button, the page you are on, the row you
@@ -113,7 +127,7 @@ gone; 0.3.0 still works.
     pressed on the phone).
   - "Reply by SMS" to an RCS chat only when its number is known.
 
-### Updates
+#### Updates
 
 - **Also offer pre-releases** (the `…` menu, off by default): the check
   reads GitHub's list of releases and offers the highest version there -
@@ -123,7 +137,7 @@ gone; 0.3.0 still works.
   Versions follow semver's order, so a preview is offered its final
   release with the setting off too. When a check runs is unchanged.
 
-### Security
+#### Security
 
 - **Root with Magisk:** only a patched image the Magisk app made after
   this run's copy is fetched (the phone's media store names each
@@ -163,7 +177,7 @@ gone; 0.3.0 still works.
   written exclusively. The APK verifier uses checked arithmetic
   throughout.
 
-### Privacy
+#### Privacy
 
 - **Privacy mode is one switch** for every phone, as the spec says:
   turning it on for one phone no longer leaves another unmasked, and
@@ -187,7 +201,7 @@ gone; 0.3.0 still works.
   check; the camera window says the indicator shows on Android 12+.
 - SECURITY.md lists everything `settings.json` keeps.
 
-### Robustness
+#### Robustness
 
 - **The ADB fast mode and the camera/app windows have a heartbeat:** a
   phone that goes quiet shows "no answer from the phone for N s" after
@@ -216,7 +230,7 @@ gone; 0.3.0 still works.
 - The modem's "channel busy" message names an earlier session that still
   holds it.
 
-### Correctness
+#### Correctness
 
 - **Factory flash:** a real Pixel factory image with a radio is no longer
   refused - the radio's version is spelled `-b-` in Google's file names and
@@ -238,22 +252,6 @@ gone; 0.3.0 still works.
 - Message counts leave MMS reports out with older companions; SIM numbers
   of the call log agree between the companion and the shell; pairing
   accepts an mDNS serial ending in a dot.
-
-## 0.2.0-preview.1 - 2026-12-05
-
-A preview of 0.2.0: the live view much faster (H.264, the ADB fast
-mode), the phone's camera and apps in windows of their own, keyboard and
-gamepad as HID devices, the phone's screen dark while mirrored, quick
-switches and a one-click bug report (a Tools tab), a Backup tab (media,
-messages, contacts, the call log), a Boot and root tab (unlock, Magisk,
-TWRP, sideload, factory images, GSI), Wireless ADB, a tab of its own for
-the companion, wake and unlock from the computer, the Modem tab, why
-messages are missing and RCS chats, the phone's sound on the computer,
-files from phone to phone and actions on several phones at once. It
-needs the companion 0.3.0 (protocol 2, revision 5, and its ADB helpers'
-jars), which is not released yet: until its SHA-256 and each helper's
-are pinned, a release build refuses to compile (debug builds and the
-tests use the fakes).
 
 ### Wireless ADB
 
@@ -783,16 +781,17 @@ and its call log.
 
 ### The release, the tests
 
-- **A pre-release version** (`0.2.0-preview.1`): published as a GitHub
-  pre-release, which the program's updater never offers; a pre-release
-  build counts as just below its release (`update::Version::of_build`), so
-  0.2.0 is offered to it and 0.1.2 never is. `scripts/sign_release.py`
+- **Pre-releases** (0.2.0-preview.1 was one): published as GitHub
+  pre-releases, which the program's updater offers only where asked to; a
+  pre-release build counts as just below its release
+  (`update::Version::of_build`), so 0.2.0 is offered to it and 0.1.2
+  never is. `scripts/sign_release.py`
   takes `vX.Y.Z-<pre>` tags and publishes them as pre-releases, never the
   latest; the macOS bundle's versions are X.Y.Z (docs/RELEASING.md, "A
   pre-release").
-- **The companion 0.3.0** is the release the live view needs
-  (`setup::NEEDED_RELEASE`); its digest and each ADB helper's are pinned
-  once it is out. The release archives carry the three helpers' jars
+- **The companion 0.3.1** is the release this one needs
+  (`setup::NEEDED_RELEASE`); its APK's digest and each ADB helper's are
+  pinned (0.3.0's too). The release archives carry the three helpers' jars
   beside the program (`scripts/fetch_companion.py --audio | --mirror |
   --display`, each checked against its pin), and the release gate refuses
   while any of the four pins (the APK, the audio, mirror and display

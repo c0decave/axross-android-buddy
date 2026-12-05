@@ -47,17 +47,14 @@ building, the architecture: [the full README](docs/README-full.md).**
 
 ### 1. Download
 
-From the [0.2.0-preview.1 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.0-preview.1)
-(a preview of 0.2.0, published as a GitHub pre-release; the program's
-updater offers only full releases - the last one is
-[0.1.2](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.2)),
+From the [0.2.0 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.0),
 the file for your system and `SHA256SUMS` with `SHA256SUMS.sig`:
 
 | System | File |
 |---|---|
-| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.2.0-preview.1-linux-x86_64.tar.gz` |
-| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.2.0-preview.1-macos-universal.dmg` (or the `.tar.gz`) |
-| Windows 10/11 x64 | `axross-android-buddy-0.2.0-preview.1-windows-x64.zip` |
+| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.2.0-linux-x86_64.tar.gz` |
+| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.2.0-macos-universal.dmg` (or the `.tar.gz`) |
+| Windows 10/11 x64 | `axross-android-buddy-0.2.0-windows-x64.zip` |
 
 You also need Android's [platform-tools](https://developer.android.com/tools/releases/platform-tools)
 (`adb`) on this computer.
@@ -75,7 +72,7 @@ sha256sum -c --ignore-missing SHA256SUMS                      # macOS: shasum -a
 ```
 
 On Windows: `python axross-android-buddy\scripts\sign_release.py verify SHA256SUMS`,
-then compare `(Get-FileHash axross-android-buddy-0.2.0-preview.1-windows-x64.zip).Hash`
+then compare `(Get-FileHash axross-android-buddy-0.2.0-windows-x64.zip).Hash`
 with its line in `SHA256SUMS`. The script must say *signed by the pinned
 key*; anything else, don't run the file.
 

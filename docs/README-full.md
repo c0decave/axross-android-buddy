@@ -8,10 +8,8 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: 0.2.0-preview.1**, a preview of 0.2.0
-> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.0-preview.1),
-> a GitHub pre-release; the last full release is
-> [0.1.2](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.1.2);
+> **Status: 0.2.0**
+> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.0),
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer
 > (USB and Wi-Fi), the device list (several phones at once), the screen
 > and remote control (H.264 with Cisco's OpenH264, the ADB fast mode, the

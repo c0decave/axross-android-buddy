@@ -109,7 +109,7 @@ impl std::fmt::Display for OpenError {
             ),
             OpenError::Busy => write!(
                 f,
-                "another program has {CHANNEL} open (atctl or a second window): answers would be split between readers, so nothing was started"
+                "another program has {CHANNEL} open (atctl, a second window, or an earlier session of this program that still holds the channel - it ends when the phone notices the lost connection): answers would be split between readers, so nothing was started"
             ),
             OpenError::NoAccess => write!(
                 f,

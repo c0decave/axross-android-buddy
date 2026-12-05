@@ -1181,13 +1181,19 @@ impl BackupPane {
                 }
             }
         });
-        let shown = self.shown(log);
+        let shown = self.shown(log, cx.privacy);
         ui.horizontal_wrapped(|ui| {
             ui.label("Search:");
-            ui.add(
+            // (in privacy mode no search: its result would show whether a
+            // name or number is in the log - review 0.2.0 privacy I5)
+            ui.add_enabled(
+                !cx.privacy,
                 egui::TextEdit::singleline(&mut self.search)
                     .hint_text("number or name")
                     .desired_width(200.0),
+            )
+            .on_disabled_hover_text(
+                "Privacy mode is on: a search would show whether a name or number is in the log.",
             );
             if self.calls_dir.is_empty() {
                 self.calls_dir = cx.pc_folder.display().to_string();
@@ -1283,8 +1289,8 @@ impl BackupPane {
     }
 
     /// The calls the filters and the search let through.
-    fn shown<'a>(&self, log: &'a CallLog) -> Vec<&'a crate::calllog::Call> {
-        let q = self.search.trim();
+    fn shown<'a>(&self, log: &'a CallLog, privacy: bool) -> Vec<&'a crate::calllog::Call> {
+        let q = if privacy { "" } else { self.search.trim() };
         log.calls
             .iter()
             .filter(|c| self.kind_filter.is_none_or(|k| c.kind == k))

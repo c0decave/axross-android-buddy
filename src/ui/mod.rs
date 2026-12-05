@@ -340,6 +340,10 @@ pub struct App {
     pub settings_file: PathBuf,
     saved: crate::settings::Settings,
     save_due: Option<Instant>,
+    /// Privacy mode as the phones' panes were last given it: one switch
+    /// for the program, on every phone (SPEC 4.4; review 0.2.0 privacy
+    /// M1) - a pane that differs from it was switched by the user.
+    privacy_given: bool,
     /// Earlier fastboot changes (their journals), newest first.
     pub journals: Vec<crate::fb::JournalInfo>,
     /// CA overlays whose outcome is not known yet, by the phone they ran
@@ -439,6 +443,7 @@ impl App {
             quit_ask: false,
             allow_quit: false,
             saved: settings.clone(),
+            privacy_given: settings.privacy,
             settings,
             settings_file: crate::settings::path(),
             save_due: None,
@@ -553,6 +558,7 @@ impl App {
         {
             self.settings.window = Some(size);
         }
+        self.sync_privacy();
         self.keep_settings();
         // Ctrl+Q (⌘Q on macOS): Quit, as the File menu's - asked first
         // while a change is written
@@ -1426,6 +1432,34 @@ impl App {
         }
     }
 
+    /// Privacy mode is one switch for the program (SPEC 4.4: global,
+    /// persisted; review 0.2.0 privacy M1): a switch made in any phone's
+    /// pane (Messages, the Screen tab's strip) - or in the settings - is
+    /// taken, and every phone's panes are given it, the selected one and
+    /// the others alike.
+    pub fn sync_privacy(&mut self) {
+        let given = self.privacy_given;
+        let mut now = self.settings.privacy;
+        if now == given {
+            for s in self.sessions.values() {
+                if s.messages.privacy != given {
+                    now = s.messages.privacy;
+                    break;
+                }
+                if s.screen.privacy != given {
+                    now = s.screen.privacy;
+                    break;
+                }
+            }
+        }
+        self.settings.privacy = now;
+        self.privacy_given = now;
+        for s in self.sessions.values_mut() {
+            s.messages.privacy = now;
+            s.screen.privacy = now;
+        }
+    }
+
     /// The selected phone's panes' choices into the settings; saved by a
     /// worker a second after the last change.
     fn keep_settings(&mut self) {
@@ -1457,7 +1491,7 @@ impl App {
                 st.bugreport_folder = Some(folder.to_path_buf());
             }
             st.bugreport_delete_copy = s.tools.delete_phone_copy;
-            st.privacy = s.messages.privacy;
+            // (privacy mode: App::sync_privacy, never one phone's pane)
             st.preview = s.files.preview_on;
             st.conflict = match s.files.conflict {
                 // (kept for this session only: 012-ui L3)
@@ -1655,6 +1689,9 @@ impl App {
         let up_row = self.settings.show_up_row;
         let journal = crate::switches::journal_path(&self.settings_file);
         let settings_file = self.settings_file.clone();
+        // (one privacy switch for every phone: taken from the pane that
+        // changed it, given to the one shown now)
+        self.sync_privacy();
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -1756,11 +1793,10 @@ impl App {
         match s.tab {
             Tab::Screen => {
                 s.unlock.buttons(ui, &jobs, &key, &dev);
-                s.screen.privacy = s.messages.privacy;
                 s.views.launcher(ui, &jobs, &key, &dev, &s.apps.list);
                 s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path);
-                // (its strip can turn privacy mode off: MR-M4)
-                s.messages.privacy = s.screen.privacy;
+                // (its strip can turn privacy mode off: MR-M4 - taken by
+                // App::sync_privacy for every phone)
             }
             Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
@@ -1909,6 +1945,8 @@ impl App {
         }
         // (the unlock dialog, whichever tab opened it)
         let failed = self.unlock_failed.get(&key.serial).copied().unwrap_or(0);
+        // (privacy mode hides a drawn pattern: review 0.2.0 privacy I3)
+        s.unlock.privacy = s.messages.privacy;
         s.unlock.dialog(ui.ctx(), &jobs, &key, &dev, failed);
         if let Some(parts) = ask {
             self.open_ask(&key, parts);

@@ -239,9 +239,16 @@ fn the_phones_sound_plays_here_and_stops_cleanly() {
         "a frame took {slowest:?}"
     );
     l.sound(500);
-    // a 440 Hz sine of amplitude 0.5 on the left: RMS 0.354
-    let rms = f32::from_bits(l.out.rms.load(Ordering::SeqCst));
-    assert!((rms - 0.354).abs() < 0.03, "RMS {rms}");
+    // a 440 Hz sine of amplitude 0.5 on the left: RMS 0.354 - measured on
+    // the last 10 ms that had sound all through (the very last block may
+    // be an underrun's silence on a loaded machine: macOS CI, 3387bb0)
+    let rms = f32::from_bits(l.out.rms_sounding.load(Ordering::SeqCst));
+    assert!(
+        (rms - 0.354).abs() < 0.03,
+        "RMS {rms} (last block {}, {} blocks cut by underruns or ramps)",
+        f32::from_bits(l.out.rms.load(Ordering::SeqCst)),
+        l.out.broken_blocks.load(Ordering::SeqCst)
+    );
     let args = l.helper_args();
     assert_eq!(args.get("source").map(String::as_str), Some("playback"));
     assert_eq!(args.get("keep").map(String::as_str), Some("1"));

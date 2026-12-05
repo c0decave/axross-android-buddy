@@ -236,6 +236,14 @@ pub struct FakeOutput {
     pub loud: AtomicU64,
     /// The last 10 ms' RMS of the left channel (f32 bits).
     pub rms: AtomicU32,
+    /// The RMS of the last 10 ms that had sound all through (f32 bits):
+    /// the level of the sound itself, never of a block an underrun or the
+    /// start's ramp cut (a loaded machine underruns now and then; the
+    /// last block alone may be silence then).
+    pub rms_sounding: AtomicU32,
+    /// 10 ms blocks with sound in part only, or none, after the first
+    /// sound (underruns and ramps).
+    pub broken_blocks: AtomicU64,
     /// Streams open now, and opened in all.
     pub live: AtomicUsize,
     pub opened: AtomicUsize,
@@ -322,6 +330,13 @@ impl Backend for Fake {
                         state.loud.fetch_add(loud as u64, Ordering::SeqCst);
                         let rms = buddy_media::audio::rms(&buf, 2, 0);
                         state.rms.store(rms.to_bits(), Ordering::SeqCst);
+                        // (a 440 Hz sine has a few samples near zero in
+                        // 10 ms: "all through" is 98 % of the frames)
+                        if loud >= n - n / 50 {
+                            state.rms_sounding.store(rms.to_bits(), Ordering::SeqCst);
+                        } else if state.loud.load(Ordering::SeqCst) > loud as u64 {
+                            state.broken_blocks.fetch_add(1, Ordering::SeqCst);
+                        }
                         k += 1;
                         let due = t0 + Duration::from_millis(10 * k as u64);
                         if let Some(w) = due.checked_duration_since(std::time::Instant::now()) {

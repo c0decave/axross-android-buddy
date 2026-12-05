@@ -169,7 +169,13 @@ pub struct Wizard {
     pub apk_said: Option<String>,
     pub image: Option<(PathBuf, String)>,
     pub pushed: Option<String>,
+    /// The phone's clock right before the copy (a patched image must be
+    /// newer: review 0.2.0 security H1).
+    pub pushed_at: Option<i64>,
     pub patched: Option<PathBuf>,
+    /// What the flash question shows of the patched image (its name,
+    /// maker, time, SHA-256).
+    pub patched_info: Option<String>,
     pub both_slots: bool,
     // twrp
     pub twrp_img: String,
@@ -415,12 +421,25 @@ impl BootUi {
                 Err(e) => fail(w, e),
             },
             Out::Pushed(r) => match r {
-                Ok(p) => w.pushed = Some(p),
+                Ok((p, t)) => {
+                    w.pushed = Some(p);
+                    w.pushed_at = Some(t);
+                    // (a patched image fetched before is not of this copy)
+                    w.patched = None;
+                    w.patched_info = None;
+                }
                 Err(e) => fail(w, e),
             },
             Out::Patched(r) => match r {
-                Ok(p) => w.patched = Some(p),
-                Err(e) => fail(w, e),
+                Ok((p, info)) => {
+                    w.patched = Some(p);
+                    w.patched_info = Some(info);
+                }
+                Err(e) => {
+                    w.patched = None;
+                    w.patched_info = None;
+                    fail(w, e);
+                }
             },
             Out::Ota(r) => match r {
                 Ok(o) => w.ota = Some(o),
@@ -1054,21 +1073,26 @@ impl BootUi {
             }));
         }
         heading(ui, 6, "Fetch the patched image", w.patched.is_some());
+        ui.label(RichText::new("Only an image Magisk made after the copy above is taken, and only when it is a patch of that image (the same header and kernel).").small().weak());
         if ui
             .add_enabled(
-                !busy && w.pushed.is_some(),
+                !busy && w.pushed.is_some() && w.pushed_at.is_some() && w.image.is_some(),
                 egui::Button::new("Fetch the newest magisk_patched image"),
             )
             .clicked()
+            && let (Some(since), Some((stock, _))) = (w.pushed_at, w.image.clone())
         {
             let work = w.work.clone();
             act = Some(Box::new(move |b: &mut BootUi| {
                 let id = b.begin("fetch the patched image");
-                job::fetch_patched(jobs, id, dev.clone(), work);
+                job::fetch_patched(jobs, id, dev.clone(), work, since, stock);
             }));
         }
         if let Some(p) = &w.patched {
             ui.label(format!("fetched: {}", p.display()));
+        }
+        if let Some(i) = &w.patched_info {
+            ui.label(RichText::new(i).small());
         }
         heading(ui, 7, "Restart into the bootloader", false);
         ui.label("The patched image is flashed in fastboot mode (the wizard goes on in the phone's Fastboot view).");
@@ -1894,6 +1918,9 @@ impl BootUi {
             return;
         }
         heading(ui, 8, &format!("Flash the patched image to {part}"), false);
+        if let Some(i) = &w.patched_info {
+            ui.label(RichText::new(i).small());
+        }
         ui.checkbox(&mut w.both_slots, "both slots (else only the active one)");
         let slot = if w.both_slots { Some(Slot::All) } else { None };
         let ready = Self::checked_in_pane(pane, &patched, &part, slot);

@@ -176,6 +176,11 @@ pub struct Phone {
     /// The shell may not read the call log (Android 11 and older):
     /// "Permission Denial".
     pub call_log_denied: bool,
+    /// The media store's makers of Download files (display name, owner
+    /// package; None: NULL), as `content query --uri
+    /// content://media/external/downloads` gives them. A
+    /// `magisk_patched*` file of Download not named here has a NULL owner.
+    pub media_owners: Vec<(String, Option<String>)>,
     /// `sha256sum` gives a wrong digest for these paths (a copy that a
     /// verification must refuse).
     pub sha_lies: BTreeSet<Vec<u8>>,
@@ -465,6 +470,7 @@ impl Phone {
             tools: Default::default(),
             call_log: Vec::new(),
             call_log_denied: false,
+            media_owners: Vec::new(),
             sha_lies: BTreeSet::new(),
             cpus: 8,
             health_reads: 0,

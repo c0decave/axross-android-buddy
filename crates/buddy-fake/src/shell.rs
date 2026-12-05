@@ -1112,6 +1112,44 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.out(out.as_bytes())?;
             Ok(0)
         }
+        // the makers of Download's files (the Magisk wizard's patched image)
+        "content"
+            if args
+                .windows(2)
+                .any(|w| w[0] == b"--uri" && w[1] == b"content://media/external/downloads") =>
+        {
+            let p = ph.lock().unwrap();
+            let mut out = String::new();
+            let mut k = 0;
+            for (path, node) in p.files.iter() {
+                let Some(name) = path.strip_prefix(b"/sdcard/Download/") else {
+                    continue;
+                };
+                let name = String::from_utf8_lossy(name).into_owned();
+                if !matches!(node, Node::File { .. })
+                    || name.contains('/')
+                    || !name.starts_with("magisk_patched")
+                {
+                    continue;
+                }
+                let owner = p
+                    .media_owners
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .and_then(|(_, o)| o.clone())
+                    .unwrap_or_else(|| "NULL".into());
+                out.push_str(&format!(
+                    "Row: {k} _display_name={name}, owner_package_name={owner}\n"
+                ));
+                k += 1;
+            }
+            drop(p);
+            if out.is_empty() {
+                out = "No result found.\n".into();
+            }
+            sink.out(out.as_bytes())?;
+            Ok(0)
+        }
         "content" if args.first().map(|a| a.as_slice()) == Some(b"query") => {
             let w = args
                 .windows(2)

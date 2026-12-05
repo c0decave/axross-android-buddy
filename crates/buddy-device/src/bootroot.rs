@@ -417,25 +417,165 @@ pub fn push_to_download(
     Ok(p)
 }
 
-/// The newest `magisk_patched*.img` in Download: (path, mtime, size).
-pub fn newest_patched(dev: &Device) -> Result<Option<(Vec<u8>, i64, u64)>> {
+/// The phone's clock (seconds since 1970): the wizard reads it right
+/// before the stock image is copied, so a patched image older than the
+/// copy is never taken (review 0.2.0 security H1).
+pub fn phone_now(dev: &Device) -> Result<i64> {
+    dev.run_ok(&Cmd::new("date").lit("+%s"), &Ctl::timeout(SHORT))?
+        .stdout_text()
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| AdbError::Fail("the phone did not say its time".into()))
+}
+
+/// A `magisk_patched*.img` in Download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Patched {
+    pub path: Vec<u8>,
+    pub name: String,
+    pub mtime: i64,
+    pub size: u64,
+    /// The app the phone's media store names as its maker (None: the
+    /// phone can't say - Android 9 and older).
+    pub owner: Option<String>,
+}
+
+/// The `magisk_patched*.img` files in Download (regular files only).
+pub fn patched_images(dev: &Device) -> Result<Vec<Patched>> {
     let mut s = buddy_adb::Sync::open(&dev.adb, &dev.t, &dev.features, &Ctl::timeout(SHORT))?;
     let list = s.list(DOWNLOAD, 10_000)?;
     s.quit();
-    let best = list
+    Ok(list
         .into_iter()
         .filter(|e| {
             let n = String::from_utf8_lossy(&e.name).to_ascii_lowercase();
             n.starts_with("magisk_patched") && n.ends_with(".img")
         })
         .filter(|e| e.stat.is_file())
-        .max_by_key(|e| e.stat.mtime);
-    Ok(best.map(|e| {
-        let mut p = DOWNLOAD.to_vec();
-        p.push(b'/');
-        p.extend_from_slice(&e.name);
-        (p, e.stat.mtime, e.stat.size)
-    }))
+        .map(|e| {
+            let mut p = DOWNLOAD.to_vec();
+            p.push(b'/');
+            p.extend_from_slice(&e.name);
+            Patched {
+                path: p,
+                name: String::from_utf8_lossy(&e.name).into_owned(),
+                mtime: e.stat.mtime,
+                size: e.stat.size,
+                owner: None,
+            }
+        })
+        .collect())
+}
+
+/// `content query`'s rows of `_display_name` and `owner_package_name` (in
+/// that order): (name, owner; None for NULL).
+pub fn parse_media_owners(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("Row: ") else {
+            continue;
+        };
+        let Some(rest) = rest
+            .split_once(' ')
+            .map(|(_, r)| r)
+            .and_then(|r| r.strip_prefix("_display_name="))
+        else {
+            continue;
+        };
+        let Some((name, owner)) = rest.rsplit_once(", owner_package_name=") else {
+            continue;
+        };
+        let owner = owner.trim();
+        out.push((
+            name.to_owned(),
+            (owner != "NULL" && !owner.is_empty()).then(|| owner.to_owned()),
+        ));
+    }
+    out
+}
+
+/// Which app made each `magisk_patched*` file of Download, as the phone's
+/// media store says (Android 10+: `owner_package_name`). None when the
+/// phone has no such column (Android 9 and older); an error when it should
+/// have one and does not answer.
+pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<Vec<(String, Option<String>)>>> {
+    let out = dev.run(
+        &Cmd::new("content")
+            .lit("query")
+            .lit("--uri")
+            .lit("content://media/external/downloads")
+            .lit("--projection")
+            .lit("_display_name:owner_package_name")
+            .lit("--where")
+            .lit("_display_name LIKE 'magisk_patched%'"),
+        &Ctl::timeout(SHORT),
+    )?;
+    let text = out.stdout_text();
+    if sdk < 29 {
+        // (no owner column before Android 10)
+        return Ok(None);
+    }
+    if out.status != 0
+        || text.contains("Error while accessing provider")
+        || text.contains("Exception")
+    {
+        return Err(AdbError::Fail(
+            "the phone's media store did not say which app made the patched image".into(),
+        ));
+    }
+    Ok(Some(parse_media_owners(&text)))
+}
+
+/// The patched image to flash, by the rules of review 0.2.0 security H1:
+/// made after this run's copy of the stock image (`since`, the phone's
+/// clock), and - where the phone can say (Android 10+) - made by the Magisk
+/// app (its media-store owner). The newest of those; an error that says
+/// why when there is none. (The image is then compared with the stock
+/// image - the same header and kernel, another ramdisk - before it can be
+/// flashed: src/bootroot.rs.)
+pub fn pick_patched(
+    mut found: Vec<Patched>,
+    since: i64,
+    owners: Option<&[(String, Option<String>)]>,
+) -> std::result::Result<Patched, String> {
+    if found.is_empty() {
+        return Err(
+            "no magisk_patched-*.img in Download yet: patch the image in Magisk first".into(),
+        );
+    }
+    found.sort_by_key(|p| std::cmp::Reverse(p.mtime));
+    let fresh: Vec<Patched> = found.into_iter().filter(|p| p.mtime >= since).collect();
+    if fresh.is_empty() {
+        return Err("the magisk_patched images in Download are older than this run's copy of the stock image: patch the copied image in Magisk again (an older patched image may be of another build)".into());
+    }
+    let Some(owners) = owners else {
+        return Ok(fresh[0].clone());
+    };
+    let owner_of = |name: &str| -> Option<Option<String>> {
+        owners
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, o)| o.clone())
+    };
+    for p in &fresh {
+        if let Some(Some(o)) = owner_of(&p.name)
+            && o == MAGISK_PACKAGE
+        {
+            let mut p = p.clone();
+            p.owner = Some(o);
+            return Ok(p);
+        }
+    }
+    let p = &fresh[0];
+    let who = match owner_of(&p.name) {
+        Some(Some(o)) => format!("names {o} as its maker"),
+        Some(None) => "names no app as its maker".into(),
+        None => "does not know the file".into(),
+    };
+    Err(format!(
+        "{} in Download was not made by the Magisk app ({MAGISK_PACKAGE}): the phone's media store {who}. It is not flashed - any app can put a file into Download. Delete it, and patch the image in Magisk again (a hidden Magisk app: restore it first, Magisk → Settings → Restore the app).",
+        p.name
+    ))
 }
 
 /// Opens an app by its launcher activity.

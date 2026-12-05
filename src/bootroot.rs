@@ -112,8 +112,11 @@ pub enum Out {
     Image(Result<(PathBuf, String), String>),
     /// Magisk downloaded or read, verified and installed.
     Apk(Result<String, String>),
-    Pushed(Result<String, String>),
-    Patched(Result<PathBuf, String>),
+    /// The image's path in Download and the phone's clock right before
+    /// the copy.
+    Pushed(Result<(String, i64), String>),
+    /// The patched image fetched, and what the flash question shows of it.
+    Patched(Result<(PathBuf, String), String>),
     Ota(Result<OtaInfo, String>),
     Sideloaded(Result<buddy_adb::sideload::Outcome, String>),
     Plan(Note),
@@ -600,8 +603,13 @@ fn download(_url: &str) -> Result<Vec<u8>, String> {
 
 pub fn push_image(jobs: &Jobs, id: u64, dev: Device, path: PathBuf) {
     jobs.spawn("boot-push", move |jobs| {
-        let r = br::push_to_download(&dev, &path, &Cancel::new(), &mut |_| {})
-            .map(|p| String::from_utf8_lossy(&p).into_owned())
+        // (the phone's clock before the copy: a patched image older than
+        // it is not this run's - review 0.2.0 security H1)
+        let r = br::phone_now(&dev)
+            .and_then(|t| {
+                br::push_to_download(&dev, &path, &Cancel::new(), &mut |_| {})
+                    .map(|p| (String::from_utf8_lossy(&p).into_owned(), t))
+            })
             .map_err(s);
         send(jobs, id, Out::Pushed(r));
     });
@@ -616,30 +624,86 @@ pub fn open_app(jobs: &Jobs, id: u64, dev: Device, package: &'static str) {
     });
 }
 
-/// The newest patched image pulled into the work folder.
-pub fn fetch_patched(jobs: &Jobs, id: u64, dev: Device, work: PathBuf) {
+/// The largest boot-type image read into memory to be compared.
+const MAX_BOOT_IMAGE: u64 = 256 << 20;
+
+/// The patched image pulled into the work folder - only one made after
+/// this run's copy (`since`, the phone's clock) by the Magisk app (the
+/// phone's media store says so, Android 10+), and only when it is a Magisk
+/// patch of the stock image `stock`: the same boot-image header and
+/// kernel, another ramdisk (review 0.2.0 security H1). The text the flash
+/// question shows: its name, maker, time and SHA-256.
+pub fn fetch_patched(jobs: &Jobs, id: u64, dev: Device, work: PathBuf, since: i64, stock: PathBuf) {
     jobs.spawn("boot-patched", move |jobs| {
-        let run = || -> Result<PathBuf, String> {
+        let run = || -> Result<(PathBuf, String), String> {
             make_work(&work)?;
-            let (remote, _, size) = br::newest_patched(&dev).map_err(s)?.ok_or(
-                "no magisk_patched-*.img in Download yet: patch the image in Magisk first",
-            )?;
-            if size < 4096 {
+            let found = br::patched_images(&dev).map_err(s)?;
+            let sdk = buddy_device::info::props(&dev, &["ro.build.version.sdk"])
+                .ok()
+                .and_then(|v| v.first().and_then(|(_, v)| v.trim().parse::<u32>().ok()))
+                .ok_or("the phone did not say its Android version")?;
+            let owners = if found.is_empty() {
+                None
+            } else {
+                br::media_owners(&dev, sdk).map_err(s)?
+            };
+            let p = br::pick_patched(found, since, owners.as_deref())?;
+            if p.size < 4096 {
                 return Err("the patched image is too small to be one".into());
             }
+            if p.size > MAX_BOOT_IMAGE {
+                return Err("the patched image is larger than 256 MiB: not a boot image".into());
+            }
+            let read = |path: &std::path::Path| -> Result<Vec<u8>, String> {
+                let len = std::fs::metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.len();
+                if len > MAX_BOOT_IMAGE {
+                    return Err(format!("{} is larger than 256 MiB", path.display()));
+                }
+                std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
+            };
+            let stock_bytes = read(&stock)?;
             buddy_device::files::pull(
                 &dev,
-                &remote,
+                &p.path,
                 &work,
                 buddy_device::files::Conflict::Overwrite,
                 &Cancel::new(),
                 &mut |_| {},
             )
             .map_err(s)?;
-            let name =
-                String::from_utf8_lossy(remote.rsplit(|&c| c == b'/').next().unwrap_or(b"x"))
-                    .into_owned();
-            Ok(work.join(name))
+            let local = work.join(&p.name);
+            let patched = read(&local)?;
+            if let Err(e) = buddy_fastboot::image::magisk_patch_matches(&stock_bytes, &patched) {
+                let _ = std::fs::remove_file(&local);
+                return Err(format!(
+                    "{} is not a Magisk patch of the stock image copied in this run: {e}. It is not flashed.",
+                    p.name
+                ));
+            }
+            let sha: String = ring::digest::digest(&ring::digest::SHA256, &patched)
+                .as_ref()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            let when = format!(
+                "written {} (the phone's clock, UTC)",
+                &crate::logfile::timestamp(
+                    std::time::UNIX_EPOCH
+                        + Duration::from_secs(u64::try_from(p.mtime).unwrap_or(0))
+                )[..19]
+            )
+            .replace('T', " ");
+            let who = match &p.owner {
+                Some(o) => format!("made by {o}"),
+                None => "the phone (Android 9 or older) can't say which app made it".into(),
+            };
+            Ok((
+                local,
+                format!(
+                    "{}: {who}, {when}; checked against the stock image (the same header and kernel, a patched ramdisk); SHA-256 {sha}",
+                    p.name
+                ),
+            ))
         };
         send(jobs, id, Out::Patched(run()));
     });

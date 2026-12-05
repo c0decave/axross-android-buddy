@@ -36,6 +36,8 @@ pub struct Nav {
     pub fb_info: bool,
     /// The jobs list (a click on the status bar's jobs).
     pub jobs_open: bool,
+    /// The picker just opened: the focus goes to its current phone.
+    pub picker_focus: bool,
 }
 
 /// A page's section in the sidebar.
@@ -247,6 +249,7 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
     }
     if picker {
         app.nav.picker_open = !app.nav.picker_open;
+        app.nav.picker_focus = app.nav.picker_open;
     }
     if settings {
         app.appearance.settings_open = true;
@@ -274,6 +277,19 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
         }
     }
     if !live {
+        // (Ctrl+F in Logcat: its Find field)
+        let on_logcat = app
+            .selected
+            .as_ref()
+            .and_then(|k| app.sessions.get(k))
+            .is_some_and(|s| s.tab == Tab::Logcat)
+            && page_is_phone(app);
+        if on_logcat
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F))
+            && let Some(s) = app.selected.clone().and_then(|k| app.sessions.get_mut(&k))
+        {
+            s.logcat.focus_find = true;
+        }
         let on_messages = app
             .selected
             .as_ref()
@@ -536,7 +552,14 @@ fn nav_row(
         Sense::hover()
     };
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), sense);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, current, label));
+    // (the count painted beside it is in its name too: "Messages, 5 unread",
+    // "All phones, 2 connected" - review 0.2.0 UI L3)
+    let name = match (count, icon) {
+        (Some(n), Icon::Phones) => format!("{label}, {n} connected"),
+        (Some(n), _) => format!("{label}, {n} unread"),
+        (None, _) => label.to_owned(),
+    };
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, current, &name));
     if !ui.is_rect_visible(rect) {
         return r;
     }
@@ -697,6 +720,7 @@ fn switcher(app: &mut App, ui: &mut Ui) {
     }
     if r.clicked() {
         app.nav.picker_open = !app.nav.picker_open;
+        app.nav.picker_focus = app.nav.picker_open;
     }
     // the picker
     if app.nav.picker_open {
@@ -722,8 +746,13 @@ fn switcher(app: &mut App, ui: &mut Ui) {
                 .contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default()))
             && !r.clicked()
             && !rect.contains(ui.input(|i| i.pointer.interact_pos().unwrap_or_default()));
-        if close || clicked_out || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if close || clicked_out || esc {
             app.nav.picker_open = false;
+            if esc {
+                // (the keyboard back where it opened the picker from)
+                r.request_focus();
+            }
         }
     }
 }
@@ -735,6 +764,9 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
     kit::group_label(ui, "Phones");
     let mut choose: Option<DeviceKey> = None;
     let mut choose_fb = None;
+    // (the rows, for the keyboard: the focus to the current phone when the
+    // picker opens (Ctrl+P), Up and Down between them - review 0.2.0 UI L2)
+    let mut rows: Vec<(egui::Response, bool)> = Vec::new();
     if app.devices.is_empty() && app.fb_devices.is_empty() {
         ui.label(kit::secondary(ui, "No phone is connected."));
     }
@@ -786,6 +818,7 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
         if r.clicked() {
             choose = Some(key);
         }
+        rows.push((r, on));
     }
     for d in &app.fb_devices {
         let key = crate::fb::FbKey::of(d);
@@ -814,6 +847,18 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
         );
         if r.clicked() {
             choose_fb = Some(key);
+        }
+        rows.push((r, on));
+    }
+    if std::mem::take(&mut app.nav.picker_focus) {
+        let at = rows.iter().position(|(_, on)| *on).unwrap_or(0);
+        if let Some((r, _)) = rows.get(at) {
+            r.request_focus();
+        }
+    } else if let Some(at) = rows.iter().position(|(r, _)| r.has_focus()) {
+        let n = rows.len();
+        if let Some(to) = kit::list_keys(ui, Some(rows[at].0.id), at, n, n) {
+            rows[to].0.request_focus();
         }
     }
     kit::hairline(ui);
@@ -1279,7 +1324,7 @@ pub const WINDOW_KEYS: &[(&str, &str)] = &[
     ("Ctrl+,", "Settings"),
     ("F1", "This sheet"),
     ("Ctrl+N", "Messages: new message"),
-    ("Ctrl+F", "Messages: search"),
+    ("Ctrl+F", "Messages: search; Logcat: find"),
     ("Esc", "Close a dialog or a popover"),
     (
         "F6",

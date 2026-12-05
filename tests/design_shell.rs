@@ -99,7 +99,12 @@ fn the_sidebar_and_the_keys_reach_every_page() {
     ] {
         assert!(h.query_by_label(s).is_some(), "{s}");
     }
-    assert!(h.query_all_by_label("All phones").next().is_some());
+    // (its count in its name: one phone connected)
+    assert!(
+        h.query_all_by_label("All phones, 1 connected")
+            .next()
+            .is_some()
+    );
     assert!(h.query_all_by_label("Settings").next().is_some());
     // a click on a row: its page, its header
     h.get_by_label("Logcat").click();

@@ -43,6 +43,8 @@ pub struct LogcatPane {
     filter_error: Option<String>,
     ended: Option<String>,
     detail: Option<u64>,
+    /// Ctrl+F: the Find field takes the focus (DESIGN.md 4.2).
+    pub focus_find: bool,
 }
 
 impl Default for LogcatPane {
@@ -65,6 +67,7 @@ impl Default for LogcatPane {
             filter_error: None,
             ended: None,
             detail: None,
+            focus_find: false,
         }
     }
 }
@@ -234,10 +237,13 @@ impl LogcatPane {
                 .labelled_by(tag.id)
                 .changed();
             let find = ui.label("Find:");
-            changed |= ui
+            let r = ui
                 .add(egui::TextEdit::singleline(&mut self.text).desired_width(180.0))
-                .labelled_by(find.id)
-                .changed();
+                .labelled_by(find.id);
+            if std::mem::take(&mut self.focus_find) {
+                r.request_focus();
+            }
+            changed |= r.changed();
             changed |= ui.checkbox(&mut self.regex, "regex").changed();
             if changed {
                 self.changed_at = Some(Instant::now());

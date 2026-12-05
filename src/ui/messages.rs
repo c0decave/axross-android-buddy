@@ -1120,9 +1120,17 @@ impl MessagesPane {
             } else {
                 "Search names, numbers, texts"
             };
+            // (privacy mode: the field is off and empty - what was typed is
+            // kept for later, never shown)
+            let mut off = String::new();
+            let text = if self.privacy {
+                &mut off
+            } else {
+                &mut self.search
+            };
             let r = ui.add_enabled(
                 !self.privacy,
-                egui::TextEdit::singleline(&mut self.search)
+                egui::TextEdit::singleline(text)
                     .hint_text(hint)
                     .desired_width(ui.available_width() - 4.0),
             );
@@ -1649,7 +1657,7 @@ impl MessagesPane {
         let thread = self.open_thread_ref().cloned();
         // the header
         if self.composing && self.selected.is_none() {
-            self.to_field(ui);
+            self.recipients_field(ui);
         } else if let Some(t) = &thread {
             self.thread_header(ui, t);
         }
@@ -1750,7 +1758,7 @@ impl MessagesPane {
 
     /// The To field of a new message: chips of the numbers picked, a line
     /// to type in, suggestions from the contacts.
-    fn to_field(&mut self, ui: &mut Ui) {
+    fn recipients_field(&mut self, ui: &mut Ui) {
         let p = kit::pal(ui);
         let mut remove: Option<usize> = None;
         let picked = parse_recipients(&self.to);
@@ -2115,13 +2123,13 @@ impl MessagesPane {
                             nw: r,
                             ne: if *first { r } else { t },
                             sw: r,
-                            se: if *last { t } else { t },
+                            se: t,
                         }
                     } else {
                         egui::CornerRadius {
                             nw: if *first { r } else { t },
                             ne: r,
-                            sw: if *last { t } else { t },
+                            sw: t,
                             se: r,
                         }
                     };
@@ -4278,8 +4286,8 @@ mod tests {
     }
 
     fn compose_box<'a>(h: &'a egui_kittest::Harness<'_, MessagesPane>) -> egui_kittest::Node<'a> {
-        use egui_kittest::kittest::{NodeT as _, Queryable as _};
-        h.query_by(|n| n.accesskit_node().data().placeholder() == Some("Message"))
+        use egui_kittest::kittest::Queryable as _;
+        h.query_by(|n| n.data().placeholder() == Some("Message"))
             .expect("the compose box")
     }
 

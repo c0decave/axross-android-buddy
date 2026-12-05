@@ -225,29 +225,6 @@ fn nothing_of_this_computer(h: &Harness<'_, State>, root: &Path) {
     }
 }
 
-/// A press at `from`, moved to `to` in steps, let go.
-fn drag(h: &mut Harness<'_, State>, from: Pos2, to: Pos2) {
-    let button = |pos, pressed| egui::Event::PointerButton {
-        pos,
-        button: egui::PointerButton::Primary,
-        pressed,
-        modifiers: egui::Modifiers::NONE,
-    };
-    h.event(egui::Event::PointerMoved(from));
-    h.step();
-    h.event(button(from, true));
-    h.step();
-    for k in 1..=10 {
-        let p = from + (to - from) * (k as f32 / 10.0);
-        h.event(egui::Event::PointerMoved(p));
-        h.step();
-    }
-    h.event(button(to, false));
-    h.step();
-    h.event(egui::Event::PointerGone);
-    h.step();
-}
-
 /// A few frames for the workers' answers and the layout to settle.
 fn settle(h: &mut Harness<'_, State>) {
     for _ in 0..12 {

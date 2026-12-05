@@ -27,6 +27,8 @@ pub fn local() -> bool {
 
 #[cfg(unix)]
 fn zone_offset(utc: i64) -> Option<i64> {
+    // (time_t is 32 bits on some systems: a moment past it has no zone)
+    #[allow(clippy::useless_conversion)]
     let t: libc::time_t = utc.try_into().ok()?;
     // SAFETY: localtime_r writes only the tm we own; t is a valid time_t
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };

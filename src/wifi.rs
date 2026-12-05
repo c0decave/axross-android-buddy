@@ -331,9 +331,13 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
     while t.elapsed() < within && !cancel.is_cancelled() {
         let ctl = Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel);
         // (the server connects by itself through its mDNS)
+        // (a platform-tools build may end the mDNS serial with the name's
+        // dot: the same transport - review 0.2.0 correctness I4)
         if let Ok(list) = adb.devices(&ctl)
-            && list.iter().any(|e| e.serial == service_serial)
-            && let Ok(r) = reached(adb, &service_serial, None, Some(&g), None, cancel)
+            && let Some(listed) = list
+                .iter()
+                .find(|e| e.serial.trim_end_matches('.') == service_serial)
+            && let Ok(r) = reached(adb, &listed.serial, None, Some(&g), None, cancel)
         {
             return PairDone {
                 guid,

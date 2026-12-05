@@ -155,10 +155,17 @@ impl PhoneStats {
             sms_by_type: counts(sms, "by_type"),
             sms_sub_ids: counts(sms, "sub_ids"),
             mms_total: u(mms, "total"),
+            // (`listed` leaves out the delivery and read reports, m_type
+            // 134/136 - an older companion that does not say it: its total
+            // without them; review 0.2.0 correctness I1)
             mms_listed: mms
                 .get("listed")
                 .and_then(Value::as_u64)
-                .unwrap_or_else(|| u(mms, "total")),
+                .unwrap_or_else(|| {
+                    let by_type = counts(mms, "by_type");
+                    let reports: u64 = ["134", "136"].iter().filter_map(|k| by_type.get(*k)).sum();
+                    u(mms, "total").saturating_sub(reports)
+                }),
             mms_by_box: counts(mms, "by_box"),
             mms_by_type: counts(mms, "by_type"),
             date_zero: u(sms, "date_zero") + u(mms, "date_zero"),
@@ -366,6 +373,21 @@ mod tests {
         // (one profile: the SIM filter is not a reason here)
         assert!(!all.contains("work profile"), "{all}");
         assert!(e.rcs_likely);
+    }
+
+    /// An answer without `listed` (an older companion): the reports are
+    /// not counted as readable messages.
+    #[test]
+    fn without_listed_the_reports_are_not_messages() {
+        let mut v = pixel();
+        v["mms"].as_object_mut().unwrap().remove("listed");
+        let s = PhoneStats::parse(&v).unwrap();
+        assert_eq!(s.mms_listed, 250, "260 rows, 10 of them reports");
+        assert!(
+            s.explain(120)
+                .shown
+                .starts_with("Shown: 120 conversations, 5350 messages")
+        );
     }
 
     #[test]

@@ -12,6 +12,12 @@
 //! Progress counts the bytes sent (a block asked for twice counts twice,
 //! as `adb` does); cancel closes the stream, which the phone takes as a
 //! failed install - nothing is written by an install that did not verify.
+//!
+//! Once every block went at least once (or the phone asked for the last
+//! one), recovery verifies and installs - on A/B phones for minutes, with
+//! no block asked for: the answer is then waited for without the stall
+//! limit (cancel and a deadline still end it), and the caller is told the
+//! phone is installing (review 020-robustness L3).
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -53,16 +59,31 @@ pub fn sideload<R: Read + Seek>(
     ctl: &Ctl,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Outcome> {
+    sideload_with(adb, t, file, size, ctl, progress, &mut || {})
+}
+
+/// [`sideload`], and `installing()` once every block went: the phone
+/// verifies and installs now ("watch its screen"), its answer waited for
+/// without the stall limit.
+pub fn sideload_with<R: Read + Seek>(
+    adb: &Adb,
+    t: &Transport,
+    file: &mut R,
+    size: u64,
+    ctl: &Ctl,
+    progress: &mut dyn FnMut(u64, u64),
+    installing: &mut dyn FnMut(),
+) -> Result<Outcome> {
     if size == 0 {
         return Err(AdbError::Refused("an empty file".into()));
     }
     let service = format!("sideload-host:{size}:{BLOCK}");
     let mut c = match adb.open(t, service.as_bytes(), ctl) {
         Ok(c) => c,
-        Err(AdbError::Fail(_)) => return legacy(adb, t, file, size, ctl, progress),
+        Err(AdbError::Fail(_)) => return legacy(adb, t, file, size, ctl, progress, installing),
         Err(e) => return Err(e),
     };
-    host_protocol(&mut c, file, size, ctl, progress)
+    host_protocol_with(&mut c, file, size, ctl, progress, installing)
 }
 
 /// The block loop on an open `sideload-host` stream.
@@ -73,9 +94,26 @@ pub fn host_protocol<R: Read + Seek>(
     ctl: &Ctl,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Outcome> {
+    host_protocol_with(c, file, size, ctl, progress, &mut || {})
+}
+
+/// [`host_protocol`], with `installing()` once every block went.
+pub fn host_protocol_with<R: Read + Seek>(
+    c: &mut Conn,
+    file: &mut R,
+    size: u64,
+    ctl: &Ctl,
+    progress: &mut dyn FnMut(u64, u64),
+    installing: &mut dyn FnMut(),
+) -> Result<Outcome> {
     let blocks = size.div_ceil(BLOCK as u64);
     let mut buf = vec![0u8; BLOCK as usize];
     let mut sent = 0u64;
+    // (which blocks went at least once; all of them, or the last one asked
+    // for: the phone has the package and installs - no stall limit then)
+    let mut went = vec![false; usize::try_from(blocks).unwrap_or(usize::MAX).min(1 << 24)];
+    let mut left = went.len() as u64;
+    let mut waiting = false;
     loop {
         if ctl.is_cancelled() {
             c.shutdown();
@@ -111,6 +149,19 @@ pub fn host_protocol<R: Read + Seek>(
         c.write_all(&buf[..len])?;
         sent += len as u64;
         progress(sent, size);
+        if let Some(w) = usize::try_from(n).ok().and_then(|i| went.get_mut(i))
+            && !*w
+        {
+            *w = true;
+            left -= 1;
+        }
+        if !waiting && (left == 0 || n + 1 == blocks) {
+            waiting = true;
+            let mut patient = ctl.clone();
+            patient.stall = None;
+            c.set_ctl(patient);
+            installing();
+        }
     }
 }
 
@@ -122,6 +173,7 @@ fn legacy<R: Read + Seek>(
     size: u64,
     ctl: &Ctl,
     progress: &mut dyn FnMut(u64, u64),
+    installing: &mut dyn FnMut(),
 ) -> Result<Outcome> {
     let mut c = adb.open(t, format!("sideload:{size}").as_bytes(), ctl)?;
     file.seek(SeekFrom::Start(0))
@@ -140,6 +192,10 @@ fn legacy<R: Read + Seek>(
         sent += n as u64;
         progress(sent, size);
     }
+    let mut patient = ctl.clone();
+    patient.stall = None;
+    c.set_ctl(patient);
+    installing();
     match c.read_status() {
         Ok(()) => Ok(Outcome::Installed),
         Err(AdbError::Fail(_)) => Ok(Outcome::Refused),

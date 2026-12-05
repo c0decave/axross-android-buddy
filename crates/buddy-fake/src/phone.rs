@@ -221,6 +221,9 @@ pub struct FakeSideload {
     pub ended: Option<bool>,
     /// Each block waits this long (to test Stop).
     pub block_delay_ms: u64,
+    /// After the last block, the answer waits this long (recovery
+    /// verifying and installing, silent).
+    pub done_delay_ms: u64,
 }
 
 impl Phone {

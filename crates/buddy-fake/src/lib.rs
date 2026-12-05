@@ -661,6 +661,9 @@ fn sideload_host(mut peer: Peer, slot: &Slot, rest: &str) -> io::Result<()> {
             sl.requests += 1;
         }
     }
+    if cfg.done_delay_ms > 0 {
+        thread::sleep(Duration::from_millis(cfg.done_delay_ms));
+    }
     let ok = !cfg.refuse;
     // (recorded before the answer: a client that has DONEDONE may read the
     // fake at once - CI saw it empty)

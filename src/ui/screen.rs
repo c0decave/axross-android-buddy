@@ -398,20 +398,56 @@ impl ScreenPane {
             ui.ctx().request_repaint_after(crate::messenger::BATCH);
         }
         self.toolbar(ui, jobs, key, dev, pc);
-        let live = self.link.is_some();
-        self.audio.ui(ui, jobs, key, dev, live);
-        self.fast_notice(ui, jobs, key, dev);
-        self.codec_row(ui, jobs);
-        self.screen_off.row(ui, jobs);
-        self.messenger_bar(ui, pc);
+        // (DESIGN: the live view in the middle, its controls in a side
+        // panel - typing, the clipboard, apps, audio, what runs with it)
+        let side_w = 320.0;
+        let h = ui.available_height().max(360.0);
+        let main_w = (ui.available_width() - side_w - 16.0).max(240.0);
+        ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(main_w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    self.banners(ui);
+                    self.hints(ui, jobs, key, dev);
+                    self.view(ui);
+                },
+            );
+            ui.add_space(8.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(side_w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    crate::ui::kit::group_frame(ui).show(ui, |ui| {
+                        ui.set_width(side_w - 24.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("screen-side")
+                            .auto_shrink([false, false])
+                            .max_height(h - 24.0)
+                            .show(ui, |ui| {
+                                crate::ui::kit::section(ui, "Type into the phone");
+                                self.text_row(ui);
+                                crate::ui::kit::hairline(ui);
+                                let live = self.link.is_some();
+                                self.audio.ui(ui, jobs, key, dev, live);
+                                self.fast_notice(ui, jobs, key, dev);
+                                self.codec_row(ui, jobs);
+                                self.screen_off.row(ui, jobs);
+                                crate::ui::kit::hairline(ui);
+                                crate::ui::kit::section(ui, "Open an app");
+                                self.messenger_bar(ui, pc);
+                            });
+                    });
+                },
+            );
+        });
+    }
+
+    /// The live view's notes: a protected screen, the last result, the
+    /// companion's switch that is off.
+    fn banners(&mut self, ui: &mut Ui) {
         if let Some(t) = &self.secure {
-            let pal = crate::theme::palette(ui.ctx());
-            egui::Frame::new()
-                .fill(pal.cool_soft)
-                .inner_margin(egui::Margin::symmetric(6, 4))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(t).color(pal.ink));
-                });
+            crate::ui::kit::banner(ui, crate::ui::kit::Banner::Cool, t, &[], false);
         }
         if let Some((t, err)) = &self.notice {
             if *err {
@@ -441,8 +477,6 @@ impl ScreenPane {
                 None => {}
             }
         }
-        self.hints(ui, jobs, key, dev);
-        self.view(ui);
     }
 
     fn toolbar(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, pc: &Path) {
@@ -548,7 +582,11 @@ impl ScreenPane {
                 ));
             }
         });
-        ui.horizontal(|ui| {
+    }
+
+    /// Text to the phone: typed, pasted, or into its clipboard.
+    fn text_row(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
             ui.label("Text:");
             ui.add(
                 egui::TextEdit::singleline(&mut self.clip_text)

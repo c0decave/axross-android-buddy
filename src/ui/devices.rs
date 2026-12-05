@@ -34,17 +34,10 @@ pub fn short_serial(s: &str, n: usize) -> String {
     }
 }
 
+/// The phones as All phones lists them (0.2.0: the page's table - its
+/// header has "Connect over Wi-Fi…"): each with its box to act on several,
+/// its colour and name, its state and transport, the Wi-Fi row.
 pub fn list(app: &mut App, ui: &mut Ui) {
-    crate::ui::kit::section(ui, "Phones");
-    ui.add_space(4.0);
-    if ui
-        .button("Connect over Wi-Fi…")
-        .on_hover_text("Pair a phone by QR code or pairing code (Android 11+), reconnect a known one, or switch an older one with adb tcpip")
-        .clicked()
-    {
-        super::wifi::open(app);
-    }
-    ui.add_space(4.0);
     fastboot_list(app, ui);
     if app.devices.is_empty() {
         ui.label(RichText::new("none connected").weak());
@@ -125,9 +118,14 @@ pub fn list(app: &mut App, ui: &mut Ui) {
             }
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                let pal = crate::theme::palette(ui.ctx());
-                let color = if e.state.usable() { pal.ok } else { pal.warn };
-                ui.label(RichText::new(e.state.label()).small().color(color));
+                // (a state chip: a word, never the colour alone)
+                let kind = if e.state.usable() {
+                    crate::ui::kit::Chip::Ok
+                } else {
+                    crate::ui::kit::Chip::Warn
+                };
+                crate::ui::kit::chip(ui, kind, e.state.label());
+                ui.label(crate::ui::kit::meta(ui, super::nav::via(&e.serial)));
                 if dups.contains(&e.serial) {
                     ui.label(
                         RichText::new("same serial twice")
@@ -158,19 +156,22 @@ pub fn list(app: &mut App, ui: &mut Ui) {
     if several {
         let n = app.multi.checked.len();
         ui.add_space(4.0);
-        if ui
-            .add_enabled(
-                n > 0,
-                egui::Button::selectable(app.multi.open, format!("Act on {n} checked phone(s)…")),
+        if n > 0 {
+            // (the strip of a pending choice of yours: the actions follow
+            // below - install, push files, screenshots, restart)
+            crate::ui::kit::chip(
+                ui,
+                crate::ui::kit::Chip::You,
+                &format!("Act on {n} checked phone(s): below"),
             )
             .on_hover_text(
                 "Install, push files, take screenshots or restart on all checked phones at once",
-            )
-            .clicked()
-        {
-            app.multi.open = true;
-            app.selected_fb = None;
-            app.pc_modem_shown = false;
+            );
+        } else {
+            ui.label(crate::ui::kit::meta(
+                ui,
+                "Check two or more phones to act on them at once.",
+            ));
         }
     }
     if let Some(k) = choose {

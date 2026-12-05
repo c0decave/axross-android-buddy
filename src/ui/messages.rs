@@ -4229,4 +4229,317 @@ mod tests {
         let n = m.notice.clone().unwrap();
         assert!(n.1 && n.0.contains("nothing was done"), "{n:?}");
     }
+
+    // ---- 0.2.0: the reworked page's send check (inline, Enter then Enter
+    // again), the setting for known one-to-one chats, the outbox ----
+
+    /// A pane with a worker channel the test reads, connected, one
+    /// one-to-one conversation and one group open-able.
+    fn sending_pane() -> (MessagesPane, crossbeam_channel::Receiver<MsgCmd>) {
+        let (tx, rx) = crossbeam_channel::bounded(16);
+        let m = MessagesPane {
+            handle: Some(MsgHandle {
+                id: 1,
+                cmds: tx,
+                cancel: buddy_adb::Cancel::new(),
+            }),
+            connected: true,
+            threads: vec![
+                Thread {
+                    id: 1,
+                    date: 0,
+                    unread: 0,
+                    snippet: "hi".into(),
+                    title: "Ada Lovelace".into(),
+                    addresses: vec!["+15555215554".into()],
+                },
+                Thread {
+                    id: 3,
+                    date: 0,
+                    unread: 0,
+                    snippet: "group".into(),
+                    title: "Ada, Charles".into(),
+                    addresses: vec!["+15555215554".into(), "+15555215556".into()],
+                },
+            ],
+            ..MessagesPane::default()
+        };
+        (m, rx)
+    }
+
+    fn sends(rx: &crossbeam_channel::Receiver<MsgCmd>) -> usize {
+        rx.try_iter()
+            .filter(|c| matches!(c, MsgCmd::Send { .. }))
+            .count()
+    }
+
+    fn open(h: &mut egui_kittest::Harness<'_, MessagesPane>, id: u64) {
+        let t = h
+            .state()
+            .threads
+            .iter()
+            .find(|t| t.id == id)
+            .cloned()
+            .unwrap();
+        h.state_mut().open_thread(&t);
+        h.run_steps(2);
+    }
+
+    fn compose_box<'a>(h: &'a egui_kittest::Harness<'_, MessagesPane>) -> egui_kittest::Node<'a> {
+        use egui_kittest::kittest::{NodeT as _, Queryable as _};
+        h.query_by(|n| n.accesskit_node().data().placeholder() == Some("Message"))
+            .expect("the compose box")
+    }
+
+    fn type_and_enter(h: &mut egui_kittest::Harness<'_, MessagesPane>, text: &str) {
+        h.state_mut().text = text.into();
+        h.run_steps(1);
+        compose_box(h).focus();
+        h.run_steps(1);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+    }
+
+    /// One Enter never sends: it opens the check strip (what goes where,
+    /// counted); Esc goes back to editing with the text kept; Enter again
+    /// (on Send now, which has the focus) sends - once.
+    #[test]
+    fn one_enter_never_sends_esc_cancels_the_second_sends_once() {
+        let (m, rx) = sending_pane();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 640.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        open(&mut h, 1);
+        type_and_enter(&mut h, "see you at eight");
+        assert!(h.state().confirm.is_some(), "the check is asked");
+        assert_eq!(sends(&rx), 0, "one Enter sent it");
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("Send to +15555215554?"), "{all}");
+        assert!(all.contains("16 characters"), "{all}");
+        // Esc: back to editing, nothing sent, the text kept
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().confirm.is_none());
+        assert_eq!(h.state().text, "see you at eight");
+        assert_eq!(sends(&rx), 0);
+        // Enter, then Enter again: one send
+        type_and_enter(&mut h, "see you at eight");
+        assert!(h.state().confirm.is_some());
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(2);
+        assert!(h.state().confirm.is_none());
+        assert_eq!(sends(&rx), 1, "the second Enter sends, once");
+        assert!(h.state().pending.is_some());
+        // a pending send blocks a second: Send is off, a second check is
+        // refused
+        h.state_mut()
+            .ask_send(vec!["+15555215554".into()], "again".into(), None);
+        assert!(h.state().confirm.is_none(), "asked again while pending");
+    }
+
+    /// The setting: with "ask before every send" off, a reply in a known
+    /// one-to-one conversation goes on Enter - the same path answered yes
+    /// at once (one Send, its client_ref made at the question).
+    #[test]
+    fn the_check_can_be_left_out_for_a_known_one_to_one_chat_only() {
+        let (mut m, rx) = sending_pane();
+        m.send_check_known = false;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 640.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        open(&mut h, 1);
+        type_and_enter(&mut h, "on my way");
+        assert!(h.state().confirm.is_none());
+        assert_eq!(sends(&rx), 1, "a known one-to-one reply goes at once");
+        h.state_mut().pending = None;
+        // a group: always asked
+        open(&mut h, 3);
+        type_and_enter(&mut h, "hello all");
+        assert!(h.state().confirm.is_some(), "a group is always asked");
+        assert_eq!(sends(&rx), 0);
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("2 separate SMS"), "{all}");
+        h.state_mut().confirm = None;
+        // a new number: always asked
+        h.state_mut().new_message();
+        h.state_mut().to = "+15555215999".into();
+        h.run_steps(2);
+        type_and_enter(&mut h, "who is this");
+        assert!(h.state().confirm.is_some(), "a new number is always asked");
+        assert_eq!(sends(&rx), 0);
+        // and "Send again" always asks too
+        let c = Confirm {
+            recipients: vec!["+15555215554".into()],
+            text: "x".into(),
+            again: Some("r1".into()),
+            client_ref: "r2".into(),
+        };
+        assert!(!h.state().may_skip_check(&c));
+    }
+
+    /// A group shows before writing that a reply goes as one SMS to each
+    /// member, never as a group MMS.
+    #[test]
+    fn a_group_says_how_a_reply_goes_before_writing() {
+        let (m, _rx) = sending_pane();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 640.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        open(&mut h, 3);
+        let all = painted(h.output()).join("\n");
+        assert!(
+            all.contains("goes as 2 separate SMS, one to each member, never as a group MMS"),
+            "{all}"
+        );
+    }
+
+    /// Bubbles: yours and theirs, a day's separator, the local time under
+    /// the last of a run, your send's state as a word and a glyph.
+    #[test]
+    fn a_thread_reads_as_bubbles_with_days_times_and_states() {
+        crate::localtime::ready_for_tests();
+        let (m, _rx) = sending_pane();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 640.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        open(&mut h, 1);
+        let day = 1_764_150_000_000u64; // 2025-11-26
+        let mk = |id: u64, at: u64, folder: &str, body: &str, status: &str| Message {
+            kind: "sms".into(),
+            id,
+            date: at,
+            folder: folder.into(),
+            address: "+15555215554".into(),
+            body: body.into(),
+            status: status.into(),
+            attachments: vec![],
+        };
+        h.state_mut().messages = vec![
+            mk(1, day, "inbox", "Morning! Still on for Saturday?", ""),
+            mk(2, day + 60_000, "inbox", "The lake trail", ""),
+            mk(
+                3,
+                day + 10 * 60_000,
+                "sent",
+                "Yes! Meet at the bakery at 8?",
+                "complete",
+            ),
+            mk(4, day + 86_400_000, "sent", "On my way", "none"),
+        ];
+        h.run_steps(3);
+        let all = painted(h.output()).join("\n");
+        for t in [
+            "Morning! Still on for Saturday?",
+            "The lake trail",
+            "Yes! Meet at the bakery at 8?",
+            "Delivered",
+            "Sent",
+        ] {
+            assert!(all.contains(t), "{t:?} not shown: {all}");
+        }
+        // two days, two separators; a run of two shows one time
+        assert!(all.contains("26 Nov") || all.contains("Nov"), "{all}");
+        assert!(!all.contains("2025-11-26"), "UTC dates as before: {all}");
+    }
+
+    /// Privacy mode: the bubbles are fixed-width hatches - no text, no
+    /// length (the same width for a short and a long message).
+    #[test]
+    fn privacy_mode_hides_the_bubbles_lengths_too() {
+        let (mut m, _rx) = sending_pane();
+        m.privacy = true;
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 640.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        open(&mut h, 1);
+        h.state_mut().messages = vec![msg(1, 1_000), msg(2, 2_000)];
+        h.state_mut().messages[0].body = "x".into();
+        h.state_mut().messages[1].body = "a much much longer secret text than the first".into();
+        h.run_steps(3);
+        let all = painted(h.output()).join("\n");
+        assert!(!all.contains("secret") && !all.contains("\nx\n"), "{all}");
+        use egui_kittest::kittest::Queryable as _;
+        let widths: Vec<f32> = h
+            .query_all_by_label("Hidden by privacy mode")
+            .map(|n| n.rect().width())
+            .collect();
+        assert!(widths.len() >= 2, "{widths:?}");
+        // (both bubbles: the same fixed width, whatever their length)
+        assert!(
+            widths.iter().filter(|w| (**w - 180.0).abs() < 0.5).count() >= 2,
+            "the hatches follow the text's length: {widths:?}"
+        );
+    }
+
+    /// Pinned conversations come first; the search finds names, numbers
+    /// and texts of what was read and marks the hit.
+    #[test]
+    fn pinned_first_and_the_search_finds_what_was_read() {
+        let (mut m, _rx) = sending_pane();
+        m.pinned = vec![3];
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 640.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        h.run_steps(2);
+        use egui_kittest::kittest::Queryable as _;
+        let ada = h.get_by_label_contains("Ada Lovelace: hi").rect().top();
+        let group = h.get_by_label_contains("Ada, Charles").rect().top();
+        assert!(group < ada, "the pinned one is not first");
+        h.state_mut().search = "charles".into();
+        h.run_steps(2);
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("Searched 2 conversations"), "{all}");
+        assert!(h.query_by_label_contains("Ada, Charles").is_some());
+        assert!(h.query_by_label_contains("Ada Lovelace: hi").is_none());
+        // in privacy mode the search is off
+        h.state_mut().privacy = true;
+        h.run_steps(2);
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("Search is off in privacy mode"), "{all}");
+    }
+
+    /// The SIM picker: with two SIMs the conversation's choice goes with
+    /// the send (its subscription id).
+    #[test]
+    fn the_sim_picked_goes_with_the_send() {
+        let (mut m, rx) = sending_pane();
+        m.sims = vec![
+            SimChoice {
+                sub_id: 3,
+                slot: 0,
+                operator: Some("Northwind".into()),
+            },
+            SimChoice {
+                sub_id: 7,
+                slot: 1,
+                operator: Some("Fernwave".into()),
+            },
+        ];
+        m.sim_for = Some(7);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1000.0, 640.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        open(&mut h, 1);
+        h.state_mut().sim_for = Some(7);
+        type_and_enter(&mut h, "from the second SIM");
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("From SIM 2 Fernwave"), "{all}");
+        h.state_mut().confirm_yes();
+        let sub: Vec<i64> = rx
+            .try_iter()
+            .filter_map(|c| match c {
+                MsgCmd::Send { sub_id, .. } => Some(sub_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sub, vec![7]);
+        // the SIMs of a telephony.info answer
+        let s = crate::messages::sims_of(&serde_json::json!({"subscriptions": [
+            {"sub_id": 7, "slot_index": 1, "operator_name": "Fernwave"},
+            {"sub_id": 3, "slot_index": 0, "operator_name": "Northwind"},
+            {"sub_id": -1, "slot_index": 2}]}));
+        assert_eq!(s.len(), 2);
+        assert_eq!(s[0].label(), "SIM 1 Northwind");
+    }
 }

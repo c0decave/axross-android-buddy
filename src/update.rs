@@ -1,7 +1,7 @@
 //! Updates from axross-android-buddy's own GitHub releases (after
 //! axross-files-matrix's and axross-amp's updaters).
 //!
-//! Nothing happens without consent: **Help → Check for updates…** asks once
+//! Nothing happens without consent: **the app menu → Check for updates…** asks once
 //! by hand; the check once a day at the start is off until the user says
 //! yes to the question at the first start (the setting is kept,
 //! `Settings::update_check`). A check is one request to

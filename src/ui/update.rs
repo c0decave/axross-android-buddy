@@ -1,7 +1,7 @@
 //! The update in the window (src/update.rs): the question at the first
 //! start, the notice of a new version with its notes (Update / Later /
 //! Skip this version), the download's progress with Cancel, Restart now -
-//! and Help → Check for updates…. The checks and the download run on
+//! and the app menu → Check for updates…. The checks and the download run on
 //! workers; a frame only reads their messages.
 
 use std::path::PathBuf;
@@ -113,7 +113,7 @@ pub fn at_start(app: &mut super::App, install: Install) {
     }
 }
 
-/// A check on a worker (`manual`: Help → Check for updates…).
+/// A check on a worker (`manual`: the app menu → Check for updates…).
 pub fn start_check(app: &mut super::App, manual: bool) {
     let Some(install) = app.update.install.clone() else {
         return;

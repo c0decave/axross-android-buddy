@@ -5,6 +5,65 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased
+
+### A new design (Hallmark): amber is you, blue is the phone
+
+- **The look:** one rule for colour everywhere - the accent marks what you
+  do and choose (the one main button, the page you are on, the row you
+  picked, your messages, the focus ring), the cool colour what a phone
+  reports (readings, live state, unread counts, progress); the rest is
+  graphite or a cool paper in three steps with hairlines, no shadows;
+  status colours only with a word and a glyph. Two bundled faces (SIL OFL
+  1.1): **Host Grotesk** for text, **Atkinson Hyperlegible Mono** for what
+  was measured; Greek and Cyrillic fall back to egui's Ubuntu-Light (kept
+  rather than adding Noto Sans: it covers the same scripts at no extra
+  size). An own line icon set, drawn by the program (no icon font).
+- **Themes:** **Graphite** (dark), **Daylight** (light) and a new **High
+  contrast** (7:1 for every text), with **Follow system** switching
+  Graphite and Daylight live; the themes of 0.1 - **Dark**, **Light**,
+  **Neon Dusk**, **Slate**, **Paper** - kept, in the new system (each its
+  own pair of "you" and "phone" colours). Every pair that is read is
+  checked (text 4.5:1, 7:1 in High contrast; field edges and the focus
+  ring 3:1; the accent as text too). A `themes.toml` of 0.1 still loads:
+  its colour names are read as the new tokens, and a notice says which.
+  **Reduce motion** (follows the system where it says).
+- **The window:** a sidebar under the **phone switcher** (connection,
+  battery; **Ctrl+P**, **Alt+1…9**), the pages in sections (Phone,
+  Inspect, Tools, Boot and root), **All phones** (the phone table and the
+  actions on several), **Settings** as a page (**Ctrl+,**), a status bar,
+  **Ctrl+K** "go to, or do", **Ctrl+1…9**, **F1** the keyboard sheet, and
+  the `…` menu beside the name in place of the File, View and Help menus.
+  The window opens where you left off: the last phone (kept as a hash of
+  its serial) at its page. A 2 pt focus ring on every focused control.
+- **Messages, reworked:** conversation rows with initials avatars (a
+  stable colour per contact), times, unread counts, Group and RCS
+  markers, pinned conversations (right click), a search over what was read
+  with the hits marked, and **Chats / Contacts / Outbox** in one control;
+  the thread as bubbles grouped by sender with day separators and local
+  times (UTC on hover), your sends' states under them (Sending, Sent,
+  Delivered, "The phone did not say whether it went" with **Ask the
+  phone** and **Forget…**, Not sent with **Send again…**), **Load older
+  messages** keeping your place; the compose bar with a **SIM picker**
+  (dual-SIM phones: the conversation's SIM, from the companion's
+  `telephony.info`), the counter as the phone counts and the SMS it
+  becomes, the send check **inline** (Enter, then Enter again; Esc goes
+  back), and a note before writing in a group that a reply goes as one SMS
+  to each member; **New message** (Ctrl+N) with To chips and suggestions
+  from the contacts; the diagnostics line under the list and a **Sources**
+  dialog (SMS and MMS; RCS from Google Messages' database with root; the
+  chat copy); privacy mode with hatches of a fixed width (no length leaks)
+  and neutral avatars, the search off. Every send rule of 0.1.2 stays: one
+  question, on disk before it goes, never twice, "Not sent" only with
+  proof. New in **Settings → Privacy and messages**: the check can be
+  switched off for replies in **known one-to-one conversations** only -
+  groups, new numbers and "Send again" always ask.
+- **Every page** in the design's components: page headers, panels, chips,
+  banners, empty and loading states, tables without stripes (sizes and
+  times in the mono face), readings on Device info, the Screen page's live
+  view beside its side panel, and the **dangerous-action gate** (a bad
+  edge, the typed serial with paste off, the confirm in the danger style).
+
 ## 0.2.0-preview.1 - 2026-12-05
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast

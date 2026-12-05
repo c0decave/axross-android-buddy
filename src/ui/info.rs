@@ -135,29 +135,118 @@ impl InfoPane {
         if let Some(e) = &self.shot_error {
             error_label(ui, &format!("Screenshot: {e}"));
         }
+        // (DESIGN: the readings first - what the phone reports, in the
+        // phone's colour - then the facts and properties in panels)
+        if let Some(info) = &self.info {
+            let fact = |k: &str| {
+                info.facts
+                    .iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.clone())
+            };
+            let prop = |k: &str| {
+                info.props
+                    .iter()
+                    .find(|(n, _)| n == k)
+                    .map(|(_, v)| v.clone())
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let lead = |v: &str| -> (String, String) {
+                    let v = v.trim();
+                    let n: String = v
+                        .chars()
+                        .take_while(|c| c.is_ascii_digit() || *c == '.')
+                        .collect();
+                    if n.is_empty() {
+                        (v.chars().take(16).collect(), String::new())
+                    } else {
+                        let rest = v[n.len()..].trim();
+                        let unit: String = rest
+                            .chars()
+                            .take_while(|c| !c.is_whitespace() && *c != ',')
+                            .collect();
+                        (n, unit)
+                    }
+                };
+                for (label, v) in [
+                    ("Battery", fact("Battery")),
+                    ("Android", prop("ro.build.version.release")),
+                    ("Storage (/data)", fact("Storage (/data)")),
+                ] {
+                    if let Some(v) = v {
+                        let (n, unit) = lead(&v);
+                        crate::ui::kit::group_frame(ui).show(ui, |ui| {
+                            ui.set_min_width(180.0);
+                            crate::ui::kit::reading(ui, label, &n, &unit).on_hover_text(&v);
+                        });
+                    }
+                }
+            });
+            ui.add_space(crate::ui::kit::SPACE[3]);
+        }
+        let pal = crate::ui::kit::pal(ui);
         ui.columns(2, |cols| {
             egui::ScrollArea::vertical()
                 .id_salt("info")
                 .show(&mut cols[0], |ui| {
                     if let Some(info) = &self.info {
-                        egui::Grid::new("facts")
-                            .num_columns(2)
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (k, v) in &info.facts {
-                                    ui.label(RichText::new(k).strong());
-                                    ui.label(v);
-                                    ui.end_row();
-                                }
-                                ui.label(RichText::new("Features").strong());
-                                ui.label(RichText::new(dev.features.list.join(", ")).small());
-                                ui.end_row();
-                                for (k, v) in &info.props {
-                                    ui.label(RichText::new(k).monospace().small());
-                                    ui.label(v);
-                                    ui.end_row();
-                                }
-                            });
+                        crate::ui::kit::panel(
+                            ui,
+                            "This phone",
+                            |_| {},
+                            |ui| {
+                                egui::Grid::new("facts")
+                                    .num_columns(2)
+                                    .spacing([24.0, 8.0])
+                                    .show(ui, |ui| {
+                                        for (k, v) in &info.facts {
+                                            ui.label(
+                                                crate::ui::kit::medium(k).small().color(pal.muted),
+                                            );
+                                            ui.label(v);
+                                            ui.end_row();
+                                        }
+                                        ui.label(
+                                            crate::ui::kit::medium("Features")
+                                                .small()
+                                                .color(pal.muted),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(dev.features.list.join(", ")).small(),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.end_row();
+                                    });
+                            },
+                        );
+                        ui.add_space(crate::ui::kit::SPACE[3]);
+                        crate::ui::kit::panel(
+                            ui,
+                            "Properties",
+                            |_| {},
+                            |ui| {
+                                egui::Grid::new("props")
+                                    .num_columns(2)
+                                    .spacing([24.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for (k, v) in &info.props {
+                                            ui.label(
+                                                RichText::new(k)
+                                                    .monospace()
+                                                    .small()
+                                                    .color(pal.muted),
+                                            );
+                                            ui.label(crate::ui::kit::measured(v));
+                                            ui.end_row();
+                                        }
+                                    });
+                            },
+                        );
+                    } else if self.loading_since.is_some() {
+                        crate::ui::kit::skeleton_rows(ui, 6, 32.0, false);
                     }
                 });
             if let Some((_, tex)) = &self.shot {

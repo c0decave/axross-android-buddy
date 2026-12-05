@@ -285,7 +285,7 @@ and processes. The window says so before the button.
 `%LOCALAPPDATA%\axross-android-buddy\logs\` - readable by your user only
 (0600), at most five files of 5 MB. It says what happened to connections,
 the companion sessions and the jobs (labels only), never what was in them
-(see above). **View → Open the log folder** opens it; **View → Debug log**,
+(see above). **Open the log folder** (the `…` menu) opens it; **Debug log** there,
 `--debug`, `--log-level LEVEL` or `BUDDY_LOG=LEVEL` add detail.
 
 ## Phone audio
@@ -393,8 +393,8 @@ above, its own pinned SHA-256).
 ### Updates
 
 The update check (src/update.rs) is off until the user says yes to the
-question at the first start, or asks by hand (**Help → Check for
-updates…**); then at most once a day, at the start, in the background. It
+question at the first start, or asks by hand (**Check for updates…** in the
+`…` menu); then at most once a day, at the start, in the background. It
 asks `api.github.com/repos/c0decave/axross-android-buddy/releases/latest`
 and fetches the release's `SHA256SUMS.sig` and `SHA256SUMS`: only these
 hosts and GitHub's download hosts above, over https, redirects followed

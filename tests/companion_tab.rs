@@ -412,10 +412,12 @@ fn services_open_their_settings_pages() {
     for (k, page) in pages.iter().enumerate() {
         t.pane().note = None;
         t.frames(2);
+        // (as a screen reader presses it: the Services panel may be below
+        // the window's fold - the design's 32 pt rows)
         t.h.query_all_by_label("Open the settings page on the phone")
             .nth(k)
             .unwrap()
-            .click();
+            .click_accesskit();
         t.until(page, |_| {
             commands(&f, id)
                 .iter()

@@ -195,10 +195,9 @@ pub fn restore(app: &mut App) {
                 s.tab = t;
             }
         }
-        None if usable.len() > 1 => {
-            app.selected = None;
-            app.multi.open = true;
-        }
+        // (several phones, none to come back to: no phone chosen - the
+        // page is All phones)
+        None if usable.len() > 1 => app.selected = None,
         None => {
             if let (Some(t), Some(k)) = (tab, usable.first())
                 && let Some(s) = app.sessions.get_mut(k)
@@ -479,7 +478,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 /// reader: the visible word alone is a page's or a button's elsewhere).
 fn section_label(ui: &mut Ui, name: &str) {
     let p = kit::pal(ui);
-    ui.add_space(kit::SPACE[3]);
+    ui.add_space(kit::SPACE[2]);
     let galley = egui::WidgetText::from(kit::medium(name).small()).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -509,7 +508,8 @@ fn nav_row(
     key: Option<&str>,
 ) -> egui::Response {
     let p = kit::pal(ui);
-    let h = kit::control_h(ui).max(28.0);
+    // (28 pt: every page of 0.2.0 fits a 1280 x 800 window unscrolled)
+    let h = (kit::control_h(ui) - 4.0).max(24.0);
     let sense = if enabled {
         Sense::click()
     } else {

@@ -15,22 +15,22 @@ Windows. Written in Rust (egui); the window never hangs.
 <table>
   <tr>
     <td><img src="docs/screenshots/files.png" alt="Files: this computer and the phone side by side - sortable columns, two photos selected, a preview and a finished copy"></td>
-    <td><img src="docs/screenshots/apps.png" alt="Apps: the installed apps, their versions and actions (Neon Dusk theme)"></td>
+    <td><img src="docs/screenshots/apps.png" alt="Apps: the installed apps, their versions and actions (Neon Dusk, a theme of 0.1 in the new design)"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/messages.png" alt="Messages: SMS conversations through the companion"></td>
-    <td><img src="docs/screenshots/network.png" alt="Network: every socket with its app (Light theme)"></td>
+    <td><img src="docs/screenshots/messages.png" alt="Messages: conversations with initials avatars, the thread as bubbles with delivery states, the compose bar (Graphite)"></td>
+    <td><img src="docs/screenshots/network.png" alt="Network: every socket with its app (Daylight)"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/certificates.png" alt="Certificates: the phone's CA store (Neon Dusk theme)"></td>
-    <td><img src="docs/screenshots/settings.png" alt="Settings: the themes with a preview each"></td>
+    <td><img src="docs/screenshots/certificates.png" alt="Certificates: the phone's CA store (High contrast)"></td>
+    <td><img src="docs/screenshots/settings.png" alt="Settings: the themes with a preview each - Graphite, Daylight, High contrast and the themes of 0.1"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/companion.png" alt="Companion: the companion app's status, switches, permissions and services on the phone (Light theme)"></td>
+    <td><img src="docs/screenshots/companion.png" alt="Companion: the companion app's status, switches, permissions and services on the phone (Daylight)"></td>
     <td><img src="docs/screenshots/modem.png" alt="Modem: the phone's radio without root - operator, LTE, signal with its history, the serving and neighbour cells"></td>
   </tr>
   <tr>
-    <td><img src="docs/screenshots/phones.png" alt="Several phones: two phones checked, two photos picked to push to each one (Light theme)"></td>
+    <td><img src="docs/screenshots/phones.png" alt="All phones: two phones checked, two photos picked to push to each one (Daylight)"></td>
     <td></td>
   </tr>
 </table>
@@ -152,11 +152,12 @@ in the app.)
 
 Start axross-android-buddy. Started from a terminal, it leaves it and the
 prompt comes back at once (`--foreground` keeps it there; an error at the
-start, such as no display, is still printed). The phone appears on the left; pick it, and
-the tabs are its **Screen**, **Messages**, **Files**, **Network**,
-**Certificates**, **Apps**, **Logcat**, **Shell** and **Device info**. On
+start, such as no display, is still printed). The phone appears in the switcher at the top of
+the sidebar, and its pages are listed under it: **Screen**, **Messages**,
+**Files**, **Apps**, **Device info**, **Network**, **Certificates**,
+**Logcat**, **Shell** and more (**Ctrl+K** finds any of them). On
 **Screen**, click **▶ Show the screen** and allow the screen sharing on the
-phone: click to tap, drag to swipe, type to type. **View → Settings…**
+phone: click to tap, drag to swipe, type to type. **Settings** (Ctrl+,)
 picks the theme.
 
 Without the companion the screen is mirrored with screenshots over ADB,
@@ -168,8 +169,8 @@ OpenH264…** makes the view smoother (a download from Cisco on that click).
 ### 7. Updates
 
 At the first start a line at the top asks whether to check GitHub for new
-versions once a day (nothing is checked until you say yes; **Help → Check
-for updates…** asks by hand). A new version is offered with its release
+versions once a day (nothing is checked until you say yes; **Check for
+updates…** in the `…` menu beside the name asks by hand). A new version is offered with its release
 notes - **Update**, **Later** or **Skip this version** - and only when its
 `SHA256SUMS` carries the maintainer's signature; the program then replaces
 itself and offers **Restart now**. A program installed by a package, or in

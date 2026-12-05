@@ -117,6 +117,69 @@ fn the_programs_fonts_have_every_character_it_draws() {
     );
 }
 
+/// 0.2.0: the design's two faces lead their families (Host Grotesk the
+/// text, Atkinson Hyperlegible Mono what was measured); the files are the
+/// pinned ones (a font can't change unnoticed); Greek and Cyrillic names
+/// draw through Ubuntu-Light behind them (the fallback kept), and the
+/// numbers in the mono face tell 0 from O and 1 from l.
+#[test]
+fn the_design_fonts_lead_are_pinned_and_fall_back_for_other_scripts() {
+    use axross_android_buddy::fonts;
+    let defs = fonts::definitions();
+    assert_eq!(
+        defs.families[&egui::FontFamily::Proportional]
+            .first()
+            .map(String::as_str),
+        Some(fonts::UI_FONT)
+    );
+    assert_eq!(
+        defs.families[&egui::FontFamily::Monospace]
+            .first()
+            .map(String::as_str),
+        Some(fonts::MEASURED_FONT)
+    );
+    assert!(
+        defs.families[&egui::FontFamily::Proportional]
+            .iter()
+            .any(|f| f == "Ubuntu-Light"),
+        "the Greek and Cyrillic fallback is gone"
+    );
+    for (name, pin) in fonts::PINS {
+        let bytes = fonts::bytes(name).unwrap();
+        let d = ring::digest::digest(&ring::digest::SHA256, bytes);
+        let hex: String = d.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, pin, "{name} is not the pinned file");
+        // (each well under the size the design names: 82 and 54 KB)
+        assert!(bytes.len() < 100 * 1024, "{name}: {} bytes", bytes.len());
+    }
+    // the licences beside the files, and in the package
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for f in ["HostGrotesk-OFL.txt", "AtkinsonHyperlegibleMono-OFL.txt"] {
+        let t = std::fs::read_to_string(root.join("assets/fonts").join(f)).unwrap();
+        assert!(t.contains("SIL Open Font License"), "{f}");
+    }
+    let ctx = egui::Context::default();
+    ctx.set_font_providers(Vec::new());
+    fonts::install(&ctx);
+    let mut out = ctx.run_ui(Default::default(), |_| {});
+    out.textures_delta.clear();
+    for c in "Ελένη Παπαδοπούλου Анна Иванова ЁЖЩ αβγ"
+        .chars()
+        .filter(|c| !c.is_whitespace())
+    {
+        for font in [
+            egui::FontId::proportional(14.0),
+            egui::FontId::monospace(13.0),
+        ] {
+            assert!(
+                ctx.fonts_mut(|f| f.has_glyph(&font, c)),
+                "{c:?} can't be drawn in {:?}",
+                font.family
+            );
+        }
+    }
+}
+
 /// The text a frame painted (the glyphs laid out).
 fn painted(out: &egui::FullOutput) -> String {
     fn walk(s: &egui::Shape, out: &mut String) {

@@ -637,9 +637,9 @@ Settings (the trust switch, privacy mode, previews, the conflict rule,
 the PC folder, hidden files, the ".." row, the window's size) are kept
 between runs, in the user's config folder.
 
-**Quit:** File → Quit, or Ctrl+Q (⌘Q on macOS). While a change runs that
+**Quit:** the `…` menu beside the name → Quit, or Ctrl+Q (⌘Q on macOS). While a change runs that
 quitting would cut off (a fastboot change, the system CA overlay) it asks
-first, as the window's close button does. **Help → Keyboard shortcuts**
+first, as the window's close button does. **F1** (or **Keyboard** in the `…` menu)
 lists the keys. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
 
@@ -1205,23 +1205,53 @@ categories, risk and evidence levels, details, profiles), SMS PDUs
 
 ## Themes and designs
 
-**View → Theme** (or **View → Settings…**, with a preview of every theme)
-changes the look at once, no restart: **Follow system** (dark or light as
-the system is, switched live when it switches), **Dark**, **Light**, **High
-contrast** (every text at least 7:1, WCAG AAA), and three designs of our
-own: **Neon Dusk** (a violet night with a sunset's orange and pink),
-**Slate** (calm grey-blue) and **Paper** (warm light). Next to the colours:
-the **scale** (90–150 %), the **density** (comfortable or compact) and the
-**corner rounding** (0–12 pt). All of it is kept in the settings file; a
-value the program does not know falls back to Follow system (or the
-default) and says so. **Ctrl+plus** and **Ctrl+minus** change the scale,
-**Ctrl+0** puts it back to 100 %, and **View → Reset appearance** puts
-everything back; a window too small for a tab at a large scale scrolls,
-so no control is ever out of reach.
+The window's look (0.2.0) follows one rule: **amber is you, blue is the
+phone**. The accent marks what you do and choose - the one main button of a
+page, the page you are on, the row you picked, your own messages, the
+focus ring; the cool colour marks what a phone reports - readings,
+live state, unread counts, transfer progress. Everything else is graphite
+(dark) or a cool paper (light) in three lightness steps with hairlines, no
+shadows; status colours (ok, warn, bad) only for status, always with a
+word and a glyph. Two faces: **Host Grotesk** for what a person reads,
+**Atkinson Hyperlegible Mono** for what was measured (times, sizes,
+serials) - both SIL OFL 1.1, bundled; Greek and Cyrillic fall back to
+egui's Ubuntu-Light.
+
+The window: a **sidebar** under the **phone switcher** (its name, how it is
+connected, its battery; **Ctrl+P** or a click picks another, **Alt+1…9**
+goes straight to one), the pages in sections - *Phone* (Screen, Messages,
+Files, Apps, Backup), *Inspect* (Device info, Health, Network,
+Certificates, Logcat), *Tools* (Shell, Modem/AT, Companion, Quick tools),
+*Boot and root* - **All phones** (every phone, and actions on several at
+once) and **Settings** (**Ctrl+,**). **Ctrl+K** is "go to, or do": type a
+page, a phone or an action. **Ctrl+1…9** open Screen, Messages, Files,
+Apps, Device info, Network, Certificates, Logcat and Shell; **F1** lists
+every key. The window opens where you left off: the last phone at its
+page (kept as a hash of its serial, never the serial); with several phones
+and none of them the last one, on All phones.
+
+**Settings → Appearance** (with a preview of every theme) changes the look
+at once, no restart: **Follow system** (Graphite or Daylight as the system
+is, switched live when it switches), **Graphite** (dark), **Daylight**
+(light), **High contrast** (every text at least 7:1, WCAG AAA), and the
+themes of 0.1 in the new system: **Dark**, **Light**, **Neon Dusk** (a
+violet night, pink and cyan as the axross icons), **Slate** (calm
+grey-blue) and **Paper** (warm light) - each with its own pair of "you"
+and "phone" colours, far apart in hue. Next to the colours: the **scale**
+(90–150 %), the **density** (comfortable or compact), the **corner
+rounding** (0–12 pt) and **Reduce motion** (no animations; it follows the
+system where the system says, until it is set here). All of it is kept in
+the settings file; a value the program does not know falls back to Follow
+system (or the default) and says so. **Ctrl+plus** and **Ctrl+minus**
+change the scale, **Ctrl+0** puts it back to 100 %, and **Reset
+appearance** (in Settings and in the `…` menu beside the name) puts
+everything back; a window too small for a page at a large scale scrolls, so
+no control is ever out of reach.
 
 The colours that warn - destructive fastboot changes, root, the system CA,
-"same serial twice" - are a clear red in every theme, and every text pair
-reaches WCAG AA (4.5:1); tests check both for each built-in theme.
+"same serial twice" - are a clear red in every theme, and every pair that
+is read reaches WCAG AA (4.5:1 for text, 3:1 for field edges and the focus
+ring; 7:1 in High contrast); tests check them for each built-in theme.
 
 ### Custom themes
 
@@ -1229,39 +1259,54 @@ Put them in `themes.toml` next to the settings file (Linux
 `~/.config/axross-android-buddy/themes.toml`, macOS `~/Library/Application
 Support/axross-android-buddy/themes.toml`, Windows
 `%APPDATA%\axross-android-buddy\themes.toml`). The file is read when the
-program starts and by **View → Reload custom themes**:
+program starts and by **Reload custom themes**:
 
 ```toml
 [themes.harbour]          # the id: a-z, 0-9 and -, at most 32
 name = "Harbour"          # shown in the menus (1-40 characters)
-base = "dark"             # dark, light, high-contrast, neon-dusk, slate or paper
+base = "graphite"         # graphite, daylight, high-contrast, dark, light, neon-dusk, slate or paper
 # dark = true             # optional: egui's dark or light widgets (else the base's)
 
 [themes.harbour.colors]   # any of the tokens below, as "#rrggbb"
 bg = "#10202a"
-window = "#132631"
-text = "#e8f0f4"
+raised = "#132631"
+ink = "#e8f0f4"
 accent = "#2f7fa8"
 ```
 
-Every colour not given is the base theme's. The tokens: surfaces `bg`,
-`window`, `extreme`, `faint`, `code`; text `text`, `text_weak`,
-`text_strong`; widgets `widget`, `widget_hover`, `widget_active`,
-`widget_stroke`; `accent`, `accent_text`, `hyperlink`; states `ok`, `warn`,
-`error`, `info`, `muted`; danger `danger`, `danger_bg`, `danger_text`; the
-live view `view_frame`, `overlay_bg`, `overlay_text`; SMS `bubble_in`,
-`bubble_out`, `bubble_text`; files `row_dir`, `row_file`, `row_stripe`; the
-shell `shell_bg`, `shell_text`, `shell_err`, `shell_cmd`; bars `notice_bg`,
-`notice_text`, `alert_bg`, `alert_text`; Logcat `log_verbose`, `log_debug`,
-`log_info`, `log_warn`, `log_error`.
+Every colour not given is the base theme's. The tokens: the frame and the
+grounds `chrome`, `bg`, `raised`, `raised_2`, `sunken`, the hairlines
+`rule`, `rule_strong`; text `ink`, `ink_2`, `muted`; you `accent`,
+`accent_hover`, `accent_ink` (text on the accent), `accent_strong` (the
+accent as text or a ring), `accent_soft` (the picked row, your messages);
+the phone `cool`, `cool_soft`; status `ok`, `ok_soft`, `warn`, `warn_soft`,
+`bad`, `bad_soft`, and the gate's button `bad_fill`, `bad_ink`; `focus`;
+the initials avatars `avatar_0` … `avatar_7` and `avatar_ink`; the pairing
+QR code `qr_paper`, `qr_ink`; `scrim` (behind dialogs).
+
+**A themes.toml of 0.1 still loads.** Its token names are read as the
+tokens that took over their jobs, and a notice names them: `window`,
+`faint`, `widget`, `widget_active`, `bubble_in` → `raised`; `extreme`,
+`code`, `shell_bg` → `sunken`; `widget_hover` → `raised_2`; `text`,
+`text_strong`, `danger_text`, `bubble_text`, `row_file`, `shell_text`,
+`shell_cmd`, `notice_text`, `alert_text` → `ink`; `text_weak`,
+`log_verbose` → `muted`; `widget_stroke`, `view_frame` → `rule_strong`;
+`accent_text` → `accent_ink`; `hyperlink`, `info`, `row_dir`, `log_debug`
+→ `cool`; `error`, `danger`, `shell_err`, `log_error` → `bad`;
+`danger_bg`, `alert_bg` → `bad_soft`; `notice_bg` → `cool_soft`;
+`bubble_out` → `accent_soft`; `log_info` → `ok`; `log_warn` → `warn`;
+`overlay_bg` → `scrim`; `overlay_text` → `accent`. `row_stripe` is read
+and not used (tables have no stripes now). A new name written beside an
+old one wins.
 
 Every value is checked, and every problem is named in a notice at the top
 of the window - one bad value never stops the rest: a value that is not
 `#rrggbb`, or a name not known, is left out (the base's is used); a theme
-whose text could not be read on its background is left out; a `danger`
-colour that is not a clear red readable on the background is replaced by
-the base's (the warnings must stay unmistakable); pairs below WCAG AA are
-named. At most 32 themes, 256 KiB.
+whose text could not be read on its background is left out; a danger
+colour, gate banner or gate button that is not a clear red readable on
+its ground is replaced by the base's (the warnings must stay
+unmistakable); a primary button whose label can't be read gets the base's;
+pairs below WCAG AA are named. At most 32 themes, 256 KiB.
 
 ## The rule: the window never hangs
 
@@ -1298,7 +1343,7 @@ See [SPEC section 9](SPEC.md#9-freeze-safety-a-strict-project-rule).
 
 What to look at while it happens:
 
-- **View → Connection log…** in the program: why each phone was lost
+- **Connection log…** (the `…` menu) in the program: why each phone was lost
   (removed from the server's list, offline, another transport, the server
   restarted or another version of it), with the time; the phone's row on
   the left shows its last ones.
@@ -1308,8 +1353,8 @@ What to look at while it happens:
 
 ### How to send a log
 
-Turn on **View → Debug log** (or start with `--debug`), let the problem
-happen, then **View → Open the log folder** and attach `buddy.log` (and
+Turn on **Debug log** (the `…` menu) (or start with `--debug`), let the problem
+happen, then **Open the log folder** (the `…` menu) and attach `buddy.log` (and
 `buddy.log.1` if it rolled over). The log holds no message, notification or
 clipboard text, contact names, phone numbers or typed text, serials are
 hashed and file paths are left out ([SECURITY: the log](../SECURITY.md#the-log));
@@ -1364,7 +1409,7 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
   Apple silicon a quarantined copy may be called "damaged" instead -
   the `xattr` line above is the way then. fastboot is looked for on
   `PATH`, in the SDK's platform-tools and in Homebrew's folders
-  (`/opt/homebrew/bin`, `/usr/local/bin`); View → Settings names it
+  (`/opt/homebrew/bin`, `/usr/local/bin`); Settings → Advanced names it
   otherwise.
 - **Windows 10/11 x64**: unpack the zip and start
   `axross-android-buddy.exe` (no Visual C++ runtime needed). SmartScreen
@@ -1393,9 +1438,9 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
 The program updates itself from its GitHub releases - only with your
 consent. At the first start a line at the top asks *Check GitHub for new
 axross-android-buddy versions once a day?*; until you answer yes, nothing
-is checked (the answer is kept in the settings; **Help → Check once a
-day** changes it). **Help → Check for updates…** checks by hand at any
-time. A check asks `api.github.com` for the latest release and fetches its
+is checked (the answer is kept in the settings; **Check once a
+day** in the `…` menu changes it). **Check for updates…** there checks by
+hand at any time. A check asks `api.github.com` for the latest release and fetches its
 `SHA256SUMS` and `SHA256SUMS.sig`: nothing is sent but the requests (no
 identifier), through the proxy from the environment as for the companion's
 download ([SECURITY](../SECURITY.md#updates)).

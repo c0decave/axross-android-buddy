@@ -2526,7 +2526,7 @@ impl Drop for App {
     }
 }
 
-/// The keyboard's shortcuts (Help → Keyboard shortcuts), as this
+/// The keyboard's shortcuts (F1, the keyboard sheet), as this
 /// platform names its keys.
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Q", "Quit (asked first while a change is written)"),
@@ -2637,10 +2637,6 @@ fn companion_view<'a>(
 
 /// The settings into a new phone's panes.
 fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
-    // (a phone opens at the page the user left off on - the start page)
-    if let Some(t) = st.last_page.as_deref().and_then(Tab::of_id) {
-        s.tab = t;
-    }
     s.screen.use_companion = st.use_companion;
     s.screen.enter_sends = st.enter_sends.clone();
     s.screen.right_click_long_press = st.right_click_long_press;

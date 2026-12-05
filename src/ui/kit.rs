@@ -918,7 +918,18 @@ pub fn page_header(ui: &mut Ui, heading: &str, context: &str, tools: impl FnOnce
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(medium(heading).text_style(TextStyle::Heading).color(p.ink));
+                // (the title painted and named "<title> page" for a screen
+                // reader: its bare word is the sidebar's row)
+                let galley = WidgetText::from(medium(heading).color(p.ink)).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Extend),
+                    f32::INFINITY,
+                    TextStyle::Heading,
+                );
+                let (rect, r) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                let name = format!("{heading} page");
+                r.widget_info(|| WidgetInfo::labeled(egui::Role::Heading, true, &name));
+                ui.painter().galley(rect.min, galley, p.ink);
                 if !context.is_empty() {
                     ui.label(RichText::new(context).color(p.muted));
                 }

@@ -711,7 +711,8 @@ pub fn visuals(p: &Palette, rounding: u8) -> egui::Visuals {
     v.window_fill = p.raised;
     v.extreme_bg_color = p.sunken;
     v.text_edit_bg_color = Some(p.sunken);
-    v.faint_bg_color = p.raised;
+    // (a grid's stripes: none - tables have hairlines, no zebra)
+    v.faint_bg_color = p.bg;
     v.code_bg_color = p.sunken;
     v.hyperlink_color = p.cool;
     v.warn_fg_color = p.warn;

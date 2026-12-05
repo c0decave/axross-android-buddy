@@ -800,9 +800,16 @@ pub fn module_set(jobs: &Jobs, id: u64, dev: Device, module: String, a: ModuleAc
     });
 }
 
-pub fn backup_full(jobs: &Jobs, id: u64, dev: Device, package: String, into: PathBuf) {
+pub fn backup_full(
+    jobs: &Jobs,
+    id: u64,
+    dev: Device,
+    package: String,
+    into: PathBuf,
+    cancel: Cancel,
+) {
     jobs.spawn("boot-backup", move |jobs| {
-        let r = br::backup_full(&dev, &package, &into, &Cancel::new(), &mut |_| {})
+        let r = br::backup_full(&dev, &package, &into, &cancel, &mut |_| {})
             .map(|d| format!("{package}: APKs and data saved to {}", d.display()))
             .map_err(s);
         send(jobs, id, Out::Text(r));
@@ -818,10 +825,11 @@ pub fn restore(
     identity: buddy_device::identity::Identity,
     package: String,
     tar: PathBuf,
+    cancel: Cancel,
 ) {
     jobs.spawn("boot-restore", move |jobs| {
         let r = buddy_device::identity::verify(&dev, &identity)
-            .and_then(|_| br::restore_data(&dev, &package, &tar, &Cancel::new()))
+            .and_then(|_| br::restore_data(&dev, &package, &tar, &cancel))
             .map(|_| format!("{package}: data put back"))
             .map_err(s);
         send(jobs, id, Out::Text(r));

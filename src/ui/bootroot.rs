@@ -495,7 +495,13 @@ impl BootUi {
         match a {
             BootAction::Restore { package, tar } => {
                 let id = self.begin(&format!("put back the data of {package}"));
-                job::restore(jobs, id, dev, identity, package, tar);
+                // (a Stop button, and quitting asks first: review 0.2.0
+                // robustness L2)
+                let cancel = Cancel::new();
+                if let Some(j) = &mut self.job {
+                    j.cancel = Some(cancel.clone());
+                }
+                job::restore(jobs, id, dev, identity, package, tar, cancel);
             }
             BootAction::ModuleRemove(m) => {
                 let id = self.begin(&format!("remove the module {m}"));
@@ -1443,7 +1449,7 @@ impl BootUi {
                     );
                 }
                 heading(ui, 2, "An app with its data", false);
-                ui.label(format!("Saves the app's APKs and its private data (/data/data/<package>, read with su while the app is stopped) into {}.", pc_dir.display()));
+                ui.label(format!("Saves the app's APKs and its private data (/data/data/<package>, read with su while the app is stopped) into {}. The data is personal (the app's accounts, keys, chats): its folder there is yours alone; keep it safe. Putting it back checks that the backup is this app's.", pc_dir.display()));
                 ui.horizontal(|ui| {
                     ui.label("Package:");
                     ui.add(
@@ -1465,7 +1471,11 @@ impl BootUi {
                     let p = pkg.clone();
                     act = Some(Box::new(move |b: &mut BootUi| {
                         let id = b.begin(&format!("back up {p}"));
-                        job::backup_full(jobs, id, dev.clone(), p, into);
+                        let cancel = Cancel::new();
+                        if let Some(j) = &mut b.job {
+                            j.cancel = Some(cancel.clone());
+                        }
+                        job::backup_full(jobs, id, dev.clone(), p, into, cancel);
                     }));
                 }
                 path_field(

@@ -16,6 +16,7 @@ pub mod logcat;
 pub mod net;
 pub mod packages;
 pub mod preview;
+pub mod tarcheck;
 pub mod transfer;
 pub mod twrp;
 pub mod wifi;

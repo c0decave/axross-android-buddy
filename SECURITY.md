@@ -90,7 +90,19 @@ it on. What was refused is not done later - the user does it again.
   recording made on the phone (`/data/local/tmp/buddy-rec-*.mp4`) is
   pulled and removed when it ends or the view stops; one a cut cable
   left is removed at the next connect (with staged installs,
-  `.buddy-install-*`).
+  `.buddy-install-*`, and the private copies of a root read below).
+- A root read's copy on the phone - Google Messages' database
+  (`axross-rcs-<16 hex>`) or an app's data (`buddy-data-<16 hex>`) - is
+  made under umask 077 in a folder of an unguessable name, given to the
+  shell user only to be pulled, and deleted right after, also when the
+  read is stopped or the program quits (the clean-up is not cancelled
+  with its job). One a cut cable or a crash left is removed at the
+  phone's next connect, or with root at the next root read. An app's
+  data backup here is the user's alone (0700 folder, 0600 `data.tar`);
+  a restore of it checks that the backup is of the app named and that
+  every member of its archive stays inside the app's folder, and sends
+  it straight from the backup, never through the shared temporary
+  folder.
 - Without a home folder (a service account, a sandbox), the log, the
   settings, the outbox and the fastboot journals go into a folder of
   this run's own (a new random name, 0700) - never a shared
@@ -128,9 +140,12 @@ it on. What was refused is not done later - the user does it again.
 - A restore writes SMS into the phone's message store only after a yes
   here and the phone's user's yes on the phone; the companion holds the
   default SMS role only because the user gave it, and the tab says to
-  give it back. A vCard handed to the phone's Contacts app waits in its
-  `Download/axross-share` folder (readable by apps with storage access)
-  until removed - on a click, or after an hour.
+  give it back; a restore that stops part way is ended on the companion
+  all the same (it then asks for the role to go back). A vCard handed to
+  the phone's Contacts app waits in its `Download/axross-share` folder
+  (readable by apps with storage access) until removed - on a click, or
+  once it is over an hour old at the next import or the next connect of
+  the phone; a program that is not run again leaves it there.
 
 - **Copy path** and Ctrl+C in the file manager put full paths on this
   computer's clipboard, as the user asked; clipboard managers and cloud
@@ -542,12 +557,19 @@ a phone starts; their rules:
   step done, so a stop, an unplug or a quit leaves a record.
 - **Relocking:** `fastboot flashing lock` runs only after the relock check
   passed: a user build with release keys, not debuggable, dm-verity
-  enforcing, a vbmeta digest reported, no Magisk, KernelSU or APatch
-  traces (apps, `su` binaries, properties, mounts); with a factory image,
-  its device, build and vbmeta digest equal to the phone's, and - where
-  the phone allows `fastboot fetch` in fastbootd - its boot images. A lock
-  asked any other way (the fastboot pane's own button, a stale question)
-  is refused and opens the check. The only way past a failed check is an
+  enforcing, a vbmeta digest reported, "OEM unlocking" still allowed (a
+  lock that leaves the phone unable to start can then be undone), no
+  Magisk, KernelSU or APatch traces (apps, `su` binaries, properties,
+  mounts); and - needed, since properties alone pass a custom OS built
+  with release keys or a patched boot image whose root app is gone - the
+  factory image of the build the phone runs: its device, build and
+  vbmeta digest equal to the phone's, and in fastbootd every boot image
+  it carries that `fastboot fetch` may read (boot, init_boot,
+  vendor_boot, vendor_kernel_boot, dtbo, recovery) equal to the phone's;
+  one that can't be read refuses the lock. A change the Fastboot pane
+  runs after the check (anything but a restart) makes the check stale:
+  it is run again. A lock asked any other way (the fastboot pane's own
+  button, a stale question) is refused and opens the check. The only way past a failed check is an
   expert override behind the typed phrase "I accept the brick risk",
   which says what it risks.
 - **Magisk is pinned twice:** each release taken has its APK's SHA-256

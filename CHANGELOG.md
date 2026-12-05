@@ -5,6 +5,118 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased (0.2.0)
+
+The fixes of four independent reviews of 0.2.0-preview.1 (security,
+privacy, robustness, correctness). With the companion 0.3.1 an
+interrupted SMS restore also ends on the phone when the connection is
+gone; 0.3.0 still works.
+
+### Security
+
+- **Root with Magisk:** only a patched image the Magisk app made after
+  this run's copy is fetched (the phone's media store names each
+  Download file's maker; any app can put a file there), and only when it
+  is a Magisk patch of exactly the stock image (the same header, kernel
+  and other sections, another ramdisk). Its maker, time and SHA-256 are
+  shown before the flash.
+- **Relock:** the factory image of the running build is needed, and the
+  lock waits for the boot images' comparison in fastbootd (every
+  fetchable partition the factory image carries; one that can't be read
+  refuses). A change made in the Fastboot pane after the check makes it
+  stale. "OEM unlocking" off fails the check.
+- **An app with its data (root):** a restore checks that the backup is of
+  the app named (`meta.json`) and that every member of `data.tar` stays
+  inside the app's folder (no absolute names, `..`, writes through links,
+  device nodes); it is sent straight from the backup into a private
+  folder on the phone and hash-checked, extracted aside and swapped in
+  last. System apps are refused. On the phone the archive is made in a
+  private folder (umask 077, never `chmod 644`); here the backup is 0700
+  with `data.tar` 0600.
+- **Modem:** the hard limit (no IMEI, raw NV or factory-mode writes) can't
+  be passed with control characters any more: a command with one is
+  refused, and the check also runs on the line with control characters
+  removed and with backspaces applied; `ATS3`/`S4`/`S5` are not offered.
+  SIM PINs and PUKs, phonebook and message addresses, dial strings and
+  numbers written with separators are masked in the journal and exports.
+- **Factory and GSI archives:** sizes bounded in memory (512 MiB) and on
+  disk (by the archive's size), the disk's room checked first.
+- Helper jars of a signed companion release are taken only as that
+  release's own, never older than the pinned helper; helper downloads are
+  written exclusively. The APK verifier uses checked arithmetic
+  throughout.
+
+### Privacy
+
+- **Privacy mode is one switch** for every phone, as the spec says:
+  turning it on for one phone no longer leaves another unmasked, and
+  selecting another phone no longer saves it off.
+- **Root copies never stay on the phone:** the copy of Google Messages'
+  database is deleted also when the read is stopped or the program quits;
+  what a cut cable left is removed at the phone's next connect (or with
+  root at the next root read), and local leftovers of a killed process at
+  the start.
+- A contacts file handed to the Contacts app is removed at the phone's
+  next connect once it is over an hour old.
+- The modem journals are pruned after 30 days; a text-mode `+CMT`/`+CDS`/
+  `+CBM` message body is hidden by privacy mode and masked exports.
+- The call-log CSV no longer changes the chosen folder's mode; in
+  privacy mode the call log's search is off.
+- The log scrubber also masks `key=value` numbers, numbers with spaces,
+  MAC addresses, zoned IPv6 addresses, ICCIDs ending in F and
+  wireless-debugging service names.
+- The unlock dialog wipes a cancelled PIN at once; privacy mode hides a
+  drawn pattern. The first-start question names the companion's daily
+  check; the camera window says the indicator shows on Android 12+.
+- SECURITY.md lists everything `settings.json` keeps.
+
+### Robustness
+
+- **The ADB fast mode and the camera/app windows have a heartbeat:** a
+  phone that goes quiet shows "no answer from the phone for N s" instead
+  of "Streaming" over a frozen picture; input made meanwhile is dropped
+  and said, never delivered late; after 15 s the fast mode reconnects and
+  a window ends.
+- **SMS restore:** the restore is ended on the companion on every way out
+  (an error part way, a cancel, the phone not answering), so the companion
+  asks for the default SMS role to go back and takes the next restore; a
+  part restore says how many SMS were written and that the messaging app
+  must be made the default again; quitting during a restore asks first.
+- Backup: one run per phone at a time (USB and Wi-Fi at once no longer
+  break each other); Cancel during the last verify is prompt.
+- App data restore: Stop, and quitting asks first; the app's data is
+  replaced only after the archive was extracted.
+- Sideload: the silence while recovery installs is no stall; the pane says
+  the phone is installing.
+- Phone to phone: an earlier job's hidden part files are swept on the
+  target; two sources folding to one name with "Rename" keep both.
+- A job that panics no longer leaves its feature busy; helper starts can
+  be cancelled; an open camera/app window holds no worker slot; part files
+  a quit left are swept (bug reports, the companion-update cache).
+- The modem's "channel busy" message names an earlier session that still
+  holds it.
+
+### Correctness
+
+- **Factory flash:** a real Pixel factory image with a radio is no longer
+  refused - the radio's version is spelled `-b-` in Google's file names and
+  `-B-` in `android-info.txt`, and a version taken from a file name is now
+  compared without case (the comparison with the phone's own `getvar`
+  stays exact, as fastboot's). A bare `name=value` requirement line is
+  read as `require`, as fastboot does.
+- **Quick switches:** Wi-Fi "off because of airplane mode" (3) and
+  Bluetooth 2 are read and restored as off; a custom dark-theme schedule
+  is read and put back on Android 13+ (refused up front on 11-12); mobile
+  data is read per subscription on multi-SIM phones.
+- Health: battery current and charge counter units are decided per source
+  (a few mA at the charge limit, a low charge counter read right).
+- Restore items are bounded in UTF-16 units, as the companion counts.
+- Phone audio plays at the rate the helper says; an H.264 decoder remade
+  after a fault gets the stream's parameter sets again.
+- Message counts leave MMS reports out with older companions; SIM numbers
+  of the call log agree between the companion and the shell; pairing
+  accepts an mDNS serial ending in a dot.
+
 ## 0.2.0-preview.1 - 2026-12-05
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast

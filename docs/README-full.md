@@ -286,7 +286,9 @@ written fresh, and goes further.
     - **Google Messages (root):** on a rooted phone, and only on this
       click and its question, Google Messages' own database (`bugle_db`
       and its log) is copied with `su` into a private folder on the phone,
-      pulled, read here and deleted - on the phone and here - and its RCS
+      pulled, read here and deleted - on the phone and here, also when
+      the read is stopped; a cut cable's leftover goes at the next
+      connect or root read - and its RCS
       chats, SMS and MMS are shown together, each bubble marked `[chat]`,
       `[SMS]` or `[MMS]`, read-only, in memory until the program ends.
       Google Messages' files are only read, never written. Attachments'
@@ -300,7 +302,8 @@ written fresh, and goes further.
   - **Privacy mode** hides numbers, names and texts; while it is on, a
     strip says so ("Privacy mode is on: names, numbers and texts are
     hidden") with **Show them** to turn it off - in the Messages tab and
-    above the Screen tab's notification mirror. It is kept in the
+    above the Screen tab's notification mirror. It is one switch for
+    the program: on (or off) for every phone at once, and kept in the
     settings.
   - An error stays until the same request works or you hide it (×); a
     request while not connected is answered, never dropped.
@@ -619,8 +622,8 @@ written fresh, and goes further.
     - **Contacts into the phone**: a .vcf goes to the phone's
       `Download/axross-share` and is opened in its Contacts app (a VIEW
       intent with the media store's URI); you confirm the import there.
-      The file is removed again on a click, or after an hour at the next
-      import.
+      The file is removed again on a click, or once over an hour old at
+      the next import or the phone's next connect.
   - **Call log**: read only - date, kind (incoming, outgoing, missed,
     rejected, blocked, voicemail, answered elsewhere; video), number,
     name, duration, SIM. Filters by kind and SIM, a search over numbers
@@ -909,13 +912,17 @@ thread.
   `release-keys`, `ro.debuggable` 0, dm-verity enforcing (a vbmeta flashed
   with `--disable-verity`/`--disable-verification` shows here), a vbmeta
   digest reported, and no trace of Magisk, KernelSU or APatch (their apps,
-  `su` binaries, properties, mounts). With the factory image of the build
-  the phone runs, its device, its build and its **vbmeta digest** are
-  compared with the phone's (`ro.boot.vbmeta.digest`, as `avbtool
+  `su` binaries, properties, mounts), and "OEM unlocking" still on. The
+  **factory image** of the build the phone runs is needed (properties
+  alone pass a custom OS built with release keys, or a patched boot image
+  whose root app is gone): its device, its build and its **vbmeta digest**
+  are compared with the phone's (`ro.boot.vbmeta.digest`, as `avbtool
   calculate_vbmeta_digest` computes it), and in fastbootd the current
-  slot's boot, init_boot and vendor_boot can be fetched and compared (where
-  the phone allows `fastboot fetch`). Anything not stock refuses the lock
-  and says why. An expert override exists only behind the typed phrase
+  slot's boot images it carries (boot, init_boot, vendor_boot,
+  vendor_kernel_boot, dtbo, recovery) are fetched and compared - one that
+  can't be read refuses the lock too. A change made in the Fastboot pane
+  after the check makes it stale. Anything not stock refuses the lock and
+  says why. An expert override exists only behind the typed phrase
   "I accept the brick risk". The phone asks once more on its screen
   (volume keys, power), and erases everything.
 - **Root with Magisk (Pixel first)** and **Root again after an update.**
@@ -928,9 +935,12 @@ thread.
   from a file you have - only when both its **SHA-256 is the pinned one**
   and it is **signed with Magisk's pinned certificate** (the APK's v2/v3
   signature verified). Copies the image to Download, opens Magisk ("Install
-  → Select and Patch a File"), fetches the newest `magisk_patched-*.img`,
-  and flashes it to the active slot (or both) behind the fastboot
-  question. After an OTA: either Magisk's own "Install to Inactive Slot"
+  → Select and Patch a File"), fetches the patched image - only one made
+  after this copy, by the Magisk app (the phone's media store names its
+  maker; any app can put a file into Download), and only when it is a
+  Magisk patch of exactly that image (the same header and kernel, another
+  ramdisk); its maker, time and SHA-256 are shown - and flashes it to the
+  active slot (or both) behind the fastboot question. After an OTA: either Magisk's own "Install to Inactive Slot"
   before restarting, or the same steps with the new build's image.
   KernelSU and APatch are other routes; follow their own guides.
 - **TWRP (start once).** Looks the phone's code name up in TWRP's official
@@ -964,8 +974,12 @@ thread.
 - **Root extras** (rooted phones only): Magisk modules listed, turned on or
   off, removed at the next restart (asked first); an app's full backup -
   its APKs and its private data (`/data/data/<package>`, read with `su`
-  while the app is stopped) - and putting the data back, behind the typed
-  serial; the system CA store's overlay is the Certificates tab's.
+  while the app is stopped; personal: kept in a folder that is yours
+  alone) - and putting the data back, behind the typed serial: only a
+  backup of that app (its `meta.json`), only an archive whose every
+  member stays inside the app's folder, extracted aside first and swapped
+  in last; system apps are refused. The system CA store's overlay is the
+  Certificates tab's.
 
 Never built, on purpose: FRP bypass, carrier-unlock work-arounds,
 anything that gets around `get_unlock_ability` 0, EDL or emergency

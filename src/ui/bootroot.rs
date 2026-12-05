@@ -433,7 +433,16 @@ impl BootUi {
                 Err(e) => fail(w, e),
             },
             Out::Image(r) => match r {
-                Ok(i) => w.image = Some(i),
+                Ok(i) => {
+                    w.image = Some(i);
+                    // (another stock image: what was copied and fetched
+                    // for the one before is not its - confirmation review
+                    // I2)
+                    w.pushed = None;
+                    w.pushed_at = None;
+                    w.patched = None;
+                    w.patched_info = None;
+                }
                 Err(e) => fail(w, e),
             },
             Out::Apk(r) => match r {

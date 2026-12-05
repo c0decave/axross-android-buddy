@@ -48,8 +48,21 @@ it on. What was refused is not done later - the user does it again.
   text), the conflict choice (never "overwrite": that is for a session),
   whether hidden files and the preview are shown, privacy mode, per
   messenger app whether Enter sends, right click as long press, keep the
-  screen on, the fastboot program's path, and the update check's answer
-  and dates. No message, number, name, clipboard or typed text.
+  screen on, the fastboot program's path, the update check's answer and
+  dates, the companion update's switch and the date of its last check,
+  the sound's output device (its id as the system names it - it can
+  carry a person's name, "Ada's headphones"; never written to the log),
+  volume and "keep playing", the bug report's folder and whether the
+  phone's copy is deleted, screen-off, the H.264 switch (OpenH264), the
+  "up" row and the APK browser's PC folder - and, for every phone
+  connected over Wi-Fi before (wireless debugging), its **serial** in
+  clear, its wireless-debugging GUID (`adb-<serial>-<random>`), its
+  model, its **last network address** (`ip:port`: the hint for connecting
+  again where the computer has no mDNS, and for "Connect" in the Wi-Fi
+  dialog), and whether it reconnects. "Forget" in the Wi-Fi dialog
+  removes a phone's entry. The log hashes serials and replaces addresses;
+  the settings file keeps them, readable by the user alone. No message,
+  number, name, clipboard or typed text, no pairing code or password.
 - Google Messages' database (the Messages tab's "Google Messages
   (root)", only on that click and its question, only on a rooted phone):
   `su` copies `bugle_db` and its `-wal` into

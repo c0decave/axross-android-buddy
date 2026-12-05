@@ -588,18 +588,13 @@ fn up_row<P>(
         egui::WidgetInfo::labeled(egui::Role::ListItem, true, ".. (up one folder)")
     });
     if resp.hovered() {
-        ui.painter().rect_stroke(
-            rect,
-            2.0,
-            egui::Stroke::new(1.0, pal.widget_stroke),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_filled(rect, 2.0, pal.raised_2);
     }
     if focused && l.up_cursor {
         ui.painter().rect_stroke(
             rect.shrink(1.0),
             2.0,
-            egui::Stroke::new(2.0, pal.text_strong),
+            egui::Stroke::new(2.0, pal.focus),
             egui::StrokeKind::Inside,
         );
     }
@@ -609,7 +604,7 @@ fn up_row<P>(
         Align2::LEFT_CENTER,
         "🗀 ..",
         font,
-        pal.row_dir,
+        pal.cool,
     );
     let resp = resp.on_hover_text("Up one folder (double click, or Enter)");
     if resp.double_clicked() {
@@ -634,12 +629,14 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
     drops: bool,
 ) -> TableOut<P> {
     let pal = crate::theme::palette(ui.ctx());
-    let row_h = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+    // (rows of the design: 32 pt, 26 compact - DESIGN.md 2.4)
+    let row_h =
+        (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(ui.spacing().interact_size.y);
     let width = ui.available_width();
     let (size_w, date_w, type_w) = if width < 420.0 {
-        (70.0, 0.0, 0.0)
+        (76.0, 0.0, 0.0)
     } else {
-        (80.0, 124.0, 56.0)
+        (88.0, 140.0, 56.0)
     };
     let name_w = (width - size_w - date_w - type_w - 12.0).max(60.0);
     let mut out = TableOut {
@@ -674,7 +671,14 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                 (true, true) => " ⏷",
                 _ => "",
             };
-            let b = egui::Button::new(egui::RichText::new(format!("{label}{arrow}")).strong())
+            // (sentence-case heads in muted 500; the sorted one in ink with
+            // its arrow - DESIGN.md 3, tables)
+            let head = super::kit::medium(format!("{label}{arrow}")).color(if l.sort == by {
+                pal.ink
+            } else {
+                pal.muted
+            });
+            let b = egui::Button::new(head)
                 .frame(false)
                 .min_size(vec2(w, row_h));
             if ui.add_sized([w, row_h], b).on_hover_text(tip).clicked() {
@@ -732,7 +736,7 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
         }
         // (the rows seen only: a copy of the view's part on the screen)
         let shown: Vec<usize> = l.view()[range.start - top..range.end - top].to_vec();
-        for (pos, i) in range.zip(shown) {
+        for i in shown {
             let e = &l.items[i];
             let sel = l.selected.contains(&i);
             let dir = e.is_dir();
@@ -750,14 +754,21 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
             );
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, sel, &name));
             out.rows.push((rect, i));
-            // the row's ground: selected, the drop's target, a stripe
+            // the row's ground: picked (the accent's soft colour), hovered
+            // (raised 2), the drop's target; a hairline under it - no
+            // stripes (DESIGN.md 3, tables)
             let hovering = drops && dir && resp.dnd_hover_payload::<P>().is_some();
             if sel {
                 ui.painter()
                     .rect_filled(rect, 2.0, ui.visuals().selection.bg_fill);
-            } else if pos % 2 == 1 {
-                ui.painter().rect_filled(rect, 0.0, pal.row_stripe);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect, 2.0, pal.raised_2);
             }
+            ui.painter().hline(
+                rect.x_range(),
+                rect.bottom() - 0.5,
+                egui::Stroke::new(1.0, pal.rule),
+            );
             if hovering {
                 out.drop_hover = Some(Some(i));
                 ui.painter().rect_stroke(
@@ -766,42 +777,29 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                     egui::Stroke::new(2.0, pal.accent),
                     egui::StrokeKind::Inside,
                 );
-            } else if resp.hovered() && !sel {
-                ui.painter().rect_stroke(
-                    rect,
-                    2.0,
-                    egui::Stroke::new(1.0, pal.widget_stroke),
-                    egui::StrokeKind::Inside,
-                );
             }
             if focused && l.cursor == Some(i) {
-                // (the keyboard's row: 2 px in the strong text colour - on a
-                // selected row too, where the accent was the fill itself:
-                // 012-ui M4)
+                // (the keyboard's row: the 2 px focus ring - on a picked row
+                // too, never the fill alone: 012-ui M4)
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
                     2.0,
-                    egui::Stroke::new(
-                        2.0,
-                        if sel {
-                            pal.accent_text
-                        } else {
-                            pal.text_strong
-                        },
-                    ),
+                    egui::Stroke::new(2.0, pal.focus),
                     egui::StrokeKind::Inside,
                 );
             }
             let color = if sel {
-                pal.accent_text
+                pal.ink
             } else if dir {
-                pal.row_dir
+                pal.cool
             } else {
-                pal.row_file
+                pal.ink
             };
-            // (on the selection every column in its text colour)
-            let weak = if sel { color } else { pal.text_weak };
+            // (the measured columns: muted, in the mono face; on the
+            // selection in ink 2)
+            let weak = if sel { pal.ink_2 } else { pal.muted };
             let font = egui::TextStyle::Body.resolve(ui.style());
+            let mono = egui::FontId::monospace(13.0);
             let icon = if e.is_link() {
                 "⮫"
             } else if dir {
@@ -830,8 +828,8 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                     egui::pos2(x + size_w - 8.0, y),
                     Align2::RIGHT_CENTER,
                     human_bytes(e.size()),
-                    font.clone(),
-                    color,
+                    mono.clone(),
+                    if sel { pal.ink } else { pal.ink_2 },
                 );
             }
             x += size_w + 4.0;
@@ -840,7 +838,7 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                     egui::pos2(x, y),
                     Align2::LEFT_CENTER,
                     when(e.mtime()),
-                    font.clone(),
+                    mono,
                     weak,
                 );
                 x += date_w + 4.0;

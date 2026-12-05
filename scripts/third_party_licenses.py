@@ -72,6 +72,35 @@ FONTS = [
 ]
 
 
+# The design's own fonts (src/fonts.rs, assets/fonts/): (file, what it is,
+# licence, its text's file, where it came from). Both from google/fonts at the
+# commits named, pinned by SHA-256 in src/fonts.rs (tests/glyphs.rs).
+OWN_FONTS = [
+    ("HostGrotesk[wght].ttf", "the text (Host Grotesk 1.003)", "OFL-1.1", "assets/fonts/HostGrotesk-OFL.txt",
+     "google/fonts 5b5a99d ofl/hostgrotesk"),
+    ("AtkinsonHyperlegibleMono[wght].ttf", "measured values, logs, the shell (Atkinson Hyperlegible Mono 2.001)",
+     "OFL-1.1", "assets/fonts/AtkinsonHyperlegibleMono-OFL.txt", "google/fonts a4ccc36 ofl/atkinsonhyperlegiblemono"),
+]
+
+
+def own_fonts():
+    """The section naming the design's own fonts, and their licence texts."""
+    lines = [
+        "The program also carries the design's own fonts (assets/fonts/; pinned by SHA-256 in src/fonts.rs);",
+        "their licence texts are below, under their names.",
+        "",
+        "| Font | For | Licence | Text | From |",
+        "|---|---|---|---|---|",
+    ]
+    texts_ = []
+    for name, what, lic, text, origin in OWN_FONTS:
+        lines.append(f"| {name} | {what} | {lic} | {text} | {origin} |")
+        body = (ROOT / text).read_text(encoding="utf-8").replace("\r\n", "\n").strip() + "\n"
+        texts_.append((f"{name} ({text})", body))
+    lines.append("")
+    return lines, texts_
+
+
 def fonts(meta, packages):
     """The section naming the fonts built into the program (the same text on
     every OS: nothing in it comes from a path)."""
@@ -176,6 +205,10 @@ def render(target, packages, meta=None):
     lines.append("")
     if meta is not None:
         lines += fonts(meta, packages)
+        own, own_texts = own_fonts()
+        lines += own
+        for name, text in own_texts:
+            groups.setdefault(text, []).append(name)
     lines += ["## The texts", ""]
     for text, users in sorted(groups.items(), key=lambda g: g[1][0]):
         lines.append("### " + ", ".join(users))

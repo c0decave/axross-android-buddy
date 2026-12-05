@@ -58,6 +58,9 @@ pub enum MsgCmd {
         client_ref: String,
         recipients: Vec<String>,
         text: String,
+        /// The SIM it goes from (its subscription id; -1: the phone's
+        /// default) - the compose bar's SIM picker.
+        sub_id: i64,
     },
     /// A send proven not sent, again with its client_ref (asked already).
     SendAgain(String),
@@ -73,6 +76,68 @@ pub enum MsgCmd {
     ReadRcs,
     /// The companion's screen at one of its switches, for the user to tap.
     ShowSwitch(&'static str),
+    /// The phone's SIMs (`telephony.info`: their subscription ids and
+    /// operators - the compose bar's SIM picker).
+    Sims,
+}
+
+/// A SIM a message can go from (the compose bar's picker).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SimChoice {
+    /// The subscription id `sms.send` takes.
+    pub sub_id: i64,
+    /// The slot (0: SIM 1).
+    pub slot: u32,
+    /// The operator's name, as the phone says it.
+    pub operator: Option<String>,
+}
+
+impl SimChoice {
+    /// "SIM 1 Northwind".
+    pub fn label(&self) -> String {
+        match &self.operator {
+            Some(o) => format!("SIM {} {o}", self.slot + 1),
+            None => format!("SIM {}", self.slot + 1),
+        }
+    }
+}
+
+/// The SIMs of a `telephony.info` answer (at most 4; a sub id and a slot
+/// each, the operator's name cleaned).
+pub fn sims_of(v: &Value) -> Vec<SimChoice> {
+    let Some(list) = v.get("subscriptions").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SimChoice> = Vec::new();
+    for s in list.iter().take(8) {
+        let (Some(sub_id), Some(slot)) = (
+            s.get("sub_id")
+                .and_then(Value::as_i64)
+                .filter(|x| (0..=i32::MAX as i64).contains(x)),
+            s.get("slot_index")
+                .and_then(Value::as_i64)
+                .filter(|x| (0..16).contains(x)),
+        ) else {
+            continue;
+        };
+        let operator = s
+            .get("operator_name")
+            .and_then(Value::as_str)
+            .map(|o| buddy_adb::text::clean_line(o, 32))
+            .filter(|o| !o.trim().is_empty());
+        if !out.iter().any(|x| x.sub_id == sub_id) {
+            out.push(SimChoice {
+                sub_id,
+                slot: slot as u32,
+                operator,
+            });
+        }
+        if out.len() >= 4 {
+            break;
+        }
+    }
+    out.sort_by_key(|s| s.slot);
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -139,6 +204,8 @@ pub enum MsgEvent {
     Chats(Result<Vec<ChatMessage>, String>),
     /// Google Messages' database as read through root.
     Rcs(Result<Arc<Bugle>, String>),
+    /// The phone's SIMs (none: one SIM, or the companion can't say).
+    Sims(Vec<SimChoice>),
 }
 
 /// What the worker reads.
@@ -675,6 +742,7 @@ impl Worker {
                 // (root and ADB only: no companion needed)
                 MsgCmd::ReadRcs => self.read_rcs(),
                 MsgCmd::ShowSwitch(s) => self.show_switch(s),
+                MsgCmd::Sims => self.emit(MsgEvent::Sims(Vec::new())),
             }
         }
     }
@@ -716,6 +784,7 @@ impl Worker {
             if self.stats_due && self.threads_job.is_none() && self.contacts_job.is_none() {
                 self.stats_due = false;
                 self.stats();
+                self.sims();
             }
         }
     }
@@ -960,14 +1029,16 @@ impl Worker {
                 client_ref,
                 recipients,
                 text,
+                sub_id,
             } => {
-                self.send_new(&client_ref, recipients, text);
+                self.send_new(&client_ref, recipients, text, sub_id);
                 self.emit(MsgEvent::SendEnded(client_ref));
             }
             MsgCmd::SendAgain(r) => self.send_again(&r),
             MsgCmd::Check(r) => self.resolve_ref(&r),
             MsgCmd::Forget(r) => self.forget(&r),
             MsgCmd::Stats => self.stats(),
+            MsgCmd::Sims => self.sims(),
             MsgCmd::Chats => self.chats(),
             MsgCmd::ReadRcs => self.read_rcs(),
             MsgCmd::ShowSwitch(s) => self.show_switch(s),
@@ -976,6 +1047,25 @@ impl Worker {
 
     /// `messages.stats` (revision 5): what the phone has, what can't be
     /// read and why - counts only.
+    /// The phone's SIMs, when the companion can say (`telephony.info`):
+    /// the compose bar's picker. Nothing said when it can't: the send goes
+    /// from the phone's default SIM.
+    fn sims(&mut self) {
+        let has = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.hello.has("telephony.info"));
+        if !has {
+            self.emit(MsgEvent::Sims(Vec::new()));
+            return;
+        }
+        let list = self
+            .call("telephony.info", json!({}))
+            .map(|v| sims_of(&v))
+            .unwrap_or_default();
+        self.emit(MsgEvent::Sims(list));
+    }
+
     fn stats(&mut self) {
         let has = self
             .session
@@ -1107,7 +1197,7 @@ impl Worker {
         }
     }
 
-    fn send_new(&mut self, client_ref: &str, recipients: Vec<String>, text: String) {
+    fn send_new(&mut self, client_ref: &str, recipients: Vec<String>, text: String, sub_id: i64) {
         if self.refuse_send("Send") {
             return;
         }
@@ -1123,11 +1213,13 @@ impl Worker {
         if !buddy_messages::outbox::valid_ref(client_ref) {
             return;
         }
+        // (a SIM the picker named, else the phone's default: -1)
+        let sub_id = if sub_id >= 0 { sub_id } else { -1 };
         let mut e = Entry::with_ref(
             client_ref.to_owned(),
             recipients.clone(),
             text.clone(),
-            -1,
+            sub_id,
             store,
             floor,
         );

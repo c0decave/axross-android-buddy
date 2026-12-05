@@ -227,7 +227,7 @@ impl ViewWindow {
                     RichText::new(
                         "● The phone's camera is on. Android shows its camera indicator on the phone; it goes off when you close this window.",
                     )
-                    .color(pal.danger)
+                    .color(pal.bad)
                     .strong(),
                 );
             }
@@ -451,7 +451,7 @@ impl ViewWindow {
         ui.painter().rect_stroke(
             rect.expand(1.0),
             0.0,
-            egui::Stroke::new(1.0, pal.view_frame),
+            egui::Stroke::new(1.0, pal.rule_strong),
             egui::StrokeKind::Outside,
         );
         self.view_rect = Some(rect);
@@ -671,7 +671,7 @@ impl ViewsPane {
                 self.ask = Some(ViewKind::App);
             }
             if self.camera_on() {
-                ui.label(RichText::new("● camera on").color(pal.danger).strong());
+                ui.label(RichText::new("● camera on").color(pal.bad).strong());
             }
             let apps_open = self
                 .windows
@@ -689,7 +689,7 @@ impl ViewsPane {
         let h264 = crate::openh264_get::status() == crate::openh264_get::Status::Ready;
         let mut start = None;
         egui::Frame::new()
-            .fill(pal.notice_bg)
+            .fill(pal.cool_soft)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 match kind {
@@ -700,7 +700,7 @@ impl ViewsPane {
                                  While the camera is on, Android shows its camera indicator (the green dot) on the \
                                  phone, and the phone's \"Camera access\" switch still applies."
                             ))
-                            .color(pal.notice_text),
+                            .color(pal.ink),
                         );
                         ui.horizontal_wrapped(|ui| {
                             ui.label("Camera:");
@@ -729,7 +729,7 @@ impl ViewsPane {
                                  or newer) and shows it here, with your taps and keys going there. {SHELL_RIGHTS} \
                                  Closing the window removes the display, and the app's task on it."
                             ))
-                            .color(pal.notice_text),
+                            .color(pal.ink),
                         );
                         ui.horizontal_wrapped(|ui| {
                             let l = ui.label("App (its package):");

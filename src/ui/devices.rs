@@ -35,7 +35,7 @@ pub fn short_serial(s: &str, n: usize) -> String {
 }
 
 pub fn list(app: &mut App, ui: &mut Ui) {
-    ui.heading("Phones");
+    crate::ui::kit::section(ui, "Phones");
     ui.add_space(4.0);
     if ui
         .button("Connect over Wi-Fi…")
@@ -132,7 +132,7 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                     ui.label(
                         RichText::new("same serial twice")
                             .small()
-                            .color(crate::theme::palette(ui.ctx()).danger),
+                            .color(crate::theme::palette(ui.ctx()).bad),
                     )
                     .on_hover_text(
                         "Two phones report this serial. Both are kept apart by their transport; \
@@ -237,7 +237,7 @@ fn fastboot_list(app: &mut App, ui: &mut Ui) {
             ui.label(
                 RichText::new("same serial twice: changes are refused")
                     .small()
-                    .color(crate::theme::palette(ui.ctx()).danger),
+                    .color(crate::theme::palette(ui.ctx()).bad),
             );
         }
     }

@@ -18,6 +18,9 @@ rust-version.workspace = true
 # include_str!s is in this list)
 include = [
     "/src/**/*.rs",
+    # (the design's two fonts and their licences: src/fonts.rs)
+    "/assets/fonts/*.ttf",
+    "/assets/fonts/*-OFL.txt",
     "/security/release-keys.txt",
     "/docs/OPENH264-BINARY-LICENSE.txt",
     "/security/companion-keys.txt",

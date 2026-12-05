@@ -407,10 +407,10 @@ impl ScreenPane {
         if let Some(t) = &self.secure {
             let pal = crate::theme::palette(ui.ctx());
             egui::Frame::new()
-                .fill(pal.notice_bg)
+                .fill(pal.cool_soft)
                 .inner_margin(egui::Margin::symmetric(6, 4))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(t).color(pal.notice_text));
+                    ui.label(RichText::new(t).color(pal.ink));
                 });
         }
         if let Some((t, err)) = &self.notice {
@@ -521,7 +521,7 @@ impl ScreenPane {
                     if ui
                         .button(
                             RichText::new("⏹ Stop recording")
-                                .color(crate::theme::palette(ui.ctx()).danger),
+                                .color(crate::theme::palette(ui.ctx()).bad),
                         )
                         .on_hover_text(path)
                         .clicked()
@@ -597,7 +597,7 @@ impl ScreenPane {
         }
         let h264 = crate::openh264_get::status() == crate::openh264_get::Status::Ready && self.h264;
         egui::Frame::new()
-            .fill(pal.notice_bg)
+            .fill(pal.cool_soft)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.label(
@@ -609,7 +609,7 @@ impl ScreenPane {
                          and the phone shows no notice that its screen is shared. Use it only on \
                          your own phone.",
                     )
-                    .color(pal.notice_text),
+                    .color(pal.ink),
                 );
                 if !h264 {
                     ui.label(
@@ -770,7 +770,7 @@ impl ScreenPane {
         });
         if self.h264_ask && matches!(st, Status::Absent | Status::Failed(_)) {
             egui::Frame::new()
-                .fill(pal.notice_bg)
+                .fill(pal.cool_soft)
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.label(
@@ -782,7 +782,7 @@ impl ScreenPane {
                              in its cache folder. It is used only for the live view, and you can \
                              turn it off here at any time. {PROVIDED_BY}"
                         ))
-                        .color(pal.notice_text),
+                        .color(pal.ink),
                     );
                     egui::CollapsingHeader::new("Cisco's licence for the OpenH264 binary").show(
                         ui,
@@ -985,7 +985,7 @@ impl ScreenPane {
         ui.painter().rect_stroke(
             rect.expand(1.0),
             0.0,
-            egui::Stroke::new(1.0, pal.view_frame),
+            egui::Stroke::new(1.0, pal.rule_strong),
             egui::StrokeKind::Outside,
         );
         self.view_rect = Some(rect);
@@ -1003,15 +1003,15 @@ impl ScreenPane {
             let galley = painter.layout_no_wrap(
                 words.to_owned(),
                 egui::FontId::proportional(13.0),
-                pal.overlay_text,
+                pal.accent,
             );
             // (a plate behind the words: readable over any picture)
             painter.rect_filled(
                 Rect::from_min_size(galley_pos, galley.size()).expand(3.0),
                 3.0,
-                pal.overlay_bg,
+                pal.scrim,
             );
-            painter.galley(galley_pos, galley, pal.overlay_text);
+            painter.galley(galley_pos, galley, pal.accent);
         }
         self.pointer(ui, &response, rect);
         self.keys(ui, &response);

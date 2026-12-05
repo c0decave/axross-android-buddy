@@ -1054,7 +1054,7 @@ impl ModemPane {
             modem::list_ports(jobs);
         }
         self.rebuild();
-        ui.heading("Modems on this computer (serial ports)");
+        crate::ui::kit::section(ui, "Modems on this computer (serial ports)");
         ui.label(
             RichText::new("A phone in modem or diag USB mode, a USB LTE/5G modem: a generic AT terminal. Nothing is sent until you connect.")
                 .weak(),
@@ -1106,7 +1106,7 @@ impl ModemPane {
                     let color = match s.verdict {
                         Verdict::Supported => pal.ok,
                         Verdict::Unverified(_) => pal.warn,
-                        Verdict::Unsupported(_) => pal.error,
+                        Verdict::Unsupported(_) => pal.bad,
                     };
                     ui.colored_label(color, s.summary()).on_hover_text(format!(
                         "Baseband: {}\nThe AT channel is {} (IPC_RAW, the DUN channel), as root. Never the RIL, diagnostic or OEM channels.",
@@ -1117,7 +1117,7 @@ impl ModemPane {
                 }
             }
             if self.root == Some(RootHint::None) {
-                ui.colored_label(pal.info, NO_ROOT);
+                ui.colored_label(pal.cool, NO_ROOT);
             }
         }
         ui.horizontal_wrapped(|ui| {
@@ -1213,14 +1213,14 @@ impl ModemPane {
         });
         if self.research {
             egui::Frame::new()
-                .fill(pal.danger_bg)
+                .fill(pal.bad_soft)
                 .inner_margin(egui::Margin::symmetric(6, 3))
                 .corner_radius(3.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("RESEARCH MODE is on for this session: answers and identifiers are unmasked, and active, dangerous and unknown commands run without asking. Destructive commands still ask; identity writers never run.")
-                            .color(pal.danger_text)
+                            .color(pal.ink)
                             .strong(),
                     );
                 });
@@ -1231,12 +1231,12 @@ impl ModemPane {
         let pal = crate::theme::palette(ui.ctx());
         if self.root == Some(RootHint::None) {
             egui::Frame::new()
-                .fill(pal.notice_bg)
+                .fill(pal.cool_soft)
                 .inner_margin(egui::Margin::symmetric(6, 3))
                 .corner_radius(3.0)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(RichText::new(WITHOUT_ROOT).color(pal.notice_text));
+                    ui.label(RichText::new(WITHOUT_ROOT).color(pal.ink));
                 });
         }
         if let Some(e) = &self.info_error {
@@ -1410,7 +1410,7 @@ impl ModemPane {
         self.rebuild();
         let mut toggle: Option<(usize, u8)> = None;
         egui::Frame::new()
-            .fill(pal.shell_bg)
+            .fill(pal.sunken)
             .inner_margin(4.0)
             .show(ui, |ui| {
                 egui::ScrollArea::both()
@@ -1423,11 +1423,11 @@ impl ModemPane {
                             let r = &self.rows[i];
                             let (shown, _) = super::shell::shown(&r.text);
                             let color = match r.style {
-                                RowStyle::Header => pal.shell_cmd,
-                                RowStyle::Out | RowStyle::Fact => pal.shell_text,
-                                RowStyle::Err => pal.shell_err,
-                                RowStyle::Urc => pal.info,
-                                RowStyle::Note => pal.text_weak,
+                                RowStyle::Header => pal.ink,
+                                RowStyle::Out | RowStyle::Fact => pal.ink,
+                                RowStyle::Err => pal.bad,
+                                RowStyle::Urc => pal.cool,
+                                RowStyle::Note => pal.muted,
                                 RowStyle::Hidden => pal.warn,
                             };
                             let mut rt = RichText::new(shown).monospace().color(color);
@@ -1560,8 +1560,7 @@ impl ModemPane {
                 }
                 let r = self.hint.1;
                 if let Some(why) = risk::not_offered(line) {
-                    ui.colored_label(pal.danger, "not offered")
-                        .on_hover_text(why);
+                    ui.colored_label(pal.bad, "not offered").on_hover_text(why);
                 } else {
                     ui.colored_label(risk_color(&pal, r), r.name());
                 }
@@ -1816,7 +1815,7 @@ impl ModemPane {
                         ui.label(RichText::new("Choose a command for its details.").weak());
                         return;
                     };
-                    ui.heading(&e.name);
+                    crate::ui::kit::section(ui, &e.name);
                     ui.horizontal_wrapped(|ui| {
                         ui.colored_label(risk_color(&pal, e.risk), e.risk.name());
                         ui.label(format!("evidence {}", e.evidence_level));
@@ -1999,7 +1998,7 @@ impl ModemPane {
         let side = self.side;
         let modal = egui::Modal::new(egui::Id::unique("modem-ask")).show(ctx, |ui| {
             ui.set_max_width(520.0);
-            ui.heading(&a.title);
+            crate::ui::kit::section(ui, &a.title);
             ui.label(match side {
                 Side::Phone => format!("Phone: {}", a.expect),
                 Side::Pc => format!("Port: {}", a.expect),
@@ -2044,7 +2043,7 @@ impl ModemPane {
                     answer = Some(false);
                 }
                 let ok = checked && !a.expect.is_empty() && a.typed == a.expect;
-                if ui.add_enabled(ok, egui::Button::new(RichText::new("Send").color(pal.danger))).clicked() {
+                if ui.add_enabled(ok, egui::Button::new(RichText::new("Send").color(pal.bad))).clicked() {
                     answer = Some(true);
                 }
             });
@@ -2065,11 +2064,11 @@ impl ModemPane {
 fn gate_label(ui: &mut Ui, text: &str) -> egui::Response {
     let pal = crate::theme::palette(ui.ctx());
     egui::Frame::new()
-        .fill(pal.danger_bg)
+        .fill(pal.bad_soft)
         .inner_margin(egui::Margin::symmetric(6, 3))
         .corner_radius(3.0)
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(pal.danger_text).strong())
+            ui.label(RichText::new(text).color(pal.ink).strong())
         })
         .inner
 }
@@ -2247,10 +2246,10 @@ fn risk_tag(pal: &Palette, r: Risk) -> RichText {
 pub fn risk_color(pal: &Palette, r: Risk) -> crate::theme::Colour {
     match r {
         Risk::ReadOnly => pal.ok,
-        Risk::Sensitive => pal.info,
+        Risk::Sensitive => pal.cool,
         Risk::Active => pal.warn,
-        Risk::Dangerous => pal.error,
-        Risk::Destructive => pal.danger,
+        Risk::Dangerous => pal.bad,
+        Risk::Destructive => pal.bad,
         Risk::Unknown => pal.muted,
     }
 }
@@ -2295,8 +2294,8 @@ fn signal_plot(ui: &mut Ui, pal: &Palette, h: &VecDeque<Sample>) {
     let w = ui.available_width().clamp(200.0, 900.0);
     let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 160.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 3.0, pal.code);
-    let grid = egui::Stroke::new(1.0, pal.faint);
+    p.rect_filled(rect, 3.0, pal.sunken);
+    let grid = egui::Stroke::new(1.0, pal.raised);
     for i in 1..4 {
         let y = rect.top() + rect.height() * i as f32 / 4.0;
         p.line_segment(
@@ -2310,7 +2309,7 @@ fn signal_plot(ui: &mut Ui, pal: &Palette, h: &VecDeque<Sample>) {
             egui::Align2::CENTER_CENTER,
             "collecting samples…",
             egui::FontId::proportional(12.0),
-            pal.text_weak,
+            pal.muted,
         );
         return;
     }
@@ -2324,7 +2323,7 @@ fn signal_plot(ui: &mut Ui, pal: &Palette, h: &VecDeque<Sample>) {
     let series: [Series; 4] = [
         ("RSRP dBm", pal.accent, (-140.0, -40.0), |s| s.rsrp),
         ("RSSI dBm", pal.warn, (-120.0, -20.0), |s| s.rssi),
-        ("RSRQ dB", pal.info, (-25.0, 0.0), |s| s.rsrq),
+        ("RSRQ dB", pal.cool, (-25.0, 0.0), |s| s.rsrq),
         ("SINR dB", pal.ok, (-10.0, 35.0), |s| s.sinr),
     ];
     let mut legend = Vec::new();

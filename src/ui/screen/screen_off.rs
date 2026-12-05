@@ -225,7 +225,7 @@ impl ScreenOff {
             let pal = crate::theme::palette(ui.ctx());
             let mut close = false;
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(t).color(if *err { pal.error } else { pal.text_weak }));
+                ui.label(RichText::new(t).color(if *err { pal.bad } else { pal.muted }));
                 close = ui.small_button("OK").clicked();
             });
             if close {

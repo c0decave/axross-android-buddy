@@ -762,7 +762,7 @@ impl HealthPane {
         // health: capacity and cycles
         let deep = self.deep.as_ref();
         let both = deep.map(|d| &d.battery).unwrap_or(&b);
-        ui.heading("Battery health");
+        crate::ui::kit::section(ui, "Battery health");
         egui::Grid::new("battery-health")
             .num_columns(2)
             .striped(true)
@@ -780,7 +780,7 @@ impl HealthPane {
                             .color(if p < 80.0 {
                                 pal.warn
                             } else {
-                                pal.info
+                                pal.cool
                             }),
                         )
                         .on_hover_text(format!(
@@ -898,7 +898,7 @@ impl HealthPane {
     }
 
     fn history_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey) {
-        ui.heading("History");
+        crate::ui::kit::section(ui, "History");
         ui.horizontal_wrapped(|ui| {
             let l = ui.label("A sample every");
             egui::ComboBox::from_id_salt("health-interval")
@@ -993,7 +993,7 @@ impl HealthPane {
             work::diskstats(jobs, key.clone(), dev.clone());
         }
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Volumes");
+            crate::ui::kit::section(ui, "Volumes");
             if ui.button("Refresh").clicked() {
                 self.volumes_read = false;
                 self.disk = None;
@@ -1020,7 +1020,7 @@ impl HealthPane {
                 ui.add(
                     egui::ProgressBar::new(frac.clamp(0.0, 1.0))
                         .desired_width(180.0)
-                        .fill(pal.info)
+                        .fill(pal.cool)
                         .text(format!("{:.0} %", frac * 100.0)),
                 );
                 let same = v.kind == storage::VolKind::Shared && Some(v.total_kib) == data_total;
@@ -1040,7 +1040,7 @@ impl HealthPane {
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.heading("What uses it");
+            crate::ui::kit::section(ui, "What uses it");
             delayed_spinner(ui, self.disk_since);
         });
         if let Some(e) = &self.disk_error {
@@ -1064,7 +1064,7 @@ impl HealthPane {
             if !d.apps.is_empty() {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.heading("Apps");
+                    crate::ui::kit::section(ui, "Apps");
                     if ui
                         .button("Free all caches…")
                         .on_hover_text("pm trim-caches: Android deletes the apps' cached files (they rebuild them)")
@@ -1131,7 +1131,7 @@ impl HealthPane {
 
     fn scan_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         let pal = crate::theme::palette(ui.ctx());
-        ui.heading("Largest folders and files");
+        crate::ui::kit::section(ui, "Largest folders and files");
         ui.horizontal_wrapped(|ui| {
             let l = ui.label("Folder:");
             ui.add(
@@ -1235,7 +1235,7 @@ impl HealthPane {
                 ui.add(
                     egui::ProgressBar::new((d.kib as f32 / total as f32).clamp(0.0, 1.0))
                         .desired_width(120.0)
-                        .fill(pal.info)
+                        .fill(pal.cool)
                         .text(human_kib(d.kib)),
                 );
                 if ui.small_button("Open in Files").clicked() {
@@ -1321,7 +1321,7 @@ impl HealthPane {
                 .labelled_by(l.id);
             ui.label(RichText::new("(only while this view shows)").weak().small());
         });
-        ui.heading("CPU");
+        crate::ui::kit::section(ui, "CPU");
         match self.load_all {
             Some(l) => {
                 ui.label(RichText::new(format!("All cores: {l:.0} %")).strong());
@@ -1353,7 +1353,7 @@ impl HealthPane {
                 ui.add(
                     egui::ProgressBar::new(l / 100.0)
                         .desired_width(160.0)
-                        .fill(pal.info)
+                        .fill(pal.cool)
                         .text(format!("{l:.0} %")),
                 );
                 let f = self.freqs.iter().find(|(fc, _)| fc == c).map(|(_, k)| *k);
@@ -1383,12 +1383,12 @@ impl HealthPane {
             );
         }
         ui.add_space(6.0);
-        ui.heading("Temperatures");
+        crate::ui::kit::section(ui, "Temperatures");
         match &self.thermal {
             Some(t) => {
                 if let Some(st) = t.status {
                     let c = if st >= 3 {
-                        pal.error
+                        pal.bad
                     } else if st >= 1 {
                         pal.warn
                     } else {
@@ -1418,13 +1418,13 @@ impl HealthPane {
             }
         }
         ui.add_space(6.0);
-        ui.heading("Memory");
+        crate::ui::kit::section(ui, "Memory");
         if let Some(m) = &self.mem {
             let used = m.total_kib.saturating_sub(m.available_kib);
             ui.add(
                 egui::ProgressBar::new(used as f32 / m.total_kib.max(1) as f32)
                     .desired_width(260.0)
-                    .fill(pal.info)
+                    .fill(pal.cool)
                     .text(format!(
                         "{}{} available of {}",
                         if m.estimated { "≈ " } else { "" },
@@ -1480,7 +1480,7 @@ impl HealthPane {
     }
 
     fn procs_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
-        ui.heading("Processes");
+        crate::ui::kit::section(ui, "Processes");
         ui.horizontal_wrapped(|ui| {
             ui.label("Sort by");
             let before = self.sort;
@@ -1774,7 +1774,7 @@ pub fn chart(
 /// A bar of shares (Media, Apps, System, Other, Free) with its legend.
 fn stacked_bar(ui: &mut Ui, parts: &[(&str, u64)], pal: &crate::theme::Palette) {
     let total: u64 = parts.iter().map(|p| p.1).sum::<u64>().max(1);
-    let colors = [pal.info, pal.accent, pal.warn, pal.muted, pal.faint];
+    let colors = [pal.cool, pal.accent, pal.warn, pal.muted, pal.raised];
     let w = ui.available_width().clamp(120.0, 700.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::hover());
     let text: Vec<String> = parts

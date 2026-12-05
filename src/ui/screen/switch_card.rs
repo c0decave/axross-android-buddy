@@ -73,15 +73,15 @@ pub fn card(ui: &mut Ui, switch: &str, can_open: bool, opened: bool) -> Option<C
     let (what, label) = names(switch);
     let pal = crate::theme::palette(ui.ctx());
     let mut out = None;
-    egui::Frame::group(ui.style())
-        .fill(pal.notice_bg)
+    crate::ui::kit::group_frame(ui)
+        .fill(pal.cool_soft)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(format!("{what} is off on the phone."))
                         .strong()
-                        .color(pal.notice_text),
+                        .color(pal.ink),
                 );
                 if can_open {
                     if ui
@@ -99,7 +99,7 @@ pub fn card(ui: &mut Ui, switch: &str, can_open: bool, opened: bool) -> Option<C
                         RichText::new(format!(
                             "Open the companion app on the phone and turn on \"{label}\"."
                         ))
-                        .color(pal.notice_text),
+                        .color(pal.ink),
                     );
                 }
                 if ui.small_button("Hide").clicked() {
@@ -118,7 +118,7 @@ pub fn card(ui: &mut Ui, switch: &str, can_open: bool, opened: bool) -> Option<C
             } else {
                 "What was refused is not done later: do it again once the switch is on.".into()
             };
-            ui.label(RichText::new(hint).color(pal.notice_text));
+            ui.label(RichText::new(hint).color(pal.ink));
         });
     out
 }

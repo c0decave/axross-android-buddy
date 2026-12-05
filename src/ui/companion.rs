@@ -31,8 +31,8 @@ pub enum Choice {
 pub fn card(ui: &mut Ui, c: Card<'_>) -> Option<Choice> {
     let mut out = None;
     let pal = crate::theme::palette(ui.ctx());
-    egui::Frame::group(ui.style())
-        .fill(pal.notice_bg)
+    crate::ui::kit::group_frame(ui)
+        .fill(pal.cool_soft)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(
@@ -40,7 +40,7 @@ pub fn card(ui: &mut Ui, c: Card<'_>) -> Option<Choice> {
                     "{} (needed for the live view with input, messages, the clipboard and notifications). Install it now?",
                     c.why
                 ))
-                .color(pal.notice_text),
+                .color(pal.ink),
             );
             ui.horizontal_wrapped(|ui| {
                 let can = !c.busy && !c.twin;

@@ -221,6 +221,12 @@ pub enum Event {
     },
     /// The custom themes read again (crate::theme::load_custom).
     Themes(Vec<crate::theme::Palette>, Vec<String>),
+    /// What the system says about animations (reduce motion), read once
+    /// at the start on a worker (src/motion.rs); None: it says nothing.
+    ReduceMotion(Option<bool>),
+    /// The computer's offset from UTC is known (src/localtime.rs): the
+    /// times are drawn again.
+    LocalTime,
     /// Wireless debugging's workers (crate::wifi).
     Wifi(crate::wifi::WifiEvent),
     /// One phone's part of an action on several phones (crate::multi).

@@ -349,7 +349,7 @@ impl ToolsPane {
         journal: &Path,
     ) {
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Quick switches");
+            crate::ui::kit::section(ui, "Quick switches");
             if ui.button("Refresh").clicked() {
                 self.read(jobs, key, dev, journal);
             }
@@ -573,9 +573,9 @@ impl ToolsPane {
     }
 
     fn bugreport_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, pc: &Path) {
-        ui.heading("Bug report");
+        crate::ui::kit::section(ui, "Bug report");
         let pal = crate::theme::palette(ui.ctx());
-        egui::Frame::group(ui.style())
+        crate::ui::kit::group_frame(ui)
             .stroke(egui::Stroke::new(1.0, pal.warn))
             .show(ui, |ui| {
                 ui.label(RichText::new("⚠ Personal data").strong().color(pal.warn));

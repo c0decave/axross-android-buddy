@@ -1073,7 +1073,7 @@ impl FilesPane {
         let n = paths.len();
         let mut go: Option<Option<Side>> = None;
         let own = self.own_name(key);
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        crate::ui::kit::group_frame(ui).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Copy {n} file(s) from the desktop to:"));
                 if let Some(p) = &self.peer
@@ -1749,7 +1749,7 @@ impl FilesPane {
         let Some(d) = &mut self.sync else { return };
         let mut close = false;
         let mut run = None;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        crate::ui::kit::group_frame(ui).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Sync");
                 ui.label(RichText::new(self.local_path.display().to_string()).monospace());
@@ -2170,7 +2170,7 @@ impl FilesPane {
                 }
                 let pal = crate::theme::palette(ui.ctx());
                 if ui
-                    .button(RichText::new("Delete").color(pal.danger))
+                    .button(RichText::new("Delete").color(pal.bad))
                     .clicked()
                 {
                     answer = Some(true);
@@ -2456,7 +2456,7 @@ impl FilesPane {
             // (the pane with the keyboard: a marker and words, never the
             // colour alone - 012-ui M4)
             if focused {
-                ui.label(RichText::new("▶").strong().color(pal.text_strong));
+                ui.label(RichText::new("▶").strong().color(pal.ink));
             }
             match side {
                 Side::Pc | Side::Other => self.left_picker(ui, key, phones),
@@ -2473,7 +2473,7 @@ impl FilesPane {
                 }
             }
             if focused {
-                ui.label(RichText::new("(keyboard)").small().color(pal.text_weak));
+                ui.label(RichText::new("(keyboard)").small().color(pal.muted));
             }
             delayed_spinner(
                 ui,
@@ -2700,7 +2700,7 @@ impl FilesPane {
             ui.painter().rect_stroke(
                 t.rect.expand(1.0),
                 3.0,
-                egui::Stroke::new(2.0, pal.text_weak),
+                egui::Stroke::new(2.0, pal.muted),
                 egui::StrokeKind::Outside,
             );
         }
@@ -2783,7 +2783,7 @@ impl FilesPane {
             if let Some(h) = &self.hint
                 && focused_hint(side, h)
             {
-                ui.label(RichText::new(h).color(pal.text_strong));
+                ui.label(RichText::new(h).color(pal.ink));
             }
         });
     }
@@ -3323,7 +3323,7 @@ impl FilesPane {
                                             r.failed(),
                                             parts.join(", ")
                                         ))
-                                        .color(pal.error),
+                                        .color(pal.bad),
                                     );
                                     if ui
                                         .small_button(if t.open {
@@ -3355,7 +3355,7 @@ impl FilesPane {
                     {
                         // the errors per file: what failed and why (only the
                         // rows seen are laid out - up to 1000 of them)
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                        crate::ui::kit::group_frame(ui).show(ui, |ui| {
                             let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
                             egui::ScrollArea::vertical()
                                 .id_salt(("errors", t.id))

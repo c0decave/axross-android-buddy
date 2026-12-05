@@ -745,7 +745,7 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
                 ),
                 None => "Wi-Fi".into(),
             };
-            ui.label(RichText::new(t).small().color(pal.info))
+            ui.label(RichText::new(t).small().color(pal.cool))
                 .on_hover_text("Connected over the network (wireless debugging)");
             let tcpip = app.wifi.origin.get(&e.serial).is_some_and(|o| o.tcpip);
             if tcpip {
@@ -956,7 +956,8 @@ fn qr_tab(app: &mut App, ui: &mut Ui) {
     );
 }
 
-/// The code, black on white whatever the theme (scanners need it), with
+/// The code, dark on light whatever the theme (the qr_ink and qr_paper
+/// tokens) (scanners need it), with
 /// the four-module quiet zone around.
 fn draw_qr(ui: &mut Ui, q: &QrPairing) {
     let quiet = 4;
@@ -965,8 +966,9 @@ fn draw_qr(ui: &mut Ui, q: &QrPairing) {
     let side = module * n as f32;
     let (rect, r) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
     r.on_hover_text("Scan with the phone: Wireless debugging → Pair device with QR code");
+    let pal = crate::theme::palette(ui.ctx());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 0.0, crate::theme::QR_LIGHT);
+    p.rect_filled(rect, 0.0, pal.qr_paper);
     for y in 0..q.size {
         for x in 0..q.size {
             if q.modules[y * q.size + x] {
@@ -975,7 +977,7 @@ fn draw_qr(ui: &mut Ui, q: &QrPairing) {
                 p.rect_filled(
                     egui::Rect::from_min_size(min, egui::vec2(module, module)),
                     0.0,
-                    crate::theme::QR_DARK,
+                    pal.qr_ink,
                 );
             }
         }
@@ -1232,7 +1234,7 @@ fn tcpip_tab(app: &mut App, ui: &mut Ui) {
         RichText::new(
             "Careful: the phone then accepts ADB connections on this port from the whole network until it restarts. Any computer there can ask for access; the phone asks \"Allow USB debugging?\" for one it does not know - allow only your own. Use it on networks you trust, and switch back to USB when done.",
         )
-        .color(pal.danger),
+        .color(pal.bad),
     );
     ui.add_space(4.0);
     let usb: Vec<DeviceEntry> = app

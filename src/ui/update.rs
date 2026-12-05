@@ -251,7 +251,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                     "Check GitHub for new axross-android-buddy versions once a day? \
                      Only the request is sent - nothing about you or your phones.",
                 )
-                .color(pal.notice_text),
+                .color(pal.ink),
             );
             if ui.small_button("Yes, once a day").clicked() {
                 app.settings.update_check = Some(true);
@@ -272,7 +272,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
             if *manual {
                 notice(ui, false, |ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Looking for a new version…").color(pal.notice_text));
+                    ui.label(RichText::new("Looking for a new version…").color(pal.ink));
                 });
             }
         }
@@ -282,7 +282,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                     "axross-android-buddy {} is the newest version.",
                     env!("CARGO_PKG_VERSION")
                 ))
-                .color(pal.notice_text),
+                .color(pal.ink),
             );
             if ui.small_button("OK").clicked() {
                 next = Some(State::Idle);
@@ -297,7 +297,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                         "axross-android-buddy {} is available.",
                         offer.release.version
                     ))
-                    .color(pal.notice_text)
+                    .color(pal.ink)
                     .strong(),
                 );
                 if ui.small_button("Release notes…").clicked() {
@@ -317,7 +317,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                         }
                     }
                     Some(why) => {
-                        ui.label(RichText::new(why.as_str()).color(pal.notice_text));
+                        ui.label(RichText::new(why.as_str()).color(pal.ink));
                         ui.hyperlink_to("Download page", offer.release.page());
                     }
                 }
@@ -346,7 +346,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
             let cancel = cancel.clone();
             let version = offer.release.version;
             notice(ui, false, |ui| {
-                ui.label(RichText::new(format!("Updating to {version}…")).color(pal.notice_text));
+                ui.label(RichText::new(format!("Updating to {version}…")).color(pal.ink));
                 let f = if total > 0 {
                     done as f32 / total as f32
                 } else {
@@ -374,10 +374,10 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                         "axross-android-buddy {} is in place; it runs from the next start.",
                         i.version
                     ))
-                    .color(pal.notice_text),
+                    .color(pal.ink),
                 );
                 if let Some(n) = &i.note {
-                    ui.label(RichText::new(n.as_str()).color(pal.notice_text));
+                    ui.label(RichText::new(n.as_str()).color(pal.ink));
                 }
                 if ui
                     .small_button("Restart now")
@@ -395,7 +395,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
         State::Failed(e, page) => {
             let (e, page) = (e.clone(), page.clone());
             notice(ui, true, |ui| {
-                ui.label(RichText::new(e).color(pal.alert_text));
+                ui.label(RichText::new(e).color(pal.ink));
                 if let Some(p) = page {
                     ui.hyperlink_to("Download page", p);
                 }
@@ -418,25 +418,41 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
 /// One line of the bar on the notice's surface (`alert`: the alert's).
 fn notice(ui: &mut Ui, alert: bool, add: impl FnOnce(&mut Ui)) {
     let pal = crate::theme::palette(ui.ctx());
+    // (a banner of the design: an update is the program's news - cool;
+    // a failure stays as an error - bad)
     egui::Frame::new()
-        .fill(if alert { pal.alert_bg } else { pal.notice_bg })
-        .inner_margin(egui::Margin::symmetric(6, 3))
+        .fill(if alert { pal.bad_soft } else { pal.cool_soft })
+        .corner_radius(super::kit::radius(ui))
+        .inner_margin(egui::Margin::symmetric(12, 8))
         .show(ui, |ui| {
-            ui.horizontal_wrapped(add);
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                super::kit::icon(
+                    ui,
+                    if alert {
+                        super::kit::Icon::Alert
+                    } else {
+                        super::kit::Icon::Download
+                    },
+                    if alert { pal.bad } else { pal.cool },
+                );
+                add(ui)
+            });
         });
+    ui.add_space(4.0);
 }
 
-/// The Help menu (in the top bar): the version, the check by hand and the
-/// daily check's switch.
-pub fn help_menu(ui: &mut Ui, app: &mut super::App) {
-    ui.menu_button("Help", |ui| {
-        ui.label(format!(
-            "axross-android-buddy {}",
-            env!("CARGO_PKG_VERSION")
-        ));
-        ui.separator();
-        ui.menu_button("Keyboard shortcuts", super::shortcuts);
-        ui.separator();
+/// The update's part of the app menu (the `…` beside the wordmark): the
+/// version, the check by hand and the daily check's switch.
+pub fn help_items(ui: &mut Ui, app: &mut super::App) {
+    {
+        ui.label(
+            RichText::new(format!(
+                "axross-android-buddy {}",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .monospace(),
+        );
         let install = app.update.install.clone();
         match install {
             _ if !update::BUILT_IN => {
@@ -469,7 +485,7 @@ pub fn help_menu(ui: &mut Ui, app: &mut super::App) {
             }
         }
         ui.hyperlink_to("Releases on GitHub", update::RELEASES_PAGE);
-    });
+    }
 }
 
 /// The release notes of the offered version (plain text).

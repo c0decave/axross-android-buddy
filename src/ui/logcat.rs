@@ -340,10 +340,10 @@ pub fn clock(sec: u32) -> String {
 
 fn color(p: &crate::theme::Palette, l: Level) -> crate::theme::Colour {
     match l {
-        Level::Verbose => p.log_verbose,
-        Level::Debug => p.log_debug,
-        Level::Info => p.log_info,
-        Level::Warn => p.log_warn,
-        Level::Error | Level::Fatal => p.log_error,
+        Level::Verbose => p.muted,
+        Level::Debug => p.cool,
+        Level::Info => p.ok,
+        Level::Warn => p.warn,
+        Level::Error | Level::Fatal => p.bad,
     }
 }

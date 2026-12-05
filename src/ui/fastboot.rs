@@ -445,8 +445,7 @@ impl FbPane {
                     }
                     if ui
                         .button(
-                            RichText::new("Stop anyway")
-                                .color(crate::theme::palette(ui.ctx()).danger),
+                            RichText::new("Stop anyway").color(crate::theme::palette(ui.ctx()).bad),
                         )
                         .clicked()
                     {
@@ -502,7 +501,7 @@ impl FbPane {
                     .add_enabled(
                         ok,
                         egui::Button::new(
-                            RichText::new("Do it").color(crate::theme::palette(ui.ctx()).danger),
+                            RichText::new("Do it").color(crate::theme::palette(ui.ctx()).bad),
                         ),
                     )
                     .clicked()

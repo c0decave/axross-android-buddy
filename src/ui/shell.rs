@@ -159,7 +159,7 @@ impl ShellPane {
         let pal = crate::theme::palette(ui.ctx());
         // the shell's own surface
         egui::Frame::new()
-            .fill(pal.shell_bg)
+            .fill(pal.sunken)
             .inner_margin(4.0)
             .show(ui, |ui| {
                 egui::ScrollArea::both()
@@ -173,11 +173,11 @@ impl ShellPane {
                             let (shown, cut) = shown(t);
                             let mut rt = RichText::new(shown).monospace();
                             if *err {
-                                rt = rt.color(pal.shell_err);
+                                rt = rt.color(pal.bad);
                             } else if *cmd {
-                                rt = rt.strong().color(pal.shell_cmd);
+                                rt = rt.strong().color(pal.ink);
                             } else {
-                                rt = rt.color(pal.shell_text);
+                                rt = rt.color(pal.ink);
                             }
                             let r = ui.add(egui::Label::new(rt).extend());
                             if cut {

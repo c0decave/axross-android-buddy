@@ -928,7 +928,7 @@ impl BackupPane {
                         self.restore_confirm = true;
                     }
                 } else if self.restore_confirm && !busy {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    crate::ui::kit::group_frame(ui).show(ui, |ui| {
                         ui.label(format!("Write up to {n} SMS into the phone's message store? The phone asks first; SMS already there are skipped. Your messaging app has to be made the default again afterwards."));
                         ui.horizontal(|ui| {
                             if ui.button("Restore").clicked() {
@@ -1100,7 +1100,7 @@ impl BackupPane {
         if let Some(e) = self.calls_error.clone() {
             match e {
                 CallError::Permission { text, grant_to } => {
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                    crate::ui::kit::group_frame(ui).show(ui, |ui| {
                         ui.label(RichText::new("No access to the call log").strong());
                         ui.label(text);
                         if let Some(pkg) = grant_to
@@ -1218,7 +1218,7 @@ impl BackupPane {
                             ui.label(backup::utc_text((c.date / 1000) as i64));
                             let color = match c.kind {
                                 CallKind::Missed | CallKind::Rejected | CallKind::Blocked => {
-                                    Some(crate::theme::palette(ui.ctx()).error)
+                                    Some(crate::theme::palette(ui.ctx()).bad)
                                 }
                                 _ => None,
                             };
@@ -1274,7 +1274,7 @@ impl BackupPane {
 }
 
 fn notice(ui: &mut Ui, text: &str) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    crate::ui::kit::group_frame(ui).show(ui, |ui| {
         ui.label(RichText::new(text).color(crate::theme::palette(ui.ctx()).warn));
     });
 }
@@ -1324,7 +1324,7 @@ fn progress_ui(ui: &mut Ui, r: &Running) {
 }
 
 fn plan_ui(ui: &mut Ui, p: &Plan, privacy: bool) {
-    egui::Frame::group(ui.style()).show(ui, |ui| {
+    crate::ui::kit::group_frame(ui).show(ui, |ui| {
         ui.label(RichText::new("What would be copied").strong());
         ui.label(p.summary());
         for (k, s) in p.sources.iter().enumerate() {

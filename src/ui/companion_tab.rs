@@ -497,7 +497,7 @@ impl CompanionPane {
                     return;
                 };
                 // --- status
-                ui.heading("Status");
+                crate::ui::kit::section(ui, "Status");
                 egui::Grid::new("companion-status")
                     .num_columns(2)
                     .striped(true)
@@ -594,7 +594,7 @@ impl CompanionPane {
                         ui.strong("Last error");
                         match &self.last_error {
                             Some(e) => {
-                                ui.colored_label(pal.error, e);
+                                ui.colored_label(pal.bad, e);
                             }
                             None => {
                                 ui.label("-");
@@ -607,11 +607,11 @@ impl CompanionPane {
                 }
                 ui.add_space(6.0);
                 // --- install
-                ui.heading("Install");
+                crate::ui::kit::section(ui, "Install");
                 self.install_ui(ui, &p, v, ask, &mut out);
                 ui.add_space(6.0);
                 // --- switches
-                ui.heading("Switches");
+                crate::ui::kit::section(ui, "Switches");
                 ui.label(
                     RichText::new(
                         "The phone's user turns these on in the companion app - never this computer. Remote control stays off until it is turned on there: \"Open the switch on the phone\" shows it, one tap.",
@@ -662,15 +662,15 @@ impl CompanionPane {
                 }
                 ui.add_space(6.0);
                 // --- permissions
-                ui.heading("Android permissions");
+                crate::ui::kit::section(ui, "Android permissions");
                 self.permissions_ui(ui, jobs, key, dev, &p);
                 ui.add_space(6.0);
                 // --- services
-                ui.heading("Services");
+                crate::ui::kit::section(ui, "Services");
                 self.services_ui(ui, jobs, key, dev, &p, v);
                 ui.add_space(6.0);
                 // --- diagnostics
-                ui.heading("Sessions");
+                crate::ui::kit::section(ui, "Sessions");
                 egui::Grid::new("companion-sessions")
                     .num_columns(2)
                     .striped(true)

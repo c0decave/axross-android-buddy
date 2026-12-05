@@ -246,7 +246,7 @@ fn verdict_text(ui: &Ui, v: Verdict) -> RichText {
     let pal = crate::theme::palette(ui.ctx());
     match v {
         Verdict::Pass => RichText::new("ok").color(pal.ok),
-        Verdict::Fail => RichText::new("NOT STOCK").color(pal.error).strong(),
+        Verdict::Fail => RichText::new("NOT STOCK").color(pal.bad).strong(),
         Verdict::Unknown => RichText::new("unknown").color(pal.warn).strong(),
     }
 }
@@ -536,7 +536,7 @@ impl BootUi {
         let Some(w) = &self.wizard else { return false };
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.heading(w.kind.map(Kind::title).unwrap_or(""));
+            crate::ui::kit::section(ui, w.kind.map(Kind::title).unwrap_or(""));
             ui.label(
                 RichText::new(format!("phone {}", w.serial))
                     .monospace()
@@ -1514,7 +1514,7 @@ impl BootUi {
     // --- the sideload view (a phone in state "sideload") ---
 
     pub fn sideload_view(&mut self, ui: &mut Ui, jobs: &Jobs, adb: &Adb, entry: &DeviceEntry) {
-        ui.heading("Sideload");
+        crate::ui::kit::section(ui, "Sideload");
         ui.label("The phone waits in recovery's \"Apply update from ADB\".");
         let busy = self.busy_ui();
         let matches = self
@@ -1620,7 +1620,7 @@ impl BootUi {
             }
             w.waiting_for = None;
         }
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        crate::ui::kit::group_frame(ui).show(ui, |ui| {
             if !self.header(ui, jobs) {
                 return;
             }
@@ -2282,7 +2282,7 @@ impl BootUi {
                     .add_enabled(
                         a.typed == a.serial,
                         egui::Button::new(
-                            RichText::new("Write it").color(crate::theme::palette(ui.ctx()).danger),
+                            RichText::new("Write it").color(crate::theme::palette(ui.ctx()).bad),
                         ),
                     )
                     .clicked()

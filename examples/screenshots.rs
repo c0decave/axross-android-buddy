@@ -95,17 +95,19 @@ fn main() {
         session(a).device.is_some()
     });
 
+    // (0.2.0: the design's Graphite and Daylight, High contrast, and a
+    // theme of 0.1 in the new system - Neon Dusk)
     let shots: [(&str, &str, Shot); 10] = [
-        ("screen", "dark", Shot::Screen),
-        ("files", "light", Shot::Files),
+        ("screen", "graphite", Shot::Screen),
+        ("files", "daylight", Shot::Files),
         ("apps", "neon-dusk", Shot::Apps),
-        ("messages", "dark", Shot::Messages),
-        ("companion", "light", Shot::Companion),
-        ("network", "light", Shot::Network),
-        ("certificates", "neon-dusk", Shot::Certs),
-        ("modem", "dark", Shot::Modem),
-        ("phones", "light", Shot::Phones),
-        ("settings", "dark", Shot::Settings),
+        ("messages", "graphite", Shot::Messages),
+        ("companion", "daylight", Shot::Companion),
+        ("network", "daylight", Shot::Network),
+        ("certificates", "high-contrast", Shot::Certs),
+        ("modem", "graphite", Shot::Modem),
+        ("phones", "daylight", Shot::Phones),
+        ("settings", "graphite", Shot::Settings),
     ];
     for (name, theme, shot) in shots {
         prepare(&mut h, theme, shot);
@@ -380,21 +382,8 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             until_label(h, "ACCESS_FINE_LOCATION");
         }
         Shot::Settings => {
+            // (0.2.0: Settings is a page - its themes as previews)
             until_label(h, "Neon Dusk");
-            settle(h);
-            // moved beside the phone and made tall enough for every theme,
-            // as a user would drag it
-            let r = h.get_by_label("Settings").rect();
-            let grab = pos2(r.center().x, r.top() + 16.0);
-            let right = SIZE[0] - 24.0;
-            drag(h, grab, grab + vec2(right - r.right(), 50.0 - r.top()));
-            settle(h);
-            let r = h.get_by_label("Settings").rect();
-            drag(
-                h,
-                r.right_bottom() - vec2(3.0, 3.0),
-                pos2(r.right() - 3.0, 780.0),
-            );
         }
         Shot::Messages => {
             {

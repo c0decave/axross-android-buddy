@@ -22,8 +22,9 @@ use buddy_messages::{Contact, Entry, Message, Summary, Thread};
 use egui::{RichText, Ui};
 
 use super::error_label;
+use super::kit::{self, Banner, Chip, Icon};
 use crate::jobs::{DeviceKey, Jobs};
-use crate::messages::{self, Before, Load, MsgCmd, MsgEvent, MsgHandle, Part};
+use crate::messages::{self, Before, Load, MsgCmd, MsgEvent, MsgHandle, Part, SimChoice};
 
 /// Said in an opened conversation with no SMS or MMS (MR-M3: on a phone
 /// with RCS, the chats live in Google Messages, not in Android's store).
@@ -38,26 +39,35 @@ pub fn privacy_banner(ui: &mut Ui, privacy: &mut bool) {
     if !*privacy {
         return;
     }
-    let warn = crate::theme::palette(ui.ctx()).warn;
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.colored_label(warn, PRIVACY_ON);
-            if ui
-                .button("Show them")
-                .on_hover_text("Turns privacy mode off")
-                .clicked()
-            {
-                *privacy = false;
-            }
-        });
-    });
+    if kit::banner(ui, Banner::Warn, PRIVACY_ON, &["Show them"], false).is_some() {
+        *privacy = false;
+    }
+    ui.add_space(4.0);
 }
 
+/// What the list shows: the conversations ("Chats"), the contacts, the
+/// outbox (when it holds something).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
     Threads,
     Contacts,
+    Outbox,
 }
+
+/// What the page header's tools asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderOut {
+    New,
+    Connect,
+    Reload,
+    Sources,
+}
+
+/// A conversation row's height (DESIGN.md 2.4).
+pub const CONV_ROW_H: f32 = 64.0;
+/// A bubble's corners, and its tail's.
+const BUBBLE_R: u8 = kit::BUBBLE_RADIUS;
+const BUBBLE_T: u8 = kit::BUBBLE_TAIL;
 
 /// Where the conversations shown come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +180,46 @@ pub struct MessagesPane {
     pub loading_rcs: bool,
     /// The question before the root read is open.
     pub rcs_ask: bool,
+    // --- 0.2.0: the reworked page ---
+    /// The send check for every send (the setting): off, a reply in a
+    /// known one-to-one conversation goes without it.
+    pub send_check_known: bool,
+    /// Enter sends (else Ctrl+Enter).
+    pub enter_sends: bool,
+    /// The phone, as the settings key its choices (a hash of its serial).
+    pub phone_hash: String,
+    /// The search's text (Ctrl+F), and its focus asked for.
+    pub search: String,
+    pub focus_search: bool,
+    /// A new message is being written (the To field with chips).
+    pub composing: bool,
+    pub to_input: String,
+    focus_to: bool,
+    /// The phone's SIMs (`telephony.info`), the phone's default for new
+    /// messages and this conversation's choice (from the settings).
+    pub sims: Vec<SimChoice>,
+    pub sim_default: Option<i64>,
+    pub sim_for: Option<i64>,
+    sim_picked: Option<(Option<u64>, Option<i64>)>,
+    /// The Sources dialog is open.
+    pub show_sources: bool,
+    /// The pinned conversations (thread ids, from the settings).
+    pub pinned: Vec<u64>,
+    pinned_changed: bool,
+    pick: Option<Thread>,
+    want_older: bool,
+    /// Load older: the first message shown, kept in place.
+    anchor: Option<u64>,
+    scroll_set: Option<f32>,
+    scroll_to_msg: Option<u64>,
+    hit: Option<u64>,
+    compose_h: f32,
+    /// The outbox entry picked (its client_ref).
+    pub outbox_pick: Option<String>,
+    /// An RCS chat answered by SMS.
+    pub reply_by_sms: bool,
+    /// The check strip's Send now takes the focus (once).
+    check_focus: bool,
 }
 
 impl Default for MessagesPane {
@@ -221,6 +271,31 @@ impl Default for MessagesPane {
             rcs_error: None,
             loading_rcs: false,
             rcs_ask: false,
+            send_check_known: true,
+            enter_sends: true,
+            phone_hash: String::new(),
+            search: String::new(),
+            focus_search: false,
+            composing: false,
+            to_input: String::new(),
+            focus_to: false,
+            sims: Vec::new(),
+            sim_default: None,
+            sim_for: None,
+            sim_picked: None,
+            show_sources: false,
+            pinned: Vec::new(),
+            pinned_changed: false,
+            pick: None,
+            want_older: false,
+            anchor: None,
+            scroll_set: None,
+            scroll_to_msg: None,
+            hit: None,
+            compose_h: 96.0,
+            outbox_pick: None,
+            reply_by_sms: false,
+            check_focus: false,
         }
     }
 }
@@ -323,6 +398,9 @@ impl MessagesPane {
     /// copy's and Google Messages' are here already).
     fn open_thread(&mut self, t: &Thread) {
         self.selected = Some(t.id);
+        self.composing = false;
+        self.reply_by_sms = false;
+        self.hit = None;
         self.messages.clear();
         self.older = None;
         self.to = t.addresses.join(", ");
@@ -602,6 +680,7 @@ impl MessagesPane {
                     Err(e) => self.rcs_error = Some(e),
                 }
             }
+            MsgEvent::Sims(list) => self.sims = list,
             MsgEvent::SendEnded(client_ref) => {
                 if self.pending.as_deref() == Some(client_ref.as_str()) {
                     self.pending = None;
@@ -648,6 +727,7 @@ impl MessagesPane {
             again,
             client_ref: buddy_companion::auth::client_ref(),
         });
+        self.check_focus = true;
     }
 
     #[doc(hidden)]
@@ -669,10 +749,12 @@ impl MessagesPane {
                     return;
                 }
                 let r = c.client_ref.clone();
+                let sub_id = self.sub_id();
                 if self.cmd(MsgCmd::Send {
                     client_ref: c.client_ref,
                     recipients: c.recipients,
                     text: c.text,
+                    sub_id,
                 }) {
                     self.pending = Some(r);
                 }
@@ -710,60 +792,291 @@ impl MessagesPane {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+    /// New message (Ctrl+N): the right side becomes a new conversation
+    /// with a To field of chips.
+    pub fn new_message(&mut self) {
+        self.view = View::Threads;
+        self.selected = None;
+        self.messages.clear();
+        self.older = None;
+        self.loading_messages = false;
+        self.to.clear();
+        self.to_input.clear();
+        self.composing = true;
+        self.focus_to = true;
+        if let Some(h) = &self.handle {
+            let _ = h.send(MsgCmd::Close);
+        }
+    }
+
+    /// The conversation open now (the source's list).
+    fn open_thread_ref(&self) -> Option<&Thread> {
+        let id = self.selected?;
+        let list = if self.source == Source::Phone {
+            &self.threads
+        } else {
+            &self.src_threads
+        };
+        list.iter().find(|t| t.id == id)
+    }
+
+    /// Whether the send check may be left out for this send: only when the
+    /// setting says so, for a reply (not "Send again") to the one number of
+    /// a known one-to-one conversation of Android's store. Groups and new
+    /// numbers always ask (0.2.0, the user's decision).
+    pub fn may_skip_check(&self, c: &Confirm) -> bool {
+        if self.send_check_known || c.again.is_some() || c.recipients.len() != 1 {
+            return false;
+        }
+        if self.source != Source::Phone {
+            return false;
+        }
+        self.open_thread_ref().is_some_and(|t| {
+            t.addresses.len() == 1 && same_number(&t.addresses[0], &c.recipients[0])
+        })
+    }
+
+    /// The compose box's send (Enter or the Send button): the one question
+    /// (the check strip) - or, for a known one-to-one conversation with the
+    /// check switched off, the same path answered yes at once.
+    pub fn send_from_compose(&mut self) {
+        self.ask_send(parse_recipients(&self.to), self.text.clone(), None);
+        if let Some(c) = &self.confirm
+            && self.may_skip_check(c)
+        {
+            self.confirm_yes();
+        }
+    }
+
+    /// The page header's tools (right to left: the primary last): New
+    /// message, Reload, Sources, the privacy switch.
+    pub fn header_tools(&mut self, ui: &mut Ui) -> Option<HeaderOut> {
+        let mut out = None;
+        if kit::primary_icon_button(ui, true, Icon::Plus, "New message")
+            .on_hover_text("Write to anyone (Ctrl+N)")
+            .clicked()
+        {
+            out = Some(HeaderOut::New);
+        }
+        let (icon_name, what) = if self.handle.is_none() {
+            ("Connect to the companion", HeaderOut::Connect)
+        } else if self.connected {
+            (
+                "Reload: the conversations, the contacts and the open conversation",
+                HeaderOut::Reload,
+            )
+        } else {
+            ("Connect now", HeaderOut::Reload)
+        };
+        if kit::icon_button(ui, Icon::Refresh, icon_name).clicked() {
+            out = Some(what);
+        }
+        if ui
+            .button(kit::medium("Sources"))
+            .on_hover_text("Where the messages come from: SMS and MMS, and RCS (opt in)")
+            .clicked()
+        {
+            out = Some(HeaderOut::Sources);
+        }
+        kit::switch(ui, &mut self.privacy, "Privacy mode")
+            .on_hover_text("Hides numbers, names and texts in Messages");
+        out
+    }
+
+    /// What the header's tools asked for.
+    pub fn header_action(&mut self, o: HeaderOut, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        match o {
+            HeaderOut::New => self.new_message(),
+            HeaderOut::Connect => self.start(jobs, key, dev),
+            HeaderOut::Reload => self.reload(jobs, key, dev),
+            HeaderOut::Sources => self.show_sources = true,
+        }
+    }
+
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        st: &mut crate::settings::Settings,
+    ) {
+        // (the phone's pinned conversations and SIM choices, from the
+        // settings: ids only)
+        self.pinned = st.pinned.get(&self.phone_hash).cloned().unwrap_or_default();
+        self.sim_default = st.sims.get(&format!("{}:", self.phone_hash)).copied();
+        self.sim_for = self
+            .selected
+            .and_then(|t| st.sims.get(&format!("{}:{t}", self.phone_hash)).copied());
         if let Some(d) = self.untrusted.clone()
             && self.accept != buddy_companion::setup::digest_bytes(&d)
         {
             // (review 1, M3: one build, one phone, this run - never saved)
-            ui.label(
-                RichText::new(format!(
+            if kit::banner(
+                ui,
+                Banner::Warn,
+                &format!(
                     "The companion on this phone is not a released build. SHA-256: {d}. \
                      Accept it only if you built it yourself or know who did: whoever made it \
                      reads and sends this phone's messages."
-                ))
-                .color(crate::theme::palette(ui.ctx()).warn),
-            );
-            if ui
-                .button("Accept this build for this phone until the program ends")
-                .clicked()
+                ),
+                &["Accept this build for this phone until the program ends"],
+                false,
+            )
+            .is_some()
             {
                 self.accept = buddy_companion::setup::digest_bytes(&d);
                 self.stop();
                 self.start(jobs, key, dev);
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            if self.handle.is_none() {
-                if ui.button("Connect to the companion").clicked() {
-                    self.start(jobs, key, dev);
-                }
+        privacy_banner(ui, &mut self.privacy);
+        self.notice_line(ui);
+        self.missing_card(ui, jobs, key, dev);
+        if !self.corrupt.is_empty() {
+            kit::banner(
+                ui,
+                Banner::Bad,
+                &format!(
+                    "{} outbox file(s) could not be read and were set aside (.corrupt).",
+                    self.corrupt.len()
+                ),
+                &[],
+                false,
+            );
+        }
+        if self.handle.is_none() && self.threads.is_empty() {
+            if kit::empty_state(
+                ui,
+                Icon::Companion,
+                "The companion is not connected",
+                "Messages are read through the companion app on the phone. Connect to the companion to see the conversations.",
+                Some("Connect to the companion"),
+            ) {
+                self.start(jobs, key, dev);
+            }
+            self.dialogs(ui.ctx());
+            return;
+        }
+        self.source_note(ui);
+        self.panes(ui);
+        self.apply_pick();
+        // (the choices kept: pinned conversations, SIMs)
+        if self.pinned_changed {
+            self.pinned_changed = false;
+            if self.pinned.is_empty() {
+                st.pinned.remove(&self.phone_hash);
             } else {
-                ui.label(if self.connected {
-                    "connected"
-                } else {
-                    "not connected"
-                });
-                // (MR-M1: read everything again; not connected: now)
-                let (label, hover) = if self.connected {
-                    (
-                        "⟳ Reload",
-                        "Read the conversations, the contacts and the open conversation again",
-                    )
-                } else {
-                    ("Connect now", "Connect to the companion again now")
-                };
-                if ui.button(label).on_hover_text(hover).clicked() {
-                    self.reload(jobs, key, dev);
+                st.pinned
+                    .insert(self.phone_hash.clone(), self.pinned.clone());
+            }
+        }
+        if let Some((thread, sub)) = self.sim_picked.take() {
+            let k = match thread {
+                Some(t) => format!("{}:{t}", self.phone_hash),
+                None => format!("{}:", self.phone_hash),
+            };
+            match sub {
+                Some(s) => {
+                    st.sims.insert(k, s);
                 }
-                if !self.detail.is_empty() {
-                    ui.label(RichText::new(self.said(&self.detail)).weak());
+                None => {
+                    st.sims.remove(&k);
                 }
             }
-            ui.separator();
-            ui.selectable_value(&mut self.view, View::Threads, "Conversations");
-            if ui
-                .selectable_value(&mut self.view, View::Contacts, "Contacts")
-                .clicked()
+        }
+        self.dialogs(ui.ctx());
+    }
+
+    /// The two panes: the list (Chats, Contacts, Outbox; the search; the
+    /// diagnostics) and the conversation (or a new message, or an outbox
+    /// entry explained).
+    fn panes(&mut self, ui: &mut Ui) {
+        let h = ui.available_height().max(320.0);
+        let w = ui.available_width();
+        let list_w = if w < 900.0 { 280.0 } else { 336.0 };
+        let p = kit::pal(ui);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.allocate_ui_with_layout(
+                egui::vec2(list_w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_size(egui::vec2(list_w, h));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    self.list_column(ui, h);
+                },
+            );
+            let (sep, _) = ui.allocate_exact_size(egui::vec2(1.0, h), egui::Sense::hover());
+            ui.painter().vline(
+                sep.center().x,
+                sep.y_range(),
+                egui::Stroke::new(1.0, p.rule),
+            );
+            let rw = ui.available_width();
+            ui.allocate_ui_with_layout(
+                egui::vec2(rw, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_size(egui::vec2(rw, h));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 16,
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                        })
+                        .show(ui, |ui| {
+                            if self.view == View::Outbox && self.outbox_pick.is_some() {
+                                self.outbox_detail(ui);
+                            } else {
+                                self.thread_column(ui, h);
+                            }
+                        });
+                },
+            );
+        });
+    }
+
+    /// The conversations and the thread in one view (the tests' entry and
+    /// the page's body).
+    pub fn threads_view(&mut self, ui: &mut Ui) {
+        self.panes(ui);
+        self.apply_pick();
+    }
+
+    fn apply_pick(&mut self) {
+        if let Some(t) = self.pick.take() {
+            self.composing = false;
+            self.open_thread(&t);
+        }
+        if std::mem::take(&mut self.want_older)
+            && let (Some(thread), Some(before)) = (self.selected, self.older.clone())
+            && self.cmd(MsgCmd::Older { thread, before })
+        {
+            self.loading_messages = true;
+            // (the place is kept: the first message shown stays where it
+            // is once the page arrives)
+            self.anchor = self.messages.first().map(|m| m.id);
+        }
+    }
+
+    /// The left column: the segmented view, the search, the list, the
+    /// diagnostics line.
+    fn list_column(&mut self, ui: &mut Ui, h: f32) {
+        let open: usize = self.open_outbox().len();
+        let mut v = self.view;
+        let outbox_label = format!("Outbox {open}");
+        let mut choices: Vec<(View, &str)> =
+            vec![(View::Threads, "Chats"), (View::Contacts, "Contacts")];
+        if open > 0 || self.view == View::Outbox {
+            choices.push((View::Outbox, outbox_label.as_str()));
+        }
+        ui.add_space(2.0);
+        if kit::segmented(ui, "msg-view", &mut v, &choices) {
+            self.view = v;
+            if v == View::Contacts
                 && self.contacts.is_empty()
                 && !self.loading_contacts
                 && self.connected
@@ -771,112 +1084,1561 @@ impl MessagesPane {
             {
                 self.loading_contacts = true;
             }
-            ui.separator();
-            ui.checkbox(&mut self.privacy, "Privacy mode")
-                .on_hover_text("Hides numbers, names and texts in this tab");
-        });
-        privacy_banner(ui, &mut self.privacy);
-        self.notice_line(ui);
-        self.missing_card(ui, jobs, key, dev);
-        if self.view == View::Threads {
-            self.source_row(ui);
-            self.why_card(ui);
         }
-        if !self.corrupt.is_empty() {
-            error_label(
-                ui,
-                &format!(
-                    "{} outbox file(s) could not be read and were set aside (.corrupt).",
-                    self.corrupt.len()
-                ),
+        ui.add_space(kit::SPACE[2]);
+        self.search_field(ui);
+        ui.add_space(kit::SPACE[1]);
+        let diag_h = 96.0;
+        let list_h = (h - 120.0 - diag_h).max(120.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), list_h),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_height(list_h);
+                match self.view {
+                    View::Threads if !self.search.trim().is_empty() && !self.privacy => {
+                        self.search_results(ui)
+                    }
+                    View::Threads => self.conversation_list(ui),
+                    View::Contacts => self.contacts_view(ui),
+                    View::Outbox => self.outbox_list(ui),
+                }
+            },
+        );
+        kit::hairline(ui);
+        self.diagnostics(ui);
+    }
+
+    /// The search field (Ctrl+F): names, numbers and texts of what was
+    /// read; off in privacy mode (results would show texts).
+    fn search_field(&mut self, ui: &mut Ui) {
+        let p = kit::pal(ui);
+        ui.horizontal(|ui| {
+            kit::icon(ui, Icon::Search, p.muted);
+            let hint = if self.privacy {
+                "Search is off in privacy mode"
+            } else {
+                "Search names, numbers, texts"
+            };
+            let r = ui.add_enabled(
+                !self.privacy,
+                egui::TextEdit::singleline(&mut self.search)
+                    .hint_text(hint)
+                    .desired_width(ui.available_width() - 4.0),
+            );
+            let r = r.on_hover_text("Search (Ctrl+F); Esc clears it");
+            if std::mem::take(&mut self.focus_search) {
+                r.request_focus();
+            }
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.search.clear();
+            }
+        });
+    }
+
+    /// The search over what was read (the conversations' names, numbers
+    /// and last lines, the open conversation's messages, the contacts):
+    /// a few thousand strings, matched in well under a frame - no worker
+    /// needed for them, nothing read from the phone.
+    fn search_results(&mut self, ui: &mut Ui) {
+        let p = kit::pal(ui);
+        let q = self.search.trim().to_lowercase();
+        let hit = |t: &str| t.to_lowercase().contains(&q);
+        let threads: Vec<Thread> = self
+            .threads
+            .iter()
+            .filter(|t| hit(&t.title) || t.addresses.iter().any(|a| hit(a)) || hit(&t.snippet))
+            .take(200)
+            .cloned()
+            .collect();
+        let msgs: Vec<(u64, String, u64)> = self
+            .messages
+            .iter()
+            .filter(|m| hit(&m.body))
+            .take(200)
+            .map(|m| (m.id, m.body.clone(), m.date))
+            .collect();
+        let contacts: Vec<(String, String)> = self
+            .contacts
+            .iter()
+            .filter(|c| hit(&c.name) || c.numbers.iter().any(|(n, _, _)| hit(n)))
+            .filter(|c| {
+                !self.threads.iter().any(|t| {
+                    t.addresses.len() == 1
+                        && c.numbers.iter().any(|(n, norm, _)| {
+                            same_number(&t.addresses[0], if norm.is_empty() { n } else { norm })
+                        })
+                })
+            })
+            .take(50)
+            .filter_map(|c| {
+                c.numbers.first().map(|(n, norm, _)| {
+                    (
+                        c.name.clone(),
+                        if norm.is_empty() {
+                            n.clone()
+                        } else {
+                            norm.clone()
+                        },
+                    )
+                })
+            })
+            .collect();
+        ui.label(kit::meta(
+            ui,
+            format!(
+                "Searched {} conversations and {} loaded messages. Older messages on the phone are not searched.",
+                self.threads.len(),
+                self.messages.len()
+            ),
+        ));
+        egui::ScrollArea::vertical()
+            .id_salt("msg-search")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if threads.is_empty() && msgs.is_empty() && contacts.is_empty() {
+                    ui.label(kit::secondary(ui, "Nothing matches."));
+                }
+                if !threads.is_empty() {
+                    kit::group_label(ui, "Conversations");
+                    for t in &threads {
+                        if self.conv_row(ui, t).clicked() {
+                            self.pick = Some(t.clone());
+                        }
+                    }
+                }
+                if !msgs.is_empty() {
+                    kit::group_label(ui, "Messages in this conversation");
+                    for (id, body, date) in &msgs {
+                        let (rect, r) = kit::list_row(ui, 48.0, false, body);
+                        let painter = ui.painter_at(rect);
+                        let line = one_line(body, 120);
+                        let job = highlight(&line, &q, &p, ui.style());
+                        let g = ui.painter().layout_job(job);
+                        painter.galley(rect.left_top() + egui::vec2(12.0, 6.0), g, p.ink);
+                        painter.text(
+                            rect.left_bottom() + egui::vec2(12.0, -6.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            when_long(*date),
+                            egui::FontId::monospace(11.0),
+                            p.muted,
+                        );
+                        if r.clicked() {
+                            self.scroll_to_msg = Some(*id);
+                        }
+                    }
+                }
+                if !contacts.is_empty() {
+                    kit::group_label(ui, "Contacts");
+                    for (name, number) in &contacts {
+                        let (rect, r) = kit::list_row(ui, 40.0, false, name);
+                        ui.painter().text(
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{name}  ·  No conversation yet"),
+                            egui::FontId::proportional(14.0),
+                            p.ink,
+                        );
+                        if r.clicked() {
+                            self.open_number(number);
+                            self.search.clear();
+                        }
+                    }
+                }
+            });
+    }
+
+    /// The conversation list: pinned on top, then recent; each row 64 pt
+    /// with its avatar, name, time, last line, chips and unread count -
+    /// only the rows in view are laid out.
+    fn conversation_list(&mut self, ui: &mut Ui) {
+        if let Some(t) = self.threads_state() {
+            if self.loading_threads && self.threads.is_empty() && self.source == Source::Phone {
+                ui.label(kit::secondary(ui, t));
+                kit::skeleton_rows(ui, 6, CONV_ROW_H, true);
+                return;
+            }
+            ui.add(egui::Label::new(kit::meta(ui, t)).wrap());
+        }
+        let list: Vec<Thread> = {
+            let src = if self.source == Source::Phone {
+                &self.threads
+            } else {
+                &self.src_threads
+            };
+            let mut pinned: Vec<Thread> = src
+                .iter()
+                .filter(|t| self.pinned.contains(&t.id))
+                .cloned()
+                .collect();
+            let rest = src.iter().filter(|t| !self.pinned.contains(&t.id)).cloned();
+            pinned.extend(rest);
+            pinned
+        };
+        let n_pinned = list.iter().filter(|t| self.pinned.contains(&t.id)).count();
+        egui::ScrollArea::vertical()
+            .id_salt("threads")
+            .auto_shrink([false, false])
+            .show_rows(ui, CONV_ROW_H, list.len(), |ui, range| {
+                for (k, t) in list[range.clone()].iter().enumerate() {
+                    let i = range.start + k;
+                    let r = self.conv_row(ui, t);
+                    let r = if self.privacy {
+                        r.on_hover_text("Hidden by privacy mode")
+                    } else if i < n_pinned {
+                        r.on_hover_text("Pinned: right-click to unpin")
+                    } else {
+                        r
+                    };
+                    if r.clicked() {
+                        self.pick = Some(t.clone());
+                    }
+                    r.context_menu(|ui| {
+                        let pinned = self.pinned.contains(&t.id);
+                        if ui
+                            .button(if pinned { "Unpin" } else { "Pin to the top" })
+                            .clicked()
+                        {
+                            if pinned {
+                                self.pinned.retain(|x| *x != t.id);
+                            } else {
+                                self.pinned.push(t.id);
+                            }
+                            self.pinned_changed = true;
+                            ui.close();
+                        }
+                    });
+                }
+            });
+    }
+
+    /// A conversation row (64 pt): avatar (initials in a stable hue; two
+    /// overlapped for a group; a neutral person in privacy mode), the name
+    /// and time, the last line, the chips (Group, RCS, MMS) and the unread
+    /// count. Named for a screen reader as "name, N new: line".
+    fn conv_row(&self, ui: &mut Ui, t: &Thread) -> egui::Response {
+        let p = kit::pal(ui);
+        let group = t.addresses.len() > 1;
+        let title = if self.privacy && t.addresses.is_empty() && !t.title.is_empty() {
+            // (the chat copy knows names only: hidden too)
+            "•••".to_owned()
+        } else if self.privacy {
+            t.addresses
+                .iter()
+                .map(|a| masked_number(a))
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else {
+            t.title.clone()
+        };
+        // (the companion could not read who it is with: said, never an
+        // empty row - MR-M4)
+        let title = if title.is_empty() {
+            "(no number)".to_owned()
+        } else {
+            title
+        };
+        let snippet = one_line(&t.snippet, 200);
+        let sel = self.selected == Some(t.id);
+        let name = match t.unread {
+            0 if self.privacy => format!("{title}: hidden by privacy mode"),
+            0 => format!("{title}: {snippet}"),
+            n if self.privacy => format!("{title}, {n} new: hidden by privacy mode"),
+            n => format!("{title}, {n} new: {snippet}"),
+        };
+        let (rect, r) = kit::list_row(ui, CONV_ROW_H, sel, &name);
+        if !ui.is_rect_visible(rect) {
+            return r;
+        }
+        let painter = ui.painter_at(rect);
+        // the avatar
+        let c = egui::pos2(rect.left() + 12.0 + 18.0, rect.center().y);
+        let key = t.addresses.first().map(String::as_str).unwrap_or(&t.title);
+        let letters = kit::initials(&t.title);
+        if group && !self.privacy {
+            let second = t.addresses.get(1).map(String::as_str).unwrap_or("");
+            kit::paint_avatar(
+                &painter,
+                &p,
+                c + egui::vec2(5.0, 5.0),
+                13.0,
+                None,
+                kit::avatar_hue(second),
+                false,
+            );
+            painter.circle_stroke(
+                c + egui::vec2(-4.0, -4.0),
+                14.0,
+                egui::Stroke::new(2.0, p.bg),
+            );
+            kit::paint_avatar(
+                &painter,
+                &p,
+                c + egui::vec2(-4.0, -4.0),
+                13.0,
+                letters.as_deref(),
+                kit::avatar_hue(key),
+                false,
+            );
+        } else {
+            kit::paint_avatar(
+                &painter,
+                &p,
+                c,
+                18.0,
+                letters.as_deref(),
+                kit::avatar_hue(key),
+                self.privacy,
             );
         }
-        self.outbox_strip(ui);
-        match self.view {
-            View::Threads => self.threads_view(ui),
-            View::Contacts => self.contacts_view(ui),
+        let x = rect.left() + 12.0 + 36.0 + 12.0;
+        let right = rect.right() - 12.0;
+        // the time (mono), top right
+        let time = when_short(t.date);
+        let tg = painter.layout_no_wrap(time, egui::FontId::monospace(11.0), p.muted);
+        let tw = tg.size().x;
+        painter.galley(egui::pos2(right - tw, rect.top() + 12.0), tg, p.muted);
+        // the name (500 when unread)
+        let name_text = if t.unread > 0 {
+            kit::medium(&title).color(p.ink)
+        } else {
+            egui::RichText::new(&title).color(p.ink)
+        };
+        let ng = egui::WidgetText::from(name_text).into_galley(
+            ui,
+            Some(egui::TextWrapMode::Truncate),
+            (right - tw - 8.0 - x).max(10.0),
+            egui::TextStyle::Body,
+        );
+        painter.galley(egui::pos2(x, rect.top() + 10.0), ng, p.ink);
+        // the line below: the last message (or a fixed hatch), chips and
+        // the count at the right
+        let mut chips_w = 0.0;
+        let mut chip_x = right;
+        let line_y = rect.bottom() - 12.0 - 16.0;
+        if t.unread > 0 {
+            let cr = kit::paint_count(ui, &painter, egui::pos2(chip_x, line_y + 8.0), t.unread);
+            chip_x = cr.left() - 6.0;
+            chips_w += cr.width() + 6.0;
         }
-        self.dialogs(ui.ctx());
+        let kinds: Vec<&str> = {
+            let mut k = Vec::new();
+            if group {
+                k.push("Group");
+            }
+            if self.source == Source::Root || self.source == Source::ChatCopy {
+                k.push("RCS");
+            }
+            k
+        };
+        for kind in kinds.iter().rev() {
+            let g = painter.layout_no_wrap(
+                (*kind).to_owned(),
+                egui::FontId::proportional(11.0),
+                p.ink_2,
+            );
+            let cw = g.size().x + 12.0;
+            let cr =
+                egui::Rect::from_min_size(egui::pos2(chip_x - cw, line_y), egui::vec2(cw, 18.0));
+            painter.rect(
+                cr,
+                egui::CornerRadius::same(kit::chip_radius(ui)),
+                p.bg,
+                egui::Stroke::new(1.0, p.rule),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(cr.center() - g.size() / 2.0, g, p.ink_2);
+            chip_x = cr.left() - 6.0;
+            chips_w += cw + 6.0;
+        }
+        let line_w = (right - x - chips_w).max(10.0);
+        if self.privacy {
+            kit::paint_hatch(
+                &painter,
+                &p,
+                egui::Rect::from_min_size(
+                    egui::pos2(x, line_y + 3.0),
+                    egui::vec2(120.0_f32.min(line_w), 12.0),
+                ),
+            );
+        } else {
+            let sg = egui::WidgetText::from(egui::RichText::new(&snippet).color(p.ink_2))
+                .into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    line_w,
+                    egui::TextStyle::Body,
+                );
+            painter.galley(egui::pos2(x, line_y - 1.0), sg, p.ink_2);
+        }
+        r
+    }
+
+    /// The outbox as a list (sends not done, and those proven not sent).
+    fn outbox_list(&mut self, ui: &mut Ui) {
+        let open = self.open_outbox();
+        if open.is_empty() {
+            kit::empty_state(
+                ui,
+                Icon::Check,
+                "The outbox is empty",
+                "Every send was answered by the phone.",
+                None,
+            );
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("outbox")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for e in &open {
+                    let to: Vec<String> = e.recipients.iter().map(|r| self.num(r)).collect();
+                    let picked = self.outbox_pick.as_deref() == Some(e.client_ref.as_str());
+                    let (word, _) = delivery_word(e.summary());
+                    let (rect, r) =
+                        kit::list_row(ui, 52.0, picked, &format!("{}: {word}", to.join(", ")));
+                    let p = kit::pal(ui);
+                    let painter = ui.painter_at(rect);
+                    painter.text(
+                        rect.left_top() + egui::vec2(12.0, 8.0),
+                        egui::Align2::LEFT_TOP,
+                        to.join(", "),
+                        egui::FontId::proportional(14.0),
+                        p.ink,
+                    );
+                    let (w, colour) = delivery_word(e.summary());
+                    let wc = match colour {
+                        Tone::Warn => p.warn,
+                        Tone::Bad => p.bad,
+                        Tone::Cool => p.cool,
+                        Tone::Muted => p.muted,
+                    };
+                    painter.text(
+                        rect.left_bottom() + egui::vec2(12.0, -8.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        w,
+                        egui::FontId::proportional(12.0),
+                        wc,
+                    );
+                    if r.clicked() {
+                        self.outbox_pick = Some(e.client_ref.clone());
+                    }
+                }
+            });
+        // (the older strip, as it was: every open send with its actions)
+        ui.add_space(4.0);
+    }
+
+    /// An outbox entry explained, with its actions.
+    fn outbox_detail(&mut self, ui: &mut Ui) {
+        let Some(r) = self.outbox_pick.clone() else {
+            return;
+        };
+        let Some(e) = self.outbox.iter().find(|e| e.client_ref == r).cloned() else {
+            self.outbox_pick = None;
+            return;
+        };
+        let to: Vec<String> = e.recipients.iter().map(|r| self.num(r)).collect();
+        ui.label(kit::title(format!("To {}", to.join(", "))));
+        ui.add_space(kit::SPACE[2]);
+        let why = match e.summary() {
+            Summary::Uncertain => format!(
+                "Handed to the phone at {}, and the phone has not said whether it went. It is never sent twice: ask the phone, or forget it.",
+                when_short(e.created_ms)
+            ),
+            Summary::NotSent => "The phone's send store shows it was never accepted: it was not sent. Send again… asks first and keeps its first name, so it is never sent twice.".to_owned(),
+            Summary::Failed => "The phone says it failed.".to_owned(),
+            Summary::Queued => "On disk, waiting to be handed to the phone.".to_owned(),
+            _ => "With the phone now.".to_owned(),
+        };
+        ui.add(egui::Label::new(why).wrap());
+        if !e.note.is_empty() {
+            ui.label(kit::meta(ui, self.said(&e.note)));
+        }
+        ui.add_space(kit::SPACE[2]);
+        if self.privacy {
+            kit::hatch(ui, 220.0);
+        } else {
+            ui.add(egui::Label::new(egui::RichText::new(&e.text).font(bubble_style())).wrap());
+        }
+        ui.add_space(kit::SPACE[3]);
+        ui.horizontal(|ui| self.outbox_actions(ui, &e));
+    }
+
+    /// The actions of an open send: Ask the phone (a send that may have
+    /// gone), Send again… (only one proven not sent), Forget….
+    fn outbox_actions(&mut self, ui: &mut Ui, e: &Entry) {
+        match e.summary() {
+            Summary::Uncertain | Summary::Sending => {
+                if ui.button("Ask the phone").clicked() {
+                    self.cmd(MsgCmd::Check(e.client_ref.clone()));
+                }
+            }
+            // (only a send proven not sent is offered again)
+            Summary::NotSent if ui.button("Send again…").clicked() => {
+                self.ask_send(
+                    e.recipients.clone(),
+                    e.text.clone(),
+                    Some(e.client_ref.clone()),
+                );
+            }
+            _ => {}
+        }
+        if ui.button("Forget…").clicked() {
+            self.forget = Some(Forget::Ask(e.client_ref.clone()));
+        }
+    }
+
+    /// The sends that are not done (and those not sent).
+    fn open_outbox(&self) -> Vec<Entry> {
+        self.outbox
+            .iter()
+            .filter(|e| !matches!(e.summary(), Summary::Sent | Summary::Delivered))
+            .cloned()
+            .collect()
+    }
+
+    /// The diagnostics line under the list: what the phone has, what is
+    /// shown, what is not readable - and the way to the sources.
+    fn diagnostics(&mut self, ui: &mut Ui) {
+        let p = kit::pal(ui);
+        egui::Frame::new()
+            .fill(p.chrome)
+            .corner_radius(kit::radius(ui))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let line = match (&self.stats, &self.stats_error) {
+                    (Some(s), _) => {
+                        let e = s.explain(self.threads.len());
+                        format!("{} {}", e.summary, e.shown)
+                    }
+                    (None, Some(e)) => e.clone(),
+                    (None, None) if self.connected => "Counting what the phone has…".into(),
+                    (None, None) => "Not connected: the counts come with the companion.".into(),
+                };
+                ui.add(egui::Label::new(kit::meta(ui, line)).wrap());
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .link(egui::RichText::new("Sources and RCS").small())
+                        .clicked()
+                    {
+                        self.show_sources = true;
+                    }
+                    if self.source == Source::Phone
+                        && self.connected
+                        && ui
+                            .link(egui::RichText::new("Why are messages missing?").small())
+                            .clicked()
+                    {
+                        self.show_why = !self.show_why;
+                    }
+                });
+            });
+        if self.show_why && self.source == Source::Phone && self.connected {
+            egui::ScrollArea::vertical()
+                .id_salt("why-scroll")
+                .max_height(160.0)
+                .show(ui, |ui| self.why_card(ui));
+        }
+    }
+
+    /// The right side: the thread's header, its bubbles, the compose bar.
+    fn thread_column(&mut self, ui: &mut Ui, h: f32) {
+        let p = kit::pal(ui);
+        let thread = self.open_thread_ref().cloned();
+        // the header
+        if self.composing && self.selected.is_none() {
+            self.to_field(ui);
+        } else if let Some(t) = &thread {
+            self.thread_header(ui, t);
+        }
+        kit::hairline(ui);
+        let compose_h = self.compose_h.max(84.0);
+        let room = (ui.available_height().min(h) - compose_h - 8.0).max(120.0);
+        let state = self.conversation_state();
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), room),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_height(room);
+                if let Some(t) = &state {
+                    if self.loading_messages {
+                        kit::spinner(ui, None, t);
+                        kit::skeleton_rows(ui, 4, 44.0, false);
+                    } else if self.selected.is_none()
+                        && !self.composing
+                        && parse_recipients(&self.to).is_empty()
+                    {
+                        let mut new = false;
+                        ui.add_space(40.0);
+                        if kit::empty_state(
+                            ui,
+                            Icon::Messages,
+                            "Pick a conversation, or write to anyone",
+                            t,
+                            Some("New message"),
+                        ) {
+                            new = true;
+                        }
+                        if new {
+                            self.new_message();
+                        }
+                    } else {
+                        ui.add_space(kit::SPACE[3]);
+                        ui.add(egui::Label::new(egui::RichText::new(t).color(p.ink_2)).wrap());
+                    }
+                }
+                if self.selected.is_some() && !self.messages.is_empty() {
+                    self.load_older_row(ui);
+                    self.bubbles(ui, thread.as_ref());
+                }
+            },
+        );
+        // the compose bar (or the RCS read-only strip)
+        let top = ui.cursor().top();
+        self.compose(ui, thread.as_ref());
+        self.compose_h = (ui.cursor().top() - top).max(60.0);
+    }
+
+    /// The thread's header: avatar, name, number (mono) and kind, and the
+    /// details / open-on-the-phone tools.
+    fn thread_header(&mut self, ui: &mut Ui, t: &Thread) {
+        let p = kit::pal(ui);
+        ui.horizontal(|ui| {
+            ui.set_min_height(44.0);
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
+            let key = t.addresses.first().map(String::as_str).unwrap_or(&t.title);
+            kit::paint_avatar(
+                ui.painter(),
+                &p,
+                rect.center(),
+                16.0,
+                kit::initials(&t.title).as_deref(),
+                kit::avatar_hue(key),
+                self.privacy,
+            );
+            if self.privacy {
+                kit::hatch(ui, 120.0);
+            } else {
+                ui.label(
+                    kit::title(if t.title.is_empty() {
+                        "(no number)"
+                    } else {
+                        &t.title
+                    })
+                    .color(p.ink),
+                );
+            }
+            let numbers: Vec<String> = t.addresses.iter().map(|a| self.num(a)).collect();
+            if !numbers.is_empty() && (self.privacy || numbers.join(", ") != t.title) {
+                ui.label(kit::measured(numbers.join(", ")).color(p.muted));
+            }
+            if t.addresses.len() > 1 {
+                kit::chip_icon(ui, Chip::Neutral, Some(Icon::Users), "Group");
+            }
+            match self.source {
+                Source::Phone => {
+                    kit::chip(ui, Chip::Neutral, "SMS");
+                }
+                Source::ChatCopy | Source::Root => {
+                    kit::chip(ui, Chip::Cool, "RCS");
+                }
+            }
+        });
+    }
+
+    /// The To field of a new message: chips of the numbers picked, a line
+    /// to type in, suggestions from the contacts.
+    fn to_field(&mut self, ui: &mut Ui) {
+        let p = kit::pal(ui);
+        let mut remove: Option<usize> = None;
+        let picked = parse_recipients(&self.to);
+        ui.horizontal_wrapped(|ui| {
+            ui.set_min_height(44.0);
+            let l = ui.label(kit::medium("To").color(p.ink_2));
+            for (i, n) in picked.iter().enumerate() {
+                let shown = self.num(n);
+                let name = self
+                    .contacts
+                    .iter()
+                    .find(|c| {
+                        c.numbers.iter().any(|(x, norm, _)| {
+                            same_number(n, if norm.is_empty() { x } else { norm })
+                        })
+                    })
+                    .map(|c| self.name(&c.name));
+                let label = match name {
+                    Some(nm) if !self.privacy => format!("{nm} {shown}"),
+                    _ => shown,
+                };
+                kit::chip(ui, Chip::You, &label);
+                if kit::icon_button(ui, Icon::Close, &format!("Remove {}", self.num(n))).clicked() {
+                    remove = Some(i);
+                }
+            }
+            if self.privacy {
+                ui.label(kit::meta(
+                    ui,
+                    "Privacy mode hides the numbers: turn it off to change them",
+                ))
+                .labelled_by(l.id);
+            } else {
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.to_input)
+                            .hint_text("A name or a number, Enter to add")
+                            .desired_width(240.0),
+                    )
+                    .labelled_by(l.id);
+                if std::mem::take(&mut self.focus_to) {
+                    r.request_focus();
+                }
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let typed = self.to_input.trim().to_owned();
+                    if !typed.is_empty() {
+                        self.add_recipient(&typed);
+                        self.to_input.clear();
+                        r.request_focus();
+                    }
+                }
+            }
+        });
+        if let Some(i) = remove {
+            let mut v = parse_recipients(&self.to);
+            v.remove(i);
+            self.to = v.join(", ");
+        }
+        // suggestions
+        let q = self.to_input.trim().to_lowercase();
+        if !q.is_empty() && !self.privacy {
+            let digits: String = q.chars().filter(|c| c.is_ascii_digit()).collect();
+            let mut sugg: Vec<(String, String, String)> = Vec::new();
+            for c in &self.contacts {
+                for (n, norm, kind) in &c.numbers {
+                    let num = if norm.is_empty() {
+                        n.clone()
+                    } else {
+                        norm.clone()
+                    };
+                    let nd: String = n.chars().filter(|c| c.is_ascii_digit()).collect();
+                    if c.name.to_lowercase().contains(&q)
+                        || (!digits.is_empty() && nd.contains(&digits))
+                    {
+                        sugg.push((c.name.clone(), num, kind.clone()));
+                    }
+                }
+                if sugg.len() >= 6 {
+                    break;
+                }
+            }
+            let mut add = None;
+            egui::Frame::new()
+                .fill(p.raised)
+                .stroke(egui::Stroke::new(1.0, p.rule))
+                .corner_radius(kit::panel_radius(ui))
+                .inner_margin(egui::Margin::same(4))
+                .show(ui, |ui| {
+                    for (name, num, kind) in &sugg {
+                        let (rect, r) = kit::list_row(ui, 32.0, false, &format!("{name} {num}"));
+                        ui.painter().text(
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{name}  {num}  {kind}"),
+                            egui::FontId::proportional(14.0),
+                            p.ink,
+                        );
+                        if r.clicked() {
+                            add = Some(num.clone());
+                        }
+                    }
+                    if !digits.is_empty() {
+                        let typed = self.to_input.trim().to_owned();
+                        let (rect, r) =
+                            kit::list_row(ui, 32.0, false, &format!("Write to {typed} as typed"));
+                        ui.painter().text(
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            format!("Write to {typed} as typed"),
+                            egui::FontId::proportional(14.0),
+                            p.ink_2,
+                        );
+                        if r.clicked() {
+                            add = Some(typed);
+                        }
+                    }
+                });
+            if let Some(n) = add {
+                self.add_recipient(&n);
+                self.to_input.clear();
+            }
+        }
+    }
+
+    /// A number into To; one that matches a one-to-one conversation (as
+    /// Android compares) opens that conversation instead.
+    fn add_recipient(&mut self, n: &str) {
+        let mut v = parse_recipients(&self.to);
+        if v.is_empty()
+            && let Some(t) = self
+                .threads
+                .iter()
+                .find(|t| t.addresses.len() == 1 && same_number(&t.addresses[0], n))
+                .cloned()
+        {
+            self.composing = false;
+            self.open_thread(&t);
+            self.notice = Some((
+                format!("Opened your conversation with {}", self.name(&t.title)),
+                false,
+            ));
+            return;
+        }
+        if !v.iter().any(|x| same_number(x, n)) && v.len() < 10 {
+            v.push(n.to_owned());
+        }
+        self.to = v.join(", ");
+    }
+
+    /// "Load older messages" at the top, and how many of how many are
+    /// shown.
+    fn load_older_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if self.messages.len() >= messages::MESSAGES_CAP {
+                ui.label(kit::meta(
+                    ui,
+                    format!(
+                        "The newest {} messages are shown: older ones are not read.",
+                        messages::MESSAGES_CAP
+                    ),
+                ));
+            } else if self.older.is_some() {
+                if ui
+                    .add_enabled(
+                        !self.loading_messages,
+                        egui::Button::new("Load older messages"),
+                    )
+                    .clicked()
+                {
+                    self.want_older = true;
+                }
+                let n = self.messages.len();
+                ui.label(kit::meta(ui, format!("The newest {n} are shown")));
+            }
+        });
+    }
+
+    /// The bubbles: theirs left on raised, yours right on the accent's
+    /// soft colour; runs grouped (the time under the last of a run, the
+    /// sender's name above the first in a group); day separators; your
+    /// sends' states under them. Only what is in view is laid out (an
+    /// estimate of each item's height places the rest).
+    fn bubbles(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
+        let p = kit::pal(ui);
+        let width = ui.available_width();
+        let max_w = (width * 0.72).min(62.0 * 8.5);
+        let items = items_of(&self.messages);
+        let group = thread.is_some_and(|t| t.addresses.len() > 1);
+        let char_w = 8.0;
+        let line_h = 22.0;
+        let est: Vec<f32> = items
+            .iter()
+            .map(|it| match it {
+                Item::Day(_) => 36.0,
+                Item::Bubble { i, first, last } => {
+                    let m = &self.messages[*i];
+                    let lines = if self.privacy {
+                        1.0
+                    } else {
+                        let per = ((max_w - 24.0) / char_w).max(8.0);
+                        m.body
+                            .split('\n')
+                            .map(|l| (l.chars().count() as f32 / per).ceil().max(1.0))
+                            .sum::<f32>()
+                    };
+                    let att = if m.attachments.is_empty() { 0.0 } else { 26.0 };
+                    let name = if group && *first && !mine(m) {
+                        18.0
+                    } else {
+                        0.0
+                    };
+                    let foot = if *last { 20.0 } else { 0.0 };
+                    lines * line_h + 16.0 + att + name + foot + 4.0
+                }
+            })
+            .collect();
+        let mut prefix = Vec::with_capacity(est.len() + 1);
+        prefix.push(0.0f32);
+        for e in &est {
+            prefix.push(prefix.last().unwrap() + e);
+        }
+        let total = *prefix.last().unwrap_or(&0.0);
+        // (the outbox's sends to this conversation, not in the store yet,
+        // with their state - at the end)
+        let pending: Vec<Entry> = match thread {
+            Some(t) if self.source == Source::Phone => self
+                .open_outbox()
+                .into_iter()
+                .filter(|e| {
+                    !e.recipients.is_empty()
+                        && e.recipients
+                            .iter()
+                            .all(|r| t.addresses.iter().any(|a| same_number(a, r)))
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut sa = egui::ScrollArea::vertical()
+            .id_salt("conversation")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true);
+        if let Some(y) = self.scroll_set.take() {
+            sa = sa.vertical_scroll_offset(y);
+        }
+        // a search hit: scrolled to it
+        if let Some(id) = self.scroll_to_msg.take()
+            && let Some(k) = items
+                .iter()
+                .position(|it| matches!(it, Item::Bubble { i, .. } if self.messages[*i].id == id))
+        {
+            sa = sa.vertical_scroll_offset(prefix[k].max(0.0));
+            self.hit = Some(id);
+        }
+        let out = sa.show_viewport(ui, |ui, view| {
+            ui.set_height(total + pending.len() as f32 * 72.0);
+            let first = prefix
+                .partition_point(|y| *y <= view.min.y)
+                .saturating_sub(1);
+            let top = ui.min_rect().top();
+            let mut y = top + prefix.get(first).copied().unwrap_or(0.0);
+            let mut k = first;
+            while k < items.len() && y < top + view.max.y {
+                let rect = egui::Rect::from_min_size(
+                    egui::pos2(ui.min_rect().left(), y),
+                    egui::vec2(width, est[k]),
+                );
+                let used =
+                    crate::theme::place(ui, rect, |ui| self.item(ui, &items[k], max_w, group, &p))
+                        .max(1.0);
+                y += used;
+                k += 1;
+            }
+            if !pending.is_empty() {
+                let mut yy = (top + total).max(y);
+                for e in &pending {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(ui.min_rect().left(), yy),
+                        egui::vec2(width, 72.0),
+                    );
+                    yy += crate::theme::place(ui, rect, |ui| self.pending_bubble(ui, e, max_w, &p))
+                        .max(1.0);
+                }
+            }
+        });
+        // (Load older keeps the place: once the page is in, the scroll is
+        // moved by the height of what came before)
+        if let Some(a) = self.anchor
+            && !self.loading_messages
+        {
+            self.anchor = None;
+            if let Some(k) = items
+                .iter()
+                .position(|it| matches!(it, Item::Bubble { i, .. } if self.messages[*i].id == a))
+            {
+                self.scroll_set = Some(out.state.unclamped_offset().y + prefix[k]);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+
+    /// One item of the thread; the height it took.
+    fn item(
+        &self,
+        ui: &mut Ui,
+        it: &Item,
+        max_w: f32,
+        group: bool,
+        p: &crate::theme::Palette,
+    ) -> f32 {
+        let top = ui.cursor().top();
+        match it {
+            Item::Day(label) => {
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let w = ui.available_width();
+                    let g = ui.painter().layout_no_wrap(
+                        label.clone(),
+                        egui::FontId::proportional(12.0),
+                        p.muted,
+                    );
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(w, 20.0), egui::Sense::hover());
+                    let c = rect.center();
+                    let half = g.size().x / 2.0 + 12.0;
+                    ui.painter().hline(
+                        rect.left()..=c.x - half,
+                        c.y,
+                        egui::Stroke::new(1.0, p.rule),
+                    );
+                    ui.painter().hline(
+                        c.x + half..=rect.right(),
+                        c.y,
+                        egui::Stroke::new(1.0, p.rule),
+                    );
+                    ui.painter().galley(c - g.size() / 2.0, g, p.muted);
+                });
+                ui.add_space(8.0);
+            }
+            Item::Bubble { i, first, last } => {
+                let m = &self.messages[*i];
+                let me = mine(m);
+                if group && *first && !me {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        if self.privacy {
+                            kit::hatch(ui, 80.0);
+                        } else {
+                            ui.label(kit::meta(ui, self.num(&m.address)));
+                        }
+                    });
+                }
+                let layout = if me {
+                    egui::Layout::right_to_left(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Min)
+                };
+                ui.with_layout(layout, |ui| {
+                    let r = BUBBLE_R;
+                    let t = BUBBLE_T;
+                    let corners = if me {
+                        egui::CornerRadius {
+                            nw: r,
+                            ne: if *first { r } else { t },
+                            sw: r,
+                            se: if *last { t } else { t },
+                        }
+                    } else {
+                        egui::CornerRadius {
+                            nw: if *first { r } else { t },
+                            ne: r,
+                            sw: if *last { t } else { t },
+                            se: r,
+                        }
+                    };
+                    let hit = self.hit == Some(m.id);
+                    let fill = if me { p.accent_soft } else { p.raised };
+                    let resp = egui::Frame::new()
+                        .fill(fill)
+                        .stroke(if hit {
+                            egui::Stroke::new(2.0, p.accent_strong)
+                        } else {
+                            egui::Stroke::NONE
+                        })
+                        .corner_radius(corners)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(max_w);
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                // (an MMS's picture or file named, never an
+                                // empty bubble: MR-L3)
+                                if !m.attachments.is_empty() {
+                                    ui.horizontal_wrapped(|ui| {
+                                        for a in &m.attachments {
+                                            let (icon, word) = match a {
+                                                buddy_messages::model::Attachment::Picture => (Icon::Image, "Picture".to_owned()),
+                                                buddy_messages::model::Attachment::Video => (Icon::Camera, "Video".to_owned()),
+                                                buddy_messages::model::Attachment::Audio => (Icon::VolUp, "Audio".to_owned()),
+                                                buddy_messages::model::Attachment::File(_) => (Icon::File, a.label(self.privacy).trim_matches(['[', ']']).to_owned()),
+                                            };
+                                            kit::chip_icon(ui, Chip::Neutral, Some(icon), &word)
+                                                .on_hover_text("Shown on the phone: pictures and files of an MMS are not loaded here yet (the companion does not hand them out)");
+                                        }
+                                    });
+                                }
+                                if self.privacy {
+                                    kit::hatch(ui, 180.0);
+                                } else if !m.body.is_empty() {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&m.body)
+                                                .font(bubble_style())
+                                                .color(p.ink),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                // (Google Messages' database: which kind each is)
+                                if self.source == Source::Root {
+                                    let kind = match m.kind.as_str() {
+                                        "rcs" => "RCS chat",
+                                        "mms" => "MMS",
+                                        _ => "SMS",
+                                    };
+                                    ui.label(kit::meta(ui, kind));
+                                }
+                            });
+                        })
+                        .response;
+                    resp.on_hover_text(format!("{} (UTC: {})", when_long(m.date), when(m.date)));
+                });
+                if *last {
+                    ui.with_layout(
+                        if me {
+                            egui::Layout::right_to_left(egui::Align::Center)
+                        } else {
+                            egui::Layout::left_to_right(egui::Align::Center)
+                        },
+                        |ui| {
+                            ui.add_space(4.0);
+                            ui.label(kit::measured(when_time(m.date)).size(11.0).color(p.muted));
+                            if me {
+                                let (icon, word, colour) = store_state(m, p);
+                                ui.label(egui::RichText::new(word).small().color(colour));
+                                kit::icon_sized(ui, icon, 12.0, colour);
+                            }
+                        },
+                    );
+                }
+                ui.add_space(2.0);
+            }
+        }
+        ui.cursor().top() - top
+    }
+
+    /// A send of this conversation still with the outbox: its bubble with
+    /// the state and the actions.
+    fn pending_bubble(
+        &mut self,
+        ui: &mut Ui,
+        e: &Entry,
+        max_w: f32,
+        p: &crate::theme::Palette,
+    ) -> f32 {
+        let top = ui.cursor().top();
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+            egui::Frame::new()
+                .fill(p.accent_soft)
+                .corner_radius(egui::CornerRadius {
+                    nw: BUBBLE_R,
+                    ne: BUBBLE_R,
+                    sw: BUBBLE_R,
+                    se: BUBBLE_T,
+                })
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_max_width(max_w);
+                    if self.privacy {
+                        kit::hatch(ui, 180.0);
+                    } else {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&e.text)
+                                    .font(bubble_style())
+                                    .color(p.ink),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(4.0);
+            let (word, tone) = delivery_word(e.summary());
+            let (icon, colour) = match tone {
+                Tone::Warn => (Icon::Question, p.warn),
+                Tone::Bad => (Icon::Alert, p.bad),
+                Tone::Cool => (Icon::Check, p.cool),
+                Tone::Muted => (Icon::Clock, p.muted),
+            };
+            let shown = if e.recipients.len() > 1 {
+                let done = e
+                    .states
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s,
+                            buddy_messages::outbox::State::Sent
+                                | buddy_messages::outbox::State::Delivered
+                        )
+                    })
+                    .count();
+                format!("{word} (sent to {done} of {})", e.recipients.len())
+            } else {
+                word.to_owned()
+            };
+            let r = ui.label(egui::RichText::new(shown).small().color(colour));
+            if !e.note.is_empty() {
+                r.on_hover_text(self.said(&e.note));
+            }
+            kit::icon_sized(ui, icon, 12.0, colour);
+            ui.label(
+                kit::measured(when_time(e.created_ms))
+                    .size(11.0)
+                    .color(p.muted),
+            );
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add_space(4.0);
+            let e = e.clone();
+            ui.scope(|ui| self.outbox_actions(ui, &e));
+        });
+        ui.cursor().top() - top
+    }
+
+    /// The compose bar: the check strip (the one question, inline), the
+    /// group note, the box, the SIM picker, the counter; or, in an RCS
+    /// chat, the read-only strip.
+    fn compose(&mut self, ui: &mut Ui, thread: Option<&Thread>) {
+        let p = kit::pal(ui);
+        let group = parse_recipients(&self.to).len() > 1;
+        if self.source != Source::Phone && self.selected.is_some() && !self.reply_by_sms {
+            if let Some(n) = kit::banner(
+                ui,
+                Banner::Cool,
+                "This is an RCS chat, read from Google Messages. Replies over RCS can't be sent from here.",
+                &["Reply by SMS"],
+                false,
+            ) && n == 0
+            {
+                self.reply_by_sms = true;
+            }
+            return;
+        }
+        if group {
+            kit::banner(
+                ui,
+                Banner::You,
+                &format!(
+                    "A reply here goes as {} separate SMS, one to each member, never as a group MMS. They will see it as a message from you alone.",
+                    parse_recipients(&self.to).len()
+                ),
+                &[],
+                false,
+            );
+        }
+        // the check strip: the one question before a send (Enter, then
+        // Enter again; Esc goes back to editing)
+        if let Some(c) = self.confirm.clone() {
+            self.check_strip(ui, &c);
+        }
+        let can_write = !parse_recipients(&self.to).is_empty() || thread.is_some();
+        let pending = self.pending.is_some();
+        egui::Frame::new()
+            .fill(p.raised)
+            .stroke(egui::Stroke::new(1.0, p.rule))
+            .corner_radius(kit::panel_radius(ui))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    kit::icon_button_enabled(
+                        ui,
+                        false,
+                        Icon::Attach,
+                        "Pictures and files can't be sent from here yet: MMS sending needs the companion's support. Screen → Send a file to an app… shares a file into any messenger on the phone.",
+                    );
+                    let send_w = 96.0;
+                    let id = egui::Id::unique(("compose", self.phone_hash.as_str()));
+                    let (privacy, return_key) = (self.privacy, self.return_key());
+                    let te = egui::TextEdit::multiline(&mut self.text)
+                        .id(id)
+                        .desired_rows(1)
+                        .desired_width(ui.available_width() - send_w)
+                        .hint_text(if can_write { "Message" } else { "Pick a conversation first" })
+                        .font(bubble_style())
+                        // (privacy mode: what is typed is masked too)
+                        .password(privacy)
+                        .return_key(return_key);
+                    let r = ui.add_enabled(can_write && self.confirm.is_none(), te);
+                    let r = r.on_hover_text("The message");
+                    // Enter (or Ctrl+Enter): the check; Shift+Enter a new line
+                    let send_key = r.has_focus()
+                        && ui.input(|i| {
+                            if self.enter_sends {
+                                i.key_pressed(egui::Key::Enter) && !i.modifiers.shift
+                            } else {
+                                i.key_pressed(egui::Key::Enter) && i.modifiers.command
+                            }
+                        });
+                    let label = if pending { "Sending…" } else { "Send…" };
+                    let send = kit::primary_icon_button(
+                        ui,
+                        self.connected && !pending && can_write && self.confirm.is_none(),
+                        Icon::Send,
+                        label,
+                    );
+                    if (send.clicked() || (send_key && self.connected && !pending)) && can_write {
+                        if self.to.is_empty()
+                            && let Some(t) = thread
+                        {
+                            self.to = t.addresses.join(", ");
+                        }
+                        self.text = self.text.trim_end_matches('\n').to_owned();
+                        self.send_from_compose();
+                    }
+                });
+                // the SIM, the counter, the SMS it becomes
+                ui.horizontal(|ui| {
+                    self.sim_picker(ui);
+                    let units = self.text.encode_utf16().count();
+                    let gsm = self.text.chars().all(gsm7);
+                    let (per, multi) = if gsm { (160, 153) } else { (70, 67) };
+                    let parts = if units == 0 {
+                        0
+                    } else if units <= per {
+                        1
+                    } else {
+                        units.div_ceil(multi)
+                    };
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let over = units > crate::messages::MAX_TEXT_UNITS;
+                        ui.label(
+                            kit::measured(format!("{units} / {}", if parts <= 1 { per } else { multi * parts }))
+                                .color(if over { p.bad } else { p.muted }),
+                        )
+                        .on_hover_text("Characters as the phone counts them (an emoji is two)");
+                        if parts > 0 {
+                            ui.label(kit::meta(ui, format!("{parts} SMS")));
+                        }
+                        let hint = match (self.enter_sends, self.send_check_known) {
+                            (true, true) => "Enter sends after one check",
+                            (true, false) => "Enter sends (known chats without the check)",
+                            (false, true) => "Ctrl+Enter sends after one check",
+                            (false, false) => "Ctrl+Enter sends",
+                        };
+                        ui.label(kit::meta(ui, hint));
+                    });
+                });
+            });
+    }
+
+    fn return_key(&self) -> Option<egui::KeyboardShortcut> {
+        // (Enter sends: a new line is Shift+Enter; Ctrl+Enter sends: Enter
+        // is a new line)
+        if self.enter_sends {
+            Some(egui::KeyboardShortcut::new(
+                egui::Modifiers::SHIFT,
+                egui::Key::Enter,
+            ))
+        } else {
+            Some(egui::KeyboardShortcut::new(
+                egui::Modifiers::NONE,
+                egui::Key::Enter,
+            ))
+        }
+    }
+
+    /// The SIM the message goes from: the conversation's choice, else the
+    /// phone's default (Settings), else the phone's own default.
+    fn sim_picker(&mut self, ui: &mut Ui) {
+        if self.sims.len() < 2 {
+            return;
+        }
+        let now = self.sim_for.or(self.sim_default);
+        let shown = now
+            .and_then(|id| self.sims.iter().find(|s| s.sub_id == id))
+            .map(|s| s.label())
+            .unwrap_or_else(|| "Phone's default SIM".into());
+        let mut pick: Option<Option<i64>> = None;
+        egui::ComboBox::from_label("SIM")
+            .selected_text(shown)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(now.is_none(), "Phone's default SIM")
+                    .clicked()
+                {
+                    pick = Some(None);
+                }
+                for s in &self.sims {
+                    if ui
+                        .selectable_label(now == Some(s.sub_id), s.label())
+                        .clicked()
+                    {
+                        pick = Some(Some(s.sub_id));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("The SIM this conversation's messages go from (kept per conversation)");
+        if let Some(sub) = pick {
+            self.sim_for = sub;
+            self.sim_picked = Some((self.selected, sub));
+        }
+    }
+
+    /// The SIM a send goes from now (-1: the phone's default).
+    pub fn sub_id(&self) -> i64 {
+        self.sim_for
+            .or(self.sim_default)
+            .filter(|id| self.sims.iter().any(|s| s.sub_id == *id))
+            .unwrap_or(-1)
+    }
+
+    /// The check strip above the compose box: what goes where, counted as
+    /// the phone counts; Send now (Enter) or Cancel (Esc).
+    fn check_strip(&mut self, ui: &mut Ui, c: &Confirm) {
+        let p = kit::pal(ui);
+        let units = c.text.encode_utf16().count();
+        let over = units > crate::messages::MAX_TEXT_UNITS;
+        let to: Vec<String> = c.recipients.iter().map(|r| self.num(r)).collect();
+        let sim = if self.sims.len() > 1 {
+            self.sims
+                .iter()
+                .find(|s| s.sub_id == self.sub_id())
+                .map(|s| format!(" From {}.", s.label()))
+                .unwrap_or_else(|| " From the phone's default SIM.".into())
+        } else {
+            String::new()
+        };
+        let what = if c.again.is_some() {
+            format!(
+                "Send again to {}? The phone said this message was never accepted. It is sent with its first name (client_ref): if it had gone after all, it is not sent twice.",
+                to.join(", ")
+            )
+        } else if c.recipients.len() > 1 {
+            format!(
+                "Send {} separate SMS, one to each of: {}?{sim} {units} characters (as the phone counts them: an emoji is two).",
+                c.recipients.len(),
+                to.join(", ")
+            )
+        } else {
+            format!(
+                "Send to {}?{sim} {units} characters (as the phone counts them: an emoji is two).",
+                to.join(", ")
+            )
+        };
+        let mut answer = None;
+        egui::Frame::new()
+            .fill(p.accent_soft)
+            .corner_radius(kit::radius(ui))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    kit::icon(ui, Icon::Send, p.accent_strong);
+                    ui.add(egui::Label::new(egui::RichText::new(&what).color(p.ink)).wrap());
+                    if over {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{units} characters - over {}: the phone refuses it",
+                                crate::messages::MAX_TEXT_UNITS
+                            ))
+                            .color(p.bad),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let send = kit::primary_button_enabled(
+                        ui,
+                        !over,
+                        if c.again.is_some() {
+                            "Send again"
+                        } else {
+                            "Send now"
+                        },
+                    );
+                    if !over && self.check_focus {
+                        send.request_focus();
+                        self.check_focus = false;
+                    }
+                    if send.clicked() {
+                        answer = Some(true);
+                    }
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Back to editing (Esc)")
+                        .clicked()
+                    {
+                        answer = Some(false);
+                    }
+                    ui.label(kit::meta(ui, "Enter sends, Esc goes back"));
+                });
+            });
+        if answer.is_none() {
+            ui.input(|i| {
+                if i.key_pressed(egui::Key::Escape) {
+                    answer = Some(false);
+                }
+            });
+        }
+        match answer {
+            Some(true) => self.confirm_yes(),
+            Some(false) => self.confirm = None,
+            None => {}
+        }
     }
 
     /// Where the conversations come from: Android's store, the chat copy,
-    /// Google Messages' database (root; asked before it is read).
-    fn source_row(&mut self, ui: &mut Ui) {
+    /// Google Messages' database (root; asked before it is read) - the
+    /// Sources dialog's rows.
+    fn sources_rows(&mut self, ui: &mut Ui) {
+        let p = kit::pal(ui);
         let mut pick = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Show:");
-            if ui
-                .selectable_label(self.source == Source::Phone, "SMS/MMS (Android's store)")
-                .on_hover_text("What the companion reads from Android's SMS/MMS store")
-                .clicked()
-            {
-                pick = Some(Source::Phone);
-            }
-            if ui
-                .selectable_label(
-                    self.source == Source::ChatCopy,
-                    "Chat copy (RCS, from notifications)",
-                )
-                .on_hover_text(CHAT_COPY_NOTE)
-                .clicked()
-            {
-                pick = Some(Source::ChatCopy);
-            }
-            let label = if self.loading_rcs {
-                "Google Messages (root): reading…".to_owned()
-            } else if self.rcs.is_some() {
-                "Google Messages (root)".to_owned()
-            } else {
-                "Google Messages (root)…".to_owned()
-            };
-            if ui
-                .add_enabled(
-                    !self.loading_rcs,
-                    egui::Button::selectable(self.source == Source::Root, label),
-                )
-                .on_hover_text(crate::rcs::NOTICE)
-                .clicked()
-            {
-                if self.rcs.is_some() {
-                    pick = Some(Source::Root);
-                } else {
-                    self.rcs_ask = true;
-                }
-            }
-        });
-        if let Some(s) = pick {
-            self.set_source(s);
-        }
-        let weak = |ui: &mut Ui, t: &str| {
-            ui.add(egui::Label::new(RichText::new(t).weak()).wrap());
+        let row = |ui: &mut Ui, on: bool, icon: Icon, title: &str, body: &str| {
+            ui.horizontal(|ui| {
+                kit::icon(ui, icon, if on { p.cool } else { p.muted });
+                ui.vertical(|ui| {
+                    ui.label(kit::medium(title).color(p.ink));
+                    ui.add(egui::Label::new(kit::meta(ui, body)).wrap());
+                });
+            });
         };
-        match self.source {
-            Source::Phone => {}
-            Source::ChatCopy => {
-                weak(ui, CHAT_COPY_NOTE);
-                if let Some(e) = self.chats_error.clone() {
-                    error_label(ui, &format!("Chat copy: {e}"));
-                    if e.contains("is off on the phone")
-                        && ui
-                            .button("Show the switch on the phone")
-                            .on_hover_text(
-                                "Opens the companion app at the switch: turn it on there",
-                            )
-                            .clicked()
-                    {
-                        self.cmd(MsgCmd::ShowSwitch("chat_copy"));
-                    }
-                } else if self.loading_chats {
-                    weak(ui, "Reading the chat copy…");
+        let src = self.source;
+        let (have_rcs, loading_rcs) = (self.rcs.is_some(), self.loading_rcs);
+        let mut ask_root = false;
+        let mut show_switch = false;
+        kit::panel(
+            ui,
+            "SMS and MMS",
+            |ui| {
+                if src == Source::Phone {
+                    kit::chip(ui, Chip::Ok, "Shown");
+                } else if ui.button("Show").clicked() {
+                    pick = Some(Source::Phone);
                 }
-            }
-            Source::Root => {
-                weak(ui, ROOT_NOTE);
+            },
+            |ui| {
+                row(
+                    ui,
+                    true,
+                    Icon::Sms,
+                    "Android's store, through the companion",
+                    "What the companion reads from Android's SMS/MMS store: always on.",
+                );
+            },
+        );
+        ui.add_space(kit::SPACE[2]);
+        kit::panel(
+            ui,
+            "RCS from Google Messages' database",
+            |ui| {
+                if src == Source::Root {
+                    kit::chip(ui, Chip::Ok, "Shown");
+                } else if have_rcs {
+                    if ui.button("Show").clicked() {
+                        pick = Some(Source::Root);
+                    }
+                } else if ui
+                    .add_enabled(
+                        !loading_rcs,
+                        egui::Button::new(if loading_rcs {
+                            "Reading…"
+                        } else {
+                            "Turn on…"
+                        }),
+                    )
+                    .clicked()
+                {
+                    ask_root = true;
+                }
+            },
+            |ui| {
+                row(ui, have_rcs, Icon::Key, "Needs root", ROOT_NOTE);
                 if let Some(b) = &self.rcs {
                     let c = &b.counts;
-                    weak(
+                    ui.label(kit::meta(
                         ui,
-                        &format!(
+                        format!(
                             "Read: {} conversations, {} chat (RCS) messages, {} SMS, {} MMS{}{}.",
                             c.conversations,
                             c.rcs,
@@ -893,19 +2655,85 @@ impl MessagesPane {
                                 String::new()
                             }
                         ),
+                    ));
+                }
+                if let Some(e) = &self.rcs_error {
+                    ui.label(
+                        egui::RichText::new(format!("Google Messages (root): {e}")).color(p.bad),
                     );
                 }
-            }
+            },
+        );
+        ui.add_space(kit::SPACE[2]);
+        kit::panel(
+            ui,
+            "New RCS messages from notifications",
+            |ui| {
+                if src == Source::ChatCopy {
+                    kit::chip(ui, Chip::Ok, "Shown");
+                } else if ui.button("Show").clicked() {
+                    pick = Some(Source::ChatCopy);
+                }
+            },
+            |ui| {
+                row(
+                    ui,
+                    !self.chats.is_empty(),
+                    Icon::Messages,
+                    "The chat copy (no root)",
+                    CHAT_COPY_NOTE,
+                );
+                if let Some(e) = self.chats_error.clone() {
+                    ui.label(egui::RichText::new(format!("Chat copy: {e}")).color(p.bad));
+                    if e.contains("is off on the phone")
+                        && ui
+                            .button("Show the switch on the phone")
+                            .on_hover_text(
+                                "Opens the companion app at the switch: turn it on there",
+                            )
+                            .clicked()
+                    {
+                        show_switch = true;
+                    }
+                } else if self.loading_chats {
+                    ui.label(kit::meta(ui, "Reading the chat copy…"));
+                }
+            },
+        );
+        if ask_root {
+            self.rcs_ask = true;
         }
-        if let Some(e) = self.rcs_error.clone() {
-            error_label(ui, &format!("Google Messages (root): {e}"));
+        if show_switch {
+            self.cmd(MsgCmd::ShowSwitch("chat_copy"));
+        }
+        if let Some(s) = pick {
+            self.set_source(s);
+        }
+    }
+
+    /// The source shown, in a line above the list when it is not Android's
+    /// store (each of the others says what it is).
+    fn source_note(&mut self, ui: &mut Ui) {
+        match self.source {
+            Source::Phone => {}
+            Source::ChatCopy => {
+                if kit::banner(ui, Banner::Cool, CHAT_COPY_NOTE, &["Back to SMS"], false).is_some()
+                {
+                    self.set_source(Source::Phone);
+                }
+            }
+            Source::Root => {
+                if kit::banner(ui, Banner::Cool, ROOT_NOTE, &["Back to SMS"], false).is_some() {
+                    self.set_source(Source::Phone);
+                }
+            }
         }
     }
 
     /// "Why are messages missing?": what the phone has, what is shown, what
     /// can't be read and why (`messages.stats`, counts only) - opened by
     /// itself when RCS is likely.
-    fn why_card(&mut self, ui: &mut Ui) {
+    pub fn why_card(&mut self, ui: &mut Ui) {
         if self.source != Source::Phone || !self.connected {
             return;
         }
@@ -964,11 +2792,19 @@ impl MessagesPane {
         }
         let mut grant: Vec<(String, String)> = Vec::new();
         let mut hide = false;
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            for (package, permission) in &self.missing {
-                ui.label(crate::messages::permission_text(permission));
-                let busy = self.granting.contains(permission);
-                if ui
+        let pal = kit::pal(ui);
+        // (one strip for the permissions missing, each with what it is for
+        // and its grant - DESIGN "Permissions missing")
+        egui::Frame::new()
+            .fill(pal.warn_soft)
+            .corner_radius(kit::radius(ui))
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (package, permission) in &self.missing {
+                    ui.label(crate::messages::permission_text(permission));
+                    let busy = self.granting.contains(permission);
+                    if ui
                     .add_enabled(
                         !busy,
                         egui::Button::new(if busy {
@@ -984,33 +2820,33 @@ impl MessagesPane {
                 {
                     grant.push((package.clone(), permission.clone()));
                 }
-            }
-            if let Some((t, err)) = &self.grant_note {
-                if *err {
-                    error_label(ui, t);
-                } else {
-                    ui.label(RichText::new(t).weak());
                 }
-            }
-            ui.horizontal(|ui| {
-                let open: Vec<(String, String)> = self
-                    .missing
-                    .iter()
-                    .filter(|(_, p)| !self.granting.contains(p))
-                    .cloned()
-                    .collect();
-                if open.len() > 1
-                    && ui
-                        .button(format!("Grant all {} over ADB", open.len()))
-                        .clicked()
-                {
-                    grant = open;
+                if let Some((t, err)) = &self.grant_note {
+                    if *err {
+                        error_label(ui, t);
+                    } else {
+                        ui.label(RichText::new(t).weak());
+                    }
                 }
-                if ui.button("Hide").clicked() {
-                    hide = true;
-                }
+                ui.horizontal(|ui| {
+                    let open: Vec<(String, String)> = self
+                        .missing
+                        .iter()
+                        .filter(|(_, p)| !self.granting.contains(p))
+                        .cloned()
+                        .collect();
+                    if open.len() > 1
+                        && ui
+                            .button(format!("Grant all {} over ADB", open.len()))
+                            .clicked()
+                    {
+                        grant = open;
+                    }
+                    if ui.button("Hide").clicked() {
+                        hide = true;
+                    }
+                });
             });
-        });
         // (only on this click, never by itself: the user's U2; the answer
         // comes back to this tab, which reads the lists again - MR-M1)
         for (package, permission) in grant {
@@ -1038,19 +2874,15 @@ impl MessagesPane {
 
     /// The errors kept (each can be hidden) and the last notice (a number
     /// in them masked in privacy mode).
-    fn notice_line(&mut self, ui: &mut Ui) {
+    pub fn notice_line(&mut self, ui: &mut Ui) {
         let mut hide = None;
-        for (i, (_, t)) in self.errors.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui
-                    .small_button("×")
-                    .on_hover_text("Hide this message")
-                    .clicked()
-                {
-                    hide = Some(i);
-                }
-                error_label(ui, &self.said(t));
-            });
+        let errors: Vec<String> = self.errors.iter().map(|(_, t)| self.said(t)).collect();
+        for (i, t) in errors.iter().enumerate() {
+            // (an error stays until the same request works, or is hidden)
+            if kit::banner(ui, Banner::Bad, t, &[], true).is_some() {
+                hide = Some(i);
+            }
+            ui.add_space(4.0);
         }
         if let Some(i) = hide {
             let (_, t) = self.errors.remove(i);
@@ -1067,13 +2899,13 @@ impl MessagesPane {
             if *err {
                 error_label(ui, &t)
             } else {
-                ui.label(RichText::new(t).weak());
+                ui.label(kit::meta(ui, t));
             }
         }
     }
 
     /// Sends that are not done, and those not sent: never silently gone.
-    fn outbox_strip(&mut self, ui: &mut Ui) {
+    pub fn outbox_strip(&mut self, ui: &mut Ui) {
         let open: Vec<Entry> = self
             .outbox
             .iter()
@@ -1084,49 +2916,53 @@ impl MessagesPane {
             return;
         }
         let pal = crate::theme::palette(ui.ctx());
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.strong("Outbox");
-            for e in &open {
-                ui.horizontal(|ui| {
-                    let (mark, color) = match e.summary() {
-                        Summary::Uncertain => ("?", pal.warn),
-                        Summary::NotSent => ("not sent", pal.error),
-                        Summary::Failed => ("failed", pal.error),
-                        Summary::Queued => ("queued", pal.muted),
-                        _ => ("sending", pal.muted),
-                    };
-                    ui.colored_label(color, RichText::new(mark).strong());
-                    let to: Vec<String> = e.recipients.iter().map(|r| self.num(r)).collect();
-                    ui.label(to.join(", "));
-                    ui.label(
-                        RichText::new(self.body(&e.text.chars().take(60).collect::<String>()))
-                            .weak(),
-                    );
-                    if !e.note.is_empty() {
-                        ui.label(RichText::new(self.said(&e.note)).small().weak());
-                    }
-                    match e.summary() {
-                        Summary::Uncertain | Summary::Sending => {
-                            if ui.small_button("Ask the phone").clicked() {
-                                self.cmd(MsgCmd::Check(e.client_ref.clone()));
+        kit::panel(
+            ui,
+            "Outbox",
+            |_| {},
+            |ui| {
+                for e in &open {
+                    ui.horizontal(|ui| {
+                        let (mark, color) = match e.summary() {
+                            Summary::Uncertain => ("?", pal.warn),
+                            Summary::NotSent => ("not sent", pal.bad),
+                            Summary::Failed => ("failed", pal.bad),
+                            Summary::Queued => ("queued", pal.muted),
+                            _ => ("sending", pal.muted),
+                        };
+                        ui.colored_label(color, RichText::new(mark).strong());
+                        let to: Vec<String> = e.recipients.iter().map(|r| self.num(r)).collect();
+                        ui.label(to.join(", "));
+                        ui.label(
+                            RichText::new(self.body(&e.text.chars().take(60).collect::<String>()))
+                                .weak(),
+                        );
+                        if !e.note.is_empty() {
+                            ui.label(RichText::new(self.said(&e.note)).small().weak());
+                        }
+                        match e.summary() {
+                            Summary::Uncertain | Summary::Sending => {
+                                if ui.small_button("Ask the phone").clicked() {
+                                    self.cmd(MsgCmd::Check(e.client_ref.clone()));
+                                }
                             }
+                            // (only a send proven not sent is offered again)
+                            Summary::NotSent if ui.small_button("Send again…").clicked() => {
+                                self.ask_send(
+                                    e.recipients.clone(),
+                                    e.text.clone(),
+                                    Some(e.client_ref.clone()),
+                                );
+                            }
+                            _ => {}
                         }
-                        // (only a send proven not sent is offered again)
-                        Summary::NotSent if ui.small_button("Send again…").clicked() => {
-                            self.ask_send(
-                                e.recipients.clone(),
-                                e.text.clone(),
-                                Some(e.client_ref.clone()),
-                            );
+                        if ui.small_button("Forget…").clicked() {
+                            self.forget = Some(Forget::Ask(e.client_ref.clone()));
                         }
-                        _ => {}
-                    }
-                    if ui.small_button("Forget…").clicked() {
-                        self.forget = Some(Forget::Ask(e.client_ref.clone()));
-                    }
-                });
-            }
-        });
+                    });
+                }
+            },
+        );
     }
 
     /// What the conversation list says above (or instead of) its rows:
@@ -1204,221 +3040,6 @@ impl MessagesPane {
         })
     }
 
-    fn threads_view(&mut self, ui: &mut Ui) {
-        let mut pick = None;
-        let mut older = false;
-        let compose_h = 70.0;
-        let threads_state = self.threads_state();
-        let conversation_state = self.conversation_state();
-        ui.columns(2, |cols| {
-            if let Some(t) = &threads_state {
-                cols[0].label(RichText::new(t).weak());
-            }
-            // (a row: the name and the unread count, then a line of the
-            // last message - each line cut to the width on its own)
-            let pad = cols[0].spacing().button_padding.y;
-            let row_h = cols[0].text_style_height(&egui::TextStyle::Body) * 2.0 + 2.0 * pad + 2.0;
-            // (the source chosen: Android's store, the chat copy, Google
-            // Messages' database)
-            let list = if self.source == Source::Phone {
-                &self.threads
-            } else {
-                &self.src_threads
-            };
-            egui::ScrollArea::vertical()
-                .id_salt("threads")
-                .auto_shrink([false, false])
-                .max_height((cols[0].available_height() - compose_h).max(80.0))
-                .show_rows(&mut cols[0], row_h, list.len(), |ui, range| {
-                    for t in &list[range] {
-                        let title = if self.privacy && t.addresses.is_empty() && !t.title.is_empty()
-                        {
-                            // (the chat copy knows names only: hidden too)
-                            "•••".to_owned()
-                        } else if self.privacy {
-                            t.addresses
-                                .iter()
-                                .map(|a| masked_number(a))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        } else {
-                            t.title.clone()
-                        };
-                        // (the companion could not read who it is with:
-                        // said, never an empty row - MR-M4)
-                        let title = if title.is_empty() {
-                            "(no number)".to_owned()
-                        } else {
-                            title
-                        };
-                        // (privacy mode: no text of a message)
-                        let snippet = self.body(
-                            &t.snippet
-                                .chars()
-                                .take(200)
-                                .map(|c| if c.is_control() { ' ' } else { c })
-                                .collect::<String>(),
-                        );
-                        let sel = self.selected == Some(t.id);
-                        let mut r = thread_row(ui, row_h, sel, &title, t.unread, &snippet);
-                        if self.privacy {
-                            r = r.on_hover_text("Hidden by privacy mode");
-                        }
-                        if r.clicked() {
-                            pick = Some(t.clone());
-                        }
-                    }
-                });
-            let ui = &mut cols[1];
-            if let Some(t) = &conversation_state {
-                ui.add(egui::Label::new(RichText::new(t).weak()).wrap());
-            }
-            if self.selected.is_some() && !self.messages.is_empty() {
-                if self.messages.len() >= messages::MESSAGES_CAP {
-                    ui.label(
-                        RichText::new(format!(
-                            "The newest {} messages are shown: older ones are not read.",
-                            messages::MESSAGES_CAP
-                        ))
-                        .weak(),
-                    );
-                } else if self.older.is_some()
-                    && ui
-                        .add_enabled(
-                            !self.loading_messages,
-                            egui::Button::new("Load older messages"),
-                        )
-                        .clicked()
-                {
-                    older = true;
-                }
-            }
-            let row_h = ui.text_style_height(&egui::TextStyle::Body) + 10.0;
-            let pal = crate::theme::palette(ui.ctx());
-            egui::ScrollArea::vertical()
-                .id_salt("conversation")
-                .auto_shrink([false, false])
-                .stick_to_bottom(true)
-                .max_height((ui.available_height() - compose_h).max(80.0))
-                .show_rows(ui, row_h, self.messages.len(), |ui, range| {
-                    for m in &self.messages[range] {
-                        let mine = m.folder == "sent" || m.folder == "outbox";
-                        // (an MMS's picture or file named, never an empty
-                        // bubble; the time on each: MR-L3)
-                        let mut text = self.body(&m.body.replace('\n', " "));
-                        if !m.attachments.is_empty() {
-                            let a: Vec<String> = m
-                                .attachments
-                                .iter()
-                                .map(|a| a.label(self.privacy))
-                                .collect();
-                            if m.body.is_empty() {
-                                text = a.join(" ");
-                            } else {
-                                text = format!("{} {text}", a.join(" "));
-                            }
-                        }
-                        let at = when(m.date);
-                        // (Google Messages' database: which kind each is)
-                        if self.source == Source::Root {
-                            let tag = match m.kind.as_str() {
-                                "rcs" => "[chat] ",
-                                "mms" => "[MMS] ",
-                                _ => "[SMS] ",
-                            };
-                            text = format!("{tag}{text}");
-                        }
-                        let line = if at.is_empty() {
-                            format!("{} {text}", if mine { "→" } else { "←" })
-                        } else {
-                            format!("{} {at}  {text}", if mine { "→" } else { "←" })
-                        };
-                        // a bubble: the phone's own on the right
-                        let layout = if mine {
-                            egui::Layout::right_to_left(egui::Align::Center)
-                        } else {
-                            egui::Layout::left_to_right(egui::Align::Center)
-                        };
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(ui.available_width(), row_h - 2.0),
-                            layout,
-                            |ui| {
-                                egui::Frame::new()
-                                    .fill(if mine { pal.bubble_out } else { pal.bubble_in })
-                                    .corner_radius(6.0)
-                                    .inner_margin(egui::Margin::symmetric(6, 1))
-                                    .show(ui, |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(line).color(pal.bubble_text),
-                                            )
-                                            .truncate(),
-                                        );
-                                    });
-                            },
-                        );
-                    }
-                });
-        });
-        if let Some(t) = pick {
-            self.open_thread(&t);
-        }
-        if older
-            && let (Some(thread), Some(before)) = (self.selected, self.older.clone())
-            && self.cmd(MsgCmd::Older { thread, before })
-        {
-            self.loading_messages = true;
-        }
-        ui.horizontal(|ui| {
-            let to = ui.label("To:");
-            if self.privacy {
-                // (review 8, N8-L1: the numbers masked, the real ones kept
-                // in self.to for the send; changed with privacy mode off)
-                let masked = parse_recipients(&self.to)
-                    .iter()
-                    .map(|n| masked_number(n))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                ui.add_sized(
-                    [220.0, ui.spacing().interact_size.y],
-                    egui::Label::new(if masked.is_empty() {
-                        "-".to_owned()
-                    } else {
-                        masked
-                    })
-                    .truncate(),
-                )
-                .labelled_by(to.id)
-                .on_hover_text("Privacy mode hides the numbers: turn it off to change them");
-            } else {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.to)
-                        .desired_width(220.0)
-                        .hint_text("+49 …, several with commas"),
-                )
-                .labelled_by(to.id);
-            }
-            ui.add(
-                egui::TextEdit::multiline(&mut self.text)
-                    .desired_rows(2)
-                    .desired_width(ui.available_width() - 90.0)
-                    // (privacy mode: what is typed is masked too)
-                    .password(self.privacy),
-            )
-            .on_hover_text("The message");
-            let pending = self.pending.is_some();
-            if ui
-                .add_enabled(
-                    self.connected && !pending,
-                    egui::Button::new(if pending { "Sending…" } else { "Send…" }),
-                )
-                .clicked()
-            {
-                self.ask_send(parse_recipients(&self.to), self.text.clone(), None);
-            }
-        });
-    }
-
     /// What the contact list says above (or instead of) its rows:
     /// loading, empty, "showing N of M" (MR-M2, MR-M3).
     fn contacts_state(&self) -> Option<String> {
@@ -1469,7 +3090,7 @@ impl MessagesPane {
             .cloned()
     }
 
-    fn contacts_view(&mut self, ui: &mut Ui) {
+    pub fn contacts_view(&mut self, ui: &mut Ui) {
         if let Some(t) = self.contacts_state() {
             ui.label(RichText::new(t).weak());
         }
@@ -1536,25 +3157,60 @@ impl MessagesPane {
     }
 
     fn dialogs(&mut self, ctx: &egui::Context) {
+        let p = crate::theme::palette(ctx);
+        // the sources (DESIGN: "Sources and RCS"): Android's store, RCS from
+        // Google Messages' database (root, asked first), the chat copy
+        if self.show_sources && !self.rcs_ask {
+            let mut close = false;
+            let m = egui::Modal::new(egui::Id::unique("msg-sources"))
+                .backdrop_color(p.scrim)
+                .show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.horizontal(|ui| {
+                        kit::icon(ui, Icon::Messages, p.ink_2);
+                        ui.label(kit::medium("Where messages come from").text_style(egui::TextStyle::Heading));
+                    });
+                    ui.add(egui::Label::new(kit::secondary(ui, "Android's store has SMS and MMS. RCS chats live in Google Messages' own store: they can be read with root, or kept from the notifications from now on. Nothing is written on the phone.")).wrap());
+                    ui.add_space(kit::SPACE[3]);
+                    egui::ScrollArea::vertical()
+                        .max_height(ctx.content_rect().height() * 0.6)
+                        .show(ui, |ui| self.sources_rows(ui));
+                    ui.add_space(kit::SPACE[3]);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close || m.should_close() {
+                self.show_sources = false;
+            }
+        }
         if self.rcs_ask {
             let mut answer = None;
-            let modal = egui::Modal::new(egui::Id::unique("msg-rcs-root")).show(ctx, |ui| {
-                ui.set_max_width(480.0);
-                ui.heading("Read Google Messages' database (root)?");
-                ui.add(egui::Label::new(crate::rcs::NOTICE).wrap());
-                ui.horizontal(|ui| {
-                    let cancel = ui.button("Cancel");
-                    if ui.memory(|m| m.focused().is_none()) {
-                        cancel.request_focus();
-                    }
-                    if cancel.clicked() {
-                        answer = Some(false);
-                    }
-                    if ui.button(RichText::new("Read it").strong()).clicked() {
-                        answer = Some(true);
-                    }
+            let modal = egui::Modal::new(egui::Id::unique("msg-rcs-root"))
+                .backdrop_color(p.scrim)
+                .show(ctx, |ui| {
+                    ui.set_max_width(520.0);
+                    ui.label(
+                        kit::medium("Read Google Messages' database (root)?")
+                            .text_style(egui::TextStyle::Heading),
+                    );
+                    ui.add(egui::Label::new(crate::rcs::NOTICE).wrap());
+                    ui.add_space(kit::SPACE[3]);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::primary_button(ui, "Read it").clicked() {
+                            answer = Some(true);
+                        }
+                        let cancel = ui.button("Cancel");
+                        if ui.memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            answer = Some(false);
+                        }
+                    });
                 });
-            });
             if modal.should_close() && answer.is_none() {
                 answer = Some(false);
             }
@@ -1570,82 +3226,34 @@ impl MessagesPane {
                 None => {}
             }
         }
-        if let Some(c) = self.confirm.clone() {
-            let mut answer = None;
-            let modal = egui::Modal::new(egui::Id::unique("msg-send")).show(ctx, |ui| {
-                ui.set_max_width(460.0);
-                ui.heading(if c.again.is_some() { "Send again" } else { "Send" });
-                if c.recipients.len() > 1 {
-                    ui.colored_label(
-                        crate::theme::palette(ui.ctx()).warn,
-                        format!("{} separate SMS, one to each of:", c.recipients.len()),
-                    );
-                }
-                for r in &c.recipients {
-                    ui.label(self.num(r));
-                }
-                // (counted as the companion counts: UTF-16 units - an emoji
-                // is two; over its 5000 the phone refuses: 012-correctness
-                // Info 6)
-                let units = c.text.encode_utf16().count();
-                if units > crate::messages::MAX_TEXT_UNITS {
-                    ui.colored_label(
-                        crate::theme::palette(ui.ctx()).error,
-                        format!(
-                            "{units} characters (as the phone counts them: an emoji is two) - over {}: the phone refuses it",
-                            crate::messages::MAX_TEXT_UNITS
-                        ),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new(format!(
-                            "{units} characters (as the phone counts them: an emoji is two)"
-                        ))
-                        .weak(),
-                    );
-                }
-                if c.again.is_some() {
-                    ui.label("The phone said this message was never accepted. It is sent with its first name (client_ref): if it had gone after all, it is not sent twice.");
-                }
-                ui.horizontal(|ui| {
-                    let cancel = ui.button("Cancel");
-                    if ui.memory(|m| m.focused().is_none()) {
-                        cancel.request_focus();
-                    }
-                    if cancel.clicked() {
-                        answer = Some(false);
-                    }
-                    if ui.button(RichText::new("Send").strong()).clicked() {
-                        answer = Some(true);
-                    }
-                });
-            });
-            if modal.should_close() && answer.is_none() {
-                answer = Some(false);
-            }
-            match answer {
-                Some(true) => self.confirm_yes(),
-                Some(false) => self.confirm = None,
-                None => {}
-            }
-        }
         if let Some(Forget::Ask(r)) = self.forget.clone() {
             let mut answer = None;
-            egui::Modal::new(egui::Id::unique("msg-forget")).show(ctx, |ui| {
-                ui.heading("Forget this send?");
-                ui.label("It leaves the outbox. If it is \"?\", it may still have been sent - the phone is not asked any more.");
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
-                    }
-                    if ui.button("Forget").clicked() {
-                        answer = Some(true);
-                    }
+            egui::Modal::new(egui::Id::unique("msg-forget"))
+                .backdrop_color(p.scrim)
+                .show(ctx, |ui| {
+                    ui.set_max_width(480.0);
+                    ui.label(kit::medium("Forget this send?").text_style(egui::TextStyle::Heading));
+                    ui.add(egui::Label::new("It leaves the outbox. If the phone did not say whether it went, it may still have been sent - the phone is not asked any more.").wrap());
+                    ui.add_space(kit::SPACE[3]);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Forget").clicked() {
+                            answer = Some(true);
+                        }
+                        let cancel = ui.button("Cancel");
+                        if ui.memory(|m| m.focused().is_none()) {
+                            cancel.request_focus();
+                        }
+                        if cancel.clicked() {
+                            answer = Some(false);
+                        }
+                    });
                 });
-            });
             match answer {
                 Some(true) => {
-                    self.cmd(MsgCmd::Forget(r));
+                    self.cmd(MsgCmd::Forget(r.clone()));
+                    if self.outbox_pick.as_deref() == Some(r.as_str()) {
+                        self.outbox_pick = None;
+                    }
                     self.forget = None;
                 }
                 Some(false) => self.forget = None,
@@ -1673,84 +3281,256 @@ pub fn parse_recipients(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// A conversation in the list: the name (cut to fit) and, at the right,
-/// the unread count on the first line; a line of the last message below
-/// (cut to fit). Clicked as a whole; named for a screen reader.
-fn thread_row(
-    ui: &mut Ui,
-    row_h: f32,
-    selected: bool,
-    title: &str,
-    unread: u64,
-    snippet: &str,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), row_h),
-        egui::Sense::click(),
-    );
-    let count = (unread > 0).then(|| format!("{unread} new"));
-    let name = match &count {
-        Some(c) => format!("{title}, {c}: {snippet}"),
-        None => format!("{title}: {snippet}"),
+/// The bubbles' font (16 pt).
+fn bubble_style() -> egui::FontId {
+    crate::theme::named_font(crate::theme::BUBBLE)
+}
+
+/// A message of yours (sent from this phone).
+fn mine(m: &Message) -> bool {
+    matches!(
+        m.folder.as_str(),
+        "sent" | "outbox" | "queued" | "failed" | "draft"
+    )
+}
+
+/// One item of a thread: a day's separator, or a bubble (the first and
+/// the last of its run).
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    Day(String),
+    Bubble { i: usize, first: bool, last: bool },
+}
+
+/// The thread's items: a separator at each new day (local), bubbles in
+/// runs - the same sender, at most 5 minutes apart.
+fn items_of(msgs: &[Message]) -> Vec<Item> {
+    let mut out = Vec::with_capacity(msgs.len() + 8);
+    let mut last_day: Option<i64> = None;
+    for (i, m) in msgs.iter().enumerate() {
+        let day = local_day(m.date);
+        if last_day != Some(day) {
+            out.push(Item::Day(day_label(m.date)));
+            last_day = Some(day);
+        }
+        let same = |a: &Message, b: &Message| {
+            mine(a) == mine(b)
+                && (mine(a) || a.address == b.address)
+                && a.date.abs_diff(b.date) <= 5 * 60 * 1000
+                && local_day(a.date) == local_day(b.date)
+        };
+        let first = i == 0 || !same(&msgs[i - 1], m);
+        let last = i + 1 == msgs.len() || !same(m, &msgs[i + 1]);
+        out.push(Item::Bubble { i, first, last });
+    }
+    out
+}
+
+/// What a message of yours in the phone's store says about itself:
+/// delivered (the phone has the report), sent, sending, not sent.
+fn store_state(
+    m: &Message,
+    p: &crate::theme::Palette,
+) -> (Icon, &'static str, crate::theme::Colour) {
+    match (m.folder.as_str(), m.status.as_str()) {
+        ("outbox" | "queued", _) => (Icon::Clock, "Sending…", p.muted),
+        ("failed", _) => (Icon::Alert, "Not sent", p.bad),
+        (_, "complete") => (Icon::Check2, "Delivered", p.cool),
+        (_, "failed") => (Icon::Alert, "Not delivered", p.bad),
+        (_, "pending") => (Icon::Check, "Sent", p.muted),
+        _ => (Icon::Check, "Sent", p.muted),
+    }
+}
+
+/// How a state is drawn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Muted,
+    Cool,
+    Warn,
+    Bad,
+}
+
+/// An outbox entry's state in words (and its tone): never by colour alone.
+fn delivery_word(s: Summary) -> (&'static str, Tone) {
+    match s {
+        Summary::Queued => ("Waiting", Tone::Muted),
+        Summary::Sending => ("Sending…", Tone::Muted),
+        Summary::Sent => ("Sent", Tone::Muted),
+        Summary::Delivered => ("Delivered", Tone::Cool),
+        Summary::Uncertain => ("The phone did not say whether it went", Tone::Warn),
+        Summary::NotSent => ("Not sent", Tone::Bad),
+        Summary::Failed => ("Failed", Tone::Bad),
+    }
+}
+
+/// A text on one line: control characters as spaces, at most `n`
+/// characters.
+fn one_line(t: &str, n: usize) -> String {
+    t.chars()
+        .take(n)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// A line with every match of `q` (lower case) marked in the accent's
+/// soft colour (search results).
+fn highlight(
+    line: &str,
+    q: &str,
+    p: &crate::theme::Palette,
+    style: &egui::Style,
+) -> egui::text::LayoutJob {
+    let font = egui::TextStyle::Body.resolve(style);
+    let plain = egui::TextFormat {
+        font_id: font.clone(),
+        color: p.ink,
+        ..Default::default()
     };
-    resp.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::accesskit::Role::Button,
-            ui.is_enabled(),
-            selected,
-            &name,
-        )
-    });
-    if !ui.is_rect_visible(rect) {
-        return resp;
+    let hit = egui::TextFormat {
+        font_id: font,
+        color: p.ink,
+        background: p.accent_soft,
+        ..Default::default()
+    };
+    let mut job = egui::text::LayoutJob::default();
+    let lower = line.to_lowercase();
+    // (lower case can change lengths: then no marks, the line as it is)
+    if lower.len() != line.len() || q.is_empty() {
+        job.append(line, 0.0, plain);
+        return job;
     }
-    let visuals = ui.style().interact_selectable(&resp, selected);
-    if selected || resp.hovered() || resp.highlighted() || resp.has_focus() {
-        ui.painter().rect(
-            rect,
-            visuals.corner_radius,
-            visuals.weak_bg_fill,
-            visuals.bg_stroke,
-            egui::StrokeKind::Inside,
-        );
+    let mut at = 0;
+    while let Some(k) = lower[at..].find(q) {
+        let s = at + k;
+        let e = s + q.len();
+        if !line.is_char_boundary(s) || !line.is_char_boundary(e) {
+            break;
+        }
+        job.append(&line[at..s], 0.0, plain.clone());
+        job.append(&line[s..e], 0.0, hit.clone());
+        at = e;
     }
-    let inner = rect.shrink2(ui.spacing().button_padding);
-    let color = visuals.text_color();
-    let body = egui::TextStyle::Body;
-    let gap = ui.spacing().item_spacing.x;
-    let count_galley = count.map(|c| {
-        egui::WidgetText::from(RichText::new(c).strong()).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Extend),
-            f32::INFINITY,
-            body.clone(),
-        )
-    });
-    let count_w = count_galley.as_ref().map_or(0.0, |g| g.size().x + gap);
-    let name_galley = egui::WidgetText::from(RichText::new(title).strong()).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        (inner.width() - count_w).max(0.0),
-        body.clone(),
-    );
-    let line2 = inner.top() + name_galley.size().y.max(ui.text_style_height(&body)) + 2.0;
-    let snippet_galley = egui::WidgetText::from(RichText::new(snippet).weak()).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Truncate),
-        inner.width(),
-        body,
-    );
-    let painter = ui.painter_at(rect);
-    painter.galley(inner.left_top(), name_galley, color);
-    if let Some(g) = count_galley {
-        painter.galley(
-            egui::pos2(inner.right() - g.size().x, inner.top()),
-            g,
-            color,
-        );
+    job.append(&line[at..], 0.0, plain);
+    job
+}
+
+/// A UTC moment (ms) as the computer's local seconds since 1970.
+fn local_secs(ms: u64) -> i64 {
+    let utc = i64::try_from(ms / 1000).unwrap_or(0);
+    utc + crate::localtime::offset(utc)
+}
+
+/// The local day number of a moment (days since 1970).
+fn local_day(ms: u64) -> i64 {
+    local_secs(ms).div_euclid(86_400)
+}
+
+/// The civil date of a day number: (year, month 1..12, day 1..31)
+/// (Howard Hinnant's algorithm).
+fn civil(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+fn today() -> i64 {
+    local_day(buddy_messages::outbox::now_ms())
+}
+
+/// "08:06" (local, 24 h).
+fn when_time(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
     }
-    painter.galley(egui::pos2(inner.left(), line2), snippet_galley, color);
-    resp
+    let s = local_secs(ms).rem_euclid(86_400);
+    format!("{:02}:{:02}", s / 3600, (s / 60) % 60)
+}
+
+/// A day's separator: "Today", "Yesterday", "Mon 30 Nov" (a year when
+/// it is not this one).
+fn day_label(ms: u64) -> String {
+    let d = local_day(ms);
+    let t = today();
+    if d == t {
+        return "Today".into();
+    }
+    if d == t - 1 {
+        return "Yesterday".into();
+    }
+    let (y, m, day) = civil(d);
+    let wd = WEEKDAYS[d.rem_euclid(7) as usize];
+    let (ty, _, _) = civil(t);
+    if y == ty {
+        format!("{wd} {day} {}", MONTHS[m as usize - 1])
+    } else {
+        format!("{wd} {day} {} {y}", MONTHS[m as usize - 1])
+    }
+}
+
+/// A conversation's time in the list: "09:40" today, "Yesterday", the
+/// weekday within a week, else "28 Nov".
+fn when_short(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let d = local_day(ms);
+    let t = today();
+    if d == t {
+        return when_time(ms);
+    }
+    if d == t - 1 {
+        return "Yesterday".into();
+    }
+    if (t - 6..t).contains(&d) {
+        return WEEKDAYS[d.rem_euclid(7) as usize].into();
+    }
+    let (y, m, day) = civil(d);
+    let (ty, _, _) = civil(t);
+    if y == ty {
+        format!("{day} {}", MONTHS[m as usize - 1])
+    } else {
+        format!("{day} {} {y}", MONTHS[m as usize - 1])
+    }
+}
+
+/// The full local date and time (a bubble's hover).
+fn when_long(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let d = local_day(ms);
+    let (y, m, day) = civil(d);
+    let zone = if crate::localtime::local() {
+        ""
+    } else {
+        " UTC"
+    };
+    format!(
+        "{} {day} {} {y}, {}{zone}",
+        WEEKDAYS[d.rem_euclid(7) as usize],
+        MONTHS[m as usize - 1],
+        when_time(ms)
+    )
+}
+
+/// A character the GSM 7-bit alphabet has (160 to an SMS); others make it
+/// UCS-2 (70).
+fn gsm7(c: char) -> bool {
+    (c.is_ascii() && (c == '\n' || c == '\r' || !c.is_ascii_control()))
+        || "£¥èéùìòÇØøÅåΔ_ΦΓΛΩΠΨΣΘΞÆæßÉÄÖÑÜ§¿äöñüà€".contains(c)
 }
 
 #[cfg(test)]
@@ -1890,8 +3670,12 @@ mod tests {
         out.textures_delta.clear();
         let p = painted(&out).join("\n");
         assert!(p.contains("Ada Example"), "{p}");
-        assert!(p.contains("[SMS] by SMS"), "{p}");
-        assert!(p.contains("[chat] by chat"), "{p}");
+        // (each bubble: its text, and under it which kind it is)
+        let lines: Vec<&str> = p.lines().collect();
+        let at = |t: &str| lines.iter().position(|l| *l == t);
+        let (sms, chat) = (at("by SMS").expect(&p), at("by chat").expect(&p));
+        assert_eq!(lines.get(sms + 1), Some(&"SMS"), "{p}");
+        assert_eq!(lines.get(chat + 1), Some(&"RCS chat"), "{p}");
     }
 
     /// A conversation row shows the name with the unread count, and below
@@ -1905,7 +3689,9 @@ mod tests {
         h.run();
         let p = painted(h.output());
         assert!(p.iter().any(|t| t == "Ada Lovelace"), "{p:?}");
-        assert!(p.iter().any(|t| t == "2 new"), "{p:?}");
+        // (the unread count: a pill with the number; "2 new" for a screen
+        // reader, below)
+        assert!(p.iter().any(|t| t == "2"), "{p:?}");
         assert!(
             p.iter().any(|t| t == "See you at the station at eight"),
             "{p:?}"
@@ -1941,8 +3727,15 @@ mod tests {
                 "{secret:?} shown in privacy mode: {p:?}"
             );
         }
-        assert!(p.iter().any(|t| t == "•••"), "{p:?}");
-        assert!(p.iter().any(|t| t == "2 new"), "{p:?}");
+        // the last line: a hatch of a fixed width, said as hidden; the
+        // count stays
+        use egui_kittest::kittest::Queryable as _;
+        assert!(
+            h.query_by_label_contains("2 new: hidden by privacy mode")
+                .is_some(),
+            "{p:?}"
+        );
+        assert!(p.iter().any(|t| t == "2"), "{p:?}");
         assert!(
             p.iter().any(|t| t == &masked_number("+15555215554")),
             "{p:?}"
@@ -2022,7 +3815,7 @@ mod tests {
             .with_size([900.0, 500.0])
             .build_ui_state(
                 |ui, m: &mut MessagesPane| match m.view {
-                    View::Threads => m.threads_view(ui),
+                    View::Threads | View::Outbox => m.threads_view(ui),
                     View::Contacts => m.contacts_view(ui),
                 },
                 m,
@@ -2162,15 +3955,15 @@ mod tests {
             .with_size([900.0, 500.0])
             .build_ui_state(
                 |ui, m: &mut MessagesPane| match m.view {
-                    View::Threads => m.threads_view(ui),
+                    View::Threads | View::Outbox => m.threads_view(ui),
                     View::Contacts => m.contacts_view(ui),
                 },
                 m,
             );
-        h.run();
+        h.run_steps(3);
         h.get_by_label_contains("+1 555-521-5554").click();
-        h.run();
-        h.run();
+        h.run_steps(3);
+        h.run_steps(3);
         assert_eq!(h.state().view, View::Threads);
         assert_eq!(h.state().selected, Some(1));
         assert_eq!(h.state().to, "+15555215554");
@@ -2179,18 +3972,18 @@ mod tests {
         // the name: the same
         h.state_mut().view = View::Contacts;
         h.state_mut().selected = None;
-        h.run();
+        h.run_steps(3);
         h.get_by_label("Ada Lovelace").click();
-        h.run();
+        h.run_steps(3);
         assert_eq!(h.state().selected, Some(1));
         assert_eq!(rx.try_recv(), Ok(MsgCmd::Messages(1)));
         // a number with no conversation: a new message, said so
         h.state_mut().threads.clear();
         h.state_mut().view = View::Contacts;
-        h.run();
+        h.run_steps(3);
         h.get_by_label("Ada Lovelace").click();
-        h.run();
-        h.run();
+        h.run_steps(3);
+        h.run_steps(3);
         assert_eq!(h.state().selected, None);
         let all = painted(h.output()).join("\n");
         assert!(all.contains("New message to +15555215554"), "{all}");
@@ -2234,12 +4027,13 @@ mod tests {
                 .with_size([900.0, 500.0])
                 .build_ui_state(
                     |ui, m: &mut MessagesPane| match m.view {
-                        View::Threads => m.threads_view(ui),
+                        View::Threads | View::Outbox => m.threads_view(ui),
                         View::Contacts => m.contacts_view(ui),
                     },
                     m,
                 );
-            h.run();
+            // (a spinner and the skeleton move while loading: steps, not settle)
+            h.run_steps(3);
             painted(h.output()).join("\n")
         };
         let all = shown_by(MessagesPane {

@@ -233,14 +233,14 @@ impl UnlockPane {
             ui.set_max_width(440.0);
             ui.heading("Unlock the phone");
             egui::Frame::new()
-                .fill(pal.notice_bg)
+                .fill(pal.cool_soft)
                 .inner_margin(egui::Margin::symmetric(6, 4))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(
                             "This types into the phone's lock screen over ADB (adb shell input): it needs USB debugging, works whatever the companion's switches say, and is a strong capability. What you enter is sent once and then wiped - never saved or logged.",
                         )
-                        .color(pal.notice_text),
+                        .color(pal.ink),
                     );
                 });
             ui.add_space(4.0);
@@ -438,7 +438,7 @@ fn pattern_grid(ui: &mut Ui, dots: &mut Vec<u8>, enabled: bool) {
         }
     }
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, pal.faint);
+    painter.rect_filled(rect, 4.0, pal.raised);
     for w in dots.windows(2) {
         painter.line_segment(
             [centre(w[0]), centre(w[1])],
@@ -450,7 +450,7 @@ fn pattern_grid(ui: &mut Ui, dots: &mut Vec<u8>, enabled: bool) {
         painter.circle_filled(
             centre(d),
             if on { 10.0 } else { 6.0 },
-            if on { pal.accent } else { pal.text_weak },
+            if on { pal.accent } else { pal.muted },
         );
     }
 }

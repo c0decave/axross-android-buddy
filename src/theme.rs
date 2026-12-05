@@ -1,21 +1,30 @@
 //! Themes and designs: the one place colours are written down.
 //!
-//! A [`Palette`] holds every colour the window uses as named tokens: egui's
-//! own visuals (panels, widgets, selection, links, warnings, errors) are
-//! made from them, and so is every colour of our own - the live view's
-//! frame and overlay, the danger and gate colours (fastboot, root, the CA
-//! overlay), the SMS bubbles, the file rows, the shell, the notice bars,
-//! Logcat's levels. No other module writes a colour (tests/theme_tokens.rs
-//! fails when one does).
+//! The design system (0.2.0, "Hallmark"): **amber is you, blue is the
+//! phone**. A [`Palette`] holds every colour the window uses as named
+//! tokens of that system: three lightness steps of a neutral ground
+//! (`chrome`, `bg`, `raised`, `raised_2`, `sunken`) with hairlines
+//! (`rule`, `rule_strong`), three text inks (`ink`, `ink_2`, `muted`),
+//! the accent for what the user does and picks (`accent*`, `focus`), the
+//! cool colour for what a phone reports (`cool*`), the status colours
+//! (`ok`, `warn`, `bad` with their soft grounds; `bad_fill`/`bad_ink` for
+//! a gate's confirm button), the initials avatars' eight hues and the QR
+//! code's paper and ink. egui's own visuals (panels, widgets, selection,
+//! links, warnings, errors) are made from them, and so is every colour of
+//! our own. No other module writes a colour (tests/theme_tokens.rs fails
+//! when one does).
 //!
-//! The built-in themes: Follow system (Dark or Light, switched live when the
-//! system switches), Dark, Light, High contrast (WCAG AAA for text), and
-//! three designs of our own: Neon Dusk (violet night, sunset orange and
-//! pink, as the axross icons), Slate (calm grey-blue) and Paper (warm light).
-//! Custom themes come from `themes.toml` in the config folder
-//! ([`parse_custom`]), every value checked. A [`Design`] adds the scale,
-//! the density and the corner rounding. Applying a theme only builds
-//! styles in memory: no file, no wait (the GUI thread's rule).
+//! The built-in themes: Follow system (Graphite or Daylight, switched live
+//! when the system switches), Graphite (dark), Daylight (light), High
+//! contrast (WCAG AAA, 7:1 for every text), and the themes of 0.1 in the
+//! new system: Dark, Light, Neon Dusk (violet night, pink and cyan as the
+//! axross icons), Slate (calm grey-blue) and Paper (warm light) - each
+//! keeps its grounds and its own pair of "you" and "phone" colours, told
+//! apart by hue. Custom themes come from `themes.toml` in the config folder
+//! ([`parse_custom`]), every value checked; the token names of 0.1 still
+//! load (mapped, and said). A [`Design`] adds the scale, the density, the
+//! corner rounding and reduce motion. Applying a theme only builds styles
+//! in memory: no file, no wait (the GUI thread's rule).
 
 // (egui's look is written here and nowhere else: clippy.toml disallows
 // these methods and types everywhere but here - review 5, N5-L7)
@@ -23,83 +32,88 @@
 
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, Stroke, Theme, ThemePreference};
+use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Theme, ThemePreference};
 
-/// Every colour of the window, by what it is for.
+/// Every colour of the window, by what it is for (DESIGN.md 2.1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
     pub id: String,
     pub name: String,
     pub dark: bool,
-    // surfaces
+    /// High contrast: every text at 7:1 (WCAG AAA) - the built-in one,
+    /// and a custom theme on it.
+    pub aaa: bool,
+    // the frame and the grounds
+    /// The sidebar, the status bar, the diagnostics strip.
+    pub chrome: Color32,
+    /// The page's ground.
     pub bg: Color32,
-    pub window: Color32,
-    pub extreme: Color32,
-    pub faint: Color32,
-    pub code: Color32,
+    /// Panels, dialogs, incoming bubbles, default buttons.
+    pub raised: Color32,
+    /// Hover on rows and buttons.
+    pub raised_2: Color32,
+    /// Inputs, logs, the shell, the live view's backdrop, progress tracks.
+    pub sunken: Color32,
+    /// Hairlines between rows and regions.
+    pub rule: Color32,
+    /// Field edges, checkbox and switch outlines, dialog edges (3:1).
+    pub rule_strong: Color32,
     // text
-    pub text: Color32,
-    pub text_weak: Color32,
-    pub text_strong: Color32,
-    // widgets
-    pub widget: Color32,
-    pub widget_hover: Color32,
-    pub widget_active: Color32,
-    pub widget_stroke: Color32,
-    // accents
-    pub accent: Color32,
-    pub accent_text: Color32,
-    pub hyperlink: Color32,
-    // states
-    pub ok: Color32,
-    pub warn: Color32,
-    pub error: Color32,
-    pub info: Color32,
+    pub ink: Color32,
+    pub ink_2: Color32,
     pub muted: Color32,
-    // danger and gates (fastboot, root, the CA overlay): red in every theme
-    pub danger: Color32,
-    pub danger_bg: Color32,
-    pub danger_text: Color32,
-    // the live view
-    pub view_frame: Color32,
-    pub overlay_bg: Color32,
-    pub overlay_text: Color32,
-    // SMS
-    pub bubble_in: Color32,
-    pub bubble_out: Color32,
-    pub bubble_text: Color32,
-    // the file manager
-    pub row_dir: Color32,
-    pub row_file: Color32,
-    pub row_stripe: Color32,
-    // the shell
-    pub shell_bg: Color32,
-    pub shell_text: Color32,
-    pub shell_err: Color32,
-    pub shell_cmd: Color32,
-    // status and notice bars
-    pub notice_bg: Color32,
-    pub notice_text: Color32,
-    pub alert_bg: Color32,
-    pub alert_text: Color32,
-    // Logcat
-    pub log_verbose: Color32,
-    pub log_debug: Color32,
-    pub log_info: Color32,
-    pub log_warn: Color32,
-    pub log_error: Color32,
+    // you
+    /// The primary button's fill, a switch on.
+    pub accent: Color32,
+    pub accent_hover: Color32,
+    /// Text on `accent`.
+    pub accent_ink: Color32,
+    /// The accent as text, icon or ring on a ground (4.5:1).
+    pub accent_strong: Color32,
+    /// The current page, the picked row, your bubbles, search hits.
+    pub accent_soft: Color32,
+    // the phone
+    /// What a phone reports: readings, live state, unread counts, progress.
+    pub cool: Color32,
+    pub cool_soft: Color32,
+    // status: never by colour alone (a word and a glyph beside it)
+    pub ok: Color32,
+    pub ok_soft: Color32,
+    pub warn: Color32,
+    pub warn_soft: Color32,
+    pub bad: Color32,
+    pub bad_soft: Color32,
+    /// A dangerous gate's confirm button, and its label.
+    pub bad_fill: Color32,
+    pub bad_ink: Color32,
+    /// The keyboard focus ring.
+    pub focus: Color32,
+    // initials avatars: eight hues, picked by a hash of the contact
+    pub avatar_ink: Color32,
+    pub avatar_0: Color32,
+    pub avatar_1: Color32,
+    pub avatar_2: Color32,
+    pub avatar_3: Color32,
+    pub avatar_4: Color32,
+    pub avatar_5: Color32,
+    pub avatar_6: Color32,
+    pub avatar_7: Color32,
+    /// The pairing QR code: dark on light in every theme.
+    pub qr_paper: Color32,
+    pub qr_ink: Color32,
+    /// Behind a modal dialog (with its alpha).
+    pub scrim: Color32,
 }
 
 /// The tokens by name (custom themes, the contrast test, the preview).
 macro_rules! tokens {
     ($m:ident) => {
         $m! {
-            bg, window, extreme, faint, code, text, text_weak, text_strong, widget, widget_hover,
-            widget_active, widget_stroke, accent, accent_text, hyperlink, ok, warn, error, info,
-            muted, danger, danger_bg, danger_text, view_frame, overlay_bg, overlay_text, bubble_in,
-            bubble_out, bubble_text, row_dir, row_file, row_stripe, shell_bg, shell_text,
-            shell_err, shell_cmd, notice_bg, notice_text, alert_bg, alert_text, log_verbose,
-            log_debug, log_info, log_warn, log_error
+            chrome, bg, raised, raised_2, sunken, rule, rule_strong, ink, ink_2, muted, accent,
+            accent_hover, accent_ink, accent_strong, accent_soft, cool, cool_soft, ok, ok_soft,
+            warn, warn_soft, bad, bad_soft, bad_fill, bad_ink, focus, avatar_ink, avatar_0,
+            avatar_1, avatar_2, avatar_3, avatar_4, avatar_5, avatar_6, avatar_7, qr_paper,
+            qr_ink, scrim
         }
     };
 }
@@ -132,56 +146,171 @@ macro_rules! token_names {
 }
 tokens!(token_names);
 
-/// The pairs that are read as text on a surface: (text token, surface
-/// token). Each must reach WCAG AA (4.5:1); in High contrast AAA (7:1).
-pub const TEXT_PAIRS: &[(&str, &str)] = &[
-    ("text", "bg"),
-    ("text", "window"),
-    ("text", "extreme"),
-    ("text", "faint"),
-    ("text", "code"),
-    ("text", "widget"),
-    ("text", "widget_hover"),
-    ("text", "widget_active"),
-    ("text", "row_stripe"),
-    ("text_weak", "bg"),
-    ("text_weak", "window"),
-    ("text_strong", "bg"),
-    ("danger", "bg"),
-    ("danger", "window"),
-    ("danger", "widget"),
-    // (a gate's button hovered and pressed: review 3, N3-L5)
-    ("danger", "widget_hover"),
-    ("danger", "widget_active"),
-    ("danger_text", "danger_bg"),
-    ("warn", "bg"),
-    ("warn", "window"),
-    ("error", "bg"),
-    ("error", "window"),
-    ("ok", "bg"),
-    ("info", "bg"),
-    ("muted", "bg"),
-    ("hyperlink", "bg"),
-    ("hyperlink", "window"),
-    ("accent_text", "accent"),
-    ("overlay_text", "overlay_bg"),
-    ("bubble_text", "bubble_in"),
-    ("bubble_text", "bubble_out"),
-    ("row_dir", "bg"),
-    ("row_file", "bg"),
-    ("row_dir", "row_stripe"),
-    ("row_file", "row_stripe"),
-    ("shell_text", "shell_bg"),
-    ("shell_err", "shell_bg"),
-    ("shell_cmd", "shell_bg"),
-    ("notice_text", "notice_bg"),
-    ("alert_text", "alert_bg"),
-    ("log_verbose", "bg"),
-    ("log_debug", "bg"),
-    ("log_info", "bg"),
-    ("log_warn", "bg"),
-    ("log_error", "bg"),
+/// The token names of 0.1 (a `themes.toml` of then still loads): each
+/// becomes the token of the design system that took over its job
+/// (DESIGN.md section 7). `row_stripe` has no successor (tables have no
+/// stripes now): it is read and left, and said.
+pub const LEGACY_TOKENS: &[(&str, &str)] = &[
+    ("window", "raised"),
+    ("extreme", "sunken"),
+    ("faint", "raised"),
+    ("code", "sunken"),
+    ("text", "ink"),
+    ("text_weak", "muted"),
+    ("text_strong", "ink"),
+    ("widget", "raised"),
+    ("widget_hover", "raised_2"),
+    ("widget_active", "raised"),
+    ("widget_stroke", "rule_strong"),
+    ("accent_text", "accent_ink"),
+    ("hyperlink", "cool"),
+    ("error", "bad"),
+    ("info", "cool"),
+    ("danger", "bad"),
+    ("danger_bg", "bad_soft"),
+    ("danger_text", "ink"),
+    ("bubble_in", "raised"),
+    ("bubble_out", "accent_soft"),
+    ("bubble_text", "ink"),
+    ("row_dir", "cool"),
+    ("row_file", "ink"),
+    ("shell_bg", "sunken"),
+    ("shell_text", "ink"),
+    ("shell_err", "bad"),
+    ("shell_cmd", "ink"),
+    ("notice_bg", "cool_soft"),
+    ("notice_text", "ink"),
+    ("alert_bg", "bad_soft"),
+    ("alert_text", "ink"),
+    ("log_verbose", "muted"),
+    ("log_debug", "cool"),
+    ("log_info", "ok"),
+    ("log_warn", "warn"),
+    ("log_error", "bad"),
+    ("view_frame", "rule_strong"),
+    ("overlay_bg", "scrim"),
+    ("overlay_text", "accent"),
 ];
+
+/// The new name of a token of 0.1 (None: not one).
+pub fn legacy_token(old: &str) -> Option<&'static str> {
+    LEGACY_TOKENS
+        .iter()
+        .find(|(o, _)| *o == old)
+        .map(|(_, n)| *n)
+}
+
+/// What a pair of tokens must reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Need {
+    /// Text: 4.5:1 (WCAG AA); 7:1 in High contrast (AAA).
+    Text,
+    /// A graphic - a focus ring, a field's edge, an icon: 3:1 (WCAG 1.4.11).
+    Graphic,
+    /// The QR code: 7:1 in every theme (a scanner reads it).
+    Qr,
+}
+
+impl Need {
+    /// The ratio needed, in a theme that is High contrast or not.
+    pub fn ratio(self, high_contrast: bool) -> f64 {
+        match self {
+            Need::Text if high_contrast => 7.0,
+            Need::Text => 4.5,
+            Need::Graphic => 3.0,
+            Need::Qr => 7.0,
+        }
+    }
+}
+
+/// The pairs that are read, (mark, ground, what it needs): every text on
+/// every surface it is drawn on, the accent as text, the phone's colour,
+/// the status colours on their grounds and banners, the buttons' labels,
+/// the focus ring, the field edges, the avatars' initials and the QR code
+/// (the same list as the design's `build/tokens.mjs`, and the app's own
+/// further pairs at the end).
+pub const PAIRS: &[(&str, &str, Need)] = {
+    use Need::{Graphic as G, Qr, Text as T};
+    &[
+        ("ink", "chrome", T),
+        ("ink_2", "chrome", T),
+        ("muted", "chrome", T),
+        ("ink", "bg", T),
+        ("ink_2", "bg", T),
+        ("muted", "bg", T),
+        ("ink", "raised", T),
+        ("ink_2", "raised", T),
+        ("muted", "raised", T),
+        ("ink", "raised_2", T),
+        ("ink_2", "raised_2", T),
+        ("muted", "raised_2", T),
+        ("ink", "sunken", T),
+        ("ink_2", "sunken", T),
+        ("muted", "sunken", T),
+        ("ink", "accent_soft", T),
+        ("ink_2", "accent_soft", T),
+        ("muted", "accent_soft", T),
+        ("accent_ink", "accent", T),
+        ("accent_ink", "accent_hover", T),
+        ("accent_strong", "bg", T),
+        ("accent_strong", "raised", T),
+        ("accent_strong", "chrome", T),
+        ("cool", "bg", T),
+        ("cool", "raised", T),
+        ("cool", "chrome", T),
+        ("cool", "sunken", T),
+        ("cool", "cool_soft", T),
+        ("ink", "cool_soft", T),
+        ("ok", "bg", T),
+        ("ok", "raised", T),
+        ("ok", "sunken", T),
+        ("ok", "ok_soft", T),
+        ("ink", "ok_soft", T),
+        ("warn", "bg", T),
+        ("warn", "raised", T),
+        ("warn", "sunken", T),
+        ("warn", "warn_soft", T),
+        ("ink", "warn_soft", T),
+        ("bad", "bg", T),
+        ("bad", "raised", T),
+        ("bad", "sunken", T),
+        ("bad", "bad_soft", T),
+        ("ink", "bad_soft", T),
+        ("bad_ink", "bad_fill", T),
+        ("focus", "bg", G),
+        ("focus", "raised", G),
+        ("focus", "chrome", G),
+        ("focus", "sunken", G),
+        ("focus", "accent_soft", G),
+        ("rule_strong", "bg", G),
+        ("rule_strong", "raised", G),
+        ("rule_strong", "sunken", G),
+        ("qr_ink", "qr_paper", Qr),
+        ("avatar_ink", "avatar_0", T),
+        ("avatar_ink", "avatar_1", T),
+        ("avatar_ink", "avatar_2", T),
+        ("avatar_ink", "avatar_3", T),
+        ("avatar_ink", "avatar_4", T),
+        ("avatar_ink", "avatar_5", T),
+        ("avatar_ink", "avatar_6", T),
+        ("avatar_ink", "avatar_7", T),
+        // (the app's own: a hovered row's text and status, the picked
+        // sidebar row's icon)
+        ("bad", "raised_2", T),
+        ("ok", "raised_2", T),
+        ("warn", "raised_2", T),
+        ("cool", "raised_2", T),
+        ("accent_strong", "accent_soft", G),
+    ]
+};
+
+/// The text pairs (text on a ground), for the callers of 0.1.
+pub fn text_pairs() -> impl Iterator<Item = (&'static str, &'static str)> {
+    PAIRS
+        .iter()
+        .filter(|(_, _, n)| *n == Need::Text)
+        .map(|(a, b, _)| (*a, *b))
+}
 
 /// The program's colour type: written as a type elsewhere, never made
 /// there (tests/theme_tokens.rs).
@@ -190,151 +319,181 @@ pub type Colour = Color32;
 /// The tint a picture is drawn with: as it is.
 pub const IMAGE_TINT: Color32 = Color32::WHITE;
 
-/// A QR code's modules (ui::wifi): black on white in every theme - a
-/// scanner needs that contrast, and an inverted code is not read by all.
-pub const QR_DARK: Color32 = Color32::BLACK;
-pub const QR_LIGHT: Color32 = Color32::WHITE;
+/// Nothing painted (a frame without a fill, a hidden stroke).
+pub const CLEAR: Color32 = Color32::TRANSPARENT;
 
 const fn rgb(h: u32) -> Color32 {
     Color32::from_rgb((h >> 16) as u8, (h >> 8) as u8, h as u8)
 }
 
+/// The scrims: the dark themes' and the light ones' (DESIGN.md: 62 %, 38 %,
+/// High contrast 80 %).
+const fn scrim(dark: bool, hc: bool) -> Color32 {
+    if hc {
+        Color32::from_rgba_premultiplied(0, 0, 0, 204)
+    } else if dark {
+        Color32::from_rgba_premultiplied(4, 5, 7, 158)
+    } else {
+        Color32::from_rgba_premultiplied(7, 9, 11, 97)
+    }
+}
+
 /// The built-in themes' ids, as the settings keep them (Follow system is
-/// "system").
+/// "system"), in the order the menus show them.
 pub const BUILT_IN: &[(&str, &str)] = &[
     ("system", "Follow system"),
+    ("graphite", "Graphite"),
+    ("daylight", "Daylight"),
+    ("high-contrast", "High contrast"),
     ("dark", "Dark"),
     ("light", "Light"),
-    ("high-contrast", "High contrast"),
     ("neon-dusk", "Neon Dusk"),
     ("slate", "Slate"),
     ("paper", "Paper"),
 ];
 
 macro_rules! palette {
-    ($id:expr, $name:expr, $dark:expr, { $($t:ident: $v:expr),* $(,)? }) => {
-        Palette { id: $id.into(), name: $name.into(), dark: $dark, $($t: rgb($v)),* }
+    ($id:expr, $name:expr, $dark:expr, $hc:expr, { $($t:ident: $v:expr),* $(,)? }) => {
+        Palette {
+            id: $id.into(),
+            name: $name.into(),
+            dark: $dark,
+            aaa: $hc,
+            scrim: scrim($dark, $hc),
+            $($t: rgb($v)),*
+        }
     };
 }
 
-pub fn dark() -> Palette {
-    palette!("dark", "Dark", true, {
-        bg: 0x1b1d21, window: 0x202328, extreme: 0x121417, faint: 0x24272c, code: 0x2a2e34,
-        text: 0xe6e8eb, text_weak: 0xaab0b8, text_strong: 0xffffff,
-        widget: 0x2c3036, widget_hover: 0x343940, widget_active: 0x3b4048, widget_stroke: 0x686d76,
-        accent: 0x2b5a8a, accent_text: 0xffffff, hyperlink: 0x7ab8ff,
-        ok: 0x6fd08f, warn: 0xf0b44c, error: 0xff8070, info: 0x7ab8ff, muted: 0x9aa0a8,
-        danger: 0xff9285, danger_bg: 0x5a1a16, danger_text: 0xffe2de,
-        view_frame: 0x4a505a, overlay_bg: 0x101214, overlay_text: 0xffd166,
-        bubble_in: 0x2a2e34, bubble_out: 0x1f3d5c, bubble_text: 0xeef0f2,
-        row_dir: 0x8cc4ff, row_file: 0xe6e8eb, row_stripe: 0x22252a,
-        shell_bg: 0x0f1113, shell_text: 0xd8dde3, shell_err: 0xff8a7a, shell_cmd: 0xffffff,
-        notice_bg: 0x22303f, notice_text: 0xe6eef7, alert_bg: 0x4a1714, alert_text: 0xffe2de,
-        log_verbose: 0x9aa0a8, log_debug: 0x7ab8ff, log_info: 0x6fd08f, log_warn: 0xf0b44c,
-        log_error: 0xff8070,
+/// Graphite: the design's dark theme (the default on a dark system).
+pub fn graphite() -> Palette {
+    palette!("graphite", "Graphite", true, false, {
+        chrome: 0x13161a, bg: 0x191c20, raised: 0x22262a, raised_2: 0x2a2e33, sunken: 0x101316,
+        rule: 0x34383e, rule_strong: 0x7b8187, ink: 0xeceff2, ink_2: 0xc7cbd0, muted: 0xa9afb4,
+        accent: 0xf7b83d, accent_hover: 0xfbc865, accent_ink: 0x201301, accent_strong: 0xf7b83d,
+        accent_soft: 0x4a3716, cool: 0x78bff9, cool_soft: 0x1e384d, ok: 0x6ccd83,
+        ok_soft: 0x213625, warn: 0xf7a062, warn_soft: 0x462c19, bad: 0xf87584, bad_soft: 0x482427,
+        bad_fill: 0xf87584, bad_ink: 0x1d0c0d, focus: 0xf7b83d, avatar_ink: 0xeaeff5,
+        avatar_0: 0x663936, avatar_1: 0x613f21, avatar_2: 0x53471a, avatar_3: 0x2c5235,
+        avatar_4: 0x0c534f, avatar_5: 0x1b4e64, avatar_6: 0x3a466b, avatar_7: 0x573c5d,
+        qr_paper: 0xf9fafc, qr_ink: 0x0a0e11,
     })
 }
 
-pub fn light() -> Palette {
-    palette!("light", "Light", false, {
-        bg: 0xf4f5f7, window: 0xfbfbfc, extreme: 0xffffff, faint: 0xeceef1, code: 0xe8eaee,
-        text: 0x1d2024, text_weak: 0x545a63, text_strong: 0x000000,
-        widget: 0xe2e5e9, widget_hover: 0xd4d8de, widget_active: 0xcdd1d7, widget_stroke: 0x898e95,
-        accent: 0x1d5fa8, accent_text: 0xffffff, hyperlink: 0x0b57b0,
-        ok: 0x1c7a3c, warn: 0x8a5a00, error: 0xb3261e, info: 0x0b57b0, muted: 0x5f656e,
-        danger: 0x9c0f12, danger_bg: 0xfbe0dd, danger_text: 0x7a120c,
-        view_frame: 0xb3b9c1, overlay_bg: 0x1d2024, overlay_text: 0xffd166,
-        bubble_in: 0xe2e5e9, bubble_out: 0xd6e6fa, bubble_text: 0x1d2024,
-        row_dir: 0x0b57b0, row_file: 0x1d2024, row_stripe: 0xeceef1,
-        shell_bg: 0xffffff, shell_text: 0x1d2024, shell_err: 0xa3201a, shell_cmd: 0x000000,
-        notice_bg: 0xe3eefb, notice_text: 0x13324f, alert_bg: 0xfbe0dd, alert_text: 0x7a120c,
-        log_verbose: 0x5f656e, log_debug: 0x0b57b0, log_info: 0x1c7a3c, log_warn: 0x8a5a00,
-        log_error: 0xb3261e,
+/// Daylight: the design's light theme (its neutral hue kept: one system).
+pub fn daylight() -> Palette {
+    palette!("daylight", "Daylight", false, false, {
+        chrome: 0xeceff2, bg: 0xf5f7f9, raised: 0xfcfdfe, raised_2: 0xeaedf1, sunken: 0xeef0f3,
+        rule: 0xd7dbdf, rule_strong: 0x6f757b, ink: 0x14191e, ink_2: 0x363b41, muted: 0x565b61,
+        accent: 0xf0b135, accent_hover: 0xe5a323, accent_ink: 0x201301, accent_strong: 0x8f5300,
+        accent_soft: 0xf7e8c8, cool: 0x0c60a3, cool_soft: 0xdeedfb, ok: 0x146d34,
+        ok_soft: 0xdff3e2, warn: 0x964d09, warn_soft: 0xffe8d6, bad: 0xb21f41, bad_soft: 0xffe5e6,
+        bad_fill: 0xb21f41, bad_ink: 0xfdf9f9, focus: 0x8f5300, avatar_ink: 0x182029,
+        avatar_0: 0xfed2cd, avatar_1: 0xf8d7be, avatar_2: 0xe8deb9, avatar_3: 0xc8e8cd,
+        avatar_4: 0xb9e9e5, avatar_5: 0xbde5f9, avatar_6: 0xd1ddff, avatar_7: 0xedd4f3,
+        qr_paper: 0xf9fafc, qr_ink: 0x0a0e11,
     })
 }
 
-/// Black and white, yellow for selection: every text pair at least 7:1.
+/// Near black and white, yellow for you: every text pair at least 7:1.
 pub fn high_contrast() -> Palette {
-    palette!("high-contrast", "High contrast", true, {
-        bg: 0x000000, window: 0x000000, extreme: 0x000000, faint: 0x141414, code: 0x141414,
-        text: 0xffffff, text_weak: 0xe0e0e0, text_strong: 0xffffff,
-        widget: 0x1a1a1a, widget_hover: 0x202020, widget_active: 0x262626, widget_stroke: 0xffffff,
-        accent: 0xffff00, accent_text: 0x000000, hyperlink: 0x8fd3ff,
-        ok: 0x7dff9a, warn: 0xffd000, error: 0xff9a8f, info: 0x8fd3ff, muted: 0xd0d0d0,
-        danger: 0xffa49c, danger_bg: 0x5c0000, danger_text: 0xffffff,
-        view_frame: 0xffffff, overlay_bg: 0x000000, overlay_text: 0xffff00,
-        bubble_in: 0x1a1a1a, bubble_out: 0x002a4d, bubble_text: 0xffffff,
-        row_dir: 0x8fd3ff, row_file: 0xffffff, row_stripe: 0x141414,
-        shell_bg: 0x000000, shell_text: 0xffffff, shell_err: 0xff9a8f, shell_cmd: 0xffff00,
-        notice_bg: 0x002a4d, notice_text: 0xffffff, alert_bg: 0x5c0000, alert_text: 0xffffff,
-        log_verbose: 0xd0d0d0, log_debug: 0x8fd3ff, log_info: 0x7dff9a, log_warn: 0xffd000,
-        log_error: 0xff9a8f,
+    palette!("high-contrast", "High contrast", true, true, {
+        chrome: 0x020203, bg: 0x020203, raised: 0x0c0d0f, raised_2: 0x191b1d, sunken: 0x010101,
+        rule: 0x7e8084, rule_strong: 0xe3e5e7, ink: 0xfafcfe, ink_2: 0xe9ebee, muted: 0xd5d8db,
+        accent: 0xfcee28, accent_hover: 0xfffb7a, accent_ink: 0x040300, accent_strong: 0xfcee28,
+        accent_soft: 0x362e00, cool: 0x88deff, cool_soft: 0x002c47, ok: 0x82f59e,
+        ok_soft: 0x092c13, warn: 0xffbd67, warn_soft: 0x3e2104, bad: 0xffa59d, bad_soft: 0x430f0f,
+        bad_fill: 0xffa59d, bad_ink: 0x080202, focus: 0xfcee28, avatar_ink: 0xfafcfe,
+        avatar_0: 0x4b1d1b, avatar_1: 0x472400, avatar_2: 0x392d00, avatar_3: 0x0d371a,
+        avatar_4: 0x003836, avatar_5: 0x00334a, avatar_6: 0x202b51, avatar_7: 0x3d2143,
+        qr_paper: 0xf9fafc, qr_ink: 0x020203,
     })
 }
 
-/// A violet night with a sunset's orange and pink.
+/// The Dark of 0.1 in the new system: its grey grounds, blue for you,
+/// violet for the phone.
+pub fn dark() -> Palette {
+    palette!("dark", "Dark", true, false, {
+        chrome: 0x16181c, bg: 0x1b1d21, raised: 0x23262b, raised_2: 0x2c3036, sunken: 0x121417,
+        rule: 0x363a41, rule_strong: 0x7b818a, ink: 0xe6e8eb, ink_2: 0xc6cbd1, muted: 0xaab0b8,
+        accent: 0x7ab8ff, accent_hover: 0x98c8ff, accent_ink: 0x0b1a2b, accent_strong: 0x7ab8ff,
+        accent_soft: 0x1f3d5c, cool: 0xc6a2ff, cool_soft: 0x35295c, ok: 0x6fd08f,
+        ok_soft: 0x1e3a28, warn: 0xf0b44c, warn_soft: 0x433315, bad: 0xff8a7d, bad_soft: 0x4e1d19,
+        bad_fill: 0xff8a7d, bad_ink: 0x1d0c0b, focus: 0x7ab8ff, avatar_ink: 0xeaeff5,
+        avatar_0: 0x663936, avatar_1: 0x613f21, avatar_2: 0x53471a, avatar_3: 0x2c5235,
+        avatar_4: 0x0c534f, avatar_5: 0x1b4e64, avatar_6: 0x3a466b, avatar_7: 0x573c5d,
+        qr_paper: 0xf9fafc, qr_ink: 0x0a0e11,
+    })
+}
+
+/// The Light of 0.1 in the new system: blue for you, violet for the phone.
+pub fn light() -> Palette {
+    palette!("light", "Light", false, false, {
+        chrome: 0xeceef1, bg: 0xf4f5f7, raised: 0xfbfbfc, raised_2: 0xe2e5e9, sunken: 0xffffff,
+        rule: 0xd4d8de, rule_strong: 0x767c84, ink: 0x1d2024, ink_2: 0x383d44, muted: 0x545a63,
+        accent: 0x1d5fa8, accent_hover: 0x174f8c, accent_ink: 0xffffff, accent_strong: 0x1d5fa8,
+        accent_soft: 0xd6e6fa, cool: 0x6a35b8, cool_soft: 0xede4fa, ok: 0x176b34,
+        ok_soft: 0xdcf1e2, warn: 0x8a5a00, warn_soft: 0xfbecd2, bad: 0xb3261e, bad_soft: 0xfbe0dd,
+        bad_fill: 0xb3261e, bad_ink: 0xffffff, focus: 0x1d5fa8, avatar_ink: 0x182029,
+        avatar_0: 0xfed2cd, avatar_1: 0xf8d7be, avatar_2: 0xe8deb9, avatar_3: 0xc8e8cd,
+        avatar_4: 0xb9e9e5, avatar_5: 0xbde5f9, avatar_6: 0xd1ddff, avatar_7: 0xedd4f3,
+        qr_paper: 0xf9fafc, qr_ink: 0x0a0e11,
+    })
+}
+
+/// A violet night, as the axross icons: pink for you, cyan for the phone.
 pub fn neon_dusk() -> Palette {
-    palette!("neon-dusk", "Neon Dusk", true, {
-        bg: 0x1a1030, window: 0x21143a, extreme: 0x120a22, faint: 0x241640, code: 0x2a1a4a,
-        text: 0xf3e9ff, text_weak: 0xc4b2e0, text_strong: 0xffffff,
-        widget: 0x2e1d52, widget_hover: 0x3d2668, widget_active: 0x43296e, widget_stroke: 0x7854b1,
-        accent: 0xc2349b, accent_text: 0xffffff, hyperlink: 0x5ee7ff,
-        ok: 0x5df2b0, warn: 0xffb347, error: 0xff7a85, info: 0x5ee7ff, muted: 0xad9ccc,
-        danger: 0xff8080, danger_bg: 0x5e1018, danger_text: 0xffe3ea,
-        view_frame: 0xff7eb6, overlay_bg: 0x0e0819, overlay_text: 0xffb347,
-        bubble_in: 0x2e1d52, bubble_out: 0x4a1f5e, bubble_text: 0xf8f0ff,
-        row_dir: 0xffb347, row_file: 0xf3e9ff, row_stripe: 0x21143a,
-        shell_bg: 0x0e0819, shell_text: 0xe8dcff, shell_err: 0xff8a94, shell_cmd: 0x5ee7ff,
-        notice_bg: 0x2b1a4d, notice_text: 0xf3e9ff, alert_bg: 0x5a1030, alert_text: 0xffe3ea,
-        log_verbose: 0xad9ccc, log_debug: 0x5ee7ff, log_info: 0x5df2b0, log_warn: 0xffb347,
-        log_error: 0xff7a85,
+    palette!("neon-dusk", "Neon Dusk", true, false, {
+        chrome: 0x140b26, bg: 0x1a1030, raised: 0x21143a, raised_2: 0x2e1d52, sunken: 0x120a22,
+        rule: 0x35225a, rule_strong: 0x8a68c4, ink: 0xf3e9ff, ink_2: 0xdccdf3, muted: 0xc4b2e0,
+        accent: 0xf07cd8, accent_hover: 0xf59ae2, accent_ink: 0x2a0620, accent_strong: 0xf07cd8,
+        accent_soft: 0x4a1f5e, cool: 0x5ee7ff, cool_soft: 0x123e4d, ok: 0x5df2b0,
+        ok_soft: 0x12382c, warn: 0xffb347, warn_soft: 0x42280f, bad: 0xff8a7a, bad_soft: 0x5e1018,
+        bad_fill: 0xff8a7a, bad_ink: 0x240406, focus: 0xf07cd8, avatar_ink: 0xf8f0ff,
+        avatar_0: 0x6a2f4f, avatar_1: 0x633a2a, avatar_2: 0x574422, avatar_3: 0x2a4e3a,
+        avatar_4: 0x15494f, avatar_5: 0x27406a, avatar_6: 0x46327a, avatar_7: 0x5f2c66,
+        qr_paper: 0xf9fafc, qr_ink: 0x0a0e11,
     })
 }
 
-/// Calm grey-blue.
+/// Calm grey-blue: sky blue for you, lavender for the phone.
 pub fn slate() -> Palette {
-    palette!("slate", "Slate", true, {
-        bg: 0x263038, window: 0x2b3640, extreme: 0x1c242b, faint: 0x2d3943, code: 0x314049,
-        text: 0xe4eaef, text_weak: 0xa9b6c1, text_strong: 0xffffff,
-        widget: 0x34424d, widget_hover: 0x394753, widget_active: 0x3f4e5a, widget_stroke: 0x6e808d,
-        accent: 0x3d6f99, accent_text: 0xffffff, hyperlink: 0x8ec5f0,
-        ok: 0x7fd1a2, warn: 0xe9bd6c, error: 0xff9488, info: 0x8ec5f0, muted: 0xa2afba,
-        danger: 0xffa99d, danger_bg: 0x5c2420, danger_text: 0xffe4e0,
-        view_frame: 0x566a79, overlay_bg: 0x151b20, overlay_text: 0xe9bd6c,
-        bubble_in: 0x34424d, bubble_out: 0x2f5270, bubble_text: 0xf0f4f7,
-        row_dir: 0x8ec5f0, row_file: 0xe4eaef, row_stripe: 0x2b3640,
-        shell_bg: 0x1a2127, shell_text: 0xd7e0e7, shell_err: 0xff9a8e, shell_cmd: 0xffffff,
-        notice_bg: 0x2f4659, notice_text: 0xeef4f9, alert_bg: 0x5c2420, alert_text: 0xffe4e0,
-        log_verbose: 0xa2afba, log_debug: 0x8ec5f0, log_info: 0x7fd1a2, log_warn: 0xe9bd6c,
-        log_error: 0xff9488,
+    palette!("slate", "Slate", true, false, {
+        chrome: 0x212a31, bg: 0x263038, raised: 0x2b3640, raised_2: 0x34424d, sunken: 0x1c242b,
+        rule: 0x3d4a56, rule_strong: 0x7f909d, ink: 0xe4eaef, ink_2: 0xc8d2da, muted: 0xaab7c2,
+        accent: 0x8ec5f0, accent_hover: 0xa8d3f5, accent_ink: 0x0e2233, accent_strong: 0x8ec5f0,
+        accent_soft: 0x284763, cool: 0xc9b6ff, cool_soft: 0x3a3460, ok: 0x7fd1a2,
+        ok_soft: 0x22402f, warn: 0xe9bd6c, warn_soft: 0x4a3a1c, bad: 0xffa99d, bad_soft: 0x5c2420,
+        bad_fill: 0xffa99d, bad_ink: 0x240a07, focus: 0x8ec5f0, avatar_ink: 0xeef3f7,
+        avatar_0: 0x663936, avatar_1: 0x613f21, avatar_2: 0x53471a, avatar_3: 0x2c5235,
+        avatar_4: 0x0c534f, avatar_5: 0x1b4e64, avatar_6: 0x3a466b, avatar_7: 0x573c5d,
+        qr_paper: 0xf9fafc, qr_ink: 0x0a0e11,
     })
 }
 
-/// Warm light, ink colours.
+/// Warm light, ink colours: green for you, indigo for the phone.
 pub fn paper() -> Palette {
-    palette!("paper", "Paper", false, {
-        bg: 0xf6f1e7, window: 0xfbf8f1, extreme: 0xfffdf8, faint: 0xefe8da, code: 0xebe3d2,
-        text: 0x2b2620, text_weak: 0x5c5347, text_strong: 0x000000,
-        widget: 0xe8dfcd, widget_hover: 0xddd2bc, widget_active: 0xd0c3a9, widget_stroke: 0x978a72,
-        accent: 0x2f6b5e, accent_text: 0xffffff, hyperlink: 0x1f5e8c,
-        ok: 0x2f6b2f, warn: 0x7a5000, error: 0xa8231b, info: 0x1f5e8c, muted: 0x665c4f,
-        danger: 0x8f1410, danger_bg: 0xf6dcd5, danger_text: 0x6e140e,
-        view_frame: 0xb9aa8c, overlay_bg: 0x2b2620, overlay_text: 0xffd98a,
-        bubble_in: 0xe8dfcd, bubble_out: 0xdbe8e2, bubble_text: 0x2b2620,
-        row_dir: 0x1f5e8c, row_file: 0x2b2620, row_stripe: 0xefe8da,
-        shell_bg: 0xfffdf8, shell_text: 0x2b2620, shell_err: 0x9c1f18, shell_cmd: 0x000000,
-        notice_bg: 0xe4ecef, notice_text: 0x1d3a4d, alert_bg: 0xf6dcd5, alert_text: 0x6e140e,
-        log_verbose: 0x665c4f, log_debug: 0x1f5e8c, log_info: 0x2f6b2f, log_warn: 0x7a5000,
-        log_error: 0xa8231b,
+    palette!("paper", "Paper", false, false, {
+        chrome: 0xefe8da, bg: 0xf6f1e7, raised: 0xfbf8f1, raised_2: 0xe8dfcd, sunken: 0xfffdf8,
+        rule: 0xddd2bc, rule_strong: 0x857862, ink: 0x2b2620, ink_2: 0x463e34, muted: 0x5c5347,
+        accent: 0x2f6b5e, accent_hover: 0x265a4f, accent_ink: 0xffffff, accent_strong: 0x2f6b5e,
+        accent_soft: 0xdbe8e2, cool: 0x2a4f9a, cool_soft: 0xe1e7f4, ok: 0x2f6b2f,
+        ok_soft: 0xe1eedb, warn: 0x7a5000, warn_soft: 0xf5e7c9, bad: 0xa8231b, bad_soft: 0xf6dcd5,
+        bad_fill: 0xa8231b, bad_ink: 0xffffff, focus: 0x2f6b5e, avatar_ink: 0x2b2620,
+        avatar_0: 0xf3d3c9, avatar_1: 0xf1dbc0, avatar_2: 0xe7dfbb, avatar_3: 0xcfe4c8,
+        avatar_4: 0xc3e3dd, avatar_5: 0xc7dcef, avatar_6: 0xd8d5f0, avatar_7: 0xecd3e6,
+        qr_paper: 0xf9fafc, qr_ink: 0x0a0e11,
     })
 }
 
 /// A built-in palette by id (not "system").
 pub fn built_in(id: &str) -> Option<Palette> {
     Some(match id {
+        "graphite" => graphite(),
+        "daylight" => daylight(),
+        "high-contrast" => high_contrast(),
         "dark" => dark(),
         "light" => light(),
-        "high-contrast" => high_contrast(),
         "neon-dusk" => neon_dusk(),
         "slate" => slate(),
         "paper" => paper(),
@@ -342,14 +501,40 @@ pub fn built_in(id: &str) -> Option<Palette> {
     })
 }
 
-/// Every built-in palette (not "system", which is Dark or Light).
+/// Every built-in palette (not "system", which is Graphite or Daylight).
 pub fn all_built_in() -> Vec<Palette> {
     BUILT_IN.iter().filter_map(|(id, _)| built_in(id)).collect()
 }
 
+impl Palette {
+    /// The avatar hue `i` (0..8).
+    pub fn avatar(&self, i: usize) -> Color32 {
+        match i % 8 {
+            0 => self.avatar_0,
+            1 => self.avatar_1,
+            2 => self.avatar_2,
+            3 => self.avatar_3,
+            4 => self.avatar_4,
+            5 => self.avatar_5,
+            6 => self.avatar_6,
+            _ => self.avatar_7,
+        }
+    }
+
+    /// Whether this is the High contrast theme (7:1 for text), or a
+    /// custom theme on its base.
+    pub fn high_contrast(&self) -> bool {
+        self.aaa
+    }
+
+    /// A disabled control's colour (55 % opacity on the ground).
+    pub fn disabled(&self, c: Color32) -> Color32 {
+        c.gamma_multiply(0.55)
+    }
+}
+
 // --- contrast -----------------------------------------------------------------------------
 
-/// WCAG relative luminance.
 /// The phones' colours when several are connected (src/ui/phones.rs): one
 /// per phone, told apart on the light and the dark themes - a dot and a bar
 /// beside its name, never its text.
@@ -369,6 +554,7 @@ pub fn phone_colour(i: usize) -> Color32 {
     PHONE_COLOURS[i % PHONE_COLOURS.len()]
 }
 
+/// WCAG relative luminance.
 pub fn luminance(c: Color32) -> f64 {
     let f = |v: u8| {
         let c = v as f64 / 255.0;
@@ -411,21 +597,52 @@ pub fn hue_saturation(c: Color32) -> (f64, f64) {
     ((h + 360.0) % 360.0, s)
 }
 
+/// How far apart two hues are (degrees, 0..180).
+pub fn hue_apart(a: Color32, b: Color32) -> f64 {
+    let (ha, _) = hue_saturation(a);
+    let (hb, _) = hue_saturation(b);
+    let d = (ha - hb).abs();
+    d.min(360.0 - d)
+}
+
 /// Whether a danger colour is unmistakable: red (hue within 345..25°),
 /// saturated, and far from the accent's hue.
 pub fn danger_ok(p: &Palette) -> bool {
-    let (h, s) = hue_saturation(p.danger);
-    let (ha, _) = hue_saturation(p.accent);
-    let apart = (h - ha).abs().min(360.0 - (h - ha).abs());
-    (!(25.0..345.0).contains(&h)) && s >= 0.4 && apart >= 40.0
+    let (h, s) = hue_saturation(p.bad);
+    (!(25.0..345.0).contains(&h)) && s >= 0.4 && hue_apart(p.bad, p.accent) >= 40.0
 }
 
-/// The text pairs below `need` (name, ratio).
-pub fn weak_pairs(p: &Palette, need: f64) -> Vec<(String, f64)> {
-    TEXT_PAIRS
+/// Whether "you" and "the phone" are told apart: the accent and the cool
+/// colour at least 45° apart in hue (the design's two meanings).
+pub fn meanings_apart(p: &Palette) -> bool {
+    hue_apart(p.accent_strong, p.cool) >= 45.0
+}
+
+/// The pairs below what they need (name, ratio, needed), with the
+/// thresholds of this theme (7:1 for text in High contrast).
+pub fn weak_pairs_of(p: &Palette) -> Vec<(String, f64, f64)> {
+    let hc = p.high_contrast();
+    PAIRS
         .iter()
-        .filter_map(|(t, b)| {
+        .filter_map(|(t, b, n)| {
             let c = contrast(p.get(t)?, p.get(b)?);
+            let need = n.ratio(hc);
+            (c < need).then(|| (format!("{t} on {b}"), c, need))
+        })
+        .collect()
+}
+
+/// The text pairs below `need` (name, ratio); graphics below 3:1 too.
+pub fn weak_pairs(p: &Palette, need: f64) -> Vec<(String, f64)> {
+    PAIRS
+        .iter()
+        .filter_map(|(t, b, n)| {
+            let c = contrast(p.get(t)?, p.get(b)?);
+            let need = match n {
+                Need::Text => need,
+                Need::Graphic => 3.0,
+                Need::Qr => 7.0,
+            };
             (c < need).then(|| (format!("{t} on {b}"), c))
         })
         .collect()
@@ -438,8 +655,12 @@ pub struct Design {
     /// 0.9 ..= 1.5 (the UI's zoom).
     pub scale: f32,
     pub compact: bool,
-    /// Corner rounding in points, 0 ..= 12.
+    /// Corner rounding of controls in points, 0 ..= 12 (panels and
+    /// dialogs 4 more, chips 2 less).
     pub rounding: u8,
+    /// No animation: switches and menus change at once, the skeleton does
+    /// not pulse, the spinner is a still mark (DESIGN.md 2.5).
+    pub reduce_motion: bool,
 }
 
 impl Default for Design {
@@ -447,7 +668,8 @@ impl Default for Design {
         Design {
             scale: 1.0,
             compact: false,
-            rounding: 4,
+            rounding: DEFAULT_ROUNDING,
+            reduce_motion: false,
         }
     }
 }
@@ -455,8 +677,26 @@ impl Default for Design {
 pub const SCALE_MIN: f32 = 0.9;
 pub const SCALE_MAX: f32 = 1.5;
 pub const ROUNDING_MAX: u8 = 12;
+/// The controls' radius (DESIGN.md 2.4).
+pub const DEFAULT_ROUNDING: u8 = 6;
 
-/// egui's visuals made from a palette and the rounding.
+/// The text styles of the design (DESIGN.md 2.3): the bubble's, the
+/// titles' and the readings' have names of their own.
+pub const BUBBLE: &str = "bubble";
+pub const TITLE: &str = "title";
+pub const READING: &str = "reading";
+
+/// The design's named text styles as fonts (bubble 16, title 16, reading
+/// 32 mono): the same as [`style`] sets, so a Ui without the theme (a
+/// test's) draws them too.
+pub fn named_font(name: &str) -> FontId {
+    match name {
+        READING => FontId::new(32.0, FontFamily::Monospace),
+        _ => FontId::new(16.0, FontFamily::Proportional),
+    }
+}
+
+/// egui's visuals made from a palette and the rounding (DESIGN.md 5).
 pub fn visuals(p: &Palette, rounding: u8) -> egui::Visuals {
     let mut v = if p.dark {
         egui::Visuals::dark()
@@ -464,45 +704,56 @@ pub fn visuals(p: &Palette, rounding: u8) -> egui::Visuals {
         egui::Visuals::light()
     };
     let r = CornerRadius::same(rounding);
+    let panel = CornerRadius::same(rounding.saturating_add(4));
     v.dark_mode = p.dark;
+    v.override_text_color = None;
     v.panel_fill = p.bg;
-    v.window_fill = p.window;
-    v.extreme_bg_color = p.extreme;
-    v.text_edit_bg_color = Some(p.extreme);
-    v.faint_bg_color = p.faint;
-    v.code_bg_color = p.code;
-    v.hyperlink_color = p.hyperlink;
+    v.window_fill = p.raised;
+    v.extreme_bg_color = p.sunken;
+    v.text_edit_bg_color = Some(p.sunken);
+    v.faint_bg_color = p.raised;
+    v.code_bg_color = p.sunken;
+    v.hyperlink_color = p.cool;
     v.warn_fg_color = p.warn;
-    v.error_fg_color = p.error;
-    v.window_stroke = Stroke::new(1.0, p.widget_stroke);
-    v.window_corner_radius = CornerRadius::same(rounding.saturating_add(2));
-    v.menu_corner_radius = r;
-    v.selection.bg_fill = p.accent;
-    v.selection.stroke = Stroke::new(1.0, p.accent_text);
-    v.text_cursor.stroke = Stroke::new(2.0, p.text_strong);
-    v.weak_text_color = Some(p.text_weak);
+    v.error_fg_color = p.bad;
+    v.window_stroke = Stroke::new(1.0, p.rule_strong);
+    v.window_corner_radius = panel;
+    v.menu_corner_radius = panel;
+    // (elevation is lightness, not shadow: no shadows in any theme)
+    v.window_shadow = egui::Shadow::NONE;
+    v.popup_shadow = egui::Shadow::NONE;
+    v.selection.bg_fill = p.accent_soft;
+    v.selection.stroke = Stroke::new(1.0, p.ink);
+    v.text_cursor.stroke = Stroke::new(2.0, p.accent_strong);
+    v.weak_text_color = Some(p.muted);
+    v.striped = false;
+    v.slider_trailing_fill = true;
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = p.bg;
-    w.noninteractive.weak_bg_fill = p.faint;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, p.widget_stroke);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    w.noninteractive.weak_bg_fill = p.raised;
+    w.noninteractive.bg_stroke = Stroke::new(1.0, p.rule);
+    w.noninteractive.fg_stroke = Stroke::new(1.0, p.ink);
     w.noninteractive.corner_radius = r;
-    for (wv, fill) in [
-        (&mut w.inactive, p.widget),
-        (&mut w.hovered, p.widget_hover),
-        (&mut w.active, p.widget_active),
-        (&mut w.open, p.widget_hover),
-    ] {
-        wv.bg_fill = fill;
-        wv.weak_bg_fill = fill;
+    w.noninteractive.expansion = 0.0;
+    // (the fill of a checkbox's box and a slider's rail: sunken; a
+    // button's: raised; hovered: raised 2)
+    w.inactive.bg_fill = p.sunken;
+    w.inactive.weak_bg_fill = p.raised;
+    w.hovered.bg_fill = p.raised_2;
+    w.hovered.weak_bg_fill = p.raised_2;
+    w.active.bg_fill = p.raised;
+    w.active.weak_bg_fill = p.raised;
+    w.open.bg_fill = p.raised_2;
+    w.open.weak_bg_fill = p.raised_2;
+    for wv in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
         wv.corner_radius = r;
-        wv.fg_stroke = Stroke::new(1.0, p.text);
+        wv.fg_stroke = Stroke::new(1.0, p.ink);
+        wv.bg_stroke = Stroke::new(1.0, p.rule_strong);
+        wv.expansion = 0.0;
     }
-    w.inactive.bg_stroke = Stroke::new(1.0, p.widget_stroke);
-    w.hovered.bg_stroke = Stroke::new(1.0, p.text_weak);
-    w.active.bg_stroke = Stroke::new(1.0, p.text);
-    w.hovered.fg_stroke = Stroke::new(1.5, p.text_strong);
-    w.active.fg_stroke = Stroke::new(2.0, p.text_strong);
+    // (a pressed control: one step darker edge - the ink; the focus is
+    // the kit's ring, drawn outside, never only a stroke colour)
+    w.active.bg_stroke = Stroke::new(1.0, p.ink);
     v
 }
 
@@ -513,14 +764,40 @@ pub fn style(p: &Palette, d: &Design) -> egui::Style {
         ..Default::default()
     };
     if d.compact {
-        s.spacing.item_spacing = egui::vec2(6.0, 2.0);
-        s.spacing.button_padding = egui::vec2(4.0, 1.0);
-        s.spacing.interact_size.y = 16.0;
+        s.spacing.item_spacing = egui::vec2(6.0, 4.0);
+        s.spacing.button_padding = egui::vec2(8.0, 3.0);
+        s.spacing.interact_size.y = 26.0;
     } else {
-        s.spacing.item_spacing = egui::vec2(8.0, 5.0);
-        s.spacing.button_padding = egui::vec2(7.0, 3.0);
-        s.spacing.interact_size.y = 22.0;
+        s.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        s.spacing.button_padding = egui::vec2(12.0, 6.0);
+        s.spacing.interact_size.y = 32.0;
     }
+    s.spacing.menu_margin = egui::Margin::same(8);
+    s.spacing.window_margin = egui::Margin::symmetric(24, 16);
+    s.spacing.indent = 16.0;
+    s.spacing.scroll = egui::style::ScrollStyle::thin();
+    s.animation_time = if d.reduce_motion { 0.0 } else { 0.12 };
+    use FontFamily::{Monospace, Proportional};
+    s.text_styles = [
+        (TextStyle::Small, FontId::new(12.0, Proportional)),
+        (TextStyle::Body, FontId::new(14.0, Proportional)),
+        (TextStyle::Button, FontId::new(14.0, Proportional)),
+        (TextStyle::Monospace, FontId::new(13.0, Monospace)),
+        (TextStyle::Heading, FontId::new(20.0, Proportional)),
+        (
+            TextStyle::Name(BUBBLE.into()),
+            FontId::new(16.0, Proportional),
+        ),
+        (
+            TextStyle::Name(TITLE.into()),
+            FontId::new(16.0, Proportional),
+        ),
+        (
+            TextStyle::Name(READING.into()),
+            FontId::new(32.0, Monospace),
+        ),
+    ]
+    .into();
     s
 }
 
@@ -530,12 +807,16 @@ fn palette_id(t: Theme) -> egui::Id {
     egui::Id::unique(("buddy-palette", t == Theme::Dark))
 }
 
-/// The palette Follow system shows now: light when the system is light.
+fn motion_id() -> egui::Id {
+    egui::Id::unique("buddy-reduce-motion")
+}
+
+/// The palette Follow system shows now: Daylight when the system is light.
 pub fn system_palette(ctx: &egui::Context) -> Palette {
     if ctx.system_theme() == Some(Theme::Light) {
-        light()
+        daylight()
     } else {
-        dark()
+        graphite()
     }
 }
 
@@ -551,7 +832,19 @@ pub fn no_egui_zoom_keys(ctx: &egui::Context) {
 pub fn palette(ctx: &egui::Context) -> Arc<Palette> {
     let t = ctx.theme();
     ctx.data(|d| d.get_temp::<Arc<Palette>>(palette_id(t)))
-        .unwrap_or_else(|| Arc::new(if t == Theme::Dark { dark() } else { light() }))
+        .unwrap_or_else(|| {
+            Arc::new(if t == Theme::Dark {
+                graphite()
+            } else {
+                daylight()
+            })
+        })
+}
+
+/// Whether motion is reduced now (the design applied).
+pub fn reduce_motion(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(motion_id()))
+        .unwrap_or(false)
 }
 
 /// Puts a theme into the window: the styles for dark and light (both the
@@ -559,7 +852,7 @@ pub fn palette(ctx: &egui::Context) -> Arc<Palette> {
 /// colours, the zoom. Only memory: never a file, never a wait.
 pub fn apply(ctx: &egui::Context, choice: &Choice, design: &Design) {
     let (dark_p, light_p, pref) = match choice {
-        Choice::System => (dark(), light(), ThemePreference::System),
+        Choice::System => (graphite(), daylight(), ThemePreference::System),
         Choice::Palette(p) => (
             (**p).clone(),
             (**p).clone(),
@@ -575,9 +868,37 @@ pub fn apply(ctx: &egui::Context, choice: &Choice, design: &Design) {
     ctx.data_mut(|d| {
         d.insert_temp(palette_id(Theme::Dark), Arc::new(dark_p));
         d.insert_temp(palette_id(Theme::Light), Arc::new(light_p));
+        d.insert_temp(motion_id(), design.reduce_motion);
     });
     ctx.set_theme(pref);
     ctx.set_zoom_factor(design.scale.clamp(SCALE_MIN, SCALE_MAX));
+}
+
+/// A child Ui whose widgets show selected in the accent's soft colour
+/// with ink on it (the sidebar's current row, a picked list row): egui's
+/// selectable labels take the selection colours (the one place a child's
+/// style is set: here, review 7, N7-L4).
+pub fn with_text_colour<R>(
+    ui: &mut egui::Ui,
+    colour: Color32,
+    add: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    let mut st = (**ui.style()).clone();
+    st.visuals.override_text_color = Some(colour);
+    ui.scope_builder(egui::UiBuilder::new().style(st), add)
+        .inner
+}
+
+/// A child Ui placed at a rect (a virtual list's rows, laid out where
+/// their place says): no style set - the one place a UiBuilder is made.
+pub fn place<R>(ui: &mut egui::Ui, rect: egui::Rect, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+        add,
+    )
+    .inner
 }
 
 /// A theme chosen: the system's, or one palette.
@@ -634,7 +955,7 @@ pub fn design_of(scale: f32, density: &str, rounding: u8) -> (Design, Vec<String
         d.rounding = rounding;
     } else {
         notes.push(format!(
-            "The rounding {rounding} is above {ROUNDING_MAX}: 4 is used"
+            "The rounding {rounding} is above {ROUNDING_MAX}: {DEFAULT_ROUNDING} is used"
         ));
     }
     (d, notes)
@@ -674,15 +995,18 @@ fn red(c: Color32) -> bool {
 }
 
 /// The danger colour unmistakable and readable on the surfaces it is drawn
-/// on (3:1 at least), and the gate banner red with its text readable
-/// (4.5:1) - what a custom theme must keep (review 3, N3-L4).
+/// on (3:1 at least), the gate's banner red with its text readable (4.5:1)
+/// and the gate's confirm button red with its label readable (4.5:1) -
+/// what a custom theme must keep (review 3, N3-L4).
 pub fn gates_ok(p: &Palette) -> bool {
     danger_ok(p)
-        && [p.bg, p.window, p.widget]
+        && [p.bg, p.raised, p.raised_2]
             .iter()
-            .all(|s| contrast(p.danger, *s) >= 3.0)
-        && red(p.danger_bg)
-        && contrast(p.danger_text, p.danger_bg) >= 4.5
+            .all(|s| contrast(p.bad, *s) >= 3.0)
+        && red(p.bad_soft)
+        && contrast(p.ink, p.bad_soft) >= 4.5
+        && red(p.bad_fill)
+        && contrast(p.bad_ink, p.bad_fill) >= 4.5
 }
 
 /// `#rrggbb` (the custom themes' colours: only this module makes colours).
@@ -701,19 +1025,23 @@ fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
 }
 
+/// The bases a custom theme can start from (the built-ins).
+const BASES: &str = "graphite, daylight, high-contrast, dark, light, neon-dusk, slate, paper";
+
 /// The custom themes in a `themes.toml` text, and a note for every entry
 /// that was left out or changed. Never fails as a whole: a bad file is no
 /// themes and a note; a bad value is the base theme's and a note; a theme
 /// whose text would be unreadable is left out; a danger colour that is not
-/// unmistakable keeps the base theme's.
+/// unmistakable keeps the base theme's. The token names of 0.1 are taken
+/// as the tokens that took over their jobs, and that is said.
 ///
 /// ```toml
 /// [themes.harbour]
 /// name = "Harbour"      # shown in the menus, 1..40 characters
-/// base = "dark"         # dark, light, high-contrast, neon-dusk, slate, paper
+/// base = "graphite"     # graphite, daylight, high-contrast, dark, light, neon-dusk, slate, paper
 /// [themes.harbour.colors]
 /// bg = "#10202a"
-/// text = "#e8f0f4"
+/// ink = "#e8f0f4"
 /// ```
 pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
     let mut notes = Vec::new();
@@ -771,7 +1099,9 @@ pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
             Some(b) => match b.as_str() {
                 Some(b) if built_in(b).is_some() => b,
                 _ => {
-                    notes.push(format!("theme \"{shown}\": base must be one of dark, light, high-contrast, neon-dusk, slate, paper: dark is used"));
+                    notes.push(format!(
+                        "theme \"{shown}\": base must be one of {BASES}: dark is used"
+                    ));
                     "dark"
                 }
             },
@@ -815,42 +1145,86 @@ pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
                 out.push(p);
                 continue;
             };
-            for (name, v) in c {
+            let mut renamed: Vec<String> = Vec::new();
+            // (the new names first, so one written beside an old name that
+            // maps to it wins)
+            let mut entries: Vec<(&String, &toml::Value)> = c.iter().collect();
+            entries.sort_by_key(|(n, _)| TOKENS.contains(&n.as_str()));
+            for (name, v) in entries {
                 let n = buddy_adb::text::clean_line(name, 40);
-                if !TOKENS.contains(&name.as_str()) {
+                let token = if TOKENS.contains(&name.as_str()) {
+                    name.as_str()
+                } else if let Some(new) = legacy_token(name) {
+                    renamed.push(format!("{n} → {new}"));
+                    if c.contains_key(new) {
+                        // (the new name is written too: it wins)
+                        continue;
+                    }
+                    new
+                } else if name == "row_stripe" {
+                    renamed.push(format!("{n} (no stripes any more: not used)"));
+                    continue;
+                } else {
                     notes.push(format!("theme \"{shown}\": colour \"{n}\" is not known"));
                     continue;
-                }
+                };
                 match v.as_str().and_then(parse_hex) {
                     Some(col) => {
-                        p.set(name, col);
+                        // (the scrim keeps its see-through)
+                        let col = if token == "scrim" {
+                            Color32::from_rgba_unmultiplied(
+                                col.r(),
+                                col.g(),
+                                col.b(),
+                                base.scrim.a(),
+                            )
+                        } else {
+                            col
+                        };
+                        p.set(token, col);
                     }
                     None => notes.push(format!(
                         "theme \"{shown}\": colour \"{n}\" must be \"#rrggbb\": the base's is used"
                     )),
                 }
             }
+            if !renamed.is_empty() {
+                notes.push(format!(
+                    "theme \"{shown}\": colour names of 0.1 read as the new ones: {}",
+                    renamed.join(", ")
+                ));
+            }
         }
         // never unreadable, never a danger colour that can be missed
-        if contrast(p.text, p.bg) < 3.0 || contrast(p.text, p.widget) < 3.0 {
+        if contrast(p.ink, p.bg) < 3.0 || contrast(p.ink, p.raised) < 3.0 {
             notes.push(format!(
                 "theme \"{shown}\": its text could not be read on its background: left out"
             ));
             continue;
         }
-        // the danger colour and the gate banner: a clear red that reads, or
-        // the base's - checked again after it is put back; still not, the
-        // theme is left out (review 3, N3-L4)
+        // the danger colour, the gate's banner and its button: a clear red
+        // that reads, or the base's - checked again after it is put back;
+        // still not, the theme is left out (review 3, N3-L4)
         if !gates_ok(&p) {
             notes.push(format!(
                 "theme \"{shown}\": the danger colour and the gate banner must be a clear red that reads on the background: the base's are used"
             ));
-            p.danger = base.danger;
-            p.danger_bg = base.danger_bg;
-            p.danger_text = base.danger_text;
+            p.bad = base.bad;
+            p.bad_soft = base.bad_soft;
+            p.bad_fill = base.bad_fill;
+            p.bad_ink = base.bad_ink;
             if !danger_ok(&p) {
                 p.accent = base.accent;
-                p.accent_text = base.accent_text;
+                p.accent_ink = base.accent_ink;
+                p.accent_hover = base.accent_hover;
+            }
+            if contrast(p.ink, p.bad_soft) < 4.5 {
+                // (the banner's text is the ink: the banner is the base's,
+                // and it must read with this theme's ink)
+                notes.push(format!(
+                    "theme \"{shown}\": the danger colour can't be made to read on its background: left out"
+                ));
+                continue;
             }
             if !gates_ok(&p) {
                 notes.push(format!(
@@ -859,20 +1233,22 @@ pub fn parse_custom(text: &str) -> (Vec<Palette>, Vec<String>) {
                 continue;
             }
         }
-        if contrast(p.alert_text, p.alert_bg) < 4.5 {
+        // the primary button's label must read on it (4.5:1)
+        if contrast(p.accent_ink, p.accent) < 4.5 {
             notes.push(format!(
-                "theme \"{shown}\": the alert bar's text must read on it (4.5:1): the base's is used"
+                "theme \"{shown}\": the primary button's text must read on it (4.5:1): the base's is used"
             ));
-            p.alert_bg = base.alert_bg;
-            p.alert_text = base.alert_text;
+            p.accent = base.accent;
+            p.accent_ink = base.accent_ink;
+            p.accent_hover = base.accent_hover;
         }
-        let weak = weak_pairs(&p, 4.5);
+        let weak = weak_pairs_of(&p);
         if !weak.is_empty() {
             notes.push(format!(
-                "theme \"{shown}\": below WCAG AA (4.5:1): {}",
+                "theme \"{shown}\": below WCAG AA: {}",
                 weak.iter()
                     .take(6)
-                    .map(|(n, c)| format!("{n} {c:.1}"))
+                    .map(|(n, c, need)| format!("{n} {c:.1} (needs {need})"))
                     .collect::<Vec<_>>()
                     .join(", ")
             ));
@@ -904,9 +1280,8 @@ pub fn load_custom() -> (Vec<Palette>, Vec<String>) {
 }
 
 /// The window's icon (the title bar, the task bar, the Dock) as RGBA, its
-/// width and height: a phone on a dark tile - eframe's egui logo was shown
-/// before (012-ui L5). Its colours are the program's mark, the same in
-/// every theme.
+/// width and height: a phone on a graphite tile with an amber screen - the
+/// design's two colours (012-ui L5). The same in every theme.
 pub fn app_icon() -> (Vec<u8>, u32, u32) {
     const N: u32 = 64;
     let mut rgba = Vec::with_capacity((N * N * 4) as usize);
@@ -925,16 +1300,45 @@ pub fn app_icon() -> (Vec<u8>, u32, u32) {
             let px: [u8; 4] = if !inside {
                 [0, 0, 0, 0]
             } else if button || (body && !screen) {
-                [235, 240, 245, 255]
+                [236, 239, 242, 255]
             } else if screen {
-                [61, 152, 120, 255]
+                [247, 184, 61, 255]
             } else {
-                [32, 40, 52, 255]
+                [25, 28, 32, 255]
             };
             rgba.extend_from_slice(&px);
         }
     }
     (rgba, N, N)
+}
+
+/// The OKLCH colour space to sRGB (the design's tokens are written in it:
+/// the test that the hex values above are the design's, build/tokens.mjs).
+pub fn oklch(l: f64, c: f64, h: f64) -> Color32 {
+    let l = l / 100.0;
+    let (a, b) = (
+        c * (h * std::f64::consts::PI / 180.0).cos(),
+        c * (h * std::f64::consts::PI / 180.0).sin(),
+    );
+    let l_ = l + 0.396_337_777_4 * a + 0.215_803_757_3 * b;
+    let m_ = l - 0.105_561_345_8 * a - 0.063_854_172_8 * b;
+    let s_ = l - 0.089_484_177_5 * a - 1.291_485_548 * b;
+    let (l3, m3, s3) = (l_.powi(3), m_.powi(3), s_.powi(3));
+    let lin = [
+        4.076_741_662_1 * l3 - 3.307_711_591_3 * m3 + 0.230_969_929_2 * s3,
+        -1.268_438_004_6 * l3 + 2.609_757_401_1 * m3 - 0.341_319_396_5 * s3,
+        -0.004_196_086_3 * l3 - 0.703_418_614_7 * m3 + 1.707_614_701 * s3,
+    ];
+    let to8 = |x: f64| {
+        let c = x.clamp(0.0, 1.0);
+        let v = if c <= 0.003_130_8 {
+            12.92 * c
+        } else {
+            1.055 * c.powf(1.0 / 2.4) - 0.055
+        };
+        (v * 255.0).round() as u8
+    };
+    Color32::from_rgb(to8(lin[0]), to8(lin[1]), to8(lin[2]))
 }
 
 #[cfg(test)]
@@ -947,10 +1351,15 @@ mod tests {
         for bad in ["ff0080", "#ff008", "#gg0080", "#ff00800", ""] {
             assert_eq!(parse_hex(bad), None, "{bad}");
         }
-        let p = dark();
+        let p = graphite();
         for t in TOKENS {
             assert!(p.get(t).is_some(), "{t}");
         }
-        assert_eq!(TOKENS.len(), 45);
+        assert_eq!(TOKENS.len(), 38);
+        // every old name maps to a token that exists
+        for (old, new) in LEGACY_TOKENS {
+            assert!(TOKENS.contains(new), "{old} -> {new}");
+            assert!(!TOKENS.contains(old), "{old} is a token still");
+        }
     }
 }

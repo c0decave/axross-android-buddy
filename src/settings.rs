@@ -93,6 +93,28 @@ pub struct Settings {
     /// H.264 through Cisco's OpenH264, once the user downloaded it (the
     /// switch Cisco's licence asks for: on, off, on again).
     pub h264: bool,
+    /// Where the user left off (the start page): the last phone, as the
+    /// log names it (a hash of its serial, never the serial), and its page
+    /// ("messages", "files", ... - ui::Tab::id).
+    pub last_phone: Option<String>,
+    pub last_page: Option<String>,
+    /// Messages: ask before every send (the default). Off: a reply in a
+    /// known one-to-one conversation goes on Enter without the check -
+    /// groups and new numbers always ask (0.2.0).
+    pub send_check_known: bool,
+    /// Messages: Enter sends (after the check); off: Ctrl+Enter sends and
+    /// Enter is a new line.
+    pub enter_sends_sms: bool,
+    /// Messages: the conversations pinned on top, per phone (its hash):
+    /// thread ids only.
+    pub pinned: std::collections::BTreeMap<String, Vec<u64>>,
+    /// Messages: the SIM a conversation sends from (its subscription id),
+    /// per phone and conversation ("<phone hash>:<thread id>"; "<phone
+    /// hash>:" is the phone's default) - ids only.
+    pub sims: std::collections::BTreeMap<String, i64>,
+    /// Reduce motion (no animations): None follows the system where it
+    /// says (read once at start, off the GUI thread).
+    pub reduce_motion: Option<bool>,
 }
 
 /// The known Wi-Fi phones: entries of the wrong kind, or not valid, are
@@ -148,7 +170,7 @@ impl Default for Settings {
             theme: "system".into(),
             ui_scale: 1.0,
             density: "comfortable".into(),
-            rounding: 4,
+            rounding: crate::theme::DEFAULT_ROUNDING,
             enter_sends: std::collections::BTreeMap::new(),
             right_click_long_press: false,
             keep_awake: false,
@@ -169,6 +191,13 @@ impl Default for Settings {
             apk_phone_folder: None,
             wifi_phones: Vec::new(),
             h264: true,
+            last_phone: None,
+            last_page: None,
+            send_check_known: true,
+            enter_sends_sms: true,
+            pinned: std::collections::BTreeMap::new(),
+            sims: std::collections::BTreeMap::new(),
+            reduce_motion: None,
         }
     }
 }

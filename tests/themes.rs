@@ -14,31 +14,156 @@ fn hex(s: &str) -> egui::Color32 {
 }
 
 use axross_android_buddy::App;
-use axross_android_buddy::theme::{self, Palette, TEXT_PAIRS};
+use axross_android_buddy::theme::{self, Need, PAIRS, Palette};
 use buddy_adb::{Adb, Server};
 use buddy_fake::{FakeServer, Phone};
 
 #[test]
 fn every_built_in_theme_reads_well() {
     let all = theme::all_built_in();
-    assert_eq!(all.len(), 6, "dark, light, high contrast and three designs");
+    assert_eq!(
+        all.len(),
+        8,
+        "Graphite, Daylight, High contrast and the five of 0.1"
+    );
     for p in &all {
-        let need = if p.id == "high-contrast" { 7.0 } else { 4.5 };
-        let weak = theme::weak_pairs(p, need);
-        assert!(weak.is_empty(), "{}: below {need}:1: {weak:?}", p.name);
+        // every pair at its need: text 4.5:1 (7:1 in High contrast, the
+        // accent and the phone's colour as text included), graphics 3:1,
+        // the QR code 7:1
+        let weak = theme::weak_pairs_of(p);
+        assert!(weak.is_empty(), "{}: {weak:?}", p.name);
         assert!(
             theme::danger_ok(p),
             "{}: the danger colour can be missed",
             p.name
         );
+        // the two meanings told apart: you (the accent) and the phone
+        // (cool) far apart in hue
+        assert!(
+            theme::meanings_apart(p),
+            "{}: the accent and the phone's colour look alike",
+            p.name
+        );
         // the gate's danger is never the accent, the warning or an ok
-        for other in [p.accent, p.warn, p.ok, p.info] {
-            assert_ne!(p.danger, other, "{}", p.name);
+        for other in [p.accent, p.warn, p.ok, p.cool] {
+            assert_ne!(p.bad, other, "{}", p.name);
+        }
+        assert!(theme::gates_ok(p), "{}", p.name);
+    }
+    let hc = theme::high_contrast();
+    assert!(hc.high_contrast());
+    for (a, b, n) in PAIRS {
+        let c = theme::contrast(hc.get(a).unwrap(), hc.get(b).unwrap());
+        if *n == Need::Text {
+            assert!(c >= 7.0, "High contrast: {a} on {b} {c:.2}");
         }
     }
     // (every pair names real tokens)
-    for (a, b) in TEXT_PAIRS {
-        assert!(theme::dark().get(a).is_some() && theme::dark().get(b).is_some());
+    for (a, b, _) in PAIRS {
+        assert!(theme::graphite().get(a).is_some() && theme::graphite().get(b).is_some());
+    }
+    // the accent as text is checked on every ground it is drawn on
+    for g in ["bg", "raised", "chrome"] {
+        assert!(
+            PAIRS
+                .iter()
+                .any(|(a, b, _)| *a == "accent_strong" && *b == g)
+        );
+    }
+}
+
+/// The design's tokens (build/tokens.mjs, OKLCH) and the hex values of
+/// Graphite, Daylight and High contrast agree (to one step of rounding).
+/// One deliberate change: the bad colour's hue is 15 (the design's 25),
+/// so the danger stays 40° and more from the amber accent (danger_ok).
+#[test]
+fn the_three_themes_are_the_designs_tokens() {
+    const H: f64 = 250.0;
+    type T = (&'static str, f64, f64, f64);
+    let graphite: &[T] = &[
+        ("chrome", 20.0, 0.009, H),
+        ("bg", 22.5, 0.009, H),
+        ("raised", 26.5, 0.010, H),
+        ("raised_2", 30.0, 0.011, H),
+        ("sunken", 18.5, 0.008, H),
+        ("rule", 34.0, 0.011, H),
+        ("rule_strong", 60.0, 0.012, H),
+        ("ink", 95.0, 0.005, H),
+        ("ink_2", 84.0, 0.008, H),
+        ("muted", 75.0, 0.010, H),
+        ("accent", 82.0, 0.15, 80.0),
+        ("accent_hover", 86.0, 0.13, 82.0),
+        ("accent_ink", 20.0, 0.04, 75.0),
+        ("accent_strong", 82.0, 0.15, 80.0),
+        ("accent_soft", 35.0, 0.055, 80.0),
+        ("cool", 78.0, 0.11, 245.0),
+        ("cool_soft", 33.0, 0.05, 245.0),
+        ("ok", 77.0, 0.14, 150.0),
+        ("ok_soft", 31.0, 0.04, 150.0),
+        ("warn", 78.0, 0.13, 55.0),
+        ("warn_soft", 32.0, 0.05, 55.0),
+        ("bad", 72.0, 0.16, 15.0),
+        ("bad_soft", 31.0, 0.055, 15.0),
+        ("bad_fill", 72.0, 0.16, 15.0),
+        ("bad_ink", 18.0, 0.03, 15.0),
+        ("focus", 82.0, 0.15, 80.0),
+        ("avatar_ink", 95.0, 0.01, H),
+        ("qr_paper", 98.5, 0.003, H),
+        ("qr_ink", 16.0, 0.01, H),
+        ("avatar_0", 40.0, 0.065, 25.0),
+        ("avatar_7", 40.0, 0.065, 320.0),
+    ];
+    let daylight: &[T] = &[
+        ("chrome", 95.0, 0.005, H),
+        ("bg", 97.5, 0.003, H),
+        ("raised", 99.4, 0.002, H),
+        ("raised_2", 94.5, 0.006, H),
+        ("sunken", 95.5, 0.004, H),
+        ("rule", 89.0, 0.007, H),
+        ("rule_strong", 56.0, 0.012, H),
+        ("ink", 21.0, 0.012, H),
+        ("ink_2", 35.0, 0.012, H),
+        ("muted", 47.0, 0.012, H),
+        ("accent", 80.0, 0.15, 80.0),
+        ("accent_strong", 50.0, 0.12, 68.0),
+        ("accent_soft", 93.5, 0.045, 85.0),
+        ("cool", 48.0, 0.13, 250.0),
+        ("cool_soft", 94.0, 0.025, 245.0),
+        ("ok", 47.0, 0.12, 150.0),
+        ("warn", 50.0, 0.12, 55.0),
+        ("bad", 50.0, 0.18, 15.0),
+        ("bad_soft", 94.5, 0.03, 15.0),
+        ("focus", 50.0, 0.12, 68.0),
+        ("avatar_3", 90.0, 0.05, 150.0),
+    ];
+    let contrast: &[T] = &[
+        ("bg", 9.0, 0.004, H),
+        ("raised", 16.0, 0.005, H),
+        ("ink", 99.0, 0.003, H),
+        ("muted", 88.0, 0.005, H),
+        ("accent", 93.0, 0.19, 105.0),
+        ("cool", 86.0, 0.10, 230.0),
+        ("ok", 88.0, 0.16, 150.0),
+        ("warn", 86.0, 0.14, 65.0),
+        ("bad", 82.0, 0.12, 25.0),
+        ("rule_strong", 92.0, 0.004, H),
+        ("focus", 93.0, 0.19, 105.0),
+    ];
+    for (p, spec) in [
+        (theme::graphite(), graphite),
+        (theme::daylight(), daylight),
+        (theme::high_contrast(), contrast),
+    ] {
+        for (name, l, c, h) in spec {
+            let want = theme::oklch(*l, *c, *h);
+            let got = p.get(name).unwrap();
+            let near = |a: u8, b: u8| (a as i32 - b as i32).abs() <= 1;
+            assert!(
+                near(want.r(), got.r()) && near(want.g(), got.g()) && near(want.b(), got.b()),
+                "{} {name}: {got:?}, the design says {want:?}",
+                p.id
+            );
+        }
     }
 }
 
@@ -55,24 +180,34 @@ fn the_wcag_formula() {
 #[test]
 fn egui_draws_what_the_palette_says() {
     for p in theme::all_built_in() {
-        let v = theme::visuals(&p, 4);
+        let v = theme::visuals(&p, 6);
         assert_eq!(v.panel_fill, p.bg);
-        assert_eq!(v.window_fill, p.window);
-        assert_eq!(v.selection.bg_fill, p.accent);
-        assert_eq!(v.hyperlink_color, p.hyperlink);
+        assert_eq!(v.window_fill, p.raised);
+        assert_eq!(v.extreme_bg_color, p.sunken);
+        assert_eq!(v.selection.bg_fill, p.accent_soft);
+        assert_eq!(v.hyperlink_color, p.cool);
         assert_eq!(v.warn_fg_color, p.warn);
-        assert_eq!(v.error_fg_color, p.error);
-        assert_eq!(v.widgets.inactive.bg_fill, p.widget);
-        assert_eq!(v.widgets.noninteractive.fg_stroke.color, p.text);
+        assert_eq!(v.error_fg_color, p.bad);
+        assert_eq!(v.widgets.inactive.weak_bg_fill, p.raised);
+        assert_eq!(v.widgets.hovered.weak_bg_fill, p.raised_2);
+        assert_eq!(v.widgets.inactive.bg_stroke.color, p.rule_strong);
+        assert_eq!(v.widgets.noninteractive.fg_stroke.color, p.ink);
+        assert_eq!(v.text_cursor.stroke.color, p.accent_strong);
         assert_eq!(v.dark_mode, p.dark);
-        // the text egui draws on its widgets reads, too
+        // no shadows: elevation is lightness
+        assert_eq!(v.window_shadow, egui::Shadow::NONE);
+        assert_eq!(v.popup_shadow, egui::Shadow::NONE);
+        // the text egui draws on its widgets reads, too (on the fill a
+        // button shows: weak_bg_fill)
         for w in [&v.widgets.inactive, &v.widgets.hovered, &v.widgets.active] {
             assert!(
-                theme::contrast(w.fg_stroke.color, w.bg_fill) >= 4.5,
+                theme::contrast(w.fg_stroke.color, w.weak_bg_fill) >= 4.5,
                 "{}",
                 p.name
             );
         }
+        // selected text (ink on the accent's soft colour) reads
+        assert!(theme::contrast(v.selection.stroke.color, v.selection.bg_fill) >= 4.5);
     }
 }
 
@@ -84,11 +219,11 @@ fn a_custom_theme_is_read_value_by_value() {
         r##"
 [themes.harbour]
 name = "Harbour"
-base = "dark"
+base = "graphite"
 [themes.harbour.colors]
 bg = "#10202a"
-text = "#e8f0f4"
-hyperlink = "nope"
+ink = "#e8f0f4"
+cool = "nope"
 glitter = "#ffffff"
 
 [themes.paperish]
@@ -100,16 +235,55 @@ sparkle = 1
     let h = &list[0];
     assert_eq!(h.name, "Harbour");
     assert_eq!(h.bg, hex("#10202a"));
-    assert_eq!(
-        h.hyperlink,
-        theme::dark().hyperlink,
-        "a bad value: the base's"
-    );
+    assert_eq!(h.ink, hex("#e8f0f4"));
+    assert_eq!(h.cool, theme::graphite().cool, "a bad value: the base's");
     let all = notes.join("\n");
-    assert!(all.contains("\"hyperlink\" must be"), "{all}");
+    assert!(all.contains("\"cool\" must be"), "{all}");
     assert!(all.contains("\"glitter\" is not known"), "{all}");
     assert!(all.contains("\"sparkle\" is not known"), "{all}");
     assert!(!list[1].dark && list[1].name == "paperish");
+}
+
+/// A themes.toml of 0.1 (its token names, its bases) still loads: each old
+/// name is the token that took over its job, and that is said.
+#[test]
+fn a_themes_file_of_0_1_still_loads() {
+    let (list, notes) = theme::parse_custom(
+        r##"
+[themes.harbour]
+name = "Harbour"
+base = "dark"
+[themes.harbour.colors]
+bg = "#10202a"
+text = "#e8f0f4"
+window = "#14262f"
+hyperlink = "#7fd0ff"
+danger = "#ff8a80"
+danger_bg = "#5a1a16"
+row_stripe = "#11222c"
+"##,
+    );
+    assert_eq!(list.len(), 1, "{notes:?}");
+    let h = &list[0];
+    assert_eq!(h.ink, hex("#e8f0f4"));
+    assert_eq!(h.raised, hex("#14262f"));
+    assert_eq!(h.cool, hex("#7fd0ff"));
+    assert_eq!(h.bad, hex("#ff8a80"));
+    assert_eq!(h.bad_soft, hex("#5a1a16"));
+    let all = notes.join("\n");
+    assert!(
+        all.contains("text → ink") && all.contains("hyperlink → cool"),
+        "{all}"
+    );
+    assert!(all.contains("row_stripe"), "{all}");
+    // a new name beside the old one: the new one wins
+    let (list, _) =
+        theme::parse_custom("[themes.x.colors]\ntext = \"#e0e0e0\"\nink = \"#f0f0f0\"\n");
+    assert_eq!(list[0].ink, hex("#f0f0f0"));
+    // every old name has a successor
+    for (old, new) in theme::LEGACY_TOKENS {
+        assert!(theme::TOKENS.contains(new), "{old} → {new}");
+    }
 }
 
 #[test]
@@ -131,7 +305,7 @@ danger = "#3060ff"
         "{all}"
     );
     let p = &list[0];
-    assert_eq!(p.danger, theme::dark().danger, "the base's danger kept");
+    assert_eq!(p.bad, theme::dark().bad, "the base's danger kept");
     assert!(theme::danger_ok(p));
     assert!(all.contains("\"no-red\": the danger colour"), "{all}");
 }
@@ -216,20 +390,30 @@ fn choosing_a_theme_applies_at_once_and_follows_the_system() {
     // Follow system: the system's light and dark, switched live
     frame(&ctx, &mut app, Some(egui::Theme::Dark));
     frame(&ctx, &mut app, Some(egui::Theme::Dark));
-    assert_eq!(theme::palette(&ctx).id, "dark");
+    assert_eq!(theme::palette(&ctx).id, "graphite");
     assert_eq!(
         ctx.style_of(ctx.theme()).visuals.panel_fill,
-        theme::dark().bg
+        theme::graphite().bg
     );
     frame(&ctx, &mut app, Some(egui::Theme::Light));
     frame(&ctx, &mut app, Some(egui::Theme::Light));
-    assert_eq!(theme::palette(&ctx).id, "light");
+    assert_eq!(theme::palette(&ctx).id, "daylight");
     assert_eq!(
         ctx.style_of(ctx.theme()).visuals.panel_fill,
-        theme::light().bg
+        theme::daylight().bg
     );
     // a theme chosen: the next frame shows it, whatever the system says
-    for id in ["neon-dusk", "slate", "paper", "high-contrast"] {
+    // (the themes of 0.1 too)
+    for id in [
+        "graphite",
+        "daylight",
+        "dark",
+        "light",
+        "neon-dusk",
+        "slate",
+        "paper",
+        "high-contrast",
+    ] {
         app.settings.theme = id.into();
         frame(&ctx, &mut app, Some(egui::Theme::Light));
         frame(&ctx, &mut app, Some(egui::Theme::Light));
@@ -244,7 +428,8 @@ fn choosing_a_theme_applies_at_once_and_follows_the_system() {
     frame(&ctx, &mut app, Some(egui::Theme::Light));
     frame(&ctx, &mut app, Some(egui::Theme::Light));
     assert!((ctx.zoom_factor() - 1.3).abs() < 1e-6);
-    assert_eq!(ctx.style_of(ctx.theme()).spacing.item_spacing.y, 2.0);
+    assert_eq!(ctx.style_of(ctx.theme()).spacing.item_spacing.y, 4.0);
+    assert_eq!(ctx.style_of(ctx.theme()).spacing.interact_size.y, 26.0);
     assert_eq!(
         ctx.style_of(ctx.theme())
             .visuals
@@ -274,7 +459,7 @@ fn unknown_values_fall_back_with_a_notice() {
     assert_eq!(app.settings.theme, "custom:gone");
     assert!((app.settings.ui_scale - 1.0).abs() < 1e-6);
     assert_eq!(app.settings.density, "comfortable");
-    assert_eq!(app.settings.rounding, 4);
+    assert_eq!(app.settings.rounding, theme::DEFAULT_ROUNDING);
     let n = app.appearance.notice.clone().unwrap();
     assert!(
         n.contains("custom:gone") && n.contains("scale") && n.contains("density"),
@@ -348,20 +533,18 @@ text = "#000000"
     );
 }
 
-/// N3-L4 (b): the gate banner (danger_bg / danger_text) and the alert bar
-/// are checked: hidden text or a green banner are not kept.
+/// N3-L4 (b): the gate banner (bad_soft, with the ink on it) and the
+/// gate's confirm button (bad_fill / bad_ink) are checked: hidden text or a
+/// green banner are not kept (in 0.2.0 the alert bar is the same banner).
 #[test]
 fn the_gate_banner_and_the_alert_bar_are_checked() {
     let (list, notes) = theme::parse_custom(
         r##"
 [themes.hide.colors]
-danger_bg = "#5a1a16"
-danger_text = "#5a1a16"
-alert_bg = "#4a1714"
-alert_text = "#4a1714"
+bad_soft = "#e6e8eb"
+bad_ink = "#ff8a7d"
 [themes.go.colors]
-danger_bg = "#1c7a3c"
-danger_text = "#ffffff"
+bad_soft = "#1c7a3c"
 "##,
     );
     for id in ["hide", "go"] {
@@ -370,19 +553,24 @@ danger_text = "#ffffff"
             .find(|p| p.id == id)
             .expect("kept, with the base's banner");
         assert!(theme::gates_ok(p), "{id}");
-        assert!(theme::contrast(p.danger_text, p.danger_bg) >= 4.5, "{id}");
-        let (h, _) = theme::hue_saturation(p.danger_bg);
+        assert!(theme::contrast(p.ink, p.bad_soft) >= 4.5, "{id}");
+        assert!(theme::contrast(p.bad_ink, p.bad_fill) >= 4.5, "{id}");
+        let (h, _) = theme::hue_saturation(p.bad_soft);
         assert!(
             !(25.0..345.0).contains(&h),
             "{id}: the gate banner is not red ({h})"
         );
     }
-    let hide = list.iter().find(|p| p.id == "hide").unwrap();
-    assert!(theme::contrast(hide.alert_text, hide.alert_bg) >= 4.5);
     assert!(
         notes
             .iter()
             .any(|n| n.contains("\"go\"") && n.contains("gate banner")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("\"hide\"") && n.contains("gate banner")),
         "{notes:?}"
     );
 }
@@ -396,26 +584,27 @@ fn a_name_with_invisible_controls_is_not_taken() {
     assert!(notes.iter().any(|n| n.contains("name")));
 }
 
-/// N3-L5: in every built-in theme the danger colour is not the error
-/// colour (in Light and Paper clearly apart), the gate banner is red, and
-/// danger reads on a hovered and a pressed button (in TEXT_PAIRS now).
+/// N3-L5: in every built-in theme the gate's confirm (bad_fill) stands
+/// apart from the primary button (accent) - by hue and by lightness in the
+/// light themes - the gate banner is red, and the danger reads on a
+/// hovered and a pressed button.
 #[test]
 fn built_in_gate_colours_stand_apart() {
     for p in theme::all_built_in() {
-        assert_ne!(p.danger, p.error, "{}", p.id);
-        if p.id == "light" || p.id == "paper" {
-            assert!(
-                theme::contrast(p.danger, p.error) >= 1.2,
-                "{}: danger and error look alike",
-                p.id
-            );
-        }
+        assert_ne!(p.bad_fill, p.accent, "{}", p.id);
+        assert!(
+            theme::hue_apart(p.bad_fill, p.accent) >= 40.0,
+            "{}: the danger button and the primary one look alike",
+            p.id
+        );
         assert!(theme::gates_ok(&p), "{}", p.id);
-        let need = if p.id == "high-contrast" { 7.0 } else { 4.5 };
-        for s in ["widget_hover", "widget_active"] {
-            let c = theme::contrast(p.danger, p.get(s).unwrap());
+        let need = if p.high_contrast() { 7.0 } else { 4.5 };
+        for s in ["raised_2", "raised"] {
+            let c = theme::contrast(p.bad, p.get(s).unwrap());
             assert!(c >= need, "{}: danger on {s} {c:.2}", p.id);
         }
+        let c = theme::contrast(p.bad_ink, p.bad_fill);
+        assert!(c >= need, "{}: the danger button's label {c:.2}", p.id);
     }
 }
 
@@ -462,18 +651,20 @@ fn a_special_themes_file_never_blocks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Review 012-ui I8: the borders of fields and buttons (`widget_stroke`)
-/// are at least 3:1 against the window's grounds in every built-in theme
-/// (WCAG 1.4.11: a text field's boundary).
+/// Review 012-ui I8: the borders of fields and buttons (`rule_strong`) and
+/// the focus ring are at least 3:1 against the window's grounds in every
+/// built-in theme (WCAG 1.4.11: a text field's boundary, the focus).
 #[test]
 fn widget_borders_meet_3_to_1() {
     for p in axross_android_buddy::theme::all_built_in() {
-        for ground in ["bg", "window", "extreme"] {
-            let c = axross_android_buddy::theme::contrast(
-                p.get("widget_stroke").unwrap(),
-                p.get(ground).unwrap(),
-            );
-            assert!(c >= 3.0, "{}: widget_stroke on {ground}: {c:.2}", p.id);
+        for ground in ["bg", "raised", "sunken"] {
+            for mark in ["rule_strong", "focus"] {
+                let c = axross_android_buddy::theme::contrast(
+                    p.get(mark).unwrap(),
+                    p.get(ground).unwrap(),
+                );
+                assert!(c >= 3.0, "{}: {mark} on {ground}: {c:.2}", p.id);
+            }
         }
     }
 }

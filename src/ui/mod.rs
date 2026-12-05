@@ -17,12 +17,15 @@ pub mod fastboot;
 pub mod filelist;
 pub mod files;
 pub mod health;
+pub mod icons;
 pub mod info;
 pub mod keys_lock;
+pub mod kit;
 pub mod logcat;
 pub mod messages;
 pub mod modem;
 pub mod multi;
+pub mod nav;
 pub mod network;
 pub mod phones;
 pub mod screen;
@@ -93,13 +96,13 @@ impl Tab {
         Tab::Boot,
         Tab::Backup,
     ];
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Tab::Screen => "Screen",
             Tab::Messages => "Messages",
             Tab::Companion => "Companion",
             Tab::Network => "Network",
-            Tab::Modem => "Modem",
+            Tab::Modem => "Modem/AT",
             Tab::Certs => "Certificates",
             Tab::Files => "Files",
             Tab::Apps => "Apps",
@@ -107,7 +110,7 @@ impl Tab {
             Tab::Shell => "Shell",
             Tab::Health => "Health",
             Tab::Info => "Device info",
-            Tab::Tools => "Tools",
+            Tab::Tools => "Quick tools",
             Tab::Boot => "Boot and root",
             Tab::Backup => "Backup",
         }
@@ -369,6 +372,9 @@ pub struct App {
     pub boot: bootroot::BootUi,
     /// Companion updates from this computer (src/companion_update.rs).
     pub companion_update: companion_update::Updater,
+    /// The sidebar's picker, the "go to" box, the keyboard sheet, the
+    /// start page (src/ui/nav.rs).
+    pub nav: nav::Nav,
 }
 
 impl App {
@@ -402,6 +408,10 @@ impl App {
         let hub_cancel = Cancel::new();
         let home_for_multi = home.clone();
         hub::start(&jobs, adb.clone(), hub_cancel.clone());
+        // (the system's word on animations, and the local time zone: read
+        // once, on workers - never on the GUI thread)
+        crate::motion::start(&jobs);
+        crate::localtime::start(&jobs);
         crate::fb::start(&jobs, hub_cancel.clone(), settings.fastboot.clone());
         App {
             jobs,
@@ -452,6 +462,7 @@ impl App {
             // "colours" as a default colour)
             boot: bootroot::BootUi::default(),
             companion_update: Default::default(),
+            nav: nav::Nav::default(),
         }
     }
 
@@ -551,7 +562,12 @@ impl App {
             self.settings.window = Some(size);
         }
         self.keep_settings();
-        // Ctrl+Q (⌘Q on macOS): Quit, as the File menu's - asked first
+        // the window's keys (Ctrl+K, Ctrl+P, Alt+digit, Ctrl+digit, ...)
+        // and the start page - where the user left off - once listed
+        nav::keys(self, ctx);
+        nav::restore(self);
+        nav::remember(self);
+        // Ctrl+Q (⌘Q on macOS): Quit, as the app menu's - asked first
         // while a change is written
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
             self.request_quit(ctx);
@@ -842,6 +858,8 @@ impl App {
                 }
             }
             Event::Themes(list, notes) => self.appearance.set_custom(list, notes),
+            Event::ReduceMotion(m) => self.appearance.os_reduce_motion = m.unwrap_or(false),
+            Event::LocalTime => self.ctx.request_repaint(),
             Event::Wifi(ev) => wifi::event(self, ev),
             Event::Multi { run, key, ev } => self.multi.event(run, &key, ev),
             Event::AskIdentity { key, seq, result } => {
@@ -1209,130 +1227,87 @@ impl App {
         }
     }
 
-    /// The window's content.
+    /// The window's content (DESIGN.md 4.1): the sidebar under the phone
+    /// switcher, the status bar, the page with its header and banners.
     pub fn ui(&mut self, ui: &mut Ui) {
-        egui::Panel::top("top").show(ui, |ui| {
-            if let Some(e) = self.spawn_error.clone() {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        crate::theme::palette(ui.ctx()).error,
-                        format!("Work did not finish ({e})."),
-                    );
-                    if ui.small_button("OK").clicked() {
-                        self.spawn_error = None;
-                    }
-                });
-            }
-            appearance::notice_bar(ui, self);
-            update::bar(ui, self);
-            ui.horizontal_wrapped(|ui| {
-                self.file_menu(ui);
-                appearance::view_menu(ui, self);
-                update::help_menu(ui, self);
-                ui.separator();
-                ui.heading("axross-android-buddy");
-                ui.separator();
-                match &self.server_down {
-                    Some(why) => {
-                        ui.colored_label(
-                            crate::theme::palette(ui.ctx()).error,
-                            "ADB server not reachable",
-                        )
-                        .on_hover_text(why);
-                    }
-                    None if self.have_list => {
-                        ui.label(format!("{} device(s)", self.devices.len()));
-                    }
-                    None => {
-                        ui.label("Looking for the ADB server…");
-                    }
-                }
-            });
-        });
-        egui::Panel::bottom("status").show(ui, |ui| {
-            let notice = self
-                .selected
-                .as_ref()
-                .and_then(|k| self.sessions.get(k))
-                .and_then(|s| s.notice.clone());
-            // the status bar: a notice on its own surface, an error as an alert
-            let pal = crate::theme::palette(ui.ctx());
-            let (fill, color, t) = match notice {
-                Some((t, true)) => (pal.alert_bg, pal.alert_text, t),
-                Some((t, false)) => (pal.notice_bg, pal.notice_text, t),
-                None => (pal.bg, pal.text, " ".to_owned()),
-            };
-            egui::Frame::new()
-                .fill(fill)
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(t).color(color));
-                });
-        });
-        egui::Panel::left("devices")
-            .resizable(true)
-            .default_size(250.0)
+        let pal = crate::theme::palette(ui.ctx());
+        egui::Panel::bottom("status")
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.chrome)
+                    .stroke(egui::Stroke::new(1.0, pal.rule))
+                    .inner_margin(egui::Margin::symmetric(16, 2)),
+            )
+            .show(ui, |ui| nav::status_bar(self, ui));
+        egui::Panel::left("sidebar")
+            .resizable(false)
+            .exact_size(nav::SIDEBAR_W)
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.chrome)
+                    .stroke(egui::Stroke::new(1.0, pal.rule))
+                    .inner_margin(egui::Margin::symmetric(8, 8)),
+            )
+            .show(ui, |ui| nav::sidebar(self, ui));
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(pal.bg)
+                    .inner_margin(egui::Margin::symmetric(24, 12)),
+            )
             .show(ui, |ui| {
-                // (scrolls as a whole when the window is small)
-                egui::ScrollArea::vertical()
-                    .id_salt("devices-panel")
-                    .show(ui, |ui| devices::list(self, ui));
+                // the window's own banners: work that did not start, the
+                // look's notes, the update
+                if let Some(e) = self.spawn_error.clone()
+                    && kit::banner(
+                        ui,
+                        kit::Banner::Bad,
+                        &format!("Work did not finish ({e})."),
+                        &["OK"],
+                        false,
+                    )
+                    .is_some()
+                {
+                    self.spawn_error = None;
+                }
+                appearance::notice_bar(ui, self);
+                update::bar(ui, self);
+                // (review 3, N3-M2) a window smaller than the pages need - a
+                // small one, or a large scale - scrolls: no control is ever
+                // out of reach. The pages lay out in at least MIN_CONTENT.
+                let avail = ui.available_size();
+                let size = egui::vec2(avail.x.max(MIN_CONTENT.x), avail.y.max(MIN_CONTENT.y));
+                egui::ScrollArea::both()
+                    .id_salt("central")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.allocate_ui_with_layout(
+                            size,
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_min_size(size);
+                                self.central(ui)
+                            },
+                        );
+                    });
             });
-        egui::CentralPanel::default().show(ui, |ui| {
-            // (review 3, N3-M2) a window smaller than the tabs need - a
-            // small one, or a large scale - scrolls: no control is ever
-            // out of reach. The tabs lay out in at least MIN_CONTENT.
-            let avail = ui.available_size();
-            let size = egui::vec2(avail.x.max(MIN_CONTENT.x), avail.y.max(MIN_CONTENT.y));
-            egui::ScrollArea::both()
-                .id_salt("central")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.allocate_ui_with_layout(
-                        size,
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_min_size(size);
-                            self.central(ui)
-                        },
-                    );
-                });
-        });
-        // the views' windows, whichever phone and tab is shown
+        // the views' windows, whichever phone and page is shown
         let ctx = ui.ctx().clone();
         for s in self.sessions.values_mut() {
             let dev = s.ready().cloned();
             s.views.show(&ctx, &self.jobs, &s.key, dev.as_ref());
         }
-        appearance::settings_window(&ui.ctx().clone(), self);
-        self.conn_log_window(&ui.ctx().clone());
-        wifi::window(self, &ui.ctx().clone());
-        update::notes_window(&ui.ctx().clone(), self);
-        self.ask_dialog(ui.ctx());
+        self.conn_log_window(&ctx);
+        wifi::window(self, &ctx);
+        update::notes_window(&ctx, self);
+        self.ask_dialog(&ctx);
         let fbt = self.fastboot.clone();
-        self.boot
-            .plan_dialog(&ui.ctx().clone(), &self.jobs, fbt.as_ref());
-        self.quit_dialog(&ui.ctx().clone());
-    }
-
-    /// The File menu: the settings, and Quit (Ctrl+Q / ⌘Q).
-    fn file_menu(&mut self, ui: &mut Ui) {
-        ui.menu_button("File", |ui| {
-            if ui.button("Settings…").clicked() {
-                self.appearance.settings_open = true;
-                ui.close();
-            }
-            ui.separator();
-            if ui
-                .add(egui::Button::new("Quit").shortcut_text(files::shortcut("Ctrl+Q")))
-                .on_hover_text("Closes the window - asked first while a change is written")
-                .clicked()
-            {
-                ui.close();
-                self.request_quit(&ui.ctx().clone());
-            }
-        });
+        self.boot.plan_dialog(&ctx, &self.jobs, fbt.as_ref());
+        self.quit_dialog(&ctx);
+        nav::palette_dialog(self, &ctx);
+        nav::keys_dialog(self, &ctx);
+        // (every focused widget: the ring, at once - never the colour alone)
+        kit::focus_ring(&ctx);
     }
 
     /// The connection log: why phones were lost or the server went, newest
@@ -1587,15 +1562,21 @@ impl App {
     }
 
     fn central(&mut self, ui: &mut Ui) {
+        if self.appearance.settings_open {
+            appearance::settings_page(ui, self);
+            return;
+        }
         if self.pc_modem_shown {
             let jobs = self.jobs.clone();
             let home = self.home.clone();
+            kit::page_header(ui, "Serial modems", "this computer", |_| {});
             self.pc_modem.set_privacy(self.settings.privacy);
             self.pc_modem.ui_pc(ui, &jobs, &home);
             return;
         }
         if let Some(k) = self.selected_fb.clone() {
             if let (Some(p), Some(fbt)) = (self.fb_panes.get_mut(&k), self.fastboot.clone()) {
+                kit::page_header(ui, "Fastboot", "the bootloader's own mode", |_| {});
                 self.boot.fastboot_section(ui, &self.jobs, &fbt, p);
                 p.ui(ui, &self.jobs, &fbt);
                 journals(ui, &self.journals);
@@ -1603,30 +1584,8 @@ impl App {
             }
             self.selected_fb = None;
         }
-        if self.multi.open {
-            let tags = self.tags();
-            let mut outs = Vec::new();
-            let jobs = self.jobs.clone();
-            self.multi.ui(ui, &jobs, &tags, &mut outs);
-            for o in outs {
-                match o {
-                    multi::MultiOut::Close => self.multi.open = false,
-                    multi::MultiOut::Run(act) => self.multi_run(act),
-                }
-            }
-            return;
-        }
-        let Some(key) = self.selected.clone() else {
-            ui.centered_and_justified(|ui| {
-                if self.server_down.is_some() {
-                    ui.label("Start the ADB server (adb start-server) and connect a phone with USB debugging on.");
-                } else if self.devices.is_empty() {
-                    ui.label("No phone yet. Connect one with USB debugging on.");
-                    journals(ui, &self.journals);
-                } else {
-                    ui.label("Choose a phone on the left.");
-                }
-            });
+        let Some(key) = self.selected.clone().filter(|_| !self.multi.open) else {
+            nav::all_phones(self, ui);
             return;
         };
         let jobs = self.jobs.clone();
@@ -1640,31 +1599,54 @@ impl App {
         let up_row = self.settings.show_up_row;
         let journal = crate::switches::journal_path(&self.settings_file);
         let settings_file = self.settings_file.clone();
+        let send_check_known = self.settings.send_check_known;
+        let enter_sends = self.settings.enter_sends_sms;
+        let phone_hash = crate::logfile::serial(&key.serial);
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
-        ui.horizontal(|ui| {
-            if several {
-                ui.label(RichText::new("●").color(crate::theme::phone_colour(colour)));
+        // the page's header: its title, the phone (and its colour among
+        // several, never alone: the name beside it), the page's tools
+        let context = nav::phone_name(&s.entry.model, &s.entry.serial);
+        let ready = s.ready().is_some();
+        let tab = s.tab;
+        let mut msg_out = None;
+        kit::page_header(ui, tab.label(), &context, |ui| {
+            if ready && tab == Tab::Messages {
+                msg_out = s.messages.header_tools(ui);
             }
-            ui.strong(if s.entry.model.is_empty() {
-                s.entry.serial.clone()
-            } else {
-                s.entry.model.replace('_', " ")
-            });
-            ui.label(RichText::new(&s.entry.serial).monospace().weak());
-            if !s.present {
-                ui.colored_label(crate::theme::palette(ui.ctx()).error, "disconnected");
-            } else if !s.entry.state.usable() {
-                ui.colored_label(crate::theme::palette(ui.ctx()).warn, s.entry.state.label());
+            if several {
+                ui.label(RichText::new("●").color(crate::theme::phone_colour(colour)))
+                    .on_hover_text("This phone's colour among the phones connected");
             }
         });
-        if let Some(e) = &s.open_error {
-            ui.colored_label(
-                crate::theme::palette(ui.ctx()).error,
-                format!("Could not open the phone: {e}"),
+        if !s.present {
+            kit::banner(
+                ui,
+                kit::Banner::Bad,
+                "The phone is disconnected: its pages come back when it does.",
+                &[],
+                false,
             );
-            if ui.button("Try again").clicked() {
+        } else if !s.entry.state.usable() && s.entry.state != buddy_adb::DeviceState::Sideload {
+            kit::banner(
+                ui,
+                kit::Banner::Warn,
+                &format!("The phone is {}.", s.entry.state.label()),
+                &[],
+                false,
+            );
+        }
+        if let Some(e) = &s.open_error {
+            if kit::banner(
+                ui,
+                kit::Banner::Bad,
+                &format!("Could not open the phone: {e}"),
+                &["Try again"],
+                false,
+            )
+            .is_some()
+            {
                 s.open_error = None;
             }
             return;
@@ -1675,19 +1657,16 @@ impl App {
         }
         let Some(dev) = s.ready().cloned() else {
             if s.opening {
-                ui.label("Opening…");
-            } else if s.present {
-                ui.label(format!("The phone is {}.", s.entry.state.label()));
+                kit::spinner(ui, None, "Opening the phone…");
             }
             return;
         };
-        // (wraps to a second row in a narrow window: N3-M2)
-        ui.horizontal_wrapped(|ui| {
-            for t in Tab::ALL {
-                ui.selectable_value(&mut s.tab, t, t.label());
-            }
-        });
-        ui.separator();
+        if let Some(o) = msg_out {
+            s.messages.header_action(o, &jobs, &key, &dev);
+        }
+        s.messages.send_check_known = send_check_known;
+        s.messages.enter_sends = enter_sends;
+        s.messages.phone_hash = phone_hash;
         let identity = s.identity.clone();
         // the companion missing or older: offered to install (SPEC 2.2: not
         // on a phone whose serial another device shares)
@@ -1747,7 +1726,7 @@ impl App {
                 // (its strip can turn privacy mode off: MR-M4)
                 s.messages.privacy = s.screen.privacy;
             }
-            Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev),
+            Tab::Messages => s.messages.ui(ui, &jobs, &key, &dev, &mut self.settings),
             Tab::Network => s.network.ui(ui, &jobs, &key, &dev),
             Tab::Modem => {
                 let trust = s
@@ -2163,90 +2142,138 @@ impl App {
             s.entry.serial
         );
         let first_colour = self.colours.get(&ask.key).copied().unwrap_or(0);
-        let modal = egui::Modal::new(egui::Id::unique("ask")).show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.heading(&ask.title);
-            if ask.more.is_empty() {
-                ui.label(format!("Phone: {phone}"));
-            } else {
-                // every phone it acts on: its colour, name, serial and
-                // transport, and whether it was checked (no ambiguity)
-                ui.label("Phones:");
-                let line = |ui: &mut Ui, c: usize, text: String, checked: bool| {
+        let pal = crate::theme::palette(ctx);
+        // (the dangerous-action gate, DESIGN.md 3: a bad edge, the
+        // consequences, the typed serial; every other question a dialog
+        // of its own - Cancel has the focus where it can't be undone)
+        let danger = ask.typed_needed;
+        let destructive = !matches!(ask.action, AskAction::Reboot(_));
+        let frame = egui::Frame::new()
+            .fill(pal.raised)
+            .stroke(egui::Stroke::new(
+                if danger { 2.0 } else { 1.0 },
+                if danger { pal.bad } else { pal.rule_strong },
+            ))
+            .corner_radius(10)
+            .inner_margin(egui::Margin::symmetric(24, 16));
+        let modal = egui::Modal::new(egui::Id::unique("ask"))
+            .backdrop_color(pal.scrim)
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                ui.horizontal(|ui| {
+                    if danger {
+                        kit::icon_sized(ui, kit::Icon::Alert, 20.0, pal.bad);
+                    }
+                    ui.label(
+                        kit::medium(&ask.title)
+                            .text_style(egui::TextStyle::Heading)
+                            .color(pal.ink),
+                    );
+                });
+                ui.add_space(4.0);
+                if ask.more.is_empty() {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("●").color(crate::theme::phone_colour(c)));
-                        ui.label(text);
-                        ui.label(
-                            RichText::new(if checked { "checked" } else { "checking…" })
-                                .small()
-                                .weak(),
-                        );
+                        ui.label(kit::secondary(ui, "Phone:"));
+                        ui.label(kit::measured(&phone));
                     });
-                };
-                let tid = |k: &DeviceKey| {
-                    k.transport_id
-                        .map(|t| t.to_string())
-                        .unwrap_or_else(|| "-".into())
-                };
-                line(
-                    ui,
-                    first_colour,
-                    format!("{phone} · transport {}", tid(&ask.key)),
-                    ask.identity.is_some(),
-                );
-                for m in &ask.more {
+                } else {
+                    // every phone it acts on: its colour, name, serial and
+                    // transport, and whether it was checked (no ambiguity)
+                    ui.label(kit::secondary(ui, "Phones:"));
+                    let line = |ui: &mut Ui, c: usize, text: String, checked: bool| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("●").color(crate::theme::phone_colour(c)));
+                            ui.label(kit::measured(text));
+                            ui.label(
+                                RichText::new(if checked { "checked" } else { "checking…" })
+                                    .small()
+                                    .weak(),
+                            );
+                        });
+                    };
+                    let tid = |k: &DeviceKey| {
+                        k.transport_id
+                            .map(|t| t.to_string())
+                            .unwrap_or_else(|| "-".into())
+                    };
                     line(
                         ui,
-                        m.colour,
-                        format!("{} ({}) · transport {}", m.name, m.key.serial, tid(&m.key)),
-                        m.identity.is_some(),
+                        first_colour,
+                        format!("{phone} · transport {}", tid(&ask.key)),
+                        ask.identity.is_some(),
                     );
+                    for m in &ask.more {
+                        line(
+                            ui,
+                            m.colour,
+                            format!("{} ({}) · transport {}", m.name, m.key.serial, tid(&m.key)),
+                            m.identity.is_some(),
+                        );
+                    }
                 }
-            }
-            ui.add_space(4.0);
-            ui.label(&ask.body);
-            if ask.typed_needed {
-                ui.add_space(6.0);
-                gate_banner(ui, "Type the phone's serial to go ahead:");
-                let r =
-                    ui.add(egui::TextEdit::singleline(&mut ask.typed).hint_text(&s.entry.serial));
-                if ui.memory(|m| m.focused().is_none()) {
-                    r.request_focus();
+                ui.add_space(8.0);
+                ui.add(egui::Label::new(RichText::new(&ask.body).color(pal.ink)).wrap());
+                if ask.typed_needed {
+                    ui.add_space(8.0);
+                    gate_banner(ui, "Type the phone's serial to go ahead:");
+                    ui.add_space(4.0);
+                    let id = egui::Id::unique(("ask-typed", ask.seq));
+                    // (paste is off in this field: the serial is typed, read
+                    // off the phone or its box - never pasted from elsewhere)
+                    if ui.memory(|m| m.has_focus(id)) {
+                        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+                    }
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut ask.typed)
+                            .id(id)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text(&s.entry.serial)
+                            .desired_width(320.0),
+                    );
+                    if ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    let wrong = !ask.typed.is_empty()
+                        && ask.typed != s.entry.serial
+                        && !s.entry.serial.starts_with(ask.typed.as_str());
+                    if wrong {
+                        ui.label(
+                            RichText::new("That is not this phone's serial: nothing will be done.")
+                                .color(pal.bad),
+                        );
+                    }
                 }
-            }
-            ui.add_space(8.0);
-            let typed_ok = !ask.typed_needed || ask.typed == s.entry.serial;
-            let checked = (ask.identity.is_some() || matches!(ask.action, AskAction::Reboot(_)))
-                && ask.more.iter().all(|m| m.identity.is_some());
-            if !checked {
-                ui.label(RichText::new("Checking the phone…").weak());
-            }
-            ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel");
-                // (Cancel has the focus: Enter never confirms by accident)
-                if !ask.typed_needed
-                    && !ui.memory(|m| m.has_focus(cancel.id))
-                    && ui.memory(|m| m.focused().is_none())
-                {
-                    cancel.request_focus();
+                ui.add_space(12.0);
+                let typed_ok = !ask.typed_needed || ask.typed == s.entry.serial;
+                let checked = (ask.identity.is_some()
+                    || matches!(ask.action, AskAction::Reboot(_)))
+                    && ask.more.iter().all(|m| m.identity.is_some());
+                if !checked {
+                    kit::spinner(ui, None, "Checking the phone…");
                 }
-                if cancel.clicked() {
-                    answer = Some(false);
-                }
-                if ui
-                    .add_enabled(
-                        typed_ok && checked,
-                        egui::Button::new(
-                            RichText::new(&ask.confirm)
-                                .color(crate::theme::palette(ui.ctx()).danger),
-                        ),
-                    )
-                    .clicked()
-                {
-                    answer = Some(true);
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let yes = if destructive {
+                        kit::danger_button(ui, typed_ok && checked, &ask.confirm)
+                    } else {
+                        kit::primary_button_enabled(ui, typed_ok && checked, &ask.confirm)
+                    };
+                    if yes.clicked() {
+                        answer = Some(true);
+                    }
+                    let cancel = ui.button("Cancel");
+                    // (Cancel has the focus: Enter never confirms by accident)
+                    if !ask.typed_needed
+                        && !ui.memory(|m| m.has_focus(cancel.id))
+                        && ui.memory(|m| m.focused().is_none())
+                    {
+                        cancel.request_focus();
+                    }
+                    if cancel.clicked() {
+                        answer = Some(false);
+                    }
+                });
             });
-        });
         if modal.should_close() && answer.is_none() {
             answer = Some(false);
         }
@@ -2564,7 +2591,7 @@ pub fn journals(ui: &mut Ui, j: &[crate::fb::JournalInfo]) {
             Some(0) => ("done".to_owned(), crate::theme::palette(ui.ctx()).ok),
             Some(rc) => (
                 format!("failed ({rc})"),
-                crate::theme::palette(ui.ctx()).error,
+                crate::theme::palette(ui.ctx()).bad,
             ),
             None => (
                 "never said how it ended: check the phone".to_owned(),
@@ -2610,6 +2637,10 @@ fn companion_view<'a>(
 
 /// The settings into a new phone's panes.
 fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
+    // (a phone opens at the page the user left off on - the start page)
+    if let Some(t) = st.last_page.as_deref().and_then(Tab::of_id) {
+        s.tab = t;
+    }
     s.screen.use_companion = st.use_companion;
     s.screen.enter_sends = st.enter_sends.clone();
     s.screen.right_click_long_press = st.right_click_long_press;
@@ -2666,7 +2697,13 @@ pub fn window_to_save(inner: egui::Rect, zoom: f32) -> Option<[f32; 2]> {
 pub fn delayed_spinner(ui: &mut Ui, since: Option<Instant>) {
     if let Some(t) = since {
         if t.elapsed() >= SPINNER_DELAY {
-            ui.spinner();
+            let p = crate::theme::palette(ui.ctx());
+            // (the phone working: cool; a still mark under reduce motion)
+            if crate::theme::reduce_motion(ui.ctx()) {
+                kit::icon(ui, kit::Icon::Clock, p.cool);
+            } else {
+                ui.add(egui::Spinner::new().size(14.0).color(p.cool));
+            }
         } else {
             ui.ctx().request_repaint_after(SPINNER_DELAY);
         }
@@ -2677,17 +2714,28 @@ pub fn delayed_spinner(ui: &mut Ui, since: Option<Instant>) {
 /// unmistakable red in every theme.
 pub fn gate_banner(ui: &mut Ui, text: &str) {
     let pal = crate::theme::palette(ui.ctx());
+    // (the dangerous-action gate's header: bad soft with a bad edge and
+    // the alert glyph - never the colour alone)
     egui::Frame::new()
-        .fill(pal.danger_bg)
-        .inner_margin(egui::Margin::symmetric(6, 3))
-        .corner_radius(3.0)
+        .fill(pal.bad_soft)
+        .stroke(egui::Stroke::new(1.0, pal.bad))
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .corner_radius(kit::radius(ui))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).color(pal.danger_text).strong());
+            ui.horizontal_wrapped(|ui| {
+                kit::icon(ui, kit::Icon::Alert, pal.bad);
+                ui.label(kit::medium(text).color(pal.ink));
+            });
         });
 }
 
+/// An error in a line: the alert glyph and the text in the bad colour.
 pub fn error_label(ui: &mut Ui, text: &str) {
-    ui.colored_label(crate::theme::palette(ui.ctx()).error, text);
+    let p = crate::theme::palette(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        kit::icon(ui, kit::Icon::Alert, p.bad);
+        ui.colored_label(p.bad, text);
+    });
 }
 
 /// The type of a question's parts, as the panes hand them up.

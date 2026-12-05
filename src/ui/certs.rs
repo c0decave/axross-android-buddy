@@ -129,7 +129,7 @@ impl CertsPane {
                 }
                 if c.not_after < now {
                     ui.label("");
-                    ui.colored_label(crate::theme::palette(ui.ctx()).error, "expired");
+                    ui.colored_label(crate::theme::palette(ui.ctx()).bad, "expired");
                     ui.end_row();
                 }
             });
@@ -169,7 +169,7 @@ impl CertsPane {
             error_label(ui, e);
         }
         // add or remove
-        egui::Frame::group(ui.style()).show(ui, |ui| {
+        crate::ui::kit::group_frame(ui).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label("A CA file on this computer:");
                 ui.add(egui::TextEdit::singleline(&mut self.file_path).desired_width(300.0).hint_text(".crt, .pem or .der"));
@@ -199,7 +199,7 @@ impl CertsPane {
                         }
                         let root = self.has_root();
                         if ui
-                            .add_enabled(root, egui::Button::new(RichText::new("Into the system store (root)…").color(crate::theme::palette(ui.ctx()).danger)))
+                            .add_enabled(root, egui::Button::new(RichText::new("Into the system store (root)…").color(crate::theme::palette(ui.ctx()).bad)))
                             .on_disabled_hover_text("Needs root: read the user store first")
                             .clicked()
                         {

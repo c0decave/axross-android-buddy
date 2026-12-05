@@ -221,7 +221,7 @@ impl MultiPane {
         }
         let pal = crate::theme::palette(ui.ctx());
         ui.horizontal(|ui| {
-            ui.heading("Several phones");
+            crate::ui::kit::section(ui, "Several phones");
             if ui.button("Back to the phone").clicked() {
                 out.push(MultiOut::Close);
             }
@@ -239,7 +239,7 @@ impl MultiPane {
                     ui.label(RichText::new("(not ready)").small().color(pal.warn));
                 }
                 if t.twin {
-                    ui.label(RichText::new("(same serial twice)").small().color(pal.danger))
+                    ui.label(RichText::new("(same serial twice)").small().color(pal.bad))
                         .on_hover_text("Another phone has this serial: it is told apart by its transport, and nothing that loses data runs on it.");
                 }
             }
@@ -315,7 +315,7 @@ impl MultiPane {
             if ui
                 .add_enabled(
                     any,
-                    egui::Button::new(RichText::new("Restart each…").color(pal.danger)),
+                    egui::Button::new(RichText::new("Restart each…").color(pal.bad)),
                 )
                 .on_hover_text("Asked once, naming every phone")
                 .clicked()

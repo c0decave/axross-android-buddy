@@ -169,19 +169,22 @@ impl AudioPane {
                     self.stop();
                 }
             }
-            ui.label("On the phone:");
             let before = self.keep_playing;
-            ui.radio_value(&mut self.keep_playing, true, "keep playing")
-                .on_hover_text(
-                    "Android 13 or newer: the phone plays on; apps that refuse to be \
-                     captured stay on the phone only",
-                );
-            ui.radio_value(&mut self.keep_playing, false, "mute")
-                .on_hover_text(
-                    "The phone is quiet while its sound plays here (Android 11 and 12 \
-                     can only do this). Android routes all of its sound here then - \
-                     also that of apps that ask not to be captured",
-                );
+            // (the question and its two answers kept on one line)
+            ui.horizontal(|ui| {
+                ui.label("On the phone:");
+                ui.radio_value(&mut self.keep_playing, true, "keep playing")
+                    .on_hover_text(
+                        "Android 13 or newer: the phone plays on; apps that refuse to be \
+                         captured stay on the phone only",
+                    );
+                ui.radio_value(&mut self.keep_playing, false, "mute")
+                    .on_hover_text(
+                        "The phone is quiet while its sound plays here (Android 11 and 12 \
+                         can only do this). Android routes all of its sound here then - \
+                         also that of apps that ask not to be captured",
+                    );
+            });
             if self.keep_playing != before && self.handle.is_some() {
                 // (a new start: the helper takes it as an argument)
                 self.stop();

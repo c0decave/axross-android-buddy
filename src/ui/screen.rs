@@ -400,7 +400,9 @@ impl ScreenPane {
         self.toolbar(ui, jobs, key, dev, pc);
         // (DESIGN: the live view in the middle, its controls in a side
         // panel - typing, the clipboard, apps, audio, what runs with it;
-        // a narrow window has them above the view, in the page's scroll)
+        // a narrow window has them below the view, in the page's scroll:
+        // the phone's screen first, within what is seen - review 0.2.0 UI
+        // L12)
         let side_w = 400.0;
         // (the panel within what is seen of the window: a scroll area cut
         // by the page's own can't bring its rows into view)
@@ -409,13 +411,24 @@ impl ScreenPane {
             .max(240.0);
         let narrow = ui.available_width() < 760.0;
         if narrow {
+            self.banners(ui);
+            self.hints(ui, jobs, key, dev);
+            let view_h = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0)
+                .min(ui.available_height() - 8.0)
+                .max(240.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), view_h),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.set_max_height(view_h);
+                    self.view(ui);
+                },
+            );
+            ui.add_space(8.0);
             crate::ui::kit::group_frame(ui).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 self.side_panel(ui, jobs, key, dev, pc);
             });
-            self.banners(ui);
-            self.hints(ui, jobs, key, dev);
-            self.view(ui);
             return;
         }
         let main_w = (ui.available_width() - side_w - 32.0).max(240.0);

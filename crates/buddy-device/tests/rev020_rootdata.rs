@@ -230,9 +230,51 @@ fn the_app_data_stays_private_and_the_restore_swaps_last() {
     assert!(file(&f, id, &prefs).unwrap().starts_with(b"<map>"));
     let cmds = f.phone(id).lock().unwrap().commands.join("\n");
     let x = cmds.find("tar -xf").unwrap();
-    let rm = cmds.find("rm -rf /data/data/org.example.notes").unwrap();
-    assert!(x < rm, "extracted before the app's folder goes: {cmds}");
+    let aside = cmds.find("mv /data/data/org.example.notes ").unwrap();
+    assert!(
+        x < aside,
+        "extracted before the app's folder is moved: {cmds}"
+    );
+    // (confirmation review L4) the old data is moved aside, never deleted
+    // before the new folder is in place
+    assert!(
+        !cmds.contains("rm -rf /data/data/org.example.notes"),
+        "{cmds}"
+    );
     assert!(left_in_tmp(&f, id).is_empty(), "{:?}", left_in_tmp(&f, id));
+}
+
+/// (confirmation review L4) a leftover sweep never takes another job's
+/// private folder (its extraction) that this process holds.
+#[test]
+fn the_sweep_leaves_a_held_restore_alone() {
+    let f = FakeServer::start();
+    let (dev, id) = open(&f, "RST8", Phone::new("Pixel_7").rooted());
+    let hold = buddy_device::files::TmpHold::new("buddy-data-aaaaaaaaaaaaaaaa");
+    {
+        let ph = f.phone(id);
+        let mut p = ph.lock().unwrap();
+        p.files.insert(
+            b"/data/local/tmp/buddy-data-aaaaaaaaaaaaaaaa".to_vec(),
+            Node::dir(),
+        );
+        p.files.insert(
+            b"/data/local/tmp/buddy-data-aaaaaaaaaaaaaaaa/stage".to_vec(),
+            Node::dir(),
+        );
+    }
+    // (another root job starts: its sweep runs)
+    let dir = tmp("h");
+    br::backup_full(&dev, "org.example.notes", &dir, &Cancel::new(), &mut |_| {}).unwrap();
+    assert!(
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .files
+            .contains_key(&b"/data/local/tmp/buddy-data-aaaaaaaaaaaaaaaa/stage".to_vec()),
+        "a held extraction was swept"
+    );
+    drop(hold);
 }
 
 /// (security I3) a system app's data is never saved or replaced.

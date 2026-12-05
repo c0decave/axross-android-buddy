@@ -828,13 +828,13 @@ fn app_uid(dev: &Device, package: &str, cancel: &Cancel) -> Result<u32> {
 /// (a cut cable, a crash) removed with root: the private copies in
 /// `/data/local/tmp` and unfinished restore folders in `/data/data`.
 fn sweep_leftovers(dev: &Device, cancel: &Cancel) {
-    let mut script = String::from("rm -rf /data/data/.buddy-restore-*");
+    // (only names this process does not hold: another job's private folder
+    // - its archive, its extraction - is never touched; confirmation
+    // review L4)
     if let Ok(left) = files::private_leftovers(dev, cancel)
         && let Some(s) = files::private_leftovers_script(&left)
+        && let Ok(c) = su(&s)
     {
-        script = format!("{s} ; {script}");
-    }
-    if let Ok(c) = su(&script) {
         let _ = dev.run(&c, &Ctl::cleanup(SHORT));
     }
 }
@@ -1008,10 +1008,10 @@ pub fn restore_data(dev: &Device, package: &str, tar: &Path, cancel: &Cancel) ->
     let hold = tmp_dir();
     let tmp = format!("/data/local/tmp/{}", hold.name());
     let remote = format!("{tmp}/data.tar");
-    let stage = format!(
-        "/data/data/.buddy-restore-{}",
-        &hold.name()["buddy-data-".len()..]
-    );
+    // (the extraction in the same private folder, so it is held and swept
+    // with it; /data/local/tmp is on /data: the moves are renames)
+    let stage = format!("{tmp}/stage");
+    let live = format!("/data/data/{package}");
     let r = (|| {
         dev.run_ok(
             &Cmd::new("sh")
@@ -1036,13 +1036,28 @@ pub fn restore_data(dev: &Device, package: &str, tar: &Path, cancel: &Cancel) ->
         crate::packages::force_stop(dev, package)?;
         dev.run_ok(
             &su(&format!(
-                "umask 077 && mkdir {stage} && tar -xf {remote} -C {stage} && rm -rf /data/data/{package} && mv {stage}/{package} /data/data/{package} && chown -R {uid}:{uid} /data/data/{package} && restorecon -R /data/data/{package}"
+                "umask 077 && mkdir {stage} && tar -xf {remote} -C {stage}"
+            ))?,
+            &Ctl::timeout(Duration::from_secs(1800)).with_cancel(cancel),
+        )?;
+        // (the swap by renames, never cancelled half way: the app's data is
+        // moved aside first, the new folder put in its place, and on a
+        // failure the old one goes back - confirmation review L4)
+        let swap = Ctl::cleanup(SHORT);
+        dev.run_ok(&su(&format!("mv {live} {stage}/old"))?, &swap)?;
+        if let Err(e) = dev.run_ok(&su(&format!("mv {stage}/{package} {live}"))?, &swap) {
+            let _ = dev.run(&su(&format!("mv {stage}/old {live}"))?, &swap);
+            return Err(e);
+        }
+        dev.run_ok(
+            &su(&format!(
+                "chown -R {uid}:{uid} {live} && restorecon -R {live}"
             ))?,
             &Ctl::timeout(Duration::from_secs(1800)).with_cancel(cancel),
         )?;
         Ok(())
     })();
-    let _ = dev.run(&su(&format!("rm -rf {tmp} {stage}"))?, &Ctl::cleanup(SHORT));
+    let _ = dev.run(&su(&format!("rm -rf {tmp}"))?, &Ctl::cleanup(SHORT));
     drop(hold);
     r
 }

@@ -198,7 +198,15 @@ struct Decoder {
     h264_failed_keys: u32,
     h264_good_at: Option<Instant>,
     h264_given_up: bool,
+    /// The stream's last CONFIG (SPS/PPS): a decoder made again after a
+    /// panic gets it before its first frame - the helper sends it only
+    /// when its encoder starts (review 020-correctness L4).
+    h264_config: Option<Vec<u8>>,
 }
+
+/// The largest CONFIG kept for a remade decoder (SPS/PPS are a few dozen
+/// bytes).
+const MAX_CONFIG: usize = 64 << 10;
 
 // gui-worker: the decoder's own thread (spawn_decoder)
 impl Decoder {
@@ -224,6 +232,7 @@ impl Decoder {
             h264_failed_keys: 0,
             h264_good_at: None,
             h264_given_up: false,
+            h264_config: None,
         }
     }
 
@@ -299,11 +308,21 @@ impl Decoder {
                     return;
                 }
                 self.h264_good_at.get_or_insert(t);
+                if m.kind == MediaType::Config {
+                    self.h264_config = (m.data.len() <= MAX_CONFIG).then(|| m.data.clone());
+                }
                 if self.h264.is_none() {
                     self.h264 = buddy_media::decoder_for(Codec::H264);
-                    if self.h264.is_none() {
+                    let Some(d) = self.h264.as_mut() else {
                         self.give_up("no H.264 decoder here");
                         return;
+                    };
+                    // (a decoder made again mid-stream: the parameter sets
+                    // first, or every frame fails "no parameter sets")
+                    if m.kind != MediaType::Config
+                        && let Some(c) = &self.h264_config
+                    {
+                        let _ = d.decode(c, true, false);
                     }
                 }
                 match self.h264.as_mut() {
@@ -519,6 +538,75 @@ mod tests {
         assert_eq!(c.local(1_020_000), Some(t0 + Duration::from_millis(25)));
         assert_eq!(c.local(1_000_000), Some(t0 + Duration::from_millis(5)));
         assert!(c.local(999_000).unwrap() < c.at);
+    }
+
+    /// A decoder that needs its CONFIG ("CFG") before any frame and
+    /// panics at a frame "PANIC".
+    struct NeedsConfig(bool);
+
+    impl buddy_media::FrameDecoder for NeedsConfig {
+        fn codec(&self) -> Codec {
+            Codec::H264
+        }
+        fn decode(
+            &mut self,
+            data: &[u8],
+            _key: bool,
+            want: bool,
+        ) -> Result<Option<buddy_media::Pic>, String> {
+            if data == b"CFG" {
+                self.0 = true;
+                return Ok(None);
+            }
+            assert!(data != b"PANIC", "the decoder broke");
+            if !self.0 {
+                return Err("no parameter sets".into());
+            }
+            Ok(want.then(|| buddy_media::Pic::black(16, 16).unwrap()))
+        }
+    }
+
+    /// (review 020-correctness L4) a decoder made again after a panic gets
+    /// the stream's last CONFIG before its first frame: the next key frame
+    /// makes a picture.
+    #[test]
+    fn a_remade_decoder_gets_the_config_again() {
+        buddy_media::set_h264(Some(Arc::new(|| {
+            Ok(Box::new(NeedsConfig(false)) as Box<dyn buddy_media::FrameDecoder>)
+        })));
+        let media = Media::new(None);
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let on = Arc::new(AtomicBool::new(true));
+        spawn_decoder(
+            media.clone(),
+            rx,
+            Arc::new(MediaGate::default()),
+            on.clone(),
+        )
+        .unwrap();
+        let frame = |kind, data: &[u8]| MediaFrame {
+            stream: 1,
+            kind,
+            key: true,
+            pts_us: 0,
+            data: data.to_vec(),
+            at: Instant::now(),
+        };
+        tx.send(frame(MediaType::Config, b"CFG")).unwrap();
+        tx.send(frame(MediaType::H264, b"PANIC")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        tx.send(frame(MediaType::H264, b"KEY")).unwrap();
+        let mut shown = 0;
+        let t = Instant::now();
+        while media.slot.take_if_newer(&mut shown).is_none() {
+            assert!(
+                t.elapsed() < Duration::from_secs(10),
+                "no picture from the remade decoder"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        on.store(false, Ordering::Release);
+        buddy_media::set_h264(None);
     }
 
     fn jpeg_frame(v: u8) -> MediaFrame {

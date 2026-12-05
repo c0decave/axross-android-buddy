@@ -1064,6 +1064,10 @@ pub fn run(
 ) -> Result<Outcome, String> {
     let phone_dir = plan.phone_dir.clone();
     private_dir(&phone_dir).map_err(|e| format!("{}: {e}", phone_dir.display()))?;
+    // (one run per phone folder: a phone on USB and over Wi-Fi at once is
+    // two sessions - the second run's sweep would take the first one's part
+    // files; review 0.2.0 robustness L1)
+    let _lock = RunLock::take(&phone_dir)?;
     sweep_parts(&phone_dir);
     let mut manifest = Manifest::load(&phone_dir)?;
     if manifest.lines > 2 * manifest.entries.len() + 1000 || manifest.bad > 0 {
@@ -1221,7 +1225,23 @@ pub fn run(
         p.phase = "verifying".into();
         on_progress(&p);
         let batch = std::mem::take(&mut pending);
-        if let Err(e) = settle(dev, &phone_dir, batch, &mut app, &mut out, &Cancel::new()) {
+        // (a run that goes on: its own cancel stops the verify at once;
+        // one cancelled already verifies what it copied within
+        // LAST_VERIFY, then stops - the next run finds the rest by name and
+        // size and hashes it; review 0.2.0 robustness L4)
+        let r = if cancel.is_cancelled() {
+            let scope = buddy_adb::ctl::Scope {
+                cancel: Cancel::new(),
+                deadline: Some(Instant::now() + LAST_VERIFY),
+            };
+            let c = scope.cancel.clone();
+            buddy_adb::ctl::with_scope(scope, || {
+                settle(dev, &phone_dir, batch, &mut app, &mut out, &c)
+            })
+        } else {
+            settle(dev, &phone_dir, batch, &mut app, &mut out, cancel)
+        };
+        if let Err(e) = r {
             fatal = Some(e);
         }
     }
@@ -1424,6 +1444,79 @@ fn copy_one(
         AdbError::Cancelled => Stop::All("cancelled".into()),
         e => Stop::File(e.to_string(), last),
     })
+}
+
+/// How long a cancelled run still verifies what it copied.
+pub const LAST_VERIFY: Duration = Duration::from_secs(30);
+
+/// What a second run of one phone is told.
+pub const RUNS_ALREADY: &str = "a backup of this phone runs already (over the other connection): it goes on, this one is not started";
+
+/// The phone folders whose run is in this process.
+static RUNNING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// One run of a phone folder at a time: in this process (a phone on USB
+/// and over Wi-Fi is two sessions) and between processes (an OS lock on
+/// `.buddy-backup/lock`, which a killed program's system lets go). Held
+/// until dropped.
+pub struct RunLock {
+    key: PathBuf,
+    /// The OS lock (None where the file system has none: the in-process
+    /// one still holds).
+    _file: Option<fs::File>, // gui-ok: a type only (the lock is the worker's)
+}
+
+// gui-worker: the backup's worker
+impl RunLock {
+    pub fn take(phone_dir: &Path) -> Result<RunLock, String> {
+        let key = fs::canonicalize(phone_dir).unwrap_or_else(|_| phone_dir.to_path_buf());
+        {
+            let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+            if r.contains(&key) {
+                return Err(RUNS_ALREADY.into());
+            }
+            r.push(key.clone());
+        }
+        let lock = RunLock { key, _file: None };
+        let dir = phone_dir.join(MANIFEST_DIR);
+        private_dir(&dir).map_err(|e| format!("the backup's folder can't be made: {e}"))?;
+        let mut o = fs::OpenOptions::new();
+        o.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o
+            .open(dir.join("lock"))
+            .map_err(|e| format!("the backup's lock can't be made: {e}"))?;
+        match f.try_lock() {
+            Ok(()) => {
+                // (who holds it, for a person looking)
+                let _ = f.set_len(0);
+                let _ = writeln!(f, "{}", std::process::id());
+                let mut lock = lock;
+                lock._file = Some(f);
+                Ok(lock)
+            }
+            Err(fs::TryLockError::WouldBlock) => Err(
+                "a backup of this phone runs already (in another axross-android-buddy): it goes on, this one is not started".into(),
+            ),
+            // (a file system without locks: this process's lock holds)
+            Err(fs::TryLockError::Error(e)) => {
+                log::debug!("backup: no file lock ({e})");
+                Ok(lock)
+            }
+        }
+    }
+}
+
+impl Drop for RunLock {
+    // gui-worker: the backup's worker (the run's end)
+    fn drop(&mut self) {
+        let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        r.retain(|k| k != &self.key);
+    }
 }
 
 /// Part files a killed run left in the phone's folder, removed (they are

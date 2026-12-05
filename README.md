@@ -106,7 +106,8 @@ key*; anything else, don't run the file.
    android-udev` (Arch); then plug the phone in again.
 
 Files, apps, Logcat, the shell, the network, certificates and device info
-work from here on. No cable? **Connect over Wi-Fi…** in the phone list pairs
+work from here on. No cable? **Connect over Wi-Fi…** (at the foot of the phone
+picker, and on **All phones**) pairs
 by QR code or pairing code (Android 11+) or switches an older phone with `adb
 tcpip` ([Wireless](docs/README-full.md#wireless)).
 
@@ -114,8 +115,8 @@ tcpip` ([Wireless](docs/README-full.md#wireless)).
 
 The live screen, taps and typing, the clipboard and SMS go through the
 [axross companion 0.3.0](https://github.com/c0decave/axross-android-companion/releases/tag/v0.3.0)
-(not released yet: this preview works with a development build accepted
-per phone until it is).
+(released and pinned: the program checks the APK against the companion's
+signed `SHA256SUMS`).
 Its APK is in the release archive beside the program: when a phone has no
 companion (or an older one), the **Screen** and **Messages** tabs offer
 **Install from this download** - and the **Companion** tab has it always,

@@ -19,9 +19,9 @@ written fresh, and goes further.
 > and contacts, the companion's tab, the file manager (phone to phone
 > too), the network view, the Modem tab, certificates, apps, fastboot,
 > Logcat, the shell and device info work. 0.2.0 needs the companion
-> 0.3.0, which is not released yet: until it is, the pinned download and
-> the ADB helpers (the phone audio's, the fast mode's) are not there (a development build of the
-> companion can be accepted per phone). Still to come: the DNS observer app and
+> 0.3.0 (released; its APK and the ADB helpers - the phone audio's, the
+> fast mode's, the screen-off one - are pinned from its signed
+> `SHA256SUMS`). Still to come: the DNS observer app and
 > the rest of the [phase plan](SPEC.md#7-phase-plan).
 
 ## What it does now
@@ -648,7 +648,8 @@ that never said how it ended is flagged.
 
 ## Wireless
 
-Without a cable (0.2.0): **Connect over Wi-Fi…** above the phone list. The
+Without a cable (0.2.0): **Connect over Wi-Fi…** at the foot of the phone
+picker (Ctrl+P) and on **All phones**. The
 phone and this computer must be on the same network. Everything goes
 through the adb server - its pairing, its mDNS discovery, its connections:
 the program itself puts nothing on the network, and all of it runs on
@@ -700,7 +701,7 @@ workers (the window never waits for a phone that does not answer).
   phone asks "Allow USB debugging?" for one it does not know - allow only
   your own, and use it on networks you trust. **Back to USB** (`usb:`) ends
   it.
-- **In the phone list** each phone says **Wi-Fi** or **USB**; an opened
+- **On All phones** each phone says **Wi-Fi** or **USB**; an opened
   Wi-Fi phone its signal (from `cmd wifi status` or `dumpsys wifi`, every
   30 s). The same phone over USB and Wi-Fi at once is two rows - each a
   connection of its own - marked "same phone as on USB / on Wi-Fi" (its
@@ -1418,9 +1419,11 @@ check them first: [RELEASING](RELEASING.md#checking-a-release-anyone).
 
 - **Linux x86_64** (glibc 2.34 or later: RHEL/AlmaLinux 9, Ubuntu 22.04,
   Debian 12 and newer): unpack `axross-android-buddy-X.Y.Z-linux-x86_64.tar.gz`
-  and start `axross-android-buddy`. A desktop entry is beside it: copy it
-  to `~/.local/share/applications/` and give its `Exec=` the program's
-  full path. A phone shown as "no permissions" needs Android's udev
+  and start `axross-android-buddy`. A desktop entry and its icon are
+  beside it: copy the entry to `~/.local/share/applications/` (give its
+  `Exec=` the program's full path) and `axross-android-buddy.png` to
+  `~/.local/share/icons/hicolor/256x256/apps/` - the dock and Alt+Tab of
+  Wayland take the icon from there. A phone shown as "no permissions" needs Android's udev
   rules (`android-sdk-platform-tools-common` on Debian and Ubuntu,
   `android-tools` on Fedora, `android-udev` on Arch).
 - **macOS 11 or later** (Apple silicon and Intel): open the DMG and drag

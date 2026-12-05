@@ -80,6 +80,38 @@ gone; 0.3.0 still works.
   times in the mono face), readings on Device info, the Screen page's live
   view beside its side panel, and the **dangerous-action gate** (a bad
   edge, the typed serial with paste off, the confirm in the danger style).
+- **After the design's review (UI, platforms):**
+  - Messages' search runs on a thread of its own, and a contact's number
+    is matched against the conversations through an index: a frame used
+    150 ms with 2,000 contacts and 2,000 conversations (0.9 s with 5,000 of
+    each), now a few. The time budgets search with 5,000 contacts.
+  - The send check stays with its conversation: opening another one, a new
+    message or another source puts it away unanswered (it offered "Send
+    now" to the first conversation's number under the second one).
+  - Messages fits small windows and large scales: the list or the
+    conversation (with **Back to the list**) when both don't fit, the
+    details over the conversation, the header's tools in a **…** menu, the
+    compose field around **Send**; a reply's state is never cut at the
+    edge. The conversation list is walked with the arrows, Page Up/Down,
+    Home and End, and is one stop of Tab.
+  - Windows: no console window flashes up at the start (the reduce-motion
+    check read the registry with `reg.exe`; it asks user32 now), and every
+    program the app starts goes without one.
+  - Icon buttons show their name on keyboard focus too; **Ctrl+P** puts
+    the focus into the picker (arrows, Enter, Esc back); the sidebar's
+    counts are in their names ("Messages, 5 unread"); **Ctrl+F** in
+    Logcat goes to Find; a conversation is pinned from its details too.
+  - Daylight's switch: its "on" track edged in the strong accent (3:1 and
+    more in every theme); the phone's colour dot beside its name in the
+    page header.
+  - **All phones** as a table (phone, serial, state, connection). Screen in
+    a narrow window: the live view first, its panel below it.
+  - The program's icon in every package: the desktop entry's PNG (Linux),
+    the bundle's `.icns` (macOS), the program's `.ico` (Windows, linked
+    in by `build.rs` - no resource compiler or crate needed).
+  - A gamepad pulled out sends one neutral report (nothing held stays
+    pressed on the phone).
+  - "Reply by SMS" to an RCS chat only when its number is known.
 
 ### Updates
 

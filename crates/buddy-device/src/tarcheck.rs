@@ -1,9 +1,12 @@
 //! The members of an app-data archive (`data.tar` of a full app backup,
 //! bootroot::backup_full) checked before root extracts it on the phone
 //! (review 0.2.0 security M2): every member must be the app's own folder
-//! or under it, never absolute, never with `..`, never through a link an
-//! earlier member made, never a device node; a hard link only to a member
-//! of the app. The archive is read once, front to back, and hashed on the
+//! or under it, never absolute, never with `..`, never through or over a
+//! symbolic link an earlier member made, never a device node or a pipe,
+//! and never a hard link (confirmation review M2: `link(2)` follows a
+//! symbolic link in the target's path, and a hard link to a link member
+//! is a second, unchecked name of it). A symbolic link itself is kept (an
+//! app's `lib` link), as a leaf only. The archive is read once, front to back, and hashed on the
 //! way: the bytes sent to the phone are checked to be the bytes checked.
 //!
 //! The formats toybox and GNU tar write: ustar (with the 155-byte prefix),
@@ -338,15 +341,21 @@ pub fn check_app_tar(r: &mut dyn Read, package: &str) -> Result<Checked, String>
             b'0' | 0 | b'7' => {}
             b'5' => {}
             b'2' => {
-                links.insert(path.clone());
-            }
-            b'1' => {
-                let target = normalize(&raw_link)?;
-                if !under(&target, package) {
+                if path == package.as_bytes() {
                     return Err(format!(
-                        "the archive has a hard link out of {package}/ ({shown})"
+                        "the archive's {package} is a link, not the app's folder"
                     ));
                 }
+                links.insert(path.clone());
+            }
+            // (confirmation review M2) a hard link is refused outright:
+            // link(2) follows a symbolic link in its target's path and
+            // makes a second name of a link member, so one could reach or
+            // hide a path outside the app; app data has none in practice
+            b'1' => {
+                return Err(format!(
+                    "the archive has a hard link ({shown}): this program does not restore hard links (none is in an app's own data)"
+                ));
             }
             b'3' | b'4' => {
                 return Err(format!("the archive has a device node ({shown})"));
@@ -514,24 +523,18 @@ mod tests {
             (P, b'5', "", b""),
             ("org.example.notes/files/p.xml", b'0', "", b"<map/>"),
             ("org.example.notes/lib", b'2', "/data/app/x/lib/arm64", b""),
-            (
-                "org.example.notes/files/h",
-                b'1',
-                "org.example.notes/files/p.xml",
-                b"",
-            ),
             (&format!("{P}/{}", "n".repeat(150)), b'0', "", b"long"),
         ]);
         let c = check_app_tar(&mut t.as_slice(), P).unwrap();
-        assert_eq!(c.members, 5);
+        assert_eq!(c.members, 4);
         assert_eq!(c.bytes, t.len() as u64);
         assert_eq!(
             c.sha256.as_slice(),
             ring::digest::digest(&ring::digest::SHA256, &t).as_ref()
         );
         let m = members(&t).unwrap();
-        assert_eq!(m.len(), 5);
-        assert_eq!(m[4].0.len(), P.len() + 151);
+        assert_eq!(m.len(), 4);
+        assert_eq!(m[3].0.len(), P.len() + 151);
     }
 
     #[test]
@@ -566,7 +569,16 @@ mod tests {
         .unwrap_err();
         assert!(e.contains("replaces a link"), "{e}");
         let e = check(&[("org.example.notes/h", b'1', "/data/adb/magisk.db", b"")]).unwrap_err();
-        assert!(e.contains("absolute") || e.contains("hard link"), "{e}");
+        assert!(e.contains("hard link"), "{e}");
+        // (confirmation review M2: every hard link, also one inside the app)
+        let e = check(&[
+            ("org.example.notes/a", b'0', "", b"x"),
+            ("org.example.notes/h", b'1', "org.example.notes/a", b""),
+        ])
+        .unwrap_err();
+        assert!(e.contains("hard link"), "{e}");
+        let e = check(&[("org.example.notes", b'2', "/data/adb", b"")]).unwrap_err();
+        assert!(e.contains("is a link"), "{e}");
         let e = check(&[("org.example.notes/h", b'1', "com.android.settings/x", b"")]).unwrap_err();
         assert!(e.contains("hard link"), "{e}");
         let e = check(&[("org.example.notes/dev", b'3', "", b"")]).unwrap_err();

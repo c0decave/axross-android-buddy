@@ -175,3 +175,61 @@ fn a_text_mode_message_body_is_hidden_by_privacy_mode() {
     assert!(u[1].starts_with(mask::BODY_MARK));
     assert!(!u[3].starts_with(mask::BODY_MARK), "{u:?}");
 }
+
+// --- confirmation review M1: bit 7 (V.250 5.1 reads seven bits) ---
+
+/// What a 7-bit modem reads of the bytes: the high bit dropped, C0
+/// ignored, BS/DEL delete the character before.
+fn as_the_modem_reads(line: &str) -> String {
+    let mut out = String::new();
+    for b in line.bytes() {
+        let c = b & 0x7f;
+        if c == 0x08 || c == 0x7f {
+            out.pop();
+        } else if c >= 0x20 {
+            out.push(c as char);
+        }
+    }
+    out
+}
+
+#[test]
+fn high_bit_characters_do_not_pass_the_hard_limit() {
+    for c in [
+        "AT+GOOGSETN\u{88}V=\"0\",\"00\"",
+        "AT+EG\u{88}MR=1,7,\"356938035643809\"",
+        "AT^PHYNU\u{88}M=IMEI,356938035643809",
+        "AT+GOOGSETFT\u{88}M=1",
+        "ATE0\u{88}S5=81",
+    ] {
+        let seen = as_the_modem_reads(c);
+        assert!(
+            buddy_modem::frame::check_command(c).is_some(),
+            "{c:?} passes check_command; a V.250 modem reads it as {seen:?}"
+        );
+        assert!(
+            buddy_modem::risk::not_offered(c).is_some(),
+            "{c:?} passes not_offered; a V.250 modem reads it as {seen:?}"
+        );
+    }
+    // non-ASCII outside quotes, or one the modem reads as a quote's end
+    for c in ["AT+CGMI\u{e9}", "AT+CPBW=1,\"x\u{a2};+GOOGSETNV\""] {
+        assert!(buddy_modem::frame::check_command(c).is_some(), "{c:?}");
+    }
+    // a name with an accent in a quoted string is still a command
+    assert_eq!(
+        buddy_modem::frame::check_command("AT+CPBW=1,\"+15550001\",145,\"Ren\u{e9}\""),
+        None
+    );
+}
+
+#[test]
+fn a_body_cannot_end_itself_or_start_a_command() {
+    use buddy_modem::frame::check_body;
+    // U+009A is 'B' and Ctrl-Z to the modem: the message would end there
+    // and the rest be a command line, ended by U+008D ('B' and CR)
+    assert!(check_body("hi\u{9a}AT+EGMR=1,7,\"356938035643809\";\u{8d}").is_some());
+    assert!(check_body("a\rb").is_some());
+    assert!(check_body("esc\u{9b}").is_some());
+    assert!(check_body("plain text, Gr\u{fc}\u{df}e \u{1f600}").is_none());
+}

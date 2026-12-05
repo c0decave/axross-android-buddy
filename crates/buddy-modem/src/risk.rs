@@ -429,7 +429,8 @@ fn split_run(command: &str) -> Vec<String> {
 /// removed (V.250 has the modem ignore them), and with backspace (S5,
 /// 0x08) and DEL applied as "delete the character before" - so
 /// `AT+GOOGSETN\x01V` and `AT+GOOGSETNX\x08V` are the raw NV write they
-/// are to the modem. Changing the editing characters (`ATS3=`, `ATS4=`,
+/// are to the modem; and as the modem reads the bytes (V.250 5.1: seven
+/// bits of each, so `AT+GOOGSETN\u{88}V` is the raw NV write too). Changing the editing characters (`ATS3=`, `ATS4=`,
 /// `ATS5=`) is not offered either. [`crate::frame::check_command`]
 /// refuses control characters in a command line besides.
 pub fn not_offered(line: &str) -> Option<&'static str> {
@@ -443,7 +444,19 @@ pub fn not_offered(line: &str) -> Option<&'static str> {
             edited.push(c);
         }
     }
-    [line, stripped.as_str(), edited.as_str()]
+    // (confirmation review M1) the line as a V.250 modem reads its bytes:
+    // the low seven bits of each (U+0088 is 'B' and backspace), C0
+    // ignored, backspace and DEL applied
+    let mut seven = String::with_capacity(line.len());
+    for b in line.bytes() {
+        let c = b & 0x7f;
+        if c == 0x08 || c == 0x7f {
+            seven.pop();
+        } else if c >= 0x20 {
+            seven.push(c as char);
+        }
+    }
+    [line, stripped.as_str(), edited.as_str(), seven.as_str()]
         .into_iter()
         .find_map(not_offered_form)
 }

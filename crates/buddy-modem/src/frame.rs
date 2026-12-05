@@ -183,12 +183,43 @@ pub fn check_command(command: &str) -> Option<&'static str> {
     // modem ignore C0 characters in a line and edit with backspace (S5), so
     // `AT+GOOGSETN\x01V` or `AT+GOOGSETNX\x08V` is a command the checks
     // would not see by its name. A message body has its own rule.
-    if command.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    // (confirmation review M1) V.250 5.1: the modem reads the low seven
+    // bits of every byte only - U+0088 (C2 88) is 'B' and backspace to it.
+    // So the bytes are looked at as the modem reads them.
+    if command.bytes().any(|b| {
+        let c = b & 0x7f;
+        c < 0x20 || c == 0x7f
+    }) {
         return Some(
-            "a command is one line of printable characters: no control characters (tab, backspace, NUL, CR, LF, Ctrl-Z, ESC, DEL)",
+            "a command is one line of printable characters: no control characters (tab, backspace, NUL, CR, LF, Ctrl-Z, ESC, DEL), also none a non-ASCII character becomes for the modem",
         );
     }
+    // non-ASCII only inside a quoted string, and never one that the modem
+    // reads as the quote's end (quotes as the modem sees them)
+    let mut quoted = false;
+    for b in command.bytes() {
+        if b >= 0x80 && (!quoted || b & 0x7f == b'"') {
+            return Some(
+                "a command has non-ASCII characters only inside a quoted string: the modem reads seven bits of each byte",
+            );
+        }
+        if b == b'"' {
+            quoted = !quoted;
+        }
+    }
     None
+}
+
+/// Why a message body is not sent, or None: one line (no NUL, CR or LF),
+/// and no byte the modem reads (its low seven bits) as Ctrl-Z (the body's
+/// end) or ESC (cancel) - U+009A is C2 9A, 'B' and Ctrl-Z to a 7-bit
+/// modem, which would end the message early and make the rest a command
+/// line (confirmation review M1). Text with such characters goes in PDU
+/// mode (hex) or with `AT+CSCS="UCS2"`.
+pub fn check_body(body: &str) -> Option<&'static str> {
+    body.bytes()
+        .any(|b| matches!(b, 0 | b'\r' | b'\n') || matches!(b & 0x7f, 0x1a | 0x1b))
+        .then_some("the body is one line, without a character the modem reads as its end (Ctrl-Z) or as cancel (ESC) - such text goes in PDU mode or as UCS2 hex")
 }
 
 /// Whether the line after `header` (an unsolicited code) is its body: a
@@ -392,11 +423,8 @@ impl<L: Link> AtSession<L> {
         opts: &Options,
         stop: &dyn Fn() -> bool,
     ) -> Response {
-        if body
-            .bytes()
-            .any(|b| matches!(b, 0 | b'\r' | b'\n' | 0x1a | 0x1b))
-        {
-            return Response::not_sent(command, Status::Invalid, "the body is one line");
+        if let Some(why) = check_body(body) {
+            return Response::not_sent(command, Status::Invalid, why);
         }
         self.exchange(command, Some(body), opts, stop)
     }

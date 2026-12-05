@@ -13,6 +13,10 @@ use std::path::Path;
 
 use crate::{Error, Result};
 
+/// Whether a Magisk-patched boot/init_boot image is the stock one with only
+/// its ramdisk changed (see [`crate::bootimg`]).
+pub use crate::bootimg::magisk_patch_matches;
+
 pub const SPARSE_MAGIC: u32 = 0xED26_FF3A;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -877,6 +877,10 @@ impl BackupPane {
     ) {
         ui.label(RichText::new("Restore SMS to the phone").strong());
         ui.label("Android lets only the default SMS app write messages. The companion asks on the phone, becomes the default SMS app for the restore with your yes there, adds only the SMS that are not on the phone yet, and asks you at the end to make your own messaging app the default again. MMS are not restored.");
+        // (confirmation review L6: the buddy ends a restore on every way
+        // out it can; a cut connection is ended on the phone by the
+        // companion itself from 0.3.1 on)
+        ui.label(RichText::new("If the cable or Wi-Fi is cut during a restore, the companion 0.3.1 or newer ends it on the phone by itself; with an older companion, force-stop the companion on the phone and make your messaging app the default SMS app again.").small().weak());
         let busy = self.restoring.is_some();
         ui.horizontal_wrapped(|ui| {
             ui.label("File:");

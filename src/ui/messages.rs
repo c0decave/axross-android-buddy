@@ -2165,7 +2165,11 @@ impl MessagesPane {
                 if let Some(t) = &state {
                     if self.loading_messages {
                         kit::spinner(ui, None, t);
-                        kit::skeleton_rows(ui, 4, 44.0, false);
+                        // (the skeleton only stands in for messages not yet
+                        // there: a reload keeps the ones shown in their room)
+                        if self.messages.is_empty() {
+                            kit::skeleton_rows(ui, 4, 44.0, false);
+                        }
                     } else if self.selected.is_none()
                         && !self.composing
                         && parse_recipients(&self.to).is_empty()

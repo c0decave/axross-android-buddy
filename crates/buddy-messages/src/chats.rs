@@ -128,6 +128,8 @@ pub fn messages(all: &[ChatMessage], thread: u64) -> Vec<Message> {
             },
             status: String::new(),
             attachments: Vec::new(),
+            thread_id: thread,
+            part_ids: Vec::new(),
         })
         .collect()
 }

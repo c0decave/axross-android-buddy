@@ -366,7 +366,9 @@ pub fn read(db_path: &Path, wal: Option<&Path>) -> Result<Bugle, String> {
             },
             body: texts.join("\n"),
             status: String::new(),
+            part_ids: vec![0; attachments.len()],
             attachments,
+            thread_id: c.thread.id,
         });
         true
     })?;

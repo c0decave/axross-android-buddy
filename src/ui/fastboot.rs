@@ -426,6 +426,48 @@ impl FbPane {
         self.dialogs(ui.ctx(), jobs, fbt);
     }
 
+    /// Bootloader info (the fastboot sidebar's second page): every
+    /// variable the bootloader answered, in a panel (mono values).
+    pub fn info_ui(&mut self, ui: &mut Ui, jobs: &Jobs, fbt: &Fastboot) {
+        if self.vars.is_none()
+            && self.vars_since.is_none()
+            && self.vars_error.is_none()
+            && self.present
+        {
+            self.vars_since = Some(Instant::now());
+            fb::vars(jobs, fbt.clone(), self.key.clone());
+        }
+        if let Some(e) = &self.vars_error {
+            super::error_label(ui, e);
+        }
+        let Some(v) = &self.vars else {
+            super::kit::spinner(ui, self.vars_since, "Asking the bootloader…");
+            return;
+        };
+        let pal = crate::theme::palette(ui.ctx());
+        super::kit::panel(
+            ui,
+            "Bootloader variables",
+            |_| {},
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("fb-info")
+                    .show(ui, |ui| {
+                        egui::Grid::new("fbinfo")
+                            .num_columns(2)
+                            .spacing([24.0, 6.0])
+                            .show(ui, |ui| {
+                                for (k, val) in v {
+                                    ui.label(RichText::new(k).monospace().small().color(pal.muted));
+                                    ui.label(super::kit::measured(val));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            },
+        );
+    }
+
     fn dialogs(&mut self, ctx: &egui::Context, jobs: &Jobs, fbt: &Fastboot) {
         if let Some(r) = &mut self.running
             && r.ask_stop

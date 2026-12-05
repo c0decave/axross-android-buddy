@@ -605,8 +605,30 @@ impl AppsPane {
         // content was the last frame - the list gets the rest, at least a few
         // rows; details taller than what is left make the window's scroll
         // area scroll: every action is in reach at every size and scale)
-        let row_h = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+        // (DESIGN: a table - the package, its version in the mono face,
+        // its kind and its state as words; the picked row in the accent's
+        // soft colour; no stripes)
+        let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0)
+            .max(ui.spacing().interact_size.y - 4.0);
         let sep = ui.spacing().item_spacing.y * 2.0 + 2.0;
+        let pal = crate::theme::palette(ui.ctx());
+        let width = ui.available_width();
+        let (ver_w, kind_w, state_w) = (110.0, 80.0, 90.0);
+        let name_w = (width - ver_w - kind_w - state_w - 24.0).max(120.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (label, w) in [
+                ("Package", name_w),
+                ("Version", ver_w),
+                ("Kind", kind_w),
+                ("State", state_w),
+            ] {
+                ui.add_sized(
+                    [w, row_h],
+                    egui::Label::new(super::kit::medium(label).color(pal.muted)),
+                );
+            }
+        });
         let avail = ui.available_height();
         // (the list's few rows stay within what is seen of the window: a
         // scroll area cut by the window's own can't bring a row into view)
@@ -640,10 +662,59 @@ impl AppsPane {
                     if p.disabled {
                         text.push_str("   disabled");
                     }
-                    if ui
-                        .add(egui::Button::selectable(sel, text).truncate())
-                        .clicked()
-                    {
+                    // (one row a package, named as before for a screen
+                    // reader: the package, its version and its state)
+                    let (rect, r) = super::kit::list_row(ui, row_h, sel, &text);
+                    if ui.is_rect_visible(rect) {
+                        let painter = ui.painter_at(rect);
+                        let y = rect.center().y;
+                        let mut x = rect.left() + 8.0;
+                        let name_g = egui::WidgetText::from(RichText::new(&p.name).color(pal.ink))
+                            .into_galley(
+                                ui,
+                                Some(egui::TextWrapMode::Truncate),
+                                name_w - 8.0,
+                                egui::TextStyle::Body,
+                            );
+                        painter.galley(egui::pos2(x, y - name_g.size().y / 2.0), name_g, pal.ink);
+                        x += name_w + 8.0;
+                        if let Some(v) = p.version_code {
+                            painter.text(
+                                egui::pos2(x + ver_w - 8.0, y),
+                                egui::Align2::RIGHT_CENTER,
+                                v.to_string(),
+                                egui::FontId::monospace(13.0),
+                                pal.ink_2,
+                            );
+                        }
+                        x += ver_w + 8.0;
+                        painter.text(
+                            egui::pos2(x, y),
+                            egui::Align2::LEFT_CENTER,
+                            if p.system { "System" } else { "User" },
+                            egui::FontId::proportional(12.0),
+                            pal.muted,
+                        );
+                        x += kind_w + 8.0;
+                        let (word, c) = if p.disabled {
+                            ("Disabled", pal.warn)
+                        } else {
+                            ("Enabled", pal.ok)
+                        };
+                        painter.text(
+                            egui::pos2(x, y),
+                            egui::Align2::LEFT_CENTER,
+                            word,
+                            egui::FontId::proportional(12.0),
+                            c,
+                        );
+                        painter.hline(
+                            rect.x_range(),
+                            rect.bottom() - 0.5,
+                            egui::Stroke::new(1.0, pal.rule),
+                        );
+                    }
+                    if r.clicked() {
                         self.selected = Some(p.name.clone());
                     }
                 }
@@ -770,8 +841,14 @@ impl AppsPane {
         }
         ui.horizontal(|ui| {
             let disabled = pkg.is_some_and(|p| p.disabled);
-            if ui
-                .button(if disabled { "Enable" } else { "Disable" })
+            // (a switch: takes effect at once - DESIGN.md 3)
+            let mut on = !disabled;
+            if super::kit::switch(ui, &mut on, "Enabled")
+                .on_hover_text(if disabled {
+                    "Enable the app"
+                } else {
+                    "Disable the app (it stays installed)"
+                })
                 .clicked()
             {
                 ops::change(
@@ -823,7 +900,10 @@ impl AppsPane {
                 for (perm, granted) in &d.runtime {
                     let mut g = *granted;
                     let short = perm.rsplit('.').next().unwrap_or(perm);
-                    if ui.checkbox(&mut g, short).on_hover_text(perm).changed() {
+                    if super::kit::switch(ui, &mut g, short)
+                        .on_hover_text(perm)
+                        .changed()
+                    {
                         flip = Some((perm.clone(), g));
                     }
                 }

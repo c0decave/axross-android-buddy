@@ -31,6 +31,11 @@ pub struct Nav {
     pub restored: bool,
     /// The search the Messages page should take the focus for (Ctrl+F).
     pub find: bool,
+    /// A phone in fastboot mode: its "Bootloader info" page (else its
+    /// "Fastboot" page).
+    pub fb_info: bool,
+    /// The jobs list (a click on the status bar's jobs).
+    pub jobs_open: bool,
 }
 
 /// A page's section in the sidebar.
@@ -416,8 +421,22 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         .max_height((ui.available_height() - 52.0).max(120.0))
         .show(ui, |ui| {
             if fastboot {
+                // (a phone in fastboot mode: only what makes sense there -
+                // DESIGN.md 4.1)
                 section_label(ui, "Fastboot mode");
-                nav_row(ui, Icon::Fastboot, "Fastboot", true, true, None, None);
+                let info = app.nav.fb_info;
+                if nav_row(ui, Icon::Fastboot, "Fastboot", !info, true, None, None)
+                    .on_hover_text("Flash, erase, unlock and lock - each asked first")
+                    .clicked()
+                {
+                    app.nav.fb_info = false;
+                }
+                if nav_row(ui, Icon::Info, "Bootloader info", info, true, None, None)
+                    .on_hover_text("Every variable the bootloader answers")
+                    .clicked()
+                {
+                    app.nav.fb_info = true;
+                }
                 return;
             }
             if app.pc_modem_shown {
@@ -897,15 +916,20 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
                         .count()
                 })
                 .sum();
-            if running > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "{running} transfer{}",
-                        if running == 1 { "" } else { "s" }
-                    ))
-                    .small()
-                    .color(p.cool),
-                );
+            let all: usize = app.sessions.values().map(|s| s.files.transfers.len()).sum();
+            // (the jobs: a click opens their list - every phone's)
+            let word = if running > 0 {
+                format!("{running} transfer{}", if running == 1 { "" } else { "s" })
+            } else {
+                "Jobs".to_owned()
+            };
+            if all > 0 || running > 0 {
+                let r = ui
+                    .add(egui::Button::new(RichText::new(word).small().color(p.cool)).frame(false))
+                    .on_hover_text("The jobs list: every phone's copies and moves");
+                if r.clicked() {
+                    app.nav.jobs_open = !app.nav.jobs_open;
+                }
             }
             if app.jobs.critical() > 0 {
                 ui.label(
@@ -1164,6 +1188,85 @@ pub fn keys_dialog(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// The jobs list (the status bar's jobs): every phone's copies and moves,
+/// running and done, with their progress and Cancel; newest first.
+pub fn jobs_window(app: &mut App, ctx: &egui::Context) {
+    if !app.nav.jobs_open {
+        return;
+    }
+    let p = theme_pal(ctx);
+    let mut open = true;
+    egui::Window::new("Jobs")
+        .open(&mut open)
+        .default_size([560.0, 360.0])
+        .show(ctx, |ui| {
+            let mut any = false;
+            egui::ScrollArea::vertical()
+                .id_salt("jobs-list")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for s in app.sessions.values() {
+                        let phone = phone_name(&s.entry.model, &s.entry.serial);
+                        for t in s.files.transfers.iter().rev() {
+                            any = true;
+                            ui.horizontal(|ui| {
+                                ui.label(kit::meta(ui, &phone));
+                                ui.label(RichText::new(&t.label).color(p.ink));
+                            });
+                            match &t.result {
+                                None => {
+                                    let pr = &t.progress;
+                                    let frac = if pr.bytes_total > 0 {
+                                        Some(pr.bytes_done as f32 / pr.bytes_total as f32)
+                                    } else if pr.files_total > 0 {
+                                        Some(pr.files_done as f32 / pr.files_total as f32)
+                                    } else {
+                                        None
+                                    };
+                                    ui.horizontal(|ui| {
+                                        kit::progress(
+                                            ui,
+                                            frac,
+                                            &format!(
+                                                "{} of {} files",
+                                                pr.files_done, pr.files_total
+                                            ),
+                                        );
+                                        if ui.small_button("Cancel").clicked() {
+                                            t.cancel.cancel();
+                                        }
+                                    });
+                                }
+                                Some(Ok(r)) => {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Done: {} file(s){}",
+                                            r.files,
+                                            if r.errors.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(", {} failed", r.errors.len())
+                                            }
+                                        ))
+                                        .small()
+                                        .color(if r.errors.is_empty() { p.ok } else { p.warn }),
+                                    );
+                                }
+                                Some(Err(e)) => {
+                                    ui.label(RichText::new(e).small().color(p.bad));
+                                }
+                            }
+                            kit::hairline(ui);
+                        }
+                    }
+                    if !any {
+                        ui.label(kit::secondary(ui, "No jobs this run."));
+                    }
+                });
+        });
+    app.nav.jobs_open = open;
+}
+
 /// The window's own keys (the keyboard sheet's first part).
 pub const WINDOW_KEYS: &[(&str, &str)] = &[
     ("Ctrl+K", "Go to, or do: pages, phones and actions"),
@@ -1178,6 +1281,10 @@ pub const WINDOW_KEYS: &[(&str, &str)] = &[
     ("Ctrl+N", "Messages: new message"),
     ("Ctrl+F", "Messages: search"),
     ("Esc", "Close a dialog or a popover"),
+    (
+        "F6",
+        "Files: move to the other side (F6 does not cycle the window's regions: Files has F5 to F8; Tab and the sidebar's rows reach every region)",
+    ),
 ];
 
 // --- All phones ---------------------------------------------------------------------------

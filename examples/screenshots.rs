@@ -574,6 +574,14 @@ fn demo_phone(screen_jpeg: Vec<u8>) -> Phone {
             }],
             "cells": null, "cells_reason": "no_location_permission"
         })),
+        // (0.2.0: companion 0.3.1's thumbnails and thread.open)
+        v031: true,
+        part_data: [(
+            901u64,
+            ("image/jpeg".to_owned(), jpeg(&photo(640, 480, 2), 80)),
+        )]
+        .into_iter()
+        .collect(),
         ..FakeCompanion::new()
     };
     let mut p = p.with_companion(c);
@@ -1058,7 +1066,7 @@ fn messages() -> std::collections::BTreeMap<u64, Vec<Value>> {
         .into_iter()
         .map(|(id, who, _, msgs)| {
             let number = PEOPLE[who].1;
-            let list = msgs
+            let mut list: Vec<Value> = msgs
                 .iter()
                 .rev()
                 .map(|(mine, body, ago)| {
@@ -1071,6 +1079,19 @@ fn messages() -> std::collections::BTreeMap<u64, Vec<Value>> {
                         "sub_id": 1, "locked": false, "error_code": 0})
                 })
                 .collect();
+            // (0.2.0: the first conversation's newest message is a picture -
+            // its thumbnail made by the companion 0.3.1)
+            if n <= 500 + msgs.len() as u64 {
+                list.insert(
+                    0,
+                    json!({"kind": "mms", "id": 900, "thread_id": id, "date": NOW_MS - 60_000,
+                        "date_sent": 0, "box": "inbox", "read": true, "seen": true,
+                        "subject": null, "addresses": [{"address": number, "role": "from"}],
+                        "text": "The heron one, from the lake",
+                        "attachments": [{"part_id": 901, "mime": "image/jpeg", "name": "IMG_2041.jpg"}],
+                        "sub_id": 1, "locked": false}),
+                );
+            }
             (id, list)
         })
         .collect()

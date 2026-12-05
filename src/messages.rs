@@ -79,6 +79,31 @@ pub enum MsgCmd {
     /// The phone's SIMs (`telephony.info`: their subscription ids and
     /// operators - the compose bar's SIM picker).
     Sims,
+    /// An MMS picture as a thumbnail (`mms.thumbnail`, companion 0.3.1);
+    /// `full`: by `mms.part_data` when the companion has no thumbnails
+    /// (asked by a click: the whole part is fetched).
+    Thumb {
+        part_id: u64,
+        full: bool,
+    },
+    /// The whole phone searched (`messages.search`, the companion's store).
+    SearchPhone(String),
+    /// The conversation opened on the phone's screen (`thread.open`,
+    /// companion 0.3.1; else over ADB with `am start`).
+    OpenThread(u64),
+}
+
+/// The largest thumbnail side asked for (points; the bubble's picture).
+pub const THUMB_SIDE: u32 = 320;
+/// The most results of a whole-phone search.
+pub const SEARCH_CAP: usize = 200;
+
+/// A picture decoded on the worker (RGBA), for a texture on the GUI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// A SIM a message can go from (the compose bar's picker).
@@ -206,6 +231,23 @@ pub enum MsgEvent {
     Rcs(Result<Arc<Bugle>, String>),
     /// The phone's SIMs (none: one SIM, or the companion can't say).
     Sims(Vec<SimChoice>),
+    /// What the companion offers of the 0.3.1 additions (its capabilities).
+    Caps {
+        thumbnails: bool,
+        part_data: bool,
+        search: bool,
+        open: bool,
+    },
+    /// A thumbnail decoded (or why not).
+    Thumb {
+        part_id: u64,
+        result: Result<Picture, String>,
+    },
+    /// A whole-phone search's results (newest first), or why not.
+    Found {
+        query: String,
+        result: Result<Vec<Message>, String>,
+    },
 }
 
 /// What the worker reads.
@@ -743,6 +785,16 @@ impl Worker {
                 MsgCmd::ReadRcs => self.read_rcs(),
                 MsgCmd::ShowSwitch(s) => self.show_switch(s),
                 MsgCmd::Sims => self.emit(MsgEvent::Sims(Vec::new())),
+                MsgCmd::Thumb { part_id, .. } => self.emit(MsgEvent::Thumb {
+                    part_id,
+                    result: Err(NOT_YET.into()),
+                }),
+                MsgCmd::SearchPhone(query) => self.emit(MsgEvent::Found {
+                    query,
+                    result: Err(NOT_YET.into()),
+                }),
+                // (ADB alone: no companion needed)
+                MsgCmd::OpenThread(t) => self.open_thread_on_phone(t),
             }
         }
     }
@@ -785,6 +837,15 @@ impl Worker {
                 self.stats_due = false;
                 self.stats();
                 self.sims();
+                if let Some(s) = &self.session {
+                    let ev = MsgEvent::Caps {
+                        thumbnails: s.hello.has("mms.thumbnail"),
+                        part_data: s.hello.has("mms.part_data"),
+                        search: s.hello.has("messages.search"),
+                        open: s.hello.has("thread.open"),
+                    };
+                    self.emit(ev);
+                }
             }
         }
     }
@@ -1039,6 +1100,9 @@ impl Worker {
             MsgCmd::Forget(r) => self.forget(&r),
             MsgCmd::Stats => self.stats(),
             MsgCmd::Sims => self.sims(),
+            MsgCmd::Thumb { part_id, full } => self.thumb(part_id, full),
+            MsgCmd::SearchPhone(q) => self.search_phone(q),
+            MsgCmd::OpenThread(t) => self.open_thread_on_phone(t),
             MsgCmd::Chats => self.chats(),
             MsgCmd::ReadRcs => self.read_rcs(),
             MsgCmd::ShowSwitch(s) => self.show_switch(s),
@@ -1064,6 +1128,125 @@ impl Worker {
             .map(|v| sims_of(&v))
             .unwrap_or_default();
         self.emit(MsgEvent::Sims(list));
+    }
+
+    /// An MMS picture made small (companion 0.3.1: `mms.thumbnail`; else,
+    /// asked by a click, the whole part by `mms.part_data`), decoded here -
+    /// never on the GUI thread - and fitted to [`THUMB_SIDE`].
+    fn thumb(&mut self, part_id: u64, full: bool) {
+        let (thumbs, parts) = self.session.as_ref().map_or((false, false), |s| {
+            (s.hello.has("mms.thumbnail"), s.hello.has("mms.part_data"))
+        });
+        let r = (|| -> Result<Picture, String> {
+            let (method, params) = if thumbs {
+                (
+                    "mms.thumbnail",
+                    json!({"part_id": part_id, "max_side": THUMB_SIDE}),
+                )
+            } else if parts && full {
+                ("mms.part_data", json!({"part_id": part_id}))
+            } else {
+                return Err("this companion makes no thumbnails (0.3.1 does): click to load the whole picture".into());
+            };
+            let v = self.call(method, params)?;
+            let blob = v
+                .get("data")
+                .and_then(|d| d.get("blob"))
+                .and_then(Value::as_u64)
+                .ok_or("no picture in the answer")?;
+            let bytes = self
+                .session
+                .as_ref()
+                .and_then(|s| s.take_blob(blob))
+                .ok_or("the picture did not arrive whole")?;
+            let mime = v
+                .get("data")
+                .and_then(|d| d.get("mime"))
+                .and_then(Value::as_str)
+                .unwrap_or("image/jpeg");
+            let format = if mime.contains("png") {
+                image::ImageFormat::Png
+            } else {
+                image::ImageFormat::Jpeg
+            };
+            let pic = buddy_media::decode_fit(&bytes, format, THUMB_SIDE)?;
+            Ok(Picture {
+                width: pic.width,
+                height: pic.height,
+                rgba: pic.pixels,
+            })
+        })();
+        self.emit(MsgEvent::Thumb { part_id, result: r });
+    }
+
+    /// The whole phone searched: the companion's `messages.search` over its
+    /// store (every conversation), the newest [`SEARCH_CAP`] hits.
+    fn search_phone(&mut self, query: String) {
+        let has = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.hello.has("messages.search"));
+        let r = if !has {
+            Err("this companion can't search the phone".into())
+        } else {
+            self.call(
+                "messages.search",
+                json!({"query": query, "limit": SEARCH_CAP}),
+            )
+            .map(|v| {
+                v.get("messages")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .take(SEARCH_CAP)
+                            .filter_map(Message::parse)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+        };
+        self.emit(MsgEvent::Found { query, result: r });
+    }
+
+    /// The conversation opened on the phone's screen: the companion's
+    /// `thread.open` (0.3.1), else Android's own `am start` over ADB.
+    fn open_thread_on_phone(&mut self, thread: u64) {
+        let has = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.hello.has("thread.open"));
+        let by_companion = has.then(|| self.call("thread.open", json!({"thread_id": thread})));
+        let r = match by_companion {
+            Some(Ok(_)) => Ok("the conversation is open on the phone".to_owned()),
+            // (the companion can't - its accessibility service off: ADB)
+            Some(Err(_)) | None => {
+                let uri = format!("content://mms-sms/conversations/{thread}");
+                buddy_device::Cmd::new("am")
+                    .lit("start")
+                    .lit("-a")
+                    .lit("android.intent.action.VIEW")
+                    .lit("-d")
+                    .arg(&uri)
+                    .map_err(|e| e.to_string())
+                    .and_then(|c| {
+                        self.dev
+                            .run(&c, &buddy_adb::Ctl::timeout(Duration::from_secs(10)))
+                            .map_err(|e| e.to_string())
+                    })
+                    .and_then(|out| {
+                        let text = out.stdout_text() + &String::from_utf8_lossy(&out.stderr);
+                        if out.status != 0 || text.contains("Error") {
+                            Err(format!(
+                                "the phone did not open it ({})",
+                                buddy_adb::text::clean_line(text.trim(), 120)
+                            ))
+                        } else {
+                            Ok("the conversation is open on the phone".to_owned())
+                        }
+                    })
+            }
+        };
+        self.emit(MsgEvent::Done("Open on the phone".into(), r));
     }
 
     fn stats(&mut self) {

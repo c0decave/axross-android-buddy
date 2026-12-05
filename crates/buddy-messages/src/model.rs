@@ -75,6 +75,11 @@ pub struct Message {
     /// "video", "audio", or the file's name (cleaned, cut) - never their
     /// content (buddy review "messages", MR-L3).
     pub attachments: Vec<Attachment>,
+    /// The conversation it is in (0 where the source does not say).
+    pub thread_id: u64,
+    /// Each attachment's part id (0 where unknown), in the attachments'
+    /// order - its picture fetched by `mms.thumbnail` / `mms.part_data`.
+    pub part_ids: Vec<u64>,
 }
 
 /// What an MMS carries besides its text.
@@ -135,6 +140,20 @@ impl Message {
                 .unwrap_or_default(),
             _ => s(v, "address", 64),
         };
+        // (each attachment with its part id: the same filter, kept in step)
+        let (attachments, part_ids): (Vec<Attachment>, Vec<u64>) = v
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .take(20)
+                    .filter_map(|x| {
+                        Attachment::parse(x)
+                            .map(|at| (at, x.get("part_id").and_then(Value::as_u64).unwrap_or(0)))
+                    })
+                    .unzip()
+            })
+            .unwrap_or_default();
         Some(Message {
             kind: kind.chars().take(8).collect(),
             id: v.get("id").and_then(Value::as_u64)?,
@@ -143,11 +162,9 @@ impl Message {
             address,
             body,
             status: s(v, "status", 16),
-            attachments: v
-                .get("attachments")
-                .and_then(Value::as_array)
-                .map(|a| a.iter().take(20).filter_map(Attachment::parse).collect())
-                .unwrap_or_default(),
+            attachments,
+            thread_id: u(v, "thread_id"),
+            part_ids,
         })
     }
 }

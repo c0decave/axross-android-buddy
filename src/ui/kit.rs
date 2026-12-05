@@ -234,19 +234,39 @@ pub fn quiet_button(ui: &mut Ui, label: &str) -> Response {
     styled_button(ui, medium(label).into(), p.bg, p.rule, false)
 }
 
-/// A default button with an icon before its label.
-pub fn icon_text_button(ui: &mut Ui, i: Icon, label: &str) -> Response {
+/// A default button with an icon before its label, on or off (one
+/// widget: it wraps to the next row whole, never its label).
+pub fn icon_text_button_enabled(ui: &mut Ui, enabled: bool, i: Icon, label: &str) -> Response {
     let p = pal(ui);
-    let r = ui.add(egui::Button::new(medium(format!("      {label}"))));
+    let r = ui.add_enabled(
+        enabled,
+        egui::Button::new(medium(format!("      {label}"))).wrap_mode(egui::TextWrapMode::Extend),
+    );
     // (the label's room for the icon is spaces: the name is the label)
-    r.widget_info(|| WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let colour = if ui.is_enabled() { p.ink_2 } else { p.muted };
+    r.widget_info(|| WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let colour = if enabled {
+        p.ink_2
+    } else {
+        p.disabled(p.muted)
+    };
     let ir = Rect::from_center_size(
         pos2(r.rect.left() + 12.0 + 8.0, r.rect.center().y),
         vec2(16.0, 16.0),
     );
     paint_icon(ui.painter(), ir, i, colour);
     r
+}
+
+/// An icon-only button with a tooltip of its own (a key's hint) beside its
+/// accessible name.
+pub fn icon_button_hint(ui: &mut Ui, enabled: bool, i: Icon, name: &str, hint: &str) -> Response {
+    icon_button_raw(ui, enabled, i, name).on_hover_text(hint)
+}
+
+/// A default button with an icon before its label.
+pub fn icon_text_button(ui: &mut Ui, i: Icon, label: &str) -> Response {
+    let enabled = ui.is_enabled();
+    icon_text_button_enabled(ui, enabled, i, label)
 }
 
 /// An icon-only button (32 x 32, ghost: no edge): its name is its tooltip
@@ -256,6 +276,11 @@ pub fn icon_button(ui: &mut Ui, i: Icon, name: &str) -> Response {
 }
 
 pub fn icon_button_enabled(ui: &mut Ui, enabled: bool, i: Icon, name: &str) -> Response {
+    icon_button_raw(ui, enabled, i, name).on_hover_text(name)
+}
+
+/// The icon button without its tooltip (the caller gives one).
+fn icon_button_raw(ui: &mut Ui, enabled: bool, i: Icon, name: &str) -> Response {
     let side = ui.spacing().interact_size.y.max(26.0);
     let sense = if enabled {
         Sense::click()
@@ -284,7 +309,7 @@ pub fn icon_button_enabled(ui: &mut Ui, enabled: bool, i: Icon, name: &str) -> R
             colour,
         );
     }
-    r.on_hover_text(name)
+    r
 }
 
 // --- the segmented control ----------------------------------------------------------------
@@ -370,6 +395,83 @@ pub fn segmented<T: PartialEq + Copy>(
             });
         });
     let _ = id;
+    changed
+}
+
+// --- tabs inside a page --------------------------------------------------------------------
+
+/// Tabs inside a page (DESIGN.md 3): text on a hairline, the picked one in
+/// ink with a 2 pt underline in the accent; arrow keys move between them.
+/// Each is named and stated for AccessKit as a tab. Returns whether the
+/// value changed.
+pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, choices: &[(T, &str)]) -> bool {
+    let p = pal(ui);
+    let mut changed = false;
+    let h = 36.0;
+    let mut resps: Vec<Response> = Vec::with_capacity(choices.len());
+    let mut moved: Option<i32> = None;
+    let row = ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = SPACE[4];
+        for (k, (v, label)) in choices.iter().enumerate() {
+            let on = *value == *v;
+            let text = if on {
+                medium(*label).color(p.ink)
+            } else {
+                medium(*label).color(p.muted)
+            };
+            let galley = WidgetText::from(text).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Extend),
+                f32::INFINITY,
+                TextStyle::Body,
+            );
+            let (rect, r) = ui.allocate_exact_size(vec2(galley.size().x + 4.0, h), Sense::click());
+            r.widget_info(|| WidgetInfo::selected(egui::Role::Tab, true, on, *label));
+            if r.has_focus() {
+                ui.input(|i| {
+                    if i.key_pressed(egui::Key::ArrowRight) {
+                        moved = Some(k as i32 + 1);
+                    } else if i.key_pressed(egui::Key::ArrowLeft) {
+                        moved = Some(k as i32 - 1);
+                    }
+                });
+            }
+            if ui.is_rect_visible(rect) {
+                let c = if on || r.hovered() { p.ink } else { p.muted };
+                ui.painter().galley(
+                    pos2(rect.left() + 2.0, rect.center().y - galley.size().y / 2.0),
+                    galley,
+                    c,
+                );
+                if on {
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom() - 1.0,
+                        Stroke::new(2.0, p.accent_strong),
+                    );
+                }
+            }
+            if r.clicked() && !on {
+                *value = *v;
+                changed = true;
+            }
+            resps.push(r);
+        }
+    });
+    let y = row.response.rect.bottom();
+    ui.painter()
+        .hline(ui.max_rect().x_range(), y, Stroke::new(1.0, p.rule));
+    if let Some(to) = moved
+        && !choices.is_empty()
+    {
+        let to = to.rem_euclid(choices.len() as i32) as usize;
+        resps[to].request_focus();
+        if *value != choices[to].0 {
+            *value = choices[to].0;
+            changed = true;
+        }
+    }
+    ui.add_space(SPACE[2]);
     changed
 }
 

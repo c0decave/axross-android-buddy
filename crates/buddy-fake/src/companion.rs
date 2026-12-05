@@ -173,6 +173,11 @@ pub struct FakeCompanion {
     // --- buddy 0.2.0: exports, the restore, the call log ---
     /// MMS parts' data by part id (mms.part_data): (mime, bytes).
     pub part_data: std::collections::BTreeMap<u64, (String, Vec<u8>)>,
+    /// Companion 0.3.1's additions within revision 5 (mms.thumbnail,
+    /// thread.open): off, as a companion 0.3.0.
+    pub v031: bool,
+    /// The threads thread.open opened.
+    pub opened_threads: Vec<u64>,
     /// Revision 5's messages.stats answer (None: no such capability).
     pub stats: Option<Value>,
     /// The call log as calls.list gives it (None: no such capability,
@@ -343,6 +348,8 @@ impl FakeCompanion {
             chat_copy: false,
             chats: Vec::new(),
             part_data: Default::default(),
+            v031: false,
+            opened_threads: Vec::new(),
             stats: None,
             calls: None,
             restore_answer: "approved".into(),
@@ -656,6 +663,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     if c.revision >= 5 {
                         caps.extend(["messages.stats", "chats"]);
                     }
+                    if c.v031 {
+                        // (companion 0.3.1, within revision 5)
+                        caps.extend(["mms.thumbnail", "thread.open", "messages.search"]);
+                    }
                     if c.stream_extras {
                         // (the screen additions a later companion offers -
                         // the stream's latency and touch; by capability,
@@ -728,6 +739,36 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 }
                 "mms.part_data" if c.denied.iter().any(|d| d == "READ_SMS") => {
                     err(&id, "permission_denied", json!({"permission": "READ_SMS"}))
+                }
+                // (companion 0.3.1: the picture as it is stands in for its
+                // thumbnail here - a small test PNG already)
+                "mms.thumbnail" if c.v031 => {
+                    let part = params.get("part_id").and_then(Value::as_u64).unwrap_or(0);
+                    match c.part_data.get(&part) {
+                        Some((mime, bytes)) if mime.starts_with("image/") => {
+                            let blob = 600 + (part as u32 % 1000);
+                            let mut b = ((bytes.len() + 6) as u32).to_be_bytes().to_vec();
+                            b.push(2);
+                            b.extend_from_slice(&blob.to_be_bytes());
+                            b.push(1);
+                            b.extend_from_slice(bytes);
+                            let _ = ctrl_tx.send(b);
+                            ok(
+                                &id,
+                                json!({"part_id": part, "width": 8, "height": 8,
+                                       "data": {"blob": blob, "size": bytes.len(), "mime": mime}}),
+                            )
+                        }
+                        Some(_) => err(&id, "unavailable", Value::Null),
+                        None => err(&id, "not_found", Value::Null),
+                    }
+                }
+                "thread.open" if c.v031 => {
+                    let t = params.get("thread_id").and_then(Value::as_u64).unwrap_or(0);
+                    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                        cc.opened_threads.push(t);
+                    }
+                    ok(&id, json!({"thread_id": t}))
                 }
                 // (the blob first, then the answer that names it)
                 "mms.part_data" => {
@@ -906,6 +947,31 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     )
                 }
                 // (newest first, `before` a cursor, `next` the last one's)
+                // (the store searched: every conversation's bodies, newest
+                // first - as the companion's LIKE, case-folded for ASCII)
+                "messages.search" if c.v031 => {
+                    let q = params
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let mut hits: Vec<Value> = c
+                        .messages
+                        .values()
+                        .flatten()
+                        .filter(|m| {
+                            m.get("body")
+                                .or_else(|| m.get("text"))
+                                .and_then(Value::as_str)
+                                .is_some_and(|b| b.to_ascii_lowercase().contains(&q))
+                        })
+                        .cloned()
+                        .collect();
+                    hits.sort_by_key(|m| {
+                        std::cmp::Reverse(m.get("date").and_then(Value::as_u64).unwrap_or(0))
+                    });
+                    ok(&id, json!({"messages": hits, "next": null}))
+                }
                 "messages.list" => {
                     let t = params.get("thread_id").and_then(Value::as_u64).unwrap_or(0);
                     let all = c.messages.get(&t).cloned().unwrap_or_default();

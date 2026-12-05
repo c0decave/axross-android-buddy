@@ -998,16 +998,17 @@ impl ModemPane {
         self.rebuild();
         self.top_bar(ui, Some(key), Some(dev), jobs);
         self.research_bar(ui);
-        ui.horizontal(|ui| {
-            for (v, label) in [
+        // (tabs inside the page: DESIGN.md 3)
+        crate::ui::kit::tabs(
+            ui,
+            &mut self.view,
+            &[
                 (View::Radio, "Radio"),
                 (View::Terminal, "AT terminal"),
                 (View::Catalog, "Catalog"),
                 (View::Devinfo, "Devinfo"),
-            ] {
-                ui.selectable_value(&mut self.view, v, label);
-            }
-        });
+            ],
+        );
         if let Some((t, err)) = &self.notice {
             let (t, err) = (t.clone(), *err);
             ui.horizontal(|ui| {
@@ -1061,10 +1062,11 @@ impl ModemPane {
         );
         self.top_bar(ui, None, None, jobs);
         self.research_bar(ui);
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.view, View::Terminal, "AT terminal");
-            ui.selectable_value(&mut self.view, View::Catalog, "Catalog");
-        });
+        crate::ui::kit::tabs(
+            ui,
+            &mut self.view,
+            &[(View::Terminal, "AT terminal"), (View::Catalog, "Catalog")],
+        );
         if let Some((t, err)) = self.notice.clone() {
             ui.horizontal(|ui| {
                 if err {

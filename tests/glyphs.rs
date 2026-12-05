@@ -13,7 +13,7 @@ use axross_android_buddy::ui::Tab;
 use buddy_adb::{Adb, Server};
 use buddy_fake::{FakeCompanion, FakeServer, Phone};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 
 type State = Option<App>;
 
@@ -93,7 +93,9 @@ fn the_programs_fonts_have_every_character_it_draws() {
     out.textures_delta.clear();
     let chars = drawn_characters();
     assert!(
-        chars.contains_key(&'⏺') && chars.contains_key(&'🗀'),
+        // (0.2.0: the live view's ⏺ became a drawn icon; Logcat's ⏸ is
+        // still a glyph)
+        chars.contains_key(&'⏸') && chars.contains_key(&'🗀'),
         "the scan found too little: {chars:?}"
     );
     let mut missing = Vec::new();
@@ -268,17 +270,39 @@ fn the_live_view_toolbar_and_the_file_icons_need_no_system_font() {
             .has_picture()
     });
     h.step();
-    let text = painted(h.output());
-    for s in [
-        "⏹ Stop",
-        "◀ Back",
-        "🏠 Home",
-        "▣ Apps",
-        "☰ Notifications",
-        "Vol −",
-        "⏺ Record view",
-    ] {
-        assert!(text.contains(s), "{s:?} not drawn:\n{text}");
+    // (0.2.0: the toolbar's buttons are the design's own icons, drawn by the
+    // program - no font needed at all. Each still has its own accessible
+    // name, and a tooltip of its own on hover)
+    let toolbar = [
+        ("Stop", "Stops the live view"),
+        ("Back", "The phone's Back"),
+        ("Home", "The phone's Home"),
+        ("Recent apps", "The phone's recent apps"),
+        ("Notifications", "Pull down the phone's notifications"),
+        ("Power", "The phone's power button"),
+        ("Volume down", "The phone's volume down"),
+        ("Volume up", "The phone's volume up"),
+        ("Record view", "An MJPEG AVI into"),
+    ];
+    let mut names: Vec<&str> = toolbar.iter().map(|(n, _)| *n).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), toolbar.len(), "two buttons share a name");
+    for (name, tip) in toolbar {
+        let n = h.get_by_label(name);
+        assert_eq!(
+            n.accesskit_node().role(),
+            egui::accesskit::Role::Button,
+            "{name}"
+        );
+        n.hover();
+        // (egui shows a tooltip once the pointer rests: about half a second)
+        for _ in 0..20 {
+            h.step();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let text = painted(h.output());
+        assert!(text.contains(tip), "{name}: no tooltip {tip:?}:\n{text}");
     }
     // recording (the view and on the phone)
     {
@@ -289,11 +313,9 @@ fn the_live_view_toolbar_and_the_file_icons_need_no_system_font() {
         s.screen.phone_recording = true;
     }
     h.step();
-    let text = painted(h.output());
-    for s in ["⏹ Stop recording", "⏹ Stop phone recording"] {
-        assert!(text.contains(s), "{s:?} not drawn:\n{text}");
+    for name in ["Stop recording", "Stop phone recording"] {
+        assert!(h.query_by_label(name).is_some(), "{name:?} not named");
     }
-    assert!(h.query_by_label("⏹ Stop recording").is_some());
     // Logcat: ⏸ / ▶
     {
         let app = h.state_mut().as_mut().unwrap();
@@ -322,8 +344,17 @@ fn the_live_view_toolbar_and_the_file_icons_need_no_system_font() {
         h.step();
     }
     let text = painted(h.output());
-    for s in ["🗀 A folder", "🗋 a file.txt", "⬆"] {
+    for s in ["🗀 A folder", "🗋 a file.txt"] {
         assert!(text.contains(s), "{s:?} not drawn:\n{text}");
+    }
+    // (0.2.0: the panes' Up, Back, Forward and Refresh are the design's
+    // drawn icons - named for a screen reader, each pane its own)
+    for name in ["Up", "Back", "Forward", "Refresh"] {
+        assert!(
+            h.query_all_by_label(name)
+                .any(|n| n.accesskit_node().role() == egui::accesskit::Role::Button),
+            "no {name:?} button"
+        );
     }
     assert!(
         text.contains("🗀 Download") || text.contains("🗀 DCIM") || text.contains("⮫"),

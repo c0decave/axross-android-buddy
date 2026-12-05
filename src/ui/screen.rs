@@ -402,7 +402,11 @@ impl ScreenPane {
         // panel - typing, the clipboard, apps, audio, what runs with it;
         // a narrow window has them above the view, in the page's scroll)
         let side_w = 400.0;
-        let h = ui.available_height().max(360.0);
+        // (the panel within what is seen of the window: a scroll area cut
+        // by the page's own can't bring its rows into view)
+        let h = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0)
+            .min(ui.available_height())
+            .max(240.0);
         let narrow = ui.available_width() < 760.0;
         if narrow {
             crate::ui::kit::group_frame(ui).show(ui, |ui| {
@@ -503,7 +507,15 @@ impl ScreenPane {
     fn toolbar(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, pc: &Path) {
         ui.horizontal_wrapped(|ui| {
             if self.link.is_none() {
-                if ui.button("▶ Show the screen").clicked() {
+                if super::kit::primary_icon_button(
+                    ui,
+                    true,
+                    super::kit::Icon::Play,
+                    "Show the screen",
+                )
+                .on_hover_text("Starts the live view (the phone asks once to share its screen)")
+                .clicked()
+                {
                     self.start(jobs, key, dev);
                 }
                 ui.checkbox(&mut self.use_companion, "through the companion")
@@ -518,32 +530,56 @@ impl ScreenPane {
                 {
                     self.fast_ask = true;
                 }
-            } else if ui.button("⏹ Stop").clicked() {
+            } else if super::kit::icon_text_button(ui, super::kit::Icon::Stop, "Stop")
+                .on_hover_text("Stops the live view")
+                .clicked()
+            {
                 self.stop();
             }
             let can = self.link.is_some() && screen_off::live(self.state);
             self.screen_off.toggle(ui, can);
             ui.separator();
-            for (label, action) in [
-                ("◀ Back", "back"),
-                ("🏠 Home", "home"),
-                ("▣ Apps", "recents"),
-                ("☰ Notifications", "notifications"),
+            // (the phone's keys: the design's icons, each named and with
+            // its tooltip)
+            use super::kit::Icon;
+            for (icon, name, hint, action) in [
+                (Icon::Back, "Back", "The phone's Back", "back"),
+                (Icon::Home, "Home", "The phone's Home", "home"),
+                (
+                    Icon::Recents,
+                    "Recent apps",
+                    "The phone's recent apps",
+                    "recents",
+                ),
+                (
+                    Icon::Down,
+                    "Notifications",
+                    "Pull down the phone's notifications",
+                    "notifications",
+                ),
             ] {
-                if ui.small_button(label).clicked() {
+                if super::kit::icon_button_hint(ui, true, icon, name, hint).clicked() {
                     self.send(Cmd2::Global(action));
                 }
             }
-            for (label, code) in [("Power", 26u32), ("Vol −", 25), ("Vol +", 24)] {
-                if ui.small_button(label).clicked() {
+            for (icon, name, hint, code) in [
+                (Icon::Power, "Power", "The phone's power button", 26u32),
+                (Icon::VolDown, "Volume down", "The phone's volume down", 25),
+                (Icon::VolUp, "Volume up", "The phone's volume up", 24),
+            ] {
+                if super::kit::icon_button_hint(ui, true, icon, name, hint).clicked() {
                     self.send(Cmd2::Key(code));
                 }
             }
             ui.separator();
-            if ui
-                .add_enabled(self.has_picture(), egui::Button::new("Save picture"))
-                .on_hover_text(format!("Into {}", pc.display()))
-                .clicked()
+            if super::kit::icon_text_button_enabled(
+                ui,
+                self.has_picture(),
+                super::kit::Icon::Camera,
+                "Save picture",
+            )
+            .on_hover_text(format!("Into {}", pc.display()))
+            .clicked()
             {
                 if let Some(j) = &self.last_jpeg {
                     ops::save_new_for(
@@ -561,10 +597,14 @@ impl ScreenPane {
             }
             match &self.recording {
                 None => {
-                    if ui
-                        .add_enabled(self.link.is_some(), egui::Button::new("⏺ Record view"))
-                        .on_hover_text(format!("An MJPEG AVI into {}", pc.display()))
-                        .clicked()
+                    if super::kit::icon_text_button_enabled(
+                        ui,
+                        self.link.is_some(),
+                        super::kit::Icon::Record,
+                        "Record view",
+                    )
+                    .on_hover_text(format!("An MJPEG AVI into {}", pc.display()))
+                    .clicked()
                     {
                         self.send(Cmd2::StartRecording(
                             pc.to_path_buf(),
@@ -573,11 +613,7 @@ impl ScreenPane {
                     }
                 }
                 Some(path) => {
-                    if ui
-                        .button(
-                            RichText::new("⏹ Stop recording")
-                                .color(crate::theme::palette(ui.ctx()).bad),
-                        )
+                    if super::kit::icon_text_button(ui, super::kit::Icon::Stop, "Stop recording")
                         .on_hover_text(path)
                         .clicked()
                     {
@@ -585,13 +621,12 @@ impl ScreenPane {
                     }
                 }
             }
-            let label = if self.phone_recording {
-                "⏹ Stop phone recording"
+            let (label, icon) = if self.phone_recording {
+                ("Stop phone recording", super::kit::Icon::Stop)
             } else {
-                "Record on the phone"
+                ("Record on the phone", super::kit::Icon::Record)
             };
-            if ui
-                .add_enabled(self.link.is_some(), egui::Button::new(label))
+            if super::kit::icon_text_button_enabled(ui, self.link.is_some(), icon, label)
                 .on_hover_text(
                     "screenrecord on the phone (at most 3 minutes, H.264 MP4), then copied here",
                 )

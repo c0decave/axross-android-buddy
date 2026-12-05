@@ -272,10 +272,16 @@ pub(crate) fn icon_button(
     name: &str,
     hint: &str,
 ) -> egui::Response {
-    let r = ui.add_enabled(enabled, egui::Button::new(glyph));
-    let name = name.to_owned();
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &name));
-    r.on_hover_text(hint)
+    // (0.2.0: the design's own line icons, drawn by the program; the
+    // glyphs name which)
+    let icon = match glyph {
+        "⏴" => super::kit::Icon::Left,
+        "⏵" => super::kit::Icon::Right,
+        "⬆" => super::kit::Icon::Up,
+        "⟳" => super::kit::Icon::Refresh,
+        _ => super::kit::Icon::More,
+    };
+    super::kit::icon_button_hint(ui, enabled, icon, name, hint)
 }
 
 /// A path for a question: the middle elided, never the end - the name
@@ -1387,31 +1393,31 @@ impl FilesPane {
                 ),
                 None => ("Copy to phone →".to_owned(), "← Save to PC".to_owned()),
             };
-            if ui
-                .button(to_right)
+            if super::kit::icon_text_button(ui, super::kit::Icon::Upload, &to_right)
                 .on_hover_text("F5 with the left pane focused")
                 .clicked()
             {
                 self.focus = self.left();
                 self.send_other(jobs, key, dev, false, ask);
             }
-            if ui
-                .button(to_left)
+            if super::kit::icon_text_button(ui, super::kit::Icon::Download, &to_left)
                 .on_hover_text("F5 with the right pane focused")
                 .clicked()
             {
                 self.focus = Side::Phone;
                 self.send_other(jobs, key, dev, false, ask);
             }
-            if ui
-                .button("Move to other side")
+            if super::kit::icon_text_button(ui, super::kit::Icon::Swap, "Move to other side")
                 .on_hover_text("F6: the focused side's selection, copied, checked, then removed")
                 .clicked()
             {
                 self.send_other(jobs, key, dev, true, ask);
             }
             ui.separator();
-            if ui.button("New folder").on_hover_text("F7").clicked() {
+            if super::kit::icon_text_button(ui, super::kit::Icon::Plus, "New folder")
+                .on_hover_text("F7")
+                .clicked()
+            {
                 self.new_folder = Some((self.focus, String::new()));
             }
             let one = match self.focus {
@@ -1422,8 +1428,7 @@ impl FilesPane {
                     .as_ref()
                     .is_some_and(|p| p.listing.selected.len() == 1),
             };
-            if ui
-                .add_enabled(one, egui::Button::new("Rename"))
+            if super::kit::icon_text_button_enabled(ui, one, super::kit::Icon::Edit, "Rename")
                 .on_hover_text("F2")
                 .clicked()
             {
@@ -1437,8 +1442,7 @@ impl FilesPane {
                     .as_ref()
                     .is_some_and(|p| !p.listing.selected.is_empty()),
             };
-            if ui
-                .add_enabled(any, egui::Button::new("Delete…"))
+            if super::kit::icon_text_button_enabled(ui, any, super::kit::Icon::Trash, "Delete…")
                 .on_hover_text("Del or F8")
                 .clicked()
             {

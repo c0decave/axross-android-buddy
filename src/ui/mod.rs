@@ -1306,6 +1306,7 @@ impl App {
         self.quit_dialog(&ctx);
         nav::palette_dialog(self, &ctx);
         nav::keys_dialog(self, &ctx);
+        nav::jobs_window(self, &ctx);
         // (every focused widget: the ring, at once - never the colour alone)
         kit::focus_ring(&ctx);
     }
@@ -1576,6 +1577,11 @@ impl App {
         }
         if let Some(k) = self.selected_fb.clone() {
             if let (Some(p), Some(fbt)) = (self.fb_panes.get_mut(&k), self.fastboot.clone()) {
+                if self.nav.fb_info {
+                    kit::page_header(ui, "Bootloader info", "fastboot getvar all", |_| {});
+                    p.info_ui(ui, &self.jobs, &fbt);
+                    return;
+                }
                 kit::page_header(ui, "Fastboot", "the bootloader's own mode", |_| {});
                 self.boot.fastboot_section(ui, &self.jobs, &fbt, p);
                 p.ui(ui, &self.jobs, &fbt);

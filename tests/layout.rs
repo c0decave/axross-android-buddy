@@ -304,7 +304,7 @@ fn check_apps(px: [f32; 2], scale: f32) {
         "Export APK",
         "Clear data…",
         "Uninstall…",
-        "Disable",
+        "Enabled",
         "Back up",
         "Version 4.2 (42)",
     ]

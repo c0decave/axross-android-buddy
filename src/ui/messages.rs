@@ -220,7 +220,46 @@ pub struct MessagesPane {
     pub reply_by_sms: bool,
     /// The check strip's Send now takes the focus (once).
     check_focus: bool,
+    /// What the companion offers: thumbnails (0.3.1), whole parts, a
+    /// search of its store, opening a conversation on the phone (0.3.1).
+    pub caps: Caps,
+    /// MMS pictures by part id: asked, ready, or why not (an LRU of
+    /// [`THUMBS_KEPT`] textures).
+    thumbs: std::collections::HashMap<u64, ThumbState>,
+    thumb_order: std::collections::VecDeque<u64>,
+    /// Thumbnails asked for by the bubbles this frame: (part, whole).
+    thumb_wants: std::cell::RefCell<Vec<(u64, bool)>>,
+    /// The details pane (the thread header's i).
+    pub details_open: bool,
+    /// The whole phone searched: the query and its results.
+    pub phone_found: Option<(String, Result<Vec<Message>, String>)>,
+    pub phone_searching: bool,
+    /// The open SMS conversation with the RCS messages of its number
+    /// merged in (Google Messages' database or the chat copy), by date;
+    /// empty when there are none.
+    merged: Vec<Message>,
 }
+
+/// What the companion offers beside revision 5's basics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Caps {
+    pub thumbnails: bool,
+    pub part_data: bool,
+    pub search: bool,
+    pub open: bool,
+}
+
+/// An MMS picture's state.
+pub enum ThumbState {
+    Asked,
+    Ready(egui::TextureHandle),
+    /// Decoded, its texture made on the next frame.
+    Decoded(crate::messages::Picture),
+    Failed(String),
+}
+
+/// The MMS pictures kept as textures (per phone).
+pub const THUMBS_KEPT: usize = 64;
 
 impl Default for MessagesPane {
     fn default() -> Self {
@@ -296,6 +335,14 @@ impl Default for MessagesPane {
             outbox_pick: None,
             reply_by_sms: false,
             check_focus: false,
+            caps: Caps::default(),
+            thumbs: std::collections::HashMap::new(),
+            thumb_order: std::collections::VecDeque::new(),
+            thumb_wants: std::cell::RefCell::new(Vec::new()),
+            details_open: false,
+            phone_found: None,
+            phone_searching: false,
+            merged: Vec::new(),
         }
     }
 }
@@ -401,6 +448,7 @@ impl MessagesPane {
         self.composing = false;
         self.reply_by_sms = false;
         self.hit = None;
+        self.merged.clear();
         self.messages.clear();
         self.older = None;
         self.to = t.addresses.join(", ");
@@ -563,6 +611,69 @@ impl MessagesPane {
     }
 
     pub fn event(&mut self, ev: MsgEvent) {
+        self.event_inner(ev);
+        self.remerge();
+    }
+
+    /// The open SMS conversation and the RCS messages of its number (the
+    /// root read or the chat copy, when one was turned on), merged by date:
+    /// a person's conversation reads as one, whichever way it went.
+    fn remerge(&mut self) {
+        self.merged.clear();
+        if self.source != Source::Phone {
+            return;
+        }
+        let Some(t) = self.open_thread_ref().cloned() else {
+            return;
+        };
+        if t.addresses.len() != 1 {
+            return;
+        }
+        let number = &t.addresses[0];
+        let mut extra: Vec<Message> = Vec::new();
+        if let Some(b) = &self.rcs {
+            for th in &b.threads {
+                if th.thread.addresses.len() == 1 && same_number(&th.thread.addresses[0], number) {
+                    extra.extend(
+                        b.messages(th.thread.id)
+                            .into_iter()
+                            .filter(|m| m.kind == "rcs"),
+                    );
+                }
+            }
+        }
+        // (the chat copy knows a conversation by the name its notification
+        // showed: the same name as the SMS conversation's)
+        for th in buddy_messages::chats::threads(&self.chats) {
+            let same = if th.addresses.is_empty() {
+                !t.title.is_empty() && th.title == t.title
+            } else {
+                th.addresses.len() == 1 && same_number(&th.addresses[0], number)
+            };
+            if same {
+                extra.extend(buddy_messages::chats::messages(&self.chats, th.id));
+            }
+        }
+        if extra.is_empty() {
+            return;
+        }
+        let mut all = self.messages.clone();
+        all.extend(extra);
+        all.sort_by_key(|m| m.date);
+        self.merged = all;
+    }
+
+    /// The messages the thread shows: the conversation's, with its RCS
+    /// messages merged in when there are some.
+    fn view_msgs(&self) -> &[Message] {
+        if self.merged.is_empty() {
+            &self.messages
+        } else {
+            &self.merged
+        }
+    }
+
+    fn event_inner(&mut self, ev: MsgEvent) {
         match ev {
             MsgEvent::State { connected, detail } => {
                 self.connected = connected;
@@ -681,6 +792,37 @@ impl MessagesPane {
                 }
             }
             MsgEvent::Sims(list) => self.sims = list,
+            MsgEvent::Caps {
+                thumbnails,
+                part_data,
+                search,
+                open,
+            } => {
+                self.caps = Caps {
+                    thumbnails,
+                    part_data,
+                    search,
+                    open,
+                }
+            }
+            MsgEvent::Thumb { part_id, result } => {
+                let st = match result {
+                    Ok(pic) => ThumbState::Decoded(pic),
+                    Err(e) => ThumbState::Failed(e),
+                };
+                self.thumbs.insert(part_id, st);
+                self.thumb_order.retain(|x| *x != part_id);
+                self.thumb_order.push_back(part_id);
+                while self.thumb_order.len() > THUMBS_KEPT {
+                    if let Some(old) = self.thumb_order.pop_front() {
+                        self.thumbs.remove(&old);
+                    }
+                }
+            }
+            MsgEvent::Found { query, result } => {
+                self.phone_searching = false;
+                self.phone_found = Some((query, result));
+            }
             MsgEvent::SendEnded(client_ref) => {
                 if self.pending.as_deref() == Some(client_ref.as_str()) {
                     self.pending = None;
@@ -790,6 +932,18 @@ impl MessagesPane {
         } else {
             t.to_owned()
         }
+    }
+
+    /// A picture's state (the tests): "asked", "decoded", "ready",
+    /// "failed: why", or None when never asked.
+    #[doc(hidden)]
+    pub fn thumb_state(&self, part: u64) -> Option<String> {
+        self.thumbs.get(&part).map(|s| match s {
+            ThumbState::Asked => "asked".into(),
+            ThumbState::Decoded(_) => "decoded".into(),
+            ThumbState::Ready(_) => "ready".into(),
+            ThumbState::Failed(e) => format!("failed: {e}"),
+        })
     }
 
     /// New message (Ctrl+N): the right side becomes a new conversation
@@ -1195,17 +1349,88 @@ impl MessagesPane {
         ui.label(kit::meta(
             ui,
             format!(
-                "Searched {} conversations and {} loaded messages. Older messages on the phone are not searched.",
+                "Searched {} conversations and {} loaded messages.{}",
                 self.threads.len(),
-                self.messages.len()
+                self.messages.len(),
+                if self.caps.search {
+                    ""
+                } else {
+                    " Older messages on the phone are not searched."
+                }
             ),
         ));
+        let typed = self.search.trim().to_owned();
+        if self.caps.search && self.connected {
+            let label = if self.phone_searching {
+                "Searching the phone…"
+            } else {
+                "Search the whole phone"
+            };
+            if ui
+                .add_enabled(!self.phone_searching, egui::Button::new(label))
+                .on_hover_text(
+                    "The companion searches every SMS and MMS of the phone's store (not RCS)",
+                )
+                .clicked()
+                && self.cmd(MsgCmd::SearchPhone(typed.clone()))
+            {
+                self.phone_searching = true;
+            }
+        }
+        let on_phone: Option<Result<Vec<Message>, String>> = self
+            .phone_found
+            .as_ref()
+            .filter(|(q, _)| q.trim() == typed)
+            .map(|(_, r)| r.clone());
         egui::ScrollArea::vertical()
             .id_salt("msg-search")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if threads.is_empty() && msgs.is_empty() && contacts.is_empty() {
+                if threads.is_empty()
+                    && msgs.is_empty()
+                    && contacts.is_empty()
+                    && on_phone.is_none()
+                {
                     ui.label(kit::secondary(ui, "Nothing matches."));
+                }
+                match &on_phone {
+                    Some(Ok(found)) => {
+                        kit::group_label(ui, &format!("On the phone: {}", found.len()));
+                        for m in found {
+                            let (rect, r) = kit::list_row(ui, 48.0, false, &m.body);
+                            let painter = ui.painter_at(rect);
+                            let line = one_line(&m.body, 120);
+                            let job = highlight(&line, &q, &p, ui.style());
+                            let g = ui.painter().layout_job(job);
+                            painter.galley(rect.left_top() + egui::vec2(12.0, 6.0), g, p.ink);
+                            let who = self
+                                .threads
+                                .iter()
+                                .find(|t| t.id == m.thread_id)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_else(|| m.address.clone());
+                            painter.text(
+                                rect.left_bottom() + egui::vec2(12.0, -6.0),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!("{who}  ·  {}", when_long(m.date)),
+                                egui::FontId::proportional(11.0),
+                                p.muted,
+                            );
+                            if r.clicked()
+                                && let Some(t) =
+                                    self.threads.iter().find(|t| t.id == m.thread_id).cloned()
+                            {
+                                self.pick = Some(t);
+                                self.scroll_to_msg = Some(m.id);
+                            }
+                        }
+                    }
+                    Some(Err(e)) => {
+                        ui.label(
+                            egui::RichText::new(format!("The phone's search: {e}")).color(p.bad),
+                        );
+                    }
+                    None => {}
                 }
                 if !threads.is_empty() {
                     kit::group_label(ui, "Conversations");
@@ -1653,8 +1878,273 @@ impl MessagesPane {
 
     /// The right side: the thread's header, its bubbles, the compose bar.
     fn thread_column(&mut self, ui: &mut Ui, h: f32) {
-        let p = kit::pal(ui);
+        self.upload_thumbs(ui.ctx());
         let thread = self.open_thread_ref().cloned();
+        // (the details pane: beside the thread, 296 pt - DESIGN.md 2.4)
+        if self.details_open
+            && let Some(t) = &thread
+            && ui.available_width() > 620.0
+        {
+            let w = ui.available_width() - 296.0 - 16.0;
+            let t = t.clone();
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(w, h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_min_width(w);
+                        self.thread_column_inner(ui, h, thread.as_ref());
+                    },
+                );
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(296.0, h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| self.details_pane(ui, &t),
+                );
+            });
+        } else {
+            self.thread_column_inner(ui, h, thread.as_ref());
+        }
+        // (the pictures the bubbles asked for: to the worker, once each)
+        let wants: Vec<(u64, bool)> = self.thumb_wants.borrow_mut().drain(..).collect();
+        for (part, full) in wants {
+            if !self.thumbs.contains_key(&part)
+                && self.cmd(MsgCmd::Thumb {
+                    part_id: part,
+                    full,
+                })
+            {
+                self.thumbs.insert(part, ThumbState::Asked);
+            }
+        }
+    }
+
+    /// Decoded pictures become textures (the upload only: decoded on the
+    /// worker).
+    fn upload_thumbs(&mut self, ctx: &egui::Context) {
+        let ready: Vec<u64> = self
+            .thumbs
+            .iter()
+            .filter(|(_, s)| matches!(s, ThumbState::Decoded(_)))
+            .map(|(k, _)| *k)
+            .collect();
+        for k in ready {
+            if let Some(ThumbState::Decoded(pic)) = self.thumbs.remove(&k) {
+                let img = egui::ColorImage::from_rgba_unmultiplied(
+                    [pic.width as usize, pic.height as usize],
+                    &pic.rgba,
+                );
+                let tex = ctx.load_texture(format!("mms-{k}"), img, egui::TextureOptions::LINEAR);
+                self.thumbs.insert(k, ThumbState::Ready(tex));
+            }
+        }
+    }
+
+    /// An MMS's attachments in its bubble: a picture as its thumbnail
+    /// (asked of the worker; "click to load" where the companion makes
+    /// none), a file or a sound as a chip. In privacy mode no picture is
+    /// loaded.
+    fn attachments_ui(&self, ui: &mut Ui, m: &Message) {
+        let p = kit::pal(ui);
+        for (k, a) in m.attachments.iter().enumerate() {
+            let part = m.part_ids.get(k).copied().unwrap_or(0);
+            match a {
+                buddy_messages::model::Attachment::Picture if part > 0 && !self.privacy => {
+                    match self.thumbs.get(&part) {
+                        Some(ThumbState::Ready(tex)) => {
+                            let size = tex.size_vec2();
+                            let r = ui.add(
+                                egui::Image::new((tex.id(), size))
+                                    .max_width(320.0)
+                                    .corner_radius(8),
+                            );
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Image, true, "Picture")
+                            });
+                        }
+                        Some(ThumbState::Failed(e)) => {
+                            if self.caps.part_data
+                                && !self.caps.thumbnails
+                                && e.contains("click to load")
+                            {
+                                if kit::icon_text_button(ui, Icon::Image, "Picture: click to load")
+                                    .on_hover_text("The companion makes no thumbnails (0.3.1 does): the whole picture is fetched")
+                                    .clicked()
+                                {
+                                    self.thumb_wants.borrow_mut().push((part, true));
+                                }
+                            } else {
+                                kit::chip_icon(ui, Chip::Neutral, Some(Icon::Image), "Picture")
+                                    .on_hover_text(e.as_str());
+                            }
+                        }
+                        Some(_) => {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(160.0, 120.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(rect, 8.0, p.raised_2);
+                            kit::paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(rect.center(), egui::vec2(28.0, 28.0)),
+                                Icon::Image,
+                                p.muted,
+                            );
+                        }
+                        None => {
+                            if self.caps.thumbnails {
+                                self.thumb_wants.borrow_mut().push((part, false));
+                                let (rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(160.0, 120.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(rect, 8.0, p.raised_2);
+                            } else if self.caps.part_data {
+                                if kit::icon_text_button(ui, Icon::Image, "Picture: click to load")
+                                    .on_hover_text("The companion makes no thumbnails (0.3.1 does): the whole picture is fetched")
+                                    .clicked()
+                                {
+                                    self.thumb_wants.borrow_mut().push((part, true));
+                                }
+                            } else {
+                                kit::chip_icon(ui, Chip::Neutral, Some(Icon::Image), "Picture")
+                                    .on_hover_text(
+                                        "Shown on the phone: this companion hands out no pictures",
+                                    );
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let (icon, word) = match a {
+                        buddy_messages::model::Attachment::Picture => {
+                            (Icon::Image, "Picture".to_owned())
+                        }
+                        buddy_messages::model::Attachment::Video => {
+                            (Icon::Camera, "Video".to_owned())
+                        }
+                        buddy_messages::model::Attachment::Audio => {
+                            (Icon::VolUp, "Audio".to_owned())
+                        }
+                        buddy_messages::model::Attachment::File(_) => (
+                            Icon::File,
+                            a.label(self.privacy).trim_matches(['[', ']']).to_owned(),
+                        ),
+                    };
+                    let why = if self.privacy {
+                        "Privacy mode: pictures are not loaded"
+                    } else {
+                        "Shown on the phone: this part is not loaded here"
+                    };
+                    kit::chip_icon(ui, Chip::Neutral, Some(icon), &word).on_hover_text(why);
+                }
+            }
+        }
+    }
+
+    /// The details pane: who, the number (to copy), how many messages are
+    /// loaded and since when, the pictures and files among them.
+    fn details_pane(&mut self, ui: &mut Ui, t: &Thread) {
+        let p = kit::pal(ui);
+        let mut close = false;
+        kit::group_frame(ui).show(ui, |ui| {
+            ui.set_width(296.0 - 24.0);
+            ui.horizontal(|ui| {
+                ui.label(kit::title("Details").color(p.ink));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if kit::icon_button(ui, Icon::Close, "Close the details").clicked() {
+                        close = true;
+                    }
+                });
+            });
+            kit::hairline(ui);
+            let key = t.addresses.first().map(String::as_str).unwrap_or(&t.title);
+            ui.horizontal(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                kit::paint_avatar(
+                    ui.painter(),
+                    &p,
+                    rect.center(),
+                    20.0,
+                    kit::initials(&t.title).as_deref(),
+                    kit::avatar_hue(key),
+                    self.privacy,
+                );
+                if self.privacy {
+                    kit::hatch(ui, 140.0);
+                } else {
+                    ui.label(
+                        kit::title(if t.title.is_empty() {
+                            "(no number)"
+                        } else {
+                            &t.title
+                        })
+                        .color(p.ink),
+                    );
+                }
+            });
+            for a in &t.addresses {
+                ui.horizontal(|ui| {
+                    ui.label(kit::measured(self.num(a)).color(p.ink_2));
+                    if !self.privacy
+                        && kit::icon_button(ui, Icon::Copy, "Copy the number").clicked()
+                    {
+                        ui.ctx().copy_text(a.clone());
+                    }
+                });
+            }
+            ui.add_space(kit::SPACE[2]);
+            let msgs = self.view_msgs();
+            let first = msgs.iter().map(|m| m.date).filter(|d| *d > 0).min();
+            ui.label(kit::meta(
+                ui,
+                format!(
+                    "{} message(s) loaded{}",
+                    msgs.len(),
+                    first
+                        .map(|d| format!(", since {}", when_long(d)))
+                        .unwrap_or_default()
+                ),
+            ));
+            let pics: usize = msgs
+                .iter()
+                .flat_map(|m| m.attachments.iter())
+                .filter(|a| matches!(a, buddy_messages::model::Attachment::Picture))
+                .count();
+            let files: usize = msgs
+                .iter()
+                .flat_map(|m| m.attachments.iter())
+                .filter(|a| !matches!(a, buddy_messages::model::Attachment::Picture))
+                .count();
+            ui.label(kit::meta(
+                ui,
+                format!("{pics} picture(s), {files} other attachment(s) among them"),
+            ));
+            if t.addresses.len() > 1 {
+                ui.label(kit::meta(
+                    ui,
+                    format!(
+                        "A group of {}: a reply goes to each as an SMS of its own.",
+                        t.addresses.len()
+                    ),
+                ));
+            }
+            ui.add_space(kit::SPACE[2]);
+            ui.label(kit::meta(
+                ui,
+                "Export: the Backup page writes the phone's messages and contacts to a file.",
+            ));
+        });
+        if close {
+            self.details_open = false;
+        }
+    }
+
+    fn thread_column_inner(&mut self, ui: &mut Ui, h: f32, thread: Option<&Thread>) {
+        let p = kit::pal(ui);
+        let thread = thread.cloned();
         // the header
         if self.composing && self.selected.is_none() {
             self.recipients_field(ui);
@@ -1748,11 +2238,28 @@ impl MessagesPane {
             match self.source {
                 Source::Phone => {
                     kit::chip(ui, Chip::Neutral, "SMS");
+                    if !self.merged.is_empty() {
+                        kit::chip(ui, Chip::Cool, "RCS")
+                            .on_hover_text("RCS messages of this number merged in (read-only)");
+                    }
                 }
                 Source::ChatCopy | Source::Root => {
                     kit::chip(ui, Chip::Cool, "RCS");
                 }
             }
+            let id = t.id;
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::icon_button(ui, Icon::Info, "Details").clicked() {
+                    self.details_open = !self.details_open;
+                }
+                // (an Android store's conversation: its thread id is the SMS
+                // app's - the companion opens it (0.3.1), else ADB does)
+                if self.source == Source::Phone
+                    && kit::icon_button(ui, Icon::External, "Open on the phone").clicked()
+                {
+                    self.cmd(MsgCmd::OpenThread(id));
+                }
+            });
         });
     }
 
@@ -1945,7 +2452,7 @@ impl MessagesPane {
         let p = kit::pal(ui);
         let width = ui.available_width();
         let max_w = (width * 0.72).min(62.0 * 8.5);
-        let items = items_of(&self.messages);
+        let items = items_of(self.view_msgs());
         let group = thread.is_some_and(|t| t.addresses.len() > 1);
         let char_w = 8.0;
         let line_h = 22.0;
@@ -1954,7 +2461,7 @@ impl MessagesPane {
             .map(|it| match it {
                 Item::Day(_) => 36.0,
                 Item::Bubble { i, first, last } => {
-                    let m = &self.messages[*i];
+                    let m = &self.view_msgs()[*i];
                     let lines = if self.privacy {
                         1.0
                     } else {
@@ -1964,7 +2471,17 @@ impl MessagesPane {
                             .map(|l| (l.chars().count() as f32 / per).ceil().max(1.0))
                             .sum::<f32>()
                     };
-                    let att = if m.attachments.is_empty() { 0.0 } else { 26.0 };
+                    let att = if m.attachments.is_empty() {
+                        0.0
+                    } else if m
+                        .attachments
+                        .iter()
+                        .any(|a| matches!(a, buddy_messages::model::Attachment::Picture))
+                    {
+                        200.0
+                    } else {
+                        26.0
+                    };
                     let name = if group && *first && !mine(m) {
                         18.0
                     } else {
@@ -2004,13 +2521,16 @@ impl MessagesPane {
             sa = sa.vertical_scroll_offset(y);
         }
         // a search hit: scrolled to it
-        if let Some(id) = self.scroll_to_msg.take()
-            && let Some(k) = items
-                .iter()
-                .position(|it| matches!(it, Item::Bubble { i, .. } if self.messages[*i].id == id))
+        // (kept until the message is loaded: a hit of the whole phone's
+        // search comes once its conversation is read)
+        if let Some(id) = self.scroll_to_msg
+            && let Some(k) = items.iter().position(
+                |it| matches!(it, Item::Bubble { i, .. } if self.view_msgs()[*i].id == id),
+            )
         {
             sa = sa.vertical_scroll_offset(prefix[k].max(0.0));
             self.hit = Some(id);
+            self.scroll_to_msg = None;
         }
         let out = sa.show_viewport(ui, |ui, view| {
             ui.set_height(total + pending.len() as f32 * 72.0);
@@ -2051,7 +2571,7 @@ impl MessagesPane {
             self.anchor = None;
             if let Some(k) = items
                 .iter()
-                .position(|it| matches!(it, Item::Bubble { i, .. } if self.messages[*i].id == a))
+                .position(|it| matches!(it, Item::Bubble { i, .. } if self.view_msgs()[*i].id == a))
             {
                 self.scroll_set = Some(out.state.unclamped_offset().y + prefix[k]);
                 ui.ctx().request_repaint();
@@ -2098,7 +2618,7 @@ impl MessagesPane {
                 ui.add_space(8.0);
             }
             Item::Bubble { i, first, last } => {
-                let m = &self.messages[*i];
+                let m = &self.view_msgs()[*i];
                 let me = mine(m);
                 if group && *first && !me {
                     ui.horizontal(|ui| {
@@ -2150,18 +2670,7 @@ impl MessagesPane {
                                 // (an MMS's picture or file named, never an
                                 // empty bubble: MR-L3)
                                 if !m.attachments.is_empty() {
-                                    ui.horizontal_wrapped(|ui| {
-                                        for a in &m.attachments {
-                                            let (icon, word) = match a {
-                                                buddy_messages::model::Attachment::Picture => (Icon::Image, "Picture".to_owned()),
-                                                buddy_messages::model::Attachment::Video => (Icon::Camera, "Video".to_owned()),
-                                                buddy_messages::model::Attachment::Audio => (Icon::VolUp, "Audio".to_owned()),
-                                                buddy_messages::model::Attachment::File(_) => (Icon::File, a.label(self.privacy).trim_matches(['[', ']']).to_owned()),
-                                            };
-                                            kit::chip_icon(ui, Chip::Neutral, Some(icon), &word)
-                                                .on_hover_text("Shown on the phone: pictures and files of an MMS are not loaded here yet (the companion does not hand them out)");
-                                        }
-                                    });
+                                    self.attachments_ui(ui, m);
                                 }
                                 if self.privacy {
                                     kit::hatch(ui, 180.0);
@@ -2510,8 +3019,14 @@ impl MessagesPane {
                 to.join(", ")
             )
         } else {
+            // (a reply to an RCS chat goes as an SMS: said)
+            let by = if self.source != Source::Phone {
+                " by SMS"
+            } else {
+                ""
+            };
             format!(
-                "Send to {}?{sim} {units} characters (as the phone counts them: an emoji is two).",
+                "Send{by} to {}?{sim} {units} characters (as the phone counts them: an emoji is two).",
                 to.join(", ")
             )
         };
@@ -3632,6 +4147,8 @@ mod tests {
             body: body.into(),
             status: String::new(),
             attachments: Vec::new(),
+            thread_id: 0,
+            part_ids: Vec::new(),
         };
         let mut m = MessagesPane {
             connected: true,
@@ -4142,6 +4659,8 @@ mod tests {
             body: format!("m{id}"),
             status: String::new(),
             attachments: vec![],
+            thread_id: 0,
+            part_ids: vec![],
         }
     }
 
@@ -4414,6 +4933,8 @@ mod tests {
             body: body.into(),
             status: status.into(),
             attachments: vec![],
+            thread_id: 0,
+            part_ids: vec![],
         };
         h.state_mut().messages = vec![
             mk(1, day, "inbox", "Morning! Still on for Saturday?", ""),
@@ -4541,5 +5062,175 @@ mod tests {
             {"sub_id": -1, "slot_index": 2}]}));
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].label(), "SIM 1 Northwind");
+    }
+
+    // ---- the gaps closed: details, RCS merged, pictures, the phone's
+    // search, a conversation opened on the phone ----
+
+    /// The details pane: who, the number, what is loaded; closed again.
+    #[test]
+    fn the_details_pane_says_who_and_what_is_loaded() {
+        use egui_kittest::kittest::Queryable as _;
+        let (m, _rx) = sending_pane();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1200.0, 700.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        open(&mut h, 1);
+        h.state_mut().messages = vec![msg(1, 1_764_150_000_000), msg(2, 1_764_160_000_000)];
+        h.run_steps(2);
+        h.get_by_label("Details").click();
+        h.run_steps(3);
+        assert!(h.state().details_open);
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("2 message(s) loaded"), "{all}");
+        assert!(all.contains("+15555215554"), "{all}");
+        h.get_by_label("Close the details").click();
+        h.run_steps(2);
+        assert!(!h.state().details_open);
+    }
+
+    /// RCS merged by the conversation: the chat copy's messages of the same
+    /// person read in the SMS conversation, by date, marked RCS; a reply to
+    /// an RCS-only chat is said to go by SMS.
+    #[test]
+    fn rcs_messages_merge_into_the_sms_conversation() {
+        let (mut m, _rx) = sending_pane();
+        m.chats = vec![buddy_messages::chats::ChatMessage {
+            id: 9,
+            app: "com.google.android.apps.messaging".into(),
+            conversation: "0123456789abcdef0123456789abcdef".into(),
+            title: "Ada Lovelace".into(),
+            sender: Some("Ada Lovelace".into()),
+            text: "by chat, in between".into(),
+            when: 1_764_155_000_000,
+            group: false,
+        }];
+        let t = m.threads[0].clone();
+        m.open_thread(&t);
+        m.event(MsgEvent::Messages {
+            thread: 1,
+            page: vec![msg(1, 1_764_150_000_000), msg(2, 1_764_160_000_000)],
+            part: Part::Open,
+            older: None,
+        });
+        let ids: Vec<u64> = m.view_msgs().iter().map(|x| x.id).collect();
+        assert_eq!(ids, vec![1, 9, 2], "merged by date");
+        assert_eq!(m.messages.len(), 2, "the SMS conversation itself unchanged");
+        // an RCS-only chat: a reply is said to go by SMS
+        m.source = Source::ChatCopy;
+        m.reply_by_sms = true;
+        m.ask_send(vec!["+15555215554".into()], "hi".into(), None);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1200.0, 700.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        h.run_steps(2);
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("Send by SMS to"), "{all}");
+    }
+
+    /// Pictures: with a companion 0.3.1 a bubble asks for its thumbnail
+    /// (once); with 0.3.0 it offers "click to load" (the whole part); in
+    /// privacy mode nothing is asked.
+    #[test]
+    fn pictures_are_asked_by_capability_and_never_in_privacy_mode() {
+        let (mut m, rx) = sending_pane();
+        let mut pic = msg(5, 1_764_150_000_000);
+        pic.kind = "mms".into();
+        pic.attachments = vec![buddy_messages::model::Attachment::Picture];
+        pic.part_ids = vec![301];
+        let t = m.threads[0].clone();
+        m.open_thread(&t);
+        while rx.try_recv().is_ok() {}
+        m.messages = vec![pic];
+        m.caps = Caps {
+            thumbnails: true,
+            part_data: true,
+            search: true,
+            open: true,
+        };
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1200.0, 700.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        h.run_steps(3);
+        let asked: Vec<MsgCmd> = rx.try_iter().collect();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|c| matches!(
+                    c,
+                    MsgCmd::Thumb {
+                        part_id: 301,
+                        full: false
+                    }
+                ))
+                .count(),
+            1,
+            "{asked:?}"
+        );
+        // 0.3.0: no thumbnails - a button, and the whole part on its click
+        h.state_mut().caps.thumbnails = false;
+        h.state_mut().thumbs.clear();
+        h.run_steps(2);
+        use egui_kittest::kittest::Queryable as _;
+        h.get_by_label("Picture: click to load").click();
+        h.run_steps(2);
+        let asked: Vec<MsgCmd> = rx.try_iter().collect();
+        assert!(
+            asked.iter().any(|c| matches!(
+                c,
+                MsgCmd::Thumb {
+                    part_id: 301,
+                    full: true
+                }
+            )),
+            "{asked:?}"
+        );
+        // privacy mode: nothing loaded, nothing asked
+        h.state_mut().thumbs.clear();
+        h.state_mut().caps.thumbnails = true;
+        h.state_mut().privacy = true;
+        h.run_steps(3);
+        assert!(
+            !rx.try_iter().any(|c| matches!(c, MsgCmd::Thumb { .. })),
+            "a picture asked for in privacy mode"
+        );
+    }
+
+    /// The whole phone's search (the companion's store) and Open on the
+    /// phone: by capability, each a command to the worker.
+    #[test]
+    fn the_phone_is_searched_and_a_conversation_opened_on_it() {
+        use egui_kittest::kittest::Queryable as _;
+        let (mut m, rx) = sending_pane();
+        m.caps.search = true;
+        m.search = "station".into();
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1200.0, 700.0])
+            .build_ui_state(|ui, m: &mut MessagesPane| m.threads_view(ui), m);
+        h.run_steps(2);
+        h.get_by_label("Search the whole phone").click();
+        h.run_steps(2);
+        assert!(
+            rx.try_iter()
+                .any(|c| c == MsgCmd::SearchPhone("station".into()))
+        );
+        let mut hit = msg(77, 1_764_150_000_000);
+        hit.thread_id = 1;
+        hit.body = "See you at the station".into();
+        h.state_mut().event(MsgEvent::Found {
+            query: "station".into(),
+            result: Ok(vec![hit]),
+        });
+        h.run_steps(2);
+        let all = painted(h.output()).join("\n");
+        assert!(all.contains("On the phone: 1"), "{all}");
+        // a click on the hit opens its conversation
+        h.get_by_label("See you at the station").click();
+        h.run_steps(2);
+        assert_eq!(h.state().selected, Some(1));
+        while rx.try_recv().is_ok() {}
+        h.get_by_label("Open on the phone").click();
+        h.run_steps(2);
+        assert!(rx.try_iter().any(|c| c == MsgCmd::OpenThread(1)));
     }
 }

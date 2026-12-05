@@ -5,7 +5,7 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.2.0-preview.1 - unreleased
+## 0.2.0-preview.1 - 2026-12-05
 
 A preview of 0.2.0: the live view much faster (H.264, the ADB fast
 mode), the phone's camera and apps in windows of their own, keyboard and

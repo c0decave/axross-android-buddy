@@ -23,6 +23,10 @@ pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 /// ([`Trust::accept`]).
 pub const PINNED: &[(&str, &str)] = &[
     (
+        "0.3.0",
+        "4c045e0b84cd19efa99c5774bac26ad33abd76992affb894cca6b5891d092a96",
+    ),
+    (
         "0.2.1",
         "d66ccee8439594c6f1ec503477e4c537f3869d1104ef8c3bc04b8f55d8bd40f0",
     ),

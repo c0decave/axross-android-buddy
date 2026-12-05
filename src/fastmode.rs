@@ -36,7 +36,10 @@ pub const MIRROR_RELEASE: &str = "0.3.0";
 /// Empty until the companion release that carries the helper is out: the
 /// fast mode is then unavailable, and a release build of the buddy is
 /// refused (src/lib.rs).
-pub const PINNED: &[(&str, &str)] = &[];
+pub const PINNED: &[(&str, &str)] = &[(
+    "0.3.0",
+    "1094f3e7f3ae2bbfc21232c48469acadf5ce0fcec99d5c79a4c86cfc6a8b8812",
+)];
 
 pub const MAIN_CLASS: &str = "io.github.c0decave.axross.mirror.Main";
 /// The largest jar taken.

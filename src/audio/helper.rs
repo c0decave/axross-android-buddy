@@ -31,7 +31,10 @@ pub const AUDIO_RELEASE: &str = "0.3.0";
 /// Empty until the companion release that carries the helper is out: phone
 /// audio is then unavailable (the window says why), and a release build of
 /// the buddy is refused (src/lib.rs).
-pub const PINNED: &[(&str, &str)] = &[];
+pub const PINNED: &[(&str, &str)] = &[(
+    "0.3.0",
+    "64d52b1954ee82c450a5cf7ba6978c0369429dc6d5fbb05962b1d1491d9c704b",
+)];
 
 pub const MAIN_CLASS: &str = "io.github.c0decave.axross.audio.Main";
 /// The largest jar taken.

@@ -41,7 +41,10 @@ pub const DISPLAY_RELEASE: &str = "0.3.0";
 /// Empty until the companion release that carries the helper is out: the
 /// switch then says why it is unavailable, and a release build of the
 /// buddy is refused (src/lib.rs).
-pub const PINNED: &[(&str, &str)] = &[];
+pub const PINNED: &[(&str, &str)] = &[(
+    "0.3.0",
+    "deb550f5fb12908758373350e6c1c88c112181c7eb502acfe46f5b3aff737d6c",
+)];
 
 pub const MAIN_CLASS: &str = "io.github.c0decave.axross.display.Main";
 /// The largest jar taken.

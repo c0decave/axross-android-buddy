@@ -192,7 +192,10 @@ fn under(path: &[u8], package: &str) -> bool {
 }
 
 /// The pax records `path`, `linkpath` and `size` of an extended header.
-fn pax(data: &[u8]) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, Option<u64>), String> {
+/// A pax header's `path`, `linkpath` and `size` (each where it has one).
+type PaxRecords = (Option<Vec<u8>>, Option<Vec<u8>>, Option<u64>);
+
+fn pax(data: &[u8]) -> Result<PaxRecords, String> {
     let (mut path, mut link, mut size) = (None, None, None);
     let mut rest = data;
     while !rest.is_empty() && rest[0] != 0 {
@@ -445,7 +448,10 @@ fn seal(h: &mut [u8; BLOCK]) {
 /// The members of an archive [`build`] (or tar) wrote: (path, kind, link,
 /// data), in order - for the fake phones' `tar -x` and the tests. Long
 /// names and pax paths taken; nothing checked beyond the format.
-pub fn members(mut b: &[u8]) -> Result<Vec<(Vec<u8>, u8, Vec<u8>, Vec<u8>)>, String> {
+/// A member: its name, its type flag, its link target and its data.
+pub type Member = (Vec<u8>, u8, Vec<u8>, Vec<u8>);
+
+pub fn members(mut b: &[u8]) -> Result<Vec<Member>, String> {
     let mut out = Vec::new();
     let mut long_name = None;
     let mut long_link = None;

@@ -514,11 +514,14 @@ pub fn parse_media_owners(text: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
+/// Each file's name and the package that owns it (None: no owner known).
+pub type MediaOwners = Vec<(String, Option<String>)>;
+
 /// Which app made each `magisk_patched*` file of Download, as the phone's
 /// media store says (Android 10+: `owner_package_name`). None when the
 /// phone has no such column (Android 9 and older); an error when it should
 /// have one and does not answer.
-pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<Vec<(String, Option<String>)>>> {
+pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<MediaOwners>> {
     let out = dev.run(
         &Cmd::new("content")
             .lit("query")

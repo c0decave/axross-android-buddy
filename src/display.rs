@@ -381,7 +381,7 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
             "turning the screen off needs Android 8 or newer (this phone: API {sdk})"
         ));
     }
-    let jar = match crate::companion_update::phone_jar(dev, "display") {
+    let jar = match crate::companion_update::phone_jar(dev, "display", cancel) {
         Some(jar) => jar,
         None => find_jar()?,
     };

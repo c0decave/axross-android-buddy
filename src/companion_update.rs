@@ -763,17 +763,36 @@ pub fn jar_listed(version: &str, name: &str, jar: &[u8]) -> bool {
     setup::verified_file(version, name).is_some_and(|d| d == get::sha256(jar))
 }
 
+/// The oldest helper of *kind* taken from a signed companion release: the
+/// version this build pins (an older release's jar - say one with a since
+/// fixed bug - is never taken beside the pin: review 020-security L4).
+pub fn min_helper(kind: &str) -> Option<Version> {
+    Version::parse(match kind {
+        "audio" => crate::audio::helper::AUDIO_RELEASE,
+        "mirror" => crate::fastmode::MIRROR_RELEASE,
+        "display" => crate::display::DISPLAY_RELEASE,
+        _ => return None,
+    })
+}
+
 /// Whether *jar* is a helper of *kind* (`axross-adb-<kind>-X.Y.Z.jar`)
-/// that the signed `SHA256SUMS` of a verified companion release lists:
-/// trusted beside the helper's own hash pin (audio::helper, fastmode,
-/// display `verify`).
+/// that the signed `SHA256SUMS` of a verified companion release lists as
+/// its own (the jar's version is the release's), of a version not older
+/// than the helper this build pins ([`min_helper`]): trusted beside the
+/// helper's own hash pin (audio::helper, fastmode, display `verify`).
 pub fn jar_trusted(kind: &str, jar: &[u8]) -> bool {
+    let Some(min) = min_helper(kind) else {
+        return false;
+    };
     let d = get::sha256(jar);
     let prefix = format!("axross-adb-{kind}-");
     setup::verified().iter().any(|r| {
-        r.files
-            .iter()
-            .any(|(n, h)| *h == d && n.starts_with(&prefix) && n.ends_with(".jar"))
+        r.files.iter().any(|(n, h)| {
+            *h == d
+                && n.strip_prefix(&prefix)
+                    .and_then(|v| v.strip_suffix(".jar"))
+                    .is_some_and(|v| v == r.version && Version::parse(v).is_some_and(|v| v >= min))
+        })
     })
 }
 
@@ -783,8 +802,8 @@ pub fn jar_trusted(kind: &str, jar: &[u8]) -> bool {
 /// release's signed `SHA256SUMS` (None: the phone's companion is no
 /// verified release, or its jar is not kept - the helper's own pinned jar
 /// is then looked for).
-pub fn phone_jar(dev: &Device, kind: &str) -> Option<Vec<u8>> {
-    let p = read_phone(dev, false, &Cancel::new()).ok()??;
+pub fn phone_jar(dev: &Device, kind: &str, cancel: &Cancel) -> Option<Vec<u8>> {
+    let p = read_phone(dev, false, cancel).ok()??;
     let v = p.version.filter(|_| p.known)?.to_string();
     let jar = cached_jar(&v, kind).map(|(_, b)| b);
     if jar.is_some() {
@@ -929,7 +948,7 @@ pub fn read_phone(
                 .lit("path")
                 .arg(setup::PACKAGE)
                 .map_err(|e| e.to_string())?,
-            &Ctl::timeout(SHORT),
+            &Ctl::timeout(SHORT).with_cancel(cancel),
         )
         .map_err(|e| e.to_string())?;
     let Some(base) = out
@@ -954,7 +973,7 @@ pub fn read_phone(
                     .lit("--")
                     .path(base)
                     .map_err(|e| e.to_string())?,
-                &Ctl::timeout(std::time::Duration::from_secs(30)),
+                &Ctl::timeout(std::time::Duration::from_secs(30)).with_cancel(cancel),
             )
             .map_err(|e| e.to_string())?;
         let text = out.stdout_text();
@@ -1015,6 +1034,36 @@ pub fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (review 020-security L4) a helper jar from a signed companion
+    /// release is taken only as that release's own jar, and only when it is
+    /// not older than the helper this build pins.
+    #[test]
+    fn only_a_current_releases_own_jar_is_trusted() {
+        let (old, new, relisted) = (
+            b"PK old helper".as_slice(),
+            b"PK new helper".as_slice(),
+            b"PK an older jar listed again".as_slice(),
+        );
+        setup::add_verified(
+            "0.2.97",
+            [7; 32],
+            vec![("axross-adb-audio-0.2.97.jar".into(), get::sha256(old))],
+        );
+        setup::add_verified(
+            "0.3.97",
+            [8; 32],
+            vec![
+                ("axross-adb-audio-0.3.97.jar".into(), get::sha256(new)),
+                ("axross-adb-audio-0.2.96.jar".into(), get::sha256(relisted)),
+            ],
+        );
+        assert!(!jar_trusted("audio", old), "older than the pinned helper");
+        assert!(jar_trusted("audio", new));
+        assert!(!jar_trusted("mirror", new), "another helper's name");
+        assert!(!jar_trusted("audio", relisted), "not the release's own version");
+        assert!(!jar_trusted("nothing", new));
+    }
 
     /// (review 020-robustness I3) a quit mid-write leaves a part file: the
     /// next read of the cache removes it when old, and nothing else.

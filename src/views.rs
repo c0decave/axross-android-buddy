@@ -156,8 +156,8 @@ fn run(
     cmds: &Receiver<ViewCmd>,
     cancel: &Cancel,
 ) -> String {
-    let Some(jar) =
-        crate::companion_update::phone_jar(dev, "mirror").or_else(crate::fastmode::find_jar)
+    let Some(jar) = crate::companion_update::phone_jar(dev, "mirror", cancel)
+        .or_else(crate::fastmode::find_jar)
     else {
         return format!(
             "the fast mode's helper ({}) is not here: it comes with the program's release, or download it in the Screen tab",

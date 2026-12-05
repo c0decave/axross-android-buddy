@@ -186,9 +186,17 @@ pub fn download() -> Result<PathBuf, String> {
         if let Some(d) = path.parent() {
             std::fs::create_dir_all(d).map_err(|e| format!("the cache folder: {e}"))?;
         }
-        let tmp = path.with_extension("part");
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("the cache folder: {e}"))?;
-        std::fs::rename(&tmp, &path).map_err(|e| format!("the cache folder: {e}"))?;
+        // (a part file of its own, O_EXCL and 0600, then renamed: never
+        // written through a file someone put there - review 020-security I4)
+        let dir = path
+            .parent()
+            .ok_or("no cache folder to keep the helper in")?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or("no cache folder to keep the helper in")?;
+        crate::companion_update::write_new(dir, name, &bytes)
+            .map_err(|e| format!("the cache folder: {e}"))?;
         Ok(path)
     }
     #[cfg(not(feature = "net"))]

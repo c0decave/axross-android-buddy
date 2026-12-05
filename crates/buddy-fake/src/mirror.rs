@@ -108,8 +108,13 @@ pub struct FakeMirror {
     /// Starts, and clients served.
     pub starts: u32,
     pub served: u32,
-    /// The control messages received, of every session: (type, payload).
+    /// The control messages received, of every session: (type, payload) -
+    /// input past its DEADLINE is not among them (it was not done).
     pub controls: Vec<(u8, Vec<u8>)>,
+    /// Input that came past its DEADLINE and was not done.
+    pub late: u32,
+    /// DEADLINE messages received (not among `controls`).
+    pub deadlines: u32,
     /// Pictures a second it sends (at most).
     pub fps: u32,
     /// Its stderr lines before READY (adbd's exec: mixes them in).
@@ -141,6 +146,8 @@ impl Default for FakeMirror {
             starts: 0,
             served: 0,
             controls: Vec::new(),
+            late: 0,
+            deadlines: 0,
             fps: 60,
             stderr_first: 1,
             sdk: 35,
@@ -417,7 +424,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
             .cloned()
             .unwrap_or_else(|| "display".into());
         let control = arg("control") != "0";
-        let mut caps: u16 = 0x01 | 0x40;
+        // (CLOCK, and DEADLINE as companion 0.3.1's helper)
+        let mut caps: u16 = 0x01 | 0x40 | 0x400;
         match source.as_str() {
             "camera" => caps |= 0x80,
             "app" => caps |= 0x100 | 0x1e,
@@ -542,6 +550,10 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
         let cams2 = cameras.clone();
         thread::spawn(move || {
             let mut head = [0u8; 3];
+            // (DEADLINE: input read past it is not done - a release is, if
+            // its press was; companion 0.3.1's Deadline)
+            let mut deadline: Option<u64> = None;
+            let mut pressed: std::collections::BTreeSet<u8> = Default::default();
             let error = |t: u8, text: &str| {
                 let mut p = vec![t];
                 p.extend_from_slice(text.as_bytes());
@@ -552,6 +564,36 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
                 let mut body = vec![0u8; len];
                 if rd.read_exact(&mut body).is_err() {
                     break;
+                }
+                if head[0] == 14 && body.len() == 8 {
+                    deadline = Some(u64::from_be_bytes(body[..8].try_into().unwrap()));
+                    phone.lock().unwrap().mirror.deadlines += 1;
+                    continue;
+                }
+                let late = deadline.is_some_and(|d| crate::screen::now_us() > d);
+                if late {
+                    let release = match head[0] {
+                        1 if body.len() == 8 => {
+                            matches!(body[0], 1 | 3) && pressed.contains(&body[1])
+                        }
+                        2 if body.len() == 13 => body[0] == 1,
+                        _ => false,
+                    };
+                    if matches!(head[0], 1 | 2 | 3 | 4 | 12) && !release {
+                        phone.lock().unwrap().mirror.late += 1;
+                        continue;
+                    }
+                }
+                if head[0] == 1 && body.len() == 8 {
+                    match body[0] {
+                        0 => {
+                            pressed.insert(body[1]);
+                        }
+                        1 | 3 => {
+                            pressed.remove(&body[1]);
+                        }
+                        _ => {}
+                    }
                 }
                 let mut ph = phone.lock().unwrap();
                 let s = &mut ph.mirror.sessions[index];

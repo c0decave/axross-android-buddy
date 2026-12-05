@@ -305,7 +305,7 @@ impl Session<'_> {
     /// the view ends (Some: why).
     // gui-worker: the view's worker
     fn heartbeat(&mut self) -> Option<String> {
-        use crate::link::{HELPER_GIVE_UP, HELPER_PING_AFTER, STALE_AFTER};
+        use crate::link::{HELPER_GIVE_UP, HELPER_PING_AFTER, HELPER_STALE_AFTER};
         if !self.fs.has(wire::CAP_CLOCK) {
             // (a helper that answers no PING: a still picture is no sign)
             return None;
@@ -327,7 +327,7 @@ impl Session<'_> {
             );
             return Some("no answer from the phone".into());
         }
-        if silent >= STALE_AFTER {
+        if silent >= HELPER_STALE_AFTER {
             self.fs.drop_queued();
             let secs = silent.as_secs();
             if !self.stale || secs != self.said_silent {

@@ -259,6 +259,12 @@ pub const HELPER_PING_AFTER: Duration = Duration::from_secs(2);
 /// picture is called stale from [`STALE_AFTER`] on).
 pub const HELPER_GIVE_UP: Duration = Duration::from_secs(15);
 
+/// The fast mode's and the views' stale point: the helper answers a PING
+/// at once, so silence this long - the PING of HELPER_PING_AFTER
+/// unanswered for 1.5 s - is a stale picture (confirmation review M3: 7 s
+/// left a frozen picture "Streaming" while taps were made).
+pub const HELPER_STALE_AFTER: Duration = Duration::from_millis(3500);
+
 /// Read silence on the screen session after which the picture counts as
 /// stale: the heartbeat's ping went and was not answered at once.
 pub const STALE_AFTER: Duration =
@@ -1406,7 +1412,7 @@ impl Supervisor {
             // (review 020-robustness M1) the heartbeat, as the companion's
             // live view has it (chaos BUG-06/BUG-15): a helper that sent
             // nothing for HELPER_PING_AFTER is asked (it answers a PING at
-            // once, before any picture); unanswered until STALE_AFTER, the
+            // once, before any picture); unanswered until HELPER_STALE_AFTER, the
             // picture is stale - never "Streaming" over it - input is
             // paused and what was queued for the phone dropped; silent
             // until HELPER_GIVE_UP, the session ends and is made again
@@ -1424,7 +1430,7 @@ impl Supervisor {
                     fs.drop_queued();
                     break Outcome::Again(format!("no answer from the phone for {secs} s"));
                 }
-                if silent >= STALE_AFTER {
+                if silent >= HELPER_STALE_AFTER {
                     let secs = silent.as_secs();
                     if !self.stale {
                         log::info!("fast mode: the heartbeat went unanswered ({secs} s silent)");

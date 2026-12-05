@@ -172,10 +172,19 @@ fn m1_the_fast_mode_notices_a_silent_phone_and_drops_stale_input() {
         l.set_flow(Dir::Up, Flow::Hold);
     }
     let t = Instant::now();
-    let mut tapped = false;
+    // (confirmation review M3) taps early in the silence, while the
+    // picture still looks live (the deadline on the phone side catches
+    // these), after it was called stale (dropped here), and late
+    let mut taps = vec![
+        Duration::from_millis(1500),
+        Duration::from_millis(2500),
+        Duration::from_secs(4),
+        Duration::from_secs(8),
+    ];
     let mut left_streaming = None;
     while t.elapsed() < Duration::from_secs(20) {
-        if !tapped && t.elapsed() > Duration::from_secs(8) {
+        if taps.first().is_some_and(|d| t.elapsed() > *d) {
+            taps.remove(0);
             let c = g.app.sessions[&key].screen.view_rect.unwrap().center();
             g.events = vec![
                 egui::Event::PointerMoved(c),
@@ -193,7 +202,6 @@ fn m1_the_fast_mode_notices_a_silent_phone_and_drops_stale_input() {
                 pressed: false,
                 modifiers: Default::default(),
             }];
-            tapped = true;
         }
         g.frame();
         let st = g.app.sessions[&key].screen.state;
@@ -226,8 +234,18 @@ fn m1_the_fast_mode_notices_a_silent_phone_and_drops_stale_input() {
     g.app.sessions.get_mut(&key).unwrap().screen.stop();
     g.for_time_(Duration::from_millis(500));
     assert!(
-        left_streaming.is_some(),
-        "20 s without a byte from the helper: still {state:?} (no heartbeat check in the fast mode)"
+        left_streaming.is_some_and(|d| d < Duration::from_secs(5)),
+        "20 s without a byte from the helper: {state:?}, left Streaming at {left_streaming:?} (the heartbeat calls it stale at 3.5 s)"
+    );
+    let (late, deadlines) = {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        (p.mirror.late, p.mirror.deadlines)
+    };
+    assert!(deadlines > 0, "input went with its deadline");
+    assert!(
+        late > 0,
+        "the early taps came past their deadline and were not done"
     );
     assert_eq!(
         at_phone_after, at_phone_before,
@@ -298,9 +316,11 @@ fn a_view_notices_a_silent_phone_and_ends() {
             .as_deref()
             .is_some_and(|n| n.contains("no answer from the phone"))
     });
+    // (stale once the heartbeat's PING went unanswered: 3.5 s -
+    // confirmation review M3 - never at the first quiet moment)
     assert!(
-        t.elapsed() >= Duration::from_secs(5),
-        "said stale too early: {:?}",
+        t.elapsed() >= Duration::from_secs(3) && t.elapsed() < Duration::from_secs(6),
+        "said stale at {:?}",
         t.elapsed()
     );
     assert!(h.send(ViewCmd::Touch(

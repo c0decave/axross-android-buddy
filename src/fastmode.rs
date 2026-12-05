@@ -250,6 +250,9 @@ pub mod wire {
     pub const CAP_DISPLAY: u16 = 0x100;
     /// /dev/uhid could be opened: HID devices work.
     pub const CAP_UHID: u16 = 0x200;
+    /// DEADLINE is taken: input past its deadline is not done (companion
+    /// 0.3.1's helper; confirmation review M3).
+    pub const CAP_DEADLINE: u16 = 0x400;
 
     /// SOURCE's kinds.
     pub const SOURCE_DISPLAY: u8 = 0;
@@ -495,6 +498,25 @@ pub mod wire {
             report: Vec<u8>,
         },
         HidClose(u16),
+        /// The deadline of the input that follows, in the helper's clock
+        /// (System.nanoTime() / 1000, PONG's): input the helper reads after
+        /// it is not done (a release is, a HID report becomes the device's
+        /// neutral one) - CAP_DEADLINE.
+        Deadline(u64),
+    }
+
+    impl Control {
+        /// Input the phone's user would see done: what a deadline covers.
+        pub fn is_input(&self) -> bool {
+            matches!(
+                self,
+                Control::Touch { .. }
+                    | Control::Key { .. }
+                    | Control::Text(_)
+                    | Control::Scroll { .. }
+                    | Control::HidInput { .. }
+            )
+        }
     }
 
     /// A fraction 0..1 as the wire's u16.
@@ -569,6 +591,7 @@ pub mod wire {
                     (12, p)
                 }
                 Control::HidClose(id) => (13, id.to_be_bytes().to_vec()),
+                Control::Deadline(us) => (14, us.to_be_bytes().to_vec()),
             };
             let mut out = vec![t];
             out.extend_from_slice(&(p.len() as u16).to_be_bytes());
@@ -724,6 +747,9 @@ pub struct FastSession {
     ctl_rx: Receiver<Vec<u8>>,
     /// When the helper's last packet came (any packet: a picture, a PONG).
     last_packet: Arc<Mutex<Instant>>,
+    /// The helper's clock against this side's (from the PONGs): what input
+    /// deadlines are written in.
+    clock: Arc<HelperClock>,
     closed: Arc<AtomicBool>,
     reason: Arc<Mutex<Option<String>>>,
     sock: Conn,
@@ -747,8 +773,11 @@ impl FastSession {
     }
 
     /// A control message (never waits: a full queue drops it, said false).
+    /// Input goes with its deadline where the helper takes one
+    /// ([`HelperClock::stamp`]).
     pub fn send(&self, c: &wire::Control) -> bool {
-        self.ctl.try_send(c.bytes()).is_ok()
+        let deadline = self.has(wire::CAP_DEADLINE);
+        self.ctl.try_send(self.clock.stamp(c, deadline)).is_ok()
     }
 
     pub fn has(&self, cap: u16) -> bool {
@@ -770,18 +799,81 @@ impl FastSession {
     /// A sender of control messages for another thread (a gamepad's
     /// reader): never waits either.
     pub fn sender(&self) -> ControlSender {
-        ControlSender(self.ctl.clone())
+        ControlSender(
+            self.ctl.clone(),
+            self.clock.clone(),
+            self.has(wire::CAP_DEADLINE),
+        )
     }
 }
 
 /// Control messages from another thread than the session's owner.
 #[derive(Clone)]
-pub struct ControlSender(Sender<Vec<u8>>);
+pub struct ControlSender(Sender<Vec<u8>>, Arc<HelperClock>, bool);
 
 impl ControlSender {
     /// Never waits: a full queue drops it, said false.
     pub fn send(&self, c: &wire::Control) -> bool {
-        self.0.try_send(c.bytes()).is_ok()
+        self.0.try_send(self.1.stamp(c, self.2)).is_ok()
+    }
+}
+
+/// How long input may take to reach the helper and still be done
+/// (confirmation review M3): a tap made before a silent drop is never done
+/// when the link comes back.
+pub const INPUT_DEADLINE: Duration = Duration::from_millis(1500);
+
+/// The helper's clock (µs of System.nanoTime) against this side's: the
+/// largest `phone - here` of the PONGs seen - a PONG that waited on the
+/// way only makes it smaller, so the largest is the nearest.
+#[derive(Debug)]
+pub struct HelperClock {
+    epoch: Instant,
+    offset: Mutex<Option<i128>>,
+}
+
+impl HelperClock {
+    pub fn new() -> HelperClock {
+        HelperClock {
+            epoch: Instant::now(),
+            offset: Mutex::new(None),
+        }
+    }
+
+    /// A PONG's phone time, as it came at `at`.
+    pub fn pong(&self, phone_us: u64, at: Instant) {
+        let here = at.saturating_duration_since(self.epoch).as_micros() as i128;
+        let o = i128::from(phone_us) - here;
+        let mut g = self.offset.lock().unwrap();
+        *g = Some(g.map_or(o, |old| old.max(o)));
+    }
+
+    /// The helper's time `ahead` from now, once a PONG came.
+    pub fn phone_time_in(&self, ahead: Duration) -> Option<u64> {
+        let o = (*self.offset.lock().unwrap())?;
+        let here = self.epoch.elapsed().as_micros() as i128 + ahead.as_micros() as i128;
+        u64::try_from(here + o).ok()
+    }
+
+    /// A control message's bytes; input preceded by its DEADLINE when the
+    /// helper takes one (`deadline`) and its clock is known (without a
+    /// PONG yet, input goes as before).
+    pub fn stamp(&self, c: &wire::Control, deadline: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        if deadline
+            && c.is_input()
+            && let Some(us) = self.phone_time_in(INPUT_DEADLINE)
+        {
+            out = wire::Control::Deadline(us).bytes();
+        }
+        out.extend_from_slice(&c.bytes());
+        out
+    }
+}
+
+impl Default for HelperClock {
+    fn default() -> HelperClock {
+        HelperClock::new()
     }
 }
 
@@ -992,6 +1084,7 @@ pub fn start(
     let cameras = Arc::new(Mutex::new(None));
     let source = Arc::new(Mutex::new(None));
     let last_packet = Arc::new(Mutex::new(Instant::now()));
+    let clock = Arc::new(HelperClock::new());
     // the reader
     {
         let mut rd = sock
@@ -1005,6 +1098,7 @@ pub fn start(
         );
         let to = Shared {
             last_packet: last_packet.clone(),
+            clock: clock.clone(),
             format: format.clone(),
             cameras: cameras.clone(),
             source: source.clone(),
@@ -1075,6 +1169,7 @@ pub fn start(
         ctl: ctl_tx,
         ctl_rx: queued,
         last_packet,
+        clock,
         closed,
         reason,
         sock,
@@ -1149,6 +1244,7 @@ impl ReadSome for &[u8] {
 /// Where the reader puts what is not a picture.
 struct Shared {
     last_packet: Arc<Mutex<Instant>>,
+    clock: Arc<HelperClock>,
     format: Arc<Mutex<Option<wire::Format>>>,
     cameras: Arc<Mutex<Option<Vec<wire::Camera>>>>,
     source: Arc<Mutex<Option<wire::Source>>>,
@@ -1217,7 +1313,9 @@ fn read_loop(
             wire::PONG if p.len() >= 16 => {
                 let echo = u64::from_be_bytes(p[..8].try_into().unwrap());
                 let now = u64::from_be_bytes(p[8..16].try_into().unwrap());
-                let _ = to.pongs.try_send((echo, now, Instant::now()));
+                let at = Instant::now();
+                to.clock.pong(now, at);
+                let _ = to.pongs.try_send((echo, now, at));
             }
             wire::BYE => {
                 let why: String = String::from_utf8_lossy(&p).chars().take(80).collect();
@@ -1238,7 +1336,9 @@ fn read_loop(
 
 #[cfg(test)]
 mod tests {
+    use super::HelperClock;
     use super::wire::*;
+    use std::time::{Duration, Instant};
 
     fn answer(b: &[u8]) -> String {
         let mut r: &[u8] = b;
@@ -1347,6 +1447,45 @@ mod tests {
         assert_eq!(c(Control::MaxSize(720)), h("07 0002 02d0"));
         assert_eq!(c(Control::Ping(0x2a)), h("08 0008 000000000000002a"));
         assert_eq!(c(Control::Bye), h("09 0000"));
+        // (confirmation review M3: the companion's DeadlineTest vector)
+        assert_eq!(
+            c(Control::Deadline(0x0102030405)),
+            h("0e 0008 0000000102030405")
+        );
+    }
+
+    /// Input goes with a DEADLINE once a PONG told the helper's clock -
+    /// only input, only where the helper takes it.
+    #[test]
+    fn input_is_stamped_with_its_deadline() {
+        let clock = HelperClock::new();
+        let tap = Control::Touch {
+            action: Touch::Down,
+            pointer: 0,
+            x: 1,
+            y: 2,
+            pressure: 3,
+        };
+        // (no PONG yet: as before)
+        assert_eq!(clock.stamp(&tap, true), tap.bytes());
+        clock.pong(10_000_000, Instant::now());
+        let b = clock.stamp(&tap, true);
+        assert_eq!(&b[..3], &[14, 0, 8]);
+        let d = u64::from_be_bytes(b[3..11].try_into().unwrap());
+        assert!((11_400_000..=11_600_000).contains(&d), "{d}");
+        assert_eq!(&b[11..], &tap.bytes()[..]);
+        // (not input, or a helper without DEADLINE: unchanged)
+        assert_eq!(
+            clock.stamp(&Control::Ping(1), true),
+            Control::Ping(1).bytes()
+        );
+        assert_eq!(clock.stamp(&tap, false), tap.bytes());
+        // (a PONG that waited on the way does not move the clock back)
+        clock.pong(10_000_000, Instant::now() + Duration::from_secs(1));
+        let again = u64::from_be_bytes(clock.stamp(&tap, true)[3..11].try_into().unwrap());
+        assert!(again >= d, "{again} < {d}");
+        let hl = hello(&h("41584d52 0001 0440 302e332e30")).unwrap();
+        assert_eq!(hl.caps, CAP_CLOCK | CAP_DEADLINE);
     }
 
     /// The camera, app-display and HID vectors (the companion's WireTest

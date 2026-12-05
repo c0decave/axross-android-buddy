@@ -1061,7 +1061,10 @@ mod tests {
         assert!(!jar_trusted("audio", old), "older than the pinned helper");
         assert!(jar_trusted("audio", new));
         assert!(!jar_trusted("mirror", new), "another helper's name");
-        assert!(!jar_trusted("audio", relisted), "not the release's own version");
+        assert!(
+            !jar_trusted("audio", relisted),
+            "not the release's own version"
+        );
         assert!(!jar_trusted("nothing", new));
     }
 

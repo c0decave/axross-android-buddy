@@ -133,6 +133,15 @@ fn a_camera_view_streams_switches_and_ends_with_its_window() {
         assert_eq!(s[0].args.get("control").map(String::as_str), Some("0"));
         assert_eq!(s[0].camera.as_deref(), Some("0"));
     }
+    // (the camera list is its own packet: it may come after the first
+    // picture on a slow runner)
+    g.until(Duration::from_secs(10), "the camera list", |a| {
+        a.sessions[&key]
+            .views
+            .windows
+            .iter()
+            .any(|w| w.info.cameras.len() == 2)
+    });
     let w = window(&g, &key, v).unwrap();
     assert_eq!(w.kind, ViewKind::Camera);
     assert_eq!(w.info.cameras.len(), 2);

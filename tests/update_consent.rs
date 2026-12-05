@@ -77,6 +77,10 @@ fn nothing_is_checked_without_consent() {
         Settings {
             update_check: Some(true),
             update_checked: Some(now - 3600),
+            // (the companion's own daily check too: consent given, but
+            // checked an hour ago - with the companion key pinned it would
+            // otherwise ask GitHub here, as it should)
+            companion_checked: Some(now - 3600),
             ..Default::default()
         },
         false,

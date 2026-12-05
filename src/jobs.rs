@@ -291,6 +291,10 @@ const STREAMS: &[&str] = &[
     // report for minutes: src/display.rs, src/bugreport.rs)
     "display",
     "bugreport",
+    // (a camera's or an app's window, for as long as it is open:
+    // src/views.rs - never a pool slot for its whole life, review
+    // 020-robustness I1)
+    "view",
 ];
 
 /// Changes the user asked for: closing the program does not cancel them -
@@ -405,6 +409,22 @@ pub struct Jobs {
     sched: Scheduler,
 }
 
+/// What [`Jobs::spawn_or`] runs when its job did not end normally.
+type AbortFn = Box<dyn FnOnce(&Jobs) + Send>;
+
+/// Runs its callback when dropped armed (a panic unwinding through the
+/// job, or the job dropped unrun).
+struct Aborted(Option<(Jobs, AbortFn)>);
+
+impl Drop for Aborted {
+    // gui-worker: dropped on the job's thread (or the runtime's, unrun)
+    fn drop(&mut self) {
+        if let Some((jobs, f)) = self.0.take() {
+            f(&jobs);
+        }
+    }
+}
+
 /// Held while a critical change runs (see [`Jobs::critical`]).
 pub struct CriticalGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 
@@ -481,6 +501,26 @@ impl Jobs {
         );
     }
 
+    /// [`Jobs::spawn`], and `aborted` when `f` did not end normally - it
+    /// panicked, or it never ran (the program closed first): a feature's
+    /// own busy flag is cleared then too, never left set for the rest of
+    /// the run (review 020-robustness I4). `aborted` runs on the job's
+    /// thread, or wherever the never-run job is dropped (the GUI thread
+    /// too): it must never wait - send with [`Jobs::post`].
+    pub fn spawn_or(
+        &self,
+        name: &'static str,
+        f: impl FnOnce(&Jobs) + Send + 'static,
+        aborted: impl FnOnce(&Jobs) + Send + 'static,
+    ) {
+        let guard = Aborted(Some((self.clone(), Box::new(aborted))));
+        self.spawn(name, move |jobs| {
+            let mut guard = guard;
+            f(jobs);
+            guard.0 = None;
+        });
+    }
+
     /// The scheduler the jobs run on.
     pub fn scheduler(&self) -> &Scheduler {
         &self.sched
@@ -518,6 +558,16 @@ impl Jobs {
                 Err(SendTimeoutError::Disconnected(_)) => return false,
             }
         }
+    }
+
+    /// Sends an event without waiting (a full channel drops it, said
+    /// false): for [`Jobs::spawn_or`]'s `aborted`, which may run anywhere.
+    pub fn post(&self, ev: Event) -> bool {
+        let ok = self.tx.try_send(ev).is_ok();
+        if ok {
+            self.ctx.request_repaint();
+        }
+        ok
     }
 
     /// Work that could not start or ended by an internal error since the

@@ -383,56 +383,68 @@ impl BackupPane {
         });
         self.outcome = None;
         let (key, dev) = (key.clone(), dev.clone());
-        jobs.spawn("backup", move |jobs| {
-            let send = |ev| {
+        let aborted_key = key.clone();
+        jobs.spawn_or(
+            "backup",
+            move |jobs| {
+                let send = |ev| {
+                    jobs.send(
+                        Event::Backup {
+                            key: key.clone(),
+                            ev,
+                        },
+                        Some(&cancel),
+                    );
+                };
+                let plan = backup::plan(&dev, &id, &st.config, &cancel, &mut |s| {
+                    send(BackupEvent::Status(s.to_owned()))
+                });
+                if dry {
+                    jobs.send(
+                        Event::Backup {
+                            key: key.clone(),
+                            ev: BackupEvent::Planned(plan),
+                        },
+                        None,
+                    );
+                    return;
+                }
+                let r = plan.and_then(|plan| {
+                    // (marked unfinished first: a kill mid-run is seen next time)
+                    let mut st2 = st.clone();
+                    st2.interrupted = true;
+                    let _ = backup::save_state(&id, &st2);
+                    let mut last = Instant::now();
+                    let r = backup::run(&dev, plan, backup::LANES, &cancel, &mut |p| {
+                        if last.elapsed().as_millis() >= 100 || p.files_done == p.files_total {
+                            last = Instant::now();
+                            send(BackupEvent::Progress(p.clone()));
+                        }
+                    });
+                    if let Ok(o) = &r {
+                        st2.interrupted = o.stopped.is_some();
+                        st2.last = Some((o.summary(), backup::now_secs() as u64));
+                        let _ = backup::save_state(&id, &st2);
+                    }
+                    r
+                });
                 jobs.send(
                     Event::Backup {
-                        key: key.clone(),
-                        ev,
-                    },
-                    Some(&cancel),
-                );
-            };
-            let plan = backup::plan(&dev, &id, &st.config, &cancel, &mut |s| {
-                send(BackupEvent::Status(s.to_owned()))
-            });
-            if dry {
-                jobs.send(
-                    Event::Backup {
-                        key: key.clone(),
-                        ev: BackupEvent::Planned(plan),
+                        key,
+                        ev: BackupEvent::Done(r),
                     },
                     None,
                 );
-                return;
-            }
-            let r = plan.and_then(|plan| {
-                // (marked unfinished first: a kill mid-run is seen next time)
-                let mut st2 = st.clone();
-                st2.interrupted = true;
-                let _ = backup::save_state(&id, &st2);
-                let mut last = Instant::now();
-                let r = backup::run(&dev, plan, backup::LANES, &cancel, &mut |p| {
-                    if last.elapsed().as_millis() >= 100 || p.files_done == p.files_total {
-                        last = Instant::now();
-                        send(BackupEvent::Progress(p.clone()));
-                    }
+            },
+            move |jobs| {
+                // (a run that panicked or never ran: the pane is free again -
+                // review 020-robustness I4)
+                jobs.post(Event::Backup {
+                    key: aborted_key,
+                    ev: BackupEvent::Done(Err("the backup ended by an internal error".into())),
                 });
-                if let Ok(o) = &r {
-                    st2.interrupted = o.stopped.is_some();
-                    st2.last = Some((o.summary(), backup::now_secs() as u64));
-                    let _ = backup::save_state(&id, &st2);
-                }
-                r
-            });
-            jobs.send(
-                Event::Backup {
-                    key,
-                    ev: BackupEvent::Done(r),
-                },
-                None,
-            );
-        });
+            },
+        );
     }
 
     pub fn export(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, trust: Trust) {

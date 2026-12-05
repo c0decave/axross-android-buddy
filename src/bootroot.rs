@@ -802,12 +802,32 @@ pub fn sideload(jobs: &Jobs, id: u64, adb: Adb, t: Transport, path: PathBuf, can
             let size = f.metadata().map_err(s)?.len();
             let ctl = Ctl::stall(Duration::from_secs(120)).with_cancel(&cancel);
             let mut last = 0u64;
-            buddy_adb::sideload::sideload(&adb, &t, &mut f, size, &ctl, &mut |n, total| {
-                if n - last >= 4 << 20 || n >= total {
-                    last = n;
-                    send(jobs, id, Out::Progress(n, total, "sent".into()));
-                }
-            })
+            buddy_adb::sideload::sideload_with(
+                &adb,
+                &t,
+                &mut f,
+                size,
+                &ctl,
+                &mut |n, total| {
+                    if n - last >= 4 << 20 || n >= total {
+                        last = n;
+                        send(jobs, id, Out::Progress(n, total, "sent".into()));
+                    }
+                },
+                // (after the last block recovery installs, silent for
+                // minutes: no stall then - review 0.2.0 robustness L3)
+                &mut || {
+                    send(
+                        jobs,
+                        id,
+                        Out::Progress(
+                            size,
+                            size,
+                            "sent - the phone is installing: watch its screen".into(),
+                        ),
+                    )
+                },
+            )
             .map_err(s)
         };
         send(jobs, id, Out::Sideloaded(run()));

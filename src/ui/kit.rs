@@ -133,6 +133,29 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, i: Icon, colour: Colour) 
 /// widget gets it, egui's own and the kit's, so the focus is never shown
 /// by a colour of the widget alone. Called once a frame, at the end.
 pub fn focus_ring(ctx: &egui::Context) {
+    // (the keyboard in use: a Tab or an arrow since the last press of the
+    // pointer - the icon buttons' names shown on focus then, not after a
+    // click)
+    let (keys, pointer) = ctx.input(|i| {
+        let keys = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Tab
+                        | egui::Key::ArrowUp
+                        | egui::Key::ArrowDown
+                        | egui::Key::ArrowLeft
+                        | egui::Key::ArrowRight,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        (keys, i.pointer.any_pressed())
+    });
+    if keys || pointer {
+        ctx.data_mut(|d| d.insert_temp(keyboard_id(), keys && !pointer));
+    }
     let Some(id) = ctx.memory(|m| m.focused()) else {
         return;
     };
@@ -151,6 +174,23 @@ pub fn focus_ring(ctx: &egui::Context) {
         Stroke::new(2.0, p.focus),
         StrokeKind::Outside,
     );
+}
+
+fn keyboard_id() -> egui::Id {
+    egui::Id::unique("kit-keyboard-in-use")
+}
+
+/// A tooltip on hover - and while the widget has the keyboard's focus
+/// (DESIGN.md 3: "at once on focus"; egui's own are the pointer's only).
+pub fn tip(r: Response, text: &str) -> Response {
+    let keyboard = r
+        .ctx
+        .data(|d| d.get_temp::<bool>(keyboard_id()))
+        .unwrap_or(false);
+    if keyboard && r.has_focus() && !r.hovered() {
+        r.show_tooltip_text(text);
+    }
+    r.on_hover_text(text)
 }
 
 // --- buttons ------------------------------------------------------------------------------
@@ -260,7 +300,7 @@ pub fn icon_text_button_enabled(ui: &mut Ui, enabled: bool, i: Icon, label: &str
 /// An icon-only button with a tooltip of its own (a key's hint) beside its
 /// accessible name.
 pub fn icon_button_hint(ui: &mut Ui, enabled: bool, i: Icon, name: &str, hint: &str) -> Response {
-    icon_button_raw(ui, enabled, i, name).on_hover_text(hint)
+    tip(icon_button_raw(ui, enabled, i, name), hint)
 }
 
 /// A default button with an icon before its label.
@@ -276,7 +316,7 @@ pub fn icon_button(ui: &mut Ui, i: Icon, name: &str) -> Response {
 }
 
 pub fn icon_button_enabled(ui: &mut Ui, enabled: bool, i: Icon, name: &str) -> Response {
-    icon_button_raw(ui, enabled, i, name).on_hover_text(name)
+    tip(icon_button_raw(ui, enabled, i, name), name)
 }
 
 /// The icon button without its tooltip (the caller gives one).

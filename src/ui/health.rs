@@ -1774,7 +1774,14 @@ pub fn chart(
 /// A bar of shares (Media, Apps, System, Other, Free) with its legend.
 fn stacked_bar(ui: &mut Ui, parts: &[(&str, u64)], pal: &crate::theme::Palette) {
     let total: u64 = parts.iter().map(|p| p.1).sum::<u64>().max(1);
-    let colors = [pal.cool, pal.accent, pal.warn, pal.muted, pal.raised];
+    // (the phone's readings: its colour and the inks, never the accent)
+    let colors = [
+        pal.cool,
+        pal.ink_2,
+        pal.muted,
+        pal.rule_strong,
+        pal.raised_2,
+    ];
     let w = ui.available_width().clamp(120.0, 700.0);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 16.0), egui::Sense::hover());
     let text: Vec<String> = parts

@@ -2323,10 +2323,12 @@ fn signal_plot(ui: &mut Ui, pal: &Palette, h: &VecDeque<Sample>) {
         .max(1.0);
     // (dBm on -140..-40, dB on -25..+35: each series on its own scale)
     let series: [Series; 4] = [
-        ("RSRP dBm", pal.accent, (-140.0, -40.0), |s| s.rsrp),
-        ("RSSI dBm", pal.warn, (-120.0, -20.0), |s| s.rssi),
-        ("RSRQ dB", pal.cool, (-25.0, 0.0), |s| s.rsrq),
-        ("SINR dB", pal.ok, (-10.0, 35.0), |s| s.sinr),
+        // (what the phone reports: its colour and the inks - never the
+        // accent, which is you, nor a status colour, which is a state)
+        ("RSRP dBm", pal.cool, (-140.0, -40.0), |s| s.rsrp),
+        ("RSSI dBm", pal.ink_2, (-120.0, -20.0), |s| s.rssi),
+        ("RSRQ dB", pal.muted, (-25.0, 0.0), |s| s.rsrq),
+        ("SINR dB", pal.rule_strong, (-10.0, 35.0), |s| s.sinr),
     ];
     let mut legend = Vec::new();
     for (name, color, (lo, hi), get) in series {

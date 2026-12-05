@@ -1094,18 +1094,16 @@ impl ScreenPane {
                 LinkState::Declined => "not allowed on the phone",
                 _ => "…",
             };
-            let galley = painter.layout_no_wrap(
-                words.to_owned(),
-                egui::FontId::proportional(13.0),
-                pal.accent,
-            );
-            // (a plate behind the words: readable over any picture)
+            let galley =
+                painter.layout_no_wrap(words.to_owned(), egui::FontId::proportional(13.0), pal.ink);
+            // (a raised plate behind the words: readable over any picture;
+            // the phone's state in ink, never the accent - that is you)
             painter.rect_filled(
-                Rect::from_min_size(galley_pos, galley.size()).expand(3.0),
-                3.0,
-                pal.scrim,
+                Rect::from_min_size(galley_pos, galley.size()).expand(4.0),
+                4.0,
+                pal.raised,
             );
-            painter.galley(galley_pos, galley, pal.accent);
+            painter.galley(galley_pos, galley, pal.ink);
         }
         self.pointer(ui, &response, rect);
         self.keys(ui, &response);

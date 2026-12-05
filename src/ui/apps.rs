@@ -617,15 +617,32 @@ impl AppsPane {
         let name_w = (width - ver_w - kind_w - state_w - 24.0).max(120.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            for (label, w) in [
-                ("Package", name_w),
-                ("Version", ver_w),
-                ("Kind", kind_w),
-                ("State", state_w),
+            // (sentence-case heads in muted 500, the numbers' head at the
+            // right as its column - DESIGN.md 3, tables)
+            for (label, w, right) in [
+                ("Package", name_w, false),
+                ("Version", ver_w, true),
+                ("Kind", kind_w, false),
+                ("State", state_w, false),
             ] {
-                ui.add_sized(
-                    [w, row_h],
-                    egui::Label::new(super::kit::medium(label).color(pal.muted)),
+                let (rect, r) = ui.allocate_exact_size(egui::vec2(w, row_h), egui::Sense::hover());
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, label));
+                let g = egui::WidgetText::from(super::kit::medium(label).small().color(pal.muted))
+                    .into_galley(
+                        ui,
+                        Some(egui::TextWrapMode::Extend),
+                        f32::INFINITY,
+                        egui::TextStyle::Small,
+                    );
+                let x = if right {
+                    rect.right() - 8.0 - g.size().x
+                } else {
+                    rect.left() + 8.0
+                };
+                ui.painter().galley(
+                    egui::pos2(x, rect.center().y - g.size().y / 2.0),
+                    g,
+                    pal.muted,
                 );
             }
         });

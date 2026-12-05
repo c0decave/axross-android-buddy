@@ -1146,7 +1146,9 @@ impl MessagesPane {
     /// diagnostics) and the conversation (or a new message, or an outbox
     /// entry explained).
     fn panes(&mut self, ui: &mut Ui) {
-        let h = ui.available_height().max(320.0);
+        // (a little short of the page: no scroll bar of the page's own, which
+        // would narrow the panes under their right edge)
+        let h = (ui.available_height() - 12.0).max(320.0);
         let w = ui.available_width();
         let list_w = if w < 900.0 { 280.0 } else { 336.0 };
         let p = kit::pal(ui);

@@ -427,3 +427,27 @@ fn privacy_mode_is_one_switch_for_every_phone() {
     drop(app);
     let _ = std::fs::remove_dir_all(Path::new(&base));
 }
+
+/// (confirmation review I4) an MMS picture is decoded by its bytes'
+/// signature: a GIF, WebP or HEIC part is said, never misread as JPEG.
+#[test]
+fn mms_pictures_by_their_signature() {
+    use axross_android_buddy::messages::mms_picture_format;
+    use image::ImageFormat;
+    assert_eq!(
+        mms_picture_format(&[0xff, 0xd8, 0xff, 0xe0], "image/jpeg"),
+        Ok(ImageFormat::Jpeg)
+    );
+    assert_eq!(
+        mms_picture_format(b"\x89PNG\r\n\x1a\n...", "image/jpeg"),
+        Ok(ImageFormat::Png)
+    );
+    for (b, m) in [
+        (&b"GIF89a"[..], "image/gif"),
+        (&b"RIFF\0\0\0\0WEBP"[..], "image/webp"),
+        (&b"\0\0\0\x18ftypheic"[..], "image/heic"),
+    ] {
+        let e = mms_picture_format(b, m).unwrap_err();
+        assert!(e.contains(m), "{e}");
+    }
+}

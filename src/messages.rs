@@ -1164,11 +1164,10 @@ impl Worker {
                 .and_then(|d| d.get("mime"))
                 .and_then(Value::as_str)
                 .unwrap_or("image/jpeg");
-            let format = if mime.contains("png") {
-                image::ImageFormat::Png
-            } else {
-                image::ImageFormat::Jpeg
-            };
+            // (by the bytes' own signature, not the MIME type alone: a
+            // GIF, WebP or HEIC part is said, never misread as JPEG -
+            // confirmation review I4)
+            let format = mms_picture_format(&bytes, mime)?;
             let pic = buddy_media::decode_fit(&bytes, format, THUMB_SIDE)?;
             Ok(Picture {
                 width: pic.width,
@@ -1669,5 +1668,27 @@ impl Worker {
         if changed {
             self.snapshot(Vec::new());
         }
+    }
+}
+
+/// The format an MMS picture is decoded as: by its bytes' signature (JPEG,
+/// PNG, BMP - what this program decodes); another format is said with its
+/// MIME type.
+pub fn mms_picture_format(bytes: &[u8], mime: &str) -> Result<image::ImageFormat, String> {
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Ok(image::ImageFormat::Jpeg)
+    } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Ok(image::ImageFormat::Png)
+    } else if bytes.starts_with(b"BM") {
+        Ok(image::ImageFormat::Bmp)
+    } else {
+        let mime: String = mime
+            .chars()
+            .filter(|c| c.is_ascii_graphic())
+            .take(40)
+            .collect();
+        Err(format!(
+            "a picture this program does not show ({mime}): open it on the phone"
+        ))
     }
 }

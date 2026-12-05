@@ -962,7 +962,7 @@ fn windows_replaces_the_running_program() {
     assert!(still, "the old program ran through the update");
     assert_eq!(done.exe, inst.exe);
     assert_eq!(std::fs::read(&inst.exe).unwrap(), new_program(HERE));
-    tester(&inst.exe, Version(9, 9, 9)).unwrap();
+    tester(&inst.exe, &Version(9, 9, 9).into()).unwrap();
     let old = update::old_of(&inst.exe);
     assert_eq!(std::fs::read(&old).unwrap(), old_bytes);
     assert!(d.join(APK_NEW).exists());

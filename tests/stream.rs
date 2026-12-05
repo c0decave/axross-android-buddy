@@ -123,10 +123,13 @@ fn the_fast_mode_runs_only_when_chosen() {
     g.until(Duration::from_secs(15), "the fast mode's pictures", |a| {
         a.sessions[&key].screen.frames_shown >= before + 2
     });
+    // (that it streams steadily, in a debug build on a shared runner -
+    // macOS's slowest saw 8 a second; the speed itself is the release
+    // build's benchmark, examples/bench_stream.rs)
     let shown0 = g.app.sessions[&key].screen.frames_shown;
-    g.for_time(Duration::from_secs(1));
+    g.for_time(Duration::from_secs(2));
     let shown = g.app.sessions[&key].screen.frames_shown - shown0;
-    assert!(shown >= 10, "only {shown} pictures in a second");
+    assert!(shown >= 12, "only {shown} pictures in two seconds");
     // a press and a release on the view: a touch stream to the helper
     let c = g.app.sessions[&key].screen.view_rect.unwrap().center();
     g.events = vec![

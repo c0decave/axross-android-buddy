@@ -315,6 +315,20 @@ impl Ctl {
         Self::ambient(None, None)
     }
 
+    /// A clean-up command that must run although the job it belongs to was
+    /// cancelled (a copy of private data deleted from the phone, review
+    /// 0.2.0 privacy M3): it does NOT capture the ambient [`Scope`] - only
+    /// its own deadline stops it. Keep `timeout` short: the program may be
+    /// quitting.
+    pub fn cleanup(timeout: Duration) -> Self {
+        Self {
+            cancel: Cancel::new(),
+            scope: None,
+            deadline: Some(Instant::now() + timeout),
+            stall: None,
+        }
+    }
+
     pub fn with_cancel(mut self, cancel: &Cancel) -> Self {
         self.cancel = cancel.clone();
         self
@@ -438,6 +452,23 @@ mod tests {
         let free = Ctl::timeout(Duration::from_secs(1));
         assert_eq!(free.tokens().count(), 1);
         assert!(!free.is_cancelled());
+    }
+
+    #[test]
+    fn a_cleanup_outlives_its_cancelled_scope() {
+        let job = Cancel::new();
+        let soon = Instant::now() + Duration::from_millis(50);
+        let c = with_scope(
+            Scope {
+                cancel: job.clone(),
+                deadline: Some(soon),
+            },
+            || Ctl::cleanup(Duration::from_secs(5)),
+        );
+        job.cancel();
+        assert!(!c.is_cancelled());
+        assert_eq!(c.tokens().count(), 1);
+        assert!(c.deadline.is_some_and(|d| d > soon));
     }
 
     #[test]

@@ -83,7 +83,10 @@ fn an_image_archive_declaring_more_than_its_zip_can_hold_is_not_extracted() {
     std::fs::write(&p, &bytes).unwrap();
     let z = Zip::open(&p).unwrap();
     assert!(z.disk_limit() < 0xF000_0000);
-    assert_eq!(z.disk_limit(), z.len * zip::MAX_RATIO);
+    assert_eq!(
+        z.disk_limit(),
+        (z.len * zip::MAX_RATIO).max(zip::MIN_ON_DISK)
+    );
     let e = z.find("oriole-x/image-oriole-x.zip").unwrap().clone();
     let work = d.join("work");
     std::fs::create_dir_all(&work).unwrap();

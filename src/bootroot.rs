@@ -418,12 +418,17 @@ pub fn factory_prepare(jobs: &Jobs, id: u64, f: Factory, work: PathBuf, cancel: 
                     .find(name)
                     .cloned()
                     .ok_or_else(|| format!("{name} is gone"))?;
+                // (bounded by the archive's own size, and the disk's room
+                // checked first: a ZIP's declared sizes are its own word -
+                // review 0.2.0 security L3)
+                let lim = z.disk_limit();
+                buddy_fastboot::zip::check_room(&work, e.size.min(lim)).map_err(s)?;
                 let out = work.join(e.base());
                 let mut file =
                     std::fs::File::create(&out).map_err(|x| format!("{}: {x}", out.display()))?;
                 let total = e.size;
                 let mut last = 0u64;
-                z.extract(&e, &mut file, u64::MAX, &cancel, &mut |n| {
+                z.extract(&e, &mut file, lim, &cancel, &mut |n| {
                     if n - last >= 8 << 20 || n == total {
                         last = n;
                         send(jobs, id, Out::Progress(n, total, what.to_owned()));
@@ -828,9 +833,11 @@ pub fn gsi_prepare(jobs: &Jobs, id: u64, path: PathBuf, sha: Option<[u8; 32]>, w
                 let Some(e) = z.entries.iter().find(|e| e.base() == name).cloned() else {
                     return Ok(None);
                 };
+                let lim = z.disk_limit();
+                buddy_fastboot::zip::check_room(&work, e.size.min(lim)).map_err(s)?;
                 let out = work.join(format!("gsi-{name}"));
                 let mut f = std::fs::File::create(&out).map_err(s)?;
-                z.extract(&e, &mut f, u64::MAX, &cancel, &mut |_| {})
+                z.extract(&e, &mut f, lim, &cancel, &mut |_| {})
                     .map_err(s)?;
                 Ok(Some(out))
             };

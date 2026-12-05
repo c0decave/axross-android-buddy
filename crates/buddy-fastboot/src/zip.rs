@@ -104,6 +104,8 @@ pub const MAX_RATIO: u64 = 8;
 pub const MAX_ON_DISK: u64 = 16 << 30;
 /// What is kept free beside an extraction (the system and other programs).
 pub const DISK_MARGIN: u64 = 256 << 20;
+/// The least [`Zip::disk_limit`] gives, whatever the archive's size.
+pub const MIN_ON_DISK: u64 = 1 << 30;
 
 /// The free bytes of the file system holding `dir`, where it can be told
 /// (Unix: statvfs; elsewhere None - then nothing is checked up front and a
@@ -203,7 +205,12 @@ impl<R> Zip<R> {
     /// [`MAX_RATIO`], [`MAX_ON_DISK`]): an entry declaring more is refused
     /// before it is inflated.
     pub fn disk_limit(&self) -> u64 {
-        self.len.saturating_mul(MAX_RATIO).min(MAX_ON_DISK)
+        // (a small archive may still hold a well-compressing image - a GSI's
+        // zeros: at least MIN_ON_DISK, the disk's room checked apart)
+        self.len
+            .saturating_mul(MAX_RATIO)
+            .max(MIN_ON_DISK)
+            .min(MAX_ON_DISK)
     }
 }
 

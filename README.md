@@ -173,7 +173,8 @@ versions once a day (nothing is checked until you say yes; **Check for
 updates…** in the `…` menu beside the name asks by hand). A new version is offered with its release
 notes - **Update**, **Later** or **Skip this version** - and only when its
 `SHA256SUMS` carries the maintainer's signature; the program then replaces
-itself and offers **Restart now**. A program installed by a package, or in
+itself and offers **Restart now**. **Also offer pre-releases** (off by
+default) offers previews and release candidates too, checked the same way. A program installed by a package, or in
 a folder you cannot write (`/usr/bin`), is updated by the package manager
 or by hand from the release page instead, one from `cargo install` with
 cargo ([details](docs/README-full.md#updates)).

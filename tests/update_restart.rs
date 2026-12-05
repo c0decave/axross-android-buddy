@@ -49,7 +49,7 @@ fn restart_now_then(f: &FakeServer, exe: &str, button: &str) -> App {
     let mut h = harness(f.addr);
     h.run_steps(2);
     app(&mut h).update.state = State::Installed(Installed {
-        version: Version(9, 9, 9),
+        version: Version(9, 9, 9).into(),
         exe: PathBuf::from(exe),
         note: None,
     });

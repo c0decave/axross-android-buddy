@@ -1459,8 +1459,18 @@ hand at any time. A check asks `api.github.com` for the latest release and fetch
 identifier), through the proxy from the environment as for the companion's
 download ([SECURITY](../SECURITY.md#updates)).
 
+**Also offer pre-releases** (same menu, off by default) lets the check
+read GitHub's list of releases instead of the latest one and offer the
+highest version there - a preview or release candidate (`0.2.0-preview.2`,
+`0.3.0-rc.1`) too, shown as "0.2.0-preview.2 (pre-release)"; drafts never.
+Versions are ordered as semver orders them: a pre-release just below its
+release, so a preview is offered the final release once it is out, with
+the setting on or off. When the check runs is the consent above,
+unchanged.
+
 A release is offered only when it is newer than the running program (never
-a downgrade), no pre-release, and its `SHA256SUMS` is signed with a key
+a downgrade), no pre-release (unless that setting is on), and its
+`SHA256SUMS` is signed with a key
 pinned in the program (`security/release-keys.txt`): an unsigned or wrongly
 signed release is never shown. The notice names the version, shows the
 release notes and offers **Update**, **Later** and **Skip this version**

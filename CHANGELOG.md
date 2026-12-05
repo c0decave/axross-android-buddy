@@ -81,6 +81,16 @@ gone; 0.3.0 still works.
   view beside its side panel, and the **dangerous-action gate** (a bad
   edge, the typed serial with paste off, the confirm in the danger style).
 
+### Updates
+
+- **Also offer pre-releases** (the `…` menu, off by default): the check
+  reads GitHub's list of releases and offers the highest version there -
+  previews and release candidates too, shown as "0.2.0-preview.2
+  (pre-release)" - checked exactly as a release is (the signed
+  `SHA256SUMS`, the archive's SHA-256, never a downgrade); drafts never.
+  Versions follow semver's order, so a preview is offered its final
+  release with the setting off too. When a check runs is unchanged.
+
 ### Security
 
 - **Root with Magisk:** only a patched image the Magisk app made after

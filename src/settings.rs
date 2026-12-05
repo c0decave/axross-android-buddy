@@ -69,6 +69,10 @@ pub struct Settings {
     pub update_checked: Option<u64>,
     /// A version the user skipped: not offered by the automatic check.
     pub update_skip: Option<String>,
+    /// "Also offer pre-releases": the check reads the list of releases and
+    /// offers the highest version, a pre-release (`-preview.N`, `-rc.N`)
+    /// too - checked as a release is. Off: the latest release only.
+    pub update_prereleases: bool,
     /// Companion updates from this computer (src/companion_update.rs): a
     /// verified newer companion is put on a phone when it connects, without
     /// a click (never during a live session). Off unless the user turns it
@@ -183,6 +187,7 @@ impl Default for Settings {
             update_check: None,
             update_checked: None,
             update_skip: None,
+            update_prereleases: false,
             companion_auto_update: false,
             companion_checked: None,
             show_hidden: false,

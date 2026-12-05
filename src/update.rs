@@ -17,8 +17,12 @@
 //!   `api.github.com` or one of the companion download's hosts
 //!   ([`crate::companion_get::ALLOWED_HOSTS`]), followed here one by one
 //!   (at most five), every answer bounded;
-//! * the release is no draft and no pre-release, its tag `vX.Y.Z`, its
-//!   version strictly newer than this program's (never a downgrade);
+//! * the release is no draft and - unless the user turned on "Also offer
+//!   pre-releases" (`Settings::update_prereleases`: then the list of
+//!   releases is read, `releases?per_page=30`, and its highest version
+//!   taken) - no pre-release; its tag `vX.Y.Z` (or `vX.Y.Z-<pre>`), its
+//!   version strictly newer than this program's by semver's order (a
+//!   pre-release just below its release; never a downgrade);
 //! * `SHA256SUMS.sig` is the raw Ed25519 signature of the exact bytes of
 //!   `SHA256SUMS` by a key pinned in security/release-keys.txt (compiled
 //!   in): no signature, or a wrong one - the release is never offered;
@@ -61,6 +65,8 @@ use crate::companion_get::{Allowed, Fetch};
 pub const REPOSITORY: &str = "c0decave/axross-android-buddy";
 pub const LATEST_URL: &str =
     "https://api.github.com/repos/c0decave/axross-android-buddy/releases/latest";
+pub const RELEASES_URL: &str =
+    "https://api.github.com/repos/c0decave/axross-android-buddy/releases?per_page=30";
 pub const RELEASES_PAGE: &str = "https://github.com/c0decave/axross-android-buddy/releases";
 pub const DOWNLOAD_PREFIX: &str =
     "https://github.com/c0decave/axross-android-buddy/releases/download/";
@@ -71,6 +77,9 @@ pub const SIG_NAME: &str = "SHA256SUMS.sig";
 /// An Ed25519 signature is exactly this long; it is also its size bound.
 pub const SIG_BYTES: u64 = 64;
 pub const MAX_API_BYTES: u64 = 1 << 20;
+/// The list of releases (pre-releases on): a page of at most 30.
+pub const MAX_LIST_BYTES: u64 = 8 << 20;
+pub const MAX_LISTED: usize = 30;
 pub const MAX_SUMS_BYTES: u64 = 64 << 10;
 /// The largest archive fetched.
 pub const MAX_ARCHIVE_BYTES: u64 = 256 << 20;
@@ -229,6 +238,123 @@ impl std::fmt::Display for Version {
     }
 }
 
+/// A release's full version: `X.Y.Z` or `X.Y.Z-<pre>` (`0.2.0-preview.2`,
+/// `0.3.0-rc.1`), ordered as semver orders them: a pre-release sorts just
+/// below its release, and pre-releases of one version by their parts
+/// (numbers as numbers, words by ASCII: `preview` < `rc`, `preview.2` <
+/// `preview.10`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SemVer {
+    pub core: Version,
+    /// The pre-release part, None for a release.
+    pub pre: Option<String>,
+}
+
+/// One part of a pre-release.
+fn pre_part_ok(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= 20
+        && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && !(p.len() > 1 && p.starts_with('0') && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+impl SemVer {
+    /// `X.Y.Z`, `vX.Y.Z`, `X.Y.Z-<pre>` or `vX.Y.Z-<pre>` (the pre-release
+    /// part dot-separated parts of letters, digits and `-`, at most 40
+    /// bytes); no build part.
+    pub fn parse(text: &str) -> Option<SemVer> {
+        let text = text.strip_prefix('v').unwrap_or(text);
+        let (core, pre) = match text.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (text, None),
+        };
+        let core = Version::parse(core)?;
+        if let Some(p) = pre
+            && (p.len() > 40 || !p.split('.').all(pre_part_ok))
+        {
+            return None;
+        }
+        Some(SemVer {
+            core,
+            pre: pre.map(str::to_owned),
+        })
+    }
+
+    /// This program's version.
+    pub fn current() -> SemVer {
+        SemVer::parse(env!("CARGO_PKG_VERSION")).unwrap_or(SemVer {
+            core: Version::current(),
+            pre: None,
+        })
+    }
+
+    pub fn is_pre(&self) -> bool {
+        self.pre.is_some()
+    }
+}
+
+impl From<Version> for SemVer {
+    fn from(core: Version) -> SemVer {
+        SemVer { core, pre: None }
+    }
+}
+
+impl PartialEq<Version> for SemVer {
+    fn eq(&self, other: &Version) -> bool {
+        self.pre.is_none() && self.core == *other
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &SemVer) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        self.core
+            .cmp(&other.core)
+            .then_with(|| match (&self.pre, &other.pre) {
+                (None, None) => Equal,
+                (None, Some(_)) => Greater,
+                (Some(_), None) => Less,
+                (Some(a), Some(b)) => {
+                    let mut x = a.split('.');
+                    let mut y = b.split('.');
+                    loop {
+                        match (x.next(), y.next()) {
+                            (None, None) => return Equal,
+                            (None, Some(_)) => return Less,
+                            (Some(_), None) => return Greater,
+                            (Some(p), Some(q)) => {
+                                let o = match (p.parse::<u64>(), q.parse::<u64>()) {
+                                    (Ok(m), Ok(n)) => m.cmp(&n),
+                                    (Ok(_), Err(_)) => Less,
+                                    (Err(_), Ok(_)) => Greater,
+                                    (Err(_), Err(_)) => p.cmp(q),
+                                };
+                                if o != Equal {
+                                    return o;
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &SemVer) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl std::fmt::Display for SemVer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.pre {
+            Some(p) => write!(f, "{}-{p}", self.core),
+            None => write!(f, "{}", self.core),
+        }
+    }
+}
+
 // --------------------------------------------------------------------------
 // The release
 // --------------------------------------------------------------------------
@@ -245,7 +371,10 @@ pub struct Asset {
 #[derive(Clone, Debug)]
 pub struct Release {
     pub tag: String,
-    pub version: Version,
+    pub version: SemVer,
+    /// GitHub marks it a pre-release, or its version has a pre-release
+    /// part: offered only with "Also offer pre-releases".
+    pub prerelease: bool,
     pub assets: Vec<Asset>,
     /// The release notes (plain text, bounded).
     pub notes: String,
@@ -259,6 +388,16 @@ impl Release {
     /// The release's page on GitHub.
     pub fn page(&self) -> String {
         format!("{RELEASES_PAGE}/tag/{}", self.tag)
+    }
+
+    /// Its version, with the channel it is on: "0.2.0-preview.2
+    /// (pre-release)".
+    pub fn label(&self) -> String {
+        if self.prerelease {
+            format!("{} (pre-release)", self.version)
+        } else {
+            self.version.to_string()
+        }
     }
 }
 
@@ -294,11 +433,37 @@ pub fn hex(bytes: &[u8]) -> String {
 pub fn parse_release(body: &[u8], download_prefix: &str) -> Result<Release, String> {
     let data: Value =
         serde_json::from_slice(body).map_err(|_| "GitHub's answer is not JSON".to_string())?;
+    let r = release_of(&data, download_prefix)?;
+    if r.prerelease {
+        return Err("the latest release is a pre-release: not offered".into());
+    }
+    Ok(r)
+}
+
+/// The releases of the API's list (`releases`): drafts and entries that
+/// are no release of this program (a tag that is no version) left out;
+/// pre-releases kept, marked.
+pub fn parse_releases(body: &[u8], download_prefix: &str) -> Result<Vec<Release>, String> {
+    let data: Value =
+        serde_json::from_slice(body).map_err(|_| "GitHub's answer is not JSON".to_string())?;
+    let list = data
+        .as_array()
+        .ok_or("GitHub's list of releases is not a list")?;
+    Ok(list
+        .iter()
+        .take(MAX_LISTED)
+        .filter_map(|r| release_of(r, download_prefix).ok())
+        .collect())
+}
+
+/// One release of the API (a draft refused; its tag `vX.Y.Z` or
+/// `vX.Y.Z-<pre>`).
+fn release_of(data: &Value, download_prefix: &str) -> Result<Release, String> {
     let tag = data
         .get("tag_name")
         .and_then(Value::as_str)
         .ok_or("the release has no tag")?;
-    let version = Version::parse(tag)
+    let version = SemVer::parse(tag)
         .filter(|v| tag == format!("v{v}"))
         .ok_or_else(|| {
             format!(
@@ -306,11 +471,11 @@ pub fn parse_release(body: &[u8], download_prefix: &str) -> Result<Release, Stri
                 buddy_adb::text::clean_line(tag, 40)
             )
         })?;
-    if data.get("draft").and_then(Value::as_bool) == Some(true)
-        || data.get("prerelease").and_then(Value::as_bool) == Some(true)
-    {
-        return Err("the latest release is a draft or a pre-release: not offered".into());
+    if data.get("draft").and_then(Value::as_bool) == Some(true) {
+        return Err("the release is a draft: not offered".into());
     }
+    let prerelease =
+        data.get("prerelease").and_then(Value::as_bool) == Some(true) || version.is_pre();
     let mut assets = Vec::new();
     for raw in data
         .get("assets")
@@ -349,6 +514,7 @@ pub fn parse_release(body: &[u8], download_prefix: &str) -> Result<Release, Stri
     Ok(Release {
         tag: tag.into(),
         version,
+        prerelease,
         assets,
         notes,
     })
@@ -511,7 +677,7 @@ impl Install {
     }
 
     /// The release's archive for this system at *version*.
-    pub fn asset_name(&self, version: Version) -> Option<String> {
+    pub fn asset_name(&self, version: impl std::fmt::Display) -> Option<String> {
         match (self.os, self.arch) {
             ("linux", "x86_64") => Some(format!(
                 "axross-android-buddy-{version}-linux-x86_64.tar.gz"
@@ -631,6 +797,8 @@ fn quarantined(_app: &Path) -> bool {
 #[derive(Clone, Debug)]
 pub struct Source {
     pub latest_url: String,
+    /// The list of releases (pre-releases on).
+    pub releases_url: String,
     pub download_prefix: String,
     pub allowed: Allowed,
     pub keys: Vec<[u8; 32]>,
@@ -643,6 +811,7 @@ impl Source {
         allowed.hosts.push(API_HOST.into());
         Source {
             latest_url: LATEST_URL.into(),
+            releases_url: RELEASES_URL.into(),
             download_prefix: DOWNLOAD_PREFIX.into(),
             allowed,
             keys: trusted_keys(),
@@ -807,17 +976,44 @@ pub struct Offer {
 pub fn check(
     fetch: &dyn Fetch,
     source: &Source,
-    current: Version,
+    current: impl Into<SemVer>,
     install: &Install,
 ) -> Result<Option<Offer>, String> {
+    check_channel(fetch, source, &current.into(), install, false)
+}
+
+// gui-worker: the update's worker only
+/// As [`check`]; with *prereleases* the list of releases is read instead
+/// of the latest one, and the highest version of it - a pre-release
+/// (`-preview.N`, `-rc.N`) or a release - is the candidate (drafts never).
+/// It is checked exactly as a release is: newer than this program (never
+/// a downgrade), signed sums by the pinned key, its archive's SHA-256.
+pub fn check_channel(
+    fetch: &dyn Fetch,
+    source: &Source,
+    current: &SemVer,
+    install: &Install,
+    prereleases: bool,
+) -> Result<Option<Offer>, String> {
     CHECKS.fetch_add(1, Ordering::SeqCst);
-    let body = fetch_bytes(fetch, &source.allowed, &source.latest_url, MAX_API_BYTES)?;
-    let release = parse_release(&body, &source.download_prefix)?;
-    if release.version <= current {
+    let release = if prereleases {
+        let body = fetch_bytes(fetch, &source.allowed, &source.releases_url, MAX_LIST_BYTES)?;
+        let Some(r) = parse_releases(&body, &source.download_prefix)?
+            .into_iter()
+            .max_by(|a, b| a.version.cmp(&b.version))
+        else {
+            return Ok(None);
+        };
+        r
+    } else {
+        let body = fetch_bytes(fetch, &source.allowed, &source.latest_url, MAX_API_BYTES)?;
+        parse_release(&body, &source.download_prefix)?
+    };
+    if release.version <= *current {
         return Ok(None);
     }
     let name = install
-        .asset_name(release.version)
+        .asset_name(&release.version)
         .ok_or_else(|| format!("the releases have no program for {}", install.os))?;
     let asset = release
         .asset(&name)
@@ -860,17 +1056,18 @@ pub fn check(
 /// companion's download).
 #[cfg(feature = "updater")]
 // gui-worker: the update's worker only
-pub fn check_github(install: &Install) -> Result<Option<Offer>, String> {
-    check(
+pub fn check_github(install: &Install, prereleases: bool) -> Result<Option<Offer>, String> {
+    check_channel(
         &crate::companion_get::Web::new(true, Duration::from_secs(30)),
         &Source::github(),
-        Version::current(),
+        &SemVer::current(),
         install,
+        prereleases,
     )
 }
 
 #[cfg(not(feature = "updater"))]
-pub fn check_github(_install: &Install) -> Result<Option<Offer>, String> {
+pub fn check_github(_install: &Install, _prereleases: bool) -> Result<Option<Offer>, String> {
     Err("this build has no updater".into())
 }
 
@@ -1157,7 +1354,7 @@ pub fn unpack(name: &str, bytes: &[u8], program: &str) -> Result<Unpacked, Strin
 /// The new program in place.
 #[derive(Clone, Debug)]
 pub struct Installed {
-    pub version: Version,
+    pub version: SemVer,
     pub exe: PathBuf,
     /// What did not go as it should beside the program (the APK).
     pub note: Option<String>,
@@ -1300,7 +1497,7 @@ pub fn cleanup(exe: &Path) {
 // gui-worker: the update's worker only
 /// The new program run once: `--version` must name *version* (a release
 /// that cannot start here - a raised glibc floor - is never put in place).
-pub fn version_test(path: &Path, version: Version) -> Result<(), String> {
+pub fn version_test(path: &Path, version: &SemVer) -> Result<(), String> {
     let spawn = || {
         std::process::Command::new(path)
             .arg("--version")
@@ -1407,9 +1604,9 @@ pub fn install(
     source: &Source,
     progress: &Progress,
     cancel: &AtomicBool,
-    test: &dyn Fn(&Path, Version) -> Result<(), String>,
+    test: &dyn Fn(&Path, &SemVer) -> Result<(), String>,
 ) -> Result<Installed, String> {
-    if offer.release.version <= Version::current() {
+    if offer.release.version <= SemVer::current() {
         return Err("not newer than this program".into());
     }
     if let Some(why) = install.why_not().or_else(|| install.unwritable()) {
@@ -1464,7 +1661,7 @@ pub fn install(
     let program = write_temp(&folder, &unpacked.program, Some(&install.exe), suffix)?;
     temps.0.push(program.clone());
     drop(unpacked.program);
-    test(&program, offer.release.version)?;
+    test(&program, &offer.release.version)?;
     // the companion APK of the archive, in place of the one this
     // program's release put beside it - no other: an APK of another name
     // there is the user's (review 9, L3)
@@ -1513,7 +1710,7 @@ pub fn install(
         offer.release.version
     );
     Ok(Installed {
-        version: offer.release.version,
+        version: offer.release.version.clone(),
         exe: install.exe.clone(),
         note,
     })

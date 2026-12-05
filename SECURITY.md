@@ -48,8 +48,8 @@ it on. What was refused is not done later - the user does it again.
   text), the conflict choice (never "overwrite": that is for a session),
   whether hidden files and the preview are shown, privacy mode, per
   messenger app whether Enter sends, right click as long press, keep the
-  screen on, the fastboot program's path, the update check's answer and
-  dates, the companion update's switch and the date of its last check,
+  screen on, the fastboot program's path, the update check's answer,
+  whether it offers pre-releases, and its dates, the companion update's switch and the date of its last check,
   the sound's output device (its id as the system names it - it can
   carry a person's name, "Ada's headphones"; never written to the log),
   volume and "keep playing", the bug report's folder and whether the
@@ -434,7 +434,11 @@ apply as they do to the companion's download.
 
 A release is offered only when its `SHA256SUMS` is signed (Ed25519) with a
 key pinned in the program (`security/release-keys.txt`, compiled in), it is
-strictly newer than the running program and no pre-release or draft. Its
+strictly newer than the running program (semver's order: a pre-release
+just below its release) and no draft - and no pre-release unless the user
+turned on "Also offer pre-releases" (then the list of releases,
+`releases?per_page=30`, is read and its highest version taken, checked
+exactly as a release is). Its
 archive's SHA-256 must be the signed one before anything is unpacked; the
 new program must run (`--version`) before one rename puts it in place - a
 failure leaves the old program as it was. Packaged programs

@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use axross_android_buddy::companion_get::{Allowed, Web, apk_name};
 use axross_android_buddy::update::{
-    self, Install, Kind, Progress, Source, Version, check, fetch_bytes, install, version_test,
+    self, Install, Kind, Progress, SemVer, Source, Version, check, fetch_bytes, install,
+    version_test,
 };
 use buddy_companion::setup::NEEDED_RELEASE;
 use ring::signature::{Ed25519KeyPair, KeyPair};
@@ -204,36 +205,21 @@ fn new_program(p: Plat) -> Vec<u8> {
     }
 }
 
-/// What the new program says it is.
-fn new_version() -> Version {
+/// What the new program says it is (on Windows this build itself - a
+/// pre-release one says its pre-release version, which the updater's
+/// SemVer now takes).
+fn new_version() -> SemVer {
     if cfg!(windows) {
-        Version::current()
+        SemVer::current()
     } else {
-        Version(9, 9, 9)
+        Version(9, 9, 9).into()
     }
 }
 
 /// The update's run of the new program ([`version_test`]) for the
 /// version it says ([`new_version`]).
-fn tester(p: &Path, _offered: Version) -> Result<(), String> {
-    // (on Windows the new program is this build: a pre-release one,
-    // 0.2.0-preview.1, says a version no release has - version_test takes
-    // only X.Y.Z, as releases are - so its answer is checked here)
-    if cfg!(windows) && env!("CARGO_PKG_VERSION").contains('-') {
-        let out = std::process::Command::new(p)
-            .arg("--version")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|e| format!("the new program does not run here ({e})"))?;
-        let said = String::from_utf8_lossy(&out.stdout);
-        let want = concat!("axross-android-buddy ", env!("CARGO_PKG_VERSION"));
-        return if out.status.success() && said.trim() == want {
-            Ok(())
-        } else {
-            Err(format!("the new program does not start here: {said:?}"))
-        };
-    }
-    version_test(p, new_version())
+fn tester(p: &Path, _offered: &SemVer) -> Result<(), String> {
+    version_test(p, &new_version())
 }
 
 /// Each system's archive, made once: (os, bytes).
@@ -383,6 +369,7 @@ impl Fake {
         }));
         Source {
             latest_url: format!("http://127.0.0.1:{port}/latest"),
+            releases_url: format!("http://127.0.0.1:{port}/releases"),
             download_prefix: format!("http://127.0.0.1:{port}/dl/"),
             allowed: Allowed {
                 scheme: "http",
@@ -487,7 +474,7 @@ fn a_good_release_is_offered_and_put_in_place() {
         );
     }
     // the new program runs, the companion APK beside it is the archive's
-    tester(&exe, Version(9, 9, 9)).unwrap();
+    tester(&exe, &Version(9, 9, 9).into()).unwrap();
     assert_eq!(
         std::fs::read(d.join(APK_NEW)).unwrap(),
         b"PK the new companion"

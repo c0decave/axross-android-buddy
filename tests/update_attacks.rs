@@ -475,6 +475,7 @@ fn serve(r: Release) -> Source {
     }));
     Source {
         latest_url: format!("http://127.0.0.1:{port}/latest"),
+        releases_url: format!("http://127.0.0.1:{port}/releases"),
         download_prefix: format!("http://127.0.0.1:{port}/dl/"),
         allowed: local(port),
         keys: vec![pk],

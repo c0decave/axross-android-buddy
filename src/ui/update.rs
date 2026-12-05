@@ -125,14 +125,20 @@ pub fn start_check(app: &mut super::App, manual: bool) {
         app.settings.update_checked = Some(now());
     }
     app.update.state = State::Checking { manual };
+    let prereleases = app.settings.update_prereleases;
     let tx = app.update.tx.clone();
     let ctx = app.ctx.clone();
     log::info!(
-        "update: checking GitHub for a new version ({})",
-        if manual { "asked" } else { "daily" }
+        "update: checking GitHub for a new version ({}{})",
+        if manual { "asked" } else { "daily" },
+        if prereleases {
+            ", pre-releases too"
+        } else {
+            ""
+        }
     );
     app.jobs.spawn("update-check", move |_| {
-        let result = update::check_github(&install).map(|found| {
+        let result = update::check_github(&install, prereleases).map(|found| {
             found.map(|offer| {
                 let why = install.why_not().or_else(|| install.unwritable());
                 (offer, why)
@@ -208,7 +214,7 @@ pub fn poll(app: &mut super::App) {
                             log::info!("update: {v} is out (skipped by the user)");
                             State::Idle
                         } else {
-                            log::info!("update: {v} is out");
+                            log::info!("update: {} is out", offer.release.label());
                             State::Offer(offer, why)
                         }
                     }
@@ -296,7 +302,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                 ui.label(
                     RichText::new(format!(
                         "axross-android-buddy {} is available.",
-                        offer.release.version
+                        offer.release.label()
                     ))
                     .color(pal.ink)
                     .strong(),
@@ -345,7 +351,7 @@ pub fn bar(ui: &mut Ui, app: &mut super::App) {
                 progress.total.load(Ordering::Relaxed),
             );
             let cancel = cancel.clone();
-            let version = offer.release.version;
+            let version = offer.release.label();
             notice(ui, false, |ui| {
                 ui.label(RichText::new(format!("Updating to {version}…")).color(pal.ink));
                 let f = if total > 0 {
@@ -480,6 +486,16 @@ pub fn help_items(ui: &mut Ui, app: &mut super::App) {
                     app.settings.update_check = Some(daily);
                     app.update.ask = false;
                 }
+                // (which releases a check offers; when it checks is the
+                // consent above, unchanged)
+                ui.checkbox(
+                    &mut app.settings.update_prereleases,
+                    "Also offer pre-releases",
+                )
+                .on_hover_text(
+                    "Previews and release candidates (0.2.0-preview.2, 0.3.0-rc.1) are offered too, \
+                     checked as releases are (the signed SHA256SUMS). Off: the latest release only.",
+                );
             }
             None => {
                 ui.label("Updates: not set up in this window.");
@@ -504,7 +520,7 @@ pub fn notes_window(ctx: &egui::Context, app: &mut super::App) {
     let mut open = true;
     egui::Window::new(format!(
         "axross-android-buddy {} - release notes",
-        offer.release.version
+        offer.release.label()
     ))
     .open(&mut open)
     .default_size([520.0, 420.0])

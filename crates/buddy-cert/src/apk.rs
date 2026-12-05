@@ -32,22 +32,26 @@ pub struct Signer {
     pub algorithms: Vec<u32>,
 }
 
+// (review 0.2.0 security I1: every offset and length comes from the file,
+// so every sum here is checked - no overflow panic in a debug build, no
+// wrap-around in a release one)
 fn u32le(b: &[u8], i: usize) -> Result<u32> {
-    b.get(i..i + 4)
+    b.get(i..i.checked_add(4).ok_or("cut short")?)
         .map(|x| u32::from_le_bytes(x.try_into().unwrap()))
         .ok_or_else(|| "cut short".to_owned())
 }
 fn u64le(b: &[u8], i: usize) -> Result<u64> {
-    b.get(i..i + 8)
+    b.get(i..i.checked_add(8).ok_or("cut short")?)
         .map(|x| u64::from_le_bytes(x.try_into().unwrap()))
         .ok_or_else(|| "cut short".to_owned())
 }
 
 /// A length-prefixed (u32) piece at the start of `b`, and the rest.
 fn lp(b: &[u8]) -> Result<(&[u8], &[u8])> {
-    let n = u32le(b, 0)? as usize;
-    let v = b.get(4..4 + n).ok_or("a length past the end")?;
-    Ok((v, &b[4 + n..]))
+    let n = usize::try_from(u32le(b, 0)?).map_err(|_| "a length past the end")?;
+    let end = n.checked_add(4).ok_or("a length past the end")?;
+    let v = b.get(4..end).ok_or("a length past the end")?;
+    Ok((v, &b[end..]))
 }
 
 /// The pieces of a length-prefixed sequence.
@@ -93,24 +97,29 @@ fn layout(apk: &[u8]) -> Result<Layout> {
                 .into(),
         );
     }
-    let size = u64le(apk, cd_start - 24)? as usize;
-    let block_start = cd_start
-        .checked_sub(size + 8)
+    let size = usize::try_from(u64le(apk, cd_start - 24)?)
+        .map_err(|_| "a signing block larger than the APK")?;
+    let block_start = size
+        .checked_add(8)
+        .and_then(|n| cd_start.checked_sub(n))
         .ok_or("a signing block larger than the APK")?;
-    if u64le(apk, block_start)? as usize != size {
+    if u64le(apk, block_start)? != size as u64 {
         return Err("the signing block's two sizes differ".into());
     }
     let mut pairs = Vec::new();
     let mut at = block_start + 8;
     let end = cd_start - 24;
     while at < end {
-        let len = u64le(apk, at)? as usize;
-        if len < 4 || at + 8 + len > end {
-            return Err("a broken signing block".into());
-        }
+        let len = u64le(apk, at)?;
+        let next = usize::try_from(len)
+            .ok()
+            .and_then(|l| l.checked_add(8))
+            .and_then(|l| l.checked_add(at))
+            .filter(|&n| len >= 4 && n <= end)
+            .ok_or("a broken signing block")?;
         let id = u32le(apk, at + 8)?;
-        pairs.push((id, at + 12..at + 8 + len));
-        at += 8 + len;
+        pairs.push((id, at + 12..next));
+        at = next;
         if pairs.len() > 64 {
             return Err("too many entries in the signing block".into());
         }
@@ -229,6 +238,14 @@ fn verify_sig(alg: u32, spki: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
 }
 
 /// The APK's signer, verified (v3 where it has one, else v2).
+///
+/// The v3.1 block (`0x1b93ad61`, Android 13+, used for a rotated signing
+/// key) is not read (review 0.2.0 security I2): Android takes v3.1 over
+/// v3 when both are there, so after a key rotation this reports the v3
+/// (original) signer, not the one Android shows. The two pins this is
+/// used for (the companion and Magisk) name their original certificate;
+/// if a maker rotates its key, the pin no longer matches and the APK is
+/// refused - never taken under another key.
 pub fn verify(apk: &[u8]) -> Result<Signer> {
     let l = layout(apk)?;
     let (scheme, range) = l

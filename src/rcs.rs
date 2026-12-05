@@ -44,6 +44,7 @@ pub const NOTICE: &str = "Reads Google Messages' own database (bugle_db) through
 /// A random name for this copy's folders (unguessable: another app can't
 /// prepare a folder of the same name), held while it is in use so a sweep
 /// of leftovers never takes it (buddy_device::files::TmpHold).
+// gui-worker: the root read runs on a job of its own (messages.rs, read_rcs)
 fn name() -> buddy_device::files::TmpHold {
     buddy_device::files::TmpHold::new(&buddy_device::files::private_copy_name(PREFIX))
 }

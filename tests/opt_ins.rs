@@ -129,7 +129,7 @@ fn the_quick_switches_build_settings_commands_in_one_place() {
     let flat: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let n = flat.matches("Cmd::new(\"settings\")").count();
     let shapes = [
-        "Cmd::new(\"settings\").lit(\"get\").lit(ns).lit(key)",
+        "Cmd::new(\"settings\").lit(\"get\").lit(ns).arg(key)",
         "Cmd::new(\"settings\").lit(\"delete\").lit(ns).lit(key)",
         "Cmd::new(\"settings\").lit(\"put\").lit(ns).lit(key).arg(v)",
     ];
@@ -143,11 +143,20 @@ fn the_quick_switches_build_settings_commands_in_one_place() {
     );
     for sig in [
         "fnget_setting(dev:&Device,ns:&'staticstr,key:&'staticstr)",
+        // (a subscription's setting: a literal key and a number - review
+        // 0.2.0 correctness L5)
+        "fnget_setting_of_sub(dev:&Device,ns:&'staticstr,key:&'staticstr,sub:u32,)",
         "fnput_setting(dev:&Device,ns:&'staticstr,key:&'staticstr,v:&str)",
     ] {
         assert!(flat.contains(sig), "{sig}");
     }
-    for call in ["get_setting(dev,\"", "put_setting(dev,\""] {
+    // (the raw getter: only behind the two above)
+    assert_eq!(flat.matches("get_setting_raw(").count(), 3);
+    for call in [
+        "get_setting(dev,\"",
+        "get_setting_of_sub(dev,\"",
+        "put_setting(dev,\"",
+    ] {
         for part in flat.split(call).skip(1) {
             let ns = part.split('"').next().unwrap_or("");
             assert!(matches!(ns, "global" | "system"), "{call}{ns}");

@@ -2714,6 +2714,7 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
     }
     s.tools.delete_phone_copy = st.bugreport_delete_copy;
     s.messages.privacy = st.privacy;
+    s.screen.privacy = st.privacy;
     s.files.preview_on = st.preview;
     s.files.show_hidden = st.show_hidden;
     s.files.up_row = st.show_up_row;

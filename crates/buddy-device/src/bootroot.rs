@@ -487,9 +487,13 @@ pub fn patched_images(dev: &Device) -> Result<Vec<Patched>> {
         .collect())
 }
 
+/// A Download file's name and the app the media store names as its maker
+/// (None: NULL).
+pub type MediaOwner = (String, Option<String>);
+
 /// `content query`'s rows of `_display_name` and `owner_package_name` (in
 /// that order): (name, owner; None for NULL).
-pub fn parse_media_owners(text: &str) -> Vec<(String, Option<String>)> {
+pub fn parse_media_owners(text: &str) -> Vec<MediaOwner> {
     let mut out = Vec::new();
     for line in text.lines() {
         let Some(rest) = line.strip_prefix("Row: ") else {
@@ -514,14 +518,11 @@ pub fn parse_media_owners(text: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
-/// Each file's name and the package that owns it (None: no owner known).
-pub type MediaOwners = Vec<(String, Option<String>)>;
-
 /// Which app made each `magisk_patched*` file of Download, as the phone's
 /// media store says (Android 10+: `owner_package_name`). None when the
 /// phone has no such column (Android 9 and older); an error when it should
 /// have one and does not answer.
-pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<MediaOwners>> {
+pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<Vec<MediaOwner>>> {
     let out = dev.run(
         &Cmd::new("content")
             .lit("query")
@@ -559,7 +560,7 @@ pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<MediaOwners>> {
 pub fn pick_patched(
     mut found: Vec<Patched>,
     since: i64,
-    owners: Option<&[(String, Option<String>)]>,
+    owners: Option<&[MediaOwner]>,
 ) -> std::result::Result<Patched, String> {
     if found.is_empty() {
         return Err(

@@ -467,7 +467,24 @@ pub fn toggle_value(id: &str, on: bool) -> String {
 
 // ---------------------------------------------------------------- commands
 
-fn get_setting(dev: &Device, ns: &'static str, key: &str) -> Result<String, String> {
+fn get_setting(dev: &Device, ns: &'static str, key: &'static str) -> Result<String, String> {
+    get_setting_raw(dev, ns, key)
+}
+
+/// A per-subscription setting: `key` (a literal) followed by the
+/// subscription's number - never text from elsewhere.
+// gui-worker: the switches' worker
+fn get_setting_of_sub(
+    dev: &Device,
+    ns: &'static str,
+    key: &'static str,
+    sub: u32,
+) -> Result<String, String> {
+    get_setting_raw(dev, ns, &format!("{key}{sub}"))
+}
+
+// gui-worker: the switches' worker
+fn get_setting_raw(dev: &Device, ns: &'static str, key: &str) -> Result<String, String> {
     let cmd = Cmd::new("settings")
         .lit("get")
         .lit(ns)
@@ -607,7 +624,7 @@ pub fn read_raw(dev: &Device, id: &str) -> Result<String, String> {
 fn read_mobile_data(dev: &Device) -> Result<String, String> {
     let sub = get_setting(dev, "global", "multi_sim_data_call")?;
     if let Some(sub) = data_subscription(&sub) {
-        let v = get_setting(dev, "global", &format!("mobile_data{sub}"))?;
+        let v = get_setting_of_sub(dev, "global", "mobile_data", sub)?;
         if v != "null" {
             return Ok(v);
         }

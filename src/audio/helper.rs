@@ -207,6 +207,7 @@ pub fn download() -> Result<PathBuf, String> {
 
 /// The jitter buffer made again for audio at `rate` (the helper's FORMAT)
 /// when it was made for another, keeping its delay target.
+// gui-worker: the audio worker (start, after the helper's FORMAT)
 pub fn fit_rate(jitter: &Mutex<Jitter>, rate: u32) {
     let mut j = jitter.lock().unwrap();
     if j.in_rate() != rate {

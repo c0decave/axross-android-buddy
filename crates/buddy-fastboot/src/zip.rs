@@ -209,8 +209,7 @@ impl<R> Zip<R> {
         // zeros: at least MIN_ON_DISK, the disk's room checked apart)
         self.len
             .saturating_mul(MAX_RATIO)
-            .max(MIN_ON_DISK)
-            .min(MAX_ON_DISK)
+            .clamp(MIN_ON_DISK, MAX_ON_DISK)
     }
 }
 

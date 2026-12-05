@@ -192,7 +192,10 @@ fn under(path: &[u8], package: &str) -> bool {
 }
 
 /// The pax records `path`, `linkpath` and `size` of an extended header.
-fn pax(data: &[u8]) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>, Option<u64>), String> {
+/// A pax header's `path`, `linkpath` and `size`.
+type Pax = (Option<Vec<u8>>, Option<Vec<u8>>, Option<u64>);
+
+fn pax(data: &[u8]) -> Result<Pax, String> {
     let (mut path, mut link, mut size) = (None, None, None);
     let mut rest = data;
     while !rest.is_empty() && rest[0] != 0 {
@@ -442,10 +445,13 @@ fn seal(h: &mut [u8; BLOCK]) {
     h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
 }
 
+/// One member: (path, kind, link target, data).
+pub type Member = (Vec<u8>, u8, Vec<u8>, Vec<u8>);
+
 /// The members of an archive [`build`] (or tar) wrote: (path, kind, link,
 /// data), in order - for the fake phones' `tar -x` and the tests. Long
 /// names and pax paths taken; nothing checked beyond the format.
-pub fn members(mut b: &[u8]) -> Result<Vec<(Vec<u8>, u8, Vec<u8>, Vec<u8>)>, String> {
+pub fn members(mut b: &[u8]) -> Result<Vec<Member>, String> {
     let mut out = Vec::new();
     let mut long_name = None;
     let mut long_link = None;
@@ -506,12 +512,12 @@ mod tests {
     fn an_app_folder_passes_and_is_hashed() {
         let t = build(&[
             (P, b'5', "", b""),
-            ("org.example.notes/shared_prefs/p.xml", b'0', "", b"<map/>"),
+            ("org.example.notes/files/p.xml", b'0', "", b"<map/>"),
             ("org.example.notes/lib", b'2', "/data/app/x/lib/arm64", b""),
             (
                 "org.example.notes/files/h",
                 b'1',
-                "org.example.notes/shared_prefs/p.xml",
+                "org.example.notes/files/p.xml",
                 b"",
             ),
             (&format!("{P}/{}", "n".repeat(150)), b'0', "", b"long"),

@@ -398,7 +398,10 @@ impl App {
         // (the companion's APK beside the program, for the install card)
         ops::companion_bundle(&jobs);
         // (another phone's APKs a quit left in the staging folder)
-        jobs.spawn("sweep", |_| ops::sweep_apk_staging());
+        jobs.spawn("sweep", |_| {
+            ops::sweep_apk_staging();
+            crate::rcs::sweep_local_leftovers();
+        });
         let hub_cancel = Cancel::new();
         let home_for_multi = home.clone();
         hub::start(&jobs, adb.clone(), hub_cancel.clone());

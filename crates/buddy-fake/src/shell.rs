@@ -943,7 +943,8 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             // a script run as root (buddy's RCS copy: src/rcs.rs - it
             // starts with umask): the phone's commands, as root
-            if cmd.starts_with("umask ") {
+            // (and a clean-up of its leftovers: `rm -rf -- <paths>`)
+            if cmd.starts_with("umask ") || cmd.starts_with("rm -rf -- /data/local/tmp/") {
                 ph.lock().unwrap().su_scripts.push(cmd.clone());
                 return run_script(slot, cmd.as_bytes(), sink);
             }

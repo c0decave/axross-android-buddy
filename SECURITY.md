@@ -100,7 +100,8 @@ it on. What was refused is not done later - the user does it again.
   phone's next connect, or with root at the next root read. An app's
   data backup here is the user's alone (0700 folder, 0600 `data.tar`);
   a restore of it checks that the backup is of the app named and that
-  every member of its archive stays inside the app's folder, and sends
+  every member of its archive stays inside the app's folder (no hard
+  links at all, no member through or over a link), and sends
   it straight from the backup, never through the shared temporary
   folder.
 - Without a home folder (a service account, a sandbox), the log, the
@@ -534,6 +535,13 @@ end, and nothing is installed or logged.
   release build of the program refuses to compile). Debug builds and the
   tests use a fake helper with a test pin (`BUDDY_MIRROR_TEST_PIN`, read
   in debug builds only).
+- **Never input done late:** a helper silent for 2 s is asked (PING); at
+  3.5 s without an answer the picture is stale ("no answer from the
+  phone"), input is dropped and said, and after 15 s the session is made
+  again. With companion 0.3.1's helper every input also carries a
+  deadline in the helper's own clock (1.5 s ahead): input the helper reads
+  later - held in a dropped link - is not done (a release still is; a HID
+  device's report becomes "nothing pressed").
 - **Its output:** only its answer line (`READY`/`ERROR`) is read from its
   stdout; its stderr "what failed" lines, which adbd mixes in, are passed
   over and never logged.

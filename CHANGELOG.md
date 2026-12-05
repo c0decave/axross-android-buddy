@@ -97,8 +97,10 @@ gone; 0.3.0 still works.
   this run's copy is fetched (the phone's media store names each
   Download file's maker; any app can put a file there), and only when it
   is a Magisk patch of exactly the stock image (the same header, kernel
-  and other sections, another ramdisk). Its maker, time and SHA-256 are
-  shown before the flash.
+  and other sections, another ramdisk; Magisk's `skip_initramfs` patch of
+  an uncompressed legacy kernel is taken). The media store's answer is
+  read only when every row is well-formed, one row per name, in Download
+  itself. Its maker, time and SHA-256 are shown before the flash.
 - **Relock:** the factory image of the running build is needed, and the
   lock waits for the boot images' comparison in fastbootd (every
   fetchable partition the factory image carries; one that can't be read
@@ -107,15 +109,19 @@ gone; 0.3.0 still works.
 - **An app with its data (root):** a restore checks that the backup is of
   the app named (`meta.json`) and that every member of `data.tar` stays
   inside the app's folder (no absolute names, `..`, writes through links,
-  device nodes); it is sent straight from the backup into a private
-  folder on the phone and hash-checked, extracted aside and swapped in
-  last. System apps are refused. On the phone the archive is made in a
+  device nodes, no hard links); it is sent straight from the backup into
+  a private folder on the phone and hash-checked, extracted aside and
+  swapped in by renames (the old data moved aside first and moved back
+  if the swap fails). System apps are refused. On the phone the archive is made in a
   private folder (umask 077, never `chmod 644`); here the backup is 0700
   with `data.tar` 0600.
 - **Modem:** the hard limit (no IMEI, raw NV or factory-mode writes) can't
   be passed with control characters any more: a command with one is
   refused, and the check also runs on the line with control characters
-  removed and with backspaces applied; `ATS3`/`S4`/`S5` are not offered.
+  removed, with backspaces applied, and as a 7-bit modem reads its bytes
+  (V.250: U+0088 is "B" and backspace there); non-ASCII is taken only
+  inside quotes; a message body can't end itself early (a character the
+  modem reads as Ctrl-Z or ESC); `ATS3`/`S4`/`S5` are not offered.
   SIM PINs and PUKs, phonebook and message addresses, dial strings and
   numbers written with separators are masked in the journal and exports.
 - **Factory and GSI archives:** sizes bounded in memory (512 MiB) and on
@@ -152,10 +158,13 @@ gone; 0.3.0 still works.
 ### Robustness
 
 - **The ADB fast mode and the camera/app windows have a heartbeat:** a
-  phone that goes quiet shows "no answer from the phone for N s" instead
-  of "Streaming" over a frozen picture; input made meanwhile is dropped
-  and said, never delivered late; after 15 s the fast mode reconnects and
-  a window ends.
+  phone that goes quiet shows "no answer from the phone for N s" after
+  3.5 s instead of "Streaming" over a frozen picture; input made meanwhile
+  is dropped and said; after 15 s the fast mode reconnects and a window
+  ends. With the companion 0.3.1's helper every input also carries a
+  deadline in the phone's clock (1.5 s): input that reaches the phone
+  later - held in a dropped Wi-Fi link - is not done (a release still is,
+  a HID device goes to "nothing pressed").
 - **SMS restore:** the restore is ended on the companion on every way out
   (an error part way, a cancel, the phone not answering), so the companion
   asks for the default SMS role to go back and takes the next restore; a
@@ -192,6 +201,8 @@ gone; 0.3.0 still works.
 - Restore items are bounded in UTF-16 units, as the companion counts.
 - Phone audio plays at the rate the helper says; an H.264 decoder remade
   after a fault gets the stream's parameter sets again.
+- An MMS picture is decoded by its own signature (a GIF, WebP or HEIC
+  part is said, not misread as JPEG).
 - Message counts leave MMS reports out with older companions; SIM numbers
   of the call log agree between the companion and the shell; pairing
   accepts an mDNS serial ending in a dot.

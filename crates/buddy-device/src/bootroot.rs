@@ -491,63 +491,93 @@ pub fn patched_images(dev: &Device) -> Result<Vec<Patched>> {
 /// (None: NULL).
 pub type MediaOwner = (String, Option<String>);
 
-/// `content query`'s rows of `_display_name` and `owner_package_name` (in
-/// that order): (name, owner; None for NULL).
-pub fn parse_media_owners(text: &str) -> Vec<MediaOwner> {
+/// The columns asked for, in this order.
+const MEDIA_PROJECTION: &str = "_id:relative_path:_display_name:owner_package_name";
+
+/// `content query`'s answer for [`MEDIA_PROJECTION`]: (name, owner; None
+/// for NULL) per row. `content` prints values raw, so the answer is taken
+/// only when every line is a well-formed row (`Row: <n> ` numbered from
+/// 0, the projected keys in order, no control character, a plain file
+/// name) or "No result found." - a name with a line break could otherwise
+/// forge a row (confirmation review L1). Rows without `_id` and
+/// `relative_path` (an older answer's two columns) are read too.
+pub fn parse_media_owners(text: &str) -> std::result::Result<Vec<MediaOwner>, String> {
+    let bad = || {
+        "the phone's media store answered in a form this program does not read safely: the patched image is not flashed".to_string()
+    };
     let mut out = Vec::new();
     for line in text.lines() {
-        let Some(rest) = line.strip_prefix("Row: ") else {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.trim() == "No result found." {
             continue;
-        };
-        let Some(rest) = rest
-            .split_once(' ')
-            .map(|(_, r)| r)
-            .and_then(|r| r.strip_prefix("_display_name="))
-        else {
-            continue;
-        };
-        let Some((name, owner)) = rest.rsplit_once(", owner_package_name=") else {
-            continue;
-        };
+        }
+        if line.chars().any(char::is_control) {
+            return Err(bad());
+        }
+        let rest = line
+            .strip_prefix(&format!("Row: {} ", out.len()))
+            .ok_or_else(bad)?;
+        let mut rest = rest;
+        if let Some(r) = rest.strip_prefix("_id=") {
+            let (id, r) = r.split_once(", ").ok_or_else(bad)?;
+            if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            let r = r.strip_prefix("relative_path=").ok_or_else(bad)?;
+            let (path, r) = r.split_once(", ").ok_or_else(bad)?;
+            if path != "Download/" {
+                return Err(bad());
+            }
+            rest = r;
+        }
+        let rest = rest.strip_prefix("_display_name=").ok_or_else(bad)?;
+        let (name, owner) = rest.rsplit_once(", owner_package_name=").ok_or_else(bad)?;
+        if !plain_name(name) {
+            return Err(bad());
+        }
         let owner = owner.trim();
-        out.push((
-            name.to_owned(),
-            (owner != "NULL" && !owner.is_empty()).then(|| owner.to_owned()),
-        ));
+        let owner = (owner != "NULL").then(|| owner.to_owned());
+        if owner.as_deref().is_some_and(|o| !crate::cmd::is_package(o)) {
+            return Err(bad());
+        }
+        out.push((name.to_owned(), owner));
     }
-    out
+    Ok(out)
 }
 
-/// Which app made each `magisk_patched*` file of Download, as the phone's
-/// media store says (Android 10+: `owner_package_name`). None when the
-/// phone has no such column (Android 9 and older); an error when it should
-/// have one and does not answer.
+/// Which app made each `magisk_patched*` file of Download (the folder
+/// itself: `relative_path='Download/'`), as the phone's media store says
+/// (Android 10+: `owner_package_name`). None when the phone has no such
+/// column (Android 9 and older); an error when it should have one and does
+/// not answer, or answers in a form that is not read safely.
 pub fn media_owners(dev: &Device, sdk: u32) -> Result<Option<Vec<MediaOwner>>> {
+    if sdk < 29 {
+        // (no owner column before Android 10)
+        return Ok(None);
+    }
     let out = dev.run(
         &Cmd::new("content")
             .lit("query")
             .lit("--uri")
             .lit("content://media/external/downloads")
             .lit("--projection")
-            .lit("_display_name:owner_package_name")
+            .lit(MEDIA_PROJECTION)
             .lit("--where")
-            .lit("_display_name LIKE 'magisk_patched%'"),
+            .lit("relative_path='Download/' AND _display_name LIKE 'magisk_patched%'"),
         &Ctl::timeout(SHORT),
     )?;
+    let err = String::from_utf8_lossy(&out.stderr);
     let text = out.stdout_text();
-    if sdk < 29 {
-        // (no owner column before Android 10)
-        return Ok(None);
-    }
     if out.status != 0
-        || text.contains("Error while accessing provider")
-        || text.contains("Exception")
+        || err.contains("Error")
+        || err.contains("Exception")
+        || text.starts_with("Error while accessing provider")
     {
         return Err(AdbError::Fail(
             "the phone's media store did not say which app made the patched image".into(),
         ));
     }
-    Ok(Some(parse_media_owners(&text)))
+    parse_media_owners(&text).map(Some).map_err(AdbError::Fail)
 }
 
 /// The patched image to flash, by the rules of review 0.2.0 security H1:
@@ -575,11 +605,12 @@ pub fn pick_patched(
     let Some(owners) = owners else {
         return Ok(fresh[0].clone());
     };
+    // (one row per name, or the name is not known: two rows of one name -
+    // a pending or trashed copy - are never decided by their order)
     let owner_of = |name: &str| -> Option<Option<String>> {
-        owners
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, o)| o.clone())
+        let mut rows = owners.iter().filter(|(n, _)| n == name);
+        let first = rows.next()?;
+        rows.next().is_none().then(|| first.1.clone())
     };
     for p in &fresh {
         if let Some(Some(o)) = owner_of(&p.name)
@@ -594,6 +625,9 @@ pub fn pick_patched(
     let who = match owner_of(&p.name) {
         Some(Some(o)) => format!("names {o} as its maker"),
         Some(None) => "names no app as its maker".into(),
+        None if owners.iter().any(|(n, _)| *n == p.name) => {
+            "has more than one entry of that name".into()
+        }
         None => "does not know the file".into(),
     };
     Err(format!(

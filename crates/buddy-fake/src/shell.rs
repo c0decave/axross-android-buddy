@@ -1139,7 +1139,8 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                     .and_then(|(_, o)| o.clone())
                     .unwrap_or_else(|| "NULL".into());
                 out.push_str(&format!(
-                    "Row: {k} _display_name={name}, owner_package_name={owner}\n"
+                    "Row: {k} _id={}, relative_path=Download/, _display_name={name}, owner_package_name={owner}\n",
+                    1000 + k
                 ));
                 k += 1;
             }

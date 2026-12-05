@@ -1524,9 +1524,15 @@ impl App {
     /// Whether a change is being written (closing asks first).
     /// A change runs that quitting would cut off: fastboot, or the system
     /// CA overlay.
+    /// An SMS restore runs on one of the phones.
+    fn restore_running(&self) -> bool {
+        self.sessions.values().any(|s| s.backup.restoring())
+    }
+
     pub fn busy(&self) -> bool {
         self.fb_panes.values().any(|p| p.busy())
             || self.jobs.critical() > 0
+            || self.restore_running()
             || self
                 .boot
                 .job
@@ -1552,6 +1558,12 @@ impl App {
         let mut answer = None;
         let what = if self.jobs.critical() > 0 {
             "The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result."
+        } else if self.boot.job.as_ref().is_some_and(|j| {
+            j.what.starts_with("put back the data") || j.what.starts_with("back up ")
+        }) {
+            "An app's data is being saved or put back. Quitting now stops it: a backup is then incomplete; a restore that had not yet swapped the app's folder leaves the app's data as it was. Wait for its result to be sure."
+        } else if self.restore_running() {
+            "Messages are being restored to the phone. Quitting now stops the restore part way: the phone keeps what was written, and the companion asks the phone's user to make their messaging app the default SMS app again."
         } else {
             "A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended."
         };

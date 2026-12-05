@@ -205,6 +205,12 @@ impl BackupPane {
         }
     }
 
+    /// An SMS restore runs (quitting asks first: review 0.2.0 robustness
+    /// M3).
+    pub fn restoring(&self) -> bool {
+        self.restoring.is_some()
+    }
+
     pub fn busy(&self) -> bool {
         self.running.is_some()
             || self.exporting.is_some()
@@ -1007,6 +1013,9 @@ impl BackupPane {
                     Some(p) => format!("Now make your messaging app the default again on the phone (Settings → Apps → Default apps → SMS app: {p})."),
                     None => "Now make your messaging app the default SMS app again on the phone (Settings → Apps → Default apps → SMS app).".into(),
                 });
+            }
+            Some(Err(e)) if e.starts_with("partly restored") => {
+                error_label(ui, &format!("Partly {}", &e["partly ".len()..]));
             }
             Some(Err(e)) => error_label(ui, &format!("Not restored: {e}")),
             None => {}

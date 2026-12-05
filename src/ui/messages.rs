@@ -238,6 +238,134 @@ pub struct MessagesPane {
     /// merged in (Google Messages' database or the chat copy), by date;
     /// empty when there are none.
     merged: Vec<Message>,
+    /// The search over what was read, on a thread of its own.
+    search_job: SearchJob,
+    /// Bumped by every event that may change the lists (the search's copy
+    /// of them made again).
+    lists_gen: u64,
+    /// The conversation list's row of the keyboard (its one stop of Tab),
+    /// and the list's last scroll offset and height.
+    conv_cursor: Option<u64>,
+    conv_view: (f32, f32),
+    /// The page too narrow for the list and the conversation side by side
+    /// (this frame's).
+    narrow: bool,
+}
+
+/// The conversation's least width beside the list; below it one column
+/// at a time.
+const THREAD_MIN_W: f32 = 360.0;
+
+/// What the search looks through: a copy of the lists made once per
+/// change of them (not per keystroke), shared with the search's thread.
+struct SearchSrc {
+    threads: Vec<Thread>,
+    messages: Vec<(u64, String, u64)>,
+    contacts: Vec<Contact>,
+    /// The one-to-one conversations' numbers (made on the search's thread,
+    /// once per copy).
+    numbers: std::sync::OnceLock<buddy_messages::model::NumberSet>,
+}
+
+/// What a search found (each group capped).
+#[derive(Clone, Default)]
+struct SearchHits {
+    threads: Vec<Thread>,
+    msgs: Vec<(u64, String, u64)>,
+    contacts: Vec<(String, String)>,
+}
+
+/// The lists' identity: a change of any of them makes a new copy.
+type ListsFp = [usize; 7];
+
+/// The search's thread and its answer (review 0.2.0 UI H1: never on the
+/// GUI thread - with thousands of contacts and conversations a search
+/// takes longer than a frame).
+#[derive(Default)]
+struct SearchJob {
+    src: Option<(ListsFp, std::sync::Arc<SearchSrc>)>,
+    /// The query (lower case) and lists last asked about.
+    asked: Option<(String, ListsFp)>,
+    rx: Option<crossbeam_channel::Receiver<(String, ListsFp, SearchHits)>>,
+    /// The newest search's number: an older one still running stops.
+    latest: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// The answer shown: its query, its lists, what it found.
+    hits: Option<(String, ListsFp, SearchHits)>,
+    /// When the newest search started (the spinner only after a moment).
+    started: Option<std::time::Instant>,
+}
+
+/// The search proper (on its thread): the conversations by name, number
+/// and last line, the open conversation's messages, the contacts without
+/// a conversation - None when a newer search took over.
+fn search_over(
+    src: &SearchSrc,
+    q: &str,
+    latest: &std::sync::atomic::AtomicU64,
+    n: u64,
+) -> Option<SearchHits> {
+    use std::sync::atomic::Ordering;
+    let stale = || latest.load(Ordering::Relaxed) != n;
+    let hit = |t: &str| t.to_lowercase().contains(q);
+    let mut out = SearchHits::default();
+    for (i, t) in src.threads.iter().enumerate() {
+        if i % 512 == 0 && stale() {
+            return None;
+        }
+        if hit(&t.title) || t.addresses.iter().any(|a| hit(a)) || hit(&t.snippet) {
+            out.threads.push(t.clone());
+            if out.threads.len() == 200 {
+                break;
+            }
+        }
+    }
+    for (i, (id, body, date)) in src.messages.iter().enumerate() {
+        if i % 512 == 0 && stale() {
+            return None;
+        }
+        if hit(body) {
+            out.msgs.push((*id, body.clone(), *date));
+            if out.msgs.len() == 200 {
+                break;
+            }
+        }
+    }
+    let numbers = src.numbers.get_or_init(|| {
+        buddy_messages::model::NumberSet::new(
+            src.threads
+                .iter()
+                .filter(|t| t.addresses.len() == 1)
+                .map(|t| t.addresses[0].as_str()),
+        )
+    });
+    let pick = |n: &String, norm: &String| {
+        if norm.is_empty() {
+            n.clone()
+        } else {
+            norm.clone()
+        }
+    };
+    for (i, c) in src.contacts.iter().enumerate() {
+        if i % 512 == 0 && stale() {
+            return None;
+        }
+        if !(hit(&c.name) || c.numbers.iter().any(|(n, _, _)| hit(n))) {
+            continue;
+        }
+        if c.numbers
+            .iter()
+            .any(|(n, norm, _)| numbers.contains(&pick(n, norm)))
+        {
+            continue;
+        }
+        if let Some((n, norm, _)) = c.numbers.first() {
+            out.contacts.push((c.name.clone(), pick(n, norm)));
+            if out.contacts.len() == 50 {
+                break;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// What the companion offers beside revision 5's basics.
@@ -343,6 +471,11 @@ impl Default for MessagesPane {
             phone_found: None,
             phone_searching: false,
             merged: Vec::new(),
+            search_job: SearchJob::default(),
+            lists_gen: 0,
+            conv_cursor: None,
+            conv_view: (0.0, 0.0),
+            narrow: false,
         }
     }
 }
@@ -444,6 +577,7 @@ impl MessagesPane {
     /// A conversation opened: its newest messages asked for (the chat
     /// copy's and Google Messages' are here already).
     fn open_thread(&mut self, t: &Thread) {
+        self.drop_check();
         self.selected = Some(t.id);
         self.composing = false;
         self.reply_by_sms = false;
@@ -478,6 +612,7 @@ impl MessagesPane {
             return;
         }
         if self.source != s {
+            self.drop_check();
             self.selected = None;
             self.messages.clear();
             self.older = None;
@@ -611,8 +746,105 @@ impl MessagesPane {
     }
 
     pub fn event(&mut self, ev: MsgEvent) {
+        // (a picture, a loading mark or the phone's search changes no
+        // list the search looks through)
+        if !matches!(
+            ev,
+            MsgEvent::Thumb { .. } | MsgEvent::Loading(_) | MsgEvent::Found { .. }
+        ) {
+            self.lists_gen += 1;
+        }
         self.event_inner(ev);
         self.remerge();
+    }
+
+    fn lists_fp(&self) -> ListsFp {
+        [
+            self.lists_gen as usize,
+            self.threads.as_ptr() as usize,
+            self.threads.len(),
+            self.messages.as_ptr() as usize,
+            self.messages.len(),
+            self.contacts.as_ptr() as usize,
+            self.contacts.len(),
+        ]
+    }
+
+    /// The search's answer for `q` (lower case), asked of its thread when
+    /// the query or the lists changed; meanwhile the last answer (for an
+    /// older query) and since when a newer one is on its way.
+    fn search_hits(
+        &mut self,
+        ctx: &egui::Context,
+        q: &str,
+    ) -> (Option<SearchHits>, Option<std::time::Instant>) {
+        use std::sync::atomic::Ordering;
+        let fp = self.lists_fp();
+        let job = &mut self.search_job;
+        if let Some(rx) = &job.rx {
+            while let Ok((aq, afp, hits)) = rx.try_recv() {
+                job.hits = Some((aq, afp, hits));
+            }
+        }
+        let fresh = job
+            .asked
+            .as_ref()
+            .is_some_and(|(aq, afp)| aq == q && *afp == fp);
+        if !fresh {
+            if job.src.as_ref().is_none_or(|(sfp, _)| *sfp != fp) {
+                let src = SearchSrc {
+                    threads: self.threads.clone(),
+                    messages: self
+                        .messages
+                        .iter()
+                        .map(|m| (m.id, m.body.clone(), m.date))
+                        .collect(),
+                    contacts: self.contacts.clone(),
+                    numbers: std::sync::OnceLock::new(),
+                };
+                job.src = Some((fp, std::sync::Arc::new(src)));
+            }
+            let src = job.src.as_ref().map(|(_, s)| s.clone()).unwrap_or_else(|| {
+                std::sync::Arc::new(SearchSrc {
+                    threads: Vec::new(),
+                    messages: Vec::new(),
+                    contacts: Vec::new(),
+                    numbers: std::sync::OnceLock::new(),
+                })
+            });
+            let n = job.latest.fetch_add(1, Ordering::Relaxed) + 1;
+            let latest = job.latest.clone();
+            let (tx, rx) = crossbeam_channel::bounded(1);
+            let (query, ctx) = (q.to_owned(), ctx.clone());
+            let spawned = std::thread::Builder::new()
+                .name("msg-search".into())
+                .spawn(move || {
+                    if let Some(hits) = search_over(&src, &query, &latest, n) {
+                        let _ = tx.send((query, fp, hits));
+                        ctx.request_repaint();
+                    }
+                });
+            job.asked = Some((q.to_owned(), fp));
+            job.rx = spawned.is_ok().then_some(rx);
+            job.started = Some(std::time::Instant::now());
+        }
+        let done = job
+            .hits
+            .as_ref()
+            .is_some_and(|(hq, hfp, _)| hq == q && *hfp == fp);
+        let since = if done { None } else { job.started };
+        (job.hits.as_ref().map(|(_, _, h)| h.clone()), since)
+    }
+
+    /// Whether the search shown is the answer to the query typed (for the
+    /// tests: the search runs on a thread of its own).
+    #[doc(hidden)]
+    pub fn search_settled(&self) -> bool {
+        let q = self.search.trim().to_lowercase();
+        self.search_job
+            .hits
+            .as_ref()
+            .is_some_and(|(hq, hfp, _)| *hq == q && *hfp == self.lists_fp())
     }
 
     /// The open SMS conversation and the RCS messages of its number (the
@@ -872,6 +1104,15 @@ impl MessagesPane {
         self.check_focus = true;
     }
 
+    /// The send check put away unanswered (another conversation, a new
+    /// message, another source or list): the question belongs to the
+    /// conversation it was asked in, never to the next one (review 0.2.0
+    /// UI M1). The text stays in the box.
+    fn drop_check(&mut self) {
+        self.confirm = None;
+        self.check_focus = false;
+    }
+
     #[doc(hidden)]
     pub fn forget_for_tests(&mut self, client_ref: &str) {
         self.cmd(MsgCmd::Forget(client_ref.to_owned()));
@@ -949,6 +1190,7 @@ impl MessagesPane {
     /// New message (Ctrl+N): the right side becomes a new conversation
     /// with a To field of chips.
     pub fn new_message(&mut self) {
+        self.drop_check();
         self.view = View::Threads;
         self.selected = None;
         self.messages.clear();
@@ -1006,10 +1248,24 @@ impl MessagesPane {
     /// message, Reload, Sources, the privacy switch.
     pub fn header_tools(&mut self, ui: &mut Ui) -> Option<HeaderOut> {
         let mut out = None;
-        if kit::primary_icon_button(ui, true, Icon::Plus, "New message")
-            .on_hover_text("Write to anyone (Ctrl+N)")
-            .clicked()
-        {
+        // (what fits, from the right; the rest in the … menu, the phone's
+        // name keeping some room - review 0.2.0 UI M2)
+        let room = ui.available_width() - 140.0;
+        let level = if room >= 440.0 {
+            3
+        } else if room >= 330.0 {
+            2
+        } else if room >= 220.0 {
+            1
+        } else {
+            0
+        };
+        let new = if level >= 1 {
+            kit::primary_icon_button(ui, true, Icon::Plus, "New message")
+        } else {
+            kit::icon_button(ui, Icon::Plus, "New message")
+        };
+        if new.on_hover_text("Write to anyone (Ctrl+N)").clicked() {
             out = Some(HeaderOut::New);
         }
         let (icon_name, what) = if self.handle.is_none() {
@@ -1022,18 +1278,53 @@ impl MessagesPane {
         } else {
             ("Connect now", HeaderOut::Reload)
         };
-        if kit::icon_button(ui, Icon::Refresh, icon_name).clicked() {
-            out = Some(what);
+        let sources_tip = "Where the messages come from: SMS and MMS, and RCS (opt in)";
+        if level == 3 {
+            if kit::icon_button(ui, Icon::Refresh, icon_name).clicked() {
+                out = Some(what);
+            }
+            if ui
+                .button(kit::medium("Sources"))
+                .on_hover_text(sources_tip)
+                .clicked()
+            {
+                out = Some(HeaderOut::Sources);
+            }
+        } else {
+            let more = kit::icon_button(ui, Icon::More, "More of Messages");
+            egui::Popup::menu(&more)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.set_min_width(220.0);
+                    if kit::icon_text_button(ui, Icon::Refresh, "Reload")
+                        .on_hover_text(icon_name)
+                        .clicked()
+                    {
+                        out = Some(what);
+                        ui.close();
+                    }
+                    if ui.button("Sources…").on_hover_text(sources_tip).clicked() {
+                        out = Some(HeaderOut::Sources);
+                        ui.close();
+                    }
+                    if level == 0 {
+                        kit::switch(ui, &mut self.privacy, "Privacy mode")
+                            .on_hover_text("Hides numbers, names and texts in Messages");
+                    }
+                });
         }
-        if ui
-            .button(kit::medium("Sources"))
-            .on_hover_text("Where the messages come from: SMS and MMS, and RCS (opt in)")
-            .clicked()
-        {
-            out = Some(HeaderOut::Sources);
+        if level >= 1 {
+            kit::switch(ui, &mut self.privacy, "Privacy mode")
+                .on_hover_text("Hides numbers, names and texts in Messages");
+        } else if self.privacy {
+            // (the switch in the menu: its state still in sight)
+            let p = kit::pal(ui);
+            let r = kit::icon(ui, Icon::EyeOff, p.ink_2);
+            r.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Image, true, "Privacy mode is on")
+            });
+            r.on_hover_text("Privacy mode is on (the … menu turns it off)");
         }
-        kit::switch(ui, &mut self.privacy, "Privacy mode")
-            .on_hover_text("Hides numbers, names and texts in Messages");
         out
     }
 
@@ -1152,6 +1443,31 @@ impl MessagesPane {
         let w = ui.available_width();
         let list_w = if w < 900.0 { 280.0 } else { 336.0 };
         let p = kit::pal(ui);
+        // (too narrow for both - a small window, a large scale: the list
+        // or the conversation, with a way back - review 0.2.0 UI M2)
+        self.narrow = w < list_w + 17.0 + THREAD_MIN_W;
+        if self.narrow {
+            let thread_side = self.selected.is_some()
+                || self.composing
+                || (self.view == View::Outbox && self.outbox_pick.is_some());
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, h),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_min_size(egui::vec2(w, h));
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if !thread_side {
+                        self.list_column(ui, h);
+                    } else if self.view == View::Outbox && self.outbox_pick.is_some() {
+                        self.back_row(ui);
+                        self.outbox_detail(ui);
+                    } else {
+                        self.thread_column(ui, h);
+                    }
+                },
+            );
+            return;
+        }
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.allocate_ui_with_layout(
@@ -1195,6 +1511,31 @@ impl MessagesPane {
         });
     }
 
+    /// "Back to the list" (a narrow window shows one column at a time).
+    fn back_row(&mut self, ui: &mut Ui) {
+        if kit::icon_text_button(ui, Icon::Left, "Back to the list").clicked() {
+            self.back_to_list();
+        }
+    }
+
+    /// The list again (a narrow window): the conversation, the new message
+    /// or the outbox entry put away.
+    fn back_to_list(&mut self) {
+        self.drop_check();
+        self.outbox_pick = None;
+        if self.selected.is_some() || self.composing {
+            self.selected = None;
+            self.composing = false;
+            self.messages.clear();
+            self.merged.clear();
+            self.older = None;
+            self.loading_messages = false;
+            if let Some(h) = &self.handle {
+                let _ = h.send(MsgCmd::Close);
+            }
+        }
+    }
+
     /// The conversations and the thread in one view (the tests' entry and
     /// the page's body).
     pub fn threads_view(&mut self, ui: &mut Ui) {
@@ -1231,6 +1572,9 @@ impl MessagesPane {
         }
         ui.add_space(2.0);
         if kit::segmented(ui, "msg-view", &mut v, &choices) {
+            if v != self.view {
+                self.drop_check();
+            }
             self.view = v;
             if v == View::Contacts
                 && self.contacts.is_empty()
@@ -1302,52 +1646,17 @@ impl MessagesPane {
 
     /// The search over what was read (the conversations' names, numbers
     /// and last lines, the open conversation's messages, the contacts):
-    /// a few thousand strings, matched in well under a frame - no worker
-    /// needed for them, nothing read from the phone.
+    /// on a thread of its own, the last answer shown until the new one is
+    /// there - nothing read from the phone.
     fn search_results(&mut self, ui: &mut Ui) {
         let p = kit::pal(ui);
         let q = self.search.trim().to_lowercase();
-        let hit = |t: &str| t.to_lowercase().contains(&q);
-        let threads: Vec<Thread> = self
-            .threads
-            .iter()
-            .filter(|t| hit(&t.title) || t.addresses.iter().any(|a| hit(a)) || hit(&t.snippet))
-            .take(200)
-            .cloned()
-            .collect();
-        let msgs: Vec<(u64, String, u64)> = self
-            .messages
-            .iter()
-            .filter(|m| hit(&m.body))
-            .take(200)
-            .map(|m| (m.id, m.body.clone(), m.date))
-            .collect();
-        let contacts: Vec<(String, String)> = self
-            .contacts
-            .iter()
-            .filter(|c| hit(&c.name) || c.numbers.iter().any(|(n, _, _)| hit(n)))
-            .filter(|c| {
-                !self.threads.iter().any(|t| {
-                    t.addresses.len() == 1
-                        && c.numbers.iter().any(|(n, norm, _)| {
-                            same_number(&t.addresses[0], if norm.is_empty() { n } else { norm })
-                        })
-                })
-            })
-            .take(50)
-            .filter_map(|c| {
-                c.numbers.first().map(|(n, norm, _)| {
-                    (
-                        c.name.clone(),
-                        if norm.is_empty() {
-                            n.clone()
-                        } else {
-                            norm.clone()
-                        },
-                    )
-                })
-            })
-            .collect();
+        let (hits, searching) = self.search_hits(ui.ctx(), &q);
+        let SearchHits {
+            threads,
+            msgs,
+            contacts,
+        } = hits.unwrap_or_default();
         ui.label(kit::meta(
             ui,
             format!(
@@ -1388,7 +1697,9 @@ impl MessagesPane {
             .id_salt("msg-search")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                if threads.is_empty()
+                if let Some(since) = searching {
+                    kit::spinner(ui, Some(since), "Searching…");
+                } else if threads.is_empty()
                     && msgs.is_empty()
                     && contacts.is_empty()
                     && on_phone.is_none()
@@ -1511,40 +1822,72 @@ impl MessagesPane {
             pinned
         };
         let n_pinned = list.iter().filter(|t| self.pinned.contains(&t.id)).count();
-        egui::ScrollArea::vertical()
+        // the keyboard (MESSAGES-UX 1.3, review 0.2.0 UI M4): the list is
+        // one stop of Tab - its row under the cursor (else the open one,
+        // else the first) - and the arrows, Page Up/Down, Home and End walk
+        // it, scrolled along; Enter opens
+        let at = |id: Option<u64>| id.and_then(|id| list.iter().position(|t| t.id == id));
+        let mut cursor = at(self.conv_cursor).or(at(self.selected)).unwrap_or(0);
+        let rh = CONV_ROW_H + ui.spacing().item_spacing.y;
+        let focused = list
+            .get(cursor)
+            .map(|t| self.conv_row_id(t.id))
+            .filter(|id| ui.memory(|m| m.has_focus(*id)));
+        let page = (self.conv_view.1 / rh).floor().max(1.0) as usize;
+        let mut sa = egui::ScrollArea::vertical()
             .id_salt("threads")
-            .auto_shrink([false, false])
-            .show_rows(ui, CONV_ROW_H, list.len(), |ui, range| {
-                for (k, t) in list[range.clone()].iter().enumerate() {
-                    let i = range.start + k;
-                    let r = self.conv_row(ui, t);
-                    let r = if self.privacy {
-                        r.on_hover_text("Hidden by privacy mode")
-                    } else if i < n_pinned {
-                        r.on_hover_text("Pinned: right-click to unpin")
-                    } else {
-                        r
-                    };
-                    if r.clicked() {
-                        self.pick = Some(t.clone());
-                    }
-                    r.context_menu(|ui| {
-                        let pinned = self.pinned.contains(&t.id);
-                        if ui
-                            .button(if pinned { "Unpin" } else { "Pin to the top" })
-                            .clicked()
-                        {
-                            if pinned {
-                                self.pinned.retain(|x| *x != t.id);
-                            } else {
-                                self.pinned.push(t.id);
-                            }
-                            self.pinned_changed = true;
-                            ui.close();
-                        }
-                    });
+            .auto_shrink([false, false]);
+        let mut focus_to = None;
+        if let Some(to) = kit::list_keys(ui, focused, cursor, list.len(), page) {
+            cursor = to;
+            self.conv_cursor = Some(list[to].id);
+            focus_to = Some(list[to].id);
+            let (off, h) = self.conv_view;
+            let (top, bottom) = (to as f32 * rh, to as f32 * rh + CONV_ROW_H);
+            if top < off {
+                sa = sa.vertical_scroll_offset(top);
+            } else if bottom > off + h {
+                sa = sa.vertical_scroll_offset((bottom - h).max(0.0));
+            }
+        }
+        let out = sa.show_rows(ui, CONV_ROW_H, list.len(), |ui, range| {
+            for (k, t) in list[range.clone()].iter().enumerate() {
+                let i = range.start + k;
+                let r = self.conv_row_in(ui, t, Some(i == cursor));
+                if focus_to == Some(t.id) {
+                    r.request_focus();
                 }
-            });
+                let r = if self.privacy {
+                    r.on_hover_text("Hidden by privacy mode")
+                } else if i < n_pinned {
+                    r.on_hover_text("Pinned: right-click to unpin")
+                } else {
+                    r
+                };
+                if r.clicked() {
+                    self.pick = Some(t.clone());
+                    // (the keyboard goes on from the row clicked: it
+                    // is the list's stop of Tab now)
+                    self.conv_cursor = Some(t.id);
+                }
+                r.context_menu(|ui| {
+                    let pinned = self.pinned.contains(&t.id);
+                    if ui
+                        .button(if pinned { "Unpin" } else { "Pin to the top" })
+                        .clicked()
+                    {
+                        if pinned {
+                            self.pinned.retain(|x| *x != t.id);
+                        } else {
+                            self.pinned.push(t.id);
+                        }
+                        self.pinned_changed = true;
+                        ui.close();
+                    }
+                });
+            }
+        });
+        self.conv_view = (out.state.clamped_offset().y, out.inner_rect.height());
     }
 
     /// A conversation row (64 pt): avatar (initials in a stable hue; two
@@ -1552,6 +1895,18 @@ impl MessagesPane {
     /// and time, the last line, the chips (Group, RCS, MMS) and the unread
     /// count. Named for a screen reader as "name, N new: line".
     fn conv_row(&self, ui: &mut Ui, t: &Thread) -> egui::Response {
+        self.conv_row_in(ui, t, None)
+    }
+
+    /// The row id of a conversation in the list (its focus kept while the
+    /// list scrolls).
+    fn conv_row_id(&self, t: u64) -> egui::Id {
+        egui::Id::unique(("msg-conv-row", &self.phone_hash, t))
+    }
+
+    /// A conversation row; `focus`: in the list (Some: whether it is the
+    /// list's one stop of Tab), else in the search's results.
+    fn conv_row_in(&self, ui: &mut Ui, t: &Thread, focus: Option<bool>) -> egui::Response {
         let p = kit::pal(ui);
         let group = t.addresses.len() > 1;
         let title = if self.privacy && t.addresses.is_empty() && !t.title.is_empty() {
@@ -1581,7 +1936,10 @@ impl MessagesPane {
             n if self.privacy => format!("{title}, {n} new: hidden by privacy mode"),
             n => format!("{title}, {n} new: {snippet}"),
         };
-        let (rect, r) = kit::list_row(ui, CONV_ROW_H, sel, &name);
+        let (rect, r) = match focus {
+            Some(f) => kit::list_row_in(ui, self.conv_row_id(t.id), CONV_ROW_H, sel, f, &name),
+            None => kit::list_row(ui, CONV_ROW_H, sel, &name),
+        };
         if !ui.is_rect_visible(rect) {
             return r;
         }
@@ -1882,10 +2240,37 @@ impl MessagesPane {
     fn thread_column(&mut self, ui: &mut Ui, h: f32) {
         self.upload_thumbs(ui.ctx());
         let thread = self.open_thread_ref().cloned();
-        // (the details pane: beside the thread, 296 pt - DESIGN.md 2.4)
+        // (the details pane: beside the thread, 296 pt - DESIGN.md 2.4; an
+        // overlay at its right edge where the two don't fit - 4.3)
+        let beside = ui.available_width() >= 296.0 + 16.0 + THREAD_MIN_W;
         if self.details_open
             && let Some(t) = &thread
-            && ui.available_width() > 620.0
+            && !beside
+        {
+            let col =
+                egui::Rect::from_min_size(ui.cursor().min, egui::vec2(ui.available_width(), h));
+            self.thread_column_inner(ui, h, thread.as_ref());
+            let t = t.clone();
+            let w = 296.0f32.min(col.width());
+            let p = kit::pal(ui);
+            egui::Area::new(egui::Id::unique(("msg-details", &self.phone_hash)))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::pos2(col.right() - w, col.top()))
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(p.bg)
+                        .stroke(egui::Stroke::new(1.0, p.rule_strong))
+                        .corner_radius(kit::panel_radius(ui))
+                        .show(ui, |ui| {
+                            ui.set_max_size(egui::vec2(w, h));
+                            egui::ScrollArea::vertical()
+                                .id_salt("msg-details-scroll")
+                                .max_height(h)
+                                .show(ui, |ui| self.details_pane(ui, &t));
+                        });
+                });
+        } else if self.details_open
+            && let Some(t) = &thread
         {
             let w = ui.available_width() - 296.0 - 16.0;
             let t = t.clone();
@@ -1958,7 +2343,7 @@ impl MessagesPane {
                             let size = tex.size_vec2();
                             let r = ui.add(
                                 egui::Image::new((tex.id(), size))
-                                    .max_width(320.0)
+                                    .max_width(320.0f32.min(ui.available_width()))
                                     .corner_radius(8),
                             );
                             r.widget_info(|| {
@@ -2134,6 +2519,25 @@ impl MessagesPane {
                 ));
             }
             ui.add_space(kit::SPACE[2]);
+            // (pinning by the keyboard too, not only the row's right-click
+            // menu - review 0.2.0 UI I5)
+            let pinned = self.pinned.contains(&t.id);
+            if kit::icon_text_button(
+                ui,
+                Icon::Pin,
+                if pinned { "Unpin" } else { "Pin to the top" },
+            )
+            .on_hover_text("Pinned conversations come first in the list")
+            .clicked()
+            {
+                if pinned {
+                    self.pinned.retain(|x| *x != t.id);
+                } else {
+                    self.pinned.push(t.id);
+                }
+                self.pinned_changed = true;
+            }
+            ui.add_space(kit::SPACE[2]);
             ui.label(kit::meta(
                 ui,
                 "Export: the Backup page writes the phone's messages and contacts to a file.",
@@ -2149,6 +2553,9 @@ impl MessagesPane {
         let thread = thread.cloned();
         // the header
         if self.composing && self.selected.is_none() {
+            if self.narrow {
+                self.back_row(ui);
+            }
             self.recipients_field(ui);
         } else if let Some(t) = &thread {
             self.thread_header(ui, t);
@@ -2209,8 +2616,13 @@ impl MessagesPane {
     /// details / open-on-the-phone tools.
     fn thread_header(&mut self, ui: &mut Ui, t: &Thread) {
         let p = kit::pal(ui);
+        let id = t.id;
+        let mut back = false;
         ui.horizontal(|ui| {
             ui.set_min_height(44.0);
+            if self.narrow && kit::icon_button(ui, Icon::Left, "Back to the list").clicked() {
+                back = true;
+            }
             let (rect, _) = ui.allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::hover());
             let key = t.addresses.first().map(String::as_str).unwrap_or(&t.title);
             kit::paint_avatar(
@@ -2222,38 +2634,9 @@ impl MessagesPane {
                 kit::avatar_hue(key),
                 self.privacy,
             );
-            if self.privacy {
-                kit::hatch(ui, 120.0);
-            } else {
-                ui.label(
-                    kit::title(if t.title.is_empty() {
-                        "(no number)"
-                    } else {
-                        &t.title
-                    })
-                    .color(p.ink),
-                );
-            }
-            let numbers: Vec<String> = t.addresses.iter().map(|a| self.num(a)).collect();
-            if !numbers.is_empty() && (self.privacy || numbers.join(", ") != t.title) {
-                ui.label(kit::measured(numbers.join(", ")).color(p.muted));
-            }
-            if t.addresses.len() > 1 {
-                kit::chip_icon(ui, Chip::Neutral, Some(Icon::Users), "Group");
-            }
-            match self.source {
-                Source::Phone => {
-                    kit::chip(ui, Chip::Neutral, "SMS");
-                    if !self.merged.is_empty() {
-                        kit::chip(ui, Chip::Cool, "RCS")
-                            .on_hover_text("RCS messages of this number merged in (read-only)");
-                    }
-                }
-                Source::ChatCopy | Source::Root => {
-                    kit::chip(ui, Chip::Cool, "RCS");
-                }
-            }
-            let id = t.id;
+            // (the tools and chips first, from the right: they always show;
+            // the name and the number take what is left, cut to fit -
+            // review 0.2.0 UI M2)
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if kit::icon_button(ui, Icon::Info, "Details").clicked() {
                     self.details_open = !self.details_open;
@@ -2265,8 +2648,45 @@ impl MessagesPane {
                 {
                     self.cmd(MsgCmd::OpenThread(id));
                 }
+                match self.source {
+                    Source::Phone => {
+                        if !self.merged.is_empty() {
+                            kit::chip(ui, Chip::Cool, "RCS")
+                                .on_hover_text("RCS messages of this number merged in (read-only)");
+                        }
+                        kit::chip(ui, Chip::Neutral, "SMS");
+                    }
+                    Source::ChatCopy | Source::Root => {
+                        kit::chip(ui, Chip::Cool, "RCS");
+                    }
+                }
+                if t.addresses.len() > 1 {
+                    kit::chip_icon(ui, Chip::Neutral, Some(Icon::Users), "Group");
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if self.privacy {
+                        kit::hatch(ui, 120.0f32.min(ui.available_width()));
+                    } else {
+                        let title = if t.title.is_empty() {
+                            "(no number)"
+                        } else {
+                            &t.title
+                        };
+                        ui.add(egui::Label::new(kit::title(title).color(p.ink)).truncate());
+                    }
+                    let numbers: Vec<String> = t.addresses.iter().map(|a| self.num(a)).collect();
+                    if !numbers.is_empty() && (self.privacy || numbers.join(", ") != t.title) {
+                        ui.add(
+                            egui::Label::new(kit::measured(numbers.join(", ")).color(p.muted))
+                                .truncate(),
+                        );
+                    }
+                });
             });
         });
+        if back {
+            self.back_to_list();
+        }
     }
 
     /// The To field of a new message: chips of the numbers picked, a line
@@ -2540,6 +2960,9 @@ impl MessagesPane {
         }
         let out = sa.show_viewport(ui, |ui, view| {
             ui.set_height(total + pending.len() as f32 * 72.0);
+            // (the viewport's own width: inside the scroll bar - a reply's
+            // state at the right edge never cut)
+            let width = ui.available_width().min(width);
             let first = prefix
                 .partition_point(|y| *y <= view.min.y)
                 .saturating_sub(1);
@@ -2815,15 +3238,29 @@ impl MessagesPane {
         let p = kit::pal(ui);
         let group = parse_recipients(&self.to).len() > 1;
         if self.source != Source::Phone && self.selected.is_some() && !self.reply_by_sms {
-            if let Some(n) = kit::banner(
-                ui,
-                Banner::Cool,
-                "This is an RCS chat, read from Google Messages. Replies over RCS can't be sent from here.",
-                &["Reply by SMS"],
-                false,
-            ) && n == 0
-            {
-                self.reply_by_sms = true;
+            // (Reply by SMS only to a number: the chat copy knows many
+            // chats by their name alone - review 0.2.0 UI L8)
+            let numbered =
+                thread.is_some_and(|t| !parse_recipients(&t.addresses.join(", ")).is_empty());
+            if numbered {
+                if let Some(n) = kit::banner(
+                    ui,
+                    Banner::Cool,
+                    "This is an RCS chat, read from Google Messages. Replies over RCS can't be sent from here.",
+                    &["Reply by SMS"],
+                    false,
+                ) && n == 0
+                {
+                    self.reply_by_sms = true;
+                }
+            } else {
+                kit::banner(
+                    ui,
+                    Banner::Cool,
+                    "This is an RCS chat, read from Google Messages. No number is known for it, so no SMS can go to it from here: answer it in Google Messages on the phone.",
+                    &[],
+                    false,
+                );
             }
             return;
         }
@@ -2860,13 +3297,19 @@ impl MessagesPane {
                         Icon::Attach,
                         "Pictures and files can't be sent from here yet: MMS sending needs the companion's support. Screen → Send a file to an app… shares a file into any messenger on the phone.",
                     );
-                    let send_w = 96.0;
+                    // (the Send button's width as last drawn: the field takes
+                    // the rest, Send never pushed off the edge - review 0.2.0
+                    // UI M2)
+                    let send_w_id = egui::Id::unique(("compose-send-w", self.phone_hash.as_str()));
+                    let send_w: f32 = ui.data(|d| d.get_temp(send_w_id)).unwrap_or(110.0);
                     let id = egui::Id::unique(("compose", self.phone_hash.as_str()));
                     let (privacy, return_key) = (self.privacy, self.return_key());
                     let te = egui::TextEdit::multiline(&mut self.text)
                         .id(id)
                         .desired_rows(1)
-                        .desired_width(ui.available_width() - send_w)
+                        .desired_width(
+                            (ui.available_width() - send_w - ui.spacing().item_spacing.x).max(60.0),
+                        )
                         .hint_text(if can_write { "Message" } else { "Pick a conversation first" })
                         .font(bubble_style())
                         // (privacy mode: what is typed is masked too)
@@ -2890,6 +3333,11 @@ impl MessagesPane {
                         Icon::Send,
                         label,
                     );
+                    let w = send.rect.width();
+                    if (w - send_w).abs() > 0.5 {
+                        ui.data_mut(|d| d.insert_temp(send_w_id, w));
+                        ui.ctx().request_repaint();
+                    }
                     if (send.clicked() || (send_key && self.connected && !pending)) && can_write {
                         if self.to.is_empty()
                             && let Some(t) = thread
@@ -2929,7 +3377,21 @@ impl MessagesPane {
                             (false, true) => "Ctrl+Enter sends after one check",
                             (false, false) => "Ctrl+Enter sends",
                         };
-                        ui.label(kit::meta(ui, hint));
+                        // (only where it fits whole: a cut hint says less
+                        // than none; the hover keeps it)
+                        let font = egui::TextStyle::Small.resolve(ui.style());
+                        let need = ui.ctx().fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                hint.to_owned(),
+                                font,
+                                p.muted,
+                            )
+                            .size()
+                            .x
+                        });
+                        if ui.available_width() > need + 8.0 {
+                            ui.label(kit::meta(ui, hint));
+                        }
                     });
                 });
             });
@@ -5014,6 +5476,13 @@ mod tests {
         let group = h.get_by_label_contains("Ada, Charles").rect().top();
         assert!(group < ada, "the pinned one is not first");
         h.state_mut().search = "charles".into();
+        // (the search runs on a thread of its own: its answer awaited)
+        let t = std::time::Instant::now();
+        while !h.state().search_settled() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(10));
+            h.run_steps(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         h.run_steps(2);
         let all = painted(h.output()).join("\n");
         assert!(all.contains("Searched 2 conversations"), "{all}");

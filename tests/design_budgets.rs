@@ -15,7 +15,7 @@ use axross_android_buddy::ui::Tab;
 use axross_android_buddy::ui::messages::MessagesPane;
 use buddy_adb::{Adb, Server};
 use buddy_fake::{FakeLog, FakeServer, Node, Phone};
-use buddy_messages::{Message, Thread};
+use buddy_messages::{Contact, Message, Thread};
 
 /// A frame's CPU on the GUI thread (debug build; the plan's 16 ms is for
 /// a release build).
@@ -132,10 +132,39 @@ fn five_thousand_conversations_and_a_five_thousand_message_thread_scroll_within_
     frames(&ctx, "a 5,000-message thread", 12, 400.0, |ui| {
         m.threads_view(ui)
     });
-    // the search over what was read: every keystroke a frame
-    for q in ["p", "pe", "person 49", "weather"] {
+    // the search over what was read, with 5,000 contacts each with a
+    // conversation (review 0.2.0 UI H1: none of them is in the "no
+    // conversation yet" group, so the whole list is compared - on the
+    // search's own thread): every keystroke a frame, and the frames while
+    // its answer comes and once it is shown
+    m.contacts = (0..N as u64)
+        .map(|i| Contact {
+            id: i + 1,
+            name: format!("Person {i}"),
+            starred: false,
+            numbers: vec![(format!("+1555{i:07}"), String::new(), "mobile".into())],
+        })
+        .collect();
+    for q in ["p", "pe", "person 49", "weather", "person"] {
         m.search = q.into();
         frames(&ctx, &format!("the search {q:?}"), 3, 0.0, |ui| {
+            m.threads_view(ui)
+        });
+        let t = Instant::now();
+        while !m.search_settled() {
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "the search {q:?} never ended"
+            );
+            frames(
+                &ctx,
+                &format!("the search {q:?} on its way"),
+                3,
+                0.0,
+                |ui| m.threads_view(ui),
+            );
+        }
+        frames(&ctx, &format!("the search {q:?} shown"), 4, -400.0, |ui| {
             m.threads_view(ui)
         });
     }

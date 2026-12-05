@@ -290,6 +290,11 @@ pub enum AskAction {
 /// The least room (points) the tabs lay out in; a smaller window scrolls.
 pub const MIN_CONTENT: egui::Vec2 = egui::vec2(560.0, 360.0);
 
+/// The least width of the Messages page: it shows one column at a time
+/// when narrow, so the smallest window (720 x 480) shows it whole, never
+/// scrolled sideways (review 0.2.0 UI M2).
+pub const MIN_MESSAGES_W: f32 = 400.0;
+
 pub struct App {
     pub jobs: Jobs,
     ctx: egui::Context,
@@ -1285,9 +1290,25 @@ impl App {
                 // small one, or a large scale - scrolls: no control is ever
                 // out of reach. The pages lay out in at least MIN_CONTENT.
                 let avail = ui.available_size();
-                let size = egui::vec2(avail.x.max(MIN_CONTENT.x), avail.y.max(MIN_CONTENT.y));
+                let messages = !self.multi.open
+                    && !self.appearance.settings_open
+                    && self.selected_fb.is_none()
+                    && !self.pc_modem_shown
+                    && self
+                        .selected
+                        .as_ref()
+                        .and_then(|k| self.sessions.get(k))
+                        .is_some_and(|s| s.tab == Tab::Messages);
+                let min_x = if messages {
+                    MIN_MESSAGES_W
+                } else {
+                    MIN_CONTENT.x
+                };
+                let size = egui::vec2(avail.x.max(min_x), avail.y.max(MIN_CONTENT.y));
                 egui::ScrollArea::both()
-                    .id_salt("central")
+                    // (Messages lays out narrower than the rest: a scroll
+                    // state of its own, never one sized for the other)
+                    .id_salt(("central", messages))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.allocate_ui_with_layout(
@@ -1669,13 +1690,9 @@ impl App {
         let ready = s.ready().is_some();
         let tab = s.tab;
         let mut msg_out = None;
-        kit::page_header(ui, tab.label(), &context, |ui| {
+        kit::page_header_dot(ui, tab.label(), &context, several.then_some(colour), |ui| {
             if ready && tab == Tab::Messages {
                 msg_out = s.messages.header_tools(ui);
-            }
-            if several {
-                ui.label(RichText::new("●").color(crate::theme::phone_colour(colour)))
-                    .on_hover_text("This phone's colour among the phones connected");
             }
         });
         if !s.present {

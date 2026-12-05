@@ -398,6 +398,12 @@ fn the_focus_lock_writes_nothing_else() {
         "vertical_arrows",
         "escape",
         "true",
+        // (a list's rows keep Up and Down - review 0.2.0 UI M4; still the
+        // one write, the focus lock's filter)
+        "keep_vertical_arrows",
+        "lock",
+        "f",
+        "false",
     ];
     for (line, t) in tokens(&text) {
         assert!(ALLOWED.contains(&t.as_str()), "keys_lock.rs:{line}: {t}");

@@ -1013,6 +1013,20 @@ pub fn panel<R>(
 /// muted, the tools at the right (the page's one primary last); a hairline
 /// under it.
 pub fn page_header(ui: &mut Ui, heading: &str, context: &str, tools: impl FnOnce(&mut Ui)) {
+    page_header_dot(ui, heading, context, None, tools);
+}
+
+/// [`page_header`] with the phone's colour (its index) as a dot right
+/// before the phone's name: among several phones, never alone. The tools
+/// are laid out first, from the right, so they always show; the phone's
+/// name takes what is left, cut to fit (review 0.2.0 UI M2, L5).
+pub fn page_header_dot(
+    ui: &mut Ui,
+    heading: &str,
+    context: &str,
+    dot: Option<usize>,
+    tools: impl FnOnce(&mut Ui),
+) {
     let p = pal(ui);
     egui::Frame::new()
         .inner_margin(Margin {
@@ -1036,10 +1050,26 @@ pub fn page_header(ui: &mut Ui, heading: &str, context: &str, tools: impl FnOnce
                 let name = format!("{heading} page");
                 r.widget_info(|| WidgetInfo::labeled(egui::Role::Heading, true, &name));
                 ui.painter().galley(rect.min, galley, p.ink);
-                if !context.is_empty() {
-                    ui.label(RichText::new(context).color(p.muted));
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), tools);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    tools(ui);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        if let Some(c) = dot {
+                            let (rect, r) =
+                                ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+                            r.widget_info(|| {
+                                WidgetInfo::labeled(egui::Role::Image, true, "This phone's colour")
+                            });
+                            ui.painter()
+                                .circle_filled(rect.center(), 4.5, theme::phone_colour(c));
+                            r.on_hover_text("This phone's colour among the phones connected");
+                        }
+                        if !context.is_empty() {
+                            ui.add(
+                                egui::Label::new(RichText::new(context).color(p.muted)).truncate(),
+                            );
+                        }
+                    });
+                });
             });
         });
     let y = ui.cursor().top() - 2.0;
@@ -1076,6 +1106,82 @@ pub fn list_row(ui: &mut Ui, h: f32, picked: bool, name: &str) -> (Rect, Respons
         }
     }
     (rect, r)
+}
+
+/// A [`list_row`] with an id of its own (it keeps its keyboard focus while
+/// the list scrolls) that takes the focus only when `focusable`: a long
+/// list is one stop of Tab, its rows walked with the arrows (the roving
+/// focus of a list box).
+pub fn list_row_in(
+    ui: &mut Ui,
+    id: egui::Id,
+    h: f32,
+    picked: bool,
+    focusable: bool,
+    name: &str,
+) -> (Rect, Response) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
+    let sense = if focusable {
+        Sense::click()
+    } else {
+        Sense::CLICK
+    };
+    let r = ui.interact(rect, id, sense);
+    r.widget_info(|| WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), picked, name));
+    if ui.is_rect_visible(rect) {
+        let p = pal(ui);
+        let fill = if picked {
+            Some(p.accent_soft)
+        } else if r.hovered() {
+            Some(p.raised_2)
+        } else {
+            None
+        };
+        if let Some(f) = fill {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(radius(ui)), f);
+        }
+    }
+    (rect, r)
+}
+
+/// The keys that walk a list with a roving focus (Up, Down, Page Up, Page
+/// Down, Home, End), taken from the input when the list's row `cursor` (of
+/// `n`) has the focus (`focused`: its id): the row to move to - the caller
+/// gives it the focus. egui's own move of the focus by the arrows is off
+/// for the row (keys_lock).
+pub fn list_keys(
+    ui: &mut Ui,
+    focused: Option<egui::Id>,
+    cursor: usize,
+    n: usize,
+    page: usize,
+) -> Option<usize> {
+    let id = focused?;
+    if n == 0 {
+        return None;
+    }
+    super::keys_lock::keep_vertical_arrows(ui, id);
+    use egui::{Key, Modifiers};
+    let last = n - 1;
+    ui.input_mut(|i| {
+        let mut k = |key| i.consume_key(Modifiers::NONE, key);
+        if k(Key::ArrowDown) {
+            Some((cursor + 1).min(last))
+        } else if k(Key::ArrowUp) {
+            Some(cursor.saturating_sub(1))
+        } else if k(Key::PageDown) {
+            Some((cursor + page.max(1)).min(last))
+        } else if k(Key::PageUp) {
+            Some(cursor.saturating_sub(page.max(1)))
+        } else if k(Key::Home) {
+            Some(0)
+        } else if k(Key::End) {
+            Some(last)
+        } else {
+            None
+        }
+    })
 }
 
 /// A label with text that is cut to fit one line.

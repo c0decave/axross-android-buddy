@@ -242,6 +242,54 @@ pub fn same_number(a: &str, b: &str) -> bool {
     a[a.len() - n..] == b[b.len() - n..]
 }
 
+/// A set of numbers that answers "is this one of them, as
+/// [`same_number`] compares?" without comparing it with each: the numbers
+/// of seven digits or more by their last seven (then compared with the few
+/// that share them), the shorter ones whole - a contact list of thousands
+/// checked against thousands of conversations in linear time.
+#[derive(Clone, Debug, Default)]
+pub struct NumberSet {
+    long: std::collections::HashMap<String, Vec<String>>,
+    short: std::collections::HashSet<String>,
+}
+
+impl NumberSet {
+    pub fn new<'a>(numbers: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut s = NumberSet::default();
+        for n in numbers {
+            let d = digits(n);
+            if d.is_empty() {
+                continue;
+            }
+            if d.len() < 7 {
+                s.short.insert(d);
+            } else {
+                s.long
+                    .entry(d[d.len() - 7..].to_owned())
+                    .or_default()
+                    .push(d);
+            }
+        }
+        s
+    }
+
+    /// Whether `n` is one of the set's numbers, as [`same_number`] says.
+    pub fn contains(&self, n: &str) -> bool {
+        let d = digits(n);
+        if d.is_empty() {
+            return false;
+        }
+        // (a number under seven digits is one only with an equal one; one
+        // of seven or more shares its last seven with any it is one with)
+        if d.len() < 7 {
+            return self.short.contains(&d);
+        }
+        self.long
+            .get(&d[d.len() - 7..])
+            .is_some_and(|v| v.iter().any(|x| same_number(x, &d)))
+    }
+}
+
 /// A number for a privacy-mode display: only its last two digits.
 pub fn masked_number(n: &str) -> String {
     let digits: Vec<char> = n.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -294,6 +342,50 @@ pub fn masked_numbers_in(t: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// The number set says what [`same_number`] says, for every pair of a
+    /// mix of lengths and spellings (short codes, national, international,
+    /// one digit apart).
+    #[test]
+    fn the_number_set_agrees_with_same_number() {
+        let numbers = [
+            "",
+            "abc",
+            "1",
+            "112",
+            "22222",
+            "123456",
+            "1234567",
+            "01234567",
+            "+4915112345678",
+            "015112345678",
+            "0151 12345678",
+            "12345678",
+            "112345678",
+            "5112345678",
+            "+49 151 12345679",
+            "+15555215554",
+            "5555215554",
+            "555-5215554",
+            "15215554",
+            "5215554",
+            "215554",
+            "+1 (555) 521-5554",
+            "0049 151 1234 5678",
+            "999999999999999",
+            "99999999",
+            "9999999",
+            "999999",
+        ];
+        for set_of in 0..numbers.len() {
+            let some: Vec<&str> = numbers.iter().copied().skip(set_of).step_by(3).collect();
+            let set = NumberSet::new(some.iter().copied());
+            for n in numbers {
+                let want = some.iter().any(|x| same_number(x, n));
+                assert_eq!(set.contains(n), want, "{n:?} in {some:?}");
+            }
+        }
+    }
 
     #[test]
     fn parsing_cleans() {

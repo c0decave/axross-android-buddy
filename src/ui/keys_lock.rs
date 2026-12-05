@@ -6,18 +6,38 @@
 
 /// While `id` has the focus, Tab, the arrows and Esc go to it.
 pub fn keep_keys(ui: &egui::Ui, id: egui::Id) {
+    lock(
+        ui,
+        id,
+        egui::EventFilter {
+            tab: true,
+            horizontal_arrows: true,
+            vertical_arrows: true,
+            escape: true,
+        },
+    );
+}
+
+/// While `id` (a list's row) has the focus, Up and Down go to its list -
+/// which moves the focus itself, row by row and scrolled along (review
+/// 0.2.0 UI M4) - not to egui's move of the focus by position.
+pub fn keep_vertical_arrows(ui: &egui::Ui, id: egui::Id) {
+    lock(
+        ui,
+        id,
+        egui::EventFilter {
+            tab: false,
+            horizontal_arrows: false,
+            vertical_arrows: true,
+            escape: false,
+        },
+    );
+}
+
+/// The one write to egui's memory: the focus lock's filter.
+fn lock(ui: &egui::Ui, id: egui::Id, f: egui::EventFilter) {
     // (memory_mut is disallowed everywhere but the theme module and this
     // one call - allowed on it alone: review 7, N7-L4)
     #[allow(clippy::disallowed_methods)]
-    ui.memory_mut(|m| {
-        m.set_focus_lock_filter(
-            id,
-            egui::EventFilter {
-                tab: true,
-                horizontal_arrows: true,
-                vertical_arrows: true,
-                escape: true,
-            },
-        )
-    });
+    ui.memory_mut(|m| m.set_focus_lock_filter(id, f));
 }

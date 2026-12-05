@@ -228,6 +228,133 @@ fn default_window_at_90_percent() {
     check([1200.0, 780.0], 0.9, 0);
 }
 
+/// The Messages page connected to a companion, a conversation open (review
+/// 0.2.0 UI M2: the compose bar, the thread header and the page's tools
+/// were cut off at 150 % and in the smallest window, which the tabs above -
+/// a phone without a companion - never showed): every control in reach,
+/// Send, New message and Details among them; the details too (beside the
+/// conversation or over it).
+fn check_messages(px: [f32; 2], scale: f32) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let base = std::env::temp_dir().join(format!("layout-msg-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        // SAFETY: set once, before any worker of this binary reads it
+        unsafe { std::env::set_var("BUDDY_STATE_DIR", base) };
+    });
+    let size = [px[0] / scale, px[1] / scale];
+    let f = FakeServer::start();
+    f.add_phone(
+        "LAYM",
+        Phone::new("Pixel_9").with_companion(buddy_fake::FakeCompanion::new()),
+    );
+    let mut h = harness(f.addr, size);
+    let until = |h: &mut Harness<'_, State>, what: &str, done: &dyn Fn(&App) -> bool| {
+        let t = Instant::now();
+        while !h.state().as_ref().is_some_and(done) {
+            assert!(
+                t.elapsed() < Duration::from_secs(30),
+                "not within 30 s: {what}"
+            );
+            h.step();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    until(&mut h, "opened", &|a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    {
+        let app = h.state_mut().as_mut().unwrap();
+        let key = app.selected.clone().unwrap();
+        let jobs = app.jobs.clone();
+        let s = app.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Messages;
+        s.messages.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.messages.start(&jobs, &key, &dev);
+    }
+    fn msgs(a: &App) -> &axross_android_buddy::ui::messages::MessagesPane {
+        &a.sessions[a.selected.as_ref().unwrap()].messages
+    }
+    until(&mut h, "connected", &|a| {
+        msgs(a).connected && !msgs(a).threads.is_empty()
+    });
+    {
+        let app = h.state_mut().as_mut().unwrap();
+        let key = app.selected.clone().unwrap();
+        let m = &mut app.sessions.get_mut(&key).unwrap().messages;
+        let n = m
+            .threads
+            .iter()
+            .find(|t| t.addresses.len() == 1)
+            .expect("a one-to-one conversation")
+            .addresses[0]
+            .clone();
+        m.open_number(&n);
+    }
+    until(&mut h, "its messages", &|a| !msgs(a).messages.is_empty());
+    steps(&mut h, 6);
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+    // the page's own: each there and on the screen as the page opens - not
+    // only once scrolled to (where the window can hold the page)
+    let shown = |h: &Harness<'_, State>, name: &str| {
+        h.query_all_by_label(name)
+            .any(|n| in_reach(n.rect(), screen))
+    };
+    let mut bad = Vec::new();
+    if size[0] >= 720.0 {
+        for name in ["New message", "Details", "Send…"] {
+            if !shown(&h, name) {
+                bad.push(format!("{name} not on the screen"));
+            }
+        }
+    }
+    bad.extend(unreachable(&mut h, screen));
+    for name in ["New message", "Details", "Send…"] {
+        if !shown(&h, name) {
+            bad.push(format!("{name} not shown in reach"));
+        }
+    }
+    // the details: beside the conversation or over it, closable
+    h.query_all_by_label("Details")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::Button)
+        .expect("the Details button")
+        .click_accesskit();
+    steps(&mut h, 6);
+    for b in unreachable(&mut h, screen) {
+        bad.push(format!("details: {b}"));
+    }
+    if !shown(&h, "Close the details") {
+        bad.push("the details' Close not in reach".into());
+    }
+    drop(h);
+    f.close_streams(None);
+    assert!(
+        bad.is_empty(),
+        "{px:?} px at {:.0} %: Messages out of reach:\n{}",
+        scale * 100.0,
+        bad.join("\n")
+    );
+}
+
+#[test]
+fn messages_in_the_smallest_window() {
+    check_messages([720.0, 480.0], 1.0);
+}
+
+#[test]
+fn messages_at_1280x800_at_150_percent() {
+    check_messages([1280.0, 800.0], 1.5);
+}
+
+#[test]
+fn messages_at_1400x900() {
+    check_messages([1400.0, 900.0], 1.0);
+}
+
 /// The Apps tab with an app chosen whose details are long (fourteen
 /// runtime permissions) in a long list: its name, every action (Force stop,
 /// Export APK, Clear data, Uninstall, Disable, Back up), its version and

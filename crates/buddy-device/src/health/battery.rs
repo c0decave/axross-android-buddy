@@ -6,9 +6,17 @@
 //! gave is said as not readable (most phones keep the capacity and the
 //! cycle count to root).
 //!
-//! Units: the kernel speaks µA, µV and µAh, but vendors differ (Samsung's
-//! `current now` is mA). Values are taken as the standard's unless they
-//! are far too small for it (see [`ma`], [`mah`]).
+//! Units, decided per source, not per value (review 0.2.0 correctness L1:
+//! a phone at its charge limit draws 4 mA = 4 000 µA, a battery at 2 %
+//! holds 92 000 µAh - both are real readings of the standard's unit):
+//! - the kernel's sysfs and the health HAL speak µA and µAh ([`ua_to_ma`],
+//!   [`charge_counter_mah`]); Samsung's sysfs and its vendor lines in
+//!   `dumpsys battery` (`current now`) speak mA ([`vendor_ma`]) - Samsung
+//!   is known by its `battery_cycle` file or that vendor line;
+//! - a charge counter (µAh in AOSP) is read as mAh only when the level
+//!   shows µAh cannot be meant ([`charge_counter_mah`]);
+//! - capacities (`charge_full`, design) are never small, so a value under
+//!   100 000 is mAh ([`mah`]); voltages likewise ([`mv`]).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -68,25 +76,63 @@ pub struct Battery {
     /// long life, 5 adaptive) and policy.
     pub charging_state: Option<i32>,
     pub charging_policy: Option<i32>,
+    /// The phone speaks mA in its currents (Samsung: its `current now`
+    /// line in `dumpsys battery`, its `battery_cycle` file).
+    pub vendor_ma: bool,
     /// Where each value came from: (field, source).
     pub sources: BTreeMap<&'static str, String>,
 }
 
-/// A current in mA from a value in µA - or in mA where it is too small to
-/// be µA (a phone under 10 mA does not charge or run).
-pub fn ma(v: i64) -> Option<i32> {
-    let a = v.unsigned_abs();
-    let ma = if a == 0 {
-        0
-    } else if a < 10_000 {
-        v
-    } else {
-        v / 1000
-    };
-    (ma.unsigned_abs() <= 30_000).then_some(ma as i32)
+/// The most current a phone moves, mA.
+const MAX_MA: u64 = 30_000;
+
+/// A current in mA from the standard's µA (the kernel's sysfs, the
+/// health HAL).
+pub fn ua_to_ma(v: i64) -> Option<i32> {
+    let m = v / 1000;
+    (m.unsigned_abs() <= MAX_MA).then_some(m as i32)
 }
 
-/// A charge in mAh from µAh - or mAh where it is too small to be µAh.
+/// A current from a source that speaks mA (Samsung's): taken as it is -
+/// unless it is larger than any phone's current, then it is µA after all.
+pub fn vendor_ma(v: i64) -> Option<i32> {
+    if v.unsigned_abs() <= MAX_MA {
+        Some(v as i32)
+    } else {
+        ua_to_ma(v)
+    }
+}
+
+/// The plausible capacities of a phone's or a tablet's battery, mAh.
+const CAPACITY: std::ops::RangeInclusive<i64> = 300..=40_000;
+
+/// A charge counter in mAh from AOSP's µAh. Read as mAh only when the
+/// level shows µAh cannot be meant (the capacity it implies would not be
+/// a battery's) and mAh can: 92 000 at 2 % is 92 mAh (of 4 600), 4 123 at
+/// 78 % is 4 123 mAh (of 5 286), never 4 mAh.
+pub fn charge_counter_mah(v: i64, level: Option<u32>) -> Option<i32> {
+    if v <= 0 {
+        return None;
+    }
+    let as_uah = v / 1000;
+    let m = match level.filter(|&l| (1..=100).contains(&l)) {
+        Some(l) => {
+            let l = i64::from(l);
+            let cap_uah = as_uah * 100 / l;
+            let cap_mah = v.saturating_mul(100) / l;
+            if !CAPACITY.contains(&cap_uah) && CAPACITY.contains(&cap_mah) {
+                v
+            } else {
+                as_uah
+            }
+        }
+        None => as_uah,
+    };
+    (m <= 100_000).then_some(m as i32)
+}
+
+/// A capacity in mAh from µAh - or mAh where it is too small to be µAh
+/// (no battery holds less than 100 mAh, none more than 100 Ah).
 pub fn mah(v: i64) -> Option<i32> {
     if v <= 0 {
         return None;
@@ -222,6 +268,7 @@ pub fn parse_dumpsys(text: &str) -> Battery {
     let mut scale = None;
     let mut max_ua: Option<i64> = None;
     let mut max_uv: Option<i64> = None;
+    let mut counter: Option<i64> = None;
     const SRC: &str = "dumpsys battery";
     for line in text.lines().take(500) {
         let Some((k, v)) = line.split_once(':') else {
@@ -237,7 +284,8 @@ pub fn parse_dumpsys(text: &str) -> Battery {
             "dock powered" if v == "true" => b.plugged.push("dock"),
             "max charging current" => max_ua = n(),
             "max charging voltage" => max_uv = n(),
-            "charge counter" => b.set_i32("charge counter", SRC, n().and_then(mah)),
+            // (µAh: read once the level is known)
+            "charge counter" => counter = counter.or(n()),
             "status" => b.status = n().and_then(|v| u32::try_from(v).ok()),
             "health" => b.health = n().and_then(|v| u32::try_from(v).ok()),
             "level" => level = n(),
@@ -251,10 +299,14 @@ pub fn parse_dumpsys(text: &str) -> Battery {
             "technology" if !v.is_empty() => b.technology = Some(clean_line(v, 30)),
             "charging state" => b.charging_state = n().map(|v| v as i32),
             "charging policy" => b.charging_policy = n().map(|v| v as i32),
-            // (vendor lines: Samsung's mA)
-            "current now" => b.set_i32("current now", SRC, n().and_then(ma)),
+            // (vendor lines: Samsung's mA - AOSP prints no current)
+            "current now" => {
+                b.vendor_ma = true;
+                b.set_i32("current now", SRC, n().and_then(vendor_ma))
+            }
             "current avg" | "current average" => {
-                b.set_i32("current average", SRC, n().and_then(ma))
+                b.vendor_ma = true;
+                b.set_i32("current average", SRC, n().and_then(vendor_ma))
             }
             k if k.contains("cycle") => {
                 if let Some(c) = n() {
@@ -269,6 +321,11 @@ pub fn parse_dumpsys(text: &str) -> Battery {
         (Some(l), None) if (0..=100).contains(&l) => Some(l as u32),
         _ => None,
     };
+    b.set_i32(
+        "charge counter",
+        SRC,
+        counter.and_then(|c| charge_counter_mah(c, b.level)),
+    );
     if let Some(ua) = max_ua.filter(|&a| a > 0) {
         // (no voltage said: 5 V, as Settings assumes)
         let uv = max_uv.filter(|&v| v > 0).unwrap_or(5_000_000);
@@ -283,6 +340,12 @@ pub fn parse_dumpsys(text: &str) -> Battery {
 /// The power supply's sysfs files that were readable: (folder, file,
 /// text). A value `dumpsys battery` gave is kept.
 pub fn apply_sysfs(b: &mut Battery, files: &[(&str, &str, &str)]) {
+    // (Samsung's sysfs currents are mA; the kernel's standard is µA)
+    if files.iter().any(|(_, f, _)| *f == "battery_cycle") {
+        b.vendor_ma = true;
+    }
+    let current = if b.vendor_ma { vendor_ma } else { ua_to_ma };
+    let level = b.level;
     for (dir, field, text) in files {
         let v = text.trim();
         let src = format!("sysfs {dir}/{field}");
@@ -295,10 +358,14 @@ pub fn apply_sysfs(b: &mut Battery, files: &[(&str, &str, &str)]) {
             }
             "charge_full" => b.set_i32("full-charge capacity", &src, n.and_then(mah)),
             "charge_full_design" => b.set_i32("design capacity", &src, n.and_then(mah)),
-            "current_now" => b.set_i32("current now", &src, n.and_then(ma)),
-            "current_avg" => b.set_i32("current average", &src, n.and_then(ma)),
+            "current_now" => b.set_i32("current now", &src, n.and_then(current)),
+            "current_avg" => b.set_i32("current average", &src, n.and_then(current)),
             "voltage_now" => b.set_i32("voltage", &src, n.and_then(mv)),
-            "charge_counter" => b.set_i32("charge counter", &src, n.and_then(mah)),
+            "charge_counter" => b.set_i32(
+                "charge counter",
+                &src,
+                n.and_then(|c| charge_counter_mah(c, level)),
+            ),
             "temp" => b.set_i32(
                 "temperature",
                 &src,
@@ -323,17 +390,17 @@ pub fn apply_hal(b: &mut Battery, text: &str) {
     b.set_i32(
         "current now",
         SRC,
-        num_after(text, "current now:").and_then(ma),
+        num_after(text, "current now:").and_then(ua_to_ma),
     );
     b.set_i32(
         "current average",
         SRC,
-        num_after(text, "current avg:").and_then(ma),
+        num_after(text, "current avg:").and_then(ua_to_ma),
     );
     b.set_i32(
         "charge counter",
         SRC,
-        num_after(text, "charge counter:").and_then(mah),
+        num_after(text, "charge counter:").and_then(|c| charge_counter_mah(c, b.level)),
     );
     if let Some(c) = num_after(text, "cycle count:") {
         b.set_cycles(SRC, c);
@@ -589,12 +656,18 @@ mod tests {
 
     #[test]
     fn units() {
-        assert_eq!(ma(1_234_567), Some(1234));
-        assert_eq!(ma(-452), Some(-452)); // Samsung's mA
-        assert_eq!(ma(0), Some(0));
-        assert_eq!(ma(99_000_000_000), None);
+        assert_eq!(ua_to_ma(1_234_567), Some(1234));
+        assert_eq!(ua_to_ma(4000), Some(4));
+        assert_eq!(vendor_ma(-452), Some(-452)); // Samsung's mA
+        assert_eq!(vendor_ma(-812_345), Some(-812));
+        assert_eq!(ua_to_ma(0), Some(0));
+        assert_eq!(ua_to_ma(99_000_000_000), None);
         assert_eq!(mah(4_123_000), Some(4123));
         assert_eq!(mah(4123), Some(4123));
+        assert_eq!(charge_counter_mah(92_000, Some(2)), Some(92));
+        assert_eq!(charge_counter_mah(4123, Some(78)), Some(4123));
+        assert_eq!(charge_counter_mah(3_412_000, Some(78)), Some(3412));
+        assert_eq!(charge_counter_mah(92_000, None), Some(92));
         assert_eq!(mah(-1), None);
         assert_eq!(mv(4_012_000), Some(4012));
         assert_eq!(mv(4012), Some(4012));

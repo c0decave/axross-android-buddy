@@ -1313,6 +1313,66 @@ pub fn app_icon() -> (Vec<u8>, u32, u32) {
     (rgba, N, N)
 }
 
+/// The same icon at `n` x `n` (RGBA), smoothed (4 x 4 samples a pixel):
+/// the packages' icons - the desktop entry's PNG, the macOS bundle's
+/// `.icns`, the Windows program's `.ico` (tests/app_icons.rs keeps the
+/// files in packaging/ equal to it).
+pub fn app_icon_sized(n: u32) -> Vec<u8> {
+    // (the 64 x 64 design above, as shapes: a cell [k, k+1) per pixel)
+    let tile = |u: f32, v: f32| {
+        let r = 12.0;
+        let cx = u.clamp(r, 64.0 - r);
+        let cy = v.clamp(r, 64.0 - r);
+        (u - cx) * (u - cx) + (v - cy) * (v - cy) <= r * r
+    };
+    let within = |u: f32, v: f32, x0: f32, x1: f32, y0: f32, y1: f32| {
+        (x0..x1 + 1.0).contains(&u) && (y0..y1 + 1.0).contains(&v)
+    };
+    const S: u32 = 4;
+    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let mut acc = [0f32; 4];
+            for sy in 0..S {
+                for sx in 0..S {
+                    let u = (x as f32 + (sx as f32 + 0.5) / S as f32) * 64.0 / n as f32;
+                    let v = (y as f32 + (sy as f32 + 0.5) / S as f32) * 64.0 / n as f32;
+                    let body = within(u, v, 20.0, 43.0, 10.0, 53.0);
+                    let screen = within(u, v, 24.0, 39.0, 15.0, 45.0);
+                    let button = within(u, v, 29.0, 34.0, 48.0, 50.0);
+                    let px: [f32; 4] = if !tile(u, v) {
+                        [0.0, 0.0, 0.0, 0.0]
+                    } else if button || (body && !screen) {
+                        [236.0, 239.0, 242.0, 255.0]
+                    } else if screen {
+                        [247.0, 184.0, 61.0, 255.0]
+                    } else {
+                        [25.0, 28.0, 32.0, 255.0]
+                    };
+                    // (premultiplied while summed: the edges blend into
+                    // transparency, not into black)
+                    let a = px[3] / 255.0;
+                    for k in 0..3 {
+                        acc[k] += px[k] * a;
+                    }
+                    acc[3] += px[3];
+                }
+            }
+            let n2 = (S * S) as f32;
+            let a = acc[3] / n2;
+            let un = |c: f32| {
+                if a > 0.0 {
+                    (c / n2 / (a / 255.0)).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                }
+            };
+            rgba.extend_from_slice(&[un(acc[0]), un(acc[1]), un(acc[2]), a.round() as u8]);
+        }
+    }
+    rgba
+}
+
 /// The OKLCH colour space to sRGB (the design's tokens are written in it:
 /// the test that the hex values above are the design's, build/tokens.mjs).
 pub fn oklch(l: f64, c: f64, h: f64) -> Color32 {

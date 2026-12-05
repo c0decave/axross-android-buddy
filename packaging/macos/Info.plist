@@ -8,6 +8,8 @@
 	<string>axross-android-buddy</string>
 	<key>CFBundleIdentifier</key>
 	<string>io.github.c0decave.axross-android-buddy</string>
+	<key>CFBundleIconFile</key>
+	<string>axross-android-buddy.icns</string>
 	<key>CFBundleExecutable</key>
 	<string>axross-android-buddy</string>
 	<key>CFBundlePackageType</key>

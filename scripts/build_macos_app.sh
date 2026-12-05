@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Build axross-android-buddy.app and a DMG holding it, the licences, the
 # README, SECURITY.md and CHANGELOG.md - their links into the repository as
-# GitHub URLs at the release's tag (scripts/release_docs.py). (Taken from
-# axross-amp's scripts/build_macos_app.sh; no icon yet.)
+# GitHub URLs at the release's tag (scripts/release_docs.py), its icon
+# (packaging/macos/axross-android-buddy.icns). (Taken from axross-amp's
+# scripts/build_macos_app.sh.)
 #
 # Usage: scripts/build_macos_app.sh BINARY VERSION OUTDIR THIRD_PARTY [NAME]
 #   BINARY       the macOS program (arm64, x86_64 or a universal one)
@@ -77,6 +78,7 @@ case "$BUNDLE_VERSION" in
 esac
 sed -e "s/@VERSION@/$BUNDLE_VERSION/g" -- "$HERE/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
+cp -- "$HERE/packaging/macos/axross-android-buddy.icns" "$APP/Contents/Resources/axross-android-buddy.icns"
 echo ">>> $APP"
 if [ "${APP_ONLY:-0}" = 1 ]; then
     exit 0

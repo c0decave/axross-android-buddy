@@ -20,7 +20,7 @@
 #   NAME         the archive's name without .tar.gz (and its folder's)
 #   OUTDIR       where NAME.tar.gz goes
 #   THIRD_PARTY  THIRD_PARTY_LICENSES*.md made for the binary's target
-#   linux        with packaging/axross-android-buddy.desktop
+#   linux        with packaging/axross-android-buddy.desktop and its icon
 set -euo pipefail
 
 BINARY="${1:?usage: pack_release.sh BINARY NAME OUTDIR THIRD_PARTY [linux]}"
@@ -71,6 +71,7 @@ PYTHON="$(command -v python3 || command -v python)"
 "$PYTHON" "$HERE/scripts/release_docs.py" "$DIR"
 if [ "$KIND" = linux ]; then
     install -m 0644 -- "$HERE/packaging/axross-android-buddy.desktop" "$DIR/axross-android-buddy.desktop"
+    install -m 0644 -- "$HERE/packaging/axross-android-buddy.png" "$DIR/axross-android-buddy.png"
 fi
 # (every relative link of the documents to a file in the archive)
 "$PYTHON" "$HERE/scripts/release_docs.py" --check "$DIR"

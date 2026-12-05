@@ -2316,9 +2316,51 @@ impl FilesPane {
         }
     }
 
-    /// The path as buttons: a click goes there.
+    /// The path as buttons: a click goes there. A path wider than the pane
+    /// keeps its last parts as buttons and puts the ones before them in a
+    /// "…" menu at its start - nothing of it is ever out of reach (a long
+    /// path: macOS's temporary folders, a phone's app data).
     fn breadcrumb(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, side: Side) {
         let mut go: Option<Dest> = None;
+        // (each part's label and where it goes)
+        let mut crumbs: Vec<(String, Dest)> = Vec::new();
+        match side {
+            Side::Pc => {
+                let mut acc = PathBuf::new();
+                let mut prefix: Option<String> = None;
+                for c in self.local_path.components() {
+                    acc.push(c);
+                    let label = match c {
+                        std::path::Component::Prefix(p) => {
+                            prefix = Some(p.as_os_str().to_string_lossy().into_owned());
+                            continue;
+                        }
+                        // (Windows: the drive and its root are one button,
+                        // "C:\" - "C:" alone is that drive's current
+                        // folder, not its root: 012-ui L4)
+                        std::path::Component::RootDir => match prefix.take() {
+                            Some(p) => format!("{p}{}", std::path::MAIN_SEPARATOR),
+                            None => "/".to_owned(),
+                        },
+                        c => c.as_os_str().to_string_lossy().into_owned(),
+                    };
+                    crumbs.push((label, Dest::Pc(acc.clone())));
+                }
+            }
+            Side::Phone | Side::Other => {
+                let path = match (side, &self.peer) {
+                    (Side::Other, Some(p)) => &p.path,
+                    _ => &self.remote_path,
+                };
+                crumbs.push(("/".to_owned(), Dest::Phone(b"/".to_vec())));
+                let mut acc = Vec::new();
+                for part in path.split(|&c| c == b'/').filter(|p| !p.is_empty()) {
+                    acc.push(b'/');
+                    acc.extend_from_slice(part);
+                    crumbs.push((show_bytes(part, 60), Dest::Phone(acc.clone())));
+                }
+            }
+        }
         egui::ScrollArea::horizontal()
             .id_salt(match side {
                 Side::Pc => "crumbs-pc",
@@ -2330,58 +2372,33 @@ impl FilesPane {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    match side {
-                        Side::Pc => {
-                            // (Windows: the drive and its root are one
-                            // button, "C:\", and the other drives a menu
-                            // beside it - "C:" alone is that drive's current
-                            // folder, not its root: 012-ui L4)
-                            if !self.drives.is_empty() {
-                                ui.menu_button("Drives", |ui| {
-                                    for d in &self.drives {
-                                        if ui.button(d.display().to_string()).clicked() {
-                                            go = Some(Dest::Pc(d.clone()));
-                                            ui.close();
-                                        }
-                                    }
-                                });
-                            }
-                            let mut acc = PathBuf::new();
-                            let mut prefix: Option<String> = None;
-                            for c in self.local_path.components() {
-                                acc.push(c);
-                                let label = match c {
-                                    std::path::Component::Prefix(p) => {
-                                        prefix = Some(p.as_os_str().to_string_lossy().into_owned());
-                                        continue;
-                                    }
-                                    std::path::Component::RootDir => match prefix.take() {
-                                        Some(p) => format!("{p}{}", std::path::MAIN_SEPARATOR),
-                                        None => "/".to_owned(),
-                                    },
-                                    c => c.as_os_str().to_string_lossy().into_owned(),
-                                };
-                                if ui.small_button(label).clicked() {
-                                    go = Some(Dest::Pc(acc.clone()));
+                    // (Windows: the other drives, a menu before the path)
+                    if side == Side::Pc && !self.drives.is_empty() {
+                        ui.menu_button("Drives", |ui| {
+                            for d in &self.drives {
+                                if ui.button(d.display().to_string()).clicked() {
+                                    go = Some(Dest::Pc(d.clone()));
+                                    ui.close();
                                 }
                             }
-                        }
-                        Side::Phone | Side::Other => {
-                            let path = match (side, &self.peer) {
-                                (Side::Other, Some(p)) => &p.path,
-                                _ => &self.remote_path,
-                            };
-                            if ui.small_button("/").clicked() {
-                                go = Some(Dest::Phone(b"/".to_vec()));
-                            }
-                            let mut acc = Vec::new();
-                            for part in path.split(|&c| c == b'/').filter(|p| !p.is_empty()) {
-                                acc.push(b'/');
-                                acc.extend_from_slice(part);
-                                if ui.small_button(show_bytes(part, 60)).clicked() {
-                                    go = Some(Dest::Phone(acc.clone()));
+                        });
+                    }
+                    let first = crumbs_shown_from(ui, &crumbs);
+                    if first > 0 {
+                        ui.menu_button("…", |ui| {
+                            for (label, dest) in &crumbs[..first] {
+                                if ui.button(label).clicked() {
+                                    go = Some(dest.clone());
+                                    ui.close();
                                 }
                             }
+                        })
+                        .response
+                        .on_hover_text("The folders above these");
+                    }
+                    for (label, dest) in &crumbs[first..] {
+                        if ui.small_button(label).clicked() {
+                            go = Some(dest.clone());
                         }
                     }
                 });
@@ -3580,4 +3597,31 @@ fn menu_ui(
             pick(ui, "Refresh", "Ctrl+R", Act::Refresh, true);
         }
     }
+}
+
+/// The first of a breadcrumb's parts shown as buttons: all of them where
+/// they fit in the row, else the last ones that fit beside a "…" menu that
+/// holds the rest (at least the last part is a button).
+fn crumbs_shown_from(ui: &Ui, crumbs: &[(String, Dest)]) -> usize {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let pad = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x + 1.0;
+    let width = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), font.clone(), ui.visuals().text_color())
+            .size()
+            .x
+            + pad
+    };
+    let widths: Vec<f32> = crumbs.iter().map(|(l, _)| width(l)).collect();
+    let avail = ui.available_width();
+    if widths.iter().sum::<f32>() <= avail {
+        return 0;
+    }
+    let mut used = width("…") + ui.spacing().button_padding.x * 2.0;
+    let mut first = crumbs.len();
+    while first > 0 && (first == crumbs.len() || used + widths[first - 1] <= avail) {
+        first -= 1;
+        used += widths[first];
+    }
+    first
 }

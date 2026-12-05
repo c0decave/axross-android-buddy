@@ -26,6 +26,15 @@ fn steps(h: &mut Harness<'_, State>, n: usize) {
     }
 }
 
+/// The PC pane's folder: as long as macOS's temporary ones
+/// (/var/folders/…/T) on every system - its breadcrumb must stay in reach
+/// (macOS CI found "/" and "var" scrolled out of a 720 px window).
+fn long_home() -> std::path::PathBuf {
+    let d = std::env::temp_dir().join("var/folders/k5/c9q8l1z54x92b7t0000gn/T/layout-home");
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
 fn harness(addr: std::net::SocketAddr, size: [f32; 2]) -> Harness<'static, State> {
     Harness::builder()
         .with_size(size)
@@ -36,7 +45,7 @@ fn harness(addr: std::net::SocketAddr, size: [f32; 2]) -> Harness<'static, State
                     App::with_settings(
                         ui.ctx(),
                         Adb::new(Server::new(addr).unwrap()),
-                        std::env::temp_dir(),
+                        long_home(),
                         Default::default(),
                     )
                 });

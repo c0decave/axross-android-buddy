@@ -576,6 +576,14 @@ a phone starts; their rules:
   button, a stale question) is refused and opens the check. The only way past a failed check is an
   expert override behind the typed phrase "I accept the brick risk",
   which says what it risks.
+- **The patched image Magisk made** is taken only when it is newer than
+  this run's copy, its media-store owner is the Magisk app (Android 10+;
+  the answer is read only when every row is well-formed, one row per
+  name), and it is a Magisk patch of the stock image (same header,
+  kernel - or Magisk's `skip_initramfs` hex-patch of an uncompressed
+  legacy kernel - and other sections; another ramdisk). Residual limits:
+  on Android 9 and older there is no owner to read; for an init_boot image
+  (no kernel) the comparison is the header, so the owner check carries it.
 - **Magisk is pinned twice:** each release taken has its APK's SHA-256
   pinned (`MAGISK_PINS` in src/bootroot.rs):
   - v31.1: `89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7`

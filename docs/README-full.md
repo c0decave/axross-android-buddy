@@ -939,7 +939,17 @@ thread.
   after this copy, by the Magisk app (the phone's media store names its
   maker; any app can put a file into Download), and only when it is a
   Magisk patch of exactly that image (the same header and kernel, another
-  ramdisk); its maker, time and SHA-256 are shown - and flashes it to the
+  ramdisk; on a legacy system-as-root phone with an uncompressed kernel,
+  Magisk's `skip_initramfs` kernel patch too); its maker, time and
+  SHA-256 are shown. Limits: Android 9 and older can't say which app
+  made a Download file - there only the time and the comparison hold, and
+  an app with storage access could plant a patch of the public factory
+  image; check the file name against what Magisk printed. An init_boot
+  image has no kernel, so the comparison there is the header (two builds
+  of one patch month look alike) - the owner check (Android 13+, as every
+  init_boot phone runs) is what binds it to Magisk. A legacy
+  system-as-root phone with a compressed kernel (Pixel 3/3a) is refused:
+  its patched kernel can't be checked here. The wizard then flashes it to the
   active slot (or both) behind the fastboot question. After an OTA: either Magisk's own "Install to Inactive Slot"
   before restarting, or the same steps with the new build's image.
   KernelSU and APatch are other routes; follow their own guides.

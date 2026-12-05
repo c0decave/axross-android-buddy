@@ -298,3 +298,37 @@ fn hostile_images_never_panic() {
         let _ = magisk_patch_matches(&m, s);
     }
 }
+
+/// (confirmation review L2) a legacy system-as-root phone: Magisk
+/// hex-patches the kernel's `skip_initramfs` to `want_initramfs`; that and
+/// only that is taken. A compressed kernel that differs is refused with
+/// why.
+#[test]
+fn a_legacy_sar_kernel_hexpatch_is_taken_and_nothing_else() {
+    let kernel = b"ARM64 Image ... skip_initramfs\0 ... rest of the kernel";
+    let hexed = b"ARM64 Image ... want_initramfs\0 ... rest of the kernel";
+    let stock = Parts { kernel, ..STOCK };
+    let good = Parts {
+        kernel: hexed,
+        ..patched(&stock)
+    };
+    assert_eq!(magisk_patch_matches(&v2(&stock, 1), &v2(&good, 1)), Ok(()));
+    // (another change beside the hex-patch)
+    let evil = Parts {
+        kernel: b"ARM64 Image ... want_initramfs\0 ... rest of the kErnel",
+        ..patched(&stock)
+    };
+    let e = magisk_patch_matches(&v2(&stock, 1), &v2(&evil, 1)).unwrap_err();
+    assert!(e.contains("kernel"), "{e}");
+    // (a compressed kernel that differs: said, not flashed)
+    let gz_stock = Parts {
+        kernel: b"\x1f\x8b\x08\x00stock",
+        ..STOCK
+    };
+    let gz_patched = Parts {
+        kernel: b"\x1f\x8b\x08\x00other",
+        ..patched(&gz_stock)
+    };
+    let e = magisk_patch_matches(&v2(&gz_stock, 1), &v2(&gz_patched, 1)).unwrap_err();
+    assert!(e.contains("compressed"), "{e}");
+}

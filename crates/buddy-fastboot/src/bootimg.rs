@@ -128,9 +128,58 @@ fn parse(b: &[u8]) -> Result<BootImage<'_>, String> {
     })
 }
 
+/// How a patched kernel differs from the stock one.
+#[derive(Debug, PartialEq, Eq)]
+enum KernelDiff {
+    /// Only Magisk's documented hex-patch of a legacy system-as-root
+    /// kernel: `skip_initramfs` → `want_initramfs` (boot_patch.sh), on an
+    /// uncompressed kernel of the same length.
+    MagiskHexpatch,
+    /// One of the two is compressed (gzip, LZ4): not comparable here.
+    Compressed,
+    Other,
+}
+
+/// The kernel hex-patches Magisk's `boot_patch.sh` makes for a phone with
+/// fastboot (Samsung's RKP/defex/PROCA patches are for phones without).
+const MAGISK_KERNEL_PATCHES: &[(&[u8], &[u8])] = &[(b"skip_initramfs\0", b"want_initramfs\0")];
+
+fn compressed(k: &[u8]) -> bool {
+    k.starts_with(&[0x1f, 0x8b])
+        || k.starts_with(&[0x02, 0x21, 0x4c, 0x18])
+        || k.starts_with(&[0x04, 0x22, 0x4d, 0x18])
+}
+
+fn kernel_patch(stock: &[u8], patched: &[u8]) -> KernelDiff {
+    if compressed(stock) || compressed(patched) {
+        return KernelDiff::Compressed;
+    }
+    if stock.len() != patched.len() {
+        return KernelDiff::Other;
+    }
+    let mut want = stock.to_vec();
+    let mut changed = false;
+    for (from, to) in MAGISK_KERNEL_PATCHES {
+        let mut at = 0;
+        while let Some(i) = want[at..].windows(from.len()).position(|w| w == *from) {
+            let i = at + i;
+            want[i..i + to.len()].copy_from_slice(to);
+            changed = true;
+            at = i + to.len();
+        }
+    }
+    if changed && want == patched {
+        KernelDiff::MagiskHexpatch
+    } else {
+        KernelDiff::Other
+    }
+}
+
 /// Whether `patched` is `stock` with only its ramdisk changed, as Magisk
 /// patches it: both Android boot images of the same header version (and
-/// page size), the same kernel bytes (none for an init_boot), OS version
+/// page size), the same kernel bytes (none for an init_boot; on a legacy
+/// system-as-root phone Magisk's `skip_initramfs` → `want_initramfs`
+/// hex-patch of an uncompressed kernel is taken), OS version
 /// and patch level, command line, second stage, recovery DTBO and DTB - and
 /// a ramdisk that is not empty and not the stock one. The v0-2 `id` (a
 /// hash over the sections) and anything after the last section (the AVB
@@ -153,7 +202,13 @@ pub fn magisk_patch_matches(stock: &[u8], patched: &[u8]) -> Result<(), String> 
         return not("the page size");
     }
     if s.kernel != p.kernel {
-        return not("the kernel");
+        match kernel_patch(s.kernel, p.kernel) {
+            KernelDiff::MagiskHexpatch => {}
+            KernelDiff::Compressed => {
+                return Err("the kernel differs from the stock image, and it is compressed: on a legacy system-as-root phone (Android 9 launch, e.g. a Pixel 3/3a) Magisk patches the kernel (skip_initramfs), which this program can't check in a compressed kernel - nothing is flashed; flash it by hand with fastboot after checking it".into());
+            }
+            KernelDiff::Other => return not("the kernel"),
+        }
     }
     if s.os_version != p.os_version {
         return not("the OS version or security patch level");

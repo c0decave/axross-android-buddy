@@ -65,12 +65,16 @@ pub fn sms_folder(t: u8) -> Option<&'static str> {
     })
 }
 
-fn mms_box(folder: &str) -> u8 {
+/// Android's MMS `msg_box` for a box name (Telephony.BaseMmsColumns: a
+/// queued MMS waits in the outbox, a failed one has its own box - review
+/// 0.2.0 correctness I6).
+pub fn mms_box(folder: &str) -> u8 {
     match folder {
         "inbox" => 1,
         "sent" => 2,
         "draft" => 3,
-        "outbox" => 4,
+        "outbox" | "queued" => 4,
+        "failed" => 5,
         _ => 1,
     }
 }
@@ -141,7 +145,7 @@ pub fn sbr_message(
         ),
         MsgKind::Mms => {
             let addresses: Vec<&str> = m.addrs.iter().map(|(a, _)| a.as_str()).collect();
-            let sent = m.folder == "sent" || m.folder == "outbox";
+            let sent = matches!(m.folder.as_str(), "sent" | "outbox" | "queued" | "failed");
             writeln!(
                 w,
                 "  <mms date=\"{}\" ct_t=\"application/vnd.wap.multipart.related\" msg_box=\"{}\" rr=\"null\" sub=\"{}\" read_status=\"null\" seen=\"{}\" m_id=\"null\" sub_cs=\"null\" resp_st=\"null\" retr_st=\"null\" d_tm=\"null\" text_only=\"{}\" exp=\"null\" locked=\"{}\" st=\"null\" retr_txt_cs=\"null\" ct_cls=\"null\" read=\"{}\" m_type=\"{}\" date_sent=\"{}\" sub_id=\"{}\" ct_l=\"null\" tr_id=\"null\" m_size=\"null\" v=\"18\" address=\"{}\" readable_date=\"{}\" contact_name=\"{}\">",
@@ -463,6 +467,16 @@ pub fn read_vcards(text: &str) -> Result<Vec<Card>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mms_boxes_as_android_numbers_them() {
+        // (review 0.2.0 correctness I6: a failed or queued MMS is no inbox
+        // message)
+        assert_eq!(
+            ["inbox", "sent", "draft", "outbox", "queued", "failed"].map(mms_box),
+            [1, 2, 3, 4, 4, 5]
+        );
+    }
 
     #[test]
     fn base64_matches_the_decoder() {

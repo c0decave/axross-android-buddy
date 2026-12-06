@@ -17,7 +17,7 @@ written fresh, and goes further.
 > and contacts, the companion's tab, the file manager (phone to phone
 > too), the network view, the Modem tab, certificates, apps, fastboot,
 > Logcat, the shell and device info work. 0.2.0 needs the companion
-> 0.3.0 (released; its APK and the ADB helpers - the phone audio's, the
+> 0.3.1 (released; its APK and the ADB helpers - the phone audio's, the
 > fast mode's, the screen-off one - are pinned from its signed
 > `SHA256SUMS`). Still to come: the DNS observer app and
 > the rest of the [phase plan](SPEC.md#7-phase-plan).
@@ -50,7 +50,7 @@ written fresh, and goes further.
   (Android 11+), known phones reconnected after a drop, `adb tcpip` for
   older phones - see [Wireless](#wireless).
 - **Screen.** The phone's screen live, three ways:
-  - **Through the axross companion** (0.3.0: protocol 2, revisions 3 to
+  - **Through the axross companion** (0.3.1: protocol 2, revisions 3 to
     5, and `optins.show`): JPEG pictures, or **H.264** once you turned on
     Cisco's OpenH264 (below) - the companion's hardware encoder, up to 60
     pictures a second. A lost picture asks for a key frame at once. If
@@ -1003,7 +1003,7 @@ images.
 ## The companion app
 
 The live view with input, messages, the clipboard and notifications need
-the axross companion app (0.3.0) on the phone. When it is missing or older,
+the axross companion app (0.3.1) on the phone. When it is missing or older,
 the **Screen** and **Messages** tabs show a card:
 
 - **Install from this download** - the APK beside the program (the

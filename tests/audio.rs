@@ -279,6 +279,21 @@ fn the_phones_sound_plays_here_and_stops_cleanly() {
         "a frame took {slowest:?}"
     );
     let key = l.key.clone();
+    // (the buffer's level as the stats say it, waited for: a slow runner -
+    // macOS CI - may show it empty after an underrun at one moment)
+    until_in(
+        &mut l.h,
+        Duration::from_secs(10),
+        "the buffer's level in its range",
+        |a| {
+            a.sessions[&key]
+                .screen
+                .audio
+                .stats
+                .as_ref()
+                .is_some_and(|s| s.level_ms > 10.0 && s.level_ms < 200.0)
+        },
+    );
     let stats = app(&mut l.h).sessions[&key]
         .screen
         .audio

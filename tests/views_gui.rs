@@ -71,7 +71,7 @@ fn the_camera_starts_from_its_notice_says_so_and_ends_with_its_window() {
     }));
     let dir = std::env::temp_dir().join(format!("buddy-views-gui-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let jar = dir.join("axross-adb-mirror-0.3.0.jar");
+    let jar = dir.join("axross-adb-mirror-0.3.1.jar");
     std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
     // SAFETY: this test binary's only readers of these are the views' workers, later
     unsafe {

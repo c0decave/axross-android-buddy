@@ -25,16 +25,22 @@ use buddy_device::{Cmd, Device};
 use buddy_media::audio::Jitter;
 
 /// The helper's release (the companion's version that ships it).
-pub const AUDIO_RELEASE: &str = "0.3.0";
+pub const AUDIO_RELEASE: &str = "0.3.1";
 
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 /// Empty until the companion release that carries the helper is out: phone
 /// audio is then unavailable (the window says why), and a release build of
 /// the buddy is refused (src/lib.rs).
-pub const PINNED: &[(&str, &str)] = &[(
-    "0.3.0",
-    "64d52b1954ee82c450a5cf7ba6978c0369429dc6d5fbb05962b1d1491d9c704b",
-)];
+pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.3.1",
+        "7b94b2c2a1d931deeae0c1d1a7c4365363e1916655005c8552c61811e6b06b07",
+    ),
+    (
+        "0.3.0",
+        "64d52b1954ee82c450a5cf7ba6978c0369429dc6d5fbb05962b1d1491d9c704b",
+    ),
+];
 
 pub const MAIN_CLASS: &str = "io.github.c0decave.axross.audio.Main";
 /// The largest jar taken.

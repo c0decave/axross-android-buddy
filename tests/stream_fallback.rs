@@ -42,7 +42,7 @@ fn broken_decoder() {
 fn fake_helper() -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("buddy-fallback-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let jar = dir.join("axross-adb-mirror-0.3.0.jar");
+    let jar = dir.join("axross-adb-mirror-0.3.1.jar");
     std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
     // SAFETY: the same values in every test of this binary; read by the
     // links only

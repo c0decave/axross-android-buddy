@@ -27,7 +27,7 @@ fn helper() -> PathBuf {
     JAR.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("buddy-views-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let jar = dir.join("axross-adb-mirror-0.3.0.jar");
+        let jar = dir.join("axross-adb-mirror-0.3.1.jar");
         std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
         // SAFETY: set once, before any view's worker reads them
         unsafe {

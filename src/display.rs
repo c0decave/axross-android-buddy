@@ -35,16 +35,22 @@ use crossbeam_channel::{Receiver, Sender};
 use crate::jobs::Jobs;
 
 /// The helper's release (the companion's version that ships it).
-pub const DISPLAY_RELEASE: &str = "0.3.0";
+pub const DISPLAY_RELEASE: &str = "0.3.1";
 
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 /// Empty until the companion release that carries the helper is out: the
 /// switch then says why it is unavailable, and a release build of the
 /// buddy is refused (src/lib.rs).
-pub const PINNED: &[(&str, &str)] = &[(
-    "0.3.0",
-    "deb550f5fb12908758373350e6c1c88c112181c7eb502acfe46f5b3aff737d6c",
-)];
+pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.3.1",
+        "d427d5ac42d35c7f7a9c6b5237f019724f3d613efb9b84302c288e4f094c688c",
+    ),
+    (
+        "0.3.0",
+        "deb550f5fb12908758373350e6c1c88c112181c7eb502acfe46f5b3aff737d6c",
+    ),
+];
 
 pub const MAIN_CLASS: &str = "io.github.c0decave.axross.display.Main";
 /// The largest jar taken.

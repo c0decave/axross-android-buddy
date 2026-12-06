@@ -30,16 +30,22 @@ use buddy_device::Device;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 /// The helper's release (the companion's version that ships it).
-pub const MIRROR_RELEASE: &str = "0.3.0";
+pub const MIRROR_RELEASE: &str = "0.3.1";
 
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 /// Empty until the companion release that carries the helper is out: the
 /// fast mode is then unavailable, and a release build of the buddy is
 /// refused (src/lib.rs).
-pub const PINNED: &[(&str, &str)] = &[(
-    "0.3.0",
-    "1094f3e7f3ae2bbfc21232c48469acadf5ce0fcec99d5c79a4c86cfc6a8b8812",
-)];
+pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.3.1",
+        "f556e2f505b891a41562b4e32b0e83f18be1cea407172d8dfec7d524d7950a6f",
+    ),
+    (
+        "0.3.0",
+        "1094f3e7f3ae2bbfc21232c48469acadf5ce0fcec99d5c79a4c86cfc6a8b8812",
+    ),
+];
 
 pub const MAIN_CLASS: &str = "io.github.c0decave.axross.mirror.Main";
 /// The largest jar taken.

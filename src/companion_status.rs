@@ -492,7 +492,8 @@ mod tests {
         assert!(older_than_needed("0.1.3"));
         assert!(older_than_needed("0.2.0"));
         assert!(!older_than_needed(setup::NEEDED_RELEASE));
-        assert!(!older_than_needed("0.3.0"));
+        assert!(older_than_needed("0.3.0"));
+        assert!(!older_than_needed("0.3.2"));
         assert!(!older_than_needed("1.0"));
         assert!(!older_than_needed(""));
         assert!(older_than_needed("0.2.0-debug"));

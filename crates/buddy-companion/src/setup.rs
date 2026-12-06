@@ -23,6 +23,10 @@ pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 /// ([`Trust::accept`]).
 pub const PINNED: &[(&str, &str)] = &[
     (
+        "0.3.1",
+        "5dd9c76e8e9de04f2ba7663b2669294a6c73b511d186ee8bcb7a4310766501ec",
+    ),
+    (
         "0.3.0",
         "4c045e0b84cd19efa99c5774bac26ad33abd76992affb894cca6b5891d092a96",
     ),
@@ -52,12 +56,11 @@ pub const PINNED: &[(&str, &str)] = &[
 /// 5: the screen, input and the messenger apps; 0.2.1 added `optins.show`,
 /// the one tap that opens a switch that is off; 0.3.0 revision 5 -
 /// `telephony.info` for the Modem tab, `messages.stats` and the chat copy -
-/// and the phone audio's helper). A release of the buddy is refused while
-/// it is not in [`PINNED`] (review 2, N-M4): `cargo build --release
-/// --features release` fails then, and so does CI's release gate. 0.3.0 is
-/// not released yet: its digest is pinned here once it is (debug builds
-/// and the tests run with the fakes until then).
-pub const NEEDED_RELEASE: &str = "0.3.0";
+/// and the ADB helpers; 0.3.1 the reviews' fixes, `mms.thumbnail` and
+/// `thread.open`). A release of the buddy is refused while it is not in
+/// [`PINNED`] (review 2, N-M4): `cargo build --release --features release`
+/// fails then, and so does CI's release gate.
+pub const NEEDED_RELEASE: &str = "0.3.1";
 
 /// The SHA-256 of the certificate the companion's release APKs are signed
 /// with (APK Signature Scheme v2/v3; `apksigner verify --print-certs`, the

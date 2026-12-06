@@ -77,14 +77,6 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                         && !app.multi.open
                         && !app.pc_modem_shown;
                     let colour = app.colours.get(&key).copied().unwrap_or(0);
-                    // (with the last reasons from the connection log: why it
-                    // was lost, the server restarted, ...)
-                    let recent: Vec<String> = app
-                        .conn_log
-                        .about(&e.serial, 3)
-                        .into_iter()
-                        .map(crate::connlog::line)
-                        .collect();
                     if several {
                         let mut on = app.multi.checked.contains(&key);
                         let c = ui
@@ -109,21 +101,34 @@ pub fn list(app: &mut App, ui: &mut Ui) {
                     } else {
                         e.model.replace('_', " ")
                     };
-                    let r = ui.selectable_label(selected, name).on_hover_text(format!(
-                        "Open this phone\nSerial: {}\nTransport: {}\nProduct: {}\nUSB: {}{}",
-                        e.serial,
-                        e.transport_id.map(|t| t.to_string()).unwrap_or("-".into()),
-                        e.product,
-                        e.usb,
-                        if recent.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                "\n\nLast changes (View → Connection log):\n{}",
-                                recent.join("\n")
-                            )
-                        }
-                    ));
+                    // (the hover's text made only while it shows: with many
+                    // phones listed, not one connection-log scan a row a
+                    // frame)
+                    let conn_log = &app.conn_log;
+                    let r = ui.selectable_label(selected, name).on_hover_ui(|ui| {
+                        // (with the last reasons from the connection log: why
+                        // it was lost, the server restarted, ...)
+                        let recent: Vec<String> = conn_log
+                            .about(&e.serial, 3)
+                            .into_iter()
+                            .map(crate::connlog::line)
+                            .collect();
+                        ui.label(format!(
+                            "Open this phone\nSerial: {}\nTransport: {}\nProduct: {}\nUSB: {}{}",
+                            e.serial,
+                            e.transport_id.map(|t| t.to_string()).unwrap_or("-".into()),
+                            e.product,
+                            e.usb,
+                            if recent.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "\n\nLast changes (View → Connection log):\n{}",
+                                    recent.join("\n")
+                                )
+                            }
+                        ));
+                    });
                     if r.clicked() {
                         choose = Some(key.clone());
                     }

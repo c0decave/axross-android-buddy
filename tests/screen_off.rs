@@ -25,7 +25,7 @@ fn helper() {
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("buddy-display-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let jar = dir.join("axross-adb-display-0.3.0.jar");
+        let jar = dir.join("axross-adb-display-0.3.1.jar");
         std::fs::write(&jar, buddy_fake::tools::DISPLAY_JAR).unwrap();
         let pin = axross_android_buddy::display::hex(&axross_android_buddy::companion_get::sha256(
             buddy_fake::tools::DISPLAY_JAR,

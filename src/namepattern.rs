@@ -85,9 +85,16 @@ impl NamePattern {
             return true;
         }
         if !self.glob {
-            return key
-                .match_indices(self.folded.as_str())
-                .any(|(at, m)| ends_whole(key, at + m.len()));
+            // (the first match decides nearly always: one pass, as a
+            // plain `contains` - the frame budget of 100,000 names)
+            let n = self.folded.len();
+            return match key.find(self.folded.as_str()) {
+                None => false,
+                Some(at) if ends_whole(key, at + n) => true,
+                Some(_) => key
+                    .match_indices(self.folded.as_str())
+                    .any(|(at, m)| ends_whole(key, at + m.len())),
+            };
         }
         let k: Vec<char> = key.chars().collect();
         glob(&self.chars, &k)

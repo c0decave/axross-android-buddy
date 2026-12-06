@@ -495,6 +495,7 @@ impl<T: Entry> Listing<T> {
         );
         if self.view_key.as_ref() != Some(&key) {
             let needle = crate::namepattern::NamePattern::new(&self.filter);
+            let found = self.shelf.is_some();
             let k = match self.sort {
                 SortBy::Name => 0,
                 SortBy::Size => 1,
@@ -503,8 +504,16 @@ impl<T: Entry> Listing<T> {
             };
             let base = &self.orders[k];
             let keep = |i: usize| {
-                (self.show_hidden || !hidden(self.items[i].name_bytes()))
-                    && needle.matches_key(&self.keys[i])
+                (self.show_hidden || {
+                    // (a search's entry: a dot first in any part; a
+                    // folder's: its name - one byte, 100,000 times a key)
+                    let n = self.items[i].name_bytes();
+                    !if found {
+                        hidden(n)
+                    } else {
+                        n.starts_with(b".")
+                    }
+                }) && needle.matches_key(&self.keys[i])
             };
             let v: Vec<usize> = if self.desc {
                 // (descending: folders stay first, each group turned round)

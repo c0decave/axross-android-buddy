@@ -2,7 +2,8 @@
 
 CI keeps the test step's output (tee) and runs this when the step fails:
 each failing test becomes an `::error` with its name, the test binary, where
-it panicked and the first lines of the panic's message, so a failure can be
+it panicked (its last panic: an earlier one may be on purpose) and the first
+lines of the panic's message, so a failure can be
 read from the check run's annotations alone (the job's log is not always at
 hand). A test binary that crashed (a signal, an access violation) and the
 tests still running when the step ended are named too. The messages are
@@ -105,30 +106,48 @@ def parse(lines):
 
 
 def panic_of(body):
-    """Where the section's (first) panic is and its message's first lines."""
+    """Where the section's LAST panic is and its message's first lines. A
+    test can panic on purpose before the one that fails it (a job that
+    panics to test its abort, a caught unwind): its assertion is the last
+    panic of the section, the earlier ones only noted."""
+    panics = []
     for i, line in enumerate(body):
         m = PANIC_OLD.search(line)
         if m:
-            return {
-                "file": m.group(2).replace("\\", "/"),
-                "line": m.group(3),
-                "message": m.group(1),
-            }
+            panics.append(
+                {
+                    "file": m.group(2).replace("\\", "/"),
+                    "line": m.group(3),
+                    "message": m.group(1),
+                }
+            )
+            continue
         m = PANIC.search(line)
         if m:
             message = []
             for more in body[i + 1 :]:
-                if NOTE.match(more) or PANIC.search(more):
+                if NOTE.match(more) or PANIC.search(more) or PANIC_OLD.search(more):
                     break
                 message.append(more)
                 if len(message) >= MAX_LINES:
                     message.append("...")
                     break
-            return {
-                "file": m.group(1).replace("\\", "/"),
-                "line": m.group(2),
-                "message": "\n".join(message).strip() or line.strip(),
-            }
+            panics.append(
+                {
+                    "file": m.group(1).replace("\\", "/"),
+                    "line": m.group(2),
+                    "message": "\n".join(message).strip() or line.strip(),
+                }
+            )
+    if panics:
+        last = dict(panics[-1])
+        if len(panics) > 1:
+            first = panics[0]
+            last["message"] += (
+                f"\n(the last of {len(panics)} panics; the first, at "
+                f"{first['file']}:{first['line']}: {first['message'].splitlines()[0] if first['message'] else ''})"
+            )
+        return last
     # (no panic: what the test printed last)
     tail = [l for l in body if l.strip()][-MAX_LINES:]
     return {"message": "\n".join(tail)}

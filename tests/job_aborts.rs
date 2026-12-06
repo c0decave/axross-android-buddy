@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 
 use axross_android_buddy::jobs::Jobs;
 
+/// How many times the expected time a wait may take before it fails (as
+/// tests/gui.rs's WAIT_SLACK: a busy runner - macOS CI, release run
+/// 47712681013 - is slow, the program at fault nowhere).
+const WAIT_SLACK: u32 = 4;
+
 fn until(what: &str, f: impl Fn() -> bool) {
     let t = Instant::now();
+    let limit = Duration::from_secs(10) * WAIT_SLACK;
     while !f() {
-        assert!(
-            t.elapsed() < Duration::from_secs(10),
-            "not within 10 s: {what}"
-        );
+        assert!(t.elapsed() < limit, "not within {limit:?}: {what}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

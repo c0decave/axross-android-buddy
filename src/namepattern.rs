@@ -400,18 +400,10 @@ fn segs_match(k: &str, first: &Seg, mids: &[Seg], last: &Seg, starred: bool) -> 
 /// [`segs_match`] for a name of plain ASCII: a byte a character.
 fn segs_match_ascii(ks: &str, first: &Seg, mids: &[Seg], last: &Seg, starred: bool) -> bool {
     let k = ks.as_bytes();
-    // (a part at byte `at`: its literal runs compared as slices)
-    let eq = |seg: &Seg, len: usize, at: usize| {
-        k.len() >= at + len
-            && seg
-                .chunks
-                .iter()
-                .all(|(o, c)| k[at + o..at + o + c.len()] == c[..])
-    };
     let (Some(f), Some(l)) = (&first.bytes, &last.bytes) else {
         return false;
     };
-    if !eq(first, f.len(), 0) {
+    if !chunks_at(k, first, f.len(), 0) {
         return false;
     }
     if !starred {
@@ -434,7 +426,7 @@ fn segs_match_ascii(ks: &str, first: &Seg, mids: &[Seg], last: &Seg, starred: bo
                     None => break,
                 }
             };
-            if eq(m, mb.len(), at) {
+            if chunks_at(k, m, mb.len(), at) {
                 found = Some(at + mb.len());
                 break;
             }
@@ -443,7 +435,21 @@ fn segs_match_ascii(ks: &str, first: &Seg, mids: &[Seg], last: &Seg, starred: bo
         let Some(end) = found else { return false };
         pos = end;
     }
-    k.len() >= pos + l.len() && eq(last, l.len(), k.len() - l.len())
+    k.len() >= pos + l.len() && chunks_at(k, last, l.len(), k.len() - l.len())
+}
+
+/// A part of `len` bytes at byte `at` of an ASCII name: its literal runs
+/// compared as slices (memcmp), the `?`s between them taken as they are.
+fn chunks_at(k: &[u8], seg: &Seg, len: usize, at: usize) -> bool {
+    if k.len() < at + len {
+        return false;
+    }
+    for (o, c) in &seg.chunks {
+        if k[at + o..at + o + c.len()] != c[..] {
+            return false;
+        }
+    }
+    true
 }
 
 /// `*` and `?` over the characters of `k`, iteratively (a star's last

@@ -434,7 +434,11 @@ identifier, no settings, nothing about the phones. The proxy rules below
 apply as they do to the companion's download.
 
 A release is offered only when its `SHA256SUMS` is signed (Ed25519) with a
-key pinned in the program (`security/release-keys.txt`, compiled in), it is
+key pinned in the program (`security/release-keys.txt`, compiled in; a
+weak key - one of the eight small-order points with either encoding of
+its sign, or any non-canonical encoding, for which anyone could forge a
+signature - is never used, and with no other key nothing verifies: 0.2.1,
+axross-shared release-spec R6, the same for companion updates), it is
 strictly newer than the running program (semver's order: a pre-release
 just below its release) and no draft - and no pre-release unless the user
 turned on "Also offer pre-releases" (then the list of releases,

@@ -419,14 +419,55 @@ written fresh, and goes further.
     deleted, and the sort, the filter and Ctrl+A leave it alone;
   - **hidden files** (names with a dot first) are off by default: the
     "Hidden files" box above the panes shows them, and is kept;
+  - **jump to a name** (0.2.1): with a list focused, typing a name's first
+    letters selects the first entry that starts with them and scrolls to
+    it - "a", then "b" within a second: the first "ab…"; the same letter
+    again and again: the next entries with it, round; after a second's
+    pause a letter starts anew. Names compare without case and
+    normalisation (`Ä` is `ä`, a precomposed `é` is a decomposed one),
+    accents count (`a` does not jump to `ä`); folders and files in the
+    sort's order, never the ".." row, only what the filter and the hidden
+    files setting show. No name: the status line says so, nothing moves.
+    Only keys without Ctrl, ⌘ or Alt are letters here: F2 to F8, Del,
+    Enter, Backspace, the arrows and every Ctrl or Alt shortcut keep their
+    meaning. Screen readers hear the name jumped to (a polite live
+    region). In every pane: this computer, the phone, another phone;
+  - **the filter** takes `*` and `?` (`*.jpg`, `IMG_2026??*`); plain text
+    means "contains", folded the same way. **Ctrl+F** (⌘F) puts the
+    keyboard in the focused pane's filter, **Esc** there empties it and
+    gives the keyboard back to the list;
+  - **Search subfolders** (the magnifier beside the filter, or Enter in
+    it, 0.2.1): the filter's names below the pane's folder, on a worker -
+    the window never waits. On the phone one `find` (toybox, Android 6
+    and later) with `-iname` (made wide enough where a name folds beyond
+    ASCII; the exact match is made on what comes back), at most 16
+    folders deep and 1,000 results ("1000 results (limit reached)"),
+    every argument single-quoted: a pattern or a name with quotes, `$()`,
+    a newline or a leading `-` stays a name, never a command. A phone
+    without `find` (Android 5 and older) is listed with `ls -R` instead
+    (a name with a newline is lost there, said in the results' tooltip).
+    On this computer a walk with the same limits that never follows a
+    symbolic link or a junction, and never walks a folder twice (a bind
+    mount). Hidden files as the "Hidden files" box says. While it runs:
+    how many it found, and **Cancel** (Esc). The results take the pane's
+    place with a **Folder** column; **Enter** or a double click opens a
+    result's folder with it selected; copy, move, delete (asked first,
+    the phone's identity checked, as always), rename, properties, the
+    preview, drag and drop and **Install on Android** work on results as
+    on a folder's rows, and after a job the search runs again. **Back to
+    the folder**, Esc or Backspace close them. The log has counts only,
+    never a name or the pattern;
+  - **Tab** in a pane's path field completes a folder's name (one: its
+    name and a `/`, and it is listed; several: what they share);
   - columns that sort (name, size, date, type), hidden files on or off, a
     breadcrumb, back, forward, up, refresh, a filter, a double click opens
     or previews, and the keyboard: arrows (Shift for a range), Home, End,
     Page Up/Down, Enter, Backspace, Alt+arrows, Ctrl+A, F2 rename, F7 new
     folder, Del/F8 delete, Ctrl+R refresh, Tab or Ctrl+Left/Right for the
     other side, Alt+Enter properties, Ctrl+Shift+C the path, Ctrl+I
-    install. The side with the keyboard has a ▶, "(keyboard)" and a
-    frame. Folders of 200,000 entries sort and filter within a frame;
+    install, Ctrl+F the filter, Esc (a search's results closed, else the
+    filter emptied), letters to jump to a name (F1 lists them all). The
+    side with the keyboard has a ▶, "(keyboard)" and a frame. Folders of 200,000 entries sort and filter within a frame;
   - Ctrl+V pastes what was copied or cut in the program (files copied in
     the system's file manager are not seen: egui hands over no file
     clipboard - drag them onto the window instead);
@@ -468,7 +509,17 @@ written fresh, and goes further.
     of this computer's folders or the phone's, where one APK (or a base
     and its splits) is picked. One from this computer is streamed to
     `cmd package install`, with no copy left on the phone. The browser
-    remembers its last folder on each side.
+    remembers its last folder on each side. Since 0.2.1 it has the file
+    manager's quick search (the same code): jump to a name by typing its
+    first letters, a filter with wildcards (Ctrl+F, Esc empties it),
+    **Find APKs in subfolders** (`.apk`, `.apks` and `.xapk` below the
+    folder, narrowed by the filter, with the same limits, worker and
+    Cancel; `.apks`/`.xapk` bundles are found but not installed as such),
+    a path field where a folder can be typed or pasted (Enter goes there,
+    Tab completes a folder's name), and quick places: this computer's
+    Downloads and home, the phone's Download, storage and
+    `/data/local/tmp`, and **Recent** - the folders APKs were installed
+    from lately (six per side, kept in the settings).
   - Force stop and APK export.
   - Clear data and uninstall, each asked first, with the identity check.
 - **Logcat.**

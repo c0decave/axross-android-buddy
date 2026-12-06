@@ -5,6 +5,56 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## 0.2.1 - unreleased
+
+The file manager finds things fast: type a name's first letters to jump
+to it, Ctrl+F for the filter (now with `*` and `?`), and a search in the
+subfolders on the phone and on this computer - in the "Install APK…"
+browser too. And a fix to the update checks' signature.
+
+### Files
+
+- **Jump to a name:** with a list focused, a letter selects the first
+  name that starts with it (and scrolls there); more letters within a
+  second make a longer prefix, the same letter again goes to the next
+  name with it. Folded as the phone folds names (`Ä` is `ä`), accents
+  count; in the sort's order, never the ".." row. No such name: said in
+  the status line, nothing moves. Only keys without Ctrl, ⌘ or Alt:
+  every shortcut keeps its meaning. Screen readers hear the name. In
+  every pane (this computer, the phone, another phone).
+- **Ctrl+F / ⌘F** puts the keyboard in the focused pane's filter; Esc
+  there empties it and gives the keyboard back to the list. The filter
+  takes wildcards: `*.jpg`, `IMG_2026??*`; plain text still means
+  "contains".
+- **Search subfolders** (the magnifier beside the filter, or Enter in
+  it): one `find -iname` on the phone (`ls -R` on Android 5 and older),
+  a walk on this computer that follows no link; at most 16 folders deep
+  and 1,000 results, hidden files as the setting says, on a worker with
+  its count and Cancel. The results replace the pane's rows with a
+  Folder column: Enter or a double click opens a result's folder with it
+  selected, and copy, move, delete (asked and checked as always),
+  rename, drag and drop and Install on Android work on them. Every
+  argument is quoted: a name or a pattern with quotes, `$()`, a newline
+  or a leading `-` is only ever a name. The log keeps counts only.
+- **Tab** in a path field completes a folder's name.
+
+### Apps
+
+- **"Install APK…"** has the same: the jump to a name, the filter with
+  Ctrl+F, **Find APKs in subfolders** (`.apk`, `.apks`, `.xapk`), a path
+  field with Tab completion, and quick places - Downloads, the phone's
+  Download, and the folders APKs were installed from lately.
+
+### Security
+
+- The update checks (this program's and the companion's) never use a
+  weak Ed25519 key: all 14 of the reviewed list (the 8 small-order
+  points, the 6 non-canonical encodings) and every other non-canonical
+  one are skipped, not only the all-zero key, and with no usable key left
+  nothing verifies (axross-shared release-spec R6; ring accepts a forged
+  signature for such a key). The pinned keys are real ones: this was not
+  open to an attack, the refusal is now complete.
+
 ## 0.2.0 - 2026-12-06
 
 The live view much faster (H.264, the ADB fast mode), the phone's camera

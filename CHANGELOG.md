@@ -36,7 +36,8 @@ browser too. And a fix to the update checks' signature.
   rename, drag and drop and Install on Android work on them. Every
   argument is quoted: a name or a pattern with quotes, `$()`, a newline
   or a leading `-` is only ever a name. The log keeps counts only.
-- **Tab** in a path field completes a folder's name.
+- **Tab** in a path field completes a folder's name (nothing to complete:
+  Tab leaves the field, as everywhere).
 
 ### Apps
 

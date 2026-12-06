@@ -1272,7 +1272,6 @@ pub enum Place {
     Phone(Device, Vec<u8>),
 }
 
-/// A file's or folder's size, all told (Properties).
 /// Where a quick search looks.
 pub enum SearchIn {
     Pc(PathBuf),
@@ -1354,6 +1353,7 @@ pub fn search(
     );
 }
 
+/// A file's or folder's size, all told (Properties).
 pub fn folder_size(jobs: &Jobs, key: DeviceKey, id: u64, place: Place, cancel: Cancel) {
     jobs.spawn("folder-size", move |jobs| {
         let result = match &place {

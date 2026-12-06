@@ -2670,9 +2670,20 @@ fn a_big_phone_folder_sorts_and_filters_within_a_frame() {
     let filter_cpu = frame(&mut app);
     app.sessions.get_mut(&key).unwrap().files.remote.filter = "im".into();
     let filter2_cpu = frame(&mut app);
-    eprintln!("100k: Type {type_cpu:?}, filter {filter_cpu:?}, {filter2_cpu:?}");
+    // (0.2.1: wildcards - review 0.2.1 L4: "*.jpg" took 73 ms a key)
+    app.sessions.get_mut(&key).unwrap().files.remote.filter = "*.jpg".into();
+    let glob_cpu = frame(&mut app);
+    app.sessions.get_mut(&key).unwrap().files.remote.filter = "img_2026????_*.?pg".into();
+    let glob2_cpu = frame(&mut app);
+    eprintln!(
+        "100k: Type {type_cpu:?}, filter {filter_cpu:?}, {filter2_cpu:?}, *.jpg {glob_cpu:?}, walk {glob2_cpu:?}"
+    );
     assert!(
         type_cpu < FRAME_CPU && filter_cpu < FRAME_CPU && filter2_cpu < FRAME_CPU,
         "a header click / a keystroke froze the window: {type_cpu:?} / {filter_cpu:?} / {filter2_cpu:?}"
+    );
+    assert!(
+        glob_cpu < FRAME_CPU && glob2_cpu < FRAME_CPU,
+        "a wildcard keystroke froze the window: {glob_cpu:?} / {glob2_cpu:?}"
     );
 }

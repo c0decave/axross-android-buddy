@@ -542,10 +542,14 @@ fn a_search_on_the_phone_finds_names_safely_within_its_limits() {
         let finds: Vec<&String> = p
             .commands
             .iter()
-            .filter(|c| c.starts_with("find /sdcard -mindepth"))
+            .filter(|c| c.starts_with("find -H /sdcard -mindepth"))
             .collect();
         assert_eq!(finds.len(), 1, "{:?}", p.commands);
-        assert!(finds[0].contains("-iname *.jpg -print0"), "{}", finds[0]);
+        assert!(
+            finds[0].contains("-iname *.*j*p*g* -print0"),
+            "{}",
+            finds[0]
+        );
         assert!(
             !p.commands
                 .iter()
@@ -1124,7 +1128,7 @@ fn another_phone_in_the_left_pane_has_the_same_quick_search() {
             .unwrap()
             .commands
             .iter()
-            .any(|c| c.starts_with("find /sdcard -mindepth")),
+            .any(|c| c.starts_with("find -H /sdcard -mindepth")),
         "not B's find"
     );
     assert!(
@@ -1133,7 +1137,7 @@ fn another_phone_in_the_left_pane_has_the_same_quick_search() {
             .unwrap()
             .commands
             .iter()
-            .any(|c| c.starts_with("find /sdcard -mindepth")),
+            .any(|c| c.starts_with("find -H /sdcard -mindepth")),
         "A searched"
     );
     // F5: the result to A's folder (phone to phone)
@@ -1149,4 +1153,278 @@ fn another_phone_in_the_left_pane_has_the_same_quick_search() {
         f.phone(ida).lock().unwrap().files.contains_key(&to)
     });
     let _ = std::fs::remove_dir_all(&home);
+}
+
+// ------------------------------------------------ review 0.2.1 regressions
+
+/// H1: /sdcard is a link on every phone and find does not enter a link it
+/// is given without -H (the fake now behaves so): the search of /sdcard
+/// itself finds its files - with find -H, and with ls -R and a "/".
+#[test]
+fn the_search_of_the_linked_sdcard_finds_its_files() {
+    for no_find in [false, true] {
+        let f = FakeServer::start();
+        let mut p = phone("Pixel_9");
+        p.no_find = no_find;
+        assert!(
+            p.links.iter().any(|(from, _)| from == b"/sdcard"),
+            "the fake's /sdcard is no link"
+        );
+        let id = f.add_phone("RH1", p);
+        let dir = home("rh1");
+        let mut h = harness(f.addr, dir.clone());
+        ready(&mut h);
+        go_phone(&mut h, b"/sdcard");
+        search_phone(&mut h, "img_1");
+        assert_eq!(
+            found_names(&h),
+            ["DCIM/2024/a/IMG_1.jpg"],
+            "no_find {no_find}"
+        );
+        let ph = f.phone(id);
+        let p = ph.lock().unwrap();
+        if no_find {
+            assert!(p.commands.iter().any(|c| c.starts_with("ls -R /sdcard/")));
+        } else {
+            assert!(
+                p.commands
+                    .iter()
+                    .any(|c| c.starts_with("find -H /sdcard -mindepth"))
+            );
+        }
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// M1: a result dragged a few pixels and let go (over itself: the
+/// results' free space) is no "move here" - nothing moves, a note says
+/// why; onto a folder's row still works.
+#[test]
+fn a_short_drag_of_a_result_moves_nothing() {
+    let f = FakeServer::start();
+    let id = f.add_phone("RM1", phone("Pixel_9"));
+    let dir = home("rm1");
+    let mut h = harness(f.addr, dir.clone());
+    ready(&mut h);
+    go_phone(&mut h, b"/sdcard");
+    search_phone(&mut h, "*.jpg");
+    let at = row(&h, "IMG_1.jpg, in DCIM/2024/a", true);
+    click_at(&mut h, at);
+    h.event(egui::Event::PointerMoved(at));
+    h.event(egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 1);
+    for dy in [4.0, 8.0, 12.0, 16.0, 20.0] {
+        h.event(egui::Event::PointerMoved(at + egui::vec2(0.0, dy)));
+        steps(&mut h, 1);
+    }
+    h.event(egui::Event::PointerButton {
+        pos: at + egui::vec2(0.0, 20.0),
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    steps(&mut h, 3);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(3) {
+        steps(&mut h, 2);
+    }
+    let ph = f.phone(id);
+    let p = ph.lock().unwrap();
+    assert!(
+        p.files.contains_key(&b"/sdcard/DCIM/2024/a/IMG_1.jpg"[..]),
+        "moved"
+    );
+    assert!(
+        !p.files.contains_key(&b"/sdcard/IMG_1.jpg"[..]),
+        "moved to the root"
+    );
+    drop(p);
+    assert!(app(&h).ask.is_none());
+    assert!(
+        session(&h)
+            .files
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("no folder")),
+        "no word why"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// M2: a search started right after going to another folder, whose
+/// listing is slow, never lands its results on the old folder's listing:
+/// they wait for the new one.
+#[test]
+fn results_never_land_on_another_folders_listing() {
+    let f = FakeServer::start();
+    let mut ph = phone("Pixel_9");
+    dir(&mut ph, "/sdcard/Download/sub");
+    file(&mut ph, "/sdcard/Download/sub/needle.jpg", b"A's");
+    dir(&mut ph, "/sdcard/big");
+    dir(&mut ph, "/sdcard/big/sub");
+    file(&mut ph, "/sdcard/big/sub/needle.jpg", b"B's");
+    for i in 0..30_000 {
+        file(&mut ph, &format!("/sdcard/big/f{i:05}.dat"), b"x");
+    }
+    f.add_phone("RM2", ph);
+    let d = home("rm2");
+    let mut h = harness(f.addr, d.clone());
+    ready(&mut h);
+    {
+        let a = app_mut(&mut h);
+        let jobs = a.jobs.clone();
+        let key = a.selected.clone().unwrap();
+        let s = a.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.files.open_phone_folder(&jobs, &key, &dev, b"/sdcard/big");
+        s.files.remote.filter = "needle".into();
+        s.files.start_search(&jobs, &key, &dev, Side::Phone);
+    }
+    let t = Instant::now();
+    loop {
+        assert!(t.elapsed() < Duration::from_secs(60), "no results");
+        h.step();
+        let r = &session(&h).files.remote;
+        if r.is_found() {
+            assert_eq!(r.dir, b"/sdcard/big", "results on the old folder's listing");
+            let joined: Vec<Vec<u8>> = r
+                .items
+                .iter()
+                .map(|e| buddy_device::files::join(&r.dir, &e.name))
+                .collect();
+            assert_eq!(joined, [b"/sdcard/big/sub/needle.jpg".to_vec()]);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// L1: on a phone without find, a folder named "..:\nx" makes ls -R
+/// print a header of its own - never a result outside the folder
+/// searched.
+#[test]
+fn ls_r_never_yields_a_path_outside_the_folder() {
+    let f = FakeServer::start();
+    let mut ph = phone("Pixel_9");
+    ph.no_find = true;
+    dir(&mut ph, "/sdcard/Download/..:\nx");
+    file(&mut ph, "/sdcard/Download/..:\nx/victim.jpg", b"bait");
+    file(&mut ph, "/sdcard/victim.jpg", b"outside");
+    f.add_phone("RL1", ph);
+    let d = home("rl1");
+    let mut h = harness(f.addr, d.clone());
+    ready(&mut h);
+    session_mut(&mut h).files.show_hidden = true;
+    steps(&mut h, 2);
+    go_phone(&mut h, b"/sdcard/Download");
+    search_phone(&mut h, "victim*");
+    let names = found_names(&h);
+    assert!(
+        names
+            .iter()
+            .all(|n| n.split('/').all(|p| p != ".." && p != ".")),
+        "a result outside the folder: {names:?}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// L3: one path too long for the sync service is left out (and said),
+/// never the whole search.
+#[test]
+fn a_path_too_long_is_left_out_not_the_search() {
+    let f = FakeServer::start();
+    let mut ph = phone("Pixel_9");
+    let mut deep = String::from("/sdcard/long");
+    dir(&mut ph, &deep);
+    for i in 0..6 {
+        deep.push_str(&format!("/{}{i}", "d".repeat(200)));
+        dir(&mut ph, &deep);
+    }
+    file(&mut ph, &format!("{deep}/IMG_long.jpg"), b"far");
+    f.add_phone("RL3", ph);
+    let d = home("rl3");
+    let mut h = harness(f.addr, d.clone());
+    ready(&mut h);
+    go_phone(&mut h, b"/sdcard");
+    search_phone(&mut h, "img_*");
+    let done = session(&h).files.finder_phone.done.clone().unwrap();
+    assert!(done.error.is_none(), "the search failed: {:?}", done.error);
+    assert!(found_names(&h).contains(&"DCIM/2024/a/IMG_1.jpg".to_owned()));
+    assert!(!found_names(&h).iter().any(|n| n.ends_with("IMG_long.jpg")));
+    assert!(done.note.unwrap_or_default().contains("could not be read"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// L5: the APK browser's recent folders: "Clear recent folders" forgets
+/// them (the settings too); privacy mode keeps and shows none. I1: Tab
+/// with nothing to complete leaves the path field.
+#[test]
+fn recent_folders_clear_and_stay_out_of_privacy_mode() {
+    let f = FakeServer::start();
+    let id = f.add_phone("RL5", phone("Pixel_9"));
+    let dir = home("rl5");
+    let mut h = harness(f.addr, dir.clone());
+    ready(&mut h);
+    session_mut(&mut h).tab = Tab::Apps;
+    steps(&mut h, 3);
+    h.get_by_label("Install APK…").click();
+    steps(&mut h, 3);
+    h.get_by_label("Phone").click();
+    until(&mut h, "the phone's Download", |h| has(h, "app.apk"));
+    // I1: Tab in the path field with nothing to complete: out of it
+    h.get_by_label("Folder:").focus();
+    steps(&mut h, 2);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    typ(&mut h, "/sdcard/Download/zzz");
+    h.key_press(Key::Tab);
+    steps(&mut h, 3);
+    assert!(
+        !h.ctx.text_edit_focused(),
+        "Tab kept the keyboard in the field"
+    );
+    // an install: its folder is a recent one
+    let at = h.get_by_label("app.apk").rect().center();
+    double_click(&mut h, at);
+    until(&mut h, "installed", |_| {
+        !f.phone(id).lock().unwrap().installed.is_empty()
+    });
+    steps(&mut h, 3);
+    assert_eq!(app(&h).settings.apk_recent_phone, ["/sdcard/Download"]);
+    // Clear recent folders
+    h.get_by_label("Install APK…").click();
+    steps(&mut h, 3);
+    h.get_by_label("Phone").click();
+    steps(&mut h, 3);
+    h.get_by_label("Recent").click();
+    steps(&mut h, 2);
+    h.get_by_label("Clear recent folders").click();
+    steps(&mut h, 3);
+    assert!(session(&h).apps.recent_phone.is_empty());
+    assert!(
+        app(&h).settings.apk_recent_phone.is_empty(),
+        "the settings kept them"
+    );
+    assert!(!has(&h, "Recent"));
+    // privacy mode: an install leaves no recent folder
+    app_mut(&mut h).settings.privacy = true;
+    app_mut(&mut h).sync_privacy();
+    steps(&mut h, 2);
+    let at = h.get_by_label("app.apk").rect().center();
+    double_click(&mut h, at);
+    until(&mut h, "installed again", |_| {
+        f.phone(id).lock().unwrap().installed.len() == 2
+    });
+    steps(&mut h, 3);
+    assert!(
+        session(&h).apps.recent_phone.is_empty(),
+        "kept in privacy mode"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

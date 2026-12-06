@@ -473,8 +473,9 @@ impl FilesPane {
             return;
         }
         self.focus = side;
+        let root = search_root(&at);
         let Some(f) = self.finder(side) else { return };
-        let (seq, cancel) = f.begin(&pattern);
+        let (seq, cancel) = f.begin(&pattern, &root);
         ops::search(jobs, key.clone(), seq, at, q, cancel);
     }
 
@@ -528,8 +529,9 @@ impl FilesPane {
             },
         };
         let q = crate::search::Query::new(&pattern, self.show_hidden, false);
+        let root = search_root(&at);
         if let Some(f) = self.finder(side) {
-            let (seq, cancel) = f.begin(&pattern);
+            let (seq, cancel) = f.begin(&pattern, &root);
             ops::search(jobs, key.clone(), seq, at, q, cancel);
         }
     }
@@ -552,7 +554,6 @@ impl FilesPane {
         seq: u64,
         result: Result<crate::search::SearchHits, String>,
     ) -> Option<Result<crate::search::SearchHits, String>> {
-        use crate::search::FoundItems;
         let side = if self.finder_pc.finished(seq, &result) {
             Side::Pc
         } else if self.finder_phone.finished(seq, &result) {
@@ -567,7 +568,27 @@ impl FilesPane {
             return Some(result);
         };
         let Ok(hits) = result else { return None };
-        match (side, hits.items) {
+        // (only on a listing of the folder searched: one asked for just
+        // before the search may not be there yet - review 0.2.1 M2)
+        let landed = match side {
+            Side::Pc => self.finder_pc.arrive(&self.local.dir, hits.items),
+            Side::Phone => self.finder_phone.arrive(&self.remote.dir, hits.items),
+            Side::Other => match &mut self.peer {
+                Some(v) => v.finder.arrive(&v.listing.dir, hits.items),
+                None => None,
+            },
+        };
+        if let Some(items) = landed {
+            self.land(side, items);
+        }
+        None
+    }
+
+    /// A search's results into its pane's list (a re-run keeps the
+    /// selection by name).
+    fn land(&mut self, side: Side, items: crate::search::FoundItems) {
+        use crate::search::FoundItems;
+        match (side, items) {
             (Side::Pc, FoundItems::Pc(p)) => self.local.refresh_prepared(p),
             (Side::Phone, FoundItems::Phone(p)) => self.remote.refresh_prepared(p),
             (Side::Other, FoundItems::Phone(p)) => {
@@ -577,7 +598,6 @@ impl FilesPane {
             }
             _ => {}
         }
-        None
     }
 
     /// A result opened (Enter, a double click): its folder, with it
@@ -841,6 +861,9 @@ impl FilesPane {
                 p.fresh = false;
                 p.listing.error = None;
                 select_named(&mut p.listing, &mut p.finder);
+                if let Some(items) = p.finder.take_pending(&p.listing.dir) {
+                    self.land(Side::Other, items);
+                }
             }
             Err(e) => p.listing.failed(path, e),
         }
@@ -1007,6 +1030,9 @@ impl FilesPane {
                 self.local_fresh = false;
                 self.local.error = None;
                 select_named(&mut self.local, &mut self.finder_pc);
+                if let Some(items) = self.finder_pc.take_pending(&self.local.dir) {
+                    self.land(Side::Pc, items);
+                }
             }
             // (no rows of another folder stay under this path)
             Err(e) => self.local.failed(dir, e),
@@ -1034,6 +1060,9 @@ impl FilesPane {
                 self.remote_fresh = false;
                 self.remote.error = None;
                 select_named(&mut self.remote, &mut self.finder_phone);
+                if let Some(items) = self.finder_phone.take_pending(&self.remote.dir) {
+                    self.land(Side::Phone, items);
+                }
             }
             // (no rows of another folder stay under this path:
             // 012-robustness M1)
@@ -3180,6 +3209,18 @@ impl FilesPane {
         m: Modifiers,
         ask: &mut AskOut,
     ) {
+        // (a search's results are no folder: a drop on their free space -
+        // or on a file's row, a short drag of the results themselves - is
+        // never "here", which would pull results out of their folders into
+        // the one searched without a word: review 0.2.1 M1. Onto a
+        // folder's row still works.)
+        if row.is_none() && self.found_shown(side) {
+            self.note = Some(
+                "Search results are no folder: drop onto a folder's row, or open a result's folder first (Enter)."
+                    .into(),
+            );
+            return;
+        }
         let dest = match (side, row) {
             (Side::Pc, Some(i)) => match self.local.items.get(i) {
                 Some(e) if e.is_dir => Dest::Pc(e.path.clone()),
@@ -3992,5 +4033,14 @@ fn select_named<T: Entry>(l: &mut Listing<T>, f: &mut Finder) {
     {
         l.click(i, Modifiers::NONE);
         l.reveal_cursor();
+    }
+}
+
+/// The folder a search runs in, as its pane's listing names its folder
+/// (`Listing::dir`: this computer's path as text bytes).
+pub(crate) fn search_root(at: &ops::SearchIn) -> Vec<u8> {
+    match at {
+        ops::SearchIn::Pc(p) => p.as_os_str().to_string_lossy().into_owned().into_bytes(),
+        ops::SearchIn::Phone(_, p) => p.clone(),
     }
 }

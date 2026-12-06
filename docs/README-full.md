@@ -430,7 +430,9 @@ written fresh, and goes further.
     files setting show. No name: the status line says so, nothing moves.
     Only keys without Ctrl, ⌘ or Alt are letters here: F2 to F8, Del,
     Enter, Backspace, the arrows and every Ctrl or Alt shortcut keep their
-    meaning. Screen readers hear the name jumped to (a polite live
+    meaning - so a character typed with AltGr on Windows (it is Ctrl+Alt
+    there) or with Option on macOS (`@`, `{`, `|` on a German keyboard)
+    does not jump; on Linux an AltGr character does. Screen readers hear the name jumped to (a polite live
     region). In every pane: this computer, the phone, another phone;
   - **the filter** takes `*` and `?` (`*.jpg`, `IMG_2026??*`); plain text
     means "contains", folded the same way. **Ctrl+F** (⌘F) puts the
@@ -442,16 +444,28 @@ written fresh, and goes further.
     and later) with `-iname` (made wide enough where a name folds beyond
     ASCII; the exact match is made on what comes back), at most 16
     folders deep and 1,000 results ("1000 results (limit reached)"),
+    started with `-H`, so a folder that is a link - `/sdcard` on every
+    phone - is searched. `find` is asked loosely (bytes, ASCII case: the
+    pattern's plain letters in their order) and every name it gives is
+    matched again by the same matcher as the filter, so the phone and
+    this computer find the same names (`ß` is "ss", `ﬁ` "fi", a soft
+    hyphen is left out, `?` takes an accented letter);
     every argument single-quoted: a pattern or a name with quotes, `$()`,
     a newline or a leading `-` stays a name, never a command. A phone
     without `find` (Android 5 and older) is listed with `ls -R` instead
-    (a name with a newline is lost there, said in the results' tooltip).
+    (a name with a newline is lost there, and nothing it says can name a
+    path outside the folder searched). A path too long for ADB's sync
+    service is left out, and said, not the whole search.
     On this computer a walk with the same limits that never follows a
     symbolic link or a junction, and never walks a folder twice (a bind
     mount). Hidden files as the "Hidden files" box says. While it runs:
     how many it found, and **Cancel** (Esc). The results take the pane's
     place with a **Folder** column; **Enter** or a double click opens a
-    result's folder with it selected; copy, move, delete (asked first,
+    result's folder with it selected. Results come only into a listing of
+    the folder searched (a search started while another folder was still
+    being listed waits for it). A drop on the results' free space does
+    nothing - they are no folder; onto a folder's row it works. Copy,
+    move, delete (asked first,
     the phone's identity checked, as always), rename, properties, the
     preview, drag and drop and **Install on Android** work on results as
     on a folder's rows, and after a job the search runs again. **Back to

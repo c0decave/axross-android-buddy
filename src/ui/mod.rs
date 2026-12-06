@@ -1475,6 +1475,7 @@ impl App {
         for s in self.sessions.values_mut() {
             s.messages.privacy = now;
             s.screen.privacy = now;
+            s.apps.privacy = now;
         }
     }
 

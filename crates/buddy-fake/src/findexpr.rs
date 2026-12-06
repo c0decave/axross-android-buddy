@@ -5,7 +5,11 @@
 //! (fnmatch: `*`, `?`, `\` escapes; `-iname` folds ASCII case only, as
 //! toybox's), `-type f|d`, `-prune`, `-print`, `-print0`, `-a`, `-o`, `(`
 //! and `)`. `-mindepth` and `-maxdepth` are global (GNU's way); without
-//! an action, `-print`. Symlinks are never followed.
+//! an action, `-print`. Symlinks are never followed - nor is the folder
+//! given when it is one (`/sdcard` is a link on every phone: the phone's
+//! `links`), unless `-H` or `-L` comes first or the folder ends in `/`
+//! (POSIX, toybox: review 0.2.1 H1). `ls -R` the same: a link given
+//! without a `/` at its end is listed as itself.
 
 use crate::phone::{Node, Phone, normalize};
 
@@ -177,8 +181,18 @@ fn eval(e: &Expr, path: &[u8], node: &Node, out: &mut Vec<u8>, prune: &mut bool)
 /// `find` (see the module's text): its output and how many names it
 /// looked at, or its error.
 pub fn find(p: &Phone, args: &[Vec<u8>]) -> Result<(Vec<u8>, usize), String> {
-    let root = args.first().cloned().ok_or("find: no folder")?;
-    let mut i = 1;
+    let mut i = 0;
+    let mut follow = false;
+    while let Some(a) = args
+        .get(i)
+        .filter(|a| *a == b"-H" || *a == b"-L" || *a == b"-P")
+    {
+        follow = a != b"-P";
+        i += 1;
+    }
+    let root = args.get(i).cloned().ok_or("find: no folder")?;
+    let follow = follow || (root.len() > 1 && root.ends_with(b"/"));
+    i += 1;
     let (mut min, mut max) = (0usize, usize::MAX);
     while i < args.len() {
         let n = |k: usize| -> Result<usize, String> {
@@ -218,6 +232,20 @@ pub fn find(p: &Phone, args: &[Vec<u8>]) -> Result<(Vec<u8>, usize), String> {
     }
     let mut out = Vec::new();
     let mut looked = 0usize;
+    // (a link given, not followed: itself only, at depth 0)
+    if is_link(p, &root_n) && !follow {
+        let mut prune = false;
+        if min == 0 {
+            eval(
+                &expr,
+                &root,
+                &Node::Symlink { target: Vec::new() },
+                &mut out,
+                &mut prune,
+            );
+        }
+        return Ok((out, 1));
+    }
     // (the root as given, its entries below it)
     let mut stack: Vec<(Vec<u8>, Vec<u8>, usize)> = vec![(root.clone(), root_n, 0)];
     while let Some((shown, real, depth)) = stack.pop() {
@@ -250,25 +278,40 @@ pub fn find(p: &Phone, args: &[Vec<u8>]) -> Result<(Vec<u8>, usize), String> {
     Ok((out, looked))
 }
 
+/// Whether `path` (normalised) is a symlink of the phone (its `links`,
+/// or a link node).
+fn is_link(p: &Phone, path: &[u8]) -> bool {
+    p.links.iter().any(|(from, _)| normalize(from) == path)
+        || matches!(p.files.get(path), Some(Node::Symlink { .. }))
+}
+
 /// `ls -R <dir>` (toolbox's: a header `<dir>:` before each folder's
 /// names, a blank line between folders; `all`: `-a`, names with a dot
 /// first too - else they are neither shown nor entered). None: no such
 /// folder. Also how many names it gave.
 pub fn ls_r(p: &Phone, dir: &[u8], all: bool) -> Option<(Vec<u8>, usize)> {
     let root = normalize(dir);
+    // (a link given without a "/" at its end: listed as itself)
+    if is_link(p, &root) && !(dir.len() > 1 && dir.ends_with(b"/")) {
+        let mut out = dir.to_vec();
+        out.push(b'\n');
+        return Some((out, 1));
+    }
     if !matches!(p.files.get(&root), Some(Node::Dir { .. })) {
         return None;
     }
     let mut out = Vec::new();
     let mut n = 0;
-    let mut queue = std::collections::VecDeque::from([root]);
+    // (each folder as toolbox names it: the folder given, "/" and the
+    // name - "/sdcard/" gives "/sdcard//DCIM")
+    let mut queue = std::collections::VecDeque::from([(root, dir.to_vec())]);
     let mut first = true;
-    while let Some(d) = queue.pop_front() {
+    while let Some((d, shown)) = queue.pop_front() {
         if !first {
             out.push(b'\n');
         }
         first = false;
-        out.extend_from_slice(&d);
+        out.extend_from_slice(&shown);
         out.extend_from_slice(b":\n");
         for (name, node) in p.children(&d) {
             if !all && name.starts_with(b".") {
@@ -283,7 +326,10 @@ pub fn ls_r(p: &Phone, dir: &[u8], all: bool) -> Option<(Vec<u8>, usize)> {
                     c.push(b'/');
                 }
                 c.extend_from_slice(&name);
-                queue.push_back(c);
+                let mut sh = shown.clone();
+                sh.push(b'/');
+                sh.extend_from_slice(&name);
+                queue.push_back((c, sh));
             }
         }
     }
@@ -313,6 +359,7 @@ mod tests {
         let (out, _) = find(
             &p,
             &w(&[
+                "-H",
                 "/sdcard",
                 "-mindepth",
                 "1",
@@ -329,7 +376,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, b"/sdcard/a/Photo.JPG\0");
-        let (out, _) = find(&p, &w(&["/sdcard", "-maxdepth", "0"])).unwrap();
+        let (out, _) = find(&p, &w(&["-H", "/sdcard", "-maxdepth", "0"])).unwrap();
         assert_eq!(out, b"/sdcard\n");
         assert!(find(&p, &w(&["/nope"])).is_err());
         assert!(fnmatch(b"*\\*x", b"a*x", false));
@@ -338,5 +385,18 @@ mod tests {
         let (t, n) = ls_r(&p, b"/sdcard/a", false).unwrap();
         assert_eq!(t, b"/sdcard/a:\nPhoto.JPG\nb\n\n/sdcard/a/b:\ndeep.jpg\n");
         assert_eq!(n, 3);
+        // /sdcard is a link: not followed without -H or a "/" at its end
+        let q = w(&["/sdcard", "-mindepth", "1", "-iname", "*.jpg", "-print0"]);
+        assert_eq!(find(&p, &q).unwrap().0, b"");
+        let mut h = vec![b"-H".to_vec()];
+        h.extend(q);
+        assert!(!find(&p, &h).unwrap().0.is_empty());
+        assert_eq!(ls_r(&p, b"/sdcard", false).unwrap().0, b"/sdcard\n");
+        assert!(
+            ls_r(&p, b"/sdcard/", false)
+                .unwrap()
+                .0
+                .starts_with(b"/sdcard/:\n")
+        );
     }
 }

@@ -183,9 +183,10 @@ pub fn walk_local(
             let Ok(ft) = e.file_type() else { continue };
             let path = e.path();
             let link = ft.is_symlink();
-            // (a link's own kind and size are its target's, as a listing
-            // shows them; it is never entered)
-            let meta = std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path));
+            // (a link as itself: never followed - not even to say its
+            // target's kind, which could wait for a share that is gone;
+            // review 0.2.1 I4)
+            let meta = std::fs::symlink_metadata(&path);
             let (is_dir, size, modified, mode) = match &meta {
                 Ok(m) => (m.is_dir(), m.len(), m.modified().ok(), mode_of(m)),
                 Err(_) => (ft.is_dir(), 0, None, None),
@@ -210,7 +211,12 @@ pub fn walk_local(
                     link,
                 });
             }
-            if ft.is_dir() && !link && depth + 1 < q.depth {
+            // (the folders still to walk are bounded too: one folder of a
+            // million folders never fills the memory)
+            let walkable = ft.is_dir() && !link && depth + 1 < q.depth;
+            if walkable && stack.len() + subdirs.len() >= MAX_FOLDERS {
+                limited = true;
+            } else if walkable {
                 // (a folder seen before - a bind mount, a loop - once)
                 let fresh = match meta.as_ref().ok().and_then(file_id) {
                     Some(id) => seen.insert(id),
@@ -267,7 +273,11 @@ fn mode_of(_m: &std::fs::Metadata) -> Option<u32> {
 /// The `find` command (see the module's text): the folder, the depth,
 /// hidden names pruned unless shown, the name patterns, `-print0`.
 pub fn find_cmd(root: &[u8], q: &Query) -> buddy_adb::Result<Cmd> {
+    // (-H: the folder given is followed when it is a link - /sdcard is
+    // one on every phone, and find does not enter a link it is given
+    // without it (review 0.2.1 H1); links below it are never followed)
     let mut c = Cmd::new("find")
+        .lit("-H")
         .path(root)?
         .lit("-mindepth")
         .lit("1")
@@ -297,14 +307,25 @@ pub fn find_cmd(root: &[u8], q: &Query) -> buddy_adb::Result<Cmd> {
     Ok(c.lit("-print0").quiet())
 }
 
-/// Whether this phone has `find`: `find <root> -maxdepth 0` (its status
-/// 127 or "not found": none).
+/// Whether this phone has `find`: `find -H <root> -maxdepth 0` - its
+/// status 127, or the shell's own "find: not found" / "find: inaccessible
+/// or not found" (a folder's name that says "not found" is no answer).
 // gui-worker: the search's worker
 fn has_find(dev: &Device, root: &[u8], ctl: &Ctl) -> buddy_adb::Result<bool> {
-    let probe = Cmd::new("find").path(root)?.lit("-maxdepth").lit("0");
+    let probe = Cmd::new("find")
+        .lit("-H")
+        .path(root)?
+        .lit("-maxdepth")
+        .lit("0");
     let out = dev.run(&probe, ctl)?;
-    let said = |b: &[u8]| b.windows(9).any(|w| w == b"not found");
-    Ok(!(out.status == 127 || said(&out.stderr) || (out.status != 0 && said(&out.stdout))))
+    Ok(!(out.status == 127 || no_find_said(&out.stderr) || no_find_said(&out.stdout)))
+}
+
+/// The shell's words for a missing `find` (mksh: "find: not found";
+/// Android 10+'s: "find: inaccessible or not found").
+fn no_find_said(b: &[u8]) -> bool {
+    let has = |w: &[u8]| b.windows(w.len()).any(|x| x == w);
+    has(b"find: not found") || has(b"find: inaccessible or not found")
 }
 
 /// Searches below `root` on the phone (see the module's text).
@@ -330,6 +351,7 @@ pub fn find_phone(
         paths: Vec::new(),
         names: 0,
         limited: false,
+        skipped: 0,
     };
     let mut every = Every(Instant::now());
     let mut note = None;
@@ -366,8 +388,14 @@ pub fn find_phone(
         if q.hidden {
             ls = ls.lit("-a");
         }
-        let ls = ls.path(root)?.quiet();
-        let mut cur: Vec<u8> = root.to_vec();
+        // (a trailing / follows the folder given when it is a link, as
+        // /sdcard is: review 0.2.1 H1; the headers are normalised)
+        let mut given = root.to_vec();
+        if given != b"/" {
+            given.push(b'/');
+        }
+        let ls = ls.path(&given)?.quiet();
+        let mut cur: Option<Vec<u8>> = Some(root.to_vec());
         let mut buf: Vec<u8> = Vec::new();
         let r = buddy_adb::shell::run_streaming(
             &dev.adb,
@@ -408,6 +436,7 @@ pub fn find_phone(
         paths,
         names,
         limited,
+        skipped,
         ..
     } = c;
     if cancel.is_cancelled() {
@@ -419,6 +448,7 @@ pub fn find_phone(
     let sctl = Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel);
     let mut s = Sync::open(&dev.adb, &dev.t, &dev.features, &sctl)?;
     let mut out = Vec::with_capacity(paths.len());
+    let mut unread = skipped;
     for rel in paths {
         if cancel.is_cancelled() {
             return Err(AdbError::Cancelled);
@@ -428,6 +458,12 @@ pub fn find_phone(
             Ok(Some(st)) => st,
             // (gone since, or not to be read: left out)
             Ok(None) | Err(AdbError::NotFound(_)) => continue,
+            // (one path the sync service refuses - too long, say: that
+            // one left out, never the whole search - review 0.2.1 L3)
+            Err(AdbError::Refused(_)) if s.usable() => {
+                unread += 1;
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let link_dir = st.is_symlink() && matches!(s.stat(&full), Ok(Some(t)) if t.is_dir());
@@ -444,6 +480,13 @@ pub fn find_phone(
     if s.usable() {
         s.quit();
     }
+    if unread > 0 {
+        let more = format!("{unread} name(s) could not be read (a path too long?)");
+        note = Some(match note {
+            Some(n) => format!("{n}; {more}"),
+            None => more,
+        });
+    }
     Ok(Hits {
         items: out,
         limited,
@@ -458,6 +501,35 @@ struct Collect<'a> {
     paths: Vec<Vec<u8>>,
     names: usize,
     limited: bool,
+    /// Names left out as too long for the sync service.
+    skipped: usize,
+}
+
+/// The longest path the sync service takes (buddy_adb::sync::check_path).
+const MAX_PATH: usize = 1024;
+
+/// A path below the folder searched that stays below it: no empty, `.`
+/// or `..` part (an `ls -R` line made of a name with a newline could
+/// say one - review 0.2.1 L1).
+fn plain_below(rel: &[u8]) -> bool {
+    !rel.is_empty()
+        && rel
+            .split(|&b| b == b'/')
+            .all(|p| !p.is_empty() && p != b"." && p != b"..")
+}
+
+/// A path with each run of `/` made one, and none at its end (but `/`).
+fn tidy(p: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(p.len());
+    for &b in p {
+        if !(b == b'/' && out.last() == Some(&b'/')) {
+            out.push(b);
+        }
+    }
+    while out.len() > 1 && out.ends_with(b"/") {
+        out.pop();
+    }
+    out
 }
 
 impl Collect<'_> {
@@ -472,6 +544,14 @@ impl Collect<'_> {
         let Some(rel) = below(self.root, full) else {
             return true;
         };
+        // (never a path that leaves the folder searched)
+        if !plain_below(rel) {
+            return true;
+        }
+        if full.len() > MAX_PATH {
+            self.skipped += 1;
+            return true;
+        }
         let q = self.q;
         let depth = rel.split(|&b| b == b'/').count();
         if depth > q.depth || (!q.hidden && filelist::hidden(rel)) {
@@ -492,18 +572,28 @@ impl Collect<'_> {
     }
 
     /// A line of `ls -R`: a folder's header (its path and a colon - a
-    /// name never starts with "/") or a name in the folder `cur`.
-    fn ls_line(&mut self, l: &[u8], cur: &mut Vec<u8>) -> bool {
+    /// name never starts with "/") or a name in the folder `cur`. A
+    /// header is taken only for the folder searched or a plain path below
+    /// it; any other (a name with a newline can make one up: review 0.2.1
+    /// L1) leaves `cur` none - its names are dropped until the next.
+    fn ls_line(&mut self, l: &[u8], cur: &mut Option<Vec<u8>>) -> bool {
         let l = l.strip_suffix(b"\r").unwrap_or(l);
         if l.is_empty() || l == b"." || l == b".." {
             return true;
         }
         if l.starts_with(b"/") && l.ends_with(b":") {
-            *cur = l[..l.len() - 1].to_vec();
+            let h = tidy(&l[..l.len() - 1]);
+            let ok = h == self.root || below(self.root, &h).is_some_and(plain_below);
+            *cur = ok.then_some(h);
             return true;
         }
-        let full = buddy_device::files::join(cur, l);
-        self.take(&full)
+        match cur {
+            Some(c) => {
+                let full = buddy_device::files::join(c, l);
+                self.take(&full)
+            }
+            None => true,
+        }
     }
 }
 
@@ -528,14 +618,61 @@ mod tests {
         let s = String::from_utf8(c.bytes().to_vec()).unwrap();
         assert_eq!(
             s,
-            "find '/sdcard/a b' '-mindepth' '1' '-maxdepth' '16' '-name' '.*' '-prune' '-o' '-iname' 'it'\\''s $(reboot)*-rf *' '-print0' 2>/dev/null"
+            "find '-H' '/sdcard/a b' '-mindepth' '1' '-maxdepth' '16' '-name' '.*' '-prune' '-o' '-iname' '*'\\''* *$*(*r*e*b*o*o*)*-*r* *' '-print0' 2>/dev/null"
         );
         let q = Query::new("", true, true);
         let s = String::from_utf8(find_cmd(b"/", &q).unwrap().bytes().to_vec()).unwrap();
         assert_eq!(
             s,
-            "find '/' '-mindepth' '1' '-maxdepth' '16' '(' '-iname' '*.apk' '-o' '-iname' '*.apks' '-o' '-iname' '*.xapk' ')' '-print0' 2>/dev/null"
+            "find '-H' '/' '-mindepth' '1' '-maxdepth' '16' '(' '-iname' '*.apk' '-o' '-iname' '*.apks' '-o' '-iname' '*.xapk' ')' '-print0' 2>/dev/null"
         );
+    }
+
+    /// Review 0.2.1 L1: an `ls -R` header made up by a name with a newline
+    /// (`..:\nx`) never takes the names after it out of the folder
+    /// searched; nor does any path with a `..` part.
+    #[test]
+    fn ls_r_lines_never_leave_the_folder_searched() {
+        let q = Query::new("victim*", true, false);
+        let mut c = Collect {
+            root: b"/sdcard/Download",
+            q: &q,
+            paths: Vec::new(),
+            names: 0,
+            limited: false,
+            skipped: 0,
+        };
+        let mut cur = Some(b"/sdcard/Download".to_vec());
+        for l in [
+            &b"/sdcard/Download/:"[..],
+            b"..:",
+            b"x",
+            b"victim0.jpg",
+            b"",
+            b"/sdcard/Download/..:",
+            b"x:",
+            b"victim.jpg",
+            b"",
+            b"/sdcard//Download//sub:",
+            b"victim2.jpg",
+            b"/sdcard/Other:",
+            b"victim3.jpg",
+        ] {
+            c.ls_line(l, &mut cur);
+        }
+        assert_eq!(
+            c.paths,
+            [b"victim0.jpg".to_vec(), b"sub/victim2.jpg".to_vec()]
+        );
+        assert!(!c.take(b"/sdcard/Download/../victim.jpg") || c.paths.len() == 2);
+        assert_eq!(c.paths.len(), 2);
+        // (a path the sync service can't take: left out, counted)
+        let long = format!("/sdcard/Download/{}/victim.jpg", "d".repeat(1100));
+        c.take(long.as_bytes());
+        assert_eq!((c.paths.len(), c.skipped), (2, 1));
+        assert!(no_find_said(b"/system/bin/sh: find: not found"));
+        assert!(no_find_said(b"sh: find: inaccessible or not found"));
+        assert!(!no_find_said(b"find: /sdcard/not found: Permission denied"));
     }
 
     #[test]

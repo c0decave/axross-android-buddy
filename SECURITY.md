@@ -54,7 +54,11 @@ it on. What was refused is not done later - the user does it again.
   carry a person's name, "Ada's headphones"; never written to the log),
   volume and "keep playing", the bug report's folder and whether the
   phone's copy is deleted, screen-off, the H.264 switch (OpenH264), the
-  "up" row and the APK browser's PC folder - and, for every phone
+  "up" row and the APK browser's PC folder, the folders APKs were
+  installed from lately (the APK browser's "Recent", at most six on this
+  computer and six on the phone - they tell which APKs were installed
+  and from where; "Clear recent folders" in that menu forgets them, and
+  in privacy mode none are kept or shown) - and, for every phone
   connected over Wi-Fi before (wireless debugging), its **serial** in
   clear, its wireless-debugging GUID (`adb-<serial>-<random>`), its
   model, its **last network address** (`ip:port`: the hint for connecting

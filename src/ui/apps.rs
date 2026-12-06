@@ -55,6 +55,9 @@ pub struct AppsPane {
     pub recent_phone: Vec<Vec<u8>>,
     /// Ctrl+F asked for the list's search field.
     focus_search: bool,
+    /// Privacy mode (App::sync_privacy): the recent folders are neither
+    /// shown nor kept (review 0.2.1 L5).
+    pub privacy: bool,
 }
 
 /// Where the browser looks.
@@ -197,7 +200,8 @@ impl ApkPicker {
             PickFrom::Pc => &mut self.finder_pc,
             PickFrom::Phone => &mut self.finder_phone,
         };
-        let (seq, cancel) = f.begin(&filter);
+        let root = super::files::search_root(&at);
+        let (seq, cancel) = f.begin(&filter, &root);
         ops::search(jobs, key.clone(), seq, at, q, cancel);
     }
 
@@ -373,6 +377,11 @@ impl AppsPane {
                     p.pc.set_prepared(v);
                     p.pc.dir = path_bytes(&path);
                     p.pc.error = None;
+                    if let Some(crate::search::FoundItems::Pc(items)) =
+                        p.finder_pc.take_pending(&p.pc.dir)
+                    {
+                        p.pc.refresh_prepared(items);
+                    }
                 }
                 Err(e) => p.pc.failed(path_bytes(&path), e),
             }
@@ -394,6 +403,11 @@ impl AppsPane {
                     p.phone.set_prepared(v);
                     p.phone.dir = path;
                     p.phone.error = None;
+                    if let Some(crate::search::FoundItems::Phone(items)) =
+                        p.finder_phone.take_pending(&p.phone.dir)
+                    {
+                        p.phone.refresh_prepared(items);
+                    }
                 }
                 Err(e) => p.phone.failed(path, e),
             }
@@ -412,6 +426,13 @@ impl AppsPane {
         }
     }
 
+    /// "Clear recent folders": the browser's recent folders forgotten (the
+    /// settings follow).
+    pub fn clear_recent(&mut self) {
+        self.recent_pc.clear();
+        self.recent_phone.clear();
+    }
+
     /// A search's progress (the browser's).
     pub fn search_progress(&mut self, seq: u64, found: usize, looked: usize) {
         if let Some(p) = &mut self.picker
@@ -425,22 +446,27 @@ impl AppsPane {
     pub fn search_done(&mut self, seq: u64, result: Result<crate::search::SearchHits, String>) {
         use crate::search::FoundItems;
         let Some(p) = &mut self.picker else { return };
+        // (only on a listing of the folder searched - review 0.2.1 M2)
         if p.finder_pc.finished(seq, &result) {
             if let Ok(h) = result
-                && let FoundItems::Pc(items) = h.items
+                && let Some(FoundItems::Pc(items)) = p.finder_pc.arrive(&p.pc.dir, h.items)
             {
                 p.pc.refresh_prepared(items);
             }
         } else if p.finder_phone.finished(seq, &result)
             && let Ok(h) = result
-            && let FoundItems::Phone(items) = h.items
+            && let Some(FoundItems::Phone(items)) = p.finder_phone.arrive(&p.phone.dir, h.items)
         {
             p.phone.refresh_prepared(items);
         }
     }
 
-    /// The folders of what is installed, remembered as recent ones.
+    /// The folders of what is installed, remembered as recent ones (not
+    /// in privacy mode).
     fn remember_src(&mut self, src: &ApkSource) {
+        if self.privacy {
+            return;
+        }
         match src {
             ApkSource::Pc(v) => {
                 if let Some(d) = v.first().and_then(|p| p.parent()) {
@@ -487,7 +513,13 @@ impl AppsPane {
         let mut open = true;
         let mut install: Option<ApkSource> = None;
         let mut close = false;
-        let (recent_pc, recent_phone) = (self.recent_pc.clone(), self.recent_phone.clone());
+        // (privacy mode: no recent folders shown)
+        let (recent_pc, recent_phone) = if self.privacy {
+            (Vec::new(), Vec::new())
+        } else {
+            (self.recent_pc.clone(), self.recent_phone.clone())
+        };
+        let mut clear_recent = false;
         egui::Window::new("Install APK")
             .id(egui::Id::unique("apk-picker"))
             .open(&mut open)
@@ -560,6 +592,15 @@ impl AppsPane {
                                             ui.close();
                                         }
                                     }
+                                    ui.separator();
+                                    if ui
+                                        .button("Clear recent folders")
+                                        .on_hover_text("Forget the folders APKs were installed from (this computer's and the phone's)")
+                                        .clicked()
+                                    {
+                                        clear_recent = true;
+                                        ui.close();
+                                    }
                                 })
                                 .response
                                 .on_hover_text("The folders APKs were installed from lately");
@@ -586,6 +627,15 @@ impl AppsPane {
                                             p.go_phone(jobs, key, dev, d.clone());
                                             ui.close();
                                         }
+                                    }
+                                    ui.separator();
+                                    if ui
+                                        .button("Clear recent folders")
+                                        .on_hover_text("Forget the folders APKs were installed from (this computer's and the phone's)")
+                                        .clicked()
+                                    {
+                                        clear_recent = true;
+                                        ui.close();
                                     }
                                 })
                                 .response
@@ -770,6 +820,10 @@ impl AppsPane {
                     }
                 });
             });
+        if clear_recent {
+            self.clear_recent();
+        }
+        let Some(p) = &mut self.picker else { return };
         if let Some(src) = install {
             self.last_pc_dir = Some(p.pc_path.clone());
             self.last_phone_dir = Some(p.phone_path.clone());

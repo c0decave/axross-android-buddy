@@ -38,6 +38,12 @@ pub struct Finder {
     pub focus_filter: bool,
     /// A result opened: its name, to select once its folder is listed.
     pub select: Option<Vec<u8>>,
+    /// The folder the search runs in (its results' names are paths below
+    /// it): they land only on a listing of that folder (review 0.2.1 M2).
+    pub root: Vec<u8>,
+    /// Results that came before their folder's listing: kept until it
+    /// lands (or dropped with the search).
+    pub pending: Option<crate::search::FoundItems>,
 }
 
 pub struct Running {
@@ -71,8 +77,9 @@ pub fn next_seq() -> u64 {
 impl Finder {
     /// A search starts: its number and its cancel (an earlier one is
     /// cancelled).
-    pub fn begin(&mut self, pattern: &str) -> (u64, Cancel) {
+    pub fn begin(&mut self, pattern: &str, root: &[u8]) -> (u64, Cancel) {
         self.stop();
+        self.root = root.to_vec();
         self.seq = next_seq();
         let cancel = Cancel::new();
         self.running = Some(Running {
@@ -93,6 +100,32 @@ impl Finder {
             r.cancel.cancel();
         }
         self.seq = 0;
+        self.pending = None;
+    }
+
+    /// Results for the list whose folder is `dir`: Some when they may land
+    /// there now - the folder searched is the one listed - else kept until
+    /// it is ([`Finder::take_pending`]).
+    pub fn arrive(
+        &mut self,
+        dir: &[u8],
+        items: crate::search::FoundItems,
+    ) -> Option<crate::search::FoundItems> {
+        if dir == self.root.as_slice() {
+            Some(items)
+        } else {
+            self.pending = Some(items);
+            None
+        }
+    }
+
+    /// Results kept for the folder now listed (`dir`), when it is theirs.
+    pub fn take_pending(&mut self, dir: &[u8]) -> Option<crate::search::FoundItems> {
+        if dir == self.root.as_slice() {
+            self.pending.take()
+        } else {
+            None
+        }
     }
 
     /// Nothing searched any more: the folder is shown again.
@@ -428,11 +461,18 @@ pub fn path_field<T: Entry>(
     label: Option<egui::Id>,
 ) -> Option<String> {
     let te_id = ui.make_persistent_id(("path-field", id));
-    let tab = ui.memory(|m| m.has_focus(te_id))
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
+    let focused = ui.memory(|m| m.has_focus(te_id));
+    let tab = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
+    // (Shift+Tab gives the keyboard back, as everywhere)
+    let mut leave = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, Key::Tab));
     let mut go = None;
     if tab {
         let c = complete(text, listed, l, pc);
+        // (nothing to complete: Tab leaves the field, as everywhere -
+        // the keyboard is never kept in it: review 0.2.1 I1)
+        if c == Completion::default() {
+            leave = true;
+        }
         if let Some(t) = c.text {
             *text = t;
             // (the cursor at the end of what was completed)
@@ -455,6 +495,9 @@ pub fn path_field<T: Entry>(
         r = r.labelled_by(l);
     }
     let r = r.on_hover_text(hint);
+    if leave {
+        r.surrender_focus();
+    }
     if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
         go = Some(text.clone());
     }

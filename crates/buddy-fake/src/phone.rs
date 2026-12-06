@@ -157,6 +157,12 @@ pub struct Phone {
     pub no_sha256sum: bool,
     /// No toybox (with `no_sha256sum`: no hash on the phone at all).
     pub no_toybox: bool,
+    /// No `find` (Android 5 and older): "find: not found", status 127 -
+    /// the quick search lists with `ls -R` then.
+    pub no_find: bool,
+    /// The names `find` and `ls -R` gave so far (how many: a search's
+    /// limit must stop reading).
+    pub find_names: usize,
     /// A SEND's connection dropped once it has this many bytes (once: a
     /// connection's hiccup in the middle of a file).
     pub break_send_at: Option<usize>,
@@ -463,6 +469,8 @@ impl Phone {
             devinfo: None,
             no_sha256sum: false,
             no_toybox: false,
+            no_find: false,
+            find_names: 0,
             break_send_at: None,
             stall_send_at: None,
             stall_recv_at: None,

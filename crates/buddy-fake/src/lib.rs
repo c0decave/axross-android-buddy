@@ -16,6 +16,7 @@
 pub mod audio;
 pub mod chaos;
 pub mod companion;
+mod findexpr;
 pub mod h264;
 pub mod health;
 pub mod keyguard;

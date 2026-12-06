@@ -1273,6 +1273,87 @@ pub enum Place {
 }
 
 /// A file's or folder's size, all told (Properties).
+/// Where a quick search looks.
+pub enum SearchIn {
+    Pc(PathBuf),
+    Phone(Device, Vec<u8>),
+}
+
+/// A quick search in subfolders (crate::search) on a worker: its progress
+/// and its results as events numbered `seq`; `cancel` ends it at once
+/// (then nothing is sent).
+pub fn search(
+    jobs: &Jobs,
+    key: DeviceKey,
+    seq: u64,
+    at: SearchIn,
+    q: crate::search::Query,
+    cancel: Cancel,
+) {
+    let k2 = key.clone();
+    jobs.spawn_or(
+        "file-search",
+        move |jobs| {
+            let mut progress = |found: usize, looked: usize| {
+                jobs.send(
+                    Event::SearchProgress {
+                        key: key.clone(),
+                        seq,
+                        found,
+                        looked,
+                    },
+                    Some(&cancel),
+                );
+            };
+            use crate::search::{FoundItems, SearchHits};
+            let result = match &at {
+                SearchIn::Pc(root) => crate::search::walk_local(root, &q, &cancel, &mut progress)
+                    .map(|h| SearchHits {
+                        count: h.items.len(),
+                        items: FoundItems::Pc(crate::ui::filelist::Prepared::found(h.items)),
+                        limited: h.limited,
+                        note: h.note,
+                    }),
+                SearchIn::Phone(dev, root) => {
+                    crate::search::find_phone(dev, root, &q, &cancel, &mut progress).map(|h| {
+                        SearchHits {
+                            count: h.items.len(),
+                            items: FoundItems::Phone(crate::ui::filelist::Prepared::found(h.items)),
+                            limited: h.limited,
+                            note: h.note,
+                        }
+                    })
+                }
+            };
+            if cancel.is_cancelled() {
+                return;
+            }
+            // (counts only in the log: never a name or the pattern)
+            if let Ok(h) = &result {
+                log::debug!("file search: {} result(s), limited: {}", h.count, h.limited);
+            }
+            jobs.send(
+                Event::SearchDone {
+                    key,
+                    seq,
+                    result: result.map_err(s),
+                },
+                Some(&cancel),
+            );
+        },
+        move |jobs| {
+            jobs.send(
+                Event::SearchDone {
+                    key: k2,
+                    seq,
+                    result: Err("the search stopped (an internal error)".into()),
+                },
+                None,
+            );
+        },
+    );
+}
+
 pub fn folder_size(jobs: &Jobs, key: DeviceKey, id: u64, place: Place, cancel: Cancel) {
     jobs.spawn("folder-size", move |jobs| {
         let result = match &place {

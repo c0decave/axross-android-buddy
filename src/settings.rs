@@ -89,6 +89,12 @@ pub struct Settings {
     pub apk_pc_folder: Option<PathBuf>,
     /// ... and on the phone (as text; a path that is not UTF-8 is not kept).
     pub apk_phone_folder: Option<String>,
+    /// The folders APKs were installed from lately (0.2.1: the browser's
+    /// "Recent"), newest first, at most [`MAX_RECENT`] each.
+    #[serde(deserialize_with = "lenient_strings")]
+    pub apk_recent_pc: Vec<String>,
+    #[serde(deserialize_with = "lenient_strings")]
+    pub apk_recent_phone: Vec<String>,
     /// Phones connected over Wi-Fi before (src/wifi.rs): by GUID or serial,
     /// never a pairing code or password. One that is not valid is left out
     /// when read (crate::wifi::KnownPhone::valid).
@@ -119,6 +125,23 @@ pub struct Settings {
     /// Reduce motion (no animations): None follows the system where it
     /// says (read once at start, off the GUI thread).
     pub reduce_motion: Option<bool>,
+}
+
+/// How many recent folders are kept.
+pub const MAX_RECENT: usize = 6;
+
+/// A list of texts: entries that are not text are left out, at most
+/// [`MAX_RECENT`] kept - never the whole file lost.
+fn lenient_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .take(MAX_RECENT)
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// The known Wi-Fi phones: entries of the wrong kind, or not valid, are
@@ -194,6 +217,8 @@ impl Default for Settings {
             show_up_row: true,
             apk_pc_folder: None,
             apk_phone_folder: None,
+            apk_recent_pc: Vec::new(),
+            apk_recent_phone: Vec::new(),
             wifi_phones: Vec::new(),
             h264: true,
             last_phone: None,

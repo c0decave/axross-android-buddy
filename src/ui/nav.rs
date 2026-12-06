@@ -290,6 +290,25 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
         {
             s.logcat.focus_find = true;
         }
+        // (Ctrl+F in Files: the focused pane's filter; in Apps: the
+        // "Install APK…" browser's filter while it is open, else the
+        // list's search - 0.2.1)
+        let tab = app
+            .selected
+            .as_ref()
+            .and_then(|k| app.sessions.get(k))
+            .map(|s| s.tab)
+            .filter(|_| page_is_phone(app));
+        if matches!(tab, Some(Tab::Files) | Some(Tab::Apps))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F))
+            && let Some(s) = app.selected.clone().and_then(|k| app.sessions.get_mut(&k))
+        {
+            if tab == Some(Tab::Files) {
+                s.files.focus_filter();
+            } else {
+                s.apps.focus_filter();
+            }
+        }
         let on_messages = app
             .selected
             .as_ref()
@@ -1324,7 +1343,10 @@ pub const WINDOW_KEYS: &[(&str, &str)] = &[
     ("Ctrl+,", "Settings"),
     ("F1", "This sheet"),
     ("Ctrl+N", "Messages: new message"),
-    ("Ctrl+F", "Messages: search; Logcat: find"),
+    (
+        "Ctrl+F",
+        "Messages: search; Logcat: find; Files and the APK browser: the filter",
+    ),
     ("Esc", "Close a dialog or a popover"),
     (
         "F6",

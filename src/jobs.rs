@@ -91,6 +91,21 @@ pub enum Event {
         to: ListTo,
         result: Result<crate::ui::filelist::Prepared<RemoteEntry>, String>,
     },
+    /// A quick search in subfolders (0.2.1): how far it got ...
+    SearchProgress {
+        key: DeviceKey,
+        seq: u64,
+        found: usize,
+        /// Folders walked (this computer) or names read (the phone).
+        looked: usize,
+    },
+    /// ... and its results (`seq`: the search's own number - a late one
+    /// of an earlier search never lands).
+    SearchDone {
+        key: DeviceKey,
+        seq: u64,
+        result: Result<crate::search::SearchHits, String>,
+    },
     /// A file's or folder's size, all told (Properties).
     FolderSize {
         key: DeviceKey,

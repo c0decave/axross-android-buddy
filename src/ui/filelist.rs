@@ -7,6 +7,14 @@
 //! only when the listing, the sort or the filter changed - never per frame
 //! (a folder of 20,000 entries stays fast); the worker sends a listing in
 //! the default order already (`ops::name_order`), so that one costs a pass.
+//!
+//! 0.2.1: the filter takes wildcards (`*`, `?`; plain text: "contains",
+//! [`crate::namepattern`]); typing a name's first letters jumps to it
+//! ([`Listing::type_ahead`]); and a listing can show a quick search's
+//! results ([`Prepared::found`]) in place of the folder - each entry's
+//! name is then its path below the folder searched, so every action that
+//! joins the folder and a name reaches the file - with a Folder column,
+//! the folder's own listing kept aside until the results are closed.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -80,6 +88,8 @@ pub fn kind_of(name: &[u8], dir: bool) -> String {
     if dir {
         return "folder".into();
     }
+    // (a search's entry is a path below its folder: its last part)
+    let name = base_of(name);
     match name.iter().rposition(|&c| c == b'.') {
         Some(i) if i > 0 && i + 1 < name.len() && name.len() - i <= 12 => {
             String::from_utf8_lossy(&name[i + 1..]).to_lowercase()
@@ -90,8 +100,45 @@ pub fn kind_of(name: &[u8], dir: bool) -> String {
 
 /// Whether a name is an APK's.
 pub fn is_apk(name: &[u8]) -> bool {
+    let name = base_of(name);
     name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".apk")
 }
+
+/// Whether a name is an app's package: an APK, or a bundle of split APKs
+/// (`.apks`, `.xapk` - found by the APK search, not installed as such).
+pub fn is_package_file(name: &[u8]) -> bool {
+    let name = base_of(name);
+    let ends = |ext: &[u8]| {
+        name.len() > ext.len() && name[name.len() - ext.len()..].eq_ignore_ascii_case(ext)
+    };
+    ends(b".apk") || ends(b".apks") || ends(b".xapk")
+}
+
+/// A name's last part (a search's entry is a path below its folder; a
+/// folder's entry has no `/`).
+pub fn base_of(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&c| c == b'/') {
+        Some(i) => &name[i + 1..],
+        None => name,
+    }
+}
+
+/// A hidden name: a dot first (a search's entry: in any of its parts).
+pub fn hidden(name: &[u8]) -> bool {
+    name.split(|&c| c == b'/').any(|p| p.starts_with(b"."))
+}
+
+/// A search entry's folder below the one searched (empty: that one).
+pub fn folder_of(name: &[u8]) -> &[u8] {
+    match name.iter().rposition(|&c| c == b'/') {
+        Some(i) => &name[..i],
+        None => &[],
+    }
+}
+
+/// How long the type-ahead waits for the next letter of a name (seconds):
+/// after that, a letter starts a new one.
+pub const TYPE_AHEAD_PAUSE: f64 = 1.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy {
@@ -102,6 +149,7 @@ pub enum SortBy {
 }
 
 pub struct Listing<T> {
+    /// The entries - a search's results while [`Listing::is_found`].
     pub items: Vec<T>,
     /// The folder `items` are from (the phone's path; on this computer the
     /// path's bytes): every path a row's action takes is made from this,
@@ -127,9 +175,9 @@ pub struct Listing<T> {
     pub up: bool,
     /// The keyboard's row is the ".." row (then `cursor` is None).
     pub up_cursor: bool,
-    /// Made once per listing (see [`Prepared`]): the lower-cased names and
+    /// Made once per listing (see [`Prepared`]): the folded names and
     /// the rows in each sort's order.
-    lower: Vec<String>,
+    keys: Vec<String>,
     orders: [Vec<u32>; 4],
     dirs: usize,
     view: Vec<usize>,
@@ -139,6 +187,24 @@ pub struct Listing<T> {
     seen: Range<usize>,
     /// Scroll so the cursor is seen (the keyboard moved it).
     scroll_to_cursor: bool,
+    /// A search's results are shown: the folder's own listing, kept here.
+    shelf: Option<Box<Shelf<T>>>,
+    /// The type-ahead: the letters typed, when the last came (egui's time),
+    /// and whether they name no entry.
+    typed: String,
+    typed_at: f64,
+    typed_miss: bool,
+}
+
+/// A folder's listing kept aside while a search's results are shown.
+struct Shelf<T> {
+    items: Vec<T>,
+    keys: Vec<String>,
+    orders: [Vec<u32>; 4],
+    dirs: usize,
+    selected: BTreeSet<usize>,
+    anchor: Option<usize>,
+    cursor: Option<usize>,
 }
 
 impl<T> Default for Listing<T> {
@@ -157,7 +223,7 @@ impl<T> Default for Listing<T> {
             show_hidden: false,
             up: false,
             up_cursor: false,
-            lower: Vec::new(),
+            keys: Vec::new(),
             orders: Default::default(),
             dirs: 0,
             view: Vec::new(),
@@ -165,6 +231,10 @@ impl<T> Default for Listing<T> {
             generation: 0,
             seen: 0..0,
             scroll_to_cursor: false,
+            shelf: None,
+            typed: String::new(),
+            typed_at: f64::NEG_INFINITY,
+            typed_miss: false,
         }
     }
 }
@@ -184,13 +254,16 @@ fn order<T: Entry>(a: &T, b: &T, sort: SortBy) -> std::cmp::Ordering {
 
 /// A listing with what its view needs made once - on the worker that
 /// listed it, never per click or keystroke on the GUI thread: the
-/// lower-cased names (the filter) and the rows in each sort's order
-/// (012-ui M1: a Type sort of 100,000 entries took 0.85 s a click).
+/// folded names (the filter and the type-ahead: [`crate::namepattern`])
+/// and the rows in each sort's order (012-ui M1: a Type sort of 100,000
+/// entries took 0.85 s a click).
 pub struct Prepared<T> {
     pub items: Vec<T>,
-    lower: Vec<String>,
+    keys: Vec<String>,
     orders: [Vec<u32>; 4],
     dirs: usize,
+    /// A search's results (names are paths below the folder searched).
+    found: bool,
 }
 
 impl<T> std::fmt::Debug for Prepared<T> {
@@ -202,13 +275,33 @@ impl<T> std::fmt::Debug for Prepared<T> {
 impl<T: Entry> Prepared<T> {
     // gui-worker: the sorts (ops::list_local / list_remote's workers)
     pub fn new(items: Vec<T>) -> Prepared<T> {
-        let lower: Vec<String> = items
+        Self::make(items, false)
+    }
+
+    /// A search's results: each name a path below the folder searched. The
+    /// Name sort, the filter and the type-ahead take its last part; the
+    /// Type sort is by folder.
+    // gui-worker: the sorts (the search's worker)
+    pub fn found(items: Vec<T>) -> Prepared<T> {
+        Self::make(items, true)
+    }
+
+    // gui-worker: the sorts (the listing's or the search's worker)
+    fn make(items: Vec<T>, found: bool) -> Prepared<T> {
+        let keys: Vec<String> = items
             .iter()
-            .map(|e| String::from_utf8_lossy(e.name_bytes()).to_lowercase())
+            .map(|e| crate::namepattern::fold_name(base_of(e.name_bytes())))
             .collect();
-        let kinds: Vec<String> = items
+        // (the Type column: the extension - a search's: the folder)
+        let kinds: Vec<Vec<u8>> = items
             .iter()
-            .map(|e| kind_of(e.name_bytes(), e.is_dir()))
+            .map(|e| {
+                if found {
+                    folder_of(e.name_bytes()).to_vec()
+                } else {
+                    kind_of(e.name_bytes(), e.is_dir()).into_bytes()
+                }
+            })
             .collect();
         let dirs = items.iter().filter(|e| e.is_dir()).count();
         let mut orders: [Vec<u32>; 4] = Default::default();
@@ -219,23 +312,31 @@ impl<T: Entry> Prepared<T> {
             let mut v: Vec<u32> = (0..items.len() as u32).collect();
             v.sort_by(|&a, &b| {
                 let (x, y) = (&items[a as usize], &items[b as usize]);
-                if sort == SortBy::Type {
-                    let name = || crate::ops::name_cmp(x.name_bytes(), y.name_bytes());
-                    y.is_dir()
-                        .cmp(&x.is_dir())
+                // (by the last part, then the whole: a stable order)
+                let name = || {
+                    crate::ops::name_cmp(base_of(x.name_bytes()), base_of(y.name_bytes()))
+                        .then_with(|| x.name_bytes().cmp(y.name_bytes()))
+                };
+                let first = y.is_dir().cmp(&x.is_dir());
+                match sort {
+                    SortBy::Type if found => first
+                        .then_with(|| crate::ops::name_cmp(&kinds[a as usize], &kinds[b as usize]))
+                        .then_with(name),
+                    SortBy::Type => first
                         .then_with(|| kinds[a as usize].cmp(&kinds[b as usize]))
-                        .then_with(name)
-                } else {
-                    order(x, y, sort)
+                        .then_with(name),
+                    SortBy::Name if found => first.then_with(name),
+                    _ => order(x, y, sort),
                 }
             });
             orders[k] = v;
         }
         Prepared {
             items,
-            lower,
+            keys,
             orders,
             dirs,
+            found,
         }
     }
 }
@@ -247,9 +348,35 @@ impl<T: Entry> Listing<T> {
     }
 
     /// A new listing made ready on a worker (the selection starts empty).
+    /// A folder's listing while a search's results are shown is kept aside
+    /// for when they are closed; a search's results put the folder's
+    /// listing aside.
     pub fn set_prepared(&mut self, p: Prepared<T>) {
+        if !p.found
+            && let Some(s) = &mut self.shelf
+        {
+            s.items = p.items;
+            s.keys = p.keys;
+            s.orders = p.orders;
+            s.dirs = p.dirs;
+            s.selected.clear();
+            s.anchor = None;
+            s.cursor = None;
+            return;
+        }
+        if p.found && self.shelf.is_none() {
+            self.shelf = Some(Box::new(Shelf {
+                items: std::mem::take(&mut self.items),
+                keys: std::mem::take(&mut self.keys),
+                orders: std::mem::take(&mut self.orders),
+                dirs: self.dirs,
+                selected: std::mem::take(&mut self.selected),
+                anchor: self.anchor,
+                cursor: self.cursor,
+            }));
+        }
         self.items = p.items;
-        self.lower = p.lower;
+        self.keys = p.keys;
         self.orders = p.orders;
         self.dirs = p.dirs;
         self.generation += 1;
@@ -257,12 +384,42 @@ impl<T: Entry> Listing<T> {
         self.anchor = None;
         self.cursor = None;
         self.up_cursor = false;
+        self.typed.clear();
+    }
+
+    /// A search's results are shown (in place of the folder's entries).
+    pub fn is_found(&self) -> bool {
+        self.shelf.is_some()
+    }
+
+    /// The search's results closed: the folder's listing back, with what
+    /// was selected in it. False when none were shown.
+    pub fn end_found(&mut self) -> bool {
+        let Some(s) = self.shelf.take() else {
+            return false;
+        };
+        let s = *s;
+        self.items = s.items;
+        self.keys = s.keys;
+        self.orders = s.orders;
+        self.dirs = s.dirs;
+        self.generation += 1;
+        self.selected = s.selected;
+        self.anchor = s.anchor;
+        self.cursor = s.cursor;
+        self.up_cursor = false;
+        self.scroll_to_cursor = self.cursor.is_some();
+        self.typed.clear();
+        true
     }
 
     /// Another folder is asked for: until its listing comes, nothing is
     /// selected - no action names a row of the old folder under the new
     /// path (012-robustness M1). The old rows stay shown (no blank flash).
     pub fn going(&mut self) {
+        // (a search's results are of the folder left)
+        self.end_found();
+        self.typed.clear();
         self.selected.clear();
         self.anchor = None;
         self.cursor = None;
@@ -282,8 +439,12 @@ impl<T: Entry> Listing<T> {
         self.refresh_prepared(Prepared::new(items));
     }
 
-    /// As [`Listing::refresh_items`], made ready on a worker.
+    /// As [`Listing::refresh_items`], made ready on a worker (a folder's
+    /// listing while a search's results are shown: kept aside).
     pub fn refresh_prepared(&mut self, p: Prepared<T>) {
+        if p.found != self.is_found() {
+            return self.set_prepared(p);
+        }
         let name = |l: &Self, i: Option<usize>| {
             i.and_then(|i| l.items.get(i))
                 .map(|e| e.name_bytes().to_vec())
@@ -333,7 +494,7 @@ impl<T: Entry> Listing<T> {
             self.show_hidden,
         );
         if self.view_key.as_ref() != Some(&key) {
-            let needle = self.filter.trim().to_lowercase();
+            let needle = crate::namepattern::NamePattern::new(&self.filter);
             let k = match self.sort {
                 SortBy::Name => 0,
                 SortBy::Size => 1,
@@ -342,8 +503,8 @@ impl<T: Entry> Listing<T> {
             };
             let base = &self.orders[k];
             let keep = |i: usize| {
-                (self.show_hidden || !self.items[i].name_bytes().starts_with(b"."))
-                    && (needle.is_empty() || self.lower[i].contains(&needle))
+                (self.show_hidden || !hidden(self.items[i].name_bytes()))
+                    && needle.matches_key(&self.keys[i])
             };
             let v: Vec<usize> = if self.desc {
                 // (descending: folders stay first, each group turned round)
@@ -465,6 +626,99 @@ impl<T: Entry> Listing<T> {
         } else {
             self.click(item, Modifiers::NONE);
         }
+    }
+
+    /// The type-ahead: `text` typed (unmodified printable keys) at egui's
+    /// time `now`. Within [`TYPE_AHEAD_PAUSE`] of the last letter it
+    /// extends the prefix ("a", "b": the first entry from the cursor on
+    /// whose name starts with "ab"); one letter again and again cycles
+    /// through the entries that start with it (as Explorer and the
+    /// Finder do); after the pause a letter starts anew. Names compare
+    /// folded ([`crate::namepattern`]: `Ä` is `ä`, accents count), in the
+    /// view's order (the sort, the filter, hidden files), never the ".."
+    /// row. Some(true): the cursor and the selection moved to the entry;
+    /// Some(false): no name starts so - nothing moved; None: nothing to
+    /// type (spaces first, control characters).
+    pub fn type_ahead(&mut self, text: &str, now: f64) -> Option<bool> {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        if now - self.typed_at > TYPE_AHEAD_PAUSE {
+            self.typed.clear();
+            self.typed_miss = false;
+        }
+        let text = if self.typed.is_empty() {
+            text.trim_start()
+        } else {
+            &text
+        };
+        if text.is_empty() {
+            return None;
+        }
+        self.typed.push_str(text);
+        self.typed_at = now;
+        // (cap: a key held down types on and on)
+        if self.typed.chars().count() > 64 {
+            let cut: String = self.typed.chars().take(64).collect();
+            self.typed = cut;
+        }
+        let first = self.typed.chars().next()?;
+        let one = crate::namepattern::fold_text(first.encode_utf8(&mut [0; 4]));
+        let same = self
+            .typed
+            .chars()
+            .all(|c| crate::namepattern::fold_text(c.encode_utf8(&mut [0; 4])) == one);
+        // (one letter, once or again and again: the next entry with it;
+        // more: the first from the cursor on, the cursor's own included)
+        let (needle, from_next) = if same {
+            (one, true)
+        } else {
+            (crate::namepattern::fold_text(&self.typed), false)
+        };
+        let here = if self.up_cursor {
+            None
+        } else {
+            self.cursor.and_then(|c| self.pos_of(c))
+        };
+        self.view();
+        let (view, keys) = (&self.view, &self.keys);
+        let n = view.len();
+        let start = match here {
+            Some(p) if from_next => p + 1,
+            Some(p) => p,
+            None => 0,
+        };
+        let hit = (0..n)
+            .map(|k| view[(start + k) % n])
+            .find(|&i| crate::namepattern::starts_with_whole(&keys[i], &needle));
+        match hit {
+            Some(i) => {
+                self.typed_miss = false;
+                self.click(i, Modifiers::NONE);
+                self.scroll_to_cursor = true;
+                Some(true)
+            }
+            None => {
+                self.typed_miss = true;
+                Some(false)
+            }
+        }
+    }
+
+    /// What the type-ahead has typed, while it is fresh (for the status
+    /// line): the letters, and whether they name no entry.
+    pub fn typed(&self, now: f64) -> Option<(&str, bool)> {
+        (!self.typed.is_empty() && now - self.typed_at <= TYPE_AHEAD_PAUSE + 0.5)
+            .then_some((self.typed.as_str(), self.typed_miss))
+    }
+
+    /// The type-ahead's letters forgotten (Esc, another folder).
+    pub fn forget_typed(&mut self) {
+        self.typed.clear();
+        self.typed_miss = false;
+    }
+
+    /// The keyboard's row is scrolled to on the next frame.
+    pub fn reveal_cursor(&mut self) {
+        self.scroll_to_cursor = true;
     }
 
     /// How many rows a page is (the last frame's).
@@ -633,8 +887,12 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
     let row_h =
         (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(ui.spacing().interact_size.y);
     let width = ui.available_width();
+    // (a search's results: a Folder column where the Type column was)
+    let found = l.is_found();
     let (size_w, date_w, type_w) = if width < 420.0 {
         (76.0, 0.0, 0.0)
+    } else if found {
+        (80.0, 130.0, (width * 0.3).clamp(80.0, 260.0))
     } else {
         (88.0, 140.0, 56.0)
     };
@@ -661,7 +919,11 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                 date_w,
                 "Sort by the time of the last change (UTC)",
             ),
-            (SortBy::Type, "Type", type_w, "Sort by type (the extension)"),
+            if found {
+                (SortBy::Type, "Folder", type_w, "Sort by folder")
+            } else {
+                (SortBy::Type, "Type", type_w, "Sort by type (the extension)")
+            },
         ] {
             if w <= 0.0 {
                 continue;
@@ -740,7 +1002,16 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
             let e = &l.items[i];
             let sel = l.selected.contains(&i);
             let dir = e.is_dir();
-            let name = e.shown();
+            // (a search's entry: its name, and its folder in a column)
+            let (name, folder) = if found {
+                let nb = e.name_bytes();
+                (
+                    show_bytes(base_of(nb), 300),
+                    Some(show_bytes(folder_of(nb), 300)),
+                )
+            } else {
+                (e.shown(), None)
+            };
             let apk = !dir && is_apk(e.name_bytes());
             // (the row's id is its entry's name, not its place: a menu open
             // on it stays with it when a new listing moves the rows -
@@ -752,7 +1023,14 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                 ui.scope_id().with(("row", &l.dir, e.name_bytes())),
                 Sense::click_and_drag(),
             );
-            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, sel, &name));
+            resp.widget_info(|| {
+                let label = match &folder {
+                    Some(f) if f.is_empty() => format!("{name}, in this folder"),
+                    Some(f) => format!("{name}, in {f}"),
+                    None => name.clone(),
+                };
+                egui::WidgetInfo::selected(egui::Role::ListItem, true, sel, &label)
+            });
             out.rows.push((rect, i));
             // the row's ground: picked (the accent's soft colour), hovered
             // (raised 2), the drop's target; a hairline under it - no
@@ -842,10 +1120,15 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                     weak,
                 );
                 x += date_w + 4.0;
+                let kind = match &folder {
+                    Some(f) if f.is_empty() => ".".to_owned(),
+                    Some(f) => f.clone(),
+                    None => kind_of(e.name_bytes(), dir),
+                };
                 ui.painter().with_clip_rect(cell(x, type_w)).text(
                     egui::pos2(x, y),
                     Align2::LEFT_CENTER,
-                    kind_of(e.name_bytes(), dir),
+                    kind,
                     font,
                     weak,
                 );
@@ -1073,5 +1356,166 @@ mod tests {
         assert_eq!(l.cursor, Some(2));
         l.refresh_items(vec![entry("a", false, 1, 1)]);
         assert!(l.selected.is_empty());
+    }
+
+    fn names_of(l: &Listing<LocalEntry>) -> Option<String> {
+        l.cursor.map(|c| l.items[c].name.clone())
+    }
+
+    /// The type-ahead: one letter, the same again (cycling), a prefix of
+    /// two within the pause, a new one after it, no match (nothing moves),
+    /// folded names, the sort's order, the ".." row skipped.
+    #[test]
+    fn the_type_ahead_jumps_cycles_and_extends() {
+        let mut l = Listing::<LocalEntry>::default();
+        l.set_items(vec![
+            entry("banana.txt", false, 1, 1),
+            entry("Apple.txt", false, 2, 2),
+            entry("apricot", true, 0, 3),
+            entry("avocado.txt", false, 3, 4),
+            entry("Ärger.txt", false, 4, 5),
+            entry("abc.txt", false, 5, 6),
+        ]);
+        l.up = true;
+        // folders first: apricot, then abc, Apple, avocado, banana, Ärger
+        assert_eq!(l.type_ahead("a", 0.0), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("apricot"));
+        assert_eq!(l.selection().len(), 1);
+        assert!(!l.up_cursor);
+        // the same letter again: the next one, then the next
+        assert_eq!(l.type_ahead("a", 0.3), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("abc.txt"));
+        assert_eq!(l.type_ahead("a", 0.6), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("Apple.txt"));
+        // "aaap" is no name: nothing moves, said
+        assert_eq!(l.type_ahead("p", 0.9), Some(false));
+        assert_eq!(names_of(&l).as_deref(), Some("Apple.txt"));
+        assert_eq!(l.typed(1.0), Some(("aaap", true)));
+        // after the pause: anew - "av"
+        assert_eq!(l.type_ahead("a", 3.0), Some(true));
+        assert_eq!(l.type_ahead("v", 3.2), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("avocado.txt"));
+        assert_eq!(l.typed(3.3), Some(("av", false)));
+        assert_eq!(l.typed(9.0), None);
+        // a prefix from the cursor on, the cursor's own included: "ap"
+        // from avocado wraps round to apricot
+        assert_eq!(l.type_ahead("a", 6.0), Some(true));
+        assert_eq!(l.type_ahead("p", 6.1), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("apricot"));
+        assert_eq!(l.type_ahead("p", 6.2), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("Apple.txt"), "app");
+        // folded: Ä is ä, and "a" is not the "a" of an "ä"
+        assert_eq!(l.type_ahead("ä", 10.0), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("Ärger.txt"));
+        assert_eq!(l.type_ahead("B", 20.0), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("banana.txt"));
+        // the sort turned round: "a" from nowhere is the first a in it
+        l.desc = true;
+        l.selected.clear();
+        l.cursor = None;
+        assert_eq!(l.type_ahead("a", 30.0), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("apricot"));
+        assert_eq!(l.type_ahead("a", 30.1), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("avocado.txt"));
+        // the filter hides what does not match: never jumped to
+        l.desc = false;
+        l.filter = "*.txt".into();
+        assert_eq!(l.type_ahead("apr", 40.0), Some(false));
+        l.filter.clear();
+        // spaces first, control characters: nothing
+        assert_eq!(l.type_ahead(" ", 50.0), None);
+        assert_eq!(l.type_ahead("\u{8}", 50.1), None);
+        // hidden names are not jumped to while hidden
+        l.set_items(vec![entry(".hidden", false, 1, 1), entry("x", false, 1, 1)]);
+        assert_eq!(l.type_ahead(".", 60.0), Some(false));
+        l.show_hidden = true;
+        assert_eq!(l.type_ahead(".", 62.0), Some(true));
+    }
+
+    /// A search's results in place of the folder: names are paths below
+    /// it, the Name sort and the filter take their last part, the Type
+    /// sort is by folder; a folder's listing meanwhile is kept aside; the
+    /// folder (and its selection) back when they close.
+    #[test]
+    fn a_search_shows_in_place_of_the_folder_and_closes() {
+        let mut l = Listing::<LocalEntry>::default();
+        l.set_items(vec![entry("one", false, 1, 1), entry("two", false, 1, 1)]);
+        l.click(1, Modifiers::NONE);
+        l.set_prepared(Prepared::found(vec![
+            entry("z/b.jpg", false, 1, 1),
+            entry("a/c.jpg", false, 2, 2),
+            entry("a/x/a.jpg", false, 3, 3),
+            entry(".h/d.jpg", false, 3, 3),
+        ]));
+        assert!(l.is_found());
+        assert!(l.selected.is_empty());
+        assert_eq!(names(&mut l), ["a/x/a.jpg", "z/b.jpg", "a/c.jpg"]);
+        l.sort = SortBy::Type;
+        assert_eq!(names(&mut l), ["a/c.jpg", "a/x/a.jpg", "z/b.jpg"]);
+        l.sort = SortBy::Name;
+        l.filter = "b*".into();
+        assert_eq!(names(&mut l), ["z/b.jpg"]);
+        l.filter.clear();
+        assert_eq!(l.type_ahead("c", 0.0), Some(true));
+        assert_eq!(names_of(&l).as_deref(), Some("a/c.jpg"));
+        // the folder listed again meanwhile: kept aside
+        l.refresh_items(vec![
+            entry("one", false, 1, 1),
+            entry("two", false, 1, 1),
+            entry("three", false, 1, 1),
+        ]);
+        assert!(l.is_found());
+        assert_eq!(l.items.len(), 4);
+        // the search again: the selection stays by name
+        l.refresh_prepared(Prepared::found(vec![
+            entry("a/c.jpg", false, 2, 2),
+            entry("q.jpg", false, 2, 2),
+        ]));
+        assert_eq!(names_of(&l).as_deref(), Some("a/c.jpg"));
+        assert!(l.end_found());
+        assert!(!l.is_found());
+        assert_eq!(names(&mut l), ["one", "three", "two"]);
+        assert!(!l.end_found());
+        assert_eq!(kind_of(b"a.b/c", false), "");
+        assert!(is_apk(b"x.y/z.apk"));
+        assert!(hidden(b"a/.b/c") && !hidden(b"a/b"));
+    }
+
+    /// The type-ahead on 100,000 entries: the folded names are made once
+    /// per listing (on the worker), a key costs one pass - well inside a
+    /// frame, the worst case (no match) too.
+    #[test]
+    fn the_type_ahead_on_100k_entries_is_fast() {
+        let items: Vec<LocalEntry> = (0..100_000)
+            .map(|i| entry(&format!("IMG_{i:06}_Été.jpg"), false, 1, 1))
+            .collect();
+        let t = std::time::Instant::now();
+        let p = Prepared::new(items);
+        let made = t.elapsed();
+        let mut l = Listing::<LocalEntry>::default();
+        l.set_prepared(p);
+        l.view();
+        let mut worst = std::time::Duration::ZERO;
+        for (k, text) in ["i", "i", "m", "g", "_", "0", "9", "9", "z", "x"]
+            .iter()
+            .enumerate()
+        {
+            let t = std::time::Instant::now();
+            l.type_ahead(text, k as f64 * 0.1);
+            worst = worst.max(t.elapsed());
+        }
+        let t = std::time::Instant::now();
+        assert_eq!(l.type_ahead("q", 100.0), Some(false));
+        worst = worst.max(t.elapsed());
+        // (debug build on a loaded CI machine: still far below a frame's
+        // budget once built with optimisations)
+        assert!(
+            worst < std::time::Duration::from_millis(60),
+            "a key took {worst:?}"
+        );
+        assert!(
+            made < std::time::Duration::from_secs(5),
+            "prepared in {made:?}"
+        );
     }
 }

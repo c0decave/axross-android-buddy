@@ -3,6 +3,12 @@
 //! computer's or the phone's folders - or a right click on an APK in the
 //! Files tab), force stop, export the APK, clear data and uninstall (both
 //! asked first).
+//!
+//! 0.2.1: the browser has the file manager's quick search (ui::quickfind,
+//! the same code): the type-ahead, a filter with Ctrl+F, "Find APKs in
+//! subfolders" (`.apk`, `.apks`, `.xapk` below the folder, on a worker),
+//! a path field with Tab completion, and quick places - Downloads, the
+//! phone's Download, and the folders APKs were installed from lately.
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -12,6 +18,7 @@ use buddy_device::packages::{Details, InstallOptions, Package};
 use egui::{RichText, Ui};
 
 use super::filelist::{self, Listing};
+use super::quickfind::{self, Finder};
 use super::{AskAction, AskOut, delayed_spinner, error_label};
 use crate::jobs::{DeviceKey, Jobs, ListTo};
 use crate::ops::{self, ApkSource, LocalEntry};
@@ -42,6 +49,12 @@ pub struct AppsPane {
     /// in the settings).
     pub last_pc_dir: Option<PathBuf>,
     pub last_phone_dir: Option<Vec<u8>>,
+    /// The folders APKs were installed from lately, newest first (kept in
+    /// the settings; the browser's "Recent").
+    pub recent_pc: Vec<PathBuf>,
+    pub recent_phone: Vec<Vec<u8>>,
+    /// Ctrl+F asked for the list's search field.
+    focus_search: bool,
 }
 
 /// Where the browser looks.
@@ -63,6 +76,31 @@ pub struct ApkPicker {
     pub phone: Listing<RemoteEntry>,
     listed_pc: bool,
     listed_phone: bool,
+    /// The quick search of each source (0.2.1).
+    pub finder_pc: Finder,
+    pub finder_phone: Finder,
+    /// This computer's home folder (its Downloads is a quick place).
+    home: Option<PathBuf>,
+    /// A text field had the keys at the end of the last frame (its Esc
+    /// and Enter are its own: egui takes its focus before the frame).
+    field_keys: bool,
+}
+
+/// This computer's home folder, as the environment says (no file read).
+fn home_dir() -> Option<PathBuf> {
+    let v = if cfg!(windows) {
+        std::env::var_os("USERPROFILE")
+    } else {
+        std::env::var_os("HOME")
+    };
+    v.map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// `item` first in `list` (once), at most [`crate::settings::MAX_RECENT`].
+fn remember<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    list.retain(|x| *x != item);
+    list.insert(0, item);
+    list.truncate(crate::settings::MAX_RECENT);
 }
 
 /// A path of this computer as bytes (a listing's `dir`).
@@ -82,12 +120,17 @@ impl ApkPicker {
             phone: Listing::default(),
             listed_pc: false,
             listed_phone: false,
+            finder_pc: Finder::default(),
+            finder_phone: Finder::default(),
+            home: home_dir(),
+            field_keys: false,
         }
     }
 
     fn go_pc(&mut self, jobs: &Jobs, key: &DeviceKey, p: PathBuf) {
         if p != self.pc_path {
             self.pc.going();
+            self.finder_pc.reset();
         }
         self.pc_edit = p.display().to_string();
         self.pc_path = p.clone();
@@ -99,6 +142,7 @@ impl ApkPicker {
     fn go_phone(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, p: Vec<u8>) {
         if p != self.phone_path {
             self.phone.going();
+            self.finder_phone.reset();
         }
         self.phone_edit = String::from_utf8_lossy(&p).into_owned();
         self.phone_path = p.clone();
@@ -131,6 +175,61 @@ impl ApkPicker {
             ),
         };
         if sel == ok { ok } else { 0 }
+    }
+
+    /// "Find APKs in subfolders" (or Enter in the filter): the source's
+    /// packages below its folder, the filter narrowing them.
+    fn start_search(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let (filter, hidden, at) = match self.from {
+            PickFrom::Pc => (
+                self.pc.filter.clone(),
+                self.pc.show_hidden,
+                ops::SearchIn::Pc(self.pc_path.clone()),
+            ),
+            PickFrom::Phone => (
+                self.phone.filter.clone(),
+                self.phone.show_hidden,
+                ops::SearchIn::Phone(dev.clone(), self.phone_path.clone()),
+            ),
+        };
+        let q = crate::search::Query::new(&filter, hidden, true);
+        let f = match self.from {
+            PickFrom::Pc => &mut self.finder_pc,
+            PickFrom::Phone => &mut self.finder_phone,
+        };
+        let (seq, cancel) = f.begin(&filter);
+        ops::search(jobs, key.clone(), seq, at, q, cancel);
+    }
+
+    /// The search's results closed: the folder again.
+    fn close_search(&mut self) {
+        match self.from {
+            PickFrom::Pc => {
+                self.finder_pc.reset();
+                self.pc.end_found();
+            }
+            PickFrom::Phone => {
+                self.finder_phone.reset();
+                self.phone.end_found();
+            }
+        }
+    }
+
+    /// Up one folder (a search's results: back to their folder).
+    fn up(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        match self.from {
+            PickFrom::Pc if self.pc.is_found() => self.close_search(),
+            PickFrom::Phone if self.phone.is_found() => self.close_search(),
+            PickFrom::Pc => {
+                if let Some(up) = self.pc_path.parent().map(Path::to_path_buf) {
+                    self.go_pc(jobs, key, up);
+                }
+            }
+            PickFrom::Phone => {
+                let up = buddy_device::files::parent(&self.phone_path);
+                self.go_phone(jobs, key, dev, up);
+            }
+        }
     }
 
     /// The APKs selected in the source shown.
@@ -301,6 +400,61 @@ impl AppsPane {
         }
     }
 
+    /// Ctrl+F: the browser's filter while it is open, else the list's
+    /// search.
+    pub fn focus_filter(&mut self) {
+        match &mut self.picker {
+            Some(p) => match p.from {
+                PickFrom::Pc => p.finder_pc.focus_filter = true,
+                PickFrom::Phone => p.finder_phone.focus_filter = true,
+            },
+            None => self.focus_search = true,
+        }
+    }
+
+    /// A search's progress (the browser's).
+    pub fn search_progress(&mut self, seq: u64, found: usize, looked: usize) {
+        if let Some(p) = &mut self.picker
+            && !p.finder_pc.progress(seq, found, looked)
+        {
+            p.finder_phone.progress(seq, found, looked);
+        }
+    }
+
+    /// A search's results (the browser's).
+    pub fn search_done(&mut self, seq: u64, result: Result<crate::search::SearchHits, String>) {
+        use crate::search::FoundItems;
+        let Some(p) = &mut self.picker else { return };
+        if p.finder_pc.finished(seq, &result) {
+            if let Ok(h) = result
+                && let FoundItems::Pc(items) = h.items
+            {
+                p.pc.refresh_prepared(items);
+            }
+        } else if p.finder_phone.finished(seq, &result)
+            && let Ok(h) = result
+            && let FoundItems::Phone(items) = h.items
+        {
+            p.phone.refresh_prepared(items);
+        }
+    }
+
+    /// The folders of what is installed, remembered as recent ones.
+    fn remember_src(&mut self, src: &ApkSource) {
+        match src {
+            ApkSource::Pc(v) => {
+                if let Some(d) = v.first().and_then(|p| p.parent()) {
+                    remember(&mut self.recent_pc, d.to_path_buf());
+                }
+            }
+            ApkSource::Phone { paths, .. } => {
+                if let Some(p) = paths.first() {
+                    remember(&mut self.recent_phone, buddy_device::files::parent(p));
+                }
+            }
+        }
+    }
+
     /// Opens "Install APK…" (in the folders it was last in).
     pub fn open_picker(&mut self, pc_folder: &Path) {
         if self.picker.is_none() {
@@ -333,46 +487,48 @@ impl AppsPane {
         let mut open = true;
         let mut install: Option<ApkSource> = None;
         let mut close = false;
+        let (recent_pc, recent_phone) = (self.recent_pc.clone(), self.recent_phone.clone());
         egui::Window::new("Install APK")
             .id(egui::Id::unique("apk-picker"))
             .open(&mut open)
             .default_size([620.0, 440.0])
             .collapsible(false)
             .show(ctx, |ui| {
+                // (whether a field had the keys as the last frame ended:
+                // its Esc and Enter are its own, never the list's)
+                let typing = std::mem::take(&mut p.field_keys);
                 ui.horizontal(|ui| {
                     ui.selectable_value(&mut p.from, PickFrom::Pc, "This computer");
                     ui.selectable_value(&mut p.from, PickFrom::Phone, "Phone");
                 });
                 ui.horizontal(|ui| {
                     if super::files::icon_button(ui, true, "⬆", "Up", "Up (Backspace)").clicked() {
-                        match p.from {
-                            PickFrom::Pc => {
-                                if let Some(up) = p.pc_path.parent().map(Path::to_path_buf) {
-                                    p.go_pc(jobs, key, up);
-                                }
-                            }
-                            PickFrom::Phone => {
-                                let up = buddy_device::files::parent(&p.phone_path);
-                                p.go_phone(jobs, key, dev, up);
-                            }
-                        }
+                        p.up(jobs, key, dev);
                     }
                     let l = ui.label("Folder:");
-                    let edit = match p.from {
-                        PickFrom::Pc => &mut p.pc_edit,
-                        PickFrom::Phone => &mut p.phone_edit,
+                    // (Enter goes there; Tab completes a folder's name -
+                    // the file manager's field: ui::quickfind)
+                    let w = ui.available_width();
+                    let go = match p.from {
+                        PickFrom::Pc => {
+                            let listed = p.pc_path.display().to_string();
+                            quickfind::path_field(ui, &mut p.pc_edit, &listed, &p.pc, true, "pick-pc", w,
+                                "A folder of this computer: type or paste it, Enter goes there, Tab completes a folder's name", Some(l.id))
+                        }
+                        PickFrom::Phone => {
+                            let listed = String::from_utf8_lossy(&p.phone_path).into_owned();
+                            quickfind::path_field(ui, &mut p.phone_edit, &listed, &p.phone, false, "pick-phone", w,
+                                "A folder of the phone: type or paste it, Enter goes there, Tab completes a folder's name", Some(l.id))
+                        }
                     };
-                    let r = ui
-                        .add(egui::TextEdit::singleline(edit).desired_width(f32::INFINITY))
-                        .labelled_by(l.id);
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if let Some(to) = go {
                         match p.from {
-                            PickFrom::Pc => {
-                                let to = PathBuf::from(p.pc_edit.clone());
-                                p.go_pc(jobs, key, to);
-                            }
+                            PickFrom::Pc => p.go_pc(jobs, key, PathBuf::from(to)),
                             PickFrom::Phone => {
-                                let to = p.phone_edit.clone().into_bytes();
+                                let mut to = to.into_bytes();
+                                while to.len() > 1 && to.ends_with(b"/") {
+                                    to.pop();
+                                }
                                 if to.starts_with(b"/") {
                                     p.go_phone(jobs, key, dev, to);
                                 }
@@ -380,6 +536,95 @@ impl AppsPane {
                         }
                     }
                 });
+                // the quick places: where APKs usually are, and the folders
+                // APKs were installed from lately
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(super::kit::meta(ui, "Go to:"));
+                    match p.from {
+                        PickFrom::Pc => {
+                            let mut places: Vec<(String, PathBuf)> = Vec::new();
+                            if let Some(h) = &p.home {
+                                places.push(("Downloads".into(), h.join("Downloads")));
+                                places.push(("Home".into(), h.clone()));
+                            }
+                            for (label, to) in places {
+                                if ui.small_button(label).on_hover_text(to.display().to_string()).clicked() {
+                                    p.go_pc(jobs, key, to);
+                                }
+                            }
+                            if !recent_pc.is_empty() {
+                                ui.menu_button("Recent", |ui| {
+                                    for d in &recent_pc {
+                                        if ui.button(d.display().to_string()).clicked() {
+                                            p.go_pc(jobs, key, d.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("The folders APKs were installed from lately");
+                            }
+                        }
+                        PickFrom::Phone => {
+                            for (label, to) in [
+                                ("Download", &b"/sdcard/Download"[..]),
+                                ("Storage", b"/sdcard"),
+                                ("tmp", b"/data/local/tmp"),
+                            ] {
+                                if ui
+                                    .small_button(label)
+                                    .on_hover_text(String::from_utf8_lossy(to))
+                                    .clicked()
+                                {
+                                    p.go_phone(jobs, key, dev, to.to_vec());
+                                }
+                            }
+                            if !recent_phone.is_empty() {
+                                ui.menu_button("Recent", |ui| {
+                                    for d in &recent_phone {
+                                        if ui.button(String::from_utf8_lossy(d)).clicked() {
+                                            p.go_phone(jobs, key, dev, d.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                })
+                                .response
+                                .on_hover_text("The folders APKs were installed from lately");
+                            }
+                        }
+                    }
+                });
+                // the filter and the search (the file manager's: ui::quickfind)
+                let mut search = false;
+                ui.horizontal(|ui| {
+                    let (filter, finder, id) = match p.from {
+                        PickFrom::Pc => (&mut p.pc.filter, &mut p.finder_pc, "pick-pc"),
+                        PickFrom::Phone => (&mut p.phone.filter, &mut p.finder_phone, "pick-phone"),
+                    };
+                    if quickfind::filter_field(ui, filter, finder, id, 160.0, true) {
+                        search = true;
+                    }
+                    if quickfind::search_button(ui, true, false, true) {
+                        search = true;
+                    }
+                });
+                if search {
+                    p.start_search(jobs, key, dev);
+                }
+                let shown = match p.from {
+                    PickFrom::Pc => p.pc.is_found(),
+                    PickFrom::Phone => p.phone.is_found(),
+                };
+                let finder = match p.from {
+                    PickFrom::Pc => &mut p.finder_pc,
+                    PickFrom::Phone => &mut p.finder_phone,
+                };
+                if finder.running.is_some() || finder.done.is_some() || shown {
+                    let out = ui.horizontal(|ui| quickfind::search_status(ui, finder, shown)).inner;
+                    if out.close {
+                        p.close_search();
+                    }
+                }
                 let (loading, err) = match p.from {
                     PickFrom::Pc => (p.pc.loading_since, p.pc.error.clone()),
                     PickFrom::Phone => (p.phone.loading_since, p.phone.error.clone()),
@@ -389,13 +634,13 @@ impl AppsPane {
                     error_label(ui, &e);
                 }
                 ui.label(
-                    RichText::new("Pick an .apk - or a base and its splits (Ctrl-click) - and Install. A double click opens a folder or installs an APK.")
+                    RichText::new("Pick an .apk - or a base and its splits (Ctrl-click) - and Install. A double click opens a folder or installs an APK; type a name's first letters to jump to it.")
                         .weak()
                         .small(),
                 );
                 // (a window's room is the screen's: the table a fixed height,
                 // its buttons below it in the window)
-                let h = (ui.available_height() - 48.0).clamp(160.0, 300.0);
+                let h = (ui.available_height() - 64.0).clamp(160.0, 300.0);
                 let mut none = |_: &mut Ui, _: Option<filelist::MenuRow>| {};
                 let open_row = match p.from {
                     PickFrom::Pc => {
@@ -407,10 +652,12 @@ impl AppsPane {
                     }
                 };
                 // the keyboard, as in the Files tab (012-ui L1): arrows,
-                // Enter (a folder opened, an APK installed), Backspace up,
-                // Escape closes
+                // Enter (a folder opened, an APK installed), Backspace up
+                // (a search's results: back to the folder), Escape: the
+                // results closed, the filter emptied, else the window
+                // closed; a name's first letters jump to it
                 let mut open_row = open_row;
-                if !ui.ctx().text_edit_focused() {
+                if !typing && !ui.ctx().text_edit_focused() {
                     let k = |key: egui::Key, m: egui::Modifiers| {
                         ui.input_mut(|i| i.consume_key(m, key))
                     };
@@ -420,7 +667,18 @@ impl AppsPane {
                     } else {
                         egui::Modifiers::NONE
                     };
-                    for (key_, delta) in [(egui::Key::ArrowDown, 1), (egui::Key::ArrowUp, -1)] {
+                    let page = match p.from {
+                        PickFrom::Pc => p.pc.page(),
+                        PickFrom::Phone => p.phone.page(),
+                    };
+                    for (key_, delta) in [
+                        (egui::Key::ArrowDown, 1),
+                        (egui::Key::ArrowUp, -1),
+                        (egui::Key::PageDown, page),
+                        (egui::Key::PageUp, -page),
+                        (egui::Key::Home, filelist::HOME),
+                        (egui::Key::End, filelist::END),
+                    ] {
                         if k(key_, m) {
                             match p.from {
                                 PickFrom::Pc => p.pc.step(delta, shift),
@@ -435,22 +693,36 @@ impl AppsPane {
                         };
                     }
                     if k(egui::Key::Backspace, egui::Modifiers::NONE) {
-                        match p.from {
-                            PickFrom::Pc => {
-                                if let Some(up) = p.pc_path.parent().map(Path::to_path_buf) {
-                                    p.go_pc(jobs, key, up);
-                                }
-                            }
-                            PickFrom::Phone => {
-                                let up = buddy_device::files::parent(&p.phone_path);
-                                p.go_phone(jobs, key, dev, up);
-                            }
-                        }
+                        p.up(jobs, key, dev);
                     }
                     if k(egui::Key::Escape, egui::Modifiers::NONE) {
-                        close = true;
+                        let (l, f) = match p.from {
+                            PickFrom::Pc => (&mut p.pc.filter, &mut p.finder_pc),
+                            PickFrom::Phone => (&mut p.phone.filter, &mut p.finder_phone),
+                        };
+                        if shown || f.is_running() {
+                            p.close_search();
+                        } else if !l.is_empty() {
+                            l.clear();
+                        } else {
+                            close = true;
+                        }
+                    }
+                    match p.from {
+                        PickFrom::Pc => {
+                            quickfind::type_ahead(ui, &mut p.pc);
+                        }
+                        PickFrom::Phone => {
+                            quickfind::type_ahead(ui, &mut p.phone);
+                        }
                     }
                 }
+                // (the type-ahead's letters, or that no name starts so)
+                ui.horizontal(|ui| match p.from {
+                    PickFrom::Pc => quickfind::typed_note(ui, &p.pc),
+                    PickFrom::Phone => quickfind::typed_note(ui, &p.phone),
+                });
+                p.field_keys = ui.ctx().text_edit_focused();
                 if let Some(i) = open_row {
                     match p.from {
                         PickFrom::Pc => {
@@ -501,7 +773,10 @@ impl AppsPane {
         if let Some(src) = install {
             self.last_pc_dir = Some(p.pc_path.clone());
             self.last_phone_dir = Some(p.phone_path.clone());
+            p.finder_pc.stop();
+            p.finder_phone.stop();
             self.picker = None;
+            self.remember_src(&src);
             if let Some(a) = self.install_src(jobs, key, dev, src) {
                 self.pending_ask = Some(a);
             }
@@ -510,6 +785,8 @@ impl AppsPane {
         if !open || close {
             self.last_pc_dir = Some(p.pc_path.clone());
             self.last_phone_dir = Some(p.phone_path.clone());
+            p.finder_pc.stop();
+            p.finder_phone.stop();
             self.picker = None;
         }
     }
@@ -520,11 +797,14 @@ impl AppsPane {
         let Some(src) = self.picker.as_mut().and_then(ApkPicker::chosen) else {
             return false;
         };
-        if let Some(p) = &self.picker {
+        if let Some(p) = &mut self.picker {
             self.last_pc_dir = Some(p.pc_path.clone());
             self.last_phone_dir = Some(p.phone_path.clone());
+            p.finder_pc.stop();
+            p.finder_phone.stop();
         }
         self.picker = None;
+        self.remember_src(&src);
         if let Some(a) = self.install_src(jobs, key, dev, src) {
             self.pending_ask = Some(a);
         }
@@ -554,8 +834,12 @@ impl AppsPane {
             }
             delayed_spinner(ui, self.loading_since);
             let l = ui.label("Search:");
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(200.0))
+            let r = ui
+                .add(egui::TextEdit::singleline(&mut self.filter).desired_width(200.0))
                 .labelled_by(l.id);
+            if std::mem::take(&mut self.focus_search) {
+                r.request_focus();
+            }
             ui.checkbox(&mut self.show_system, "System apps");
         });
         ui.horizontal_wrapped(|ui| {

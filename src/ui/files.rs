@@ -14,6 +14,11 @@
 //! - Columns that sort, hidden files, a breadcrumb, back/forward/up,
 //!   refresh, a filter, the keyboard (arrows, Enter, Backspace, Alt+arrows,
 //!   Ctrl+A, F2, F7, Del/F8).
+//! - 0.2.1 (ui::quickfind): typing a name's first letters jumps to it;
+//!   Ctrl+F the filter (wildcards); "Search subfolders" on a worker, its
+//!   results in the pane - Enter or a double click opens a result's folder
+//!   with it selected, and every action works on them as on a folder's
+//!   rows; Tab completes a folder's name in the path field.
 //!
 //! Listings come from workers and replace the old one only when they are
 //! there (no blank flash). Dragging out of the window to the desktop is
@@ -34,6 +39,7 @@ use egui::{Key, Modifiers, RichText, Ui};
 
 use super::filelist::{self, Entry, Listing, TableOut};
 use super::phones::{self, PhoneTag};
+use super::quickfind::{self, Finder};
 use super::{AskAction, AskOut, delayed_spinner, error_label};
 use crate::fileops::{Dest, FileJob, OtherPhone, Srcs};
 use crate::jobs::{DeviceKey, Jobs, ListTo, Pane};
@@ -113,6 +119,8 @@ pub struct PeerView {
     pub seq: u64,
     /// Its first listing was asked for.
     started: bool,
+    /// Its quick search (0.2.1).
+    pub finder: Finder,
 }
 
 impl PeerView {
@@ -129,6 +137,7 @@ impl PeerView {
             fresh: true,
             seq: row_id(),
             started: false,
+            finder: Finder::default(),
         }
     }
 
@@ -236,6 +245,14 @@ pub struct FilesPane {
     pub peer: Option<PeerView>,
     /// The connected phones, as the window gave them this frame.
     tags: Vec<PhoneTag>,
+    /// The quick searches of this computer's pane and the phone's (0.2.1;
+    /// the other phone's is its [`PeerView::finder`]).
+    pub finder_pc: Finder,
+    pub finder_phone: Finder,
+    /// A text field had the keys at the end of the last frame: an Esc or
+    /// an Enter in it (egui takes the field's focus away before the frame
+    /// sees the key) is the field's, never the list's.
+    field_keys: bool,
 }
 
 /// The file the preview shows (or a rename's).
@@ -393,7 +410,218 @@ impl FilesPane {
                 && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
             peer: None,
             tags: Vec::new(),
+            finder_pc: Finder::default(),
+            finder_phone: Finder::default(),
+            field_keys: false,
         }
+    }
+
+    /// A pane's quick search (None: no other phone shown).
+    pub fn finder(&mut self, side: Side) -> Option<&mut Finder> {
+        match side {
+            Side::Pc => Some(&mut self.finder_pc),
+            Side::Phone => Some(&mut self.finder_phone),
+            Side::Other => self.peer.as_mut().map(|p| &mut p.finder),
+        }
+    }
+
+    /// Ctrl+F: the focused pane's filter field takes the keyboard.
+    pub fn focus_filter(&mut self) {
+        let side = self.focus;
+        if let Some(f) = self.finder(side) {
+            f.focus_filter = true;
+        }
+    }
+
+    /// Whether a pane shows a search's results.
+    pub fn found_shown(&self, side: Side) -> bool {
+        match side {
+            Side::Pc => self.local.is_found(),
+            Side::Phone => self.remote.is_found(),
+            Side::Other => self.peer.as_ref().is_some_and(|p| p.listing.is_found()),
+        }
+    }
+
+    /// "Search subfolders" (or Enter in the filter): the pane's filter
+    /// searched for below its folder, on a worker.
+    pub fn start_search(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, side: Side) {
+        let hidden = self.show_hidden;
+        let (pattern, at) = match side {
+            Side::Pc => (
+                self.local.filter.clone(),
+                ops::SearchIn::Pc(self.local_path.clone()),
+            ),
+            Side::Phone => (
+                self.remote.filter.clone(),
+                ops::SearchIn::Phone(dev.clone(), self.remote_path.clone()),
+            ),
+            Side::Other => {
+                let Some(p) = &self.peer else { return };
+                let Some(d) = p.dev.clone() else {
+                    self.note = Some("The other phone is not ready: not searched.".into());
+                    return;
+                };
+                (
+                    p.listing.filter.clone(),
+                    ops::SearchIn::Phone(d, p.path.clone()),
+                )
+            }
+        };
+        let q = crate::search::Query::new(&pattern, hidden, false);
+        if q.is_empty() {
+            self.note = Some("Type a name or a pattern (*.jpg) in the filter first.".into());
+            return;
+        }
+        self.focus = side;
+        let Some(f) = self.finder(side) else { return };
+        let (seq, cancel) = f.begin(&pattern);
+        ops::search(jobs, key.clone(), seq, at, q, cancel);
+    }
+
+    /// The search's results closed: the folder again (with what was
+    /// selected in it).
+    pub fn close_search(&mut self, side: Side) {
+        if let Some(f) = self.finder(side) {
+            f.reset();
+        }
+        match side {
+            Side::Pc => {
+                self.local.end_found();
+            }
+            Side::Phone => {
+                self.remote.end_found();
+            }
+            Side::Other => {
+                if let Some(p) = &mut self.peer {
+                    p.listing.end_found();
+                }
+            }
+        }
+    }
+
+    /// The searches whose results are shown, made again (after a copy, a
+    /// move, a delete, a rename: what they show may have changed). The
+    /// selection stays on the same entries.
+    fn search_again(&mut self, jobs: &Jobs, key: &DeviceKey, dev: Option<&Device>) {
+        for side in [Side::Pc, Side::Phone, Side::Other] {
+            self.search_again_on(jobs, key, dev, side);
+        }
+    }
+
+    /// [`FilesPane::search_again`] of one pane (its results shown).
+    fn search_again_on(&mut self, jobs: &Jobs, key: &DeviceKey, dev: Option<&Device>, side: Side) {
+        if !self.found_shown(side) {
+            return;
+        }
+        let Some(pattern) = self.finder(side).and_then(|f| f.pattern.clone()) else {
+            return;
+        };
+        let at = match side {
+            Side::Pc => ops::SearchIn::Pc(self.local_path.clone()),
+            Side::Phone => match dev {
+                Some(d) => ops::SearchIn::Phone(d.clone(), self.remote_path.clone()),
+                None => return,
+            },
+            Side::Other => match self.peer.as_ref().and_then(|p| Some((p.dev.clone()?, p))) {
+                Some((d, p)) => ops::SearchIn::Phone(d, p.path.clone()),
+                None => return,
+            },
+        };
+        let q = crate::search::Query::new(&pattern, self.show_hidden, false);
+        if let Some(f) = self.finder(side) {
+            let (seq, cancel) = f.begin(&pattern);
+            ops::search(jobs, key.clone(), seq, at, q, cancel);
+        }
+    }
+
+    /// A search's progress (false: not one of these panes').
+    pub fn search_progress(&mut self, seq: u64, found: usize, looked: usize) -> bool {
+        self.finder_pc.progress(seq, found, looked)
+            || self.finder_phone.progress(seq, found, looked)
+            || self
+                .peer
+                .as_mut()
+                .is_some_and(|p| p.finder.progress(seq, found, looked))
+    }
+
+    /// A search's results: into the pane that asked (a re-run keeps the
+    /// selection by name). The result back when it is none of these
+    /// panes' (the APK browser's).
+    pub fn search_done(
+        &mut self,
+        seq: u64,
+        result: Result<crate::search::SearchHits, String>,
+    ) -> Option<Result<crate::search::SearchHits, String>> {
+        use crate::search::FoundItems;
+        let side = if self.finder_pc.finished(seq, &result) {
+            Side::Pc
+        } else if self.finder_phone.finished(seq, &result) {
+            Side::Phone
+        } else if self
+            .peer
+            .as_mut()
+            .is_some_and(|p| p.finder.finished(seq, &result))
+        {
+            Side::Other
+        } else {
+            return Some(result);
+        };
+        let Ok(hits) = result else { return None };
+        match (side, hits.items) {
+            (Side::Pc, FoundItems::Pc(p)) => self.local.refresh_prepared(p),
+            (Side::Phone, FoundItems::Phone(p)) => self.remote.refresh_prepared(p),
+            (Side::Other, FoundItems::Phone(p)) => {
+                if let Some(v) = &mut self.peer {
+                    v.listing.refresh_prepared(p);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    /// A result opened (Enter, a double click): its folder, with it
+    /// selected once listed.
+    fn reveal(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, side: Side, i: usize) {
+        match side {
+            Side::Pc => {
+                let Some(e) = self.local.items.get(i) else {
+                    return;
+                };
+                let (Some(dir), Some(name)) = (e.path.parent(), e.path.file_name()) else {
+                    return;
+                };
+                let (dir, name) = (
+                    dir.to_path_buf(),
+                    name.to_string_lossy().into_owned().into_bytes(),
+                );
+                self.close_search(side);
+                self.go_local(jobs, key, dir);
+                self.finder_pc.select = Some(name);
+            }
+            Side::Phone => {
+                let Some(e) = self.remote.items.get(i) else {
+                    return;
+                };
+                let full = files::join(&self.remote.dir, &e.name);
+                self.close_search(side);
+                self.go_remote(jobs, key, dev, files::parent(&full));
+                self.finder_phone.select = Some(files::base_name(&full).to_vec());
+            }
+            Side::Other => {
+                let Some(v) = &self.peer else { return };
+                let Some(e) = v.listing.items.get(i) else {
+                    return;
+                };
+                let full = files::join(&v.listing.dir, &e.name);
+                self.close_search(side);
+                self.go_peer(jobs, key, files::parent(&full));
+                if let Some(v) = &mut self.peer {
+                    v.finder.select = Some(files::base_name(&full).to_vec());
+                }
+            }
+        }
+        self.focus = side;
     }
 
     /// The left pane: this computer, or the other phone it shows.
@@ -416,6 +644,12 @@ impl FilesPane {
     /// The left pane shows another phone (`Some`) or this computer (`None`);
     /// the other phone's folder is its storage at first.
     pub fn show_left(&mut self, t: Option<&PhoneTag>) {
+        // (the pane that goes: its search stopped)
+        if let Some(p) = &mut self.peer
+            && t.is_none_or(|t| t.key != p.key)
+        {
+            p.finder.stop();
+        }
         match t {
             Some(t) if self.peer.as_ref().is_some_and(|p| p.key == t.key) => {}
             Some(t) => {
@@ -499,8 +733,10 @@ impl FilesPane {
     fn list_local(&mut self, jobs: &Jobs, key: &DeviceKey, path: PathBuf) {
         if path != self.local_path {
             // (until the new folder's listing comes, nothing is selected:
-            // 012-robustness M1)
+            // 012-robustness M1; a search's results are the old folder's)
             self.local.going();
+            self.finder_pc.reset();
+            self.finder_pc.select = None;
         }
         // (one listing of a folder in flight: a refresh while it runs is
         // done once it is back - a folder that does not answer no longer
@@ -555,6 +791,8 @@ impl FilesPane {
         let Some(p) = &mut self.peer else { return };
         if path != p.path {
             p.listing.going();
+            p.finder.reset();
+            p.finder.select = None;
         }
         p.fresh |= path != p.path;
         p.edit = String::from_utf8_lossy(&path).into_owned();
@@ -602,6 +840,7 @@ impl FilesPane {
                 p.listing.dir = path;
                 p.fresh = false;
                 p.listing.error = None;
+                select_named(&mut p.listing, &mut p.finder);
             }
             Err(e) => p.listing.failed(path, e),
         }
@@ -612,6 +851,8 @@ impl FilesPane {
             // (until the new folder's listing comes, nothing is selected -
             // no action names an old row under the new path: 012-robustness M1)
             self.remote.going();
+            self.finder_phone.reset();
+            self.finder_phone.select = None;
         }
         self.remote_fresh |= path != self.remote_path;
         self.remote_edit = String::from_utf8_lossy(&path).into_owned();
@@ -709,6 +950,9 @@ impl FilesPane {
     }
 
     fn refresh(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, side: Side) {
+        if self.found_shown(side) {
+            self.search_again_on(jobs, key, Some(dev), side);
+        }
         match side {
             Side::Pc => self.list_local(jobs, key, self.local_path.clone()),
             Side::Phone => self.list_remote(jobs, key, dev, self.remote_path.clone()),
@@ -731,6 +975,7 @@ impl FilesPane {
         if let Some(p) = self.peer.as_ref().map(|v| v.path.clone()) {
             self.list_peer(jobs, key, p);
         }
+        self.search_again(jobs, key, dev);
     }
 
     pub fn local_listed(
@@ -761,6 +1006,7 @@ impl FilesPane {
                 self.local.dir = dir;
                 self.local_fresh = false;
                 self.local.error = None;
+                select_named(&mut self.local, &mut self.finder_pc);
             }
             // (no rows of another folder stay under this path)
             Err(e) => self.local.failed(dir, e),
@@ -787,6 +1033,7 @@ impl FilesPane {
                 self.remote.dir = path;
                 self.remote_fresh = false;
                 self.remote.error = None;
+                select_named(&mut self.remote, &mut self.finder_phone);
             }
             // (no rows of another folder stay under this path:
             // 012-robustness M1)
@@ -835,6 +1082,7 @@ impl FilesPane {
                 t.cancel.cancel();
             }
         }
+        self.finder_phone.stop();
         if let Some(p) = &self.props {
             p.cancel.cancel();
         }
@@ -848,6 +1096,11 @@ impl FilesPane {
                 t.cancel.cancel();
             }
         }
+        if let Some(p) = &mut self.peer
+            && &p.key == other
+        {
+            p.finder.stop();
+        }
     }
 
     pub fn cancel_all(&mut self) {
@@ -855,6 +1108,11 @@ impl FilesPane {
             if t.result.is_none() {
                 t.cancel.cancel();
             }
+        }
+        self.finder_pc.stop();
+        self.finder_phone.stop();
+        if let Some(p) = &mut self.peer {
+            p.finder.stop();
         }
         if let Some(p) = &self.props {
             p.cancel.cancel();
@@ -1332,10 +1590,11 @@ impl FilesPane {
                         .first()
                         .and_then(|&i| self.remote.items.get(i))
                 {
+                    // (a search's entry: its own name, not its path below)
                     self.rename = Some((
                         side,
                         Target::Phone(files::join(&self.remote.dir, &e.name), 0),
-                        String::from_utf8_lossy(&e.name).into_owned(),
+                        String::from_utf8_lossy(filelist::base_of(&e.name)).into_owned(),
                     ));
                 }
             }
@@ -1347,7 +1606,11 @@ impl FilesPane {
                         .first()
                         .and_then(|&i| self.local.items.get(i))
                 {
-                    self.rename = Some((side, Target::Pc(e.path.clone()), e.name.clone()));
+                    self.rename = Some((
+                        side,
+                        Target::Pc(e.path.clone()),
+                        String::from_utf8_lossy(filelist::base_of(e.name.as_bytes())).into_owned(),
+                    ));
                 }
             }
             Side::Other => {
@@ -1362,7 +1625,7 @@ impl FilesPane {
                     self.rename = Some((
                         side,
                         Target::Other(files::join(&v.listing.dir, &e.name), 0),
-                        String::from_utf8_lossy(&e.name).into_owned(),
+                        String::from_utf8_lossy(filelist::base_of(&e.name)).into_owned(),
                     ));
                 }
             }
@@ -1485,8 +1748,10 @@ impl FilesPane {
         self.remote.show_hidden = self.show_hidden;
         // (the ".." row: the setting, and only where there is a parent -
         // never at / or a drive's root; the other phone's pane too)
-        self.local.up = self.up_row && self.local_path.parent().is_some();
-        self.remote.up = self.up_row && self.remote_path.as_slice() != b"/";
+        // (a search's results have none: they are no folder)
+        self.local.up = self.up_row && self.local_path.parent().is_some() && !self.local.is_found();
+        self.remote.up =
+            self.up_row && self.remote_path.as_slice() != b"/" && !self.remote.is_found();
         if !self.local.up {
             self.local.up_cursor = false;
         }
@@ -1495,7 +1760,7 @@ impl FilesPane {
         }
         if let Some(p) = &mut self.peer {
             p.listing.show_hidden = self.show_hidden;
-            p.listing.up = self.up_row && p.path.as_slice() != b"/";
+            p.listing.up = self.up_row && p.path.as_slice() != b"/" && !p.listing.is_found();
             if !p.listing.up {
                 p.listing.up_cursor = false;
             }
@@ -1550,6 +1815,7 @@ impl FilesPane {
         self.transfer_list(ui);
         self.props_window(ui.ctx());
         self.local_delete_dialog(ui.ctx(), jobs, key);
+        self.field_keys = ui.ctx().text_edit_focused();
     }
 
     /// Selects one row (the phone's side or this computer's), as a click.
@@ -1861,6 +2127,7 @@ impl FilesPane {
         // (typing in a field, or a question open: its keys are its own - a
         // row or a button with egui's focus is not typing: 012-ui L1)
         if ui.ctx().text_edit_focused()
+            || std::mem::take(&mut self.field_keys)
             || ui.memory(|m| m.top_modal_layer().is_some())
             || self.new_folder.is_some()
             || self.rename.is_some()
@@ -1965,7 +2232,35 @@ impl FilesPane {
             self.forward(jobs, key, dev, side);
         }
         if k(Key::ArrowUp, Modifiers::ALT) || k(Key::Backspace, Modifiers::NONE) {
-            self.up(jobs, key, dev, side);
+            // (a search's results: back to their folder first)
+            if self.found_shown(side) {
+                self.close_search(side);
+            } else {
+                self.up(jobs, key, dev, side);
+            }
+        }
+        // Esc: a search's results closed, else the filter emptied
+        if k(Key::Escape, Modifiers::NONE) {
+            if self.found_shown(side) || self.finder(side).is_some_and(|f| f.is_running()) {
+                self.close_search(side);
+            } else {
+                match side {
+                    Side::Pc => {
+                        self.local.filter.clear();
+                        self.local.forget_typed();
+                    }
+                    Side::Phone => {
+                        self.remote.filter.clear();
+                        self.remote.forget_typed();
+                    }
+                    Side::Other => {
+                        if let Some(p) = &mut self.peer {
+                            p.listing.filter.clear();
+                            p.listing.forget_typed();
+                        }
+                    }
+                }
+            }
         }
         let page = match side {
             Side::Pc => self.local.page(),
@@ -2045,6 +2340,21 @@ impl FilesPane {
                 ui.ctx().copy_text(text);
             }
         }
+        // the type-ahead: a name's first letters (unmodified printable
+        // keys only - every shortcut above has a modifier or is no text)
+        match side {
+            Side::Pc => {
+                quickfind::type_ahead(ui, &mut self.local);
+            }
+            Side::Phone => {
+                quickfind::type_ahead(ui, &mut self.remote);
+            }
+            Side::Other => {
+                if let Some(p) = &mut self.peer {
+                    quickfind::type_ahead(ui, &mut p.listing);
+                }
+            }
+        }
         if k(Key::I, Modifiers::COMMAND)
             && let Some(i) = row
             && let Some(src) = self.apks(side, i)
@@ -2064,6 +2374,11 @@ impl FilesPane {
 
     /// A double click or Enter: a folder opened, a file previewed.
     fn open(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, side: Side, i: usize) {
+        // (a search's result: its folder, with it selected)
+        if self.found_shown(side) {
+            self.reveal(jobs, key, dev, side, i);
+            return;
+        }
         match side {
             Side::Pc => {
                 let Some(e) = self.local.items.get(i) else {
@@ -2533,74 +2848,106 @@ impl FilesPane {
             }
             self.breadcrumb(ui, jobs, key, dev, side);
         });
+        let mut search = false;
         ui.horizontal(|ui| {
             let filter_w = 100.0;
-            let path_w = (ui.available_width() - filter_w - 60.0).max(80.0);
-            match side {
-                Side::Pc => {
-                    let r = ui
-                        .add(egui::TextEdit::singleline(&mut self.local_edit).desired_width(path_w))
-                        .on_hover_text("This computer's folder (Enter to go there)");
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        self.go_local(jobs, key, PathBuf::from(self.local_edit.clone()));
-                    }
-                    let l = ui.label("Filter:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.local.filter)
-                            .hint_text("name")
-                            .desired_width(filter_w),
-                    )
-                    .labelled_by(l.id)
-                    .on_hover_text("Show only names with this in them");
-                }
-                Side::Phone => {
-                    let r = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.remote_edit).desired_width(path_w),
+            let path_w = (ui.available_width() - filter_w - 96.0).max(80.0);
+            // (the path: Enter goes there, Tab completes a folder's name -
+            // ui::quickfind)
+            let go: Option<String> = match side {
+                Side::Pc => quickfind::path_field(
+                    ui,
+                    &mut self.local_edit,
+                    &self.local_path.display().to_string(),
+                    &self.local,
+                    true,
+                    "pc",
+                    path_w,
+                    "This computer's folder (Enter to go there, Tab completes a folder's name)",
+                    None,
+                ),
+                Side::Phone => quickfind::path_field(
+                    ui,
+                    &mut self.remote_edit,
+                    &String::from_utf8_lossy(&self.remote_path),
+                    &self.remote,
+                    false,
+                    "phone",
+                    path_w,
+                    "The phone's folder (Enter to go there, Tab completes a folder's name)",
+                    None,
+                ),
+                Side::Other => match &mut self.peer {
+                    Some(p) => {
+                        let listed = String::from_utf8_lossy(&p.path).into_owned();
+                        quickfind::path_field(
+                            ui,
+                            &mut p.edit,
+                            &listed,
+                            &p.listing,
+                            false,
+                            "other",
+                            path_w,
+                            "The other phone's folder (Enter to go there, Tab completes a folder's name)",
+                    None,
                         )
-                        .on_hover_text("The phone's folder (Enter to go there)");
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        let p = self.remote_edit.clone().into_bytes();
-                        if p.starts_with(b"/") {
-                            self.go_remote(jobs, key, dev, p);
-                        }
                     }
-                    let l = ui.label("Filter:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.remote.filter)
-                            .hint_text("name")
-                            .desired_width(filter_w),
-                    )
-                    .labelled_by(l.id)
-                    .on_hover_text("Show only names with this in them");
-                }
-                Side::Other => {
-                    let mut go = None;
-                    if let Some(p) = &mut self.peer {
-                        let r = ui
-                            .add(egui::TextEdit::singleline(&mut p.edit).desired_width(path_w))
-                            .on_hover_text("The other phone's folder (Enter to go there)");
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                            let to = p.edit.clone().into_bytes();
-                            if to.starts_with(b"/") {
-                                go = Some(to);
+                    None => None,
+                },
+            };
+            let (filter, finder) = match side {
+                Side::Pc => (&mut self.local.filter, &mut self.finder_pc),
+                Side::Phone => (&mut self.remote.filter, &mut self.finder_phone),
+                Side::Other => match &mut self.peer {
+                    Some(p) => (&mut p.listing.filter, &mut p.finder),
+                    None => return,
+                },
+            };
+            let id = match side {
+                Side::Pc => "pc",
+                Side::Phone => "phone",
+                Side::Other => "other",
+            };
+            if quickfind::filter_field(ui, filter, finder, id, filter_w, false) {
+                search = true;
+            }
+            if quickfind::search_button(ui, !filter.trim().is_empty(), true, false) {
+                search = true;
+            }
+            if let Some(to) = go {
+                match side {
+                    Side::Pc => self.go_local(jobs, key, PathBuf::from(to)),
+                    Side::Phone | Side::Other => {
+                        let mut p = to.into_bytes();
+                        while p.len() > 1 && p.ends_with(b"/") {
+                            p.pop();
+                        }
+                        if p.starts_with(b"/") {
+                            if side == Side::Other {
+                                self.go_peer(jobs, key, p);
+                            } else {
+                                self.go_remote(jobs, key, dev, p);
                             }
                         }
-                        let l = ui.label("Filter:");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut p.listing.filter)
-                                .hint_text("name")
-                                .desired_width(filter_w),
-                        )
-                        .labelled_by(l.id)
-                        .on_hover_text("Show only names with this in them");
-                    }
-                    if let Some(to) = go {
-                        self.go_peer(jobs, key, to);
                     }
                 }
             }
         });
+        if search {
+            self.start_search(jobs, key, dev, side);
+        }
+        // (a search running, or its results shown: its line)
+        let shown = self.found_shown(side);
+        let mut search_line = 0.0;
+        if let Some(f) = self.finder(side)
+            && (f.running.is_some() || f.done.is_some() || shown)
+        {
+            let r = ui.horizontal(|ui| quickfind::search_status(ui, f, shown));
+            search_line = r.response.rect.height() + ui.spacing().item_spacing.y;
+            if r.inner.close {
+                self.close_search(side);
+            }
+        }
         if side != Side::Pc {
             ui.horizontal_wrapped(|ui| {
                 for (label, path) in [
@@ -2635,7 +2982,8 @@ impl FilesPane {
         }
         // the desktop's files held over the window: the pane they would go to
         let os_hover = ui.input(|i| !i.raw.hovered_files.is_empty());
-        let table_h = (h - if side == Side::Pc { 96.0 } else { 120.0 }).max(80.0);
+        // (a search's line takes its room from the table)
+        let table_h = (h - if side == Side::Pc { 96.0 } else { 120.0 } - search_line).max(80.0);
         let mut acts: Vec<Act> = Vec::new();
         let clip = self.clip.is_some();
         let several = phones.iter().filter(|t| t.dev.is_some()).count() > 1;
@@ -2801,6 +3149,16 @@ impl FilesPane {
                 }
             }
             ui.label(RichText::new(t).weak());
+            // (the type-ahead's letters, or that no name starts so)
+            match side {
+                Side::Pc => quickfind::typed_note(ui, &self.local),
+                Side::Phone => quickfind::typed_note(ui, &self.remote),
+                Side::Other => {
+                    if let Some(p) = &self.peer {
+                        quickfind::typed_note(ui, &p.listing);
+                    }
+                }
+            }
             if let Some(h) = &self.hint
                 && focused_hint(side, h)
             {
@@ -3624,4 +3982,15 @@ fn crumbs_shown_from(ui: &Ui, crumbs: &[(String, Dest)]) -> usize {
         used += widths[first];
     }
     first
+}
+
+/// A search's result opened: once its folder is listed, it is selected
+/// (and scrolled to); gone meanwhile - nothing.
+fn select_named<T: Entry>(l: &mut Listing<T>, f: &mut Finder) {
+    if let Some(name) = f.select.take()
+        && let Some(i) = l.index_of(&name)
+    {
+        l.click(i, Modifiers::NONE);
+        l.reveal_cursor();
+    }
 }

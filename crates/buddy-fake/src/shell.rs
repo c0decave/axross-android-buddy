@@ -664,6 +664,30 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
+        "ls" if args.iter().any(|a| a == b"-R") => {
+            let all = args.iter().any(|a| a == b"-a");
+            let mut status = 0;
+            for dir in operands(args) {
+                let mut p = ph.lock().unwrap();
+                match crate::findexpr::ls_r(&p, &dir, all) {
+                    Some((t, n)) => {
+                        p.find_names += n;
+                        drop(p);
+                        for chunk in t.chunks(4096) {
+                            sink.out(chunk)?;
+                        }
+                    }
+                    None => {
+                        drop(p);
+                        sink.err(
+                            format!("ls: {}: No such file or directory\n", s(&dir)).as_bytes(),
+                        )?;
+                        status = 1;
+                    }
+                }
+            }
+            Ok(status)
+        }
         "ls" => {
             let mut status = 0;
             for dir in operands(args) {
@@ -1018,6 +1042,33 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                     Ok(1)
                 }
             }
+        }
+        "find" if ph.lock().unwrap().no_find => {
+            sink.err(b"/system/bin/sh: find: not found\n")?;
+            Ok(127)
+        }
+        // (the quick search's find: names, -print0 - crate::findexpr)
+        "find" if !args.iter().any(|a| a == b"-size") => {
+            let (out, status) = {
+                let mut p = ph.lock().unwrap();
+                let r = crate::findexpr::find(&p, args);
+                if let Ok((_, n)) = &r {
+                    p.find_names += n;
+                }
+                match r {
+                    Ok((out, _)) => (out, 0),
+                    Err(e) => (e.into_bytes(), 1),
+                }
+            };
+            if status == 0 {
+                // (as it comes, in pieces: a reader may stop early)
+                for chunk in out.chunks(4096) {
+                    sink.out(chunk)?;
+                }
+            } else {
+                sink.err(&out)?;
+            }
+            Ok(status)
         }
         "find" => {
             let root = args.first().cloned().unwrap_or_default();

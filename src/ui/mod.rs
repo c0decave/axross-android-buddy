@@ -28,6 +28,7 @@ pub mod multi;
 pub mod nav;
 pub mod network;
 pub mod phones;
+pub mod quickfind;
 pub mod screen;
 pub mod shell;
 pub mod tools;
@@ -724,6 +725,26 @@ impl App {
                         crate::jobs::ListTo::Peer(seq) => s.files.peer_listed(seq, path, result),
                         _ => s.files.remote_listed(path, result),
                     }
+                }
+            }
+            Event::SearchProgress {
+                key,
+                seq,
+                found,
+                looked,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&key)
+                    && !s.files.search_progress(seq, found, looked)
+                {
+                    s.apps.search_progress(seq, found, looked);
+                }
+            }
+            Event::SearchDone { key, seq, result } => {
+                // (the Files tab's panes, else the APK browser's)
+                if let Some(s) = self.sessions.get_mut(&key)
+                    && let Some(r) = s.files.search_done(seq, result)
+                {
+                    s.apps.search_done(seq, r);
                 }
             }
             Event::FolderSize { key, id, result } => {
@@ -1509,6 +1530,18 @@ impl App {
             {
                 st.apk_phone_folder = Some(t.to_owned());
             }
+            st.apk_recent_pc = s
+                .apps
+                .recent_pc
+                .iter()
+                .filter_map(|p| p.to_str().map(str::to_owned))
+                .collect();
+            st.apk_recent_phone = s
+                .apps
+                .recent_phone
+                .iter()
+                .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
+                .collect();
         }
         if self.settings != self.saved {
             if self.save_due.is_none() {
@@ -2630,6 +2663,23 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+Enter", "Files: properties"),
     ("Ctrl+Shift+C", "Files: copy the path"),
     ("Ctrl+I", "Files: install the APK on this phone"),
+    (
+        "a … z, 0 … 9",
+        "Files and the APK browser: jump to the first name that starts with what is typed (again: the next one)",
+    ),
+    (
+        "Ctrl+F",
+        "Files and the APK browser: the filter (* and ? are wildcards)",
+    ),
+    (
+        "Enter in the filter",
+        "Files: search the subfolders (the APK browser: find APKs in them)",
+    ),
+    (
+        "Esc",
+        "Files: close a search's results, else empty the filter",
+    ),
+    ("Tab in a path field", "Files: complete a folder's name"),
 ];
 
 /// The shortcuts as a list (the Help menu's), and where the hidden files
@@ -2648,7 +2698,7 @@ pub fn shortcuts(ui: &mut Ui) {
     ui.separator();
     ui.label(
         RichText::new(
-            "Hidden files (names with a dot first): the \"Hidden files\" box above the Files tab's panes. The \"..\" row: Settings → File manager.",
+            "Hidden files (names with a dot first): the \"Hidden files\" box above the Files tab's panes. The \"..\" row: Settings → File manager. The jump to a name takes only keys without Ctrl, ⌘ or Alt: every shortcut keeps its meaning.",
         )
         .weak(),
     );
@@ -2741,6 +2791,18 @@ fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
         .clone()
         .filter(|p| p.starts_with('/'))
         .map(String::into_bytes);
+    s.apps.recent_pc = st
+        .apk_recent_pc
+        .iter()
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .collect();
+    s.apps.recent_phone = st
+        .apk_recent_phone
+        .iter()
+        .filter(|p| p.starts_with('/'))
+        .map(|p| p.clone().into_bytes())
+        .collect();
     // ("overwrite" is never a start's default: chosen once for one copy,
     // it replaced files days later without a question - 012-ui L3)
     s.files.conflict = match st.conflict.as_str() {

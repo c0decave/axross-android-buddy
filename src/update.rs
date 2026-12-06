@@ -162,8 +162,59 @@ pub fn parse_keys(text: &str) -> Vec<[u8; 32]> {
         .filter_map(|l| l.split_whitespace().next())
         .filter_map(base64_decode)
         .filter_map(|k| <[u8; 32]>::try_from(k.as_slice()).ok())
-        .filter(|k| *k != [0u8; 32])
+        .filter(|k| !weak_key(k))
         .collect()
+}
+
+/// The small-order points of Ed25519 (orders 1, 2, 4 and 8), encoded with
+/// the sign bit cleared (the libsodium list; axross-shared release-spec,
+/// SPEC.md R6). A key whose encoding, sign bit masked, is one of these
+/// lets anyone forge a signature without a private key (`R` a small-order
+/// point, `S` = 0) - and ring accepts such a forgery.
+const SMALL_ORDER: [[u8; 32]; 5] = [
+    // order 4: y = 0
+    [0; 32],
+    // the identity, y = 1
+    [
+        0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0,
+    ],
+    // order 8
+    [
+        0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0, 0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98,
+        0xf0, 0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39, 0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53,
+        0xfc, 0x05,
+    ],
+    // order 8
+    [
+        0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f, 0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67,
+        0x0f, 0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6, 0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac,
+        0x03, 0x7a,
+    ],
+    // order 2: y = p - 1
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
+/// Whether an Ed25519 public key must never be used to verify (SPEC.md
+/// R6): a point of small order whatever its sign bit (the all-zero
+/// placeholder among them), or a non-canonical encoding (y, the low 255
+/// bits, at least p = 2^255 - 19). That is all 14 weak keys of the
+/// reviewed list - the 8 small-order points and the 6 non-canonical
+/// encodings of small-order points - and every other non-canonical one.
+pub fn weak_key(key: &[u8; 32]) -> bool {
+    let mut masked = *key;
+    masked[31] &= 0x7f;
+    if SMALL_ORDER.contains(&masked) {
+        return true;
+    }
+    // y >= p: p is 0x7fff...ffed little-endian, so y >= p exactly when
+    // bytes 1..31 are all 0xff, byte 31 (masked) is 0x7f and byte 0 is
+    // at least 0xed
+    masked[31] == 0x7f && masked[1..31].iter().all(|&b| b == 0xff) && masked[0] >= 0xed
 }
 
 /// The keys a release's `SHA256SUMS` may be signed with.
@@ -912,8 +963,16 @@ pub fn verify_signature(data: &[u8], signature: &[u8], keys: &[[u8; 32]]) -> Res
             signature.len()
         ));
     }
-    let ok = keys.iter().filter(|k| **k != [0u8; 32]).any(|key| {
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+    // (a weak key is skipped, never used: with one, anyone can forge a
+    // signature that ring accepts - SPEC.md R6; none left: refused)
+    let usable: Vec<&[u8; 32]> = keys.iter().filter(|k| !weak_key(k)).collect();
+    if usable.is_empty() {
+        return Err(format!(
+            "no usable release key is pinned (an all-zero, small-order or non-canonical key is none): {SUMS_NAME} not trusted"
+        ));
+    }
+    let ok = usable.iter().any(|key| {
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &key[..])
             .verify(data, signature)
             .is_ok()
     });

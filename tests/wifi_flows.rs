@@ -338,13 +338,14 @@ fn a_drop_is_reconnected_and_followed_but_a_disconnect_is_not() {
             .iter()
             .any(|e| e.serial == "192.168.1.20:37123" && e.state.usable())
     });
-    assert!(
-        g.app
-            .conn_log
+    // (the connection log's line comes with the worker's word, a frame or
+    // more after the device list shows the phone: macOS CI looked between)
+    g.until(Duration::from_secs(10), "the reconnect logged", |a| {
+        a.conn_log
             .about("192.168.1.20:37123", 5)
             .iter()
             .any(|n| n.text.contains("reconnected over Wi-Fi"))
-    );
+    });
     // the selection followed it to its new serial, its identity checked
     g.until(Duration::from_secs(10), "followed and opened", |a| {
         a.selected

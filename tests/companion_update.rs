@@ -271,9 +271,11 @@ impl Drop for World {
 #[test]
 fn a_signed_release_is_offered_downloaded_kept_and_its_jars_trusted() {
     let w = World::new("ok");
-    let apk = w.publish(Publish::good("0.3.1"));
+    // (a version of its own: the verified releases are one list for the
+    // process, and the other tests publish 0.3.1 at the same time)
+    let apk = w.publish(Publish::good("0.3.7"));
     let offer = w.check().unwrap().expect("an offer");
-    assert_eq!(offer.version, Version(0, 3, 1));
+    assert_eq!(offer.version, Version(0, 3, 7));
     assert_eq!(offer.apk_sha256, sha256(&apk));
     assert_eq!(offer.jars.len(), 1);
     let v = w.download(&offer).unwrap();
@@ -282,7 +284,7 @@ fn a_signed_release_is_offered_downloaded_kept_and_its_jars_trusted() {
     // kept, and read again only with its signature checked
     let kept = cu::read_cache(&w.root, &w.source().keys);
     assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].sums.version, Version(0, 3, 1));
+    assert_eq!(kept[0].sums.version, Version(0, 3, 7));
     let again = cu::newest_cached(&w.root, &w.source().keys, &w.source().cert).unwrap();
     assert_eq!(again.apk, apk);
     // another key reads nothing
@@ -290,12 +292,12 @@ fn a_signed_release_is_offered_downloaded_kept_and_its_jars_trusted() {
     // a phone with this APK is a known release now
     assert_eq!(
         buddy_companion::setup::release_of(&hex(&sha256(&apk))),
-        Some("0.3.1")
+        Some("0.3.7")
     );
     // the helper jar of the installed release is trusted by the signed sums
     let (name, jar) = &v.jars[0];
-    assert!(cu::jar_listed("0.3.1", name, jar));
-    assert!(!cu::jar_listed("0.3.1", name, b"PK\x03\x04 another jar"));
+    assert!(cu::jar_listed("0.3.7", name, jar));
+    assert!(!cu::jar_listed("0.3.7", name, b"PK\x03\x04 another jar"));
     assert!(!cu::jar_listed("0.3.0", name, jar));
     // and the helpers' own check takes it, beside their pins
     assert!(cu::jar_trusted("audio", jar));

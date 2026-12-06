@@ -8,15 +8,15 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: 0.2.0**
-> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.0),
+> **Status: 0.2.1**
+> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.1),
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer
 > (USB and Wi-Fi), the device list (several phones at once), the screen
 > and remote control (H.264 with Cisco's OpenH264, the ADB fast mode, the
 > phone's sound), messenger apps, messages
 > and contacts, the companion's tab, the file manager (phone to phone
 > too), the network view, the Modem tab, certificates, apps, fastboot,
-> Logcat, the shell and device info work. 0.2.0 needs the companion
+> Logcat, the shell and device info work. 0.2.1 needs the companion
 > 0.3.1 (released; its APK and the ADB helpers - the phone audio's, the
 > fast mode's, the screen-off one - are pinned from its signed
 > `SHA256SUMS`). Still to come: the DNS observer app and

@@ -5,7 +5,7 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.2.1 - unreleased
+## 0.2.1 - 2026-12-06
 
 The file manager finds things fast: type a name's first letters to jump
 to it, Ctrl+F for the filter (now with `*` and `?`), and a search in the

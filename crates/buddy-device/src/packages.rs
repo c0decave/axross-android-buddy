@@ -189,7 +189,10 @@ pub fn installed_for(dev: &Device, package: &str, user: u32) -> Result<bool> {
             .lit("list")
             .lit("packages")
             .lit("--user")
-            .arg(&user.to_string())?,
+            .arg(&user.to_string())?
+            // (the package as the list's filter: a few lines, not all -
+            // the exact line is still what counts)
+            .arg(cmd::package(package)?)?,
         &Ctl::timeout(SHORT),
     )?;
     let want = format!("package:{package}");

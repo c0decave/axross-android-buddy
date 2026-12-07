@@ -35,9 +35,16 @@ struct T {
     rx: Receiver<Event>,
     dir: PathBuf,
     _ctx: egui::Context,
+    _turn: std::sync::MutexGuard<'static, ()>,
 }
 
+/// One test at a time (Windows CI, runs 47840592558 to 47860285158: twenty
+/// of these at once, each with its own fake server and its hundreds of
+/// connections, stalled the runner's loopback for minutes).
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn setup(name: &str, phone: Phone) -> T {
+    let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let f = FakeServer::start();
     let id = f.add_phone(name, phone);
     let dev = Device::open(
@@ -68,6 +75,7 @@ fn setup(name: &str, phone: Phone) -> T {
         rx,
         dir,
         _ctx: ctx,
+        _turn: turn,
     }
 }
 

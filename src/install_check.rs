@@ -478,7 +478,11 @@ pub fn read_installed(
         .ok_or_else(|| AdbError::Fail("the phone did not say its current user".into()))?;
     let system = dev
         .run_ok(
-            &Cmd::new("pm").lit("list").lit("packages").lit("-s"),
+            &Cmd::new("pm")
+                .lit("list")
+                .lit("packages")
+                .lit("-s")
+                .arg(cmd::package(package)?)?,
             &Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel),
         )?
         .stdout_text()

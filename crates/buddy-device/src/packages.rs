@@ -164,8 +164,26 @@ fn settle_install(dev: &Device, before: Option<HashSet<String>>, e: AdbError) ->
     ))
 }
 
+/// The phone's users (`pm list users`: `UserInfo{<id>:<name>:<flags>}`).
+/// Empty where none reads.
+pub fn users(dev: &Device) -> Result<Vec<u32>> {
+    let t = dev.text(&Cmd::new("pm").lit("list").lit("users"))?;
+    let mut out = Vec::new();
+    for l in t.lines() {
+        if let Some(rest) = l.split("UserInfo{").nth(1)
+            && let Some((n, _)) = rest.split_once(':')
+            && let Ok(n) = n.trim().parse::<u32>()
+            && !out.contains(&n)
+            && out.len() < 64
+        {
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
 /// Whether `package` is installed for `user` (`pm list packages --user`).
-fn installed_for(dev: &Device, package: &str, user: u32) -> Result<bool> {
+pub fn installed_for(dev: &Device, package: &str, user: u32) -> Result<bool> {
     let out = dev.run_ok(
         &Cmd::new("pm")
             .lit("list")
@@ -484,11 +502,33 @@ fn indent(l: &str) -> usize {
 /// one - refused, not guessed.
 pub fn parse_details(text: &str, package: &str) -> Result<Details> {
     let header = format!("Package [{package}]");
-    let starts: Vec<usize> = text
-        .lines()
+    let all: Vec<&str> = text.lines().collect();
+    // (only the "Packages:" section: an updated system app is listed again
+    // under "Hidden system packages:" - review 0.2.2 L-1)
+    let tops: Vec<usize> = all
+        .iter()
         .enumerate()
-        .filter(|(_, l)| l.trim_start().starts_with(&header))
+        .filter(|(_, l)| l.trim_end() == "Packages:")
         .map(|(i, _)| i)
+        .collect();
+    let (from, to) = match tops.as_slice() {
+        [] => (0, all.len()),
+        [t] => (
+            t + 1,
+            all[t + 1..]
+                .iter()
+                .position(|l| !l.trim().is_empty() && indent(l) == 0)
+                .map(|n| t + 1 + n)
+                .unwrap_or(all.len()),
+        ),
+        _ => {
+            return Err(AdbError::Protocol(
+                "dumpsys has its Packages section twice".into(),
+            ));
+        }
+    };
+    let starts: Vec<usize> = (from..to)
+        .filter(|&i| all[i].trim_start().starts_with(&header))
         .collect();
     let [start] = starts.as_slice() else {
         return Err(AdbError::Protocol(format!(
@@ -496,7 +536,7 @@ pub fn parse_details(text: &str, package: &str) -> Result<Details> {
             starts.len()
         )));
     };
-    let lines: Vec<&str> = text.lines().collect();
+    let lines = &all[..to];
     let base = indent(lines[*start]);
     let section: Vec<&str> = lines[start + 1..]
         .iter()
@@ -647,6 +687,20 @@ pub fn install_split(
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
+    let session = stage(dev, apks, opts, cancel, progress)?;
+    commit(dev, session)
+}
+
+/// An install session with these APKs written to the phone, not committed
+/// (0.2.2: everything is on the phone before an uninstall, the commit
+/// after it). Its number; on an error it is abandoned.
+pub fn stage(
+    dev: &Device,
+    apks: &[std::path::PathBuf],
+    opts: InstallOptions,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<u64> {
     if apks.is_empty() {
         return Err(AdbError::Refused("no APK".into()));
     }
@@ -678,6 +732,8 @@ pub fn install_split(
         .lit("install-create")
         .lit("-S")
         .arg(&total.to_string())?;
+    // (staged before an uninstall - review 0.2.2 M-1: the app is not
+    // there any more when it is committed, -r is harmless then)
     if opts.replace {
         create = create.lit("-r");
     }
@@ -721,6 +777,11 @@ pub fn install_split(
         }
         done += size;
     }
+    Ok(session)
+}
+
+/// A staged session committed: the install itself.
+pub fn commit(dev: &Device, session: u64) -> Result<()> {
     let before = snapshot(dev);
     dev.run(
         &Cmd::new("pm")
@@ -730,6 +791,16 @@ pub fn install_split(
     )
     .and_then(|out| success(&out.stdout, true))
     .or_else(|e| settle_install(dev, before, e))
+}
+
+/// A staged session dropped (its files removed by the phone).
+pub fn abandon(dev: &Device, session: u64) {
+    if let Ok(c) = Cmd::new("pm")
+        .lit("install-abandon")
+        .arg(&session.to_string())
+    {
+        let _ = dev.run(&c, &Ctl::timeout(SHORT));
+    }
 }
 
 /// The staging folder for an APK the package manager can't read where it
@@ -906,8 +977,33 @@ fn install_paths(
     .or_else(|e| settle_install(dev, before, e))
 }
 
+/// A local file's SHA-256 (hex).
+fn local_sha256(p: &Path) -> Result<String> {
+    let mut f = fs::File::open(p).map_err(|e| AdbError::Local(format!("{}: {e}", p.display())))?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n =
+            std::io::Read::read(&mut f, &mut buf).map_err(|e| AdbError::Local(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    Ok(ctx
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 /// An app's backup: its APKs and a `meta.json` (version, SHA-256 of each
-/// APK as the phone computed it).
+/// APK). Into a folder of its own, `<package>-<versionCode>` (or `-2`,
+/// `-3`, ... where that is there: never mixed with an older backup's
+/// files - review 0.2.2 M-2); each APK pulled is checked against the
+/// phone's SHA-256 of it (its `sha256sum`, toybox's, or the file read
+/// back), a difference an error.
 pub fn backup(
     dev: &Device,
     package: &str,
@@ -917,38 +1013,70 @@ pub fn backup(
 ) -> Result<PathBuf> {
     let d = details(dev, package).unwrap_or_default();
     let paths = apk_paths(dev, package)?;
-    let dir = into.join(format!(
+    let stem = format!(
         "{}-{}",
         cmd::package(package)?,
         d.version_code
             .map(|v| v.to_string())
             .unwrap_or_else(|| "unknown".into())
-    ));
-    fs::create_dir_all(&dir).map_err(|e| AdbError::Local(e.to_string()))?;
+    );
+    fs::create_dir_all(into).map_err(|e| AdbError::Local(e.to_string()))?;
+    let mut dir = None;
+    for n in 1..1000 {
+        let name = if n == 1 {
+            stem.clone()
+        } else {
+            format!("{stem}-{n}")
+        };
+        let p = into.join(name);
+        match fs::create_dir(&p) {
+            Ok(()) => {
+                dir = Some(p);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(AdbError::Local(format!("{}: {e}", p.display()))),
+        }
+    }
+    let dir = dir.ok_or_else(|| AdbError::Local("no free backup folder name".into()))?;
+    // (a backup that failed leaves no folder that looks like one)
+    let r = backup_into(dev, &d, &paths, package, &dir, cancel, on_progress);
+    if r.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    r.map(|_| dir)
+}
+
+fn backup_into(
+    dev: &Device,
+    d: &Details,
+    paths: &[Vec<u8>],
+    package: &str,
+    dir: &Path,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(&files::Progress),
+) -> Result<()> {
+    let phone = crate::between::sums_on(dev, paths, cancel)?;
     let mut sums = Vec::new();
-    for p in &paths {
-        files::pull(
-            dev,
-            p,
-            &dir,
-            files::Conflict::Overwrite,
-            cancel,
-            on_progress,
-        )?;
-        let sum = dev
-            .run_ok(
-                &Cmd::new("sha256sum").lit("--").path(p)?,
-                &Ctl::timeout(Duration::from_secs(60)),
-            )?
-            .stdout_text()
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_owned();
-        sums.push((
-            String::from_utf8_lossy(files::base_name(p)).into_owned(),
-            sum,
-        ));
+    for (p, want) in paths.iter().zip(phone) {
+        files::pull(dev, p, dir, files::Conflict::Overwrite, cancel, on_progress)?;
+        let name = String::from_utf8_lossy(files::base_name(p)).into_owned();
+        let (local, _) = files::local_name(files::base_name(p));
+        let got = local_sha256(&dir.join(local))?;
+        match want {
+            Some(w) if w.eq_ignore_ascii_case(&got) => {}
+            Some(_) => {
+                return Err(AdbError::Fail(format!(
+                    "{name} in the backup is not the phone's (its SHA-256 differs): the backup is not usable"
+                )));
+            }
+            None => {
+                return Err(AdbError::Fail(format!(
+                    "the phone's SHA-256 of {name} could not be read: the backup is not checked"
+                )));
+            }
+        }
+        sums.push((name, got));
     }
     let json = format!(
         "{{\n  \"package\": \"{}\",\n  \"version_name\": {},\n  \"version_code\": {},\n  \"apks\": [\n{}\n  ]\n}}\n",
@@ -967,7 +1095,7 @@ pub fn backup(
             .join(",\n")
     );
     fs::write(dir.join("meta.json"), json).map_err(|e| AdbError::Local(e.to_string()))?;
-    Ok(dir)
+    Ok(())
 }
 
 fn json_string(s: &str) -> String {
@@ -1085,6 +1213,32 @@ mod tests {
         );
         assert!(parse_details(&twice, "org.x.y").is_err());
         assert!(parse_details(real, "org.absent").is_err());
+    }
+
+    /// Review 0.2.2 L-1: an updated system app is listed twice - under
+    /// "Packages:" and "Hidden system packages:"; the first is the one.
+    #[test]
+    fn an_updated_system_app() {
+        let text = "Packages:
+  Package [com.android.chrome] (a):
+    versionCode=700 minSdk=29 targetSdk=35
+    versionName=131.0
+    User 0: ceDataInode=1 installed=true
+
+Hidden system packages:
+  Package [com.android.chrome] (b):
+    versionCode=500 minSdk=29 targetSdk=34
+    versionName=120.0
+";
+        let d = parse_details(text, "com.android.chrome").unwrap();
+        assert_eq!(d.version_code, Some(700));
+        assert_eq!(d.version_name, "131.0");
+        // twice in the Packages section: still refused
+        let twice = text.replace(
+            "\nHidden system packages:",
+            "  Package [com.android.chrome] (c):\n    versionName=x\nHidden system packages:",
+        );
+        assert!(parse_details(&twice, "com.android.chrome").is_err());
     }
 
     #[test]

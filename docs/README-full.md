@@ -550,6 +550,11 @@ written fresh, and goes further.
     asks the same question. A system app is never uninstalled, nor an app
     another user or a work profile also has (it says why). Several
     installs: one question per app, one after another, or **Skip all**.
+    Before an uninstall the new APK is checked (its signature, minimum
+    Android version and ABIs) and sent to the phone first, the backup
+    checked against the phone's SHA-256 - nothing is uninstalled if
+    either fails. The confirm takes a click only 0.7 s after the
+    question shows (a double click never answers the next question).
     If the uninstall went through but the install then fails, it says so
     and where the backup is.
   - Force stop and APK export.

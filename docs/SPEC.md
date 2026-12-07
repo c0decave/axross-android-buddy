@@ -308,9 +308,13 @@ current rotation.
     installed app's version (dumpsys), APK SHA-256s (`sha256sum`) and signing block - and so is
     Android's refusal for that reason; what can't simply go on is asked (gate B): reinstall the
     same file, update in place, allow older, or uninstall (`--user <current user>`, the APKs
-    backed up first unless unticked) and install. Never a system app's uninstall, never one
-    another user has; the answer is carried out only once the installed app and the APK read
-    the same as when asked. Clear data
+    backed up first unless unticked, the backup checked against the phone's SHA-256) and
+    install. Before an uninstall the new APK's signature, minSdk and ABIs are checked and the
+    APKs written into an install session, committed after the uninstall. Never a system app's
+    uninstall, never one another user has (users from `pm list users`), nor where the users
+    don't read; the answer is carried out only once the installed app and the APK (where it
+    read) are the same as when asked. Its confirm arms 0.7 s after the question shows, for a
+    press that began after that (no double click answers two questions). Clear data
     (`pm clear`, gate B). Disable/enable (`pm disable-user`/`enable`). Force stop.
   - **Backup:** `pm path` → pull every split into `<pkg>-<versionCode>/` with a `meta.json`
     (versionCode, versionName, SHA-256 per file, installer). App data:

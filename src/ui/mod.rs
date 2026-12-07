@@ -231,6 +231,16 @@ impl Session {
 /// A question before an action that loses data (gate B, SPEC section 8.5).
 #[derive(Clone)]
 pub struct Ask {
+    /// The confirm of a held install's question (0.2.2, review H-1) is
+    /// armed only [`ARM_DWELL`] after the question shows with its phone
+    /// checked, and takes only a press that began after that: a double
+    /// click on one question never answers the next one, which opens
+    /// where the first one was.
+    pub armed: bool,
+    /// When (egui's time) the confirm arms; None until the phone is checked.
+    pub arm_at: Option<f64>,
+    /// When (egui's time) the last pointer press began.
+    pub press_at: Option<f64>,
     pub key: DeviceKey,
     pub generation: u64,
     pub title: String,
@@ -291,6 +301,10 @@ pub enum AskAction {
     HealthCache(crate::health::CacheAction),
 }
 
+/// How long (s) a held install's question shows, its phone checked,
+/// before its confirm takes a click (review 0.2.2 H-1).
+pub const ARM_DWELL: f64 = 0.7;
+
 /// The least room (points) the tabs lay out in; a smaller window scrolls.
 pub const MIN_CONTENT: egui::Vec2 = egui::vec2(560.0, 360.0);
 
@@ -338,6 +352,8 @@ pub struct App {
     /// Installs held because their app is installed already (0.2.2): asked
     /// one after another, each its own question.
     pub install_questions: std::collections::VecDeque<(DeviceKey, crate::install_check::Held)>,
+    /// How many of a phone's held installs were asked about in this run.
+    install_shown: HashMap<DeviceKey, usize>,
     marked: bool,
     // fastboot
     pub fastboot: Option<buddy_fastboot::Fastboot>,
@@ -457,6 +473,7 @@ impl App {
             home,
             ask: None,
             install_questions: std::collections::VecDeque::new(),
+            install_shown: HashMap::new(),
             marked: false,
             fastboot: None,
             fb_devices: Vec::new(),
@@ -780,6 +797,20 @@ impl App {
             }
             Event::InstallHeld { key, held } => {
                 for h in held {
+                    // (one question per app and phone: the same APK
+                    // installed twice is asked about once - review L-6)
+                    let open = self.ask.as_ref().is_some_and(|a| {
+                        a.key == key
+                            && matches!(&a.action, AskAction::ReplaceInstall(r)
+                                if r.held.package() == h.package())
+                    });
+                    let queued = self
+                        .install_questions
+                        .iter()
+                        .any(|(k, q)| *k == key && q.package() == h.package());
+                    if open || queued {
+                        continue;
+                    }
                     self.install_questions.push_back((key.clone(), h));
                 }
             }
@@ -2101,6 +2132,9 @@ impl App {
             identity: None,
             seq,
             more: more.into_iter().map(|(m, _)| m).collect(),
+            armed: false,
+            arm_at: None,
+            press_at: None,
         });
     }
 
@@ -2191,6 +2225,9 @@ impl App {
                 identity: None,
                 seq,
                 more,
+                armed: false,
+                arm_at: None,
+                press_at: None,
             });
             return;
         }
@@ -2250,6 +2287,11 @@ impl App {
     /// The next held install's question, when no question is open (0.2.2).
     /// One whose phone can't be asked now is said, never dropped unsaid.
     pub fn next_install_question(&mut self) {
+        // (a phone's count starts again once none of its questions waits)
+        let open = self.ask.as_ref().map(|a| a.key.clone());
+        let queued = &self.install_questions;
+        self.install_shown
+            .retain(|k, _| open.as_ref() == Some(k) || queued.iter().any(|(q, _)| q == k));
         while self.ask.is_none() {
             let Some((key, held)) = self.install_questions.pop_front() else {
                 return;
@@ -2260,12 +2302,19 @@ impl App {
                 .filter(|(k, _)| *k == key)
                 .count();
             let Some(s) = self.sessions.get(&key) else {
+                // (the phone is gone: nothing to say it on)
+                log::info!("install: a held install dropped, its phone is gone");
                 continue;
             };
             let pkg = held.package().to_owned();
             let to = s.files.local_path.clone();
             let before = s.notice.clone();
-            self.open_ask(&key, apps::replace_question(held, to, waiting));
+            // (which one of the run: "2 of 3" - the next question never
+            // looks like the one just answered)
+            let shown = self.install_shown.entry(key.clone()).or_insert(0);
+            *shown += 1;
+            let number = (*shown, *shown + waiting);
+            self.open_ask(&key, apps::replace_question(held, to, waiting, number));
             if self.ask.is_none()
                 && let Some(s) = self.sessions.get_mut(&key)
             {
@@ -2418,13 +2467,34 @@ impl App {
                 if !checked {
                     kit::spinner(ui, None, "Checking the phone…");
                 }
+                // (a held install's confirm: armed after a dwell, for a
+                // press that began after it - review 0.2.2 H-1)
+                let (now, pressed) = ui.input(|i| (i.time, i.pointer.any_pressed()));
+                if pressed {
+                    ask.press_at = Some(now);
+                }
+                let dwell = matches!(ask.action, AskAction::ReplaceInstall(_));
+                if checked && ask.arm_at.is_none() {
+                    ask.arm_at = Some(now + if dwell { ARM_DWELL } else { 0.0 });
+                }
+                ask.armed = ask.arm_at.is_some_and(|t| now >= t);
+                if !ask.armed && let Some(t) = ask.arm_at {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
+                }
+                let fresh = !dwell
+                    || ask
+                        .arm_at
+                        .zip(ask.press_at)
+                        .is_some_and(|(arm, press)| press >= arm);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let on = typed_ok && checked && ask.armed;
                     let yes = if destructive {
-                        kit::danger_button(ui, typed_ok && checked, &ask.confirm)
+                        kit::danger_button(ui, on, &ask.confirm)
                     } else {
-                        kit::primary_button_enabled(ui, typed_ok && checked, &ask.confirm)
+                        kit::primary_button_enabled(ui, on, &ask.confirm)
                     };
-                    if yes.clicked() {
+                    if yes.clicked() && on && fresh {
                         answer = Some(true);
                     }
                     let (cancel_label, waiting) = match &ask.action {

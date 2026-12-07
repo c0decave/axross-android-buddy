@@ -970,6 +970,14 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             for u in users.iter().filter(|u| **u != 0) {
                 t.push_str(&format!("    User {u}: ceDataInode=2 installed=true\n"));
             }
+            // (an updated system app: the system image's copy listed too -
+            // review 0.2.2 L-1)
+            if pkg.system {
+                t.push_str(&format!(
+                    "\nHidden system packages:\n  Package [{}] (fake-system):\n    userId={}\n    versionCode=1 minSdk=26 targetSdk=35\n    versionName=factory\n    User 0: ceDataInode=0 installed=true\n",
+                    pkg.name, pkg.uid
+                ));
+            }
             sink.out(t.as_bytes())?;
             Ok(0)
         }
@@ -1403,6 +1411,26 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             Ok(0)
         }
         "trim-caches" => Ok(0),
+        "list" if args.get(1).map(|a| a.as_slice()) == Some(b"users") => {
+            let p = ph.lock().unwrap();
+            let mut users: Vec<u32> = vec![0];
+            for a in p.apps.values() {
+                for u in &a.users {
+                    if !users.contains(u) {
+                        users.push(*u);
+                    }
+                }
+            }
+            drop(p);
+            users.sort();
+            let mut out = String::from("Users:\n");
+            for u in users {
+                let name = if u == 0 { "Owner" } else { "Work profile" };
+                out.push_str(&format!("\tUserInfo{{{u}:{name}:c13}} running\n"));
+            }
+            sink.out(out.as_bytes())?;
+            Ok(0)
+        }
         "list" => {
             let p = ph.lock().unwrap();
             let mut out = String::new();
@@ -1582,6 +1610,13 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 return Ok(1);
             };
             let (r, d) = p.session_flags.remove(&sid).unwrap_or((false, false));
+            if sub == "install-commit"
+                && let Some(why) = p.install_fails.clone()
+            {
+                drop(p);
+                sink.out(format!("Failure [{why}]\n").as_bytes())?;
+                return Ok(1);
+            }
             if sub == "install-commit" {
                 match p.install_apps(apks.clone(), r, d) {
                     Some(Err(why)) => {

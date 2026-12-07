@@ -671,7 +671,7 @@ pub(crate) fn install_checked(
 ) -> Result<String, String> {
     let mut check = Check::on(opts);
     let r = install_from(dev, src, opts, &mut check);
-    held_words(jobs, key, check, r)
+    held_words(jobs, key, dev, check, r)
 }
 
 /// An install's outcome in words, its held installs sent as questions.
@@ -679,11 +679,19 @@ pub(crate) fn install_checked(
 fn held_words(
     jobs: &Jobs,
     key: &DeviceKey,
+    dev: &Device,
     check: Check,
     r: buddy_adb::Result<()>,
 ) -> Result<String, String> {
     let names: Vec<String> = check.held.iter().map(|h| h.package().to_owned()).collect();
+    let mut check = check;
     if !check.held.is_empty() {
+        // (the phone they were read on: the answer goes to it only -
+        // review L-7)
+        let id = identity::read(dev).ok();
+        for h in &mut check.held {
+            h.identity = id.clone();
+        }
         log::info!(
             "install: {} held for a question (installed already)",
             names.len()
@@ -963,12 +971,19 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                     _ => format!("Replace {}", held.package()),
                 };
                 let mut again = Check::default();
-                let r = identity::verify(&dev, &identity).and_then(|_| {
+                let r = identity::verify(&dev, &identity)
+                    .and_then(|_| match &held.identity {
+                        Some(i) if *i != identity => Err(buddy_adb::AdbError::Refused(
+                            "the phone is not the one the installed app was read on: nothing was done".into(),
+                        )),
+                        _ => Ok(()),
+                    })
+                    .and_then(|_| {
                     install_check::carry_out(&dev, &held, choice, backup.as_deref(), &mut again)
                 });
                 let r = match r {
                     // (an update in place Android refused: asked again)
-                    Ok(_) if !again.held.is_empty() => held_words(jobs, &key, again, Ok(()))
+                    Ok(_) if !again.held.is_empty() => held_words(jobs, &key, &dev, again, Ok(()))
                         .map(|_| "not installed: Android refused it over the installed app - see the new question".to_owned()),
                     r => r.map_err(s),
                 };
@@ -1689,6 +1704,7 @@ pub fn backup_app(jobs: &Jobs, key: DeviceKey, dev: Device, package: String, int
     });
 }
 
+/// Whether the phone gives root (su may ask on the phone).
 pub fn detect_root(jobs: &Jobs, key: DeviceKey, dev: Device) {
     jobs.spawn("root", move |jobs| {
         let r = packages::detect_root(&dev)

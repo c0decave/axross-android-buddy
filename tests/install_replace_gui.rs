@@ -24,9 +24,16 @@ type State = Option<App>;
 
 const PKG: &str = "org.example.notes";
 
+/// How many times the expected time a wait may take (a busy runner, as
+/// tests/gui.rs's).
+const WAIT_SLACK: u32 = 4;
+
 fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
     Harness::builder()
         .with_size([1400.0, 900.0])
+        // (a frame's time as a window's at 60 Hz: the confirm's dwell is
+        // in the window's time - kittest's default steps a quarter second)
+        .with_step_dt(1.0 / 60.0)
         .allow_missing_glyphs()
         .build_ui_state(
             move |ui, app: &mut State| {
@@ -65,13 +72,15 @@ fn until(
     let t = Instant::now();
     while !done(h) {
         assert!(
-            t.elapsed() < Duration::from_secs(40),
-            "not within 40 s: {what}"
+            t.elapsed() < Duration::from_secs(10) * WAIT_SLACK,
+            "not within {:?}: {what}",
+            Duration::from_secs(10) * WAIT_SLACK
         );
         let s = Instant::now();
         h.step();
+        // (stretched by WAIT_SLACK: a busy CI runner - review L-8)
         assert!(
-            s.elapsed() < Duration::from_millis(750),
+            s.elapsed() < Duration::from_millis(750) * WAIT_SLACK,
             "a step took {:?}",
             s.elapsed()
         );
@@ -118,13 +127,27 @@ fn install(h: &mut Harness<'_, State>, apks: Vec<PathBuf>, replace: bool) {
     assert!(q.is_none(), "asked before the install");
 }
 
-/// Until the replace question is open and its phone checked.
+/// Until the replace question is open, its phone checked and its confirm
+/// armed (after its dwell).
 fn asked(h: &mut Harness<'_, State>) {
     until(h, "asked", |h| {
         app(h).ask.as_ref().is_some_and(|q| {
-            matches!(q.action, AskAction::ReplaceInstall(_)) && q.identity.is_some()
+            matches!(q.action, AskAction::ReplaceInstall(_)) && q.identity.is_some() && q.armed
         })
     });
+}
+
+/// A click (press and release) at `pos`, as a mouse sends it.
+fn click_at(h: &Harness<'_, State>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+    }
 }
 
 fn notice(h: &Harness<'_, State>) -> String {
@@ -175,6 +198,20 @@ fn another_signer_is_asked_cancel_changes_nothing_and_the_confirm_replaces() {
         &app(&h).ask.as_ref().unwrap().action,
         AskAction::ReplaceInstall(r) if r.backup
     ));
+    // the same APK installed again meanwhile: asked about once (L-6)
+    {
+        let a = app_mut(&mut h);
+        let key = a.selected.clone().unwrap();
+        a.sessions.get_mut(&key).unwrap().notice = None;
+    }
+    install(&mut h, vec![apk.clone()], true);
+    until(&mut h, "the second install's outcome", |h| {
+        notice(h).contains("see the question")
+    });
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(app(&h).install_questions.is_empty(), "asked twice");
     // Cancel: nothing happens
     h.get_by_label("Cancel").click();
     until(&mut h, "closed", |h| app(h).ask.is_none());
@@ -304,5 +341,156 @@ fn several_held_installs_are_asked_one_after_another_and_skipped_at_once() {
     assert!(app(&h).ask.is_none(), "asked after Skip all");
     assert!(notice(&h).contains("2 installs skipped"), "{}", notice(&h));
     assert!(f.phone(id).lock().unwrap().uninstalls.is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Review H-1: a double click on one question's red confirm never answers
+/// the next question, which opens at the same place - its confirm takes a
+/// click only after its dwell, and only one whose press began after.
+#[test]
+fn a_double_click_answers_one_question_only() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let f = FakeServer::start();
+    let id = f.add_phone(
+        "RGUIDBL",
+        Phone::new("Pixel_9")
+            .with_app(&[base(PKG, 5, &a)], &[0])
+            .with_app(&[base("org.example.maps", 5, &a)], &[0])
+            .with_app(&[base("org.example.chat", 5, &a)], &[0]),
+    );
+    let home = tmpdir("dbl");
+    let mut apks = Vec::new();
+    for (file, pkg) in [
+        ("notes.apk", PKG),
+        ("maps.apk", "org.example.maps"),
+        ("chat.apk", "org.example.chat"),
+    ] {
+        let p = home.join(file);
+        std::fs::write(&p, base(pkg, 6, &b)).unwrap();
+        apks.push(p);
+    }
+    let mut h = open(&f, home.clone());
+    install(&mut h, apks, true);
+    asked(&mut h);
+    assert!(h.query_by_label_contains("(1 of 3)").is_some());
+    // (the backup off: no files left here)
+    h.get_by_label_contains("First back up the installed APK(s)")
+        .click();
+    h.step();
+    let pos = h
+        .get_by_label("Uninstall old, then install")
+        .rect()
+        .center();
+    // a double click: two clicks at one place, the second while the next
+    // question is open and its phone checked
+    click_at(&h, pos);
+    h.step();
+    until(&mut h, "the second question, its phone checked", |h| {
+        app(h).ask.as_ref().is_some_and(|q| {
+            q.identity.is_some()
+                && matches!(&q.action, AskAction::ReplaceInstall(r) if r.held.package() == "org.example.maps")
+        })
+    });
+    assert!(h.query_by_label_contains("(2 of 3)").is_some());
+    click_at(&h, pos);
+    for _ in 0..6 {
+        h.step();
+    }
+    // a press while the confirm was not armed, released after it armed:
+    // still not taken
+    let q = app(&h).ask.as_ref().unwrap();
+    assert!(!q.armed, "armed within its dwell");
+    h.event(egui::Event::PointerMoved(pos));
+    h.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    h.step();
+    until(&mut h, "armed", |h| {
+        app(h).ask.as_ref().is_some_and(|q| q.armed)
+    });
+    h.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Default::default(),
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(
+        f.phone(id).lock().unwrap().uninstalls,
+        vec![format!("{PKG} Some(0)")],
+        "a second app uninstalled without its own click"
+    );
+    assert!(app(&h).ask.as_ref().is_some_and(|q| matches!(
+        &q.action,
+        AskAction::ReplaceInstall(r) if r.held.package() == "org.example.maps"
+    )));
+    // a fresh click after the dwell answers it
+    click_at(&h, pos);
+    until(&mut h, "the second answered", |_| {
+        f.phone(id).lock().unwrap().uninstalls.len() == 2
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Review L-9: "Skip all" skips that phone's waiting questions only;
+/// another phone's are asked.
+#[test]
+fn skip_all_leaves_another_phones_questions() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let f = FakeServer::start();
+    let phone = || {
+        Phone::new("Pixel_9")
+            .with_app(&[base(PKG, 5, &a)], &[0])
+            .with_app(&[base("org.example.maps", 5, &a)], &[0])
+    };
+    let ida = f.add_phone("RGUIA", phone());
+    let idb = f.add_phone("RGUIB", phone());
+    let home = tmpdir("twophones");
+    let p1 = home.join("notes.apk");
+    let p2 = home.join("maps.apk");
+    std::fs::write(&p1, base(PKG, 6, &b)).unwrap();
+    std::fs::write(&p2, base("org.example.maps", 6, &b)).unwrap();
+    let mut h = harness(f.addr, home.clone());
+    until(&mut h, "listed", |h| {
+        h.state().as_ref().is_some_and(|a| a.sessions.len() == 2)
+    });
+    let keys: Vec<_> = app(&h).sessions.keys().cloned().collect();
+    for k in &keys {
+        app_mut(&mut h).selected = Some(k.clone());
+        until(&mut h, "opened", |h| app(h).sessions[k].device.is_some());
+    }
+    // phone A's two held installs: its first question open
+    app_mut(&mut h).selected = Some(keys[0].clone());
+    install(&mut h, vec![p1.clone(), p2.clone()], true);
+    until(&mut h, "A asked", |h| {
+        app(h).ask.as_ref().is_some_and(|q| q.key == keys[0]) && app(h).install_questions.len() == 1
+    });
+    // phone B's two, queued behind
+    app_mut(&mut h).selected = Some(keys[1].clone());
+    install(&mut h, vec![p1, p2], true);
+    until(&mut h, "B queued", |h| app(h).install_questions.len() == 3);
+    app_mut(&mut h).selected = Some(keys[0].clone());
+    asked(&mut h);
+    h.get_by_label("Skip all 2 waiting").click();
+    until(&mut h, "the other phone asked", |h| {
+        app(h).ask.as_ref().is_some_and(|q| q.key == keys[1])
+    });
+    assert_eq!(
+        app(&h).install_questions.len(),
+        1,
+        "the other phone's second one kept"
+    );
+    for id in [ida, idb] {
+        assert!(f.phone(id).lock().unwrap().uninstalls.is_empty());
+    }
     let _ = std::fs::remove_dir_all(&home);
 }

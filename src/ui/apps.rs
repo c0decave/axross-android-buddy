@@ -1317,17 +1317,21 @@ pub fn replace_question(
     held: Held,
     backup_to: PathBuf,
     waiting: usize,
+    (number, of): (usize, usize),
 ) -> (String, String, String, AskAction) {
     use install_check::{Signer, Version};
     let pkg = held.package().to_owned();
     let user = held.old.user;
-    let title = if held.same_file {
+    let mut title = if held.same_file {
         "Already installed".to_owned()
     } else if held.refused.is_some() {
         "Android refused the install".to_owned()
     } else {
         "Replace an installed app?".to_owned()
     };
+    if of > 1 {
+        title.push_str(&format!(" ({number} of {of})"));
+    }
     let mut b = String::new();
     if held.same_file {
         b.push_str(&format!(
@@ -1352,6 +1356,9 @@ pub fn replace_question(
             install_check::new_version(&held.new),
         ));
         b.push_str(&match held.signer {
+            Signer::Same if held.rotated => {
+                "Signer: the same signer line (its key was rotated)\n".to_owned()
+            }
             Signer::Same => "Signer: the same\n".to_owned(),
             Signer::Differs => format!(
                 "Signer: DIFFERENT - installed {}, new {}\n",
@@ -1362,6 +1369,12 @@ pub fn replace_question(
                 "Signer: not compared (a certificate could not be read)\n".to_owned()
             }
         });
+        if held.incompatible && held.signer != Signer::Differs {
+            b.push_str("Android says the update is incompatible (its reason is above): it can't go over the installed app.\n");
+        }
+        if held.old.sha256.is_empty() || held.new.sha256.is_empty() {
+            b.push_str("Files: not compared (their SHA-256 could not be read).\n");
+        }
         b.push_str(match held.version {
             Version::Newer => "The new APK is a newer version.",
             Version::Same => "The same version, but other files.",

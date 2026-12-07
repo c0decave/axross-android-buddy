@@ -38,6 +38,8 @@ pub struct Manifest {
     pub version_name: Option<String>,
     /// A split's name (`split="config.de"`); None for a base APK.
     pub split: Option<String>,
+    /// `<uses-sdk android:minSdkVersion>` (None: not there, or a codename).
+    pub min_sdk: Option<u32>,
 }
 
 /// What [`inspect`] reads out of one APK.
@@ -47,6 +49,8 @@ pub struct ApkMeta {
     /// The signing block's certificates; None where there is none (a v1
     /// only APK) or it does not read.
     pub certs: Option<buddy_cert::apk::BlockCerts>,
+    /// The ABIs it has native code for (`lib/<abi>/`); empty: none.
+    pub abis: Vec<String>,
 }
 
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
@@ -74,6 +78,15 @@ struct Pool<'a> {
     strings: usize,
 }
 
+/// The longest string read out of a pool (a package, a version).
+const MAX_STRING: usize = 4096;
+/// The most attributes an element may have (`<manifest>` has about ten).
+const MAX_ATTRS: usize = 256;
+/// The most elements looked through for `<uses-sdk>`.
+const MAX_ELEMENTS: usize = 4096;
+
+const ATTR_MIN_SDK: u32 = 0x0101_020c;
+
 impl Pool<'_> {
     fn new(chunk: &[u8]) -> Option<Pool<'_>> {
         let header = u16_at(chunk, 2)? as usize;
@@ -92,8 +105,10 @@ impl Pool<'_> {
         })
     }
 
-    /// String `i` (at most 4096 characters: a name, a version).
-    fn get(&self, i: u32) -> Option<String> {
+    /// String `i`'s bytes: (UTF-8 or UTF-16 code units, their count).
+    /// None past the pool or longer than [`MAX_STRING`] - its length is
+    /// read first, nothing decoded.
+    fn raw(&self, i: u32) -> Option<(&[u8], usize)> {
         let i = i as usize;
         if i >= self.count {
             return None;
@@ -101,7 +116,7 @@ impl Pool<'_> {
         let off = u32_at(self.chunk, self.offsets + 4 * i)? as usize;
         let at = self.strings.checked_add(off)?;
         let b = self.chunk.get(at..)?;
-        if self.utf8 {
+        let (len, start, unit) = if self.utf8 {
             // (the UTF-16 length, then the UTF-8 length: one or two bytes each)
             let skip = |b: &[u8]| -> Option<(usize, usize)> {
                 let first = *b.first()? as usize;
@@ -113,33 +128,127 @@ impl Pool<'_> {
             };
             let (_, n1) = skip(b)?;
             let (len, n2) = skip(b.get(n1..)?)?;
-            let start = n1 + n2;
-            let s = b.get(start..start.checked_add(len)?)?;
-            if len > 4096 {
-                return None;
-            }
-            Some(String::from_utf8_lossy(s).into_owned())
+            (len, n1 + n2, 1)
         } else {
             let first = u16_at(b, 0)? as usize;
-            let (len, start) = if first & 0x8000 != 0 {
-                (((first & 0x7fff) << 16) | u16_at(b, 2)? as usize, 4)
+            if first & 0x8000 != 0 {
+                (((first & 0x7fff) << 16) | u16_at(b, 2)? as usize, 4, 2)
             } else {
-                (first, 2)
-            };
-            if len > 4096 {
-                return None;
+                (first, 2, 2)
             }
-            let units: Vec<u16> = (0..len)
-                .map(|k| u16_at(b, start + 2 * k))
-                .collect::<Option<_>>()?;
+        };
+        if len > MAX_STRING {
+            return None;
+        }
+        Some((b.get(start..start.checked_add(len * unit)?)?, len))
+    }
+
+    /// String `i` (at most [`MAX_STRING`] characters).
+    fn get(&self, i: u32) -> Option<String> {
+        let (b, _) = self.raw(i)?;
+        if self.utf8 {
+            Some(String::from_utf8_lossy(b).into_owned())
+        } else {
+            let units: Vec<u16> = b
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
+                .collect();
             Some(String::from_utf16_lossy(&units))
+        }
+    }
+
+    /// Whether string `i` is the ASCII `s` (its length compared first:
+    /// nothing allocated, nothing decoded for a long one).
+    fn eq(&self, i: u32, s: &str) -> bool {
+        let Some((b, len)) = self.raw(i) else {
+            return false;
+        };
+        if len != s.len() {
+            return false;
+        }
+        if self.utf8 {
+            b == s.as_bytes()
+        } else {
+            b.as_chunks::<2>()
+                .0
+                .iter()
+                .zip(s.bytes())
+                .all(|(c, x)| c[0] == x && c[1] == 0)
         }
     }
 }
 
-/// The `<manifest>` element of a binary `AndroidManifest.xml`. Attribute
-/// names are matched by their resource id where the resource map has one
-/// (an obfuscator may rename the strings), else by name.
+/// One attribute of an element.
+struct Attr {
+    name: u32,
+    /// Its resource id, where the resource map names one.
+    res: Option<u32>,
+    raw: u32,
+    typ: u8,
+    data: u32,
+}
+
+impl Attr {
+    fn string(&self, pool: &Pool) -> Option<String> {
+        if self.raw != u32::MAX {
+            pool.get(self.raw)
+        } else if self.typ == 0x03 {
+            pool.get(self.data)
+        } else {
+            None
+        }
+    }
+
+    fn int(&self) -> Option<u64> {
+        matches!(self.typ, 0x10 | 0x11).then_some(self.data as u64)
+    }
+
+    /// Whether it is the attribute `id` (by its resource id), or - where
+    /// the map has none for it - named `name`.
+    fn is(&self, pool: &Pool, id: Option<u32>, name: &str) -> bool {
+        match (self.res, id) {
+            (Some(r), Some(i)) => r == i,
+            (Some(_), None) => false,
+            (None, _) => pool.eq(self.name, name),
+        }
+    }
+}
+
+/// An element's name and attributes (at most [`MAX_ATTRS`]).
+fn element(chunk: &[u8], header: usize, resmap: &[u8]) -> Option<(u32, Vec<Attr>)> {
+    let name = u32_at(chunk, header + 4)?;
+    let start = u16_at(chunk, header + 8)? as usize;
+    let each = u16_at(chunk, header + 10)? as usize;
+    let count = u16_at(chunk, header + 12)? as usize;
+    if each < 20 || count > MAX_ATTRS {
+        return None;
+    }
+    let mut attrs = Vec::with_capacity(count);
+    for k in 0..count {
+        let a = header
+            .checked_add(start)?
+            .checked_add(k.checked_mul(each)?)?;
+        let name = u32_at(chunk, a + 4)?;
+        attrs.push(Attr {
+            name,
+            res: (name as usize)
+                .checked_mul(4)
+                .and_then(|i| u32_at(resmap, i)),
+            raw: u32_at(chunk, a + 8)?,
+            typ: *chunk.get(a + 15)?,
+            data: u32_at(chunk, a + 16)?,
+        });
+    }
+    Some((name, attrs))
+}
+
+/// The `<manifest>` element of a binary `AndroidManifest.xml`, and its
+/// `<uses-sdk android:minSdkVersion>`. Attribute names are matched by
+/// their resource id where the resource map has one (an obfuscator may
+/// rename the strings), else by name. Bounded: chunks, elements,
+/// attributes and every string read (review 0.2.2 M-3).
 pub fn parse_manifest(b: &[u8]) -> Result<Manifest, String> {
     let bad = |m: &str| format!("the APK's manifest does not read ({m})");
     if u16_at(b, 0) != Some(0x0003) {
@@ -150,6 +259,8 @@ pub fn parse_manifest(b: &[u8]) -> Result<Manifest, String> {
     let mut pool: Option<Pool> = None;
     let mut resmap: &[u8] = &[];
     let mut chunks = 0;
+    let mut elements = 0;
+    let mut found: Option<Manifest> = None;
     while at.checked_add(8).is_some_and(|e| e <= total) {
         chunks += 1;
         if chunks > 100_000 {
@@ -170,56 +281,53 @@ pub fn parse_manifest(b: &[u8]) -> Result<Manifest, String> {
             0x0180 => resmap = &chunk[header..],
             0x0102 => {
                 let pool = pool.as_ref().ok_or_else(|| bad("no string pool"))?;
-                return element(chunk, header, pool, resmap).ok_or_else(|| bad("a broken element"));
+                let (name, attrs) =
+                    element(chunk, header, resmap).ok_or_else(|| bad("a broken element"))?;
+                match &mut found {
+                    None => {
+                        if !pool.eq(name, "manifest") {
+                            return Err(bad("the first element is not <manifest>"));
+                        }
+                        found = Some(manifest(pool, &attrs).ok_or_else(|| bad("no package"))?);
+                    }
+                    Some(m) => {
+                        if pool.eq(name, "uses-sdk") {
+                            m.min_sdk = attrs
+                                .iter()
+                                .find(|a| a.is(pool, Some(ATTR_MIN_SDK), "minSdkVersion"))
+                                .and_then(Attr::int)
+                                .and_then(|v| u32::try_from(v).ok());
+                            break;
+                        }
+                        elements += 1;
+                        if elements > MAX_ELEMENTS {
+                            break;
+                        }
+                    }
+                }
             }
             _ => {}
         }
         at = end;
     }
-    Err(bad("no <manifest> element"))
+    found.ok_or_else(|| bad("no <manifest> element"))
 }
 
-/// The first element's attributes (it must be `<manifest>`).
-fn element(chunk: &[u8], header: usize, pool: &Pool, resmap: &[u8]) -> Option<Manifest> {
-    let name = pool.get(u32_at(chunk, header + 4)?)?;
-    if name != "manifest" {
-        return None;
-    }
-    let start = u16_at(chunk, header + 8)? as usize;
-    let each = u16_at(chunk, header + 10)? as usize;
-    let count = u16_at(chunk, header + 12)? as usize;
-    if each < 20 {
-        return None;
-    }
+/// The `<manifest>` element's attributes.
+fn manifest(pool: &Pool, attrs: &[Attr]) -> Option<Manifest> {
     let mut m = Manifest::default();
     let (mut major, mut minor) = (None::<u64>, None::<u64>);
-    for k in 0..count {
-        let a = header
-            .checked_add(start)?
-            .checked_add(k.checked_mul(each)?)?;
-        let name_i = u32_at(chunk, a + 4)?;
-        let raw = u32_at(chunk, a + 8)?;
-        let typ = *chunk.get(a + 15)?;
-        let data = u32_at(chunk, a + 16)?;
-        let res = u32_at(resmap, 4 * name_i as usize);
-        let attr = pool.get(name_i).unwrap_or_default();
-        let string = || {
-            if raw != u32::MAX {
-                pool.get(raw)
-            } else if typ == 0x03 {
-                pool.get(data)
-            } else {
-                None
-            }
-        };
-        let int = || matches!(typ, 0x10 | 0x11).then_some(data as u64);
-        match (res, attr.as_str()) {
-            (Some(ATTR_VERSION_CODE), _) | (None, "versionCode") => minor = int(),
-            (Some(ATTR_VERSION_CODE_MAJOR), _) | (None, "versionCodeMajor") => major = int(),
-            (Some(ATTR_VERSION_NAME), _) | (None, "versionName") => m.version_name = string(),
-            (None, "package") => m.package = string().unwrap_or_default(),
-            (None, "split") => m.split = string(),
-            _ => {}
+    for a in attrs {
+        if a.is(pool, Some(ATTR_VERSION_CODE), "versionCode") {
+            minor = a.int();
+        } else if a.is(pool, Some(ATTR_VERSION_CODE_MAJOR), "versionCodeMajor") {
+            major = a.int();
+        } else if a.is(pool, Some(ATTR_VERSION_NAME), "versionName") {
+            m.version_name = a.string(pool);
+        } else if a.is(pool, None, "package") {
+            m.package = a.string(pool).unwrap_or_default();
+        } else if a.is(pool, None, "split") {
+            m.split = a.string(pool);
         }
     }
     if !buddy_device::cmd::is_package(&m.package) {
@@ -280,7 +388,7 @@ pub fn block_certs_of<R: Read + Seek>(mut r: R) -> io::Result<Option<buddy_cert:
 
 /// An APK's manifest and signers, from a file read in place.
 pub fn inspect<R: Read + Seek>(mut r: R) -> Result<ApkMeta, String> {
-    let manifest = {
+    let (manifest, abis) = {
         let mut zip = buddy_fastboot::zip::Zip::new(&mut r).map_err(|e| e.to_string())?;
         let e = zip
             .find("AndroidManifest.xml")
@@ -292,10 +400,24 @@ pub fn inspect<R: Read + Seek>(mut r: R) -> Result<ApkMeta, String> {
         let axml = zip
             .read_small(&e, MAX_MANIFEST)
             .map_err(|e| e.to_string())?;
-        parse_manifest(&axml)?
+        let mut abis: Vec<String> = Vec::new();
+        for e in &zip.entries {
+            if let Some(abi) = e.name.strip_prefix("lib/").and_then(|r| r.split_once('/'))
+                && !abi.0.is_empty()
+                && !abis.iter().any(|a| a == abi.0)
+                && abis.len() < 16
+            {
+                abis.push(abi.0.to_owned());
+            }
+        }
+        (parse_manifest(&axml)?, abis)
     };
     let certs = block_certs_of(&mut r).map_err(|e| e.to_string())?;
-    Ok(ApkMeta { manifest, certs })
+    Ok(ApkMeta {
+        manifest,
+        certs,
+        abis,
+    })
 }
 
 /// An APK on this computer, read in place.
@@ -314,6 +436,7 @@ pub struct PhoneFile<'a> {
     pos: u64,
     blocks: HashMap<u64, Vec<u8>>,
     reads: usize,
+    cached: usize,
     cancel: &'a Cancel,
 }
 
@@ -322,6 +445,9 @@ impl<'a> PhoneFile<'a> {
     /// The most blocks one `dd` reads.
     const MAX_RUN: u64 = 64;
     pub const MAX_READS: usize = 64;
+    /// The most bytes kept (the central directory is at most 64 MiB, the
+    /// signing block 16 MiB, the manifest 4 MiB - review I-6).
+    const MAX_CACHED: usize = 96 << 20;
 
     // gui-worker: the install's check
     pub fn open(dev: &'a Device, path: &[u8], cancel: &'a Cancel) -> Result<PhoneFile<'a>, String> {
@@ -338,6 +464,7 @@ impl<'a> PhoneFile<'a> {
             pos: 0,
             blocks: HashMap::new(),
             reads: 0,
+            cached: 0,
             cancel,
         })
     }
@@ -374,6 +501,12 @@ impl<'a> PhoneFile<'a> {
         if out.len() as u64 != want {
             return Err(io::Error::other(
                 "the phone gave a part of the APK of another length",
+            ));
+        }
+        self.cached += out.len();
+        if self.cached > Self::MAX_CACHED {
+            return Err(io::Error::other(
+                "more of the APK on the phone read than its manifest and signing block need",
             ));
         }
         for (k, b) in out.chunks(Self::BLOCK as usize).enumerate() {
@@ -435,12 +568,15 @@ mod tests {
             version_code: (3 << 32) | 7,
             version_name: "3.0-beta".into(),
             split: Some("config.arm64_v8a".into()),
+            min_sdk: Some(23),
+            ..Default::default()
         };
         let got = parse_manifest(&buddy_fake::apk::manifest_axml(&m)).unwrap();
         assert_eq!(got.package, "org.example.notes");
         assert_eq!(got.version_code, Some((3 << 32) | 7));
         assert_eq!(got.version_name.as_deref(), Some("3.0-beta"));
         assert_eq!(got.split.as_deref(), Some("config.arm64_v8a"));
+        assert_eq!(got.min_sdk, Some(23));
     }
 
     /// A UTF-8 string pool, attribute names known by resource id only (an

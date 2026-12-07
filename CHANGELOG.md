@@ -16,19 +16,32 @@ buddy compares first, and asks.
   (code and name) and signing certificates are read - its
   `AndroidManifest.xml` and its signing block, an APK on the phone read
   in place with `dd`, never copied - and compared with the installed
-  app's version, the SHA-256 of its APKs (`sha256sum` on the phone) and
-  its signing block. **The same file:** "Already installed" - Reinstall
+  app's version, the SHA-256 of its APKs (`sha256sum` on the phone,
+  toybox's, or - a phone with neither - the files read back and hashed
+  here; where none can be had the question says the files were not
+  compared) and its signing block. **The same file:** "Already installed" - Reinstall
   (the data stays) or Skip. **Another version or other files:** a
   question showing installed and new version, whether the signer is
-  the same, DIFFERENT (both certificates' start shown) or not compared,
+  the same (or the same line through a rotated key), DIFFERENT (both
+  certificates' start shown - only where both were read and differ) or
+  not compared,
   and plainly that uninstalling deletes the app's data for that user -
   and, for another signer, that the data can't be kept in any way. It
   offers what works: **Update in place** (same signer, not older - the
   data stays; with "replace" on this goes on without asking),
   **Uninstall old, then install**, and for an older version "allow
-  older version". The uninstall backs the installed APKs (base and
-  splits, with `meta.json`) up to this computer first - on by default,
-  its size shown. `pm uninstall -k` is not offered: where it could keep
+  older version" (the default there: it keeps the data; a choice that
+  deletes data is preselected only where it is the only one). The
+  uninstall backs the installed APKs (base and splits, with `meta.json`)
+  up to this computer first - on by default, its size shown - into a
+  folder of its own (never mixed with an older backup), each file
+  checked against the phone's SHA-256 before anything is uninstalled.
+- **Before an uninstall** everything that could make the install fail
+  is checked first, and nothing is uninstalled if it would: the new
+  APK's signature (where it can be checked here; a changed APK is
+  refused), its minimum Android version and its native code's ABIs
+  against the phone's - and the APK(s) are sent to the phone first (an
+  install session), committed only after the uninstall. `pm uninstall -k` is not offered: where it could keep
   the data an update in place does that, and over another signer or an
   older version Android refuses the install anyway.
 - **Android's refusal** (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`,
@@ -40,13 +53,25 @@ buddy compares first, and asks.
   why - only an update of the same signer can go over it); never an app
   another user or a work profile has too (Android keeps one copy: an
   uninstall for one user would not make room - it says to remove it
-  there first). The answer is carried out only after the phone's
-  identity, the installed app (version, APK SHA-256s) and the APK
-  (SHA-256) read the same as when asked, and the choice is still one
-  that is offered; quitting meanwhile asks first.
+  there first); nor where which users have it can't be read (the
+  users come from `pm list users` and `pm list packages --user`, never
+  from dumpsys's text). The answer is carried out only after the phone's
+  identity (that of the phone the app was read on), the installed app
+  (version, its APKs' paths and SHA-256s) and the APK (its SHA-256,
+  where it was read) read the same as when asked, and the choice is
+  still one that is offered; quitting meanwhile asks first.
+- An updated system app (dumpsys lists it twice) is compared as any
+  other; the readers of the manifest and the signing block are bounded
+  (strings compared by length first, at most 256 attributes an element)
+  and fuzzed in the tests.
 - **Uninstalled, then the install failed:** said plainly ("the old
   version WAS uninstalled … its data is gone"), with Android's reason
   and the backup's folder to install from.
+- **A double click never answers two questions:** a held install's
+  confirm takes a click only 0.7 s after its question shows with the
+  phone checked, and only a press that began after that; the questions
+  are numbered ("2 of 3"). The same APK installed twice is asked about
+  once, and one answer for an app runs at a time.
 - **Several at once** (several APKs, the Files tab's Install on Android,
   several phones): what can go on is installed, each app installed
   already gets its own question, one after another ("N more wait"), and

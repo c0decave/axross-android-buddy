@@ -226,7 +226,7 @@ fn an_older_version_is_uninstalled_first_with_its_backup() {
     let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
     let h = one(held);
     assert_eq!(h.version, Version::Older);
-    assert_eq!(h.choices, vec![Choice::UninstallFirst, Choice::AllowOlder]);
+    assert_eq!(h.choices, vec![Choice::AllowOlder, Choice::UninstallFirst]);
     let into = t.dir.join("backups");
     std::fs::create_dir_all(&into).unwrap();
     let (_, r) = t.answer(h, Choice::UninstallFirst, Some(&into));
@@ -290,24 +290,24 @@ fn androids_refusal_is_asked_about() {
         Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
     );
     // an APK whose manifest this does not read (the fake's package manager
-    // still does): no question before, Android's refusal asks
-    let m = FakeManifest {
-        package: PKG.into(),
-        version_code: 6,
-        version_name: "1.6".into(),
-        split: None,
-    };
-    let mut odd = apk(&m, &b, 100);
-    let at = odd
-        .windows(19)
-        .position(|w| w == b"AndroidManifest.xml")
-        .unwrap();
-    odd[at..at + 19].copy_from_slice(b"AndroidManifest.xmX");
-    let at2 = odd
-        .windows(19)
-        .rposition(|w| w == b"AndroidManifest.xml")
-        .unwrap();
-    odd[at2..at2 + 19].copy_from_slice(b"AndroidManifest.xmX");
+    // reads its note): no question before, Android's refusal asks - and it
+    // is signed, so its check before the uninstall passes
+    let note = format!(
+        "BUDDYFAKEAPK package={PKG} version=6 name=1.6 split= min=0 abis= signer={}\n",
+        b.cert_sha256()
+    );
+    let odd = b.sign(&[
+        buddy_fake::zipw::File {
+            name: "AndroidManifest.xml",
+            data: b"not binary XML",
+            deflate: true,
+        },
+        buddy_fake::zipw::File {
+            name: "META-INF/BUDDY-FAKE",
+            data: note.as_bytes(),
+            deflate: false,
+        },
+    ]);
     let p = t.file("odd.apk", &odd);
     let (held, r) = t.install(ApkSource::Pc(vec![p]), true);
     let h = one(held);
@@ -316,7 +316,9 @@ fn androids_refusal_is_asked_about() {
             .as_ref()
             .is_some_and(|r| r.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE"))
     );
-    assert_eq!(h.signer, Signer::Differs);
+    // (the certificates not compared here: Android's word, not DIFFERENT)
+    assert_eq!(h.signer, Signer::Unknown);
+    assert!(h.incompatible);
     assert_eq!(h.choices, vec![Choice::UninstallFirst]);
     assert_eq!(h.package(), PKG);
     assert!(r.is_ok(), "{r:?}");
@@ -437,6 +439,7 @@ fn a_phone_side_apk_and_a_split_are_read_in_place() {
                 version_code: code,
                 version_name: format!("1.{code}"),
                 split: Some("config.de".into()),
+                ..Default::default()
             },
             &a,
             500,
@@ -450,6 +453,7 @@ fn a_phone_side_apk_and_a_split_are_read_in_place() {
             version_code: 6,
             version_name: "1.6".into(),
             split: None,
+            ..Default::default()
         },
         &a,
         300_000,
@@ -513,4 +517,344 @@ fn several_apps_are_each_asked_about_and_the_rest_installed() {
             .iter()
             .any(|p| p.name == "org.example.chat")
     );
+}
+
+/// (review 0.2.2, its repro) the installed APK rebuilt with the SAME version code
+/// while asking (a dev build): only the SHA-256 re-check can see it.
+#[test]
+fn review_same_version_other_bytes_while_asking() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let t = setup(
+        "RVSAMEV",
+        Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
+    );
+    let p = t.file("other.apk", &base(PKG, 6, &b));
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let h = one(held);
+    let m = FakeManifest {
+        package: PKG.into(),
+        version_code: 5,
+        version_name: "1.5".into(),
+        split: None,
+        ..Default::default()
+    };
+    t.f.phone(t.id)
+        .lock()
+        .unwrap()
+        .install_now(vec![apk(&m, &a, 4321)])
+        .unwrap();
+    let (_, r) = t.answer(h, Choice::UninstallFirst, None);
+    assert!(r.unwrap_err().contains("changed since the question"));
+    assert!(t.uninstalls().is_empty());
+}
+
+/// (review 0.2.2, its repro) another phone's APK (Files -> Install on Android from
+/// the other pane's phone): held, then answered.
+#[test]
+fn review_other_phones_apk_is_held_and_answered() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let t = setup(
+        "RVTGT",
+        Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
+    );
+    let mut src_phone = Phone::default();
+    src_phone.files.insert(
+        b"/sdcard/Download/notes.apk".to_vec(),
+        Node::file(&base(PKG, 6, &b)),
+    );
+    let id2 = t.f.add_phone("RVSRC", src_phone);
+    let other = Device::open(
+        &Adb::new(Server::new(t.f.addr).unwrap()),
+        &Transport {
+            serial: "RVSRC".into(),
+            transport_id: Some(id2),
+        },
+        &Ctl::timeout(Duration::from_secs(5)),
+    )
+    .unwrap();
+    let (held, r) = t.install(
+        ApkSource::Phone {
+            paths: vec![b"/sdcard/Download/notes.apk".to_vec()],
+            from: Some(other),
+        },
+        true,
+    );
+    let h = one(held);
+    assert!(
+        matches!(&h.src, ApkSource::Phone { from: Some(_), .. }),
+        "{:?}",
+        h.src
+    );
+    assert_eq!(h.signer, Signer::Differs);
+    assert!(r.is_ok(), "{r:?}");
+    let (_, r) = t.answer(h, Choice::UninstallFirst, None);
+    assert!(r.is_ok(), "{r:?}");
+    assert_eq!(t.signer(), Some(b.cert_sha256()));
+}
+
+/// (review 0.2.2, its repro) a split set backed up before the uninstall - every file.
+#[test]
+fn review_backup_has_base_and_splits() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let split = apk(
+        &FakeManifest {
+            package: PKG.into(),
+            version_code: 5,
+            version_name: "1.5".into(),
+            split: Some("config.de".into()),
+            ..Default::default()
+        },
+        &a,
+        500,
+    );
+    let t = setup(
+        "RVBACKUP",
+        Phone::default().with_app(&[base(PKG, 5, &a), split.clone()], &[0]),
+    );
+    let p = t.file("other.apk", &base(PKG, 6, &b));
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let h = one(held);
+    let into = t.dir.join("backups");
+    std::fs::create_dir_all(&into).unwrap();
+    let (_, r) = t.answer(h, Choice::UninstallFirst, Some(&into));
+    assert!(r.is_ok(), "{r:?}");
+    let saved = into.join(format!("{PKG}-5"));
+    let names: Vec<String> = std::fs::read_dir(&saved)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, vec!["base.apk", "meta.json", "split_config.de.apk"]);
+    assert_eq!(
+        std::fs::read(saved.join("split_config.de.apk")).unwrap(),
+        split
+    );
+}
+
+/// (review 0.2.2, its repro) an old package manager (ALREADY_EXISTS without -r).
+#[test]
+fn review_already_exists_is_asked() {
+    let a = TestSigner::new("a");
+    let mut phone = Phone::default().with_app(&[base(PKG, 5, &a)], &[0]);
+    phone.pm_needs_replace = true;
+    // the manifest unreadable: only Android's refusal can ask
+    let m = FakeManifest {
+        package: PKG.into(),
+        version_code: 6,
+        version_name: "1.6".into(),
+        split: None,
+        ..Default::default()
+    };
+    let mut odd = apk(&m, &a, 100);
+    for _ in 0..2 {
+        let at = odd
+            .windows(19)
+            .position(|w| w == b"AndroidManifest.xml")
+            .unwrap();
+        odd[at..at + 19].copy_from_slice(b"AndroidManifest.xmX");
+    }
+    let t = setup("RVEXISTS", phone);
+    let p = t.file("odd.apk", &odd);
+    let (held, r) = t.install(ApkSource::Pc(vec![p]), false);
+    assert!(r.is_ok(), "{r:?}");
+    let h = one(held);
+    assert!(
+        h.refused
+            .as_ref()
+            .is_some_and(|r| r.contains("ALREADY_EXISTS"))
+    );
+    assert_eq!(h.choices, vec![Choice::InPlace, Choice::UninstallFirst]);
+    let (_, r) = t.answer(h, Choice::InPlace, None);
+    assert!(r.unwrap().contains("data was kept"));
+    assert!(t.uninstalls().is_empty());
+    assert_eq!(t.version(), Some(6));
+}
+
+/// A test APK of `PKG` at `code` with `f` changing its manifest.
+fn custom(code: u64, signer: &TestSigner, f: impl FnOnce(&mut FakeManifest)) -> Vec<u8> {
+    let mut m = FakeManifest {
+        package: PKG.into(),
+        version_code: code,
+        version_name: format!("1.{code}"),
+        ..Default::default()
+    };
+    f(&mut m);
+    apk(&m, signer, 3000)
+}
+
+/// Review M-1: what would make the install fail is found before the
+/// uninstall - a changed APK (its signature), a too new minimum Android,
+/// native code for another ABI - and nothing is uninstalled.
+#[test]
+fn the_new_apk_is_checked_before_the_uninstall() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let mut phone = Phone::default().with_app(&[base(PKG, 5, &a)], &[0]);
+    phone.props.insert(
+        "ro.product.cpu.abilist".into(),
+        "arm64-v8a,armeabi-v7a".into(),
+    );
+    let t = setup("CHECKED", phone);
+    // changed after signing: a byte of its code
+    let mut changed = base(PKG, 6, &b);
+    let at = changed
+        .windows(11)
+        .position(|w| w == b"classes.dex")
+        .unwrap();
+    changed[at + 11 + 500] ^= 0x55;
+    let cases = [
+        ("changed.apk", changed, "signature does not check out"),
+        (
+            "newsdk.apk",
+            custom(6, &b, |m| m.min_sdk = Some(99)),
+            "needs Android API level 99",
+        ),
+        (
+            "x86.apk",
+            custom(6, &b, |m| m.abis = vec!["x86_64".into()]),
+            "native code for x86_64 only",
+        ),
+    ];
+    for (name, bytes, says) in cases {
+        let p = t.file(name, &bytes);
+        let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+        let h = one(held);
+        let (_, r) = t.answer(h, Choice::UninstallFirst, None);
+        let e = r.unwrap_err();
+        assert!(
+            e.contains(says) && e.contains("nothing was uninstalled"),
+            "{name}: {e}"
+        );
+        assert!(t.uninstalls().is_empty(), "{name}: uninstalled");
+        assert_eq!(t.signer(), Some(a.cert_sha256()));
+    }
+    // a split for the phone's ABI goes ahead
+    let p = t.file(
+        "arm.apk",
+        &custom(6, &b, |m| m.abis = vec!["armeabi-v7a".into()]),
+    );
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let (_, r) = t.answer(one(held), Choice::UninstallFirst, None);
+    assert!(r.is_ok(), "{r:?}");
+    // (the new APK was sent before the uninstall: an install session)
+    let cmds = t.f.phone(t.id).lock().unwrap().commands.clone();
+    let write = cmds
+        .iter()
+        .rposition(|c| c.contains("install-write"))
+        .unwrap();
+    let un = cmds
+        .iter()
+        .rposition(|c| c.contains("pm uninstall"))
+        .unwrap();
+    let commit = cmds
+        .iter()
+        .rposition(|c| c.contains("install-commit"))
+        .unwrap();
+    assert!(write < un && un < commit, "{:?}", &cmds[write.min(un)..]);
+}
+
+/// Review M-2: the backup checked against the phone's SHA-256 before the
+/// uninstall; a folder of its own, never an older backup's.
+#[test]
+fn the_backup_is_checked_and_in_a_folder_of_its_own() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let t = setup(
+        "BACKUPCHK",
+        Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
+    );
+    let into = t.dir.join("backups");
+    let stale = into.join(format!("{PKG}-5"));
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join("split_old.apk"), b"PK\x03\x04 stale").unwrap();
+    let p = t.file("other.apk", &base(PKG, 6, &b));
+    let (held, _) = t.install(ApkSource::Pc(vec![p.clone()]), true);
+    let h = one(held);
+    // a copy that is not the phone's: refused, nothing uninstalled
+    let base_path = h.old.paths[0].clone();
+    t.f.phone(t.id)
+        .lock()
+        .unwrap()
+        .sha_lies
+        .insert(base_path.clone());
+    // (read again with the lie: the question's state is the phone's now)
+    let (held, _) = t.install(ApkSource::Pc(vec![p.clone()]), true);
+    let h = one(held);
+    let (_, r) = t.answer(h, Choice::UninstallFirst, Some(&into));
+    let e = r.unwrap_err();
+    assert!(
+        e.contains("SHA-256 differs") && e.contains("nothing was uninstalled"),
+        "{e}"
+    );
+    assert!(t.uninstalls().is_empty());
+    t.f.phone(t.id).lock().unwrap().sha_lies.clear();
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let (_, r) = t.answer(one(held), Choice::UninstallFirst, Some(&into));
+    let r = r.unwrap();
+    assert!(r.contains("backed up"), "{r}");
+    // the older backup's folder untouched, this one beside it
+    assert!(stale.join("split_old.apk").exists());
+    // (the failed one left no folder: this one is "-2")
+    assert!(!into.join(format!("{PKG}-5-3")).exists());
+    let mut names: Vec<String> = std::fs::read_dir(into.join(format!("{PKG}-5-2")))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["base.apk", "meta.json"]);
+}
+
+/// Review L-3: a phone without sha256sum (nor toybox): the files are
+/// still compared - read back and hashed here.
+#[test]
+fn a_phone_without_sha256sum_still_compares() {
+    let a = TestSigner::new("a");
+    let installed = base(PKG, 5, &a);
+    let mut phone = Phone::default().with_app(std::slice::from_ref(&installed), &[0]);
+    phone.no_sha256sum = true;
+    phone.no_toybox = true;
+    let t = setup("NOSHA", phone);
+    let p = t.file("same.apk", &installed);
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let h = one(held);
+    assert!(h.same_file, "not compared");
+    assert_eq!(h.old.sha256.len(), 1);
+}
+
+/// Review L-9: "allow older version" refused by Android (a phone that is
+/// not debuggable) - asked again, the uninstall left.
+#[test]
+fn an_older_version_android_refuses_is_asked_again() {
+    let a = TestSigner::new("a");
+    let mut phone = Phone::default().with_app(&[base(PKG, 9, &a)], &[0]);
+    phone.downgrade_refused = true;
+    let t = setup("DGREFUSED", phone);
+    let p = t.file("old.apk", &base(PKG, 3, &a));
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let h = one(held);
+    assert_eq!(h.choices[0], Choice::AllowOlder);
+    let (again, r) = t.answer(h, Choice::AllowOlder, None);
+    assert!(r.unwrap().contains("Android refused"));
+    let h = one(again);
+    assert!(h.refused.as_ref().unwrap().contains("VERSION_DOWNGRADE"));
+    assert_eq!(h.choices, vec![Choice::UninstallFirst]);
+    assert!(t.uninstalls().is_empty());
+    assert_eq!(t.version(), Some(9));
+}
+
+/// Review L-7: an answer goes to the phone the app was read on only.
+#[test]
+fn an_answer_for_another_phone_does_nothing() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let t = setup(
+        "OTHERID",
+        Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
+    );
+    let p = t.file("other.apk", &base(PKG, 6, &b));
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let mut h = one(held);
+    let id = h.identity.as_mut().expect("the phone's identity kept");
+    id.boot_id = "another-boot".into();
+    let (_, r) = t.answer(h, Choice::UninstallFirst, None);
+    assert!(r.unwrap_err().contains("not the one"));
+    assert!(t.uninstalls().is_empty());
 }

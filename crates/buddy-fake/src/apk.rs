@@ -32,6 +32,10 @@ pub struct FakeManifest {
     pub version_code: u64,
     pub version_name: String,
     pub split: Option<String>,
+    /// `<uses-sdk android:minSdkVersion>` (None: no such element).
+    pub min_sdk: Option<u32>,
+    /// Native code for these ABIs (`lib/<abi>/libapp.so`).
+    pub abis: Vec<String>,
 }
 
 const MARK: &[u8] = b"BUDDYFAKEAPK ";
@@ -78,6 +82,7 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
         "versionCode",
         "versionName",
         "versionCodeMajor",
+        "minSdkVersion",
         "android",
         "http://schemas.android.com/apk/res/android",
         "",
@@ -87,6 +92,7 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
         m.package.as_str(),
         code.as_str(),
         "split",
+        "uses-sdk",
     ];
     if let Some(s) = &m.split {
         strings.push(s.as_str());
@@ -96,8 +102,8 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
     let mut resmap = Vec::new();
     resmap.extend_from_slice(&0x0180u16.to_le_bytes());
     resmap.extend_from_slice(&8u16.to_le_bytes());
-    resmap.extend_from_slice(&(8u32 + 12).to_le_bytes());
-    for id in [0x0101_021bu32, 0x0101_021c, 0x0101_0576] {
+    resmap.extend_from_slice(&(8u32 + 16).to_le_bytes());
+    for id in [0x0101_021bu32, 0x0101_021c, 0x0101_0576, 0x0101_020c] {
         resmap.extend_from_slice(&id.to_le_bytes());
     }
     let ns = idx("http://schemas.android.com/apk/res/android");
@@ -151,7 +157,31 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
     end.extend_from_slice(&u32::MAX.to_le_bytes());
     end.extend_from_slice(&u32::MAX.to_le_bytes());
     end.extend_from_slice(&idx("manifest").to_le_bytes());
-    let inner = [pool, resmap, start, end].concat();
+    // (<uses-sdk android:minSdkVersion=..> inside, where set)
+    let mut sdk = Vec::new();
+    if let Some(v) = m.min_sdk {
+        let a = attr(ns, 3, u32::MAX, 0x10, v);
+        sdk.extend_from_slice(&0x0102u16.to_le_bytes());
+        sdk.extend_from_slice(&16u16.to_le_bytes());
+        sdk.extend_from_slice(&(16u32 + 20 + a.len() as u32).to_le_bytes());
+        sdk.extend_from_slice(&2u32.to_le_bytes());
+        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
+        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
+        sdk.extend_from_slice(&idx("uses-sdk").to_le_bytes());
+        sdk.extend_from_slice(&20u16.to_le_bytes());
+        sdk.extend_from_slice(&20u16.to_le_bytes());
+        sdk.extend_from_slice(&1u16.to_le_bytes());
+        sdk.extend_from_slice(&[0u8; 6]);
+        sdk.extend_from_slice(&a);
+        sdk.extend_from_slice(&0x0103u16.to_le_bytes());
+        sdk.extend_from_slice(&16u16.to_le_bytes());
+        sdk.extend_from_slice(&24u32.to_le_bytes());
+        sdk.extend_from_slice(&2u32.to_le_bytes());
+        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
+        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
+        sdk.extend_from_slice(&idx("uses-sdk").to_le_bytes());
+    }
+    let inner = [pool, resmap, start, sdk, end].concat();
     let mut x = Vec::new();
     x.extend_from_slice(&3u16.to_le_bytes());
     x.extend_from_slice(&8u16.to_le_bytes());
@@ -165,16 +195,23 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
 pub fn apk(m: &FakeManifest, signer: &TestSigner, filler: usize) -> Vec<u8> {
     let axml = manifest_axml(m);
     let note = format!(
-        "{}package={} version={} name={} split={} signer={}\n",
+        "{}package={} version={} name={} split={} min={} abis={} signer={}\n",
         String::from_utf8_lossy(MARK),
         m.package,
         m.version_code,
         m.version_name,
         m.split.as_deref().unwrap_or(""),
+        m.min_sdk.unwrap_or(0),
+        m.abis.join(","),
         signer.cert_sha256()
     );
     let code: Vec<u8> = (0..filler).map(|i| (i * 7 % 251) as u8).collect();
-    signer.sign(&[
+    let libs: Vec<String> = m
+        .abis
+        .iter()
+        .map(|a| format!("lib/{a}/libapp.so"))
+        .collect();
+    let mut files = vec![
         File {
             name: "AndroidManifest.xml",
             data: &axml,
@@ -185,12 +222,20 @@ pub fn apk(m: &FakeManifest, signer: &TestSigner, filler: usize) -> Vec<u8> {
             data: &code,
             deflate: false,
         },
-        File {
-            name: "META-INF/BUDDY-FAKE",
-            data: note.as_bytes(),
+    ];
+    for l in &libs {
+        files.push(File {
+            name: l.as_str(),
+            data: b"\x7fELF fake",
             deflate: false,
-        },
-    ])
+        });
+    }
+    files.push(File {
+        name: "META-INF/BUDDY-FAKE",
+        data: note.as_bytes(),
+        deflate: false,
+    });
+    signer.sign(&files)
 }
 
 /// A base APK of `package` at `code` (versionName "1.<code>").
@@ -200,7 +245,7 @@ pub fn base(package: &str, code: u64, signer: &TestSigner) -> Vec<u8> {
             package: package.into(),
             version_code: code,
             version_name: format!("1.{code}"),
-            split: None,
+            ..Default::default()
         },
         signer,
         3000,
@@ -227,6 +272,16 @@ pub(crate) fn note(apk: &[u8]) -> Option<(FakeManifest, String)> {
                 .get("split")
                 .filter(|s| !s.is_empty())
                 .map(|s| s.to_string()),
+            min_sdk: f.get("min").and_then(|v| v.parse().ok()).filter(|v| *v > 0),
+            abis: f
+                .get("abis")
+                .map(|v| {
+                    v.split(',')
+                        .filter(|a| !a.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
         },
         f.get("signer")?.to_string(),
     ))
@@ -277,6 +332,29 @@ impl Phone {
             .collect::<Option<_>>()?;
         let (m, signer) = notes.iter().find(|(m, _)| m.split.is_none())?.clone();
         let name = m.package.clone();
+        let sdk: u32 = self
+            .props
+            .get("ro.build.version.sdk")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(35);
+        if m.min_sdk.is_some_and(|v| v > sdk) {
+            return Some(Err(format!(
+                "INSTALL_FAILED_OLDER_SDK: Requires newer sdk version #{} (current version is #{sdk})",
+                m.min_sdk.unwrap_or(0)
+            )));
+        }
+        let abilist: Vec<String> = self
+            .props
+            .get("ro.product.cpu.abilist")
+            .map(|v| v.split(',').map(str::to_owned).collect())
+            .unwrap_or_else(|| vec!["arm64-v8a".into()]);
+        let all_abis: Vec<&String> = notes.iter().flat_map(|(n, _)| &n.abis).collect();
+        if !all_abis.is_empty() && !all_abis.iter().any(|a| abilist.contains(a)) {
+            return Some(Err(
+                "INSTALL_FAILED_NO_MATCHING_ABIS: Failed to extract native libraries, res=-113"
+                    .into(),
+            ));
+        }
         let old = self.packages.iter().find(|p| p.name == name).cloned();
         if let Some(o) = &old {
             let app = self.apps.get(&name);

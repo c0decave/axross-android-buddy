@@ -13,7 +13,7 @@ crossbeam-channel = "0.5.17"
 # (the fake factory images and APKs: deflate - in the lock already)
 miniz_oxide = "0.9.1"
 ring = "0.17.14"
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 [target.'cfg(unix)'.dependencies]
 # (the chaos proxy's RST: SO_LINGER 0; already in the lock)

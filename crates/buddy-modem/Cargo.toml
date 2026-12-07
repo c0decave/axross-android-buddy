@@ -23,7 +23,7 @@ axross-buddy-device.workspace = true
 # (the embedded AT catalog is a raw-deflate resource: already in the lock
 # through png; no new crate)
 miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 
 [target.'cfg(unix)'.dependencies]
 # (termios for serial ports; already in the lock)

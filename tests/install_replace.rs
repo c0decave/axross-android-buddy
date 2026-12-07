@@ -46,7 +46,9 @@ fn setup(name: &str, phone: Phone) -> T {
             serial: name.into(),
             transport_id: Some(id),
         },
-        &Ctl::timeout(Duration::from_secs(5)),
+        // (a busy Windows runner opened none of 20 phones within 5 s - CI
+        // run 47840592558: stretched as every wait here)
+        &Ctl::timeout(Duration::from_secs(5) * WAIT_SLACK),
     )
     .unwrap();
     let ctx = egui::Context::default();
@@ -569,7 +571,9 @@ fn review_other_phones_apk_is_held_and_answered() {
             serial: "RVSRC".into(),
             transport_id: Some(id2),
         },
-        &Ctl::timeout(Duration::from_secs(5)),
+        // (a busy Windows runner opened none of 20 phones within 5 s - CI
+        // run 47840592558: stretched as every wait here)
+        &Ctl::timeout(Duration::from_secs(5) * WAIT_SLACK),
     )
     .unwrap();
     let (held, r) = t.install(

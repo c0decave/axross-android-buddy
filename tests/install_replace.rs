@@ -89,10 +89,18 @@ impl T {
         let t = Instant::now();
         let mut held = Vec::new();
         loop {
-            assert!(
-                t.elapsed() < Duration::from_secs(20) * WAIT_SLACK,
-                "no outcome"
-            );
+            if t.elapsed() >= Duration::from_secs(20) * WAIT_SLACK {
+                // (where it stands: the phone's last commands and how many
+                // - readable from the CI annotation alone)
+                let p = self.f.phone(self.id);
+                let p = p.lock().unwrap();
+                let n = p.commands.len();
+                let last: Vec<&String> = p.commands.iter().skip(n.saturating_sub(6)).collect();
+                panic!(
+                    "no outcome after {:?}: {n} commands, the last {last:?}",
+                    t.elapsed()
+                );
+            }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Event::InstallHeld { held: h, .. }) => held.extend(h),
                 Ok(Event::Done { result, .. }) => return (held, result),

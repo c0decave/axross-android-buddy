@@ -162,9 +162,13 @@ fn one(
                 downgrade: false,
                 grant: false,
             };
-            crate::ops::install_from(dev, &crate::ops::ApkSource::Pc(apks.clone()), opts)
-                .map(|_| "installed".to_owned())
-                .map_err(|e| e.to_string())
+            crate::ops::install_checked(
+                jobs,
+                key,
+                dev,
+                &crate::ops::ApkSource::Pc(apks.clone()),
+                opts,
+            )
         }
         MultiAct::Push {
             srcs,

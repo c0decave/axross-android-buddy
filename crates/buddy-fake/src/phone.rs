@@ -173,6 +173,21 @@ pub struct Phone {
     pub stall_recv_at: Option<(usize, u64)>,
     /// Every `pm install` refused with this reason ("Failure [...]").
     pub install_fails: Option<String>,
+    /// The apps the package manager keeps from test APKs (0.2.2,
+    /// crate::apk): their signer, users and APK files.
+    pub apps: BTreeMap<String, crate::apk::FakeApp>,
+    /// Installs of test APKs so far (their folder's number).
+    pub app_installs: u32,
+    /// An old package manager: an installed app is replaced only with `-r`.
+    pub pm_needs_replace: bool,
+    /// `-d` refused as on a phone that is not debuggable.
+    pub downgrade_refused: bool,
+    /// The uninstalls of kept apps (name and user), in order.
+    pub uninstalls: Vec<String>,
+    /// An install session's `-r` and `-d`.
+    pub session_flags: BTreeMap<u64, (bool, bool)>,
+    /// `dd` reads (the install's check reads an APK in place).
+    pub dd_reads: usize,
     /// The quick switches' settings, the screen-off helper, bug reports
     /// (crate::tools).
     pub tools: crate::tools::FakeTools,
@@ -475,6 +490,13 @@ impl Phone {
             stall_send_at: None,
             stall_recv_at: None,
             install_fails: None,
+            apps: BTreeMap::new(),
+            app_installs: 0,
+            pm_needs_replace: false,
+            downgrade_refused: false,
+            uninstalls: Vec::new(),
+            session_flags: BTreeMap::new(),
+            dd_reads: 0,
             tools: Default::default(),
             call_log: Vec::new(),
             call_log_denied: false,

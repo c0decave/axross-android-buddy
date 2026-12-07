@@ -13,6 +13,7 @@
 //! fakes: two phones with one serial, replugs (a new transport id), state
 //! changes.
 
+pub mod apk;
 pub mod audio;
 pub mod chaos;
 pub mod companion;

@@ -302,7 +302,15 @@ current rotation.
   - **Uninstall** (gate B), always `pm uninstall --user <current user>` (`am get-current-user`):
     other users and a work profile keep the app, and the question names them; for a system app
     the question explains that it can be undone with `cmd package install-existing --user <n>`
-    (review 1, M8). An install with "allow older version" asks first (gate B). Clear data
+    (review 1, M8). An install with "allow older version" asks first (gate B). An install of
+    an app that is installed already (0.2.2, `src/install_check.rs`) is compared first - the
+    APK's manifest and signing block (read in place, on the phone with `dd`) against the
+    installed app's version (dumpsys), APK SHA-256s (`sha256sum`) and signing block - and so is
+    Android's refusal for that reason; what can't simply go on is asked (gate B): reinstall the
+    same file, update in place, allow older, or uninstall (`--user <current user>`, the APKs
+    backed up first unless unticked) and install. Never a system app's uninstall, never one
+    another user has; the answer is carried out only once the installed app and the APK read
+    the same as when asked. Clear data
     (`pm clear`, gate B). Disable/enable (`pm disable-user`/`enable`). Force stop.
   - **Backup:** `pm path` → pull every split into `<pkg>-<versionCode>/` with a `meta.json`
     (versionCode, versionName, SHA-256 per file, installer). App data:

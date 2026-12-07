@@ -598,6 +598,35 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(127)
         }
         "sha256sum" => sha256sum(ph, args, sink),
+        "dd" => {
+            // dd if=<path> bs=<n> skip=<blocks> count=<blocks> (what the
+            // install's check reads an APK in place with)
+            let opt = |k: &str| {
+                args.iter().find_map(|a| {
+                    a.strip_prefix(format!("{k}=").as_bytes())
+                        .map(<[u8]>::to_vec)
+                })
+            };
+            let num = |k: &str| opt(k).and_then(|v| s(&v).parse::<usize>().ok());
+            let (Some(path), Some(bs)) = (opt("if"), num("bs")) else {
+                sink.err(b"dd: unsupported\n")?;
+                return Ok(1);
+            };
+            let data = match ph.lock().unwrap().resolve(&path) {
+                Some((_, Node::File { data, .. })) => data.clone(),
+                _ => {
+                    sink.err(b"dd: can't open\n")?;
+                    return Ok(1);
+                }
+            };
+            ph.lock().unwrap().dd_reads += 1;
+            let from = (num("skip").unwrap_or(0) * bs).min(data.len());
+            let to = num("count")
+                .map(|c| (from + c * bs).min(data.len()))
+                .unwrap_or(data.len());
+            sink.out(&data[from..to])?;
+            Ok(0)
+        }
         "toybox" if ph.lock().unwrap().no_toybox => {
             sink.err(b"/system/bin/sh: toybox: inaccessible or not found\n")?;
             Ok(127)
@@ -918,6 +947,11 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 sink.out(b"Unable to find package\n")?;
                 return Ok(0);
             };
+            let users = p
+                .apps
+                .get(&name)
+                .map(|a| a.users.clone())
+                .unwrap_or_else(|| vec![0]);
             drop(p);
             let mut t = format!(
                 "Packages:\n  Package [{}] (fake):\n    userId={}\n    versionCode={} minSdk=26 targetSdk=35\n    versionName={}\n    requested permissions:\n",
@@ -926,9 +960,15 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             for (n, _) in &pkg.runtime {
                 t.push_str(&format!("      {n}\n"));
             }
-            t.push_str("    User 0: ceDataInode=1 installed=true\n      runtime permissions:\n");
+            t.push_str(&format!(
+                "    User 0: ceDataInode=1 installed={}\n      runtime permissions:\n",
+                users.contains(&0)
+            ));
             for (n, g) in &pkg.runtime {
                 t.push_str(&format!("        {n}: granted={g}, flags=[ ]\n"));
+            }
+            for u in users.iter().filter(|u| **u != 0) {
+                t.push_str(&format!("    User {u}: ceDataInode=2 installed=true\n"));
             }
             sink.out(t.as_bytes())?;
             Ok(0)
@@ -1366,10 +1406,18 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
         "list" => {
             let p = ph.lock().unwrap();
             let mut out = String::new();
+            let user: Option<u32> = args
+                .iter()
+                .position(|a| a == b"--user")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|a| s(a).parse().ok());
             for pkg in &p.packages {
                 if (has(b"-3") && pkg.system)
                     || (has(b"-s") && !pkg.system)
                     || (has(b"-d") && !pkg.disabled)
+                    || user.is_some_and(|u| {
+                        p.apps.get(&pkg.name).is_some_and(|a| !a.users.contains(&u))
+                    })
                 {
                     continue;
                 }
@@ -1404,17 +1452,22 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             Ok(0)
         }
         "path" => {
-            let name = args.get(1).map(|a| s(a)).unwrap_or_default();
-            let path = ph
-                .lock()
-                .unwrap()
-                .packages
-                .iter()
-                .find(|p| p.name == name)
-                .map(|p| p.path.clone());
-            match path {
-                Some(path) => {
-                    sink.out(format!("package:{path}\n").as_bytes())?;
+            let name = args.last().map(|a| s(a)).unwrap_or_default();
+            let p = ph.lock().unwrap();
+            let paths: Option<Vec<String>> = match p.apps.get(&name) {
+                Some(a) => Some(a.apks.clone()),
+                None => p
+                    .packages
+                    .iter()
+                    .find(|x| x.name == name)
+                    .map(|x| vec![x.path.clone()]),
+            };
+            drop(p);
+            match paths {
+                Some(paths) => {
+                    for path in paths {
+                        sink.out(format!("package:{path}\n").as_bytes())?;
+                    }
                     Ok(0)
                 }
                 None => Ok(1),
@@ -1483,6 +1536,7 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             let mut p = ph.lock().unwrap();
             let id = 77 + p.sessions.len() as u64;
             p.sessions.insert(id, Vec::new());
+            p.session_flags.insert(id, (has(b"-r"), has(b"-d")));
             drop(p);
             sink.out(format!("Success: created install session [{id}]\n").as_bytes())?;
             Ok(0)
@@ -1527,8 +1581,17 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             let Some(apks) = p.sessions.remove(&sid) else {
                 return Ok(1);
             };
+            let (r, d) = p.session_flags.remove(&sid).unwrap_or((false, false));
             if sub == "install-commit" {
-                p.installed.extend(apks);
+                match p.install_apps(apks.clone(), r, d) {
+                    Some(Err(why)) => {
+                        drop(p);
+                        sink.out(format!("Failure [{why}]\n").as_bytes())?;
+                        return Ok(1);
+                    }
+                    Some(Ok(())) => {}
+                    None => p.installed.extend(apks),
+                }
                 drop(p);
                 sink.out(b"Success\n")?;
             }
@@ -1537,6 +1600,22 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
         "uninstall" | "clear" => {
             let name = args.last().map(|a| s(a)).unwrap_or_default();
             let mut p = ph.lock().unwrap();
+            let user: Option<u32> = args
+                .iter()
+                .position(|a| a == b"--user")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|a| s(a).parse().ok());
+            if sub == "uninstall"
+                && let Some(had) = p.uninstall_app(&name, user)
+            {
+                drop(p);
+                if had {
+                    sink.out(b"Success\n")?;
+                    return Ok(0);
+                }
+                sink.out(b"Failure [DELETE_FAILED_INTERNAL_ERROR]\n")?;
+                return Ok(1);
+            }
             let found = p.packages.iter().any(|x| x.name == name);
             if sub == "uninstall" {
                 p.packages.retain(|x| x.name != name);
@@ -1578,7 +1657,17 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 };
                 return match pm_read(ph, &path) {
                     Ok(data) if data.starts_with(b"PK\x03\x04") => {
-                        ph.lock().unwrap().installed.push(data);
+                        let mut p = ph.lock().unwrap();
+                        match p.install_apps(vec![data.clone()], has(b"-r"), has(b"-d")) {
+                            Some(Err(why)) => {
+                                drop(p);
+                                sink.out(format!("Failure [{why}]\n").as_bytes())?;
+                                return Ok(1);
+                            }
+                            Some(Ok(())) => {}
+                            None => p.installed.push(data),
+                        }
+                        drop(p);
                         sink.out(b"Success\n")?;
                         Ok(0)
                     }
@@ -1597,7 +1686,17 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 sink.out(b"Failure [INSTALL_PARSE_FAILED_NOT_APK]\n")?;
                 return Ok(1);
             }
-            ph.lock().unwrap().installed.push(data);
+            let mut p = ph.lock().unwrap();
+            match p.install_apps(vec![data.clone()], has(b"-r"), has(b"-d")) {
+                Some(Err(why)) => {
+                    drop(p);
+                    sink.out(format!("Failure [{why}]\n").as_bytes())?;
+                    return Ok(1);
+                }
+                Some(Ok(())) => {}
+                None => p.installed.push(data),
+            }
+            drop(p);
             sink.out(b"Success\n")?;
             Ok(0)
         }

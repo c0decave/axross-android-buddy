@@ -326,9 +326,197 @@ pub fn verify(apk: &[u8]) -> Result<Signer> {
     })
 }
 
+/// The v3.1 block (Android 13+, a rotated key's own signer).
+pub const V31: u32 = 0x1b93_ad61;
+/// A v3 signer's proof-of-rotation attribute (its lineage).
+const PROOF_OF_ROTATION: u32 = 0x3ba0_6f8c;
+
+/// The certificates an APK's signing block names (0.2.2: what an install
+/// compares with the installed app's) - read, NOT verified: nothing here
+/// decides trust (Android checks the signature when it installs; a forged
+/// block only fools a comparison that the install itself then refuses).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockCerts {
+    /// The SHA-256 of the signer Android goes by: v3.1's where there is
+    /// one, else v3's, else v2's.
+    pub current: Option<[u8; 32]>,
+    /// Every certificate named: each scheme's signers and the keys a v3 or
+    /// v3.1 lineage rotated from. Two APKs whose lists share one are of
+    /// one signer line (an update in place can work); none shared, it
+    /// can't.
+    pub all: Vec<[u8; 32]>,
+}
+
+fn sha256(b: &[u8]) -> [u8; 32] {
+    ring::digest::digest(&ring::digest::SHA256, b)
+        .as_ref()
+        .try_into()
+        .unwrap()
+}
+
+/// A v3 lineage's certificates: `u32 version`, then length-prefixed nodes
+/// of (length-prefixed signed data: the certificate, an algorithm), flags,
+/// an algorithm, a signature. A lineage that does not parse adds nothing.
+fn lineage(attr: &[u8], out: &mut Vec<[u8; 32]>) {
+    let Some(rest) = attr.get(4..) else { return };
+    let Ok(nodes) = seq(rest) else { return };
+    for n in nodes {
+        if let Ok((signed, _)) = lp(n)
+            && let Ok((cert, _)) = lp(signed)
+            && !cert.is_empty()
+        {
+            out.push(sha256(cert));
+        }
+    }
+}
+
+/// One scheme's value: its signers' certificates (and, `v3`, their
+/// lineages); the first signer's first certificate first.
+fn scheme_certs(value: &[u8], v3: bool) -> Result<Vec<[u8; 32]>> {
+    let (signers, _) = lp(value)?;
+    let mut out = Vec::new();
+    for signer in seq(signers)? {
+        let (signed, _) = lp(signer)?;
+        let (_digests, rest) = lp(signed)?;
+        let (certs, rest) = lp(rest)?;
+        for c in seq(certs)? {
+            out.push(sha256(c));
+        }
+        if v3 {
+            // (min and max SDK, then the additional attributes)
+            let attrs = rest.get(8..).ok_or("cut short")?;
+            let (attrs, _) = lp(attrs)?;
+            for a in seq(attrs)? {
+                if u32le(a, 0)? == PROOF_OF_ROTATION {
+                    lineage(&a[4..], &mut out);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("no certificate".into());
+    }
+    Ok(out)
+}
+
+/// [`BlockCerts`] of a signing block: its bytes from the first size field
+/// to the magic (the 16 bytes right before the central directory).
+pub fn block_certs(block: &[u8]) -> Result<BlockCerts> {
+    let len = block.len();
+    if len < 32 || &block[len - 16..] != MAGIC {
+        return Err("not an APK Signing Block".into());
+    }
+    let size = u64le(block, 0)?;
+    if size != (len - 8) as u64 || u64le(block, len - 24)? != size {
+        return Err("the signing block's sizes are not its length".into());
+    }
+    let mut pairs = Vec::new();
+    let (mut at, end) = (8usize, len - 24);
+    while at < end {
+        let n = u64le(block, at)?;
+        let next = usize::try_from(n)
+            .ok()
+            .and_then(|l| l.checked_add(8))
+            .and_then(|l| l.checked_add(at))
+            .filter(|&x| n >= 4 && x <= end)
+            .ok_or("a broken signing block")?;
+        pairs.push((u32le(block, at + 8)?, &block[at + 12..next]));
+        at = next;
+        if pairs.len() > 64 {
+            return Err("too many entries in the signing block".into());
+        }
+    }
+    let mut out = BlockCerts::default();
+    for id in [V31, V3, V2] {
+        for (_, v) in pairs.iter().filter(|(i, _)| *i == id) {
+            let certs = scheme_certs(v, id != V2)?;
+            if out.current.is_none() {
+                out.current = certs.first().copied();
+            }
+            for c in certs {
+                if !out.all.contains(&c) && out.all.len() < 64 {
+                    out.all.push(c);
+                }
+            }
+        }
+    }
+    if out.current.is_none() {
+        return Err("no v2, v3 or v3.1 signer in the signing block".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lpv(b: &[u8]) -> Vec<u8> {
+        [&(b.len() as u32).to_le_bytes()[..], b].concat()
+    }
+
+    /// A signing block of `pairs` (id, value).
+    fn block(pairs: &[(u32, Vec<u8>)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (id, v) in pairs {
+            body.extend_from_slice(&((v.len() + 4) as u64).to_le_bytes());
+            body.extend_from_slice(&id.to_le_bytes());
+            body.extend_from_slice(v);
+        }
+        let size = (body.len() + 8 + 16) as u64;
+        [&size.to_le_bytes()[..], &body, &size.to_le_bytes(), MAGIC].concat()
+    }
+
+    /// One v3 signer of `cert`, its lineage naming `old` (unverified: only
+    /// the structure).
+    fn v3(cert: &[u8], old: Option<&[u8]>) -> Vec<u8> {
+        let mut attrs = Vec::new();
+        if let Some(o) = old {
+            let node = lpv(&[
+                lpv(&[lpv(o), 0x0201u32.to_le_bytes().to_vec()].concat()),
+                vec![0; 8],
+                lpv(b"sig"),
+            ]
+            .concat());
+            let lineage = [&1u32.to_le_bytes()[..], &node].concat();
+            attrs = lpv(&[&PROOF_OF_ROTATION.to_le_bytes()[..], &lineage].concat());
+        }
+        let signed = [
+            lpv(&[]),
+            lpv(&lpv(cert)),
+            vec![28, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f],
+            lpv(&attrs),
+        ]
+        .concat();
+        let signer = [
+            lpv(&signed),
+            vec![28, 0, 0, 0, 0xff, 0xff, 0xff, 0x7f],
+            lpv(&[]),
+            lpv(b"key"),
+        ]
+        .concat();
+        lpv(&lpv(&signer))
+    }
+
+    #[test]
+    fn a_blocks_certificates_and_a_rotated_keys_lineage() {
+        let b = block(&[(V3, v3(b"new cert", Some(b"old cert")))]);
+        let c = block_certs(&b).unwrap();
+        assert_eq!(c.current, Some(sha256(b"new cert")));
+        assert_eq!(c.all, vec![sha256(b"new cert"), sha256(b"old cert")]);
+        // v3.1 goes before v3
+        let b = block(&[
+            (V3, v3(b"orig", None)),
+            (V31, v3(b"rotated", Some(b"orig"))),
+        ]);
+        let c = block_certs(&b).unwrap();
+        assert_eq!(c.current, Some(sha256(b"rotated")));
+        assert!(c.all.contains(&sha256(b"orig")));
+        // broken: refused
+        let mut cut = block(&[(V3, v3(b"x", None))]);
+        cut.remove(30);
+        assert!(block_certs(&cut).is_err());
+        assert!(block_certs(&block(&[(0x1234, vec![1, 2, 3, 4])])).is_err());
+    }
 
     #[test]
     fn not_signed() {

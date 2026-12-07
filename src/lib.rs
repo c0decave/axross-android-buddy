@@ -3,6 +3,7 @@
 //! every change is measured against.
 
 pub mod adapt;
+pub mod apkinfo;
 pub mod audio;
 pub mod backoff;
 pub mod backup;
@@ -24,6 +25,7 @@ pub mod gamepad;
 pub mod health;
 pub mod hid;
 pub mod hub;
+pub mod install_check;
 pub mod jobs;
 pub mod link;
 pub mod localtime;

@@ -5,6 +5,58 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased (0.2.2)
+
+An APK whose app is installed already is no longer simply sent: the
+buddy compares first, and asks.
+
+### Apps
+
+- **Installed already:** before an install, the APK's package, version
+  (code and name) and signing certificates are read - its
+  `AndroidManifest.xml` and its signing block, an APK on the phone read
+  in place with `dd`, never copied - and compared with the installed
+  app's version, the SHA-256 of its APKs (`sha256sum` on the phone) and
+  its signing block. **The same file:** "Already installed" - Reinstall
+  (the data stays) or Skip. **Another version or other files:** a
+  question showing installed and new version, whether the signer is
+  the same, DIFFERENT (both certificates' start shown) or not compared,
+  and plainly that uninstalling deletes the app's data for that user -
+  and, for another signer, that the data can't be kept in any way. It
+  offers what works: **Update in place** (same signer, not older - the
+  data stays; with "replace" on this goes on without asking),
+  **Uninstall old, then install**, and for an older version "allow
+  older version". The uninstall backs the installed APKs (base and
+  splits, with `meta.json`) up to this computer first - on by default,
+  its size shown. `pm uninstall -k` is not offered: where it could keep
+  the data an update in place does that, and over another signer or an
+  older version Android refuses the install anyway.
+- **Android's refusal** (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`,
+  `..._VERSION_DOWNGRADE`, `..._ALREADY_EXISTS`) - an APK whose manifest
+  does not read, a v1-only signature - opens the same question instead
+  of only the error; what just failed is not offered again.
+- **Never uninstalled without the click:** no "don't ask again". Only for
+  the phone's current user (`--user N`); never a system app (it says
+  why - only an update of the same signer can go over it); never an app
+  another user or a work profile has too (Android keeps one copy: an
+  uninstall for one user would not make room - it says to remove it
+  there first). The answer is carried out only after the phone's
+  identity, the installed app (version, APK SHA-256s) and the APK
+  (SHA-256) read the same as when asked, and the choice is still one
+  that is offered; quitting meanwhile asks first.
+- **Uninstalled, then the install failed:** said plainly ("the old
+  version WAS uninstalled … its data is gone"), with Android's reason
+  and the backup's folder to install from.
+- **Several at once** (several APKs, the Files tab's Install on Android,
+  several phones): what can go on is installed, each app installed
+  already gets its own question, one after another ("N more wait"), and
+  **Skip all** leaves every waiting one as it is.
+- Every install path goes through the one check: Install APK… (this
+  computer or the phone), the path field, a dropped APK, Files → Install
+  on Android (this phone, another phone, a folder of splits), and the
+  several-phones view. The companion's and Magisk's installs keep their
+  own pinned-certificate checks.
+
 ## 0.2.1 - 2026-12-06
 
 The file manager finds things fast: type a name's first letters to jump

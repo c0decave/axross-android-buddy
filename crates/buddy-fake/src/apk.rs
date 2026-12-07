@@ -1,0 +1,392 @@
+//! Apps for the tests (0.2.2, the install's check): APKs with a binary
+//! `AndroidManifest.xml` (package, versionCode, versionName, split) and a
+//! v2 signing block - written here, independently of the buddy's reader,
+//! so the two check each other - and what the fake package manager makes
+//! of them: an install compared with the installed app as Android does
+//! (another signer: `INSTALL_FAILED_UPDATE_INCOMPATIBLE`; a lower version
+//! without `-d`: `INSTALL_FAILED_VERSION_DOWNGRADE`), the app's APKs kept
+//! under /data/app (`pm path`, `sha256sum`, `dd` read them), uninstalled
+//! per user.
+
+use std::collections::BTreeMap;
+
+use crate::phone::{Node, Phone};
+use crate::zipw::{File, TestSigner};
+
+/// What the fake package manager keeps of an app installed from an APK
+/// of [`apk`] (or set up so by a test).
+#[derive(Clone, Debug, Default)]
+pub struct FakeApp {
+    /// The signer's certificate SHA-256 (hex).
+    pub signer: String,
+    /// The users that have it.
+    pub users: Vec<u32>,
+    /// Its APKs on the phone (base first).
+    pub apks: Vec<String>,
+}
+
+/// The `<manifest>` attributes of a test APK.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FakeManifest {
+    pub package: String,
+    pub version_code: u64,
+    pub version_name: String,
+    pub split: Option<String>,
+}
+
+const MARK: &[u8] = b"BUDDYFAKEAPK ";
+
+fn utf16_pool(strings: &[&str]) -> Vec<u8> {
+    let mut data = Vec::new();
+    let mut offsets = Vec::new();
+    for s in strings {
+        offsets.push(data.len() as u32);
+        let units: Vec<u16> = s.encode_utf16().collect();
+        data.extend_from_slice(&(units.len() as u16).to_le_bytes());
+        for u in units {
+            data.extend_from_slice(&u.to_le_bytes());
+        }
+        data.extend_from_slice(&[0, 0]);
+    }
+    while data.len() % 4 != 0 {
+        data.push(0);
+    }
+    let header = 28u32;
+    let start = header + 4 * strings.len() as u32;
+    let mut c = Vec::new();
+    c.extend_from_slice(&1u16.to_le_bytes());
+    c.extend_from_slice(&(header as u16).to_le_bytes());
+    c.extend_from_slice(&(start + data.len() as u32).to_le_bytes());
+    c.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+    c.extend_from_slice(&0u32.to_le_bytes()); // styles
+    c.extend_from_slice(&0u32.to_le_bytes()); // flags: UTF-16
+    c.extend_from_slice(&start.to_le_bytes());
+    c.extend_from_slice(&0u32.to_le_bytes());
+    for o in offsets {
+        c.extend_from_slice(&o.to_le_bytes());
+    }
+    c.extend_from_slice(&data);
+    c
+}
+
+/// A binary XML manifest: `<manifest android:versionCode=..
+/// android:versionName=.. package=.. [split=..]>` and its end.
+pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
+    // (the attribute names with resource ids first, as aapt2 writes them)
+    let code = m.version_code.to_string();
+    let mut strings = vec![
+        "versionCode",
+        "versionName",
+        "versionCodeMajor",
+        "android",
+        "http://schemas.android.com/apk/res/android",
+        "",
+        "package",
+        "manifest",
+        m.version_name.as_str(),
+        m.package.as_str(),
+        code.as_str(),
+        "split",
+    ];
+    if let Some(s) = &m.split {
+        strings.push(s.as_str());
+    }
+    let idx = |s: &str| strings.iter().position(|x| *x == s).unwrap() as u32;
+    let pool = utf16_pool(&strings);
+    let mut resmap = Vec::new();
+    resmap.extend_from_slice(&0x0180u16.to_le_bytes());
+    resmap.extend_from_slice(&8u16.to_le_bytes());
+    resmap.extend_from_slice(&(8u32 + 12).to_le_bytes());
+    for id in [0x0101_021bu32, 0x0101_021c, 0x0101_0576] {
+        resmap.extend_from_slice(&id.to_le_bytes());
+    }
+    let ns = idx("http://schemas.android.com/apk/res/android");
+    let attr = |ns: u32, name: u32, raw: u32, typ: u8, data: u32| {
+        let mut a = Vec::new();
+        a.extend_from_slice(&ns.to_le_bytes());
+        a.extend_from_slice(&name.to_le_bytes());
+        a.extend_from_slice(&raw.to_le_bytes());
+        a.extend_from_slice(&8u16.to_le_bytes());
+        a.push(0);
+        a.push(typ);
+        a.extend_from_slice(&data.to_le_bytes());
+        a
+    };
+    let mut attrs = vec![
+        attr(ns, 0, u32::MAX, 0x10, (m.version_code & 0xffff_ffff) as u32),
+        attr(ns, 1, idx(&m.version_name), 0x03, idx(&m.version_name)),
+    ];
+    if m.version_code >> 32 != 0 {
+        attrs.push(attr(ns, 2, u32::MAX, 0x10, (m.version_code >> 32) as u32));
+    }
+    attrs.push(attr(
+        u32::MAX,
+        idx("package"),
+        idx(&m.package),
+        0x03,
+        idx(&m.package),
+    ));
+    if let Some(s) = &m.split {
+        attrs.push(attr(u32::MAX, idx("split"), idx(s), 0x03, idx(s)));
+    }
+    let body: Vec<u8> = attrs.concat();
+    let mut start = Vec::new();
+    start.extend_from_slice(&0x0102u16.to_le_bytes());
+    start.extend_from_slice(&16u16.to_le_bytes());
+    start.extend_from_slice(&(16u32 + 20 + body.len() as u32).to_le_bytes());
+    start.extend_from_slice(&1u32.to_le_bytes()); // line
+    start.extend_from_slice(&u32::MAX.to_le_bytes()); // comment
+    start.extend_from_slice(&u32::MAX.to_le_bytes()); // ns
+    start.extend_from_slice(&idx("manifest").to_le_bytes());
+    start.extend_from_slice(&20u16.to_le_bytes()); // attributeStart
+    start.extend_from_slice(&20u16.to_le_bytes()); // attributeSize
+    start.extend_from_slice(&(attrs.len() as u16).to_le_bytes());
+    start.extend_from_slice(&[0u8; 6]); // id, class, style
+    start.extend_from_slice(&body);
+    let mut end = Vec::new();
+    end.extend_from_slice(&0x0103u16.to_le_bytes());
+    end.extend_from_slice(&16u16.to_le_bytes());
+    end.extend_from_slice(&24u32.to_le_bytes());
+    end.extend_from_slice(&1u32.to_le_bytes());
+    end.extend_from_slice(&u32::MAX.to_le_bytes());
+    end.extend_from_slice(&u32::MAX.to_le_bytes());
+    end.extend_from_slice(&idx("manifest").to_le_bytes());
+    let inner = [pool, resmap, start, end].concat();
+    let mut x = Vec::new();
+    x.extend_from_slice(&3u16.to_le_bytes());
+    x.extend_from_slice(&8u16.to_le_bytes());
+    x.extend_from_slice(&(8 + inner.len() as u32).to_le_bytes());
+    x.extend_from_slice(&inner);
+    x
+}
+
+/// A signed test APK of `m` (its manifest deflated; a note the fake
+/// package manager reads; `filler` bytes of code, to make it larger).
+pub fn apk(m: &FakeManifest, signer: &TestSigner, filler: usize) -> Vec<u8> {
+    let axml = manifest_axml(m);
+    let note = format!(
+        "{}package={} version={} name={} split={} signer={}\n",
+        String::from_utf8_lossy(MARK),
+        m.package,
+        m.version_code,
+        m.version_name,
+        m.split.as_deref().unwrap_or(""),
+        signer.cert_sha256()
+    );
+    let code: Vec<u8> = (0..filler).map(|i| (i * 7 % 251) as u8).collect();
+    signer.sign(&[
+        File {
+            name: "AndroidManifest.xml",
+            data: &axml,
+            deflate: true,
+        },
+        File {
+            name: "classes.dex",
+            data: &code,
+            deflate: false,
+        },
+        File {
+            name: "META-INF/BUDDY-FAKE",
+            data: note.as_bytes(),
+            deflate: false,
+        },
+    ])
+}
+
+/// A base APK of `package` at `code` (versionName "1.<code>").
+pub fn base(package: &str, code: u64, signer: &TestSigner) -> Vec<u8> {
+    apk(
+        &FakeManifest {
+            package: package.into(),
+            version_code: code,
+            version_name: format!("1.{code}"),
+            split: None,
+        },
+        signer,
+        3000,
+    )
+}
+
+/// The note in a test APK: (manifest, signer).
+pub(crate) fn note(apk: &[u8]) -> Option<(FakeManifest, String)> {
+    let at = apk.windows(MARK.len()).position(|w| w == MARK)?;
+    let line = &apk[at + MARK.len()..];
+    let line = &line[..line.iter().position(|&c| c == b'\n')?];
+    let text = String::from_utf8_lossy(line);
+    let mut f: BTreeMap<&str, &str> = BTreeMap::new();
+    for w in text.split(' ') {
+        let (k, v) = w.split_once('=')?;
+        f.insert(k, v);
+    }
+    Some((
+        FakeManifest {
+            package: f.get("package")?.to_string(),
+            version_code: f.get("version")?.parse().ok()?,
+            version_name: f.get("name")?.to_string(),
+            split: f
+                .get("split")
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        },
+        f.get("signer")?.to_string(),
+    ))
+}
+
+impl Phone {
+    /// An app installed from `apks` (base first) as the fake package
+    /// manager installs one, for `users`.
+    pub fn with_app(mut self, apks: &[Vec<u8>], users: &[u32]) -> Phone {
+        self.install_apps(apks.to_vec(), true, true)
+            .expect("test APKs")
+            .expect("installed");
+        if let Some((m, _)) = apks.first().and_then(|a| note(a.as_slice()))
+            && let Some(a) = self.apps.get_mut(&m.package)
+        {
+            a.users = users.to_vec();
+        }
+        self
+    }
+
+    /// Test APKs installed now, as `pm install -r` would (an app changed
+    /// on the phone while the buddy asks).
+    pub fn install_now(&mut self, apks: Vec<Vec<u8>>) -> Result<(), String> {
+        self.install_apps(apks, true, false)
+            .unwrap_or_else(|| Err("not test APKs".into()))
+    }
+
+    /// Marks an installed app as part of the system.
+    pub fn as_system(mut self, package: &str) -> Phone {
+        if let Some(p) = self.packages.iter_mut().find(|p| p.name == package) {
+            p.system = true;
+        }
+        self
+    }
+
+    /// The package manager's install of test APKs (`Some` reason: its
+    /// "Failure [...]"); None when these are not test APKs (then the
+    /// fake's plain install: only kept in `installed`).
+    pub(crate) fn install_apps(
+        &mut self,
+        apks: Vec<Vec<u8>>,
+        replace: bool,
+        downgrade: bool,
+    ) -> Option<Result<(), String>> {
+        let notes: Vec<(FakeManifest, String)> = apks
+            .iter()
+            .map(|a| note(a.as_slice()))
+            .collect::<Option<_>>()?;
+        let (m, signer) = notes.iter().find(|(m, _)| m.split.is_none())?.clone();
+        let name = m.package.clone();
+        let old = self.packages.iter().find(|p| p.name == name).cloned();
+        if let Some(o) = &old {
+            let app = self.apps.get(&name);
+            if app.is_some_and(|a| a.signer != signer) {
+                return Some(Err(format!(
+                    "INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package {name} signatures do not match newer version; ignoring!"
+                )));
+            }
+            if !replace && self.pm_needs_replace {
+                return Some(Err(format!(
+                    "INSTALL_FAILED_ALREADY_EXISTS: Attempt to re-install {name} without first uninstalling."
+                )));
+            }
+            if m.version_code < o.version_code && (!downgrade || self.downgrade_refused) {
+                return Some(Err(format!(
+                    "INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected: Update version code {} is older than current {}",
+                    m.version_code, o.version_code
+                )));
+            }
+        }
+        // the APKs under /data/app (a new folder each install, as Android)
+        self.app_installs += 1;
+        let dir = format!("/data/app/~~fake{}/{name}-1", self.app_installs);
+        let mut paths = Vec::new();
+        for (a, (n, _)) in apks.iter().zip(&notes) {
+            let file = match &n.split {
+                None => format!("{dir}/base.apk"),
+                Some(s) => format!("{dir}/split_{s}.apk"),
+            };
+            paths.push((file, a.clone()));
+        }
+        paths.sort_by_key(|(f, _)| !f.ends_with("/base.apk"));
+        if let Some(a) = self.apps.get(&name) {
+            for f in a.apks.clone() {
+                self.files.remove(f.as_bytes());
+            }
+        }
+        let mut at = String::new();
+        for part in dir.split('/').filter(|p| !p.is_empty()) {
+            at.push('/');
+            at.push_str(part);
+            self.files
+                .entry(at.clone().into_bytes())
+                .or_insert_with(Node::dir);
+        }
+        for (f, a) in &paths {
+            self.files.insert(f.clone().into_bytes(), Node::file(a));
+        }
+        let users = self
+            .apps
+            .get(&name)
+            .map(|a| a.users.clone())
+            .unwrap_or_else(|| vec![0]);
+        self.apps.insert(
+            name.clone(),
+            FakeApp {
+                signer,
+                users,
+                apks: paths.iter().map(|(f, _)| f.clone()).collect(),
+            },
+        );
+        let base = paths[0].0.clone();
+        match self.packages.iter_mut().find(|p| p.name == name) {
+            Some(p) => {
+                p.path = base;
+                p.version_code = m.version_code;
+                p.version_name = m.version_name.clone();
+            }
+            None => {
+                let uid = 10_500 + self.app_installs;
+                self.packages.push(crate::phone::FakePackage {
+                    name: name.clone(),
+                    path: base,
+                    version_code: m.version_code,
+                    uid,
+                    system: false,
+                    disabled: false,
+                    version_name: m.version_name.clone(),
+                    runtime: Vec::new(),
+                });
+            }
+        }
+        self.installed.extend(apks);
+        Some(Ok(()))
+    }
+
+    /// `pm uninstall [--user N]` of an app the fake package manager keeps:
+    /// None when it keeps none of that name.
+    pub(crate) fn uninstall_app(&mut self, name: &str, user: Option<u32>) -> Option<bool> {
+        let app = self.apps.get_mut(name)?;
+        let had = match user {
+            Some(u) => {
+                let had = app.users.contains(&u);
+                app.users.retain(|x| *x != u);
+                had
+            }
+            None => {
+                app.users.clear();
+                true
+            }
+        };
+        let system = self.packages.iter().any(|p| p.name == name && p.system);
+        if self.apps[name].users.is_empty() && !system {
+            let app = self.apps.remove(name).unwrap();
+            for f in app.apks {
+                self.files.remove(f.as_bytes());
+            }
+            self.packages.retain(|p| p.name != name);
+        }
+        self.uninstalls.push(format!("{name} {user:?}"));
+        Some(had)
+    }
+}

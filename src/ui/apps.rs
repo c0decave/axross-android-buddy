@@ -9,12 +9,18 @@
 //! subfolders" (`.apk`, `.apks`, `.xapk` below the folder, on a worker),
 //! a path field with Tab completion, and quick places - Downloads, the
 //! phone's Download, and the folders APKs were installed from lately.
+//!
+//! 0.2.2: an APK whose app is installed already is compared with it first
+//! (crate::install_check) and asked about: [`replace_question`].
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use buddy_device::Device;
+use buddy_device::info::human_bytes;
 use buddy_device::packages::{Details, InstallOptions, Package};
+
+use crate::install_check::{self, Choice, Held};
 use egui::{RichText, Ui};
 
 use super::filelist::{self, Listing};
@@ -321,6 +327,11 @@ impl AppsPane {
             "Install".into(),
             AskAction::InstallDowngrade(src),
         )
+    }
+
+    /// "replace" (the tests: as the checkbox).
+    pub fn set_replace(&mut self, on: bool) {
+        self.replace = on;
     }
 
     pub fn install_split(
@@ -1277,5 +1288,144 @@ impl AppsPane {
                 }
             }
         }
+    }
+}
+
+/// The question for an install held because its app is installed
+/// already (0.2.2, [`crate::install_check`]): the choices it offers, the
+/// backup asked for an uninstall.
+#[derive(Clone, Debug)]
+pub struct ReplaceAsk {
+    pub held: Box<Held>,
+    pub choice: Choice,
+    /// The installed APKs backed up to this computer first (an uninstall).
+    pub backup: bool,
+    pub backup_to: PathBuf,
+    /// More held installs waiting after this one.
+    pub waiting: usize,
+}
+
+impl ReplaceAsk {
+    /// The confirming button's words.
+    pub fn confirm(&self) -> &'static str {
+        self.choice.button()
+    }
+}
+
+/// The held install's question: title, body, the button, the action.
+pub fn replace_question(
+    held: Held,
+    backup_to: PathBuf,
+    waiting: usize,
+) -> (String, String, String, AskAction) {
+    use install_check::{Signer, Version};
+    let pkg = held.package().to_owned();
+    let user = held.old.user;
+    let title = if held.same_file {
+        "Already installed".to_owned()
+    } else if held.refused.is_some() {
+        "Android refused the install".to_owned()
+    } else {
+        "Replace an installed app?".to_owned()
+    };
+    let mut b = String::new();
+    if held.same_file {
+        b.push_str(&format!(
+            "{pkg} is installed already, from the very same file(s) (SHA-256 equal): version {}.\n\nReinstall it (the app's data stays), or skip it and leave the phone as it is?",
+            install_check::old_version(&held.old)
+        ));
+    } else {
+        match &held.refused {
+            Some(r) => b.push_str(&format!(
+                "{pkg} is installed already, and Android refused the new APK over it:\n{r}\n\n"
+            )),
+            None => b.push_str(&format!("{pkg} is installed already.\n\n")),
+        }
+        b.push_str(&format!(
+            "Installed: version {}{}\nNew APK: version {}\n",
+            install_check::old_version(&held.old),
+            if held.old.system {
+                " - part of the phone's system"
+            } else {
+                ""
+            },
+            install_check::new_version(&held.new),
+        ));
+        b.push_str(&match held.signer {
+            Signer::Same => "Signer: the same\n".to_owned(),
+            Signer::Differs => format!(
+                "Signer: DIFFERENT - installed {}, new {}\n",
+                install_check::short_cert(held.old.certs.as_ref()),
+                install_check::short_cert(held.new.certs.as_ref())
+            ),
+            Signer::Unknown => {
+                "Signer: not compared (a certificate could not be read)\n".to_owned()
+            }
+        });
+        b.push_str(match held.version {
+            Version::Newer => "The new APK is a newer version.",
+            Version::Same => "The same version, but other files.",
+            Version::Older => "The new APK is an OLDER version.",
+            Version::Unknown => "Which one is newer is not known.",
+        });
+        let others: Vec<String> = held
+            .old
+            .users
+            .iter()
+            .filter(|u| **u != user)
+            .map(|u| u.to_string())
+            .collect();
+        if !others.is_empty() {
+            b.push_str(&format!(
+                " It is installed for user {} too (another user or a work profile).",
+                others.join(", ")
+            ));
+        }
+        if held.choices.contains(&Choice::UninstallFirst) {
+            b.push_str(&format!(
+                "\n\nUninstalling the old version first DELETES the app's data for user {user}: its settings, accounts and files inside the app."
+            ));
+            if held.signer == Signer::Differs {
+                b.push_str(" With a different signer Android can't update the app in place, and its data can't be kept in any way.");
+            }
+        }
+    }
+    if waiting > 0 {
+        b.push_str(&format!(
+            "\n\n({waiting} more install(s) wait for an answer after this one.)"
+        ));
+    }
+    let choice = held.choices[0];
+    let r = ReplaceAsk {
+        held: Box::new(held),
+        choice,
+        backup: true,
+        backup_to,
+        waiting,
+    };
+    let confirm = r.confirm().to_owned();
+    (title, b, confirm, AskAction::ReplaceInstall(Box::new(r)))
+}
+
+/// The question's own controls: the choices (where more than one), the
+/// backup (an uninstall).
+pub fn replace_controls(ui: &mut Ui, r: &mut ReplaceAsk) {
+    let user = r.held.old.user;
+    if r.held.choices.len() > 1 {
+        ui.add_space(8.0);
+        for c in r.held.choices.clone() {
+            ui.radio_value(&mut r.choice, c, c.label(user));
+        }
+    }
+    if r.choice == Choice::UninstallFirst {
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut r.backup,
+            format!(
+                "First back up the installed APK(s) to this computer ({}, into {}) - the app's data is not in it",
+                human_bytes(r.held.old.bytes),
+                r.backup_to.display()
+            ),
+        );
     }
 }

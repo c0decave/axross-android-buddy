@@ -126,6 +126,12 @@ pub enum Event {
         key: DeviceKey,
         result: Result<Vec<Package>, String>,
     },
+    /// Installs held because their app is installed already (0.2.2): a
+    /// question each, asked one after another.
+    InstallHeld {
+        key: DeviceKey,
+        held: Vec<crate::install_check::Held>,
+    },
     /// An action of a pane ended (uninstall, rename, ...).
     Done {
         key: DeviceKey,

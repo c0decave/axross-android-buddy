@@ -270,6 +270,9 @@ pub enum AskAction {
     UninstallCompanion(String, u32),
     /// APKs installed with "allow older version".
     InstallDowngrade(ops::ApkSource),
+    /// An install held because its app is installed already (0.2.2): the
+    /// choice made in the question.
+    ReplaceInstall(Box<apps::ReplaceAsk>),
     /// A move between this computer and the phone (its sources removed
     /// once the copies are verified).
     Move(crate::fileops::FileJob),
@@ -332,6 +335,9 @@ pub struct App {
     pub sessions: BTreeMap<DeviceKey, Session>,
     home: PathBuf,
     pub ask: Option<Ask>,
+    /// Installs held because their app is installed already (0.2.2): asked
+    /// one after another, each its own question.
+    pub install_questions: std::collections::VecDeque<(DeviceKey, crate::install_check::Held)>,
     marked: bool,
     // fastboot
     pub fastboot: Option<buddy_fastboot::Fastboot>,
@@ -450,6 +456,7 @@ impl App {
             sessions: BTreeMap::new(),
             home,
             ask: None,
+            install_questions: std::collections::VecDeque::new(),
             marked: false,
             fastboot: None,
             fb_devices: Vec::new(),
@@ -537,6 +544,7 @@ impl App {
         if !self.rx.is_empty() {
             ctx.request_repaint();
         }
+        self.next_install_question();
         let budget_end = Instant::now() + EVENT_BUDGET;
         for s in self.sessions.values_mut() {
             // (the phone's display off while its view runs, or back on:
@@ -768,6 +776,11 @@ impl App {
             Event::Packages { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.apps.listed(result);
+                }
+            }
+            Event::InstallHeld { key, held } => {
+                for h in held {
+                    self.install_questions.push_back((key.clone(), h));
                 }
             }
             Event::Done {
@@ -2234,6 +2247,40 @@ impl App {
         }
     }
 
+    /// The next held install's question, when no question is open (0.2.2).
+    /// One whose phone can't be asked now is said, never dropped unsaid.
+    pub fn next_install_question(&mut self) {
+        while self.ask.is_none() {
+            let Some((key, held)) = self.install_questions.pop_front() else {
+                return;
+            };
+            let waiting = self
+                .install_questions
+                .iter()
+                .filter(|(k, _)| *k == key)
+                .count();
+            let Some(s) = self.sessions.get(&key) else {
+                continue;
+            };
+            let pkg = held.package().to_owned();
+            let to = s.files.local_path.clone();
+            let before = s.notice.clone();
+            self.open_ask(&key, apps::replace_question(held, to, waiting));
+            if self.ask.is_none()
+                && let Some(s) = self.sessions.get_mut(&key)
+            {
+                // (open_ask said why where it says: not ready, a twin)
+                let why = s
+                    .notice
+                    .as_ref()
+                    .filter(|n| n.1 && s.notice != before)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|| "the phone is not checked yet - install it again.".into());
+                s.notice = Some((format!("{pkg} was not installed: {why}"), true));
+            }
+        }
+    }
+
     /// The gate-B question: names the phone and the thing, Cancel first.
     fn ask_dialog(&mut self, ctx: &egui::Context) {
         let Some(ask) = &mut self.ask else { return };
@@ -2257,7 +2304,12 @@ impl App {
         // consequences, the typed serial; every other question a dialog
         // of its own - Cancel has the focus where it can't be undone)
         let danger = ask.typed_needed;
-        let destructive = !matches!(ask.action, AskAction::Reboot(_));
+        let destructive = match &ask.action {
+            AskAction::Reboot(_) => false,
+            AskAction::ReplaceInstall(r) => r.choice.destructive(),
+            _ => true,
+        };
+        let mut skip_all = false;
         let frame = egui::Frame::new()
             .fill(pal.raised)
             .stroke(egui::Stroke::new(
@@ -2324,6 +2376,10 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(&ask.body).color(pal.ink)).wrap());
+                if let AskAction::ReplaceInstall(r) = &mut ask.action {
+                    apps::replace_controls(ui, r);
+                    ask.confirm = r.confirm().to_owned();
+                }
                 if ask.typed_needed {
                     ui.add_space(8.0);
                     gate_banner(ui, "Type the phone's serial to go ahead:");
@@ -2371,7 +2427,12 @@ impl App {
                     if yes.clicked() {
                         answer = Some(true);
                     }
-                    let cancel = ui.button("Cancel");
+                    let (cancel_label, waiting) = match &ask.action {
+                        AskAction::ReplaceInstall(r) if r.held.same_file => ("Skip", r.waiting),
+                        AskAction::ReplaceInstall(r) => ("Cancel", r.waiting),
+                        _ => ("Cancel", 0),
+                    };
+                    let cancel = ui.button(cancel_label);
                     // (Cancel has the focus: Enter never confirms by accident)
                     if !ask.typed_needed
                         && !ui.memory(|m| m.has_focus(cancel.id))
@@ -2381,6 +2442,15 @@ impl App {
                     }
                     if cancel.clicked() {
                         answer = Some(false);
+                    }
+                    if waiting > 0
+                        && ui
+                            .button(format!("Skip all {} waiting", waiting + 1))
+                            .on_hover_text("Leaves every waiting install of an app that is installed already as it is")
+                            .clicked()
+                    {
+                        answer = Some(false);
+                        skip_all = true;
                     }
                 });
             });
@@ -2392,8 +2462,41 @@ impl App {
                 let ask = self.ask.take().unwrap();
                 self.run_ask(ask);
             }
-            Some(false) => self.ask = None,
+            Some(false) => self.ask_cancel(skip_all),
             None => {}
+        }
+    }
+
+    /// The open question answered Cancel (or Skip); `skip_all`: the held
+    /// installs waiting after it are skipped too (its "Skip all").
+    pub fn ask_cancel(&mut self, skip_all: bool) {
+        if let Some(Ask {
+            key,
+            action: AskAction::ReplaceInstall(r),
+            ..
+        }) = self.ask.take()
+        {
+            // (that phone's waiting ones only: another phone's are asked)
+            let n = if skip_all {
+                let before = self.install_questions.len();
+                self.install_questions.retain(|(k, _)| *k != key);
+                before - self.install_questions.len() + 1
+            } else {
+                1
+            };
+            if let Some(s) = self.sessions.get_mut(&key) {
+                s.notice = Some((
+                    if n == 1 {
+                        format!(
+                            "{} was left as it is: nothing was installed or uninstalled.",
+                            r.held.package()
+                        )
+                    } else {
+                        format!("{n} installs skipped: nothing was installed or uninstalled.")
+                    },
+                    false,
+                ));
+            }
         }
     }
 
@@ -2544,6 +2647,19 @@ impl App {
             AskAction::Reboot(target) => (Pane::Info, ops::Change::Reboot { target }),
             AskAction::InstallDowngrade(src) => {
                 (Pane::Apps, ops::Change::InstallDowngrade { src, identity })
+            }
+            AskAction::ReplaceInstall(r) => {
+                let backup = (r.choice == crate::install_check::Choice::UninstallFirst && r.backup)
+                    .then_some(r.backup_to);
+                (
+                    Pane::Apps,
+                    ops::Change::ReplaceInstall {
+                        held: r.held,
+                        choice: r.choice,
+                        backup,
+                        identity,
+                    },
+                )
             }
             AskAction::Move(mut job) => {
                 // (each other phone's end with the identity read when asked:

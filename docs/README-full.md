@@ -534,6 +534,24 @@ written fresh, and goes further.
     Downloads and home, the phone's Download, storage and
     `/data/local/tmp`, and **Recent** - the folders APKs were installed
     from lately (six per side, kept in the settings).
+  - An app that is installed already (0.2.2): before anything is sent,
+    the APK's package, version and signer are read (its manifest and its
+    signing block - on the phone in place, with `dd`) and compared with
+    the installed app (its version, the SHA-256 of its APKs, its
+    signer). The same file: **Reinstall** or **Skip**. Another version
+    or other files: a question with installed and new version, whether
+    the signer differs, and plainly that uninstalling deletes the app's
+    data; it offers **Update in place** where that keeps the data (same
+    signer, not older; with "replace" on that goes without a question),
+    **Uninstall old, then install** - for the phone's current user only,
+    the installed APKs backed up to this computer first (on by default) -
+    and, for an older version, "allow older version". Android's own
+    refusal (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`, `..._VERSION_DOWNGRADE`)
+    asks the same question. A system app is never uninstalled, nor an app
+    another user or a work profile also has (it says why). Several
+    installs: one question per app, one after another, or **Skip all**.
+    If the uninstall went through but the install then fails, it says so
+    and where the backup is.
   - Force stop and APK export.
   - Clear data and uninstall, each asked first, with the identity check.
 - **Logcat.**

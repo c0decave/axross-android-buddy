@@ -13,6 +13,7 @@ use buddy_device::identity::{self, Identity};
 use buddy_device::logcat::{self, LogEntry};
 use buddy_device::{Device, info, packages};
 
+use crate::install_check;
 use crate::jobs::{DeviceKey, Event, Jobs, ListTo, Pane};
 use crate::logfilter::Filter;
 
@@ -320,6 +321,16 @@ pub enum Change {
         src: ApkSource,
         identity: Identity,
     },
+    /// Gate B (0.2.2): the answer to an install held because the app is
+    /// installed already - checked against the identity, the installed app
+    /// and the APK read again first ([`install_check::carry_out`]).
+    ReplaceInstall {
+        held: Box<install_check::Held>,
+        choice: install_check::Choice,
+        /// Where the installed APKs are backed up first (asked).
+        backup: Option<PathBuf>,
+        identity: Identity,
+    },
     /// A file or folder on this computer renamed (refused when the new
     /// name exists).
     RenameLocal {
@@ -426,17 +437,50 @@ fn expand_folder(dev: &Device, src: &ApkSource) -> buddy_adb::Result<Option<ApkS
     }
 }
 
+/// What an install does about an app that is installed already (0.2.2,
+/// [`crate::install_check`]). The default: nothing (the answer to a
+/// question installs as told).
+#[derive(Debug, Default)]
+pub struct Check {
+    /// Each app's APK read and compared with the installed one first.
+    pub preflight: bool,
+    /// Android's refusal for that reason (another signer, an older
+    /// version) held for a question too.
+    pub reactive: bool,
+    pub flags: install_check::Flags,
+    /// The installs held for the user's answer.
+    pub held: Vec<install_check::Held>,
+    /// The apps installed.
+    pub installed: usize,
+}
+
+impl Check {
+    /// Both checks, as the install's settings say.
+    pub fn on(opts: packages::InstallOptions) -> Check {
+        Check {
+            preflight: true,
+            reactive: true,
+            flags: install_check::Flags {
+                replace: opts.replace,
+                allow_older: opts.downgrade,
+            },
+            ..Check::default()
+        }
+    }
+}
+
 // gui-worker: an install of APKs from anywhere (install_apks' and the
 // downgrade's workers)
 pub(crate) fn install_from(
     dev: &Device,
     src: &ApkSource,
     opts: packages::InstallOptions,
+    check: &mut Check,
 ) -> buddy_adb::Result<()> {
     let cancel = Cancel::new();
     // (a folder: the APKs in it, as one app)
     if let Some(inner) = expand_folder(dev, src)? {
-        return install_from(dev, &inner, opts);
+        return install_from(dev, &inner, opts, check);
     }
     // several APKs that are not one app's base and splits (none named
     // base.apk or split_*): each installed on its own - one session for
@@ -467,7 +511,7 @@ pub(crate) fn install_from(
         };
         let mut failed = Vec::new();
         for (one, name) in singles.iter().zip(&names) {
-            if let Err(e) = install_from(dev, one, opts) {
+            if let Err(e) = install_from(dev, one, opts, check) {
                 if e == buddy_adb::AdbError::Cancelled || e.is_connection() {
                     return Err(e);
                 }
@@ -485,7 +529,34 @@ pub(crate) fn install_from(
             )))
         };
     }
-    match src {
+    // (one app's APKs on this computer or the phone itself: checked
+    // against the installed app first - another phone's are checked as
+    // the copies on this computer, below)
+    let local = matches!(src, ApkSource::Pc(_) | ApkSource::Phone { from: None, .. });
+    let new = if local && check.preflight {
+        install_check::read_new(dev, src, &cancel).ok()
+    } else {
+        None
+    };
+    if let Some(n) = &new {
+        let old = match install_check::read_installed(dev, &n.package, &cancel) {
+            Ok(o) => o,
+            Err(e) if e.is_connection() || e == buddy_adb::AdbError::Cancelled => return Err(e),
+            // (the phone did not say: not compared - Android's refusal
+            // still is, below)
+            Err(_) => None,
+        };
+        match install_check::decide(n, old.as_ref(), check.flags, None) {
+            install_check::Verdict::Go => {}
+            install_check::Verdict::Ask(mut h) => {
+                h.src = src.clone();
+                check.held.push(*h);
+                return Ok(());
+            }
+            install_check::Verdict::Refuse(why) => return Err(buddy_adb::AdbError::Refused(why)),
+        }
+    }
+    let r = match src {
         ApkSource::Pc(apks) if apks.len() == 1 => {
             packages::install(dev, &apks[0], opts, &cancel, &mut |_, _| {})
         }
@@ -513,11 +584,132 @@ pub(crate) fn install_from(
                     let (name, _) = files::local_name(files::base_name(p));
                     local.push(sub.join(name));
                 }
-                install_from(dev, &ApkSource::Pc(local), opts)
+                let before = check.held.len();
+                let r = install_from(dev, &ApkSource::Pc(local.clone()), opts, check);
+                // (a held install names the other phone's APKs: the copies
+                // here are removed now, the answer copies them again)
+                for h in &mut check.held[before..] {
+                    if let ApkSource::Pc(v) = &h.src {
+                        let back: Vec<Vec<u8>> = v
+                            .iter()
+                            .filter_map(|p| local.iter().position(|l| l == p))
+                            .map(|i| paths[i].clone())
+                            .collect();
+                        h.src = ApkSource::Phone {
+                            paths: back,
+                            from: Some(other.clone()),
+                        };
+                    }
+                }
+                r
             })();
             let _ = fs::remove_dir_all(&dir);
-            r
+            return r;
         }
+    };
+    match r {
+        Ok(()) => {
+            check.installed += 1;
+            Ok(())
+        }
+        Err(e) if check.reactive && install_check::refusal(&e).is_some() => {
+            held_on_refusal(dev, src, new, e, check, &cancel)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Android refused an install for an installed app of another signer or
+/// a newer version: the question, where the installed app reads.
+// gui-worker: install_from's
+fn held_on_refusal(
+    dev: &Device,
+    src: &ApkSource,
+    new: Option<install_check::NewApp>,
+    e: buddy_adb::AdbError,
+    check: &mut Check,
+    cancel: &Cancel,
+) -> buddy_adb::Result<()> {
+    let text = e.to_string();
+    let new = match new {
+        Some(n) => n,
+        None => match install_check::read_new(dev, src, cancel) {
+            Ok(n) => n,
+            Err(_) => match install_check::package_in(&text) {
+                Some(package) => install_check::NewApp {
+                    package,
+                    ..Default::default()
+                },
+                None => return Err(e),
+            },
+        },
+    };
+    let old = match install_check::read_installed(dev, &new.package, cancel) {
+        Ok(Some(o)) => o,
+        _ => return Err(e),
+    };
+    match install_check::decide(&new, Some(&old), check.flags, Some(&text)) {
+        install_check::Verdict::Ask(mut h) => {
+            h.src = src.clone();
+            check.held.push(*h);
+            Ok(())
+        }
+        install_check::Verdict::Refuse(why) => Err(buddy_adb::AdbError::Fail(why)),
+        install_check::Verdict::Go => Err(e),
+    }
+}
+
+/// An install with the check ([`Check::on`]): the held ones sent to the
+/// window as questions (each one its own, one after another); its words.
+// gui-worker: the install jobs
+pub(crate) fn install_checked(
+    jobs: &Jobs,
+    key: &DeviceKey,
+    dev: &Device,
+    src: &ApkSource,
+    opts: packages::InstallOptions,
+) -> Result<String, String> {
+    let mut check = Check::on(opts);
+    let r = install_from(dev, src, opts, &mut check);
+    held_words(jobs, key, check, r)
+}
+
+/// An install's outcome in words, its held installs sent as questions.
+// gui-worker: the install jobs
+fn held_words(
+    jobs: &Jobs,
+    key: &DeviceKey,
+    check: Check,
+    r: buddy_adb::Result<()>,
+) -> Result<String, String> {
+    let names: Vec<String> = check.held.iter().map(|h| h.package().to_owned()).collect();
+    if !check.held.is_empty() {
+        log::info!(
+            "install: {} held for a question (installed already)",
+            names.len()
+        );
+        jobs.send(
+            Event::InstallHeld {
+                key: key.clone(),
+                held: check.held,
+            },
+            None,
+        );
+    }
+    let asked = match names.len() {
+        0 => String::new(),
+        1 => format!("{} is installed already - see the question", names[0]),
+        n => format!(
+            "{n} apps are installed already ({}) - each is asked about",
+            names.join(", ")
+        ),
+    };
+    match r {
+        Ok(()) if names.is_empty() => Ok("installed".to_owned()),
+        Ok(()) if check.installed == 0 => Ok(format!("not installed yet: {asked}")),
+        Ok(()) => Ok(format!("{} installed; {asked}", check.installed)),
+        Err(e) if names.is_empty() => Err(s(e)),
+        Err(e) => Err(format!("{e}; {asked}")),
     }
 }
 
@@ -642,16 +834,20 @@ pub fn install_apks(
         } else {
             format!("Install {} APKs", names.len())
         };
-        let r = install_from(&dev, &src, opts)
-            .map(|_| "installed".to_owned())
-            .map_err(s);
+        let r = install_checked(jobs, &key, &dev, &src, opts);
         done(jobs, key, Pane::Apps, what, r);
     });
 }
 
 pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Change) {
     // (taken before the thread starts: quitting asks from this frame on)
-    let critical = matches!(change, Change::SystemCa { .. }).then(|| jobs.critical_guard());
+    // (an uninstall followed by an install, too: a quit between the two
+    // would leave the phone without the app)
+    let critical = matches!(
+        change,
+        Change::SystemCa { .. } | Change::ReplaceInstall { .. }
+    )
+    .then(|| jobs.critical_guard());
     jobs.spawn("change", move |jobs| {
         let _critical = critical;
         let cancel = Cancel::new();
@@ -743,17 +939,42 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
                     }
                 }),
             ),
-            Change::InstallDowngrade { src, identity } => (
-                format!("Install {} APK(s) (older version allowed)", src.count()),
-                identity::verify(&dev, &identity).and_then(|_| {
+            Change::InstallDowngrade { src, identity } => {
+                let what = format!("Install {} APK(s) (older version allowed)", src.count());
+                let r = identity::verify(&dev, &identity).map_err(s).and_then(|_| {
                     let opts = packages::InstallOptions {
                         replace: true,
                         downgrade: true,
                         grant: false,
                     };
-                    install_from(&dev, &src, opts).map(|_| "installed".to_owned())
-                }),
-            ),
+                    install_checked(jobs, &key, &dev, &src, opts)
+                });
+                done(&jobs.clone(), key, pane, what, r);
+                return;
+            }
+            Change::ReplaceInstall {
+                held,
+                choice,
+                backup,
+                identity,
+            } => {
+                let what = match choice {
+                    install_check::Choice::Reinstall => format!("Reinstall {}", held.package()),
+                    _ => format!("Replace {}", held.package()),
+                };
+                let mut again = Check::default();
+                let r = identity::verify(&dev, &identity).and_then(|_| {
+                    install_check::carry_out(&dev, &held, choice, backup.as_deref(), &mut again)
+                });
+                let r = match r {
+                    // (an update in place Android refused: asked again)
+                    Ok(_) if !again.held.is_empty() => held_words(jobs, &key, again, Ok(()))
+                        .map(|_| "not installed: Android refused it over the installed app - see the new question".to_owned()),
+                    r => r.map_err(s),
+                };
+                done(&jobs.clone(), key, pane, what, r);
+                return;
+            }
             Change::RenameLocal { from, to } => (
                 "Rename".to_owned(),
                 crate::fileops::rename_local(&from, &to).map(|_| "renamed".to_owned()),
@@ -799,25 +1020,6 @@ pub fn packages(jobs: &Jobs, key: DeviceKey, dev: Device) {
     jobs.spawn("packages", move |jobs| {
         let result = packages::list(&dev, &Cancel::new()).map_err(s);
         jobs.send(Event::Packages { key, result }, None);
-    });
-}
-
-pub fn install(
-    jobs: &Jobs,
-    key: DeviceKey,
-    dev: Device,
-    apk: PathBuf,
-    opts: packages::InstallOptions,
-) {
-    jobs.spawn("install", move |jobs| {
-        let name = apk
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let r = packages::install(&dev, &apk, opts, &Cancel::new(), &mut |_, _| {})
-            .map(|_| "installed".to_owned())
-            .map_err(s);
-        done(jobs, key, Pane::Apps, format!("Install {name}"), r);
     });
 }
 
@@ -1487,24 +1689,6 @@ pub fn backup_app(jobs: &Jobs, key: DeviceKey, dev: Device, package: String, int
     });
 }
 
-/// Several APKs of one app (a base and splits) in one session.
-pub fn install_split(
-    jobs: &Jobs,
-    key: DeviceKey,
-    dev: Device,
-    apks: Vec<PathBuf>,
-    opts: packages::InstallOptions,
-) {
-    jobs.spawn("install-split", move |jobs| {
-        let n = apks.len();
-        let r = packages::install_split(&dev, &apks, opts, &Cancel::new(), &mut |_, _| {})
-            .map(|_| "installed".to_owned())
-            .map_err(s);
-        done(jobs, key, Pane::Apps, format!("Install {n} APKs"), r);
-    });
-}
-
-/// Whether the phone gives root (su may ask on the phone).
 pub fn detect_root(jobs: &Jobs, key: DeviceKey, dev: Device) {
     jobs.spawn("root", move |jobs| {
         let r = packages::detect_root(&dev)

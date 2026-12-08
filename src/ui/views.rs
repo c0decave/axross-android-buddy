@@ -247,7 +247,7 @@ impl ViewWindow {
                         ui.label(RichText::new("starting…").weak());
                         if crate::views::slow(self.started) {
                             ui.label(
-                                RichText::new("(pushing and checking the helper - a moment)")
+                                RichText::new("(checking or pushing the helper - a moment)")
                                     .weak(),
                             );
                         }
@@ -260,6 +260,10 @@ impl ViewWindow {
                                     .weak()
                                     .small(),
                             );
+                        }
+                        // (where the helper runs from: crate::helper_source)
+                        if let Some(h) = &self.info.helper {
+                            ui.label(RichText::new(h.label()).weak().small());
                         }
                     }
                     Phase::Ended(why) => {

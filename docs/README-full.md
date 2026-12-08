@@ -79,6 +79,16 @@ written fresh, and goes further.
     with the companion. The helper comes with the companion 0.3.0
     release: until its SHA-256 is pinned in this program the fast mode
     is not available (and no release of the program is made).
+  - **The helpers from the companion's APK.** The companion 0.4.0 and
+    newer carries all three ADB helpers (the fast mode's and its views',
+    the phone audio's, the screen-off one) in its APK. With it installed
+    the buddy runs them from there and pushes nothing - only after
+    checking the installed APK: its SHA-256 a known companion release
+    (pinned or in a signed `SHA256SUMS`), 0.4.0 or newer, its signing
+    certificate the pinned one, and the digest checked again in the very
+    command that starts the helper. Otherwise the helper's pinned jar is
+    pushed as before - mirroring needs nothing installed. The views say
+    which: "helper: from companion 0.4.0" or "helper: pushed".
   - **Views of their own** (scrcpy-style), each started from its own
     notice in the Screen tab and shown in a window of its own; each is a
     session of the fast mode's helper, so the same holds: shell rights,

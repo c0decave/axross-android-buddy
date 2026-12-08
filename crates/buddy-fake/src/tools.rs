@@ -391,20 +391,25 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
     let kv: BTreeMap<&str, &str> = args.iter().filter_map(|x| x.split_once('=')).collect();
     {
         let mut p = ph.lock().unwrap();
-        let ok = matches!(
-            p.files.get(&normalize(jar.as_bytes())),
-            Some(Node::File { data, .. }) if data.as_slice() == DISPLAY_JAR
-        );
+        // (its own jar, or a companion APK with the helpers inside - then
+        // its version is the APK's)
+        let code = match p.files.get(&normalize(jar.as_bytes())) {
+            Some(Node::File { data, .. }) => crate::companion::helper_code(data, DISPLAY_JAR),
+            _ => None,
+        };
         if let Some(c) = kv.get("cleanup") {
             p.files.remove(&normalize(c.as_bytes()));
         }
-        if !ok {
+        let Some(apk_version) = code else {
             drop(p);
             sink.err(b"Error: Could not find or load main class\n")?;
             return Ok(1);
-        }
-        if kv.get("version") != Some(&p.tools.display_version.as_str()) {
-            let v = p.tools.display_version.clone();
+        };
+        p.helper_runs
+            .push((DISPLAY_MAIN.to_owned(), jar.to_owned()));
+        let own = apk_version.unwrap_or_else(|| p.tools.display_version.clone());
+        if kv.get("version") != Some(&own.as_str()) {
+            let v = own;
             drop(p);
             sink.out(format!("ERROR version {v}\n").as_bytes())?;
             return Ok(2);

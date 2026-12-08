@@ -94,6 +94,25 @@ buddy compares first, and asks.
   asks as everywhere; Hide and Services are gone with that menu, and the
   Dock's Quit and logging out still quit without the question.
 
+### The ADB helpers from the companion's APK
+
+- The companion 0.4.0 carries the code of the three ADB helpers (the
+  phone audio's, the fast mode's and its views', the screen-off one) in
+  its APK. On a phone with it installed the buddy runs a helper from the
+  installed APK (`CLASSPATH=<its base.apk> app_process`) and pushes
+  nothing - after checking that `pm path` names one plain `base.apk`, its
+  SHA-256 (on the phone) is a known companion release (pinned, or in a
+  signed `SHA256SUMS`) of 0.4.0 or newer, and its signing certificate is
+  the pinned one (the APK read back once per digest). The start command
+  checks the digest again right before `app_process`: an APK replaced or
+  moved since the check runs nothing (src/helper_source.rs).
+- Without the companion, with an older one, or when any check fails, the
+  helper's pinned jar is pushed as before: mirroring a phone needs
+  nothing installed. The jars stay in the release archives.
+- The screen-off note, the views' windows, the fast mode's status and the
+  phone audio's status say which way: "helper: from companion 0.4.0" or
+  "helper: pushed".
+
 ## 0.2.1 - 2026-12-06
 
 The file manager finds things fast: type a name's first letters to jump

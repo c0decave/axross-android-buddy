@@ -23,7 +23,9 @@
 //! its CI; its SHA-256 is pinned here ([`PINNED`]) and checked before every
 //! push, and again on the phone (`sha256sum`) before it runs. It deletes
 //! its jar as soon as it has started; the worker deletes it again at the
-//! end.
+//! end. With the companion 0.4.0 or newer installed (checked:
+//! crate::helper_source) it runs from the companion's APK instead and
+//! nothing is pushed; the window says which.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -32,6 +34,7 @@ use buddy_adb::{Cancel, Conn, Ctl};
 use buddy_device::{Cmd, Device};
 use crossbeam_channel::{Receiver, Sender};
 
+use crate::helper_source::{self, HelperWay, PlaceError, Placed};
 use crate::jobs::Jobs;
 
 /// The helper's release (the companion's version that ships it).
@@ -59,6 +62,13 @@ pub const MAX_JAR: u64 = 1 << 20;
 pub const MIN_SDK: u32 = 26;
 /// The helper's answers come within this long (the guard's start included).
 pub const ANSWER: Duration = Duration::from_secs(15);
+
+/// The screen-off helper for crate::helper_source.
+pub const HELPER: helper_source::Helper = helper_source::Helper {
+    kind: "display",
+    release: DISPLAY_RELEASE,
+    verify,
+};
 
 pub fn jar_name(version: &str) -> String {
     format!("axross-adb-display-{version}.jar")
@@ -238,8 +248,13 @@ pub fn way_label(way: &str) -> &'static str {
 pub enum DisplayEvent {
     /// The helper is pushed and started.
     Starting,
-    /// The phone's display is off: how many, by which way.
-    Off { displays: u32, way: String },
+    /// The phone's display is off: how many, by which way, and where the
+    /// helper runs from.
+    Off {
+        displays: u32,
+        way: String,
+        helper: HelperWay,
+    },
     /// The phone's user woke the phone (its power button): the display is
     /// on, and stays so.
     Woke,
@@ -293,10 +308,6 @@ pub fn start(jobs: &Jobs, dev: Device) -> DisplayHandle {
     }
 }
 
-fn random_hex16() -> String {
-    buddy_companion::auth::nonce()[..16].to_owned()
-}
-
 /// The phone's API level.
 // gui-worker: the display worker
 fn sdk(dev: &Device, cancel: &Cancel) -> Result<u32, String> {
@@ -343,6 +354,11 @@ fn read_line(c: &mut Conn) -> buddy_adb::Result<Option<String>> {
 
 /// The helper's answer to `READY`: (way) or why not.
 pub fn ready(line: &str) -> Result<String, String> {
+    ready_for(line, DISPLAY_RELEASE)
+}
+
+/// [`ready`], the helper started as version *needed*.
+pub fn ready_for(line: &str, needed: &str) -> Result<String, String> {
     if let Some(rest) = line.strip_prefix("READY ") {
         let mut it = rest.split_whitespace();
         return match (it.next(), it.next()) {
@@ -355,7 +371,7 @@ pub fn ready(line: &str) -> Result<String, String> {
     Err(if shown.is_empty() {
         "the helper ended at once".to_owned()
     } else if let Some(v) = shown.strip_prefix("ERROR version ") {
-        format!("the helper on the phone is version {v}, this program needs {DISPLAY_RELEASE}")
+        format!("the helper on the phone is version {v}, this program needs {needed}")
     } else if shown.starts_with("ERROR android") {
         "turning the screen off needs Android 8 or newer".to_owned()
     } else if shown == "ERROR guard" {
@@ -387,64 +403,47 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
             "turning the screen off needs Android 8 or newer (this phone: API {sdk})"
         ));
     }
-    let jar = match crate::companion_update::phone_jar(dev, "display", cancel) {
-        Some(jar) => jar,
-        None => find_jar()?,
+    // from the companion's APK when it checks out, else the jar pushed
+    let jar =
+        || crate::companion_update::phone_jar(dev, "display", cancel).or_else(|| find_jar().ok());
+    let place_err = |e: PlaceError| match e {
+        PlaceError::NoJar => find_jar().err().unwrap_or_else(|| "no helper".into()),
+        PlaceError::Again(m) | PlaceError::Fatal(m) => m,
     };
-    verify(&jar)?;
-    let path = format!("/data/local/tmp/axross-adb-display-{}.jar", random_hex16());
-    let ctl = Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel);
-    {
-        let mut sync = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)
-            .map_err(|e| e.to_string())?;
-        sync.send(
-            path.as_bytes(),
-            0o644,
-            buddy_adb::sync::now_mtime(),
-            &mut &jar[..],
-            &mut |_| {},
-        )
-        .map_err(|e| format!("pushing the helper: {e}"))?;
-        sync.quit();
-    }
-    let remove = |dev: &Device| {
-        if let Ok(c) = Cmd::new("rm").lit("-f").path(path.as_bytes()) {
-            let _ = dev.run(&c, &Ctl::timeout(Duration::from_secs(3)));
+    let mut placed = helper_source::place(dev, &HELPER, &jar, cancel).map_err(place_err)?;
+    let (mut conn, first) = loop {
+        let mut process = match dev.adb.open(
+            &dev.t,
+            placed.command(MAIN_CLASS, "").as_bytes(),
+            &Ctl::timeout(ANSWER).with_cancel(cancel),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                placed.remove(dev, Duration::from_secs(3));
+                return Err(format!("starting the helper: {e}"));
+            }
+        };
+        if placed.from_apk() {
+            // (the APK's digest checked again in the start command: when it
+            // changed since the check, the jar instead - once)
+            let first =
+                read_line(&mut process).map_err(|e| format!("the helper did not start: {e}"))?;
+            if first.as_deref() == Some(helper_source::APK_CHANGED) {
+                process.shutdown();
+                log::warn!(
+                    "screen off: the companion's APK changed since it was checked: the helper is pushed"
+                );
+                placed = helper_source::push_instead(dev, &HELPER, &jar, "its APK changed", cancel)
+                    .map_err(place_err)?;
+                continue;
+            }
+            break (process, first);
         }
+        break (process, None);
     };
-    // and on the phone, before it runs
-    let want = hex(&crate::companion_get::sha256(&jar));
-    let ok = Cmd::new("sha256sum")
-        .path(path.as_bytes())
-        .ok()
-        .and_then(|c| {
-            dev.run(
-                &c,
-                &Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel),
-            )
-            .ok()
-        })
-        .is_some_and(|o| o.stdout_text().split_whitespace().next() == Some(want.as_str()));
-    if !ok {
-        remove(dev);
-        return Err("the helper on the phone is not the one pushed: not run".into());
-    }
-    let cmd = format!(
-        "exec:CLASSPATH={path} app_process / {MAIN_CLASS} version={DISPLAY_RELEASE} cleanup={path}"
-    );
-    let mut process = match dev.adb.open(
-        &dev.t,
-        cmd.as_bytes(),
-        &Ctl::timeout(ANSWER).with_cancel(cancel),
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            remove(dev);
-            return Err(format!("starting the helper: {e}"));
-        }
-    };
+    let process = &mut conn;
     let mut lines = None;
-    let result = session(&mut process, cancel, tell, &mut lines);
+    let result = session(process, &placed, first, cancel, tell, &mut lines);
     // the end, however it came: `quit` (the display on, the helper ends)
     // within a moment, never the job's cancel - then the connection closes,
     // which turns it on as well
@@ -454,7 +453,7 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
         while let Some(left) = until.checked_duration_since(Instant::now()) {
             let l = match &lines {
                 Some(rx) => rx.recv_timeout(left).ok().flatten(),
-                None => read_line(&mut process).ok().flatten(),
+                None => read_line(process).ok().flatten(),
             };
             match l {
                 Some(l) if l == "BYE" => break,
@@ -465,8 +464,8 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
     }
     process.shutdown();
     // (the helper deleted its jar when it started; once more, in case it
-    // never got that far)
-    remove(dev);
+    // never got that far - nothing for the APK)
+    placed.remove(dev, Duration::from_secs(3));
     result
 }
 
@@ -474,12 +473,17 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
 // gui-worker: the display job
 fn session(
     process: &mut Conn,
+    placed: &Placed,
+    first: Option<String>,
     cancel: &Cancel,
     tell: &dyn Fn(DisplayEvent),
     lines: &mut Option<Receiver<Option<String>>>,
 ) -> Result<(), String> {
-    let first = read_line(process).map_err(|e| format!("the helper did not start: {e}"))?;
-    let way = ready(first.as_deref().unwrap_or(""))?;
+    let first = match first {
+        Some(l) => Some(l),
+        None => read_line(process).map_err(|e| format!("the helper did not start: {e}"))?,
+    };
+    let way = ready_for(first.as_deref().unwrap_or(""), &placed.version)?;
     process
         .write_all(b"off\n")
         .map_err(|e| format!("the helper: {e}"))?;
@@ -499,10 +503,12 @@ fn session(
     tell(DisplayEvent::Off {
         displays,
         way: way.clone(),
+        helper: placed.way.clone(),
     });
     log::info!(
-        "screen off: the phone's display is off ({displays}, {})",
-        way_label(&way)
+        "screen off: the phone's display is off ({displays}, {}; {})",
+        way_label(&way),
+        placed.way.label()
     );
     // its lines on a reader of their own; this thread watches the cancel
     let (tx, rx): (Sender<Option<String>>, Receiver<Option<String>>) =

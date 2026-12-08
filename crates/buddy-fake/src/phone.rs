@@ -205,6 +205,12 @@ pub struct Phone {
     /// `sha256sum` gives a wrong digest for these paths (a copy that a
     /// verification must refuse).
     pub sha_lies: BTreeSet<Vec<u8>>,
+    /// The time between a check and a start (crate::companion's
+    /// `swap_at_hash`): a file changed - or gone, None - just before its
+    /// n-th `sha256sum`.
+    pub swap_at_hash: Option<crate::companion::SwapAt>,
+    /// Each ADB helper's start: (its main class, its CLASSPATH).
+    pub helper_runs: Vec<(String, String)>,
     /// The CPU cores `/proc/stat`, `ps` and the cpufreq files show
     /// (crate::health).
     pub cpus: u16,
@@ -502,6 +508,8 @@ impl Phone {
             call_log_denied: false,
             media_owners: Vec::new(),
             sha_lies: BTreeSet::new(),
+            swap_at_hash: None,
+            helper_runs: Vec::new(),
             cpus: 8,
             health_reads: 0,
             df: None,

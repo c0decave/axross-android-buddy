@@ -918,7 +918,12 @@ impl std::io::Write for Capped {
 
 // gui-worker: the companion update's workers only
 /// A phone file's bytes (sync), at most `max`.
-fn pull(dev: &Device, path: &[u8], max: usize, cancel: &Cancel) -> Result<Vec<u8>, String> {
+pub(crate) fn pull(
+    dev: &Device,
+    path: &[u8],
+    max: usize,
+    cancel: &Cancel,
+) -> Result<Vec<u8>, String> {
     let ctl = Ctl::stall(buddy_device::files::STALL).with_cancel(cancel);
     let mut s = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)
         .map_err(|e| e.to_string())?;

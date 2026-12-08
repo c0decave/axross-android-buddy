@@ -1315,14 +1315,6 @@ impl Supervisor {
             LinkState::Starting,
             "starting the fast mode (a helper with shell rights)",
         );
-        let Some(jar) = crate::companion_update::phone_jar(&self.dev, "mirror", &self.cancel)
-            .or_else(crate::fastmode::find_jar)
-        else {
-            return Outcome::End(Some(format!(
-                "the fast mode's helper ({}) is not here: it comes with the program's release, or download it in the Screen tab",
-                crate::fastmode::jar_name(crate::fastmode::MIRROR_RELEASE)
-            )));
-        };
         if !buddy_media::h264_ready() {
             return Outcome::End(Some(
                 "the fast mode needs H.264: turn on OpenH264 in the Screen tab first".into(),
@@ -1331,6 +1323,14 @@ impl Supervisor {
         let params = crate::fastmode::FastParams {
             max_size: self.opts.params.max_size,
             ..Default::default()
+        };
+        // (the helper from the companion's APK when it checks out; the jar
+        // - the phone's companion release's, else the pinned one - only
+        // when it is pushed: crate::helper_source)
+        let (dev, cancel) = (self.dev.clone(), self.cancel.clone());
+        let jar = move || {
+            crate::companion_update::phone_jar(&dev, "mirror", &cancel)
+                .or_else(crate::fastmode::find_jar)
         };
         let fs = match crate::fastmode::start(&self.dev, &jar, params.clone(), &self.cancel) {
             Ok(f) => f,
@@ -1360,9 +1360,10 @@ impl Supervisor {
         // (keys and text the helper cannot do go through `adb shell input`:
         // the user chose shell rights already)
         self.adb_input = true;
+        let how = format!("fast mode over ADB ({})", fs.way.label());
         self.fast = Some(fs);
         self.touch_down = false;
-        self.state(LinkState::Streaming, "fast mode over ADB");
+        self.state(LinkState::Streaming, how.clone());
         self.backoff.up();
         let mut ping_at: Option<Instant> = None;
         let mut alive_at: Option<Instant> = None;
@@ -1450,7 +1451,7 @@ impl Supervisor {
                 } else if self.stale {
                     log::info!("fast mode: the phone answers again");
                     self.stale = false;
-                    self.state(LinkState::Streaming, "fast mode over ADB");
+                    self.state(LinkState::Streaming, how.clone());
                 }
             }
             let errors: Vec<String> = fs.errors.try_iter().collect();

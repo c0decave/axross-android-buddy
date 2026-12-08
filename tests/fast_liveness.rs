@@ -381,7 +381,7 @@ fn ok_fast_sessions_leave_no_threads_or_fds() {
     phone.bench = Some(BenchScreen::new(270, 600, 8));
     let id = f.add_phone("FASTL", phone);
     let dev = device_at(f.addr, "FASTL", id);
-    let jar = buddy_fake::mirror::JAR.to_vec();
+    let jar = || Some(buddy_fake::mirror::JAR.to_vec());
     // (one session first: lazy statics and the server's threads)
     drop(
         axross_android_buddy::fastmode::start(&dev, &jar, Default::default(), &Cancel::new())

@@ -467,6 +467,7 @@ dependencies = [
  "libc",
  "log",
  "miniz_oxide 0.9.1",
+ "objc2 0.5.3",
  "qrcodegen",
  "regex-lite",
  "ring",
@@ -474,6 +475,7 @@ dependencies = [
  "serde_json",
  "toml",
  "ureq",
+ "winit",
 ]
 
 [[package]]

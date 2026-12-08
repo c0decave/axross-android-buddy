@@ -726,9 +726,15 @@ Settings (the trust switch, privacy mode, previews, the conflict rule,
 the PC folder, hidden files, the ".." row, the window's size) are kept
 between runs, in the user's config folder.
 
-**Quit:** the `…` menu beside the name → Quit, or Ctrl+Q (⌘Q on macOS). While a change runs that
-quitting would cut off (a fastboot change, the system CA overlay) it asks
-first, as the window's close button does. **F1** (or **Keyboard** in the `…` menu)
+**Quit:** the `…` menu beside the name → Quit, or Ctrl+Q (⌘Q on macOS) -
+exactly those keys: Ctrl+Shift+Q and Ctrl+Alt+Q (AltGr+Q, "@" on a German
+keyboard under Windows) are not Quit. While a change runs that
+quitting would cut off (a fastboot change, the system CA overlay, an app's
+data restored, an installed app being replaced) it asks first, as the
+window's close button does. On macOS the program has no app menu of its
+own (winit's default one took ⌘Q and quit without asking): Hide and
+Services are not there, and the Dock's Quit and logging out still end the
+program without the question. **F1** (or **Keyboard** in the `…` menu)
 lists the keys. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
 

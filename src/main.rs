@@ -46,6 +46,21 @@ fn unknown_option(args: &[String]) -> Option<&str> {
 }
 
 fn main() -> eframe::Result<()> {
+    // (macOS: the window's event loop looked at - no menu item takes ⌘Q;
+    // tests/macos_menu.rs. First: before the program leaves the terminal)
+    #[cfg(target_os = "macos")]
+    if std::env::var_os(axross_android_buddy::macos_menu::CHECK_ENV).is_some() {
+        match axross_android_buddy::macos_menu::items_with_cmd_q() {
+            Ok(n) => {
+                println!("menu items with cmd-Q: {n}");
+                std::process::exit(if n == 0 { 0 } else { 1 });
+            }
+            Err(e) => {
+                println!("the menu could not be looked at: {e}");
+                std::process::exit(2);
+            }
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args
         .iter()
@@ -153,6 +168,9 @@ fn main() -> eframe::Result<()> {
             .with_inner_size(settings.window.unwrap_or([1200.0, 780.0]))
             .with_min_inner_size([720.0, 480.0])
             .with_drag_and_drop(true),
+        // (macOS: no default app menu - its Quit took ⌘Q past the question
+        // asked while a change is written; src/macos_menu.rs)
+        event_loop_builder: axross_android_buddy::macos_menu::event_loop_hook(),
         ..Default::default()
     };
     log::info!("the window opens");

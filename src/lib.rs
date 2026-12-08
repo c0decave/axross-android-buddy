@@ -31,6 +31,7 @@ pub mod link;
 pub mod localtime;
 pub mod logfile;
 pub mod logfilter;
+pub mod macos_menu;
 pub mod media;
 pub mod messages;
 pub mod messenger;

@@ -305,6 +305,22 @@ pub enum AskAction {
 /// before its confirm takes a click (review 0.2.2 H-1).
 pub const ARM_DWELL: f64 = 0.7;
 
+/// Ctrl+Q (⌘Q on macOS) and nothing else - not with Shift, not with Alt:
+/// taken out of the frame's input; whether it was there.
+pub fn take_quit_keys(i: &mut egui::InputState) -> bool {
+    let mut found = false;
+    i.events.retain(|e| {
+        let quit = matches!(
+            e,
+            egui::Event::Key { key: egui::Key::Q, pressed: true, modifiers, .. }
+                if modifiers.matches_exact(egui::Modifiers::COMMAND)
+        );
+        found |= quit;
+        !quit
+    });
+    found
+}
+
 /// The least room (points) the tabs lay out in; a smaller window scrolls.
 pub const MIN_CONTENT: egui::Vec2 = egui::vec2(560.0, 360.0);
 
@@ -422,6 +438,9 @@ impl App {
         home: PathBuf,
         settings: crate::settings::Settings,
     ) -> App {
+        // (egui's own Quit keys off: Quit's keys are the window's -
+        // take_quit_keys)
+        crate::theme::no_egui_quit_keys(ctx);
         let home = settings
             .pc_folder
             .clone()
@@ -608,8 +627,9 @@ impl App {
         nav::restore(self);
         nav::remember(self);
         // Ctrl+Q (⌘Q on macOS): Quit, as the app menu's - asked first
-        // while a change is written
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Q)) {
+        // while a change is written. Exactly that: not with Shift or Alt
+        // (Ctrl+Alt+Q is AltGr+Q, "@" on a German keyboard under Windows)
+        if ctx.input_mut(take_quit_keys) {
             self.request_quit(ctx);
         }
         // closing while a fastboot change is written: asked first

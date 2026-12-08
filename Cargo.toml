@@ -155,6 +155,14 @@ egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot", "eframe"] }
 # them - already in the lock through eframe)
 egui_system_font_provider = "0.37.0"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# (both already in the lock through eframe, as axross-amp has them: the
+# window's event loop without winit's default app menu, whose Quit took ⌘Q
+# past the question asked while a change is written, and the check that no
+# menu item has it - src/macos_menu.rs)
+winit = { version = "0.30.13", default-features = false }
+objc2 = "0.5.3"
+
 [target.'cfg(unix)'.dependencies]
 # (in the lock already: buddy-fastboot's; O_NONBLOCK for reading the
 # settings and themes files - review 3, N3-L6)

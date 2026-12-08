@@ -82,6 +82,18 @@ buddy compares first, and asks.
   several-phones view. The companion's and Magisk's installs keep their
   own pinned-certificate checks.
 
+### Window
+
+- **Quit asks, whatever the key:** egui's own Quit keys are off - they
+  closed the window on Ctrl+Q, Ctrl+Shift+Q and Ctrl+Alt+Q past the
+  question asked while a change is written (and Ctrl+Alt+Q is AltGr+Q, "@"
+  on a German keyboard under Windows). Quit is exactly Ctrl+Q (⌘Q on
+  macOS), asked first as before.
+- **macOS:** the window starts without winit's default app menu, whose
+  Quit took ⌘Q before the window saw it and quit without asking. ⌘Q now
+  asks as everywhere; Hide and Services are gone with that menu, and the
+  Dock's Quit and logging out still quit without the question.
+
 ## 0.2.1 - 2026-12-06
 
 The file manager finds things fast: type a name's first letters to jump

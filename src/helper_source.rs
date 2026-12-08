@@ -11,13 +11,17 @@
 //! The APK is used only when **all** of these hold ([`from_companion`]):
 //!
 //! * `pm path` names exactly one `base.apk` of the release package (never
-//!   the `.debug` one), at a path of plain characters ([`plain_path`]);
+//!   the `.debug` one), at a path of PackageManager's shape ([`plain_path`]);
 //! * its SHA-256, taken on the phone (`sha256sum`, else toybox's), is a
 //!   known companion release - pinned (`setup::PINNED`) or listed in a
 //!   release's `SHA256SUMS` signed with the companion release key
 //!   (`setup::release_of`); that release, not the phone's `versionName`,
 //!   is the version;
-//! * the version is [`APK_HELPERS_SINCE`] or newer;
+//! * the version is [`APK_HELPERS_SINCE`] or newer - and not older than
+//!   the helper's jar this build pins ([`min_version`]: the rule of
+//!   `companion_update::min_helper` for signed releases' jars, review
+//!   020-security L4 - a helper whose pin moved on for a fix is never run
+//!   from an older companion);
 //! * the APK's v2/v3 signing certificate is the pinned one
 //!   (`setup::CERT_SHA256`; `buddy_cert::apk::verify`, the signature
 //!   checked): the APK is read back once per digest and run, and the bytes
@@ -28,7 +32,9 @@
 //! start command checks the digest again in the same shell, right before
 //! `exec app_process` ([`Placed::command`]), and prints [`APK_CHANGED`]
 //! instead of starting anything when it differs - the caller then pushes
-//! the jar ([`push_instead`]), never a second try from the APK.
+//! the jar ([`push_instead`]), never a second try from the APK. A helper
+//! started from the APK that refuses its arguments or speaks another
+//! protocol (a newer companion's) gets the jar as well ([`incompatible`]).
 //!
 //! Anything else - no companion, an older or unknown one, another
 //! certificate, a phone without a hash tool - and the jar is pushed, while
@@ -56,6 +62,17 @@ pub const JAR_FALLBACK: bool = true;
 /// What the start command prints instead of starting the helper when the
 /// APK's digest is no longer the one checked.
 pub const APK_CHANGED: &str = "ERROR companion-apk";
+
+/// Companion APKs (SHA-256, lowercase hex) whose helpers are never run
+/// from them, though their release is pinned or signed: a release found
+/// bad is revoked here without raising every helper's minimum version
+/// (review: the trust anchors' rollback control). The jar is pushed.
+pub const DENIED_APKS: &[&str] = &[];
+
+/// Whether *sha256* (hex) is in *list* (DENIED_APKS).
+fn denied_in(list: &[&str], sha256: &str) -> bool {
+    list.iter().any(|d| d.eq_ignore_ascii_case(sha256))
+}
 
 /// The most APK digests whose certificate is remembered as checked.
 const MAX_CHECKED: usize = 16;
@@ -99,9 +116,22 @@ pub struct Placed {
     apk_sha256: Option<String>,
 }
 
+/// A helper started from the APK answered in a way this build does not
+/// understand - it refused the arguments (`ERROR version`, `ERROR args`):
+/// a newer companion's helper. The jar is pushed instead (review L4; a
+/// protocol it does not speak is the callers' own check).
+pub fn incompatible(line: &str) -> bool {
+    line.starts_with("ERROR version") || line.starts_with("ERROR args")
+}
+
 impl Placed {
     pub fn from_apk(&self) -> bool {
         self.apk_sha256.is_some()
+    }
+
+    /// The APK's SHA-256 (hex), when it runs from the APK.
+    pub fn apk_sha256(&self) -> Option<&str> {
+        self.apk_sha256.as_deref()
     }
 
     /// The `exec:` command that starts *main* with `version=` and *args*
@@ -121,7 +151,7 @@ impl Placed {
                 format!("exec:CLASSPATH={cp} app_process / {main} version={v}{args} cleanup={cp}")
             }
             Some(h) => format!(
-                "exec:[ \"$(sha256sum -- {cp} 2>/dev/null || toybox sha256sum -- {cp} 2>/dev/null)\" = \"{h}  {cp}\" ] && CLASSPATH={cp} exec app_process / {main} version={v}{args} || echo {APK_CHANGED}"
+                "exec:[ \"$(sha256sum -- '{cp}' 2>/dev/null || toybox sha256sum -- '{cp}' 2>/dev/null)\" = '{h}  {cp}' ] && CLASSPATH='{cp}' exec app_process / {main} version={v}{args} || echo {APK_CHANGED}"
             ),
         }
     }
@@ -150,18 +180,30 @@ pub enum PlaceError {
     Fatal(String),
 }
 
-/// A path the start command takes as it is: absolute, plain characters
-/// only (what `pm path` gives for an app: `/data/app/~~<base64>==/<package>-
-/// <base64>==/base.apk`, or `/data/app/<package>-1/base.apk` before
-/// Android 11).
+/// A path of PackageManager's shape, taken into the start command:
+/// absolute, each directory letters, digits and `._+-`, `~` only as its
+/// leading `~~`, `=` only as its trailing base64 padding (at most two) -
+/// `/data/app/~~<base64>==/<package>-<base64>==/base.apk`, or
+/// `/data/app/<package>-1/base.apk` before Android 11 - and never `.` or
+/// `..`, a quote, a space or anything a shell expands.
 pub fn plain_path(p: &str) -> bool {
-    p.starts_with('/')
-        && p.ends_with("/base.apk")
-        && p.len() < 512
-        && !p.contains("/../")
-        && !p.contains("/./")
-        && p.bytes().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, b'/' | b'.' | b'_' | b'~' | b'=' | b'+' | b'-')
+    let Some(dirs) = p.strip_suffix("/base.apk") else {
+        return false;
+    };
+    let Some(dirs) = dirs.strip_prefix('/') else {
+        return false;
+    };
+    p.len() < 512
+        && dirs.split('/').all(|d| {
+            let d = d.strip_prefix("~~").unwrap_or(d);
+            let body = d.trim_end_matches('=');
+            d.len() - body.len() <= 2
+                && !body.is_empty()
+                && body != "."
+                && body != ".."
+                && body
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'+' | b'-'))
         })
 }
 
@@ -226,10 +268,21 @@ fn remember_cert(d: [u8; 32]) {
     }
 }
 
+/// The oldest companion release whose helper *h* is run from its APK: the
+/// first with the helpers inside, and not older than the helper's jar this
+/// build pins (*h*'s release, `companion_update::min_helper`).
+pub fn min_version(h: &Helper) -> Option<Version> {
+    let mut min = Version::parse(APK_HELPERS_SINCE)?.max(Version::parse(h.release)?);
+    if let Some(m) = crate::companion_update::min_helper(h.kind) {
+        min = min.max(m);
+    }
+    Some(min)
+}
+
 // gui-worker: the helpers' workers only
-/// The installed companion's APK, checked as the module says - or why it
-/// is not used.
-pub fn from_companion(dev: &Device, cancel: &Cancel) -> Result<Placed, String> {
+/// The installed companion's APK, checked as the module says, for helper
+/// *h* - or why it is not used.
+pub fn from_companion(dev: &Device, h: &Helper, cancel: &Cancel) -> Result<Placed, String> {
     let out = dev
         .run(
             &Cmd::new("pm")
@@ -264,11 +317,19 @@ pub fn from_companion(dev: &Device, cancel: &Cancel) -> Result<Placed, String> {
         "the phone has no sha256sum to check the companion's APK with right before the start",
     )?;
     let digest = setup::digest_bytes(&have).ok_or("sha256sum gave no digest")?;
+    if denied_in(DENIED_APKS, &have) {
+        return Err(format!(
+            "the companion on the phone is a release whose helpers are not run (SHA-256 {have})"
+        ));
+    }
     let version = release_of(&have).ok_or_else(|| {
         format!("the companion on the phone is not a known release (SHA-256 {have})")
     })?;
-    let (Some(v), Some(since)) = (Version::parse(&version), Version::parse(APK_HELPERS_SINCE))
-    else {
+    let (Some(v), Some(since), Some(min)) = (
+        Version::parse(&version),
+        Version::parse(APK_HELPERS_SINCE),
+        min_version(h),
+    ) else {
         return Err(format!(
             "the companion's release {version} is not understood"
         ));
@@ -276,6 +337,12 @@ pub fn from_companion(dev: &Device, cancel: &Cancel) -> Result<Placed, String> {
     if v < since {
         return Err(format!(
             "the companion {version} on the phone has no helpers inside (they come with {APK_HELPERS_SINCE})"
+        ));
+    }
+    if v < min {
+        return Err(format!(
+            "the companion {version} on the phone has an older {} helper than this program pins ({min})",
+            h.kind
         ));
     }
     if !cert_checked(&digest) {
@@ -316,7 +383,7 @@ pub fn place(
     jar: &dyn Fn() -> Option<Vec<u8>>,
     cancel: &Cancel,
 ) -> Result<Placed, PlaceError> {
-    match from_companion(dev, cancel) {
+    match from_companion(dev, h, cancel) {
         Ok(p) => {
             log::info!(
                 "{} helper: from the companion {} on the phone",
@@ -431,7 +498,7 @@ mod tests {
         assert_eq!(
             c,
             format!(
-                "exec:[ \"$(sha256sum -- {cp} 2>/dev/null || toybox sha256sum -- {cp} 2>/dev/null)\" = \"{h}  {cp}\" ] && CLASSPATH={cp} exec app_process / x.Main version=0.4.0 socket=s keep=1 || echo ERROR companion-apk"
+                "exec:[ \"$(sha256sum -- '{cp}' 2>/dev/null || toybox sha256sum -- '{cp}' 2>/dev/null)\" = '{h}  {cp}' ] && CLASSPATH='{cp}' exec app_process / x.Main version=0.4.0 socket=s keep=1 || echo ERROR companion-apk"
             )
         );
         assert!(!c.contains("cleanup="));
@@ -472,8 +539,33 @@ mod tests {
             "/data/app/`x`/base.apk",
             "/data/app/x\"/base.apk",
             "/data/app/x'/base.apk",
+            // (review L5: `~` and `=` only where PackageManager puts them)
+            "/data/app/x=~/base.apk",
+            "/data/app/~/base.apk",
+            "/data/app/a~b/base.apk",
+            "/data/app/~~~x/base.apk",
+            "/data/app/x===/base.apk",
+            "/data/app/=x/base.apk",
+            "/data/app/./base.apk",
+            "/data/app//base.apk",
+            "/base.apk",
+            "/data/app/x:y/base.apk",
         ] {
             assert!(!plain_path(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_denied_apk_is_refused() {
+        let h = "ab".repeat(32);
+        assert!(denied_in(&[h.as_str()], &h));
+        assert!(denied_in(&[h.to_uppercase().as_str()], &h));
+        assert!(!denied_in(&[], &h));
+        for d in DENIED_APKS {
+            assert!(
+                setup::digest_bytes(&d.to_ascii_lowercase()).is_some(),
+                "{d}"
+            );
         }
     }
 

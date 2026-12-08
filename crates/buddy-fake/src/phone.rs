@@ -211,6 +211,9 @@ pub struct Phone {
     pub swap_at_hash: Option<crate::companion::SwapAt>,
     /// Each ADB helper's start: (its main class, its CLASSPATH).
     pub helper_runs: Vec<(String, String)>,
+    /// `sha256sum` of these paths hashes these bytes instead of the file's
+    /// (a file that changed after it was hashed: what is read back differs).
+    pub sha_as: BTreeMap<Vec<u8>, Vec<u8>>,
     /// The CPU cores `/proc/stat`, `ps` and the cpufreq files show
     /// (crate::health).
     pub cpus: u16,
@@ -510,6 +513,7 @@ impl Phone {
             sha_lies: BTreeSet::new(),
             swap_at_hash: None,
             helper_runs: Vec::new(),
+            sha_as: BTreeMap::new(),
             cpus: 8,
             health_reads: 0,
             df: None,

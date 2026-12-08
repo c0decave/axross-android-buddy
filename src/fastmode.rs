@@ -916,15 +916,35 @@ fn random_hex16() -> String {
 pub struct StartError {
     pub fatal: bool,
     pub msg: String,
+    /// The helper started from the companion's APK changed, refused its
+    /// arguments or speaks another protocol: the jar instead
+    /// (crate::helper_source; internal to [`start`]).
+    jar: bool,
 }
 
 impl StartError {
     pub fn fatal(msg: String) -> StartError {
-        StartError { fatal: true, msg }
+        StartError {
+            fatal: true,
+            msg,
+            jar: false,
+        }
     }
 
     pub fn again(msg: String) -> StartError {
-        StartError { fatal: false, msg }
+        StartError {
+            fatal: false,
+            msg,
+            jar: false,
+        }
+    }
+
+    fn jar(msg: String) -> StartError {
+        StartError {
+            fatal: true,
+            msg,
+            jar: true,
+        }
     }
 }
 
@@ -976,8 +996,34 @@ pub fn start(
         PlaceError::Fatal(m) => StartError::fatal(format!("fast mode: {m}")),
     };
     let mut placed = hs::place(dev, &HELPER, jar, cancel).map_err(place_err)?;
+    loop {
+        let from_apk = placed.from_apk();
+        match start_from(dev, placed, &socket, &extra, cancel) {
+            // (the APK changed between its check and the start, or its
+            // helper is one this build does not speak with: the jar instead
+            // - never a second try from the APK)
+            Err(e) if e.jar && from_apk => {
+                log::warn!("fast mode: {}: the helper is pushed", e.msg);
+                placed = hs::push_instead(dev, &HELPER, jar, &e.msg, cancel).map_err(place_err)?;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// One start of the helper from *placed* (crate::helper_source) and its
+/// connection; `StartError::jar` when the APK's helper is not to be used.
+// gui-worker: the link's thread
+fn start_from(
+    dev: &Device,
+    placed: crate::helper_source::Placed,
+    socket: &str,
+    extra: &str,
+    cancel: &Cancel,
+) -> Result<FastSession, StartError> {
+    use crate::helper_source as hs;
     let cleanup = |placed: &hs::Placed| placed.remove(dev, Duration::from_secs(3));
-    let (mut process, line) = loop {
+    let (mut process, line) = {
         let cmd = placed.command(MAIN_CLASS, &format!("socket={socket} {extra}"));
         let mut process = dev
             .adb
@@ -1002,18 +1048,15 @@ pub fn start(
                 return Err(format!("fast mode: the helper did not start: {e}").into());
             }
         };
-        if placed.from_apk() && line == hs::APK_CHANGED {
-            // (the companion's APK changed between its check and the start:
-            // the jar instead - never a second try from the APK)
+        if placed.from_apk() && (line == hs::APK_CHANGED || hs::incompatible(&line)) {
             process.shutdown();
-            log::warn!(
-                "fast mode: the companion's APK changed since it was checked: the helper is pushed"
-            );
-            placed = hs::push_instead(dev, &HELPER, jar, "its APK changed", cancel)
-                .map_err(place_err)?;
-            continue;
+            return Err(StartError::jar(if line == hs::APK_CHANGED {
+                "the companion's APK changed since it was checked".into()
+            } else {
+                format!("the companion's helper said: {line}")
+            }));
         }
-        break (process, line);
+        (process, line)
     };
     if line != format!("READY {socket}") {
         cleanup(&placed);
@@ -1049,7 +1092,7 @@ pub fn start(
         loop {
             match dev.adb.local_abstract(
                 &dev.t,
-                &socket,
+                socket,
                 &Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel),
             ) {
                 Ok(c) => break c,
@@ -1074,6 +1117,14 @@ pub fn start(
     sock.read_exact(&mut p)
         .map_err(|e| format!("fast mode: {e}"))?;
     let hello = wire::hello(&p)?;
+    if hello.protocol != 1 && placed.from_apk() {
+        sock.shutdown();
+        process.shutdown();
+        return Err(StartError::jar(format!(
+            "the companion's helper speaks protocol {} (1 needed)",
+            hello.protocol
+        )));
+    }
     if hello.protocol != 1 {
         return Err(StartError::fatal(format!(
             "fast mode: the helper speaks protocol {} (1 needed)",

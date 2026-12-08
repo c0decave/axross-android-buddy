@@ -112,6 +112,15 @@ buddy compares first, and asks.
 - The screen-off note, the views' windows, the fast mode's status and the
   phone audio's status say which way: "helper: from companion 0.4.0" or
   "helper: pushed".
+- Each helper is run from the APK only when the companion is not older
+  than the helper's jar this build pins (the rule signed releases' jars
+  follow): when a helper's pin moves on for a fix, an older companion's
+  helper is never run - the pinned jar is pushed.
+- A helper from the APK that refuses its arguments or speaks another
+  protocol (a newer companion's) gets the jar pushed instead of failing.
+- The start command single-quotes the APK's path, and only a path of
+  PackageManager's shape is taken; the screen-off helper is given the
+  APK's digest and checks it once more before it starts its guard.
 
 ## 0.2.1 - 2026-12-06
 

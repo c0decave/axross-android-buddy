@@ -414,6 +414,19 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
             sink.out(format!("ERROR version {v}\n").as_bytes())?;
             return Ok(2);
         }
+        // (run from the companion's APK: its digest checked again before
+        // the guard starts from it)
+        if let Some(want) = kv.get("apk_sha256") {
+            let have = match p.files.get(&normalize(jar.as_bytes())) {
+                Some(Node::File { data, .. }) => crate::companion::sha256_hex(data),
+                _ => String::new(),
+            };
+            if have != *want {
+                drop(p);
+                sink.out(b"ERROR companion-apk\n")?;
+                return Ok(1);
+            }
+        }
         p.tools.display_starts += 1;
         p.tools.display_running += 1;
     }

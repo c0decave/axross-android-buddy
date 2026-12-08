@@ -1519,16 +1519,20 @@ fn sha256sum(
                     }
                 }
             }
-            match p.resolve(&a) {
-                // (a path whose digest lies: a copy a verification must
-                // refuse)
-                Some((_, Node::File { data, .. })) if p.sha_lies.contains(&a) => {
-                    let mut d = data.clone();
-                    d.push(b'!');
-                    Some(d)
+            if let Some(d) = p.sha_as.get(&normalize(&a)) {
+                Some(d.clone())
+            } else {
+                match p.resolve(&a) {
+                    // (a path whose digest lies: a copy a verification must
+                    // refuse)
+                    Some((_, Node::File { data, .. })) if p.sha_lies.contains(&a) => {
+                        let mut d = data.clone();
+                        d.push(b'!');
+                        Some(d)
+                    }
+                    Some((_, Node::File { data, .. })) => Some(data.clone()),
+                    _ => None,
                 }
-                Some((_, Node::File { data, .. })) => Some(data.clone()),
-                _ => None,
             }
         };
         match data {

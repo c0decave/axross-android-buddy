@@ -412,9 +412,15 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
     };
     let mut placed = helper_source::place(dev, &HELPER, &jar, cancel).map_err(place_err)?;
     let (mut conn, first) = loop {
+        // (from the APK: its digest, which the helper checks once more
+        // right before it starts its guard from the APK)
+        let args = placed
+            .apk_sha256()
+            .map(|h| format!("apk_sha256={h}"))
+            .unwrap_or_default();
         let mut process = match dev.adb.open(
             &dev.t,
-            placed.command(MAIN_CLASS, "").as_bytes(),
+            placed.command(MAIN_CLASS, &args).as_bytes(),
             &Ctl::timeout(ANSWER).with_cancel(cancel),
         ) {
             Ok(c) => c,
@@ -424,16 +430,26 @@ fn run(dev: &Device, cancel: &Cancel, tell: &dyn Fn(DisplayEvent)) -> Result<(),
             }
         };
         if placed.from_apk() {
-            // (the APK's digest checked again in the start command: when it
-            // changed since the check, the jar instead - once)
+            // (the APK's digest checked again in the start command - and by
+            // the helper before its guard: when it changed since the check,
+            // or the APK's helper is one this build does not speak with
+            // (its arguments refused, another protocol), the jar instead -
+            // never a second try from the APK)
             let first =
                 read_line(&mut process).map_err(|e| format!("the helper did not start: {e}"))?;
-            if first.as_deref() == Some(helper_source::APK_CHANGED) {
+            let line = first.as_deref().unwrap_or("");
+            let other_protocol = line
+                .strip_prefix("READY ")
+                .is_some_and(|r| r.split_whitespace().next() != Some("1"));
+            if line == helper_source::APK_CHANGED
+                || helper_source::incompatible(line)
+                || other_protocol
+            {
                 process.shutdown();
                 log::warn!(
-                    "screen off: the companion's APK changed since it was checked: the helper is pushed"
+                    "screen off: the companion's helper said {line:?}: the helper is pushed"
                 );
-                placed = helper_source::push_instead(dev, &HELPER, &jar, "its APK changed", cancel)
+                placed = helper_source::push_instead(dev, &HELPER, &jar, line, cancel)
                     .map_err(place_err)?;
                 continue;
             }

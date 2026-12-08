@@ -123,9 +123,9 @@ struct Shared {
 /// A connection's work, run on a pooled thread.
 type Job = Box<dyn FnOnce() + Send>;
 
-/// The connections' threads, kept and reused: a thread is started only
-/// when none waits (on the Windows runners a new thread took 1.4-2.5 s to
-/// start - CI run 48067402326 - and every connection paid it). Each job
+/// The connections' threads, on Windows kept and reused: a thread is
+/// started only when none waits (on the Windows runners a new thread took
+/// 1.4-2.5 s to start - CI run 48067402326 - and every connection paid it). Each job
 /// sent has a waiting thread claimed for it first, so a long connection
 /// (a stream, track-devices) never holds up another. A thread idle for
 /// [`Pool::IDLE`] ends; all end with the server (its accept loop drops
@@ -151,6 +151,16 @@ impl Pool {
     }
 
     fn run(&self, job: Job) {
+        // (only on Windows, where a thread is slow to start: elsewhere a
+        // thread a connection, gone with it - the leak tests count the
+        // threads of a test binary, and a pool's idle ones would be another
+        // test's left over)
+        if !cfg!(windows) {
+            let _ = thread::Builder::new()
+                .name("fake-adb-conn".into())
+                .spawn(job);
+            return;
+        }
         // a waiting thread claimed, or a new one for this job
         let claimed = self
             .idle

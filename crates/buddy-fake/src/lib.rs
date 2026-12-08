@@ -127,8 +127,9 @@ type Job = Box<dyn FnOnce() + Send>;
 /// when none waits (on the Windows runners a new thread took 1.4-2.5 s to
 /// start - CI run 48067402326 - and every connection paid it). Each job
 /// sent has a waiting thread claimed for it first, so a long connection
-/// (a stream, track-devices) never holds up another. Ends with the
-/// server (its accept loop drops the sender).
+/// (a stream, track-devices) never holds up another. A thread idle for
+/// [`Pool::IDLE`] ends; all end with the server (its accept loop drops
+/// the sender).
 struct Pool {
     tx: crossbeam_channel::Sender<Job>,
     rx: crossbeam_channel::Receiver<Job>,
@@ -136,6 +137,10 @@ struct Pool {
 }
 
 impl Pool {
+    /// How long a thread waits for a connection before it ends (no
+    /// thread outlives its work for long: the leak tests count them).
+    const IDLE: Duration = Duration::from_millis(500);
+
     fn new() -> Pool {
         let (tx, rx) = crossbeam_channel::unbounded();
         Pool {
@@ -162,9 +167,26 @@ impl Pool {
                 job();
                 loop {
                     idle.fetch_add(1, Ordering::SeqCst);
-                    match rx.recv() {
-                        Ok(next) => next(),
-                        Err(_) => return,
+                    loop {
+                        match rx.recv_timeout(Pool::IDLE) {
+                            Ok(next) => {
+                                next();
+                                break;
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                                // (idle too long: gone - unless a job was
+                                // claimed for it meanwhile, which then comes)
+                                let left = idle
+                                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                                        n.checked_sub(1)
+                                    })
+                                    .is_ok();
+                                if left {
+                                    return;
+                                }
+                            }
+                            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                        }
                     }
                 }
             });

@@ -120,6 +120,57 @@ struct Shared {
     conns: Mutex<std::collections::VecDeque<ConnRecord>>,
 }
 
+/// A connection's work, run on a pooled thread.
+type Job = Box<dyn FnOnce() + Send>;
+
+/// The connections' threads, kept and reused: a thread is started only
+/// when none waits (on the Windows runners a new thread took 1.4-2.5 s to
+/// start - CI run 48067402326 - and every connection paid it). Each job
+/// sent has a waiting thread claimed for it first, so a long connection
+/// (a stream, track-devices) never holds up another. Ends with the
+/// server (its accept loop drops the sender).
+struct Pool {
+    tx: crossbeam_channel::Sender<Job>,
+    rx: crossbeam_channel::Receiver<Job>,
+    idle: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Pool {
+    fn new() -> Pool {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Pool {
+            tx,
+            rx,
+            idle: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn run(&self, job: Job) {
+        // a waiting thread claimed, or a new one for this job
+        let claimed = self
+            .idle
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if claimed {
+            let _ = self.tx.send(job);
+            return;
+        }
+        let (rx, idle) = (self.rx.clone(), self.idle.clone());
+        let _ = thread::Builder::new()
+            .name("fake-adb-conn".into())
+            .spawn(move || {
+                job();
+                loop {
+                    idle.fetch_add(1, Ordering::SeqCst);
+                    match rx.recv() {
+                        Ok(next) => next(),
+                        Err(_) => return,
+                    }
+                }
+            });
+    }
+}
+
 /// One connection, as [`FakeServer::diagnose`] tells it.
 #[derive(Clone, Debug)]
 struct ConnRecord {
@@ -212,6 +263,7 @@ impl FakeServer {
         thread::Builder::new()
             .name("fake-adb-accept".into())
             .spawn(move || {
+                let pool = Pool::new();
                 for conn in listener.incoming() {
                     if s.stop.load(Ordering::SeqCst) {
                         break;
@@ -241,14 +293,13 @@ impl FakeServer {
                     let conn = Arc::new(conn);
                     s.live.lock().unwrap().push((cid, None, conn.clone()));
                     s.conn_note(cid, |r| r.spawning = Some(Instant::now()));
-                    let _ = thread::Builder::new()
-                        .name("fake-adb-conn".into())
-                        .spawn(move || {
-                            s.conn_note(cid, |r| r.started = Some(Instant::now()));
-                            let _ = serve(conn, &s, cid);
-                            s.conn_note(cid, |r| r.ended = Some(Instant::now()));
-                            s.live.lock().unwrap().retain(|(c, _, _)| *c != cid);
-                        });
+                    let job: Job = Box::new(move || {
+                        s.conn_note(cid, |r| r.started = Some(Instant::now()));
+                        let _ = serve(conn, &s, cid);
+                        s.conn_note(cid, |r| r.ended = Some(Instant::now()));
+                        s.live.lock().unwrap().retain(|(c, _, _)| *c != cid);
+                    });
+                    pool.run(job);
                 }
             })
             .unwrap();

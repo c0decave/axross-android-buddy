@@ -108,6 +108,43 @@ struct Shared {
     /// real server does.
     live: Mutex<Vec<(u64, Option<u64>, TcpStream)>>,
     next_conn: std::sync::atomic::AtomicU64,
+    /// Each accepted connection's socket buffers at the minimum (see
+    /// [`small_buffers`]).
+    small: AtomicBool,
+}
+
+/// The smallest socket buffers the system takes (`SO_SNDBUF`,
+/// `SO_RCVBUF`) on `s` - Linux and macOS give loopback sockets large,
+/// growing buffers, Windows small ones: a side that writes a large answer
+/// or stream before reading what the other one sends blocks only there.
+/// With these, it blocks on every system (review 0.2.2, Windows CI runs
+/// 47840592558 to 47871269807). Unix only (no-op elsewhere).
+pub fn small_buffers(s: &TcpStream) {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        for opt in [libc::SO_SNDBUF, libc::SO_RCVBUF] {
+            let v: libc::c_int = 1;
+            // SAFETY: a valid socket descriptor and an int of its size
+            unsafe {
+                libc::setsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    &v as *const libc::c_int as *const libc::c_void,
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = s;
+}
+
+/// Whether `BUDDY_FAKE_SMALL_SOCKBUF` asks every fake server for small
+/// buffers (a whole test run so).
+fn small_from_env() -> bool {
+    std::env::var_os("BUDDY_FAKE_SMALL_SOCKBUF").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
 /// A running fake server. Dropping it stops it.
@@ -137,6 +174,7 @@ impl FakeServer {
             stop: AtomicBool::new(false),
             live: Mutex::new(Vec::new()),
             next_conn: std::sync::atomic::AtomicU64::new(1),
+            small: AtomicBool::new(small_from_env()),
         });
         let s = shared.clone();
         thread::Builder::new()
@@ -147,6 +185,9 @@ impl FakeServer {
                         break;
                     }
                     let Ok(conn) = conn else { continue };
+                    if s.small.load(Ordering::SeqCst) {
+                        small_buffers(&conn);
+                    }
                     let s = s.clone();
                     let cid = s.next_conn.fetch_add(1, Ordering::SeqCst);
                     if let Ok(h) = conn.try_clone() {
@@ -162,6 +203,18 @@ impl FakeServer {
             })
             .unwrap();
         FakeServer { addr, shared }
+    }
+
+    /// The connections open now (a test's diagnosis of a hang).
+    pub fn connections(&self) -> usize {
+        self.shared.live.lock().map(|l| l.len()).unwrap_or(0)
+    }
+
+    /// Every connection accepted from now on with the smallest socket
+    /// buffers ([`small_buffers`]).
+    pub fn with_small_buffers(self) -> FakeServer {
+        self.shared.small.store(true, Ordering::SeqCst);
+        self
     }
 
     /// Adds a phone (state "device"); returns its transport id.

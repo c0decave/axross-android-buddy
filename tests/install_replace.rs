@@ -45,7 +45,10 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn setup(name: &str, phone: Phone) -> T {
     let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    let f = FakeServer::start();
+    // (the smallest socket buffers on both ends, as on Windows: a side
+    // that writes without reading deadlocks here too)
+    buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
+    let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone(name, phone);
     let dev = Device::open(
         &Adb::new(Server::new(f.addr).unwrap()),
@@ -100,13 +103,27 @@ impl T {
             if t.elapsed() >= Duration::from_secs(20) * WAIT_SLACK {
                 // (where it stands: the phone's last commands and how many
                 // - readable from the CI annotation alone)
-                let p = self.f.phone(self.id);
-                let p = p.lock().unwrap();
-                let n = p.commands.len();
-                let last: Vec<&String> = p.commands.iter().skip(n.saturating_sub(6)).collect();
+                let (n, last) = {
+                    let p = self.f.phone(self.id);
+                    let p = p.lock().unwrap();
+                    let n = p.commands.len();
+                    (n, p.commands[n.saturating_sub(6)..].to_vec())
+                };
+                // (is the fake still serving? a fresh command, and how many
+                // connections it holds open)
+                let probe = Instant::now();
+                let fresh = self
+                    .dev
+                    .run(
+                        &buddy_device::cmd::Cmd::new("echo").lit("probe"),
+                        &Ctl::timeout(Duration::from_secs(5)),
+                    )
+                    .map(|o| o.stdout_text());
                 panic!(
-                    "no outcome after {:?}: {n} commands, the last {last:?}",
-                    t.elapsed()
+                    "no outcome after {:?}: {n} commands, the last {last:?}; {} connections open; a fresh command: {fresh:?} in {:?}",
+                    t.elapsed(),
+                    self.f.connections(),
+                    probe.elapsed()
                 );
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {

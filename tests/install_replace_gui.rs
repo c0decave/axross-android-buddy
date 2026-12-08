@@ -29,6 +29,9 @@ const PKG: &str = "org.example.notes";
 const WAIT_SLACK: u32 = 4;
 
 fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
+    // (this side's sockets with the smallest buffers too - the fake's
+    // servers here are started with them: as on Windows)
+    buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
     Harness::builder()
         .with_size([1400.0, 900.0])
         // (a frame's time as a window's at 60 Hz: the confirm's dwell is
@@ -163,7 +166,7 @@ fn notice(h: &Harness<'_, State>) -> String {
 #[test]
 fn another_signer_is_asked_cancel_changes_nothing_and_the_confirm_replaces() {
     let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
-    let f = FakeServer::start();
+    let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone(
         "RGUI1",
         Phone::new("Pixel_9").with_app(&[base(PKG, 5, &a)], &[0]),
@@ -241,7 +244,7 @@ fn another_signer_is_asked_cancel_changes_nothing_and_the_confirm_replaces() {
 #[test]
 fn a_newer_version_updates_in_place_or_uninstalls_on_the_radio() {
     let a = TestSigner::new("a");
-    let f = FakeServer::start();
+    let f = FakeServer::start().with_small_buffers();
     let installed = base(PKG, 5, &a);
     let id = f.add_phone(
         "RGUI2",
@@ -298,7 +301,7 @@ fn a_newer_version_updates_in_place_or_uninstalls_on_the_radio() {
 #[test]
 fn several_held_installs_are_asked_one_after_another_and_skipped_at_once() {
     let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
-    let f = FakeServer::start();
+    let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone(
         "RGUI3",
         Phone::new("Pixel_9")
@@ -350,7 +353,7 @@ fn several_held_installs_are_asked_one_after_another_and_skipped_at_once() {
 #[test]
 fn a_double_click_answers_one_question_only() {
     let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
-    let f = FakeServer::start();
+    let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone(
         "RGUIDBL",
         Phone::new("Pixel_9")
@@ -446,7 +449,7 @@ fn a_double_click_answers_one_question_only() {
 #[test]
 fn skip_all_leaves_another_phones_questions() {
     let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
-    let f = FakeServer::start();
+    let f = FakeServer::start().with_small_buffers();
     let phone = || {
         Phone::new("Pixel_9")
             .with_app(&[base(PKG, 5, &a)], &[0])

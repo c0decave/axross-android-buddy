@@ -50,6 +50,16 @@ fn shutdown_on_cancel(stream: &Arc<TcpStream>, ctl: &Ctl) -> Vec<HookGuard> {
         .collect()
 }
 
+/// A function each new connection's socket goes through (tests: the
+/// fake's smallest buffers on this side too - a write/write deadlock then
+/// shows on every system). None in the program.
+static CONNECT_HOOK: std::sync::OnceLock<fn(&TcpStream)> = std::sync::OnceLock::new();
+
+/// Sets [`CONNECT_HOOK`] (once a process; tests only).
+pub fn set_connect_hook(f: fn(&TcpStream)) {
+    let _ = CONNECT_HOOK.set(f);
+}
+
 impl Conn {
     pub fn connect(addr: SocketAddr, ctl: &Ctl) -> Result<Conn> {
         guard::assert_worker();
@@ -68,6 +78,9 @@ impl Conn {
             _ => AdbError::NoServer(format!("{addr}: {e}")),
         })?;
         stream.set_nodelay(true).ok();
+        if let Some(hook) = CONNECT_HOOK.get() {
+            hook(&stream);
+        }
         stream
             .set_read_timeout(Some(SLICE))
             .and_then(|_| stream.set_write_timeout(Some(SLICE)))

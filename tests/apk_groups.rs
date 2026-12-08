@@ -22,7 +22,9 @@ fn which_apks_are_one_app() {
 
 #[test]
 fn two_apps_are_installed_each_on_its_own() {
-    let f = FakeServer::start();
+    // (the smallest socket buffers on both ends, as on Windows)
+    buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
+    let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone("APKS", Phone::default());
     let dev = Device::open(
         &Adb::new(Server::new(f.addr).unwrap()),

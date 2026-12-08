@@ -561,7 +561,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     let writer = thread::spawn(move || {
         write_loop(
             Peer {
-                stream: writer_stream,
+                stream: writer_stream.into(),
                 mode,
             },
             ctrl_rx,

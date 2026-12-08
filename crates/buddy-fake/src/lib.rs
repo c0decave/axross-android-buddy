@@ -99,6 +99,10 @@ struct State {
     auto_connect: bool,
 }
 
+/// An open connection: its number, the transport it switched to, its
+/// socket (shared with its thread).
+type LiveConn = (u64, Option<u64>, Arc<TcpStream>);
+
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
@@ -106,7 +110,7 @@ struct Shared {
     /// Open connections: (connection, the transport it was switched to,
     /// a handle to close it) - an unplug or a restart closes them, as the
     /// real server does.
-    live: Mutex<Vec<(u64, Option<u64>, TcpStream)>>,
+    live: Mutex<Vec<LiveConn>>,
     next_conn: std::sync::atomic::AtomicU64,
     /// Each accepted connection's socket buffers at the minimum (see
     /// [`small_buffers`]).
@@ -123,7 +127,9 @@ struct ConnRecord {
     accepted: Instant,
     /// The host request, then the device service (where there is one).
     what: String,
-    /// When the serving thread started (after the accept loop's spawn).
+    /// When the accept loop asked for its thread.
+    spawning: Option<Instant>,
+    /// When the serving thread started.
     started: Option<Instant>,
     ended: Option<Instant>,
 }
@@ -224,13 +230,17 @@ impl FakeServer {
                             cid,
                             accepted: Instant::now(),
                             what: String::new(),
+                            spawning: None,
                             started: None,
                             ended: None,
                         });
                     }
-                    if let Ok(h) = conn.try_clone() {
-                        s.live.lock().unwrap().push((cid, None, h));
-                    }
+                    // (the socket shared, not duplicated: `try_clone` is
+                    // WSADuplicateSocket on Windows - slow, and done here it
+                    // held up every connection behind it)
+                    let conn = Arc::new(conn);
+                    s.live.lock().unwrap().push((cid, None, conn.clone()));
+                    s.conn_note(cid, |r| r.spawning = Some(Instant::now()));
                     let _ = thread::Builder::new()
                         .name("fake-adb-conn".into())
                         .spawn(move || {
@@ -259,16 +269,30 @@ impl FakeServer {
             .map(|c| c.iter().cloned().collect())
             .unwrap_or_default();
         let ms = |d: Duration| d.as_millis();
+        // (accept -> asked for its thread -> the thread running)
+        let waits = |r: &ConnRecord| {
+            let at = |t: Option<Instant>, from: Instant| {
+                t.map(|t| format!("{}ms", (t - from).as_millis()))
+                    .unwrap_or_else(|| "not yet".into())
+            };
+            format!(
+                "accept loop {}, thread start {}",
+                at(r.spawning, r.accepted),
+                r.spawning
+                    .map(|sp| at(r.started, sp))
+                    .unwrap_or_else(|| "-".into())
+            )
+        };
         let open: Vec<String> = recs
             .iter()
             .filter(|r| r.ended.is_none())
             .map(|r| {
                 format!(
-                    "#{} {:?} open {}ms (spawn wait {}ms)",
+                    "#{} {:?} open {}ms ({})",
                     r.cid,
                     r.what,
                     ms(now - r.accepted),
-                    r.started.map(|t| ms(t - r.accepted)).unwrap_or(u128::MAX)
+                    waits(r)
                 )
             })
             .collect();
@@ -279,11 +303,11 @@ impl FakeServer {
             .take(4)
             .map(|r| {
                 format!(
-                    "#{} {:?} {}ms (spawn wait {}ms)",
+                    "#{} {:?} {}ms ({})",
                     r.cid,
                     r.what,
                     ms(r.ended.unwrap() - r.accepted),
-                    r.started.map(|t| ms(t - r.accepted)).unwrap_or(0)
+                    waits(r)
                 )
             })
             .collect();
@@ -512,8 +536,40 @@ impl Drop for FakeServer {
 
 /// What the client's side looks like to the handlers: hostile modes applied
 /// on writes.
+/// A connection's socket, shared with the server's list of open ones (an
+/// unplug shuts it down).
+pub(crate) struct Sock(Arc<TcpStream>);
+
+impl Read for Sock {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        (&*self.0).read(b)
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        (&*self.0).write(b)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
+impl std::ops::Deref for Sock {
+    type Target = TcpStream;
+    fn deref(&self) -> &TcpStream {
+        &self.0
+    }
+}
+
+impl From<TcpStream> for Sock {
+    fn from(s: TcpStream) -> Sock {
+        Sock(Arc::new(s))
+    }
+}
+
 pub(crate) struct Peer {
-    pub stream: TcpStream,
+    pub stream: Sock,
     pub mode: Mode,
 }
 
@@ -575,10 +631,13 @@ fn devices_text(slots: &[Slot]) -> String {
     s
 }
 
-fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
+fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
     stream.set_nodelay(true).ok();
     let mode = shared.state.lock().unwrap().mode;
-    let mut peer = Peer { stream, mode };
+    let mut peer = Peer {
+        stream: Sock(stream),
+        mode,
+    };
     match mode {
         Mode::Refuse => return Ok(()),
         Mode::Mute => {

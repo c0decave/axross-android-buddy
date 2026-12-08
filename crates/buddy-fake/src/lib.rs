@@ -53,7 +53,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How the server behaves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +111,31 @@ struct Shared {
     /// Each accepted connection's socket buffers at the minimum (see
     /// [`small_buffers`]).
     small: AtomicBool,
+    /// The connections lately: what each asked for and how long it took
+    /// (a hang's diagnosis: [`FakeServer::diagnose`]).
+    conns: Mutex<std::collections::VecDeque<ConnRecord>>,
+}
+
+/// One connection, as [`FakeServer::diagnose`] tells it.
+#[derive(Clone, Debug)]
+struct ConnRecord {
+    cid: u64,
+    accepted: Instant,
+    /// The host request, then the device service (where there is one).
+    what: String,
+    /// When the serving thread started (after the accept loop's spawn).
+    started: Option<Instant>,
+    ended: Option<Instant>,
+}
+
+impl Shared {
+    fn conn_note(&self, cid: u64, f: impl FnOnce(&mut ConnRecord)) {
+        if let Ok(mut c) = self.conns.lock()
+            && let Some(r) = c.iter_mut().rev().find(|r| r.cid == cid)
+        {
+            f(r);
+        }
+    }
 }
 
 /// The smallest socket buffers the system takes (`SO_SNDBUF`,
@@ -175,6 +200,7 @@ impl FakeServer {
             live: Mutex::new(Vec::new()),
             next_conn: std::sync::atomic::AtomicU64::new(1),
             small: AtomicBool::new(small_from_env()),
+            conns: Mutex::new(std::collections::VecDeque::new()),
         });
         let s = shared.clone();
         thread::Builder::new()
@@ -190,19 +216,118 @@ impl FakeServer {
                     }
                     let s = s.clone();
                     let cid = s.next_conn.fetch_add(1, Ordering::SeqCst);
+                    if let Ok(mut c) = s.conns.lock() {
+                        if c.len() >= 256 {
+                            c.pop_front();
+                        }
+                        c.push_back(ConnRecord {
+                            cid,
+                            accepted: Instant::now(),
+                            what: String::new(),
+                            started: None,
+                            ended: None,
+                        });
+                    }
                     if let Ok(h) = conn.try_clone() {
                         s.live.lock().unwrap().push((cid, None, h));
                     }
                     let _ = thread::Builder::new()
                         .name("fake-adb-conn".into())
                         .spawn(move || {
+                            s.conn_note(cid, |r| r.started = Some(Instant::now()));
                             let _ = serve(conn, &s, cid);
+                            s.conn_note(cid, |r| r.ended = Some(Instant::now()));
                             s.live.lock().unwrap().retain(|(c, _, _)| *c != cid);
                         });
                 }
             })
             .unwrap();
         FakeServer { addr, shared }
+    }
+
+    /// A hang's diagnosis, in words: the connections not ended (what each
+    /// asked, how long since its accept, how long the accept loop took to
+    /// start serving it), the slowest of the last ones, and how the locks
+    /// look over `sample` - the share of 1 ms samples the phone's and the
+    /// server's state lock were held, and the longest streak held.
+    pub fn diagnose(&self, transport_id: u64, sample: Duration) -> String {
+        let now = Instant::now();
+        let recs: Vec<ConnRecord> = self
+            .shared
+            .conns
+            .lock()
+            .map(|c| c.iter().cloned().collect())
+            .unwrap_or_default();
+        let ms = |d: Duration| d.as_millis();
+        let open: Vec<String> = recs
+            .iter()
+            .filter(|r| r.ended.is_none())
+            .map(|r| {
+                format!(
+                    "#{} {:?} open {}ms (spawn wait {}ms)",
+                    r.cid,
+                    r.what,
+                    ms(now - r.accepted),
+                    r.started.map(|t| ms(t - r.accepted)).unwrap_or(u128::MAX)
+                )
+            })
+            .collect();
+        let mut done: Vec<&ConnRecord> = recs.iter().filter(|r| r.ended.is_some()).collect();
+        done.sort_by_key(|r| std::cmp::Reverse(r.ended.unwrap() - r.accepted));
+        let slow: Vec<String> = done
+            .iter()
+            .take(4)
+            .map(|r| {
+                format!(
+                    "#{} {:?} {}ms (spawn wait {}ms)",
+                    r.cid,
+                    r.what,
+                    ms(r.ended.unwrap() - r.accepted),
+                    r.started.map(|t| ms(t - r.accepted)).unwrap_or(0)
+                )
+            })
+            .collect();
+        let phone = {
+            let st = self.shared.state.lock().unwrap();
+            st.slots
+                .iter()
+                .find(|s| s.transport_id == transport_id)
+                .map(|s| s.phone.clone())
+        };
+        let (mut held_p, mut held_s, mut n) = (0u32, 0u32, 0u32);
+        let (mut streak_p, mut streak_s, mut max_p, mut max_s) = (0u32, 0u32, 0u32, 0u32);
+        let until = Instant::now() + sample;
+        while Instant::now() < until {
+            n += 1;
+            let p_busy = phone
+                .as_ref()
+                .is_some_and(|p| matches!(p.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+            let s_busy = matches!(
+                self.shared.state.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
+            if p_busy {
+                held_p += 1;
+                streak_p += 1;
+                max_p = max_p.max(streak_p);
+            } else {
+                streak_p = 0;
+            }
+            if s_busy {
+                held_s += 1;
+                streak_s += 1;
+                max_s = max_s.max(streak_s);
+            } else {
+                streak_s = 0;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        format!(
+            "open: [{}]; slowest of the last {}: [{}]; over {n} samples the phone lock was held {held_p} (longest {max_p} in a row), the state lock {held_s} (longest {max_s})",
+            open.join("; "),
+            recs.len(),
+            slow.join("; ")
+        )
     }
 
     /// The connections open now (a test's diagnosis of a hang).
@@ -466,6 +591,7 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
     }
     let req = peer.read_request()?;
     let req = String::from_utf8_lossy(&req).into_owned();
+    shared.conn_note(cid, |r| r.what = req.chars().take(80).collect());
     shared.state.lock().unwrap().log.push(req.clone());
     match req.as_str() {
         "host:version" => {
@@ -529,6 +655,11 @@ fn serve(stream: TcpStream, shared: &Arc<Shared>, cid: u64) -> io::Result<()> {
             }
             peer.okay()?;
             let service = peer.read_request()?;
+            shared.conn_note(cid, |r| {
+                r.what.push_str(" | ");
+                r.what
+                    .extend(String::from_utf8_lossy(&service).chars().take(100));
+            });
             shared
                 .state
                 .lock()

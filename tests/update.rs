@@ -68,6 +68,13 @@ fn server(routes: Routes) -> u16 {
                 out.push_str("\r\n");
                 let _ = c.write_all(out.as_bytes());
                 let _ = c.write_all(&body);
+                // (a graceful end: our side shut, then what the client
+                // still sends read - Windows resets a socket closed with
+                // unread data, and the client may lose the answer's tail:
+                // "Peer disconnected", CI run 48022412427)
+                let _ = c.shutdown(std::net::Shutdown::Write);
+                let _ = c.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = std::io::copy(&mut std::io::Read::take(r, 1 << 20), &mut std::io::sink());
             });
         }
     });

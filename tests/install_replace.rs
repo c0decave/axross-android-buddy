@@ -109,21 +109,15 @@ impl T {
                     let n = p.commands.len();
                     (n, p.commands[n.saturating_sub(6)..].to_vec())
                 };
-                // (is the fake still serving? a fresh command, and how many
-                // connections it holds open)
-                let probe = Instant::now();
-                let fresh = self
-                    .dev
-                    .run(
-                        &buddy_device::cmd::Cmd::new("echo").lit("probe"),
-                        &Ctl::timeout(Duration::from_secs(5)),
-                    )
-                    .map(|o| o.stdout_text());
+                // (is the fake still serving? a fresh command over a bare
+                // socket, each step timed; what the fake's connections and
+                // locks are doing meanwhile)
+                let probe = raw_probe(self.f.addr, self.id);
+                let fake = self.f.diagnose(self.id, Duration::from_millis(500));
                 panic!(
-                    "no outcome after {:?}: {n} commands, the last {last:?}; {} connections open; a fresh command: {fresh:?} in {:?}",
+                    "no outcome after {:?}: {n} commands, the last {last:?}; {} connections open; probe: {probe}; fake: {fake}",
                     t.elapsed(),
                     self.f.connections(),
-                    probe.elapsed()
                 );
             }
             match self.rx.recv_timeout(Duration::from_millis(50)) {
@@ -190,6 +184,47 @@ impl T {
     fn uninstalls(&self) -> Vec<String> {
         self.f.phone(self.id).lock().unwrap().uninstalls.clone()
     }
+}
+
+/// `echo probe` on the fake's phone over a bare socket, each step timed
+/// (connect, the transport request written, its OKAY, the service's
+/// OKAY, the end of the output) - where a slow command spends its time.
+fn raw_probe(addr: std::net::SocketAddr, transport: u64) -> String {
+    use std::io::{Read, Write};
+    let t = Instant::now();
+    let mut steps = Vec::new();
+    let mark = |what: &str, steps: &mut Vec<String>| {
+        steps.push(format!("{what} {}ms", t.elapsed().as_millis()));
+    };
+    let r = (|| -> std::io::Result<Vec<u8>> {
+        let mut s = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+        s.set_read_timeout(Some(Duration::from_secs(20)))?;
+        mark("connect", &mut steps);
+        let req = |s: &mut std::net::TcpStream, r: &str| {
+            s.write_all(format!("{:04x}{r}", r.len()).as_bytes())
+        };
+        req(&mut s, &format!("host:transport-id:{transport}"))?;
+        mark("written", &mut steps);
+        let mut ok = [0u8; 4];
+        s.read_exact(&mut ok)?;
+        mark("transport OKAY", &mut steps);
+        req(&mut s, "shell,v2,raw:echo probe")?;
+        s.read_exact(&mut ok)?;
+        mark("service OKAY", &mut steps);
+        s.write_all(&[3, 0, 0, 0, 0])?;
+        let mut out = Vec::new();
+        s.read_to_end(&mut out)?;
+        mark("end", &mut steps);
+        Ok(out)
+    })();
+    format!(
+        "[{}] {}",
+        steps.join(", "),
+        match r {
+            Ok(o) => format!("{} bytes", o.len()),
+            Err(e) => format!("error {e}"),
+        }
+    )
 }
 
 fn one(v: Vec<Held>) -> Held {
@@ -894,4 +929,20 @@ fn an_answer_for_another_phone_does_nothing() {
     let (_, r) = t.answer(h, Choice::UninstallFirst, None);
     assert!(r.unwrap_err().contains("not the one"));
     assert!(t.uninstalls().is_empty());
+}
+
+/// The hang diagnosis itself (CI's annotation): the bare probe gets the
+/// phone's answer with each step timed, the fake tells its connections and
+/// locks.
+#[test]
+fn the_hang_diagnosis_reads() {
+    let t = setup("DIAG", Phone::default());
+    let probe = raw_probe(t.f.addr, t.id);
+    assert!(probe.contains("end") && probe.contains("bytes"), "{probe}");
+    let fake = t.f.diagnose(t.id, Duration::from_millis(20));
+    assert!(
+        fake.contains("open: [") && fake.contains("samples"),
+        "{fake}"
+    );
+    eprintln!("probe: {probe}\nfake: {fake}");
 }

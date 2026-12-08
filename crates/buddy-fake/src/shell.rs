@@ -612,12 +612,14 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 sink.err(b"dd: unsupported\n")?;
                 return Ok(1);
             };
-            let data = match ph.lock().unwrap().resolve(&path) {
-                Some((_, Node::File { data, .. })) => data.clone(),
-                _ => {
-                    sink.err(b"dd: can't open\n")?;
-                    return Ok(1);
-                }
+            // (the lock let go before any answer is written)
+            let found = match ph.lock().unwrap().resolve(&path) {
+                Some((_, Node::File { data, .. })) => Some(data.clone()),
+                _ => None,
+            };
+            let Some(data) = found else {
+                sink.err(b"dd: can't open\n")?;
+                return Ok(1);
             };
             ph.lock().unwrap().dd_reads += 1;
             let from = (num("skip").unwrap_or(0) * bs).min(data.len());
@@ -1023,6 +1025,8 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             if let Some(dir) = cmd.strip_prefix("ls ") {
                 let p = ph.lock().unwrap();
                 if !p.files.contains_key(dir.as_bytes()) {
+                    // (no lock held across the client's I/O)
+                    drop(p);
                     sink.err(format!("ls: {dir}: No such file or directory\n").as_bytes())?;
                     return Ok(1);
                 }

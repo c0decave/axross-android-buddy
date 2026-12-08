@@ -517,7 +517,8 @@ written fresh, and goes further.
     name can imitate dumpsys lines.
   - Disable or enable. Back up: the APKs with a `meta.json` (version,
     SHA-256 of each APK). Several APKs dropped together (a base and its
-    splits) are installed in one session.
+    splits) are installed in one session; several apps' APKs each in its
+    own (see "Several APKs at once" below).
   - The list with versions, uids, and system and disabled flags.
   - Install: drop an `.apk` on the window, or **Install APK…**: a browser
     of this computer's folders or the phone's, where one APK (or a base
@@ -559,6 +560,33 @@ written fresh, and goes further.
     and where the backup is.
   - Force stop and APK export.
   - Clear data and uninstall, each asked first, with the identity check.
+  - **Several apps at once.** The list picks several as the Files tab
+    does: Ctrl-click (⌘ on a Mac) adds or removes one, Shift-click a
+    range, Ctrl+A every app shown; the count shows ("3 apps selected").
+    **Uninstall N apps…** reads the apps first, then asks once, naming
+    the phone and every app (version, user or system app, and another
+    user or work profile that keeps it); each app's data is deleted for
+    the phone's current user only. System apps are listed apart and left
+    out unless "Also uninstall the system app(s)" is ticked; apps whose
+    details don't read, or that only another user has, are left out and
+    said. "First back up each app's APK(s)" is on by default - each file
+    checked against the phone's SHA-256, and an app whose backup fails is
+    not uninstalled. The red confirm arms 0.7 s after the question shows
+    and takes only a fresh press, so a double click never uninstalls
+    twice. It runs as one job with a row per app; **Stop after this app**
+    ends it before the next one; the summary says what was uninstalled,
+    what failed and what was not done. With several phones connected only
+    the current one is touched.
+  - **Several APKs at once:** Install APK… picks several (Ctrl/Shift-click)
+    - single APKs, a base and its splits, and folders that hold one app's
+    split APKs; a drop of several files or folders on the window and
+    Files → Install on Android with several selected go the same way. On
+    this computer each APK's manifest says which app it belongs to (a
+    base and its splits go in one session, two apps never); on the phone
+    the names do (`base.apk`, `split_*`). Each app is checked against the
+    installed one as above (one question per app, **Skip all**), all in
+    one job with a row per app, Stop, and a summary. The several-phones
+    view installs the same way on each phone.
 - **Logcat.**
   - Follows the phone's log in its binary format, so a message cannot fake
     entries.

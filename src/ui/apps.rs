@@ -12,14 +12,24 @@
 //!
 //! 0.2.2: an APK whose app is installed already is compared with it first
 //! (crate::install_check) and asked about: [`replace_question`].
+//!
+//! Several apps at once: the list picks several (Ctrl/Shift-click, Ctrl+A,
+//! as the Files tab's rows), and they are uninstalled after one question
+//! that names every app ([`uninstall_many_question`]); "Install APK…",
+//! a drop on the window and the Files tab install several APKs and
+//! folders. Both run as one job with a row per app (crate::appbatch).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+use buddy_adb::Cancel;
 
 use buddy_device::Device;
 use buddy_device::info::human_bytes;
 use buddy_device::packages::{Details, InstallOptions, Package};
 
+use crate::appbatch::{self, BatchEv, RowState, UninstallPlan};
 use crate::install_check::{self, Choice, Held};
 use egui::{RichText, Ui};
 
@@ -37,7 +47,19 @@ pub struct AppsPane {
     error: Option<String>,
     filter: String,
     show_system: bool,
+    /// The app whose actions and details show: the one picked, when one is.
     selected: Option<String>,
+    /// The apps picked in the list (a click; Ctrl-click toggles, Shift-click
+    /// a range, Ctrl+A all shown - as the Files tab's rows).
+    picked: BTreeSet<String>,
+    /// Where a Shift-click's range starts.
+    anchor: Option<String>,
+    /// The jobs on several apps (an install of several, an uninstall of
+    /// several): their rows, newest last.
+    pub batches: Vec<BatchView>,
+    /// The read for the question of an uninstall of several apps: its number.
+    pub plan_wait: Option<u64>,
+    plan_since: Option<Instant>,
     started: bool,
     install_path: String,
     replace: bool,
@@ -64,6 +86,23 @@ pub struct AppsPane {
     /// Privacy mode (App::sync_privacy): the recent folders are neither
     /// shown nor kept (review 0.2.1 L5).
     pub privacy: bool,
+}
+
+/// A job on several apps, as the Apps tab shows it: a row per app.
+pub struct BatchView {
+    pub id: u64,
+    /// An uninstall (else an install).
+    pub uninstall: bool,
+    pub rows: Vec<(String, RowState)>,
+    pub cancel: Cancel,
+    /// Its summary, once it ended.
+    pub summary: Option<String>,
+}
+
+impl BatchView {
+    pub fn running(&self) -> bool {
+        self.summary.is_none()
+    }
 }
 
 /// Where the browser looks.
@@ -160,30 +199,44 @@ impl ApkPicker {
         ops::list_remote(jobs, key.clone(), dev.clone(), p, ListTo::Picker);
     }
 
-    /// How many APKs are selected in the source shown (0 when anything
-    /// else is selected too).
-    fn apks_selected(&self) -> usize {
-        let (sel, ok): (usize, usize) = match self.from {
-            PickFrom::Pc => (
-                self.pc.selected.len(),
-                self.pc
-                    .selected
-                    .iter()
-                    .filter_map(|&i| self.pc.items.get(i))
-                    .filter(|e| !e.is_dir && filelist::is_apk(e.name.as_bytes()))
-                    .count(),
-            ),
-            PickFrom::Phone => (
-                self.phone.selected.len(),
-                self.phone
-                    .selected
-                    .iter()
-                    .filter_map(|&i| self.phone.items.get(i))
-                    .filter(|e| !e.is_dir() && filelist::is_apk(&e.name))
-                    .count(),
-            ),
+    /// How many APKs and folders are selected in the source shown (both
+    /// 0 when anything else is selected too).
+    fn apks_selected(&self) -> (usize, usize) {
+        let (sel, apks, dirs): (usize, usize, usize) = match self.from {
+            PickFrom::Pc => {
+                let it = || {
+                    self.pc
+                        .selected
+                        .iter()
+                        .filter_map(|&i| self.pc.items.get(i))
+                };
+                (
+                    self.pc.selected.len(),
+                    it().filter(|e| !e.is_dir && filelist::is_apk(e.name.as_bytes()))
+                        .count(),
+                    it().filter(|e| e.is_dir).count(),
+                )
+            }
+            PickFrom::Phone => {
+                let it = || {
+                    self.phone
+                        .selected
+                        .iter()
+                        .filter_map(|&i| self.phone.items.get(i))
+                };
+                (
+                    self.phone.selected.len(),
+                    it().filter(|e| !e.is_dir() && filelist::is_apk(&e.name))
+                        .count(),
+                    it().filter(|e| e.is_dir()).count(),
+                )
+            }
         };
-        if sel == ok { ok } else { 0 }
+        if sel == apks + dirs {
+            (apks, dirs)
+        } else {
+            (0, 0)
+        }
     }
 
     /// "Find APKs in subfolders" (or Enter in the filter): the source's
@@ -242,7 +295,8 @@ impl ApkPicker {
         }
     }
 
-    /// The APKs selected in the source shown.
+    /// The APKs and folders selected in the source shown (a folder: one
+    /// app's APKs, a base and its splits).
     fn chosen(&mut self) -> Option<ApkSource> {
         match self.from {
             PickFrom::Pc => {
@@ -250,7 +304,7 @@ impl ApkPicker {
                 let v: Vec<PathBuf> = sel
                     .iter()
                     .filter_map(|&i| self.pc.items.get(i))
-                    .filter(|e| !e.is_dir && filelist::is_apk(e.name.as_bytes()))
+                    .filter(|e| e.is_dir || filelist::is_apk(e.name.as_bytes()))
                     .map(|e| e.path.clone())
                     .collect();
                 (!v.is_empty() && v.len() == sel.len()).then_some(ApkSource::Pc(v))
@@ -260,7 +314,7 @@ impl ApkPicker {
                 let v: Vec<Vec<u8>> = sel
                     .iter()
                     .filter_map(|&i| self.phone.items.get(i))
-                    .filter(|e| !e.is_dir() && filelist::is_apk(&e.name))
+                    .filter(|e| e.is_dir() || filelist::is_apk(&e.name))
                     .map(|e| buddy_device::files::join(&self.phone.dir, &e.name))
                     .collect();
                 (!v.is_empty() && v.len() == sel.len()).then_some(ApkSource::Phone {
@@ -307,7 +361,282 @@ impl AppsPane {
 
     /// Selects an app (as a click) and asks for its details.
     pub fn select(&mut self, name: &str) {
-        self.selected = Some(name.to_owned());
+        self.click_row(name, egui::Modifiers::NONE, &[]);
+    }
+
+    /// The apps picked in the list.
+    pub fn picked(&self) -> Vec<String> {
+        self.picked.iter().cloned().collect()
+    }
+
+    /// A click on the row of `name` (`shown`: the rows as listed, for a
+    /// Shift-click's range): this one; Ctrl/Cmd: toggled; Shift: a range
+    /// from the last click - as the Files tab's rows (filelist::click).
+    pub fn click_row(&mut self, name: &str, m: egui::Modifiers, shown: &[String]) {
+        let pos = |n: &str| shown.iter().position(|x| x == n);
+        if m.shift
+            && let Some(a) = self.anchor.as_deref()
+            && let (Some(pa), Some(pi)) = (pos(a), pos(name))
+        {
+            let (lo, hi) = if pa <= pi { (pa, pi) } else { (pi, pa) };
+            if !m.command {
+                self.picked.clear();
+            }
+            self.picked.extend(shown[lo..=hi].iter().cloned());
+        } else if m.command {
+            if !self.picked.remove(name) {
+                self.picked.insert(name.to_owned());
+            }
+            self.anchor = Some(name.to_owned());
+        } else {
+            self.picked = [name.to_owned()].into();
+            self.anchor = Some(name.to_owned());
+        }
+        self.sync_selected();
+    }
+
+    /// Ctrl+A: every app shown picked.
+    pub fn pick_all(&mut self, shown: &[String]) {
+        self.picked = shown.iter().cloned().collect();
+        self.sync_selected();
+    }
+
+    /// The one app whose actions show: the one picked, when one is.
+    fn sync_selected(&mut self) {
+        self.selected = if self.picked.len() == 1 {
+            self.picked.iter().next().cloned()
+        } else {
+            None
+        };
+    }
+
+    /// "Uninstall N apps…": the picked apps read on a worker; their
+    /// question opens when they are (App's Event::UninstallPlan).
+    pub fn ask_uninstall_many(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if self.picked.is_empty() || self.plan_wait.is_some() {
+            return;
+        }
+        let apps: Vec<(String, bool)> = self
+            .picked
+            .iter()
+            .map(|n| {
+                let system = self.list.iter().any(|p| &p.name == n && p.system);
+                (n.clone(), system)
+            })
+            .collect();
+        let seq = crate::jobs::worker_id();
+        self.plan_wait = Some(seq);
+        self.plan_since = Some(Instant::now());
+        appbatch::uninstall_plan(jobs, key.clone(), dev.clone(), seq, apps);
+    }
+
+    /// The read for the question arrived: whether it is the one waited
+    /// for (a late one of an earlier click is dropped).
+    pub fn plan_arrived(&mut self, seq: u64) -> bool {
+        if self.plan_wait == Some(seq) {
+            self.plan_wait = None;
+            self.plan_since = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether an uninstall of several apps runs on this phone.
+    pub fn uninstalling(&self) -> bool {
+        self.batches.iter().any(|b| b.uninstall && b.running())
+    }
+
+    /// The answer to the question of an uninstall of several apps: the
+    /// job, its rows shown here (`identity`: the phone asked about, checked
+    /// again on the worker). One at a time: an answer while one runs does
+    /// nothing (false).
+    pub fn start_uninstall_many(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        identity: buddy_device::identity::Identity,
+        ask: &UninstallManyAsk,
+    ) -> bool {
+        if self.uninstalling() {
+            return false;
+        }
+        let apps: Vec<String> = ask
+            .plan
+            .chosen(ask.system)
+            .into_iter()
+            .map(|a| a.package.clone())
+            .collect();
+        if apps.is_empty() {
+            return false;
+        }
+        let id = crate::jobs::worker_id();
+        let cancel = Cancel::new();
+        self.batches.retain(BatchView::running);
+        self.batches.push(BatchView {
+            id,
+            uninstall: true,
+            rows: apps
+                .iter()
+                .map(|a| (a.clone(), RowState::Waiting))
+                .collect(),
+            cancel: cancel.clone(),
+            summary: None,
+        });
+        self.picked.clear();
+        self.sync_selected();
+        appbatch::uninstall_many(
+            jobs,
+            key.clone(),
+            dev.clone(),
+            id,
+            identity,
+            ask.plan.user,
+            apps,
+            ask.backup.then(|| ask.backup_to.clone()),
+            cancel,
+        );
+        true
+    }
+
+    /// An install, as one job with a row per app where it is several
+    /// (`identity`: the phone asked about first, checked again on the
+    /// worker).
+    pub fn start_install(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        src: ApkSource,
+        opts: InstallOptions,
+        identity: Option<buddy_device::identity::Identity>,
+    ) {
+        let id = crate::jobs::worker_id();
+        let cancel = Cancel::new();
+        // (the ended ones' rows make room)
+        self.batches.retain(BatchView::running);
+        self.batches.push(BatchView {
+            id,
+            uninstall: false,
+            rows: Vec::new(),
+            cancel: cancel.clone(),
+            summary: None,
+        });
+        appbatch::install_many(
+            jobs,
+            key.clone(),
+            dev.clone(),
+            id,
+            src,
+            opts,
+            identity,
+            cancel,
+        );
+    }
+
+    /// A job on several apps: its rows, a row's progress, its end.
+    pub fn batch_event(&mut self, id: u64, ev: BatchEv) {
+        let Some(at) = self.batches.iter().position(|b| b.id == id) else {
+            return;
+        };
+        let b = &mut self.batches[at];
+        match ev {
+            BatchEv::Rows(names) => {
+                b.rows = names.into_iter().map(|n| (n, RowState::Waiting)).collect();
+            }
+            BatchEv::Row(i, st) => {
+                if let Some(r) = b.rows.get_mut(i) {
+                    r.1 = st;
+                }
+            }
+            BatchEv::Done(summary) => {
+                // (one app's install: its notice says it, no rows)
+                if b.rows.is_empty() {
+                    self.batches.remove(at);
+                } else {
+                    b.summary = Some(summary);
+                }
+            }
+        }
+    }
+
+    /// "Stop after this app" (as the button; for the tests).
+    pub fn stop_batches(&self) {
+        for b in self.batches.iter().filter(|b| b.running()) {
+            b.cancel.cancel();
+        }
+    }
+
+    /// The jobs on several apps: a row per app and what it does, "Stop
+    /// after this app" while it runs, its summary and Close once it ended.
+    fn batches_ui(&mut self, ui: &mut Ui) {
+        let pal = crate::theme::palette(ui.ctx());
+        let mut close = None;
+        for (k, b) in self.batches.iter().enumerate() {
+            if b.rows.is_empty() {
+                continue;
+            }
+            let n = b.rows.len();
+            let ended = b.rows.iter().filter(|r| !r.1.open()).count();
+            super::kit::group_frame(ui).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let head = match (b.uninstall, b.running()) {
+                        (true, true) => format!("Uninstalling {n} apps - {ended} of {n} done"),
+                        (false, true) => format!("Installing {n} apps - {ended} of {n} done"),
+                        (true, false) => format!("Uninstall of {n} apps ended"),
+                        (false, false) => format!("Install of {n} apps ended"),
+                    };
+                    ui.label(super::kit::medium(&head).color(pal.ink));
+                    if b.running() {
+                        if b.cancel.is_cancelled() {
+                            ui.label(
+                                RichText::new("stopping after the app at work…")
+                                    .color(pal.muted)
+                                    .small(),
+                            );
+                        } else if ui
+                            .button("Stop after this app")
+                            .on_hover_text(
+                                "The app at work is finished; the ones after it are not started",
+                            )
+                            .clicked()
+                        {
+                            b.cancel.cancel();
+                        }
+                    } else if ui.button("Close").clicked() {
+                        close = Some(k);
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .id_salt(("apps-batch", b.id))
+                    .max_height(150.0)
+                    .show(ui, |ui| {
+                        for (name, st) in &b.rows {
+                            let (word, c) = match st {
+                                RowState::Waiting => ("waiting".to_owned(), pal.muted),
+                                RowState::Running(w) => (format!("{w}…"), pal.ink_2),
+                                RowState::Done(t) => (t.clone(), pal.ok),
+                                RowState::Asked => {
+                                    ("installed already - asked about".to_owned(), pal.warn)
+                                }
+                                RowState::Failed(t) => (format!("failed: {t}"), pal.bad),
+                                RowState::Skipped(t) => (t.clone(), pal.muted),
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(name).color(pal.ink));
+                                ui.label(RichText::new(word).color(c).small());
+                            });
+                        }
+                    });
+                if let Some(t) = &b.summary {
+                    ui.add(egui::Label::new(RichText::new(t).color(pal.ink_2).small()).wrap());
+                }
+            });
+        }
+        if let Some(k) = close {
+            self.batches.remove(k);
+        }
     }
 
     /// "Allow older version" (the tests: as the checkbox).
@@ -334,6 +663,8 @@ impl AppsPane {
         self.replace = on;
     }
 
+    /// Several files at once (a drop on the window): APKs and folders, each
+    /// app installed on its own (a base and its splits together).
     pub fn install_split(
         &mut self,
         jobs: &Jobs,
@@ -369,7 +700,7 @@ impl AppsPane {
             downgrade: false,
             grant: false,
         };
-        ops::install_apks(jobs, key.clone(), dev.clone(), src, opts);
+        self.start_install(jobs, key, dev, src, opts, None);
         None
     }
 
@@ -695,7 +1026,7 @@ impl AppsPane {
                     error_label(ui, &e);
                 }
                 ui.label(
-                    RichText::new("Pick an .apk - or a base and its splits (Ctrl-click) - and Install. A double click opens a folder or installs an APK; type a name's first letters to jump to it.")
+                    RichText::new("Pick APKs and Install - several with Ctrl-click or Shift-click: single APKs, a base and its splits, or folders that hold one app's split APKs. A double click opens a folder or installs an APK; type a name's first letters to jump to it.")
                         .weak()
                         .small(),
                 );
@@ -813,15 +1144,17 @@ impl AppsPane {
                 }
                 ui.horizontal(|ui| {
                     // (the selection only: no pass over the folder a frame)
-                    let n = p.apks_selected();
-                    let label = if n > 1 {
-                        format!("Install {n} APKs (one app)")
-                    } else {
-                        "Install the APK".to_owned()
+                    let (apks, dirs) = p.apks_selected();
+                    let label = match (apks, dirs) {
+                        (1, 0) => "Install the APK".to_owned(),
+                        (n, 0) => format!("Install {n} APKs"),
+                        (0, 1) => "Install the folder's APKs".to_owned(),
+                        (0, d) => format!("Install the APKs of {d} folders"),
+                        (n, d) => format!("Install {n} APKs and {d} folder(s)"),
                     };
                     if ui
-                        .add_enabled(n > 0, egui::Button::new(label))
-                        .on_disabled_hover_text("Select .apk files only")
+                        .add_enabled(apks + dirs > 0, egui::Button::new(label))
+                        .on_disabled_hover_text("Select .apk files or folders only")
                         .clicked()
                     {
                         install = p.chosen();
@@ -936,6 +1269,7 @@ impl AppsPane {
                 self.install(jobs, key, dev, p);
             }
         });
+        self.batches_ui(ui);
         if let Some(e) = &self.error {
             error_label(ui, e);
         }
@@ -949,7 +1283,31 @@ impl AppsPane {
             })
             .map(|(i, _)| i)
             .collect();
-        ui.label(RichText::new(format!("{} of {} apps", rows.len(), self.list.len())).weak());
+        let shown: Vec<String> = rows.iter().map(|&i| self.list[i].name.clone()).collect();
+        // (what is picked stays what is shown: an app hidden by the search
+        // or gone from the list is never acted on unseen)
+        if !self.picked.is_empty() && !self.list.is_empty() && self.loading_since.is_none() {
+            let before = self.picked.len();
+            let seen: BTreeSet<&String> = shown.iter().collect();
+            self.picked.retain(|n| seen.contains(n));
+            if self.picked.len() != before {
+                self.sync_selected();
+            }
+        }
+        // (Ctrl+A: every app shown - as in the Files tab; never while a
+        // field has the keys or the browser is open)
+        if self.picker.is_none()
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A))
+        {
+            self.pick_all(&shown);
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{} of {} apps", rows.len(), self.list.len())).weak());
+            if self.picked.len() > 1 {
+                ui.label(RichText::new(format!("· {} apps selected", self.picked.len())).strong());
+            }
+        });
         // (the selected app's actions and details are as tall as their
         // content was the last frame - the list gets the rest, at least a few
         // rows; details taller than what is left make the window's scroll
@@ -1000,12 +1358,13 @@ impl AppsPane {
         // scroll area cut by the window's own can't bring a row into view)
         let seen = (ui.clip_rect().bottom() - ui.cursor().top()).max(row_h * 2.0);
         let min_list = (row_h * 4.0).min(avail * 0.5).min(seen);
-        let details_h = if self.selected.is_some() {
+        let details_h = if !self.picked.is_empty() {
             self.details_h.unwrap_or(row_h * 6.0)
         } else {
             row_h
         };
 
+        let mut clicked: Option<(String, egui::Modifiers)> = None;
         egui::ScrollArea::vertical()
             .id_salt("apps")
             .max_height(
@@ -1017,7 +1376,7 @@ impl AppsPane {
             .show_rows(ui, row_h, rows.len(), |ui, range| {
                 for &i in &rows[range] {
                     let p = &self.list[i];
-                    let sel = self.selected.as_deref() == Some(p.name.as_str());
+                    let sel = self.picked.contains(&p.name);
                     let mut text = p.name.clone();
                     if let Some(v) = p.version_code {
                         text.push_str(&format!("   v{v}"));
@@ -1081,13 +1440,32 @@ impl AppsPane {
                         );
                     }
                     if r.clicked() {
-                        self.selected = Some(p.name.clone());
+                        let m = ui.input(|i| i.modifiers);
+                        clicked = Some((p.name.clone(), m));
                     }
                 }
             });
+        if let Some((name, m)) = clicked {
+            self.click_row(&name, m, &shown);
+        }
         ui.separator();
+        if self.picked.len() > 1 {
+            let want = ui
+                .scope(|ui| self.many_ui(ui, jobs, key, dev))
+                .response
+                .rect
+                .height();
+            if self.details_h.is_none_or(|h| (h - want).abs() > 0.5) {
+                self.details_h = Some(want);
+                ui.ctx().request_repaint();
+            }
+            return;
+        }
         let Some(name) = self.selected.clone() else {
-            ui.label(RichText::new("Choose an app for its actions.").weak());
+            ui.label(
+                RichText::new("Choose an app for its actions - Ctrl-click or Shift-click picks several, Ctrl+A all shown.")
+                    .weak(),
+            );
             return;
         };
         // (no scroll area of its own: one inside the window's own would
@@ -1102,6 +1480,48 @@ impl AppsPane {
             self.details_h = Some(want);
             ui.ctx().request_repaint();
         }
+    }
+
+    /// Several apps picked: how many, and what can be done to all of them.
+    fn many_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let n = self.picked.len();
+        let system = self
+            .picked
+            .iter()
+            .filter(|n| self.list.iter().any(|p| &p.name == *n && p.system))
+            .count();
+        ui.horizontal(|ui| {
+            ui.strong(format!("{n} apps selected"));
+            if system > 0 {
+                ui.label(RichText::new(format!("({system} of them system apps)")).weak());
+            }
+        });
+        ui.horizontal(|ui| {
+            let reading = self.plan_wait.is_some();
+            let running = self.uninstalling();
+            if ui
+                .add_enabled(
+                    !reading && !running,
+                    egui::Button::new(format!("Uninstall {n} apps…")),
+                )
+                .on_hover_text("Asked first: one question names every app")
+                .on_disabled_hover_text(if running {
+                    "An uninstall of several apps runs: wait for its end"
+                } else {
+                    "Reading the apps…"
+                })
+                .clicked()
+            {
+                self.ask_uninstall_many(jobs, key, dev);
+            }
+            if ui.button("Clear selection").clicked() {
+                self.picked.clear();
+                self.sync_selected();
+            }
+            if reading {
+                delayed_spinner(ui, self.plan_since);
+            }
+        });
     }
 
     /// The selected app: its name, its actions and its details.
@@ -1439,6 +1859,185 @@ pub fn replace_controls(ui: &mut Ui, r: &mut ReplaceAsk) {
                 human_bytes(r.held.old.bytes),
                 r.backup_to.display()
             ),
+        );
+    }
+}
+
+/// The question before an uninstall of several apps: what was read of
+/// them, and what the question's own controls chose.
+#[derive(Clone, Debug)]
+pub struct UninstallManyAsk {
+    pub plan: UninstallPlan,
+    /// The system apps among them uninstalled too (off: left out).
+    pub system: bool,
+    /// Each app's APKs backed up to this computer first (on).
+    pub backup: bool,
+    pub backup_to: PathBuf,
+}
+
+impl UninstallManyAsk {
+    /// How many apps the confirm uninstalls.
+    pub fn count(&self) -> usize {
+        self.plan.chosen(self.system).len()
+    }
+
+    /// The confirming button's words.
+    pub fn confirm(&self) -> String {
+        match self.count() {
+            1 => "Uninstall 1 app".to_owned(),
+            n => format!("Uninstall {n} apps"),
+        }
+    }
+}
+
+/// The question before an uninstall of several apps (`phone`: the phone
+/// it acts on, by name; `others`: how many more phones are connected -
+/// they are not touched): title, body, the button, the action. The apps
+/// are listed by [`uninstall_many_controls`].
+pub fn uninstall_many_question(
+    plan: UninstallPlan,
+    backup_to: PathBuf,
+    phone: &str,
+    others: usize,
+) -> (String, String, String, AskAction) {
+    let user = plan.user;
+    let title = format!("Uninstall {} apps", plan.apps.len());
+    let mut b = format!(
+        "Uninstall the apps below for user {user} on {phone}? Each app's data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
+    );
+    if plan.apps.iter().any(|a| !a.others.is_empty()) {
+        b.push_str(" An app that another user or a work profile has stays installed there.");
+    }
+    if others > 0 {
+        b.push_str(&format!(
+            "\n\nOnly this phone: the other connected phone(s) ({others}) are not touched."
+        ));
+    }
+    let r = UninstallManyAsk {
+        plan,
+        system: false,
+        backup: true,
+        backup_to,
+    };
+    let confirm = r.confirm();
+    (title, b, confirm, AskAction::UninstallMany(Box::new(r)))
+}
+
+/// The question's own part: every app (name, version, user or system app,
+/// who else has it), the system apps apart - left out unless ticked - and
+/// the ones left out; the backup (on).
+pub fn uninstall_many_controls(ui: &mut Ui, r: &mut UninstallManyAsk) {
+    let pal = crate::theme::palette(ui.ctx());
+    let user = r.plan.user;
+    let line = |a: &appbatch::PlanApp| {
+        let mut t = format!(
+            "{} · version {} · {}",
+            a.package,
+            a.version,
+            if a.system { "system app" } else { "user app" }
+        );
+        if !a.others.is_empty() {
+            let o: Vec<String> = a.others.iter().map(u32::to_string).collect();
+            t.push_str(&format!(
+                " · stays installed for user {} (another user or a work profile)",
+                o.join(", ")
+            ));
+        }
+        t
+    };
+    let users: Vec<&appbatch::PlanApp> = r
+        .plan
+        .apps
+        .iter()
+        .filter(|a| a.problem.is_none() && !a.system)
+        .collect();
+    let systems: Vec<&appbatch::PlanApp> = r
+        .plan
+        .apps
+        .iter()
+        .filter(|a| a.problem.is_none() && a.system)
+        .collect();
+    let left: Vec<&appbatch::PlanApp> =
+        r.plan.apps.iter().filter(|a| a.problem.is_some()).collect();
+    let mut system = r.system;
+    ui.add_space(8.0);
+    egui::ScrollArea::vertical()
+        .id_salt("uninstall-many")
+        .max_height(220.0)
+        .show(ui, |ui| {
+            if !users.is_empty() {
+                ui.label(super::kit::secondary(ui, format!("Apps ({}):", users.len())));
+                for a in &users {
+                    ui.add(egui::Label::new(RichText::new(line(a)).color(pal.ink)).wrap());
+                }
+            }
+            if !systems.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!(
+                        "System apps ({}) - left out unless ticked below:",
+                        systems.len()
+                    ))
+                    .color(pal.bad),
+                );
+                for a in &systems {
+                    ui.add(egui::Label::new(RichText::new(line(a)).color(pal.ink)).wrap());
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "A system app's updates and data are removed for user {user}, and the app is hidden for that user. It can come back with `cmd package install-existing --user {user} <package>`. Uninstalling it may leave the phone without a function it needs."
+                        ))
+                        .color(pal.ink_2)
+                        .small(),
+                    )
+                    .wrap(),
+                );
+            }
+            if !left.is_empty() {
+                ui.add_space(6.0);
+                ui.label(super::kit::secondary(
+                    ui,
+                    format!("Left out - not uninstalled ({}):", left.len()),
+                ));
+                for a in &left {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} - {}",
+                                a.package,
+                                a.problem.as_deref().unwrap_or_default()
+                            ))
+                            .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+        });
+    if !systems.is_empty() {
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut system,
+            format!(
+                "Also uninstall the {} system app(s) - not recommended",
+                systems.len()
+            ),
+        );
+    }
+    r.system = system;
+    ui.add_space(4.0);
+    ui.checkbox(
+        &mut r.backup,
+        format!(
+            "First back up each app's APK(s) to this computer (into {}) - each file checked against the phone's SHA-256; an app whose backup fails is not uninstalled. The apps' data is not in it.",
+            r.backup_to.display()
+        ),
+    );
+    if r.count() == 0 {
+        ui.label(
+            RichText::new("Nothing to uninstall: tick the system apps to include them.")
+                .color(pal.warn),
         );
     }
 }

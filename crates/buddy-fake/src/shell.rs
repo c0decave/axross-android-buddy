@@ -1638,6 +1638,19 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
         }
         "uninstall" | "clear" => {
             let name = args.last().map(|a| s(a)).unwrap_or_default();
+            if sub == "uninstall" {
+                let (delay, fails) = {
+                    let p = ph.lock().unwrap();
+                    (p.uninstall_delay_ms, p.uninstall_fails.contains(&name))
+                };
+                if delay > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                if fails {
+                    sink.out(b"Failure [DELETE_FAILED_DEVICE_POLICY_MANAGER]\n")?;
+                    return Ok(1);
+                }
+            }
             let mut p = ph.lock().unwrap();
             let user: Option<u32> = args
                 .iter()

@@ -132,6 +132,20 @@ pub enum Event {
         key: DeviceKey,
         held: Vec<crate::install_check::Held>,
     },
+    /// A job on several apps (crate::appbatch: an install of several
+    /// APKs, an uninstall of several apps): its rows and their progress.
+    AppsBatch {
+        key: DeviceKey,
+        id: u64,
+        ev: crate::appbatch::BatchEv,
+    },
+    /// The selected apps read for the question before an uninstall of
+    /// several (`seq`: that read's own number).
+    UninstallPlan {
+        key: DeviceKey,
+        seq: u64,
+        result: Result<crate::appbatch::UninstallPlan, String>,
+    },
     /// An action of a pane ended (uninstall, rename, ...).
     Done {
         key: DeviceKey,

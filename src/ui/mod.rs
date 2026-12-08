@@ -283,6 +283,9 @@ pub enum AskAction {
     /// An install held because its app is installed already (0.2.2): the
     /// choice made in the question.
     ReplaceInstall(Box<apps::ReplaceAsk>),
+    /// Several apps uninstalled for the current user (asked once, every
+    /// app named; the system apps left out unless ticked).
+    UninstallMany(Box<apps::UninstallManyAsk>),
     /// A move between this computer and the phone (its sources removed
     /// once the copies are verified).
     Move(crate::fileops::FileJob),
@@ -834,6 +837,12 @@ impl App {
                     self.install_questions.push_back((key.clone(), h));
                 }
             }
+            Event::AppsBatch { key, id, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.apps.batch_event(id, ev);
+                }
+            }
+            Event::UninstallPlan { key, seq, result } => self.uninstall_plan_read(key, seq, result),
             Event::Done {
                 key,
                 pane,
@@ -1287,28 +1296,16 @@ impl App {
             // picked in the pane)
             Tab::Screen if s.screen.link.is_some() => s.screen.pending_share = dropped,
             Tab::Apps => {
-                let all = dropped.len();
-                let apks: Vec<PathBuf> = dropped
-                    .into_iter()
-                    .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("apk")))
-                    .collect();
-                if apks.len() < all {
-                    // (said, never dropped without a word: 012-ui L9)
-                    s.notice = Some((
-                        format!(
-                            "{} of the dropped files are not APKs: they were left (drop other files on the Files tab)",
-                            all - apks.len()
-                        ),
-                        true,
-                    ));
-                }
-                // several at once: one app's base and splits, one session
-                match apks.len() {
-                    0 => {}
-                    1 => s
-                        .apps
-                        .install(&self.jobs, &key, &dev, apks.into_iter().next().unwrap()),
-                    _ => s.apps.install_split(&self.jobs, &key, &dev, apks),
+                // APKs and folders (a folder: one app's APKs), several at
+                // once: each app installed on its own, a base and its
+                // splits together - what is neither is said in the
+                // install's rows (the worker looks: no file is read here)
+                match dropped.len() {
+                    1 => {
+                        s.apps
+                            .install(&self.jobs, &key, &dev, dropped.into_iter().next().unwrap())
+                    }
+                    _ => s.apps.install_split(&self.jobs, &key, &dev, dropped),
                 }
             }
             Tab::Files => {
@@ -2304,6 +2301,55 @@ impl App {
         }
     }
 
+    /// The picked apps read for an uninstall of several: its question, on
+    /// the phone they were read on (another phone's apps are never in it).
+    fn uninstall_plan_read(
+        &mut self,
+        key: DeviceKey,
+        seq: u64,
+        result: Result<crate::appbatch::UninstallPlan, String>,
+    ) {
+        let others = self
+            .sessions
+            .iter()
+            .filter(|(k, o)| **k != key && o.device.is_some())
+            .count();
+        let Some(s) = self.sessions.get_mut(&key) else {
+            return;
+        };
+        if !s.apps.plan_arrived(seq) {
+            return;
+        }
+        let plan = match result {
+            Ok(p) => p,
+            Err(e) => {
+                s.notice = Some((format!("Uninstall: {e}"), true));
+                return;
+            }
+        };
+        if self.ask.is_some() {
+            s.notice = Some((
+                "Another question is open: answer it, then uninstall again.".into(),
+                true,
+            ));
+            return;
+        }
+        let phone = format!(
+            "{} ({})",
+            if s.entry.model.is_empty() {
+                "the phone".to_owned()
+            } else {
+                s.entry.model.replace('_', " ")
+            },
+            s.entry.serial
+        );
+        let to = s.files.local_path.clone();
+        self.open_ask(
+            &key,
+            apps::uninstall_many_question(plan, to, &phone, others),
+        );
+    }
+
     /// The next held install's question, when no question is open (0.2.2).
     /// One whose phone can't be asked now is said, never dropped unsaid.
     pub fn next_install_question(&mut self) {
@@ -2449,6 +2495,10 @@ impl App {
                     apps::replace_controls(ui, r);
                     ask.confirm = r.confirm().to_owned();
                 }
+                if let AskAction::UninstallMany(r) = &mut ask.action {
+                    apps::uninstall_many_controls(ui, r);
+                    ask.confirm = r.confirm();
+                }
                 if ask.typed_needed {
                     ui.add_space(8.0);
                     gate_banner(ui, "Type the phone's serial to go ahead:");
@@ -2493,7 +2543,12 @@ impl App {
                 if pressed {
                     ask.press_at = Some(now);
                 }
-                let dwell = matches!(ask.action, AskAction::ReplaceInstall(_));
+                // (an uninstall of several apps too: its question opens
+                // after a read, where a double click may still land)
+                let dwell = matches!(
+                    ask.action,
+                    AskAction::ReplaceInstall(_) | AskAction::UninstallMany(_)
+                );
                 if checked && ask.arm_at.is_none() {
                     ask.arm_at = Some(now + if dwell { ARM_DWELL } else { 0.0 });
                 }
@@ -2508,7 +2563,11 @@ impl App {
                         .zip(ask.press_at)
                         .is_some_and(|(arm, press)| press >= arm);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let on = typed_ok && checked && ask.armed;
+                    let something = match &ask.action {
+                        AskAction::UninstallMany(r) => r.count() > 0,
+                        _ => true,
+                    };
+                    let on = typed_ok && checked && ask.armed && something;
                     let yes = if destructive {
                         kit::danger_button(ui, on, &ask.confirm)
                     } else {
@@ -2736,7 +2795,40 @@ impl App {
             }
             AskAction::Reboot(target) => (Pane::Info, ops::Change::Reboot { target }),
             AskAction::InstallDowngrade(src) => {
-                (Pane::Apps, ops::Change::InstallDowngrade { src, identity })
+                // (one job, a row per app where several - as every install)
+                let opts = buddy_device::packages::InstallOptions {
+                    replace: true,
+                    downgrade: true,
+                    grant: false,
+                };
+                s.notice = Some(("Installing…".into(), false));
+                let jobs = self.jobs.clone();
+                s.apps
+                    .start_install(&jobs, &ask.key, &dev, src, opts, Some(identity));
+                return;
+            }
+            AskAction::UninstallMany(r) => {
+                let jobs = self.jobs.clone();
+                // (one at a time: a second answer - a double click that
+                // got through - does nothing)
+                if s.apps
+                    .start_uninstall_many(&jobs, &ask.key, &dev, identity, &r)
+                {
+                    s.notice = Some((
+                        format!(
+                            "Uninstalling {} apps… (their rows show the progress)",
+                            r.count()
+                        ),
+                        false,
+                    ));
+                } else {
+                    s.notice = Some((
+                        "An uninstall of several apps runs already: nothing more was started."
+                            .into(),
+                        true,
+                    ));
+                }
+                return;
             }
             AskAction::ReplaceInstall(r) => {
                 let backup = (r.choice == crate::install_check::Choice::UninstallFirst && r.backup)

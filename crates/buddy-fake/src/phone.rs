@@ -184,6 +184,12 @@ pub struct Phone {
     pub downgrade_refused: bool,
     /// The uninstalls of kept apps (name and user), in order.
     pub uninstalls: Vec<String>,
+    /// `pm uninstall` of these packages answers a failure (and changes
+    /// nothing): an uninstall that fails, in a batch of several.
+    pub uninstall_fails: BTreeSet<String>,
+    /// Each `pm uninstall` takes this long (ms): a batch cancelled while
+    /// it runs.
+    pub uninstall_delay_ms: u64,
     /// An install session's `-r` and `-d`.
     pub session_flags: BTreeMap<u64, (bool, bool)>,
     /// `dd` reads (the install's check reads an APK in place).
@@ -495,6 +501,8 @@ impl Phone {
             pm_needs_replace: false,
             downgrade_refused: false,
             uninstalls: Vec::new(),
+            uninstall_fails: BTreeSet::new(),
+            uninstall_delay_ms: 0,
             session_flags: BTreeMap::new(),
             dd_reads: 0,
             tools: Default::default(),

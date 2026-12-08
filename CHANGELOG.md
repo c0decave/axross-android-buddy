@@ -76,6 +76,23 @@ buddy compares first, and asks.
   several phones): what can go on is installed, each app installed
   already gets its own question, one after another ("N more wait"), and
   **Skip all** leaves every waiting one as it is.
+- **Several apps picked at once** in the Apps list - Ctrl-click,
+  Shift-click, Ctrl+A, as in the Files tab - and **Uninstall N apps…**:
+  one question names the phone and every app (version, user or system
+  app, another user or work profile that keeps it) and says each app's
+  data is deleted for the current user. System apps are listed apart and
+  left out unless ticked; apps that don't read or that only another user
+  has are left out and said. Each app's APKs are backed up first (on by
+  default, checked against the phone's SHA-256; a failed backup leaves
+  that app installed). The red confirm arms after 0.7 s and takes only a
+  fresh press. One job with a row per app, **Stop after this app**, and a
+  summary of what was uninstalled, failed and not done.
+- **Several APKs at once:** Install APK… picks several files and folders
+  (single APKs, a base and its splits, folders of split sets); a drop of
+  several files or folders and Files → Install on Android with several
+  selected go the same way. Each APK's manifest says its app, so a base
+  and its splits go in one session and two apps never do; one job with a
+  row per app, Stop, and a summary; held installs asked as above.
 - Every install path goes through the one check: Install APK… (this
   computer or the phone), the path field, a dropped APK, Files → Install
   on Android (this phone, another phone, a folder of splits), and the

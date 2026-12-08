@@ -627,6 +627,12 @@ pub fn parse_details(text: &str, package: &str) -> Result<Details> {
 }
 
 pub fn details(dev: &Device, package: &str) -> Result<Details> {
+    details_as(dev, package, current_user(dev).ok())
+}
+
+/// [`details`] with the phone's current user read once already (several
+/// apps' details: one `am get-current-user` for all of them).
+pub fn details_as(dev: &Device, package: &str, current: Option<u32>) -> Result<Details> {
     let out = dev.run_ok(
         &Cmd::new("dumpsys")
             .lit("package")
@@ -634,7 +640,7 @@ pub fn details(dev: &Device, package: &str) -> Result<Details> {
         &Ctl::timeout(Duration::from_secs(30)),
     )?;
     let mut d = parse_details(&out.stdout_text(), package)?;
-    d.current_user = current_user(dev).ok();
+    d.current_user = current;
     Ok(d)
 }
 

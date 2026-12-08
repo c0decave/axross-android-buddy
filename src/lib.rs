@@ -4,6 +4,7 @@
 
 pub mod adapt;
 pub mod apkinfo;
+pub mod appbatch;
 pub mod audio;
 pub mod backoff;
 pub mod backup;

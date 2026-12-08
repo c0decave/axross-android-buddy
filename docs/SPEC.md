@@ -316,6 +316,25 @@ current rotation.
     read) are the same as when asked. Its confirm arms 0.7 s after the question shows, for a
     press that began after that (no double click answers two questions). Clear data
     (`pm clear`, gate B). Disable/enable (`pm disable-user`/`enable`). Force stop.
+  - **Several apps** (`src/appbatch.rs`): the list picks several (Ctrl/Shift-click, Ctrl+A over
+    the apps shown; what the search hides is no longer picked). **Uninstall of several** (gate
+    B): the apps are read on a worker first (`am get-current-user` once, `dumpsys package`
+    each), then one question names the phone and every app - version, user or system app, the
+    other users or profiles that keep it; it says each app's data is deleted for the current
+    user. System apps are listed apart, left out unless ticked; an app whose details don't
+    read, or that the current user doesn't have, is left out and named. The backup of each
+    app's APKs (on by default) is checked against the phone's SHA-256 before that app's
+    uninstall; a failed backup leaves the app installed. The confirm arms as a held install's
+    (0.7 s, a fresh press) and one such job runs per phone at a time. The job checks the
+    phone's identity first, then does one app after another (`pm uninstall --user <n>`), a row
+    per app; Stop ends it before the next app; the summary names what was uninstalled, failed
+    or not done. Only the phone it was asked on. **Install of several:** APKs, folders and a
+    base with its splits from the browser, a drop or Files → Install on Android are split into
+    apps on the worker (`ops::units`: on this computer by each APK's manifest package, a base
+    and its splits one session, two bases of one app each their own; unreadable ones and a
+    phone's by their names; a folder is one app; anything else is left and said), each app
+    through the same check as one install (held ones asked one after another, Skip all), one
+    job with a row per app, Stop, and a summary.
   - **Backup:** `pm path` → pull every split into `<pkg>-<versionCode>/` with a `meta.json`
     (versionCode, versionName, SHA-256 per file, installer). App data:
     `adb backup` is a no-op on modern Android, so it is not offered. With root, a tar of

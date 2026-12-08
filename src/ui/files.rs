@@ -3434,42 +3434,25 @@ impl FilesPane {
         }
     }
 
-    /// The APKs a right click on row `i` installs: the selected APKs (a
-    /// base and its splits), or a folder's (the worker lists them).
+    /// The APKs a right click on row `i` installs: the selected APKs and
+    /// folders (a folder: one app's APKs, a base and its splits - the
+    /// worker lists them), row `i` with them; or row `i`'s folder alone
+    /// where it is not selected.
     fn apks(&mut self, side: Side, i: usize) -> Option<ApkSource> {
-        // a folder: the APKs in it (listed by the worker)
-        match side {
-            Side::Pc => {
-                if let Some(e) = self.local.items.get(i).filter(|e| e.is_dir) {
-                    return Some(ApkSource::Pc(vec![e.path.clone()]));
-                }
-            }
-            Side::Phone => {
-                if let Some(e) = self.remote.items.get(i).filter(|e| e.is_dir()) {
-                    return Some(ApkSource::Phone {
-                        paths: vec![files::join(&self.remote.dir, &e.name)],
-                        from: None,
-                    });
-                }
-            }
-            Side::Other => {
-                let v = self.peer.as_ref()?;
-                if let Some(e) = v.listing.items.get(i).filter(|e| e.is_dir()) {
-                    return Some(ApkSource::Phone {
-                        paths: vec![files::join(&v.listing.dir, &e.name)],
-                        from: None,
-                    });
-                }
-            }
-        }
         match side {
             Side::Pc => {
                 let sel = self.local.selection();
-                let pick: Vec<PathBuf> = sel
+                let rows: Vec<usize> = if sel.contains(&i) {
+                    sel
+                } else if self.local.items.get(i).is_some_and(|e| e.is_dir) {
+                    vec![i]
+                } else {
+                    sel.into_iter().chain(std::iter::once(i)).collect()
+                };
+                let pick: Vec<PathBuf> = rows
                     .iter()
-                    .chain(std::iter::once(&i))
                     .filter_map(|&k| self.local.items.get(k))
-                    .filter(|e| !e.is_dir && filelist::is_apk(e.name.as_bytes()))
+                    .filter(|e| e.is_dir || filelist::is_apk(e.name.as_bytes()))
                     .map(|e| e.path.clone())
                     .fold(Vec::new(), |mut v, p| {
                         if !v.contains(&p) {
@@ -3486,11 +3469,17 @@ impl FilesPane {
                     _ => &mut self.remote,
                 };
                 let sel = list.selection();
+                let rows: Vec<usize> = if sel.contains(&i) {
+                    sel
+                } else if list.items.get(i).is_some_and(|e| e.is_dir()) {
+                    vec![i]
+                } else {
+                    sel.into_iter().chain(std::iter::once(i)).collect()
+                };
                 let mut pick: Vec<Vec<u8>> = Vec::new();
-                for &k in sel.iter().chain(std::iter::once(&i)) {
+                for &k in &rows {
                     if let Some(e) = list.items.get(k)
-                        && !e.is_dir()
-                        && filelist::is_apk(&e.name)
+                        && (e.is_dir() || filelist::is_apk(&e.name))
                     {
                         let p = files::join(&list.dir, &e.name);
                         if !pick.contains(&p) {

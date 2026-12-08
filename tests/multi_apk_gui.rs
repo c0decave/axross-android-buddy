@@ -1,0 +1,355 @@
+//! Several apps at once in the real window (egui_kittest): the Apps list
+//! picks several with the mouse and the keys (Ctrl-click, Shift-click,
+//! Ctrl+A), one question names every app - the system app apart, left
+//! out unless ticked - and a double click on its red confirm uninstalls
+//! each app once; several APKs dropped on the window install as one job,
+//! the apps installed already asked about one after another, "Skip all".
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axross_android_buddy::App;
+use axross_android_buddy::ui::{AskAction, Tab};
+use buddy_adb::{Adb, Server};
+use buddy_fake::apk::base;
+use buddy_fake::zipw::TestSigner;
+use buddy_fake::{FakeServer, Phone};
+use egui::Modifiers;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+type State = Option<App>;
+
+/// How many times the expected time a wait may take (a busy runner, as
+/// tests/install_replace_gui.rs's).
+const WAIT_SLACK: u32 = 4;
+
+#[derive(Debug)]
+struct Dropped(PathBuf);
+
+impl egui::DroppedFile for Dropped {
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
+fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
+    buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
+    Harness::builder()
+        .with_size([1400.0, 900.0])
+        // (a frame's time as a window's at 60 Hz: the confirm's dwell is in
+        // the window's time)
+        .with_step_dt(1.0 / 60.0)
+        .allow_missing_glyphs()
+        .build_ui_state(
+            move |ui, app: &mut State| {
+                let app = app.get_or_insert_with(|| {
+                    let mut a = App::with_settings(
+                        ui.ctx(),
+                        Adb::new(Server::new(addr).unwrap()),
+                        home.clone(),
+                        Default::default(),
+                    );
+                    a.settings_file = home.join(".buddy-settings.json");
+                    a
+                });
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            None,
+        )
+}
+
+fn app<'a>(h: &'a Harness<'_, State>) -> &'a App {
+    h.state().as_ref().unwrap()
+}
+
+fn app_mut<'a>(h: &'a mut Harness<'_, State>) -> &'a mut App {
+    h.state_mut().as_mut().unwrap()
+}
+
+fn session<'a>(h: &'a Harness<'_, State>) -> &'a axross_android_buddy::ui::Session {
+    let a = app(h);
+    &a.sessions[a.selected.as_ref().unwrap()]
+}
+
+fn until(
+    h: &mut Harness<'_, State>,
+    what: &str,
+    mut done: impl FnMut(&Harness<'_, State>) -> bool,
+) {
+    let t = Instant::now();
+    while !done(h) {
+        assert!(
+            t.elapsed() < Duration::from_secs(10) * WAIT_SLACK,
+            "not within {:?}: {what}",
+            Duration::from_secs(10) * WAIT_SLACK
+        );
+        let s = Instant::now();
+        h.step();
+        assert!(
+            s.elapsed() < Duration::from_millis(750) * WAIT_SLACK,
+            "a step took {:?}",
+            s.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..2 {
+        h.step();
+    }
+}
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("buddy-mgui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The window with the phone opened on its Apps tab, the list read.
+fn open(f: &FakeServer, home: PathBuf) -> Harness<'static, State> {
+    let mut h = harness(f.addr, home);
+    until(&mut h, "opened", |h| {
+        h.state()
+            .as_ref()
+            .is_some_and(|a| a.sessions.values().any(|s| s.device.is_some()))
+    });
+    let key = app(&h).selected.clone().unwrap();
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Apps;
+    until(&mut h, "listed", |h| !session(h).apps.list.is_empty());
+    h
+}
+
+fn click_at(h: &Harness<'_, State>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+    }
+}
+
+fn picked(h: &Harness<'_, State>) -> Vec<String> {
+    session(h).apps.picked()
+}
+
+fn notice(h: &Harness<'_, State>) -> String {
+    session(h).notice.clone().map(|n| n.0).unwrap_or_default()
+}
+
+const A: &str = "org.example.a";
+const B: &str = "org.example.b";
+const C: &str = "org.example.c";
+const D: &str = "org.example.d";
+const SYS: &str = "org.example.sys";
+
+/// A row of the list, by its package (its name for a screen reader is the
+/// package, then its version).
+fn row(p: &str) -> String {
+    format!("{p}   v")
+}
+
+#[test]
+fn several_apps_are_picked_with_the_keys_asked_once_and_uninstalled_once() {
+    let a = TestSigner::new("a");
+    let mut phone = Phone::new("Pixel_9");
+    for p in [A, B, C, D, SYS] {
+        phone = phone.with_app(&[base(p, 1, &a)], &[0]);
+    }
+    let mut phone = phone.as_system(SYS);
+    // (the job keeps running while the second answer is tried)
+    phone.uninstall_delay_ms = 150;
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone("MGUI1", phone);
+    let home = tmpdir("keys");
+    let mut h = open(&f, home.clone());
+    // a click, Shift-click: a range; Ctrl-click: one out again
+    h.get_by_label_contains(&row(A)).click();
+    h.step();
+    assert_eq!(picked(&h), vec![A]);
+    h.get_by_label_contains(&row(C))
+        .click_modifiers(Modifiers::SHIFT);
+    h.step();
+    assert_eq!(picked(&h), vec![A, B, C]);
+    h.get_by_label_contains(&row(B))
+        .click_modifiers(Modifiers::COMMAND);
+    h.step();
+    assert_eq!(picked(&h), vec![A, C]);
+    // Ctrl+A: every app shown (the system ones are not shown)
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.step();
+    assert_eq!(picked(&h), vec![A, B, C, D, "org.example.notes"]);
+    assert!(h.query_by_label("5 apps selected").is_some());
+    h.get_by_label_contains(&row("org.example.notes"))
+        .click_modifiers(Modifiers::COMMAND);
+    // the system apps shown, the system app picked too
+    h.get_by_label("System apps").click();
+    h.step();
+    h.step();
+    h.get_by_label_contains(&row(SYS))
+        .click_modifiers(Modifiers::COMMAND);
+    h.step();
+    h.step();
+    assert_eq!(picked(&h), vec![A, B, C, D, SYS]);
+    // a double click on "Uninstall 5 apps…": one read, the question - its
+    // confirm not armed by the second click
+    let pos = h.get_by_label("Uninstall 5 apps…").rect().center();
+    click_at(&h, pos);
+    h.step();
+    click_at(&h, pos);
+    until(&mut h, "asked, the phone checked", |h| {
+        app(h).ask.as_ref().is_some_and(|q| {
+            matches!(q.action, AskAction::UninstallMany(_)) && q.identity.is_some()
+        })
+    });
+    assert!(h.query_by_label("Uninstall 5 apps").is_some(), "the title");
+    for text in [
+        "Uninstall the apps below for user 0 on Pixel 9 (MGUI1)?",
+        "Each app's data is deleted for user 0",
+        "Apps (4):",
+        "org.example.a · version 1.1 (1) · user app",
+        "System apps (1) - left out unless ticked below:",
+        "org.example.sys · version 1.1 (1) · system app",
+        "cmd package install-existing --user 0 <package>",
+        "Also uninstall the 1 system app(s) - not recommended",
+        "First back up each app's APK(s) to this computer",
+    ] {
+        assert!(
+            h.query_by_label_contains(text).is_some(),
+            "the question does not say \"{text}\""
+        );
+    }
+    // (the system app left out: four)
+    assert!(h.query_by_label("Uninstall 4 apps").is_some());
+    // ticked: five; back out again
+    h.get_by_label_contains("Also uninstall the 1 system app(s)")
+        .click();
+    h.step();
+    h.step();
+    // (the title and the confirm)
+    assert_eq!(h.query_all_by_label("Uninstall 5 apps").count(), 2);
+    h.get_by_label_contains("Also uninstall the 1 system app(s)")
+        .click();
+    // (no backup: no files left here)
+    h.get_by_label_contains("First back up each app's APK(s)")
+        .click();
+    h.step();
+    until(&mut h, "armed", |h| {
+        app(h).ask.as_ref().is_some_and(|q| q.armed)
+    });
+    assert!(
+        f.phone(id).lock().unwrap().uninstalls.is_empty(),
+        "uninstalled before the confirm"
+    );
+    // the same question kept, to answer it again while its job runs
+    let again = app(&h).ask.clone();
+    // a double click on the red confirm
+    let pos = h.get_by_label("Uninstall 4 apps").rect().center();
+    click_at(&h, pos);
+    h.step();
+    click_at(&h, pos);
+    h.step();
+    assert!(app(&h).ask.is_none());
+    // a second answer while the job runs: nothing more is started
+    app_mut(&mut h).ask = again;
+    app_mut(&mut h).ask_yes();
+    assert!(notice(&h).contains("runs already"), "{}", notice(&h));
+    until(&mut h, "the job's end", |h| {
+        session(h).apps.batches.iter().any(|b| b.summary.is_some())
+    });
+    let mut u = f.phone(id).lock().unwrap().uninstalls.clone();
+    u.sort();
+    assert_eq!(
+        u,
+        vec![
+            format!("{A} Some(0)"),
+            format!("{B} Some(0)"),
+            format!("{C} Some(0)"),
+            format!("{D} Some(0)")
+        ],
+        "each once, the system app not"
+    );
+    assert_eq!(session(&h).apps.batches.len(), 1);
+    assert!(
+        h.query_by_label_contains("Uninstall of 4 apps ended")
+            .is_some()
+    );
+    assert!(
+        notice(&h).contains("4 of 4 uninstalled for user 0."),
+        "{}",
+        notice(&h)
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn several_apks_dropped_install_as_one_job_and_skip_all_leaves_the_installed_ones() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone(
+        "MGUI2",
+        Phone::new("Pixel_9")
+            .with_app(&[base(A, 5, &a)], &[0])
+            .with_app(&[base(B, 5, &a)], &[0]),
+    );
+    let home = tmpdir("drop");
+    let mut files = Vec::new();
+    for (file, pkg, signer) in [("a.apk", A, &b), ("b.apk", B, &b), ("c.apk", C, &a)] {
+        let p = home.join(file);
+        std::fs::write(&p, base(pkg, 6, signer)).unwrap();
+        files.push(p);
+    }
+    let mut h = open(&f, home.clone());
+    h.input_mut().dropped_files = files
+        .iter()
+        .map(|p| Arc::new(Dropped(p.clone())) as Arc<dyn egui::DroppedFile + Send + Sync>)
+        .collect();
+    h.step();
+    h.input_mut().dropped_files.clear();
+    until(&mut h, "the first question", |h| {
+        app(h).ask.as_ref().is_some_and(|q| {
+            matches!(q.action, AskAction::ReplaceInstall(_)) && q.identity.is_some() && q.armed
+        })
+    });
+    assert!(h.query_by_label_contains("(1 of 2)").is_some());
+    // the job's rows: one per app
+    until(&mut h, "the job's end", |h| {
+        session(h).apps.batches.iter().any(|b| b.summary.is_some())
+    });
+    assert!(
+        h.query_by_label_contains("Install of 3 apps ended")
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_label_contains("installed already - asked about")
+            .count()
+            == 2
+    );
+    h.get_by_label("Skip all 2 waiting").click();
+    until(&mut h, "skipped", |h| app(h).ask.is_none());
+    for _ in 0..10 {
+        h.step();
+    }
+    assert!(app(&h).ask.is_none(), "asked after Skip all");
+    assert!(notice(&h).contains("2 installs skipped"), "{}", notice(&h));
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert!(p.uninstalls.is_empty());
+    assert!(p.apps.contains_key(C), "the new app not installed");
+    assert_eq!(
+        p.apps[A].signer,
+        a.cert_sha256(),
+        "replaced without an answer"
+    );
+    drop(p);
+    let _ = std::fs::remove_dir_all(&home);
+}

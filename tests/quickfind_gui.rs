@@ -37,6 +37,10 @@ use egui_kittest::kittest::{NodeT, Queryable};
 
 type State = Option<App>;
 
+/// How many times the expected time a wait may take (a busy runner, as
+/// tests/install_replace_gui.rs's).
+const WAIT_SLACK: u32 = 4;
+
 fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
     Harness::builder()
         .with_size([1400.0, 900.0])
@@ -94,8 +98,9 @@ fn until(
     let t = Instant::now();
     while !done(h) {
         assert!(
-            t.elapsed() < Duration::from_secs(30),
-            "not within 30 s: {what}"
+            t.elapsed() < Duration::from_secs(30) * WAIT_SLACK,
+            "not within {:?}: {what}",
+            Duration::from_secs(30) * WAIT_SLACK
         );
         h.step();
         std::thread::sleep(Duration::from_millis(10));
@@ -622,6 +627,11 @@ fn a_result_opens_in_its_folder_and_takes_the_usual_actions() {
             .files
             .contains_key(&b"/sdcard/odd/-rf.jpg"[..])
     );
+    // (yes only once the phone's identity is read again: before that the
+    // answer does nothing - a slow runner reads it after more frames)
+    until(&mut h, "the phone checked for the question", |h| {
+        app(h).ask.as_ref().is_some_and(|q| q.identity.is_some())
+    });
     app_mut(&mut h).ask_yes();
     until(&mut h, "deleted on the phone", |_| {
         !f.phone(id)

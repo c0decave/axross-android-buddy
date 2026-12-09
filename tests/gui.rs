@@ -2759,3 +2759,131 @@ fn a_terminal_flood_stays_within_the_frame_budget() {
     );
     // (every frame's limits are checked by frame() and the p95 on drop)
 }
+
+/// A terminal opened on the selected phone, at its prompt, with a small
+/// font (the largest grid the window holds: the dearest frames).
+fn terminal(g: &mut Gui, f: &FakeServer, serial: &str) -> axross_android_buddy::jobs::DeviceKey {
+    use axross_android_buddy::term_session::ShellKind;
+    f.add_phone(serial, Phone::default());
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    g.app.settings.shell_font_size = 8.0;
+    g.app.sessions.get_mut(&key).unwrap().tab = Tab::Shell;
+    g.frame();
+    let dev = g.app.sessions[&key].device.clone().unwrap();
+    let settings = g.app.settings.clone();
+    let jobs = g.app.jobs.clone();
+    g.app
+        .sessions
+        .get_mut(&key)
+        .unwrap()
+        .shell
+        .open(&jobs, &dev, ShellKind::Plain, &settings);
+    g.until(Duration::from_secs(10), "the prompt", |a| {
+        a.sessions[&key].shell.tabs[0]
+            .term
+            .cursor_line_text()
+            .contains("fake:/ $")
+    });
+    key
+}
+
+/// Review H1: hostile output - a few bytes that each cost a line or a
+/// screen (REP, SU, SD, DECALN, IL, DL, ED, ICH, the alternate screen) -
+/// flooded into the largest grid the window holds: every frame within the
+/// budgets (the feed charges each operation's cost and yields mid-piece).
+#[test]
+fn hostile_output_stays_within_the_frame_budget() {
+    let f = FakeServer::start();
+    let mut g = Gui::new(&f);
+    let key = terminal(&mut g, &f, "HOSTILE");
+    let (rows, cols) = {
+        let t = &g.app.sessions[&key].shell.tabs[0].term;
+        (t.rows(), t.cols())
+    };
+    assert!(rows >= 50 && cols >= 150, "a small grid: {rows}x{cols}");
+    for seq in ["rep", "su", "sd", "decaln", "il", "dl", "ed", "ich", "alt"] {
+        g.app.sessions[&key].shell.tabs[0]
+            .handle
+            .as_ref()
+            .unwrap()
+            .input(format!("fake-flood-seq {seq} 40000\r").into_bytes());
+        g.until(Duration::from_secs(60), seq, |a| {
+            let t = &a.sessions[&key].shell.tabs[0];
+            t.term.screen_text().contains("flood done")
+                && t.term.cursor_line_text().contains("fake:/ $")
+                && t.pending_len() == 0
+        });
+        g.app.sessions[&key].shell.tabs[0]
+            .handle
+            .as_ref()
+            .unwrap()
+            .input(b"\r".to_vec());
+        g.for_time(Duration::from_millis(100));
+    }
+    // (every frame's limits are checked by frame() and the p95 on drop)
+}
+
+/// Review H2: search and Select all on the fullest scrollback - one line
+/// never broken (every row soft-wrapped), a near-miss query of the
+/// longest length - run over frames within the budgets; the highlights
+/// look at the rows shown only.
+#[test]
+fn search_and_select_all_on_a_full_scrollback_stay_within_the_frame_budget() {
+    let f = FakeServer::start();
+    let mut g = Gui::new(&f);
+    let key = terminal(&mut g, &f, "BIGSEARCH");
+    {
+        let t = &mut g.app.sessions.get_mut(&key).unwrap().shell.tabs[0].term;
+        t.set_scrollback_limit(buddy_term::Term::MAX_SCROLLBACK);
+        // (the test feeds it, not a frame: a line without a break, until
+        // the scrollback holds all the cells it may)
+        let chunk = "a".repeat(1 << 20);
+        while t.history_cells() + (1 << 20) < buddy_term::term::MAX_HISTORY_CELLS {
+            t.advance(chunk.as_bytes());
+        }
+        assert!(t.scrollback_len() > 10_000);
+    }
+    g.frame();
+    // a near-miss query (aaa…ab) of the longest length: no match anywhere
+    let q = format!("{}b", "a".repeat(buddy_term::MAX_QUERY - 1));
+    {
+        let t = &mut g.app.sessions.get_mut(&key).unwrap().shell.tabs[0];
+        t.search.open = true;
+        t.search.query = q.clone();
+        t.search.job = Some(t.term.searcher(&q, false, None, true));
+    }
+    g.until(Duration::from_secs(120), "the search's end", |a| {
+        a.sessions[&key].shell.tabs[0].search.job.is_none()
+    });
+    assert!(g.app.sessions[&key].shell.tabs[0].search.none, "found");
+    // the same query highlighted on the rows shown, frame after frame
+    for _ in 0..10 {
+        g.frame();
+    }
+    // Select all, then copy: made over frames
+    g.app.sessions.get_mut(&key).unwrap().shell.tabs[0]
+        .term
+        .select_all();
+    g.app.sessions.get_mut(&key).unwrap().shell.tabs[0].search = Default::default();
+    g.events.push(egui::Event::Key {
+        key: egui::Key::C,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+    });
+    g.frame();
+    assert!(
+        g.app.sessions[&key].shell.tabs[0].copy_job.is_some(),
+        "a large copy is made over frames"
+    );
+    g.until(Duration::from_secs(120), "the copy's end", |a| {
+        a.sessions[&key].shell.tabs[0].copy_job.is_none()
+    });
+}

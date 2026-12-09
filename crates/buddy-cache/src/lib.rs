@@ -248,6 +248,11 @@ impl Cache {
         &self.inner.root
     }
 
+    /// Why this cache is off for good (made by [`Cache::disabled`]).
+    pub fn off(&self) -> Option<&str> {
+        self.inner.off.as_deref()
+    }
+
     /// The keyring's name, None when there is none.
     pub fn keyring_name(&self) -> Option<&'static str> {
         self.inner.keyring.as_ref().map(|k| k.name())
@@ -649,11 +654,9 @@ impl Device {
         })
     }
 
-    pub(crate) fn replace_rows<T: Serialize>(
-        &self,
-        tbl: Tbl,
-        rows: &[(String, T)],
-    ) -> Result<(), Error> {
+    /// A list kept whole by key replaced by a whole read (the call log
+    /// read through the shell).
+    pub fn replace_rows<T: Serialize>(&self, tbl: Tbl, rows: &[(String, T)]) -> Result<(), Error> {
         self.with(|s| {
             s.replace_all(tbl, rows.iter().map(|(k, v)| (k.clone(), None, v)))
                 .map(|_| ())

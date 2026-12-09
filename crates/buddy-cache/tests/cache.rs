@@ -1044,6 +1044,54 @@ fn concurrent_use_and_clear() {
     assert!(!dev.threads().unwrap().is_empty());
 }
 
+/// A conversation whose fingerprint did not move is not read at all, even
+/// when asked; one whose count moved is.
+#[test]
+fn an_unchanged_conversation_is_not_read() {
+    let k = Memory::new();
+    let c = cache(&tmp("unchanged"), &k);
+    let dev = c.open(&device_id("S", "unch"), &label()).unwrap();
+    dev.put_threads(&[CachedThreadRow::make(5)]).unwrap();
+    let m = |i: u64| Message {
+        kind: "sms".into(),
+        id: i,
+        date: i,
+        folder: "inbox".into(),
+        address: NUMBER.into(),
+        body: "x".into(),
+        status: String::new(),
+        attachments: vec![],
+        thread_id: 5,
+        part_ids: vec![],
+    };
+    let o = sync::sync_thread(&dev, 5, 9, 2, false, 500, &mut |_, _| {
+        Ok((vec![m(2), m(1)], None))
+    })
+    .unwrap();
+    assert!(matches!(o, Outcome::Full { why: "first", .. }));
+    let mut asked = 0;
+    let o = sync::sync_thread(&dev, 5, 9, 2, false, 500, &mut |_, _| {
+        asked += 1;
+        Ok((vec![m(2), m(1)], None))
+    })
+    .unwrap();
+    assert_eq!((o, asked), (Outcome::Unchanged, 0));
+    let o = sync::sync_thread(&dev, 5, 10, 3, false, 500, &mut |_, _| {
+        asked += 1;
+        Ok((vec![m(3), m(2), m(1)], None))
+    })
+    .unwrap();
+    assert_eq!(asked, 1);
+    assert_eq!(
+        o,
+        Outcome::Incremental {
+            new: 1,
+            deleted: 0,
+            requests: 1
+        }
+    );
+}
+
 /// A sync whose phone fails halfway leaves the cache as it was.
 #[test]
 fn a_failed_read_changes_nothing() {

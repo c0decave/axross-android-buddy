@@ -563,6 +563,39 @@ mod tests {
         assert_eq!(Store::open(&p, "dev2", &m).err(), Some(OpenError::WrongKey));
     }
 
+    /// A row moved into another table of the same shape (a message into
+    /// Google Messages' messages, the chat copy's) does not open there.
+    #[test]
+    fn a_row_moved_to_another_table_does_not_open() {
+        let p = tmp("moved");
+        let m = Master::from_bytes(&[1u8; 32]).unwrap();
+        let mut s = Store::open(&p, "dev", &m).unwrap();
+        s.put(Tbl::Message, "sms:1", None, &"secret").unwrap();
+        s.raw()
+            .execute_batch("UPDATE items SET tbl = 7 WHERE tbl = 2")
+            .unwrap();
+        assert!(matches!(
+            s.all::<String>(Tbl::BugleMessage),
+            Err(StoreError::Damaged(_))
+        ));
+    }
+
+    /// The SQLite compiled in, never a system one (LIBSQLITE3_SYS_USE_PKG_CONFIG
+    /// in a build's environment would link that instead: the gate review's
+    /// note), and no extension can be loaded by SQL.
+    #[test]
+    fn sqlite_is_the_one_compiled_in() {
+        assert_eq!(rusqlite::version(), "3.54.1");
+        let p = tmp("ext");
+        let m = Master::from_bytes(&[1u8; 32]).unwrap();
+        let s = Store::open(&p, "dev", &m).unwrap();
+        assert!(
+            s.raw()
+                .query_row("SELECT load_extension('/nonexistent/x')", [], |_| Ok(()))
+                .is_err()
+        );
+    }
+
     #[test]
     fn not_ours_or_newer_is_corrupt() {
         let p = tmp("foreign");

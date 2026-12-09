@@ -659,9 +659,16 @@ mod tests {
             "im",
         ] {
             let p = NamePattern::new(p);
-            let t = std::time::Instant::now();
-            std::hint::black_box(keys.iter().filter(|k| p.matches_key(k)).count());
-            let took = t.elapsed();
+            // (the least of three runs: a busy machine's wall time stretches
+            // one run, never all three - the pattern's own cost is the least)
+            let took = (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    std::hint::black_box(keys.iter().filter(|k| p.matches_key(k)).count());
+                    t.elapsed()
+                })
+                .min()
+                .unwrap();
             // (wall time of a debug build on a shared machine: the frame's
             // CPU budget is tests/gui.rs's)
             assert!(

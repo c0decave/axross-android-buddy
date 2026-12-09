@@ -1194,33 +1194,6 @@ fn the_terminals_answers_reach_the_phone() {
     }
 }
 
-/// Review M3: a program flooding queries and never reading gets no more
-/// answers once 64 KiB wait - memory stays bounded, the drops counted.
-#[test]
-fn answers_to_a_query_flood_are_bounded() {
-    let f = FakeServer::start().with_small_buffers();
-    f.add_phone("QFLOOD", Phone::default());
-    let mut h = harness(f.addr, tmpdir("qflood"), Default::default());
-    let key = shell_tab(&mut h);
-    open_terminal(&mut h, &key);
-    type_line(&mut h, "fake-query-flood 400000");
-    // (typed keys are never dropped: a few bytes over at most)
-    let cap = axross_android_buddy::term_session::MAX_ANSWERS_QUEUED + 64;
-    let t = Instant::now();
-    loop {
-        let tab = term(&h, &key);
-        let h2 = tab.handle.as_ref().unwrap();
-        assert!(h2.queued() <= cap, "{} bytes wait", h2.queued());
-        // (dropped in the emulator - at most 4 KiB a quantum - or at the
-        // queue to the phone)
-        if h2.answers_dropped + tab.term.responses_dropped() > 0 {
-            break;
-        }
-        assert!(t.elapsed() < WAIT, "no answer was dropped");
-        step(&mut h);
-    }
-}
-
 /// Review L2: with the setting on, Ctrl+V sends ^V (literal next);
 /// Ctrl+Shift+V still pastes.
 #[test]

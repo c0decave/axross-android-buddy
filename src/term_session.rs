@@ -710,6 +710,32 @@ pub fn open_log(jobs: &Jobs, key: DeviceKey, tab: u64, path: PathBuf, header: St
 mod tests {
     use super::*;
 
+    /// Review M3: answers stop once 64 KiB wait for a phone that reads
+    /// nothing (the writer never takes them here); typed keys still go.
+    #[test]
+    fn answers_stop_while_too_much_waits() {
+        let (tx, rx) = unbounded();
+        let (_out, pipe_rx) = pipe(4, 1024, Overflow::Block, None);
+        let mut h = PtyHandle {
+            tx,
+            rx: pipe_rx,
+            cancel: Cancel::new(),
+            queued: Arc::new(AtomicUsize::new(0)),
+            answers_dropped: 0,
+        };
+        let mut sent = 0;
+        for _ in 0..20_000 {
+            if h.answer(b"\x1b[?62;22c".to_vec()) {
+                sent += 1;
+            }
+        }
+        assert!(h.queued() <= MAX_ANSWERS_QUEUED, "{}", h.queued());
+        assert!(h.answers_dropped > 0);
+        assert_eq!(rx.len(), sent);
+        h.input(b"q".to_vec());
+        assert_eq!(rx.len(), sent + 1, "a typed key is never dropped");
+    }
+
     #[test]
     fn commands_of_the_kinds() {
         assert_eq!(ShellKind::Plain.command(), Some(Vec::new()));

@@ -51,6 +51,12 @@ pub trait Keyring: Send + Sync {
     fn set_key(&self, account: &str, label: &str, secret: &[u8]) -> Result<(), KeyError>;
     /// The entry deleted (none: fine).
     fn delete_key(&self, account: &str) -> Result<(), KeyError>;
+    /// Every secret stored for `account` (a keyring that keeps more than
+    /// one - the Secret Service's collections): the cache tries each
+    /// against the file. Empty: none.
+    fn get_keys(&self, account: &str) -> Result<Vec<Vec<u8>>, KeyError> {
+        Ok(self.get_key(account)?.into_iter().collect())
+    }
 }
 
 /// This system's keyring.

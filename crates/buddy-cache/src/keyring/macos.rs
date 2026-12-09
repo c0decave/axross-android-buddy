@@ -24,6 +24,8 @@ unsafe extern "C" {
     static kSecAttrService: CFStringRef;
     static kSecAttrAccount: CFStringRef;
     static kSecAttrLabel: CFStringRef;
+    static kSecAttrAccessible: CFStringRef;
+    static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CFStringRef;
     static kSecValueData: CFStringRef;
     static kSecReturnData: CFStringRef;
     static kSecMatchLimit: CFStringRef;
@@ -114,20 +116,36 @@ fn set(account: String, label: String, secret: Vec<u8>) -> Result<(), KeyError> 
     // (replace: the old entry out first - SecItemAdd refuses a duplicate)
     delete(account.clone())?;
     let data = CFData::from_buffer(&secret);
-    // SAFETY: reads of the framework's constant pointers
-    let extra = unsafe {
-        [
-            (key(kSecValueData), data.as_CFType()),
-            (key(kSecAttrLabel), text(&label)),
-        ]
-    };
-    let q = query(&account, &extra);
-    // SAFETY: a valid dictionary; no result asked for
-    let s = unsafe { SecItemAdd(q.as_concrete_TypeRef(), std::ptr::null_mut()) };
-    if s != ERR_SEC_SUCCESS {
-        return Err(status("storing the key", s));
+    // (readable only while the Mac is unlocked, never synced or restored
+    // to another Mac; a keychain that refuses the attribute - errSecParam
+    // - gets the item without it: the login keychain is this Mac's)
+    for device_only in [true, false] {
+        // SAFETY: reads of the framework's constant pointers
+        let mut extra = unsafe {
+            vec![
+                (key(kSecValueData), data.as_CFType()),
+                (key(kSecAttrLabel), text(&label)),
+            ]
+        };
+        if device_only {
+            // SAFETY: as above
+            unsafe {
+                extra.push((
+                    key(kSecAttrAccessible),
+                    key(kSecAttrAccessibleWhenUnlockedThisDeviceOnly),
+                ))
+            };
+        }
+        let q = query(&account, &extra);
+        // SAFETY: a valid dictionary; no result asked for
+        let s = unsafe { SecItemAdd(q.as_concrete_TypeRef(), std::ptr::null_mut()) };
+        match s {
+            ERR_SEC_SUCCESS => return Ok(()),
+            -50 if device_only => continue,
+            s => return Err(status("storing the key", s)),
+        }
     }
-    Ok(())
+    Err(status("storing the key", -50))
 }
 
 impl Keyring for Keychain {

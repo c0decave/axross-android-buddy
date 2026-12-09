@@ -60,11 +60,28 @@ impl std::fmt::Display for SyncError {
 /// one short page).
 pub const FIRST_PAGE: u64 = 50;
 
+/// How a conversation is brought up to date.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// Only when its fingerprint moved.
+    Changed,
+    /// Its newest page read again even when the fingerprint did not move:
+    /// the open conversation on every change and Reload - a status, read
+    /// or delivery change moves neither date nor count (review cache-030,
+    /// M2).
+    Window,
+    /// Read whole and replaced (Full re-check).
+    Full,
+}
+
 /// The conversations as the phone listed them (with each one's
-/// `message_count`): their rows updated; those whose messages need a read
-/// are returned in the listing's order (newest first). `complete`: the
+/// `message_count`): their rows updated - only those that changed are
+/// written; those whose messages need a read are returned in the
+/// listing's order (newest first) as (id, date, count). `complete`: the
 /// listing is the phone's whole list - a kept conversation missing from it
-/// was deleted on the phone and goes, with its messages.
+/// is marked, and deleted with its messages only when a **later** complete
+/// listing lacks it too (one listing read while conversations moved, one
+/// glitch that lists none, never empties the cache - review cache-030, Q4).
 pub fn apply_threads(
     dev: &Device,
     live: &[(Thread, u64)],
@@ -75,41 +92,57 @@ pub fn apply_threads(
         .into_iter()
         .map(|t| (t.thread.id, t))
         .collect();
-    let mut rows = Vec::with_capacity(live.len());
+    let mut st = dev.state(source::THREADS)?;
+    if complete {
+        st.listings += 1;
+    }
+    let mut rows = Vec::new();
     let mut due = Vec::new();
     for (t, count) in live {
         let old = kept.get(&t.id);
-        let stale = old.is_none_or(|o| !o.complete || o.date != t.date || o.count != *count);
-        if stale {
-            due.push((t.id, t.date, *count));
-        }
-        rows.push(CachedThread {
+        let row = CachedThread {
             thread: t.clone(),
             date: old.map_or(0, |o| o.date),
             count: old.map_or(0, |o| o.count),
             complete: old.is_some_and(|o| o.complete),
-        });
+            listed_count: *count,
+            missing_since: None,
+        };
+        if row.stale() {
+            due.push((t.id, t.date, *count));
+        }
+        if old != Some(&row) {
+            rows.push(row);
+        }
     }
-    dev.put_threads(&rows)?;
+    let mut gone = Vec::new();
     if complete {
         let live_ids: HashSet<u64> = live.iter().map(|(t, _)| t.id).collect();
-        let gone: Vec<u64> = kept
-            .keys()
-            .filter(|id| !live_ids.contains(id))
-            .copied()
-            .collect();
-        if !gone.is_empty() {
-            dev.drop_threads(&gone)?;
+        for (id, k) in &kept {
+            if live_ids.contains(id) {
+                continue;
+            }
+            match k.missing_since {
+                Some(n) if n < st.listings => gone.push(*id),
+                Some(_) => {}
+                None => rows.push(CachedThread {
+                    missing_since: Some(st.listings),
+                    ..k.clone()
+                }),
+            }
         }
-        dev.set_state(
-            source::THREADS,
-            &SourceState {
-                synced_ms: now_ms(),
-                complete: true,
-                count: live.len() as u64,
-                counts: None,
-            },
-        )?;
+    }
+    if !rows.is_empty() {
+        dev.put_threads(&rows)?;
+    }
+    if !gone.is_empty() {
+        dev.drop_threads(&gone)?;
+    }
+    if complete {
+        st.synced_ms = now_ms();
+        st.complete = true;
+        st.count = live.len() as u64;
+        dev.set_state(source::THREADS, &st)?;
     }
     Ok(due)
 }
@@ -141,32 +174,31 @@ pub struct Keyed<'a, T> {
     /// Its [`SourceState`]'s name.
     pub name: &'a str,
     pub page: u64,
-    /// The most rows kept.
+    /// The most rows kept (the newest).
     pub cap: usize,
     /// A row's `(id, date)`.
     pub key: &'a dyn Fn(&T) -> (u64, u64),
 }
 
 /// One conversation brought up to date. `date` and `count` are the phone's
-/// for it now (its listing); `full`: read it whole whatever is kept.
-/// `fetch(before, limit)` reads a page. Returns what was done and how
-/// many pages were read.
+/// for it now (its listing). `fetch(before, limit)` reads a page.
 pub fn sync_thread(
     dev: &Device,
     thread: u64,
     date: u64,
     count: u64,
-    full: bool,
+    how: How,
     page: u64,
     fetch: &mut FetchMessages<'_>,
 ) -> Result<Outcome, SyncError> {
     let Some(mut row) = dev.thread(thread)? else {
         return Err(SyncError::Phone("no such conversation in the list".into()));
     };
-    if !full && row.complete && row.date == date && row.count == count {
+    let same = row.complete && row.date == date && row.count == count;
+    if how == How::Changed && same {
         return Ok(Outcome::Unchanged);
     }
-    if !full && row.complete {
+    if how != How::Full && row.complete {
         let kept = dev.messages(thread)?;
         let newest = kept.iter().map(|m| MsgKey::of(m).order()).max();
         let mut fetched: Vec<Message> = Vec::new();
@@ -217,6 +249,7 @@ pub fn sync_thread(
             }
             row.date = date;
             row.count = count;
+            row.listed_count = count;
             dev.put_threads(&[row])?;
             return Ok(Outcome::Incremental {
                 new,
@@ -234,7 +267,7 @@ pub fn sync_thread(
         count,
         page,
         fetch,
-        if full { "asked" } else { "first" },
+        if how == How::Full { "asked" } else { "first" },
     )
 }
 
@@ -268,6 +301,7 @@ fn whole(
     if let Some(mut row) = dev.thread(thread)? {
         row.date = date;
         row.count = count;
+        row.listed_count = count;
         row.complete = true;
         dev.put_threads(&[row])?;
     }
@@ -279,9 +313,13 @@ fn whole(
 
 /// A list kept by `(id, date)` keys, newest first on the phone, paged by
 /// offset with the phone's `total` (the call log): new rows read until a
-/// kept one is met; a total that does not add up reads it whole.
-/// `fetch(offset, limit)` → (rows, total, next offset). Returns the kept
-/// rows, newest first.
+/// kept one is met; when the phone's total moved by more than the new rows
+/// (a delete), it is read whole. Above the cap the newest `cap` are kept
+/// and the incremental read still works: it compares the phone's totals,
+/// not the kept rows (review cache-030, L9). A whole read that does not
+/// match the phone's total, or that is far shorter than what is kept
+/// (unconfirmed), changes nothing. `fetch(offset, limit)` → (rows, total,
+/// next offset). Returns the kept rows, newest first.
 pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
     dev: &Device,
     how: &Keyed<'_, T>,
@@ -309,6 +347,12 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
         });
         v
     };
+    let state = |total: u64| SourceState {
+        synced_ms: now_ms(),
+        complete: true,
+        count: total,
+        ..Default::default()
+    };
     if !full && st.complete {
         let kept_keys: HashSet<(u64, u64)> = kept.iter().map(key).collect();
         let mut new: Vec<T> = Vec::new();
@@ -334,29 +378,27 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
                 }
             }
             match next {
-                Some(n) if !reached && got > 0 && n > offset && kept.len() + new.len() < cap => {
-                    offset = n
-                }
+                Some(n) if !reached && got > 0 && n > offset && new.len() < cap => offset = n,
                 _ => break,
             }
         }
-        if total == Some((kept.len() + new.len()) as u64) {
+        // (the phone's total moved by the new rows only: nothing deleted)
+        if total == Some(st.count + new.len() as u64) {
+            let n = new.len();
+            let mut all = sorted(kept.into_iter().chain(new.iter().cloned()).collect());
+            let dropped: Vec<T> = if all.len() > cap {
+                all.split_off(cap)
+            } else {
+                Vec::new()
+            };
             let rows: Vec<(String, T)> = new.iter().map(|r| (natural(r), r.clone())).collect();
             dev.put_rows(tbl, &rows)?;
-            dev.set_state(
-                name,
-                &SourceState {
-                    synced_ms: now_ms(),
-                    complete: true,
-                    count: total.unwrap_or(0),
-                    counts: None,
-                },
-            )?;
-            let n = new.len();
-            let mut all = kept;
-            all.extend(new);
+            if !dropped.is_empty() {
+                dev.delete_rows(tbl, dropped.iter().map(natural))?;
+            }
+            dev.set_state(name, &state(total.unwrap_or(0)))?;
             return Ok((
-                sorted(all),
+                all,
                 Outcome::Incremental {
                     new: n,
                     deleted: 0,
@@ -390,25 +432,32 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
             _ => break,
         }
     }
+    all.truncate(cap);
+    // (a read that is not the phone's whole list - it changed meanwhile -
+    // or far shorter than kept and not confirmed: nothing replaced)
+    if let Some(t) = total
+        && all.len() as u64 != t.min(cap as u64)
+    {
+        return Err(SyncError::Phone(
+            "the list changed while it was read: read it again".into(),
+        ));
+    }
+    if !dev.accept_whole(name, kept.len(), all.len())? {
+        return Ok((sorted(kept), Outcome::Unchanged));
+    }
     let rows: Vec<(String, T)> = all.iter().map(|r| (natural(r), r.clone())).collect();
     dev.replace_rows(tbl, &rows)?;
-    dev.set_state(
-        name,
-        &SourceState {
-            synced_ms: now_ms(),
-            complete: true,
-            count: total.unwrap_or(all.len() as u64),
-            counts: None,
-        },
-    )?;
+    dev.set_state(name, &state(total.unwrap_or(all.len() as u64)))?;
     let n = all.len();
     Ok((sorted(all), Outcome::Full { rows: n, why }))
 }
 
 /// The chat copy (`chats.list`: ids rising, newest first, `before`):
-/// pages until a kept id; `kept` (the phone's count) that does not add up
-/// reads it whole. `fetch(before, limit)` → (messages, next, kept).
-/// Returns the kept messages, newest first.
+/// pages until an id at or below the newest kept; when the phone's `kept`
+/// moved by more than the new messages (it pruned, it was cleared), it is
+/// read whole. Above the cap the newest are kept and the incremental read
+/// still works (it compares the phone's counts). `fetch(before, limit)` →
+/// (messages, next, kept). Returns the kept messages, newest first.
 pub fn sync_chats(
     dev: &Device,
     full: bool,
@@ -419,23 +468,11 @@ pub fn sync_chats(
     let st = dev.state(source::CHATS)?;
     let kept = dev.chats()?;
     let newest = kept.iter().map(|c| c.id).max().unwrap_or(0);
-    let save = |all: &[ChatMessage], replace: bool, phone: Option<u64>| -> Result<(), Error> {
-        let rows: Vec<(String, ChatMessage)> =
-            all.iter().map(|c| (c.id.to_string(), c.clone())).collect();
-        if replace {
-            dev.replace_rows(Tbl::Chat, &rows)?;
-        } else {
-            dev.put_rows(Tbl::Chat, &rows)?;
-        }
-        dev.set_state(
-            source::CHATS,
-            &SourceState {
-                synced_ms: now_ms(),
-                complete: true,
-                count: phone.unwrap_or(0),
-                counts: None,
-            },
-        )
+    let state = |phone: Option<u64>| SourceState {
+        synced_ms: now_ms(),
+        complete: true,
+        count: phone.unwrap_or(0),
+        ..Default::default()
     };
     if !full && st.complete && !kept.is_empty() {
         let mut new: Vec<ChatMessage> = Vec::new();
@@ -458,11 +495,18 @@ pub fn sync_chats(
                 _ => break,
             }
         }
-        if phone == Some((kept.len() + new.len()) as u64) {
-            save(&new, false, phone)?;
+        if phone == Some(st.count + new.len() as u64) {
             let n = new.len();
+            let rows: Vec<(String, ChatMessage)> =
+                new.iter().map(|c| (c.id.to_string(), c.clone())).collect();
+            dev.put_rows(Tbl::Chat, &rows)?;
             let mut all = new;
             all.extend(kept);
+            if all.len() > cap {
+                let dropped = all.split_off(cap);
+                dev.delete_rows(Tbl::Chat, dropped.iter().map(|c| c.id.to_string()))?;
+            }
+            dev.set_state(source::CHATS, &state(phone))?;
             return Ok((
                 all,
                 Outcome::Incremental {
@@ -493,7 +537,20 @@ pub fn sync_chats(
         }
     }
     all.truncate(cap);
-    save(&all, true, phone)?;
+    if let Some(k) = phone
+        && all.len() as u64 != k.min(cap as u64)
+    {
+        return Err(SyncError::Phone(
+            "the chat copy changed while it was read: read it again".into(),
+        ));
+    }
+    if !dev.accept_whole(source::CHATS, kept.len(), all.len())? {
+        return Ok((kept, Outcome::Unchanged));
+    }
+    let rows: Vec<(String, ChatMessage)> =
+        all.iter().map(|c| (c.id.to_string(), c.clone())).collect();
+    dev.replace_rows(Tbl::Chat, &rows)?;
+    dev.set_state(source::CHATS, &state(phone))?;
     let n = all.len();
     Ok((all, Outcome::Full { rows: n, why }))
 }

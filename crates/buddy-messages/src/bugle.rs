@@ -48,7 +48,10 @@ pub const ID_BIT: u64 = 1 << 62;
 const OTHER_THAN_SELF: i64 = -2;
 
 /// A conversation of the database.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// (fields added later read as their defaults: a cached row stays readable -
+// review cache-030, L4)
+#[serde(default)]
 pub struct BugleThread {
     pub thread: Thread,
     pub sms: u64,
@@ -60,6 +63,7 @@ pub struct BugleThread {
 
 /// How much of what was read.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Counts {
     pub conversations: u64,
     pub sms: u64,

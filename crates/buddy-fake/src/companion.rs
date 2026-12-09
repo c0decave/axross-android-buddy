@@ -212,6 +212,9 @@ pub struct FakeCompanion {
     /// Every request after the handshake (method, params), in order - what
     /// a sync asked of the phone (the newest 20000 kept).
     pub requests: Vec<(String, Value)>,
+    /// messages.list of these conversations answers `internal` (a read
+    /// that fails: the cache marks the conversation not synced).
+    pub fail_threads: Vec<u64>,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -389,6 +392,7 @@ impl FakeCompanion {
             restore_ends: 0,
             restore_have: Vec::new(),
             requests: Vec::new(),
+            fail_threads: Vec::new(),
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -1056,6 +1060,14 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         std::cmp::Reverse(m.get("date").and_then(Value::as_u64).unwrap_or(0))
                     });
                     ok(&id, json!({"messages": hits, "next": null}))
+                }
+                "messages.list"
+                    if params
+                        .get("thread_id")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|t| c.fail_threads.contains(&t)) =>
+                {
+                    err(&id, "internal", Value::Null)
                 }
                 "messages.list" => {
                     let t = params.get("thread_id").and_then(Value::as_u64).unwrap_or(0);

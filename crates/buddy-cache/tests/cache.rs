@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use buddy_adb::{Adb, Ctl, Server, Transport};
-use buddy_cache::keyring::{KeyError, Memory, Mode};
+use buddy_cache::keyring::{KeyError, Keyring as _, Memory, Mode};
 use buddy_cache::store::Tbl;
 use buddy_cache::sync::{self, Outcome, SyncError};
 use buddy_cache::{Cache, Device, Error, Label, MsgKey, Off, device_id, source};
@@ -165,7 +165,20 @@ fn sync_all(s: &Session, dev: &Device, full: bool) -> Vec<(u64, Outcome)> {
         };
         out.push((
             t,
-            sync::sync_thread(dev, t, date, count, full, 500, &mut fetch).unwrap(),
+            sync::sync_thread(
+                dev,
+                t,
+                date,
+                count,
+                if full {
+                    sync::How::Full
+                } else {
+                    sync::How::Changed
+                },
+                500,
+                &mut fetch,
+            )
+            .unwrap(),
         ));
     }
     out
@@ -292,6 +305,7 @@ fn first_sync_is_full_then_only_what_is_new() {
     );
     // the cache reopened (a new run): the same, no read needed
     drop(dev);
+    drop(c);
     let c2 = cache(&dir, &k);
     let dev2 = c2.open(&device_id("SER123", "aid1"), &label()).unwrap();
     assert_eq!(dev2.messages(7).unwrap().len(), 701);
@@ -382,6 +396,10 @@ fn deletes_and_edits_on_the_phone() {
     // a conversation deleted
     store.remove(&6);
     set_store(&f, id, &store);
+    sync_all(&s, &dev, false);
+    // (kept after one listing that lacks it - a glitch, a listing read
+    // while conversations moved; the second one deletes it)
+    assert!(dev.thread(6).unwrap().is_some());
     sync_all(&s, &dev, false);
     assert!(dev.thread(6).unwrap().is_none());
     assert!(dev.messages(6).unwrap().is_empty());
@@ -744,9 +762,7 @@ impl CachedThreadRow {
                 title: NAME.into(),
                 addresses: vec![NUMBER.into()],
             },
-            date: 0,
-            count: 0,
-            complete: false,
+            ..Default::default()
         }
     }
 }
@@ -790,7 +806,7 @@ fn keyring_missing_locked_or_losing_the_key() {
         "the key is not in the file"
     );
     drop(dev);
-    // (the first "process" ends: Windows deletes no file open elsewhere)
+    // (the first "process" ends: its lock goes with it)
     drop(c);
     // the key lost (a keyring reset) - a new process opens: wiped, empty
     k.lose(&buddy_cache::account(&id));
@@ -815,7 +831,6 @@ trait KeyForTest {
 }
 impl KeyForTest for Memory {
     fn get_key_for_test(&self, a: &str) -> String {
-        use buddy_cache::keyring::Keyring;
         String::from_utf8(self.get_key(a).unwrap().unwrap()).unwrap()
     }
 }
@@ -864,27 +879,37 @@ fn clear_and_forget() {
             .all(|f| !f.exists())
     );
     assert_eq!(k.accounts(), [buddy_cache::account(&b)], "its key is gone");
-    // (Windows deletes no file another process has open: that one ends -
-    // every handle of it, each holds its Cache)
-    #[cfg(not(unix))]
-    drop((da, db, c));
-    // a new cache in another process lists what is on disk, labels read
+    // another process (a second window): the lock keeps it from the open
+    // phone - its label is not read, nothing opened twice
     let c2 = cache(&dir, &k);
     let l = c2.list();
     assert_eq!(l.len(), 1);
-    assert_eq!(l[0].label.as_ref().unwrap().model, "B");
-    // forget by serial
-    assert_eq!(c2.forget_serial("nope"), 0);
-    assert_eq!(c2.forget_serial("SB"), 1);
-    assert!(c2.list().is_empty());
-    assert!(k.accounts().is_empty());
+    assert_eq!(l[0].label, None, "locked by the first window");
+    assert!(matches!(c2.open(&b, &label()), Err(Off::Failed(w)) if w.contains("another window")));
+    // it forgets the phone: the first window's handle notices (its file
+    // went; Windows deletes no file another process has open)
     #[cfg(unix)]
-    assert_eq!(
-        db.threads(),
-        Err(Error::Gone),
-        "another Cache's handle: its file is gone"
-    );
-    drop(c2);
+    {
+        c2.forget(&b).unwrap();
+        assert!(c2.list().is_empty());
+        assert!(k.accounts().is_empty());
+        assert_eq!(
+            db.threads(),
+            Err(Error::Gone),
+            "another Cache's handle: its file is gone"
+        );
+        // forgotten: not made again this run, by that window
+        assert!(matches!(c2.open(&b, &label()), Err(Off::Disabled(_))));
+        c2.unforget(&b);
+    }
+    drop((da, db, c, c2));
+    // a new process lists what is on disk, labels read
+    #[cfg(not(unix))]
+    {
+        let c2 = cache(&dir, &k);
+        assert_eq!(c2.list()[0].label.as_ref().unwrap().model, "B");
+        c2.forget(&b).unwrap();
+    }
     // clear all
     let c = cache(&dir, &k);
     let d1 = c.open(&a, &label()).unwrap();
@@ -943,64 +968,58 @@ fn a_damaged_file_is_wiped() {
     assert_eq!(dev.version().unwrap(), buddy_cache::store::SCHEMA);
 }
 
-/// A file of schema 1 (no group index) is taken to schema 2, its rows kept.
+/// A file of 0.3.0's first format (schema 2, rows sealed without their
+/// group bound) is taken to schema 3: every row opened and sealed again,
+/// the manifests made; its rows read as before. A schema-1 file (no rows)
+/// opens too.
 #[test]
-fn schema_1_is_migrated() {
+fn schema_2_is_migrated() {
     let k = Memory::new();
     let dir = tmp("migrate");
     let id = device_id("S", "mig");
-    {
-        let c = cache(&dir, &k);
-        let dev = c.open(&id, &label()).unwrap();
-        let g = |i: u64, t: u64| Message {
+    let master = [b'7'; 64];
+    k.replace(&buddy_cache::account(&id), &master);
+    let m = buddy_cache::crypto::Master::from_hex(&master).unwrap();
+    let msg = |i: u64| {
+        serde_json::to_value(Message {
             kind: "sms".into(),
             id: i,
             date: i,
-            folder: "inbox".into(),
-            address: NUMBER.into(),
             body: format!("m{i}"),
-            status: String::new(),
-            attachments: vec![],
-            thread_id: t,
-            part_ids: vec![],
-        };
-        dev.put_threads(&[CachedThreadRow::make(5)]).unwrap();
-        sync::sync_thread(&dev, 5, 9, 2, false, 500, &mut |_, _| {
-            Ok((vec![g(2, 5), g(1, 5)], None))
+            thread_id: 5,
+            ..Default::default()
         })
-        .unwrap();
-        // back to schema 1, as 0.3.0's first files would be
-        dev.with_raw(|c| {
-            c.execute_batch("DROP INDEX items_grp; PRAGMA user_version = 1;")
-                .unwrap()
-        });
-    }
+        .unwrap()
+    };
+    let row = serde_json::to_value(CachedThreadRow::make(5)).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    buddy_cache::store::create_v1(
+        &dir.join(format!("{id}.db")),
+        &id,
+        &m,
+        &[
+            (Tbl::Thread, "5", None, row),
+            (Tbl::Message, "sms:1", Some("t:5"), msg(1)),
+            (Tbl::Message, "sms:2", Some("t:5"), msg(2)),
+        ],
+    )
+    .unwrap();
     let c = cache(&dir, &k);
     let dev = c.open(&id, &label()).unwrap();
-    assert_eq!(dev.version().unwrap(), 2);
-    let idx: i64 = dev
-        .with_raw(|c| {
-            c.query_row(
-                "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'items_grp'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        })
-        .unwrap();
-    assert_eq!(idx, 1);
+    assert_eq!(dev.version().unwrap(), buddy_cache::store::SCHEMA);
     let m = dev.messages(5).unwrap();
     assert_eq!(
         m.iter().map(|x| x.body.as_str()).collect::<Vec<_>>(),
         ["m1", "m2"]
     );
-    // a file made at schema 1 by hand (no check row yet, no rows) also opens
+    assert_eq!(dev.threads().unwrap().len(), 1);
+    // (and now bound: moved to another conversation, it does not open)
     let other = device_id("S", "mig2");
     std::fs::create_dir_all(&dir).unwrap();
     buddy_cache::store::create_at(&dir.join(format!("{other}.db")), 1).unwrap();
     k.replace(&buddy_cache::account(&other), &[b'b'; 64]);
     let dev = c.open(&other, &label()).unwrap();
-    assert_eq!(dev.version().unwrap(), 2);
+    assert_eq!(dev.version().unwrap(), buddy_cache::store::SCHEMA);
 }
 
 /// Many threads read and write one phone's file while another clears it
@@ -1072,19 +1091,19 @@ fn an_unchanged_conversation_is_not_read() {
         thread_id: 5,
         part_ids: vec![],
     };
-    let o = sync::sync_thread(&dev, 5, 9, 2, false, 500, &mut |_, _| {
+    let o = sync::sync_thread(&dev, 5, 9, 2, sync::How::Changed, 500, &mut |_, _| {
         Ok((vec![m(2), m(1)], None))
     })
     .unwrap();
     assert!(matches!(o, Outcome::Full { why: "first", .. }));
     let mut asked = 0;
-    let o = sync::sync_thread(&dev, 5, 9, 2, false, 500, &mut |_, _| {
+    let o = sync::sync_thread(&dev, 5, 9, 2, sync::How::Changed, 500, &mut |_, _| {
         asked += 1;
         Ok((vec![m(2), m(1)], None))
     })
     .unwrap();
     assert_eq!((o, asked), (Outcome::Unchanged, 0));
-    let o = sync::sync_thread(&dev, 5, 10, 3, false, 500, &mut |_, _| {
+    let o = sync::sync_thread(&dev, 5, 10, 3, sync::How::Changed, 500, &mut |_, _| {
         asked += 1;
         Ok((vec![m(3), m(2), m(1)], None))
     })
@@ -1107,10 +1126,453 @@ fn a_failed_read_changes_nothing() {
     let c = cache(&tmp("fail"), &k);
     let dev = c.open(&device_id("S", "fail"), &label()).unwrap();
     dev.put_threads(&[CachedThreadRow::make(5)]).unwrap();
-    let r = sync::sync_thread(&dev, 5, 1, 3, false, 500, &mut |_, _| {
+    let r = sync::sync_thread(&dev, 5, 1, 3, sync::How::Changed, 500, &mut |_, _| {
         Err("cable pulled".into())
     });
     assert_eq!(r, Err(SyncError::Phone("cable pulled".into())));
     assert!(!dev.thread(5).unwrap().unwrap().complete);
     assert!(dev.messages(5).unwrap().is_empty());
+}
+
+// ---- review cache-030: the reviewer's repros, turned round (they fail
+// on cd9c6d0), and the guards' mutation gaps ----
+
+fn tm(i: u64, t: u64) -> Message {
+    Message {
+        kind: "sms".into(),
+        id: i,
+        date: i,
+        folder: "inbox".into(),
+        address: NUMBER.into(),
+        body: format!("{SECRET} {i} of {t}"),
+        thread_id: t,
+        ..Default::default()
+    }
+}
+
+/// L1 (r1): a message moved to another conversation (its group column
+/// rewritten) does not open there - the group is bound in its seal.
+#[test]
+fn r1_a_message_moved_to_another_conversation_fails() {
+    let k = Memory::new();
+    let c = cache(&tmp("r1"), &k);
+    let dev = c.open(&device_id("S", "grp"), &label()).unwrap();
+    dev.put_threads(&[CachedThreadRow::make(5), CachedThreadRow::make(6)])
+        .unwrap();
+    sync::sync_thread(&dev, 5, 2, 2, sync::How::Changed, 500, &mut |_, _| {
+        Ok((vec![tm(2, 5), tm(1, 5)], None))
+    })
+    .unwrap();
+    sync::sync_thread(&dev, 6, 20, 1, sync::How::Changed, 500, &mut |_, _| {
+        Ok((vec![tm(20, 6)], None))
+    })
+    .unwrap();
+    dev.with_raw(|c| {
+        c.execute_batch(
+            "UPDATE items SET grp = (SELECT grp FROM items WHERE tbl = 2 GROUP BY grp HAVING count(*) = 1)
+             WHERE tbl = 2 AND rk = (SELECT rk FROM items WHERE tbl = 2 AND grp = (SELECT grp FROM items WHERE tbl = 2 GROUP BY grp HAVING count(*) = 2) LIMIT 1)",
+        )
+        .unwrap()
+    })
+    .unwrap();
+    let r = dev.messages(6);
+    assert!(matches!(r, Err(Error::Wiped(_))), "{r:?}");
+}
+
+/// L1 (r2): a row rolled back to an older blob of itself is told (the
+/// group's manifest), not shown.
+#[test]
+fn r2_a_rolled_back_row_is_told() {
+    let k = Memory::new();
+    let c = cache(&tmp("r2"), &k);
+    let dev = c.open(&device_id("S", "rb"), &label()).unwrap();
+    let ct = |n: &str| Contact {
+        id: 1,
+        name: n.into(),
+        starred: false,
+        numbers: vec![],
+    };
+    dev.replace_contacts(&[ct("OLD")]).unwrap();
+    let old: Vec<u8> = dev
+        .with_raw(|c| {
+            c.query_row("SELECT blob FROM items WHERE tbl = 3", [], |r| r.get(0))
+                .unwrap()
+        })
+        .unwrap();
+    dev.replace_contacts(&[ct("NEW")]).unwrap();
+    assert_eq!(dev.contacts().unwrap()[0].name, "NEW");
+    dev.with_raw(|c| {
+        c.execute("UPDATE items SET blob = ?1 WHERE tbl = 3", [&old])
+            .unwrap()
+    })
+    .unwrap();
+    let r = dev.contacts();
+    assert!(
+        matches!(r, Err(Error::Wiped(_))),
+        "rolled back silently: {r:?}"
+    );
+}
+
+/// A keyring that hides a locked item (says "none") and refuses the write.
+struct HidesWhenLocked(Arc<Memory>);
+impl buddy_cache::keyring::Keyring for HidesWhenLocked {
+    fn name(&self) -> &'static str {
+        "hides"
+    }
+    fn get_key(&self, _: &str) -> Result<Option<Vec<u8>>, KeyError> {
+        Ok(None)
+    }
+    fn set_key(&self, _: &str, _: &str, _: &[u8]) -> Result<(), KeyError> {
+        Err(KeyError::Locked("locked".into()))
+    }
+    fn delete_key(&self, a: &str) -> Result<(), KeyError> {
+        self.0.delete_key(a)
+    }
+}
+
+/// M3 (r3): a keyring that answers "none" while it is locked: the file is
+/// kept (the new key is stored first, and that failed).
+#[test]
+fn r3_a_locked_keyring_that_answers_none_keeps_the_file() {
+    let dir = tmp("r3");
+    let k = Memory::new();
+    let id = device_id("S", "hide");
+    {
+        let c = cache(&dir, &k);
+        let dev = c.open(&id, &label()).unwrap();
+        dev.put_threads(&[CachedThreadRow::make(1)]).unwrap();
+    }
+    let path = dir.join(format!("{id}.db"));
+    assert!(path.exists());
+    let c = Cache::new(dir.clone(), Arc::new(HidesWhenLocked(k.clone())));
+    let r = c.open(&id, &label());
+    assert!(matches!(r, Err(Off::Keyring(KeyError::Locked(_)))), "{r:?}");
+    assert!(
+        path.exists(),
+        "the file was deleted although no new key could be stored"
+    );
+    drop(c);
+    // the keyring back: the same file, the same rows - no wipe, no loop
+    let c = cache(&dir, &k);
+    assert_eq!(c.open(&id, &label()).unwrap().threads().unwrap().len(), 1);
+}
+
+/// A keyring with two entries for the phone (one left in another
+/// collection): the one that opens the file is used - no wipe.
+struct TwoKeys(Arc<Memory>, Vec<u8>);
+impl buddy_cache::keyring::Keyring for TwoKeys {
+    fn name(&self) -> &'static str {
+        "two"
+    }
+    fn get_key(&self, a: &str) -> Result<Option<Vec<u8>>, KeyError> {
+        Ok(self.get_keys(a)?.into_iter().next())
+    }
+    fn get_keys(&self, a: &str) -> Result<Vec<Vec<u8>>, KeyError> {
+        let mut v = vec![self.1.clone()];
+        v.extend(self.0.get_key(a)?);
+        Ok(v)
+    }
+    fn set_key(&self, _: &str, _: &str, _: &[u8]) -> Result<(), KeyError> {
+        panic!("no new key may be made: one of the two opens the file")
+    }
+    fn delete_key(&self, a: &str) -> Result<(), KeyError> {
+        self.0.delete_key(a)
+    }
+}
+
+#[test]
+fn of_two_keys_the_one_that_opens_the_file_is_used() {
+    let dir = tmp("twokeys");
+    let k = Memory::new();
+    let id = device_id("S", "two");
+    {
+        let c = cache(&dir, &k);
+        c.open(&id, &label())
+            .unwrap()
+            .put_threads(&[CachedThreadRow::make(1)])
+            .unwrap();
+    }
+    let c = Cache::new(dir.clone(), Arc::new(TwoKeys(k.clone(), vec![b'e'; 64])));
+    assert_eq!(c.open(&id, &label()).unwrap().threads().unwrap().len(), 1);
+}
+
+/// Q4 (r4): a complete listing that lacks a conversation (or lists none)
+/// keeps it; a second complete listing that still lacks it deletes it.
+#[test]
+fn r4_a_conversation_goes_only_when_two_listings_lack_it() {
+    let k = Memory::new();
+    let c = cache(&tmp("r4"), &k);
+    let dev = c.open(&device_id("S", "empty"), &label()).unwrap();
+    dev.put_threads(&[CachedThreadRow::make(5)]).unwrap();
+    sync::sync_thread(&dev, 5, 2, 2, sync::How::Changed, 500, &mut |_, _| {
+        Ok((vec![tm(2, 5), tm(1, 5)], None))
+    })
+    .unwrap();
+    sync::apply_threads(&dev, &[], true).unwrap();
+    assert_eq!(
+        dev.threads().unwrap().len(),
+        1,
+        "one empty listing empties nothing"
+    );
+    assert_eq!(dev.messages(5).unwrap().len(), 2);
+    // (listed again: the mark goes)
+    let t5 = dev.thread(5).unwrap().unwrap().thread;
+    sync::apply_threads(&dev, &[(t5, 2)], true).unwrap();
+    assert_eq!(dev.thread(5).unwrap().unwrap().missing_since, None);
+    sync::apply_threads(&dev, &[], true).unwrap();
+    assert_eq!(dev.threads().unwrap().len(), 1);
+    sync::apply_threads(&dev, &[], true).unwrap();
+    assert!(
+        dev.threads().unwrap().is_empty(),
+        "two listings lack it: gone"
+    );
+    assert!(dev.messages(5).unwrap().is_empty());
+    // an incomplete listing never marks
+    dev.put_threads(&[CachedThreadRow::make(7)]).unwrap();
+    sync::apply_threads(&dev, &[], false).unwrap();
+    sync::apply_threads(&dev, &[], false).unwrap();
+    assert_eq!(dev.threads().unwrap().len(), 1);
+}
+
+/// INFO: a listing that changed nothing writes nothing (no row sealed
+/// again).
+#[test]
+fn an_unchanged_listing_writes_no_row() {
+    let k = Memory::new();
+    let c = cache(&tmp("nowrite"), &k);
+    let dev = c.open(&device_id("S", "nowrite"), &label()).unwrap();
+    let live: Vec<(Thread, u64)> = (1..=20)
+        .map(|i| (CachedThreadRow::make(i).thread, 3))
+        .collect();
+    sync::apply_threads(&dev, &live, false).unwrap();
+    let blobs = |d: &Device| -> Vec<Vec<u8>> {
+        d.with_raw(|c| {
+            let mut st = c
+                .prepare("SELECT blob FROM items WHERE tbl = 1 ORDER BY rk")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect()
+        })
+        .unwrap()
+    };
+    let before = blobs(&dev);
+    sync::apply_threads(&dev, &live, false).unwrap();
+    assert_eq!(blobs(&dev), before, "rows sealed again");
+}
+
+/// H1 / M1 at the crate: blocked (privacy mode), nothing is opened, read
+/// or written, the keyring is not asked - an open handle stops at its
+/// next call, a list names no phone; Clear still deletes (its key and
+/// files) and makes no new key. Unblocked: it works again.
+#[test]
+fn a_blocked_cache_reads_writes_and_asks_nothing() {
+    let dir = tmp("blocked");
+    let k = Memory::new();
+    let c = cache(&dir, &k);
+    let id = device_id("S", "blocked");
+    let dev = c.open(&id, &label()).unwrap();
+    dev.put_threads(&[CachedThreadRow::make(1)]).unwrap();
+    let calls = k.calls().len();
+    c.block(Some(buddy_cache::Block::Privacy));
+    assert!(matches!(dev.threads(), Err(Error::Off(_))));
+    // (the file closed: what is on disk now stays as it is)
+    let size = file_bytes(&dev).len();
+    assert!(matches!(
+        dev.put_threads(&[CachedThreadRow::make(2)]),
+        Err(Error::Off(_))
+    ));
+    assert!(!dev.is_open());
+    assert!(matches!(c.open(&id, &label()), Err(Off::Disabled(_))));
+    let l = c.list();
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].label, None, "no label read in privacy mode");
+    assert_eq!(
+        k.calls().len(),
+        calls,
+        "the keyring was asked: {:?}",
+        &k.calls()[calls..]
+    );
+    assert_eq!(file_bytes(&dev).len(), size);
+    // Clear in privacy mode: the key and the files go; nothing made again
+    c.clear(&id).unwrap();
+    assert!(k.accounts().is_empty());
+    assert!(matches!(c.open(&id, &label()), Err(Off::Disabled(_))));
+    assert!(k.accounts().is_empty(), "a new key in privacy mode");
+    assert!(!dir.join(format!("{id}.db")).exists());
+    c.block(None);
+    let dev = c.open(&id, &label()).unwrap();
+    assert!(dev.threads().unwrap().is_empty());
+}
+
+/// L11: an id that is not a hash is refused (no path built from it).
+#[test]
+fn only_hashed_ids_are_opened() {
+    let k = Memory::new();
+    let c = cache(&tmp("ids"), &k);
+    for bad in [
+        "../../etc/passwd",
+        "",
+        "ABCDEF0123456789ABCDEF0123456789",
+        "x".repeat(32).as_str(),
+    ] {
+        assert!(
+            matches!(c.open(bad, &label()), Err(Off::Failed(_))),
+            "{bad:?}"
+        );
+        assert!(c.clear(bad).is_err());
+    }
+    assert!(k.calls().is_empty());
+}
+
+/// L4: a cached row written by a later buddy (a field added) or an older
+/// one (a field missing) still reads.
+#[test]
+fn rows_of_other_versions_still_read() {
+    let m: Message = serde_json::from_value(json!({"kind": "sms", "id": 3, "body": "b",
+        "something_new": [1, 2]}))
+    .unwrap();
+    assert_eq!((m.id, m.body.as_str(), m.date), (3, "b", 0));
+    let t: buddy_cache::CachedThread = serde_json::from_value(
+        json!({"thread": {"id": 4}, "date": 9, "count": 1, "complete": true}),
+    )
+    .unwrap();
+    assert_eq!((t.thread.id, t.listed_count, t.missing_since), (4, 0, None));
+    let s: buddy_cache::SourceState = serde_json::from_value(json!({"synced_ms": 1})).unwrap();
+    assert_eq!(s.listings, 0);
+    let c: Contact = serde_json::from_value(json!({"id": 1, "name": "n"})).unwrap();
+    assert!(c.numbers.is_empty());
+}
+
+/// L9: above the cap the call log still reads only what is new (the
+/// phone's totals compared), and keeps the newest `cap`.
+#[test]
+fn above_the_cap_the_read_stays_incremental() {
+    let k = Memory::new();
+    let c = cache(&tmp("cap"), &k);
+    let dev = c.open(&device_id("S", "cap"), &label()).unwrap();
+    let call = |i: u64| json!({"id": i, "date": i * 10, "number": NUMBER});
+    let mut phone: Vec<Value> = (1..=150).rev().map(call).collect();
+    let key = |v: &Value| (v["id"].as_u64().unwrap(), v["date"].as_u64().unwrap());
+    let how = sync::Keyed {
+        tbl: Tbl::Call,
+        name: source::CALLS,
+        page: 500,
+        cap: 100,
+        key: &key,
+    };
+    let asked = std::cell::Cell::new(0);
+    let fetch = |phone: &Vec<Value>| {
+        let phone = phone.clone();
+        let asked = &asked;
+        move |offset: u64, limit: u64| {
+            asked.set(asked.get() + 1);
+            let page: Vec<Value> = phone
+                .iter()
+                .skip(offset as usize)
+                .take(limit as usize)
+                .cloned()
+                .collect();
+            let next = (phone.len() > (offset + limit) as usize).then_some(offset + limit);
+            Ok((page, Some(phone.len() as u64), next))
+        }
+    };
+    let (all, o) = sync::sync_keyed(&dev, &how, false, &mut fetch(&phone)).unwrap();
+    assert!(matches!(o, Outcome::Full { .. }));
+    assert_eq!(all.len(), 100);
+    phone.insert(0, call(151));
+    asked.set(0);
+    let (all, o) = sync::sync_keyed(&dev, &how, false, &mut fetch(&phone)).unwrap();
+    assert_eq!(
+        o,
+        Outcome::Incremental {
+            new: 1,
+            deleted: 0,
+            requests: 1
+        }
+    );
+    assert_eq!(asked.get(), 1);
+    assert_eq!(all.len(), 100);
+    assert_eq!(all[0]["id"], 151);
+    assert_eq!(dev.rows::<Value>(Tbl::Call).unwrap().len(), 100);
+}
+
+/// Q4: a whole read of the contacts far shorter than kept (none, a
+/// glitch) replaces nothing until a second read agrees.
+#[test]
+fn a_far_shorter_whole_read_waits_for_a_second() {
+    let k = Memory::new();
+    let c = cache(&tmp("short"), &k);
+    let dev = c.open(&device_id("S", "short"), &label()).unwrap();
+    let list: Vec<Contact> = (1..=10)
+        .map(|i| Contact {
+            id: i,
+            name: format!("c{i}"),
+            ..Default::default()
+        })
+        .collect();
+    assert!(dev.replace_contacts(&list).unwrap());
+    assert!(!dev.replace_contacts(&[]).unwrap(), "one empty read: kept");
+    assert_eq!(dev.contacts().unwrap().len(), 10);
+    assert!(dev.replace_contacts(&[]).unwrap(), "two agree: taken");
+    assert!(dev.contacts().unwrap().is_empty());
+    assert!(
+        dev.replace_contacts(&list[..6]).unwrap(),
+        "more than half: taken at once"
+    );
+}
+
+/// The call log's and Google Messages' rows are sealed too: no name,
+/// number or text in any file (database, log, shared memory).
+#[test]
+fn no_plaintext_of_calls_and_google_messages() {
+    let k = Memory::new();
+    let c = cache(&tmp("plain2"), &k);
+    let dev = c.open(&device_id("S", "plain2"), &label()).unwrap();
+    let key = |v: &Value| (v["id"].as_u64().unwrap(), v["date"].as_u64().unwrap());
+    let how = sync::Keyed {
+        tbl: Tbl::Call,
+        name: source::CALLS,
+        page: 500,
+        cap: 1000,
+        key: &key,
+    };
+    let calls: Vec<Value> = (1..=20)
+        .map(|i| json!({"id": i, "date": i, "number": NUMBER, "name": NAME}))
+        .collect();
+    sync::sync_keyed(&dev, &how, false, &mut |_, _| {
+        Ok((calls.clone(), Some(20), None))
+    })
+    .unwrap();
+    let th = buddy_messages::bugle::BugleThread {
+        thread: Thread {
+            id: buddy_messages::bugle::ID_BIT | 1,
+            title: NAME.into(),
+            addresses: vec![NUMBER.into()],
+            snippet: SECRET.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut msgs = std::collections::HashMap::new();
+    msgs.insert(
+        th.thread.id,
+        vec![Message {
+            kind: "rcs".into(),
+            ..tm(1, th.thread.id)
+        }],
+    );
+    dev.put_bugle(&buddy_messages::bugle::Bugle::from_parts(
+        vec![th],
+        msgs,
+        Default::default(),
+    ))
+    .unwrap();
+    let bytes = file_bytes(&dev);
+    let wal = buddy_cache::store::files(&dev.path())[1].clone();
+    assert!(std::fs::metadata(&wal).is_ok(), "the log is read too");
+    for needle in [NAME, NUMBER, SECRET, "5559871234", "Zebedee", "pineapple"] {
+        assert!(!contains(&bytes, needle), "{needle:?} in the file");
+    }
 }

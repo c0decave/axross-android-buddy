@@ -11,8 +11,9 @@
 //! Every call blocks (SQLite, the keyring): workers only. Nothing of a row
 //! is ever logged - counts and the reasons for a wipe only.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use buddy_messages::bugle::{Bugle, BugleThread, Counts};
@@ -83,6 +84,8 @@ pub enum Error {
     /// The file was damaged (a row did not authenticate, SQLite said
     /// corrupt): it was deleted; open again and read everything again.
     Wiped(String),
+    /// Blocked now (privacy mode, off): nothing read or written.
+    Off(String),
     Io(String),
 }
 
@@ -90,6 +93,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Gone => f.write_str("the cache was cleared"),
+            Error::Off(s) => f.write_str(s),
             Error::Wiped(s) => write!(f, "the cache was damaged and was deleted ({s})"),
             Error::Io(s) => write!(f, "the cache failed: {s}"),
         }
@@ -98,6 +102,7 @@ impl std::fmt::Display for Error {
 
 /// The phone's name in the Settings list (sealed in the file).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Label {
     pub model: String,
     pub serialno: String,
@@ -113,9 +118,12 @@ pub struct Cached {
     pub bytes: u64,
 }
 
-/// A conversation as kept: its row as the phone listed it last, and the
-/// fingerprint `(date, count)` its kept messages were read at.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// A conversation as kept: its row as the phone listed it last (with the
+/// listing's count), and the fingerprint `(date, count)` its kept messages
+/// were read at. Fields added later read as their defaults (review
+/// cache-030, L4: no wipe for a new field).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CachedThread {
     pub thread: Thread,
     /// The phone's `date` and `message_count` when its messages were last
@@ -124,10 +132,24 @@ pub struct CachedThread {
     pub count: u64,
     /// Every message of it was read once (later reads add to it).
     pub complete: bool,
+    /// The `message_count` of the phone's last listing.
+    pub listed_count: u64,
+    /// Missing from a complete listing (its number): deleted only when a
+    /// later complete listing lacks it too (review cache-030, Q4).
+    pub missing_since: Option<u64>,
+}
+
+impl CachedThread {
+    /// Its kept messages are not those the phone listed last (a sync that
+    /// failed or did not run yet).
+    pub fn stale(&self) -> bool {
+        !self.complete || self.thread.date != self.date || self.listed_count != self.count
+    }
 }
 
 /// When a list was read last, and what of it is kept.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SourceState {
     /// Milliseconds since 1970.
     pub synced_ms: u64,
@@ -136,8 +158,11 @@ pub struct SourceState {
     /// The phone's count when read (calls' `total`, the chat copy's `kept`).
     pub count: u64,
     /// Google Messages' read: its counts.
-    #[serde(default)]
     pub counts: Option<Counts>,
+    /// Complete listings so far (the conversations' tombstones).
+    pub listings: u64,
+    /// A whole read far shorter than kept, not taken yet: its length.
+    pub pending_short: Option<u64>,
 }
 
 /// The sources [`SourceState`] is kept for.
@@ -191,8 +216,52 @@ fn bugle_group(thread: u64) -> String {
     format!("b:{thread}")
 }
 
+/// What stops every read, write and keyring call of the cache for now:
+/// set by the program on every frame (privacy mode, the switch), checked
+/// by the cache itself - a worker or job already running is stopped at its
+/// next call, whatever tab is shown (review cache-030, H1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    Privacy,
+    Off,
+}
+
+impl Block {
+    pub fn text(self) -> &'static str {
+        match self {
+            Block::Privacy => "privacy mode is on: nothing is read from or written to the cache",
+            Block::Off => "the local cache is turned off (Settings → Privacy and messages)",
+        }
+    }
+}
+
+/// An open file: the store, the lock file held while it is open (one
+/// process per phone), and its identity on disk (a file replaced or
+/// deleted by another process is told).
+struct Open {
+    store: Store,
+    _lock: std::fs::File,
+    #[cfg(unix)]
+    ino: (u64, u64),
+}
+
+impl Open {
+    fn same_file(&self) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&self.store.path)
+                .is_ok_and(|m| (m.dev(), m.ino()) == self.ino)
+        }
+        #[cfg(not(unix))]
+        {
+            self.store.path.exists()
+        }
+    }
+}
+
 struct Slot {
-    store: Mutex<Option<Store>>,
+    store: Mutex<Option<Open>>,
 }
 
 struct Inner {
@@ -200,6 +269,11 @@ struct Inner {
     keyring: Option<Arc<dyn Keyring>>,
     off: Option<String>,
     slots: Mutex<HashMap<String, Arc<Slot>>>,
+    /// 0: free; 1: privacy mode; 2: turned off.
+    block: AtomicU8,
+    /// Phones forgotten this run: not opened again until a new connect or
+    /// the switch turned on again.
+    forgotten: Mutex<HashSet<String>>,
 }
 
 /// The process's cache: its folder, its keyring, the open files.
@@ -213,7 +287,37 @@ impl std::fmt::Debug for Cache {
         f.debug_struct("Cache")
             .field("root", &self.inner.root)
             .field("off", &self.inner.off)
+            .field("block", &self.blocked())
             .finish()
+    }
+}
+
+/// A phone's lock file (named by its id: nothing of the phone in it).
+fn lock_path(root: &Path, id: &str) -> PathBuf {
+    root.join(format!("{id}.lock"))
+}
+
+/// The lock of a phone's file, held while it is open: a second process
+/// (another window) gets no handle - never two writers, never two keys
+/// made at once (review cache-030, L7).
+fn take_lock(root: &Path, id: &str) -> Result<std::fs::File, Off> {
+    let p = lock_path(root, id);
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = o
+        .open(&p)
+        .map_err(|e| Off::Failed(format!("its lock: {e}")))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Off::Failed(
+            "another window of buddy uses this phone's cache".into(),
+        )),
+        Err(std::fs::TryLockError::Error(e)) => Err(Off::Failed(format!("its lock: {e}"))),
     }
 }
 
@@ -221,25 +325,24 @@ impl Cache {
     /// The cache in `root` (`<data>/axross-android-buddy/cache`), keys in
     /// `keyring`.
     pub fn new(root: PathBuf, keyring: Arc<dyn Keyring>) -> Cache {
-        Cache {
-            inner: Arc::new(Inner {
-                root,
-                keyring: Some(keyring),
-                off: None,
-                slots: Mutex::new(HashMap::new()),
-            }),
-        }
+        Cache::make(root, Some(keyring), None)
     }
 
-    /// No cache (why): every open says so; clear and list still work on
-    /// what is in `root` (the files; keys can't be reached).
+    /// No cache (why): every open says so; clear and the file list still
+    /// work on what is in `root` (the files; keys can't be reached).
     pub fn disabled(root: PathBuf, why: &str) -> Cache {
+        Cache::make(root, None, Some(why.to_owned()))
+    }
+
+    fn make(root: PathBuf, keyring: Option<Arc<dyn Keyring>>, off: Option<String>) -> Cache {
         Cache {
             inner: Arc::new(Inner {
                 root,
-                keyring: None,
-                off: Some(why.to_owned()),
+                keyring,
+                off,
                 slots: Mutex::new(HashMap::new()),
+                block: AtomicU8::new(0),
+                forgotten: Mutex::new(HashSet::new()),
             }),
         }
     }
@@ -251,6 +354,26 @@ impl Cache {
     /// Why this cache is off for good (made by [`Cache::disabled`]).
     pub fn off(&self) -> Option<&str> {
         self.inner.off.as_deref()
+    }
+
+    /// Stop (Some) or allow (None) every read, write and keyring call:
+    /// privacy mode, the switch. Lock-free: the GUI thread sets it.
+    pub fn block(&self, why: Option<Block>) {
+        let v = match why {
+            None => 0,
+            Some(Block::Privacy) => 1,
+            Some(Block::Off) => 2,
+        };
+        self.inner.block.store(v, Ordering::SeqCst);
+    }
+
+    /// What blocks the cache now.
+    pub fn blocked(&self) -> Option<Block> {
+        match self.inner.block.load(Ordering::SeqCst) {
+            0 => None,
+            1 => Some(Block::Privacy),
+            _ => Some(Block::Off),
+        }
     }
 
     /// The keyring's name, None when there is none.
@@ -288,75 +411,70 @@ impl Cache {
         err.map_or(Ok(()), Err)
     }
 
+    /// A phone forgotten for this run allowed again (a new connect, the
+    /// switch turned on again).
+    pub fn unforget(&self, id: &str) {
+        self.inner.forgotten.lock().unwrap().remove(id);
+    }
+
+    pub fn unforget_all(&self) {
+        self.inner.forgotten.lock().unwrap().clear();
+    }
+
     /// A phone's file, opened (made, with a new key, when there is none).
-    /// A key that is lost or does not open the file, a damaged file: the
-    /// file is deleted and a new one made.
+    ///
+    /// - Blocked (privacy mode, off), forgotten this run, a disabled
+    ///   cache: Off, and nothing touched - no keyring call, no file.
+    /// - Every key the keyring holds for the phone is tried against the
+    ///   file; one that opens it is used.
+    /// - None does (lost, replaced, never made): a new key is stored
+    ///   **first**; only once the keyring took it is the old file deleted.
+    ///   A keyring that refuses (locked) leaves the file as it is
+    ///   (review cache-030, M3).
+    /// - A damaged file is deleted and made again with the same key; one
+    ///   of a newer buddy is left alone (Off).
     pub fn open(&self, id: &str, label: &Label) -> Result<Device, Off> {
         if !valid_id(id) {
             return Err(Off::Failed("not a phone id".into()));
+        }
+        if let Some(b) = self.blocked() {
+            return Err(Off::Disabled(b.text().into()));
         }
         let Some(keyring) = self.inner.keyring.clone() else {
             return Err(Off::Disabled(
                 self.inner.off.clone().unwrap_or_else(|| "off".into()),
             ));
         };
+        if self.inner.forgotten.lock().unwrap().contains(id) {
+            return Err(Off::Disabled(
+                "this phone's cache was forgotten: it is kept again after the next connect".into(),
+            ));
+        }
         let slot = self.slot(id);
         let mut g = slot.store.lock().unwrap();
-        if g.is_none() {
-            let path = self.path(id);
-            let acct = account(id);
-            let master = match keyring.get_key(&acct).map_err(Off::Keyring)? {
-                Some(b) => match Master::from_hex(&b) {
-                    Some(m) => Some(m),
-                    None => {
-                        log::warn!("cache: the keyring's entry is not a key: a new key and file");
-                        None
-                    }
-                },
-                None => None,
-            };
-            let master = match master {
-                Some(m) => m,
-                None => {
-                    // (no key: whatever file is there can't be read)
-                    if path.exists() {
-                        log::warn!(
-                            "cache: the key of a phone's cache is gone: its file is deleted"
-                        );
-                    }
-                    self.delete_files(id).map_err(Off::Failed)?;
-                    let m = Master::random().map_err(Off::Failed)?;
-                    keyring
-                        .set_key(
-                            &acct,
-                            "axross-android-buddy: a phone's local cache",
-                            m.to_hex().as_bytes(),
-                        )
-                        .map_err(Off::Keyring)?;
-                    m
-                }
-            };
-            fsperm::private_dir(&self.inner.root).map_err(|e| Off::Failed(e.to_string()))?;
-            let s = match Store::open(&path, id, &master) {
-                Ok(s) => s,
-                Err(OpenError::Io(e)) => return Err(Off::Failed(e)),
-                Err(e) => {
-                    log::warn!(
-                        "cache: a phone's cache can't be used ({}): deleted, read again",
-                        match &e {
-                            OpenError::WrongKey => "its key does not open it".to_owned(),
-                            OpenError::Corrupt(w) => w.clone(),
-                            OpenError::Io(w) => w.clone(),
-                        }
-                    );
-                    self.delete_files(id).map_err(Off::Failed)?;
-                    Store::open(&path, id, &master).map_err(|e| Off::Failed(format!("{e:?}")))?
-                }
-            };
-            *g = Some(s);
+        if g.as_ref().is_some_and(|o| !o.same_file()) {
+            *g = None;
         }
-        if let Some(s) = g.as_mut() {
-            let _ = s.set_meta("label", label);
+        if g.is_none() {
+            fsperm::private_dir(&self.inner.root).map_err(|e| Off::Failed(e.to_string()))?;
+            let lock = take_lock(&self.inner.root, id)?;
+            let store = self.open_store(id, &*keyring)?;
+            #[cfg(unix)]
+            let ino = {
+                use std::os::unix::fs::MetadataExt;
+                std::fs::symlink_metadata(&store.path)
+                    .map(|m| (m.dev(), m.ino()))
+                    .map_err(|e| Off::Failed(e.to_string()))?
+            };
+            *g = Some(Open {
+                store,
+                _lock: lock,
+                #[cfg(unix)]
+                ino,
+            });
+        }
+        if let Some(o) = g.as_mut() {
+            let _ = o.store.set_meta("label", label);
         }
         drop(g);
         Ok(Device {
@@ -366,9 +484,55 @@ impl Cache {
         })
     }
 
+    fn open_store(&self, id: &str, keyring: &dyn Keyring) -> Result<Store, Off> {
+        let path = self.path(id);
+        let acct = account(id);
+        let keys = keyring.get_keys(&acct).map_err(Off::Keyring)?;
+        let mut wrong = false;
+        for k in &keys {
+            let Some(m) = Master::from_hex(k) else {
+                log::warn!("cache: a keyring entry is not a key: skipped");
+                continue;
+            };
+            match Store::open(&path, id, &m) {
+                Ok(s) => return Ok(s),
+                Err(OpenError::WrongKey) => wrong = true,
+                Err(OpenError::Newer(v)) => {
+                    return Err(Off::Failed(format!(
+                        "this phone's cache was made by a newer buddy (schema {v}): it is left as it is"
+                    )));
+                }
+                Err(OpenError::Io(e)) => return Err(Off::Failed(e)),
+                Err(OpenError::Corrupt(w)) => {
+                    log::warn!("cache: a phone's cache is damaged ({w}): deleted, read again");
+                    self.delete_files(id).map_err(Off::Failed)?;
+                    return Store::open(&path, id, &m).map_err(|e| Off::Failed(format!("{e:?}")));
+                }
+            }
+        }
+        // (no key opens it, or there is none: a new one - stored before the
+        // old file goes)
+        let m = Master::random().map_err(Off::Failed)?;
+        keyring
+            .set_key(
+                &acct,
+                "axross-android-buddy: a phone's local cache",
+                m.to_hex().as_bytes(),
+            )
+            .map_err(Off::Keyring)?;
+        if wrong || path.exists() {
+            log::warn!(
+                "cache: no key the keyring gives opens a phone's cache: deleted, read again"
+            );
+        }
+        self.delete_files(id).map_err(Off::Failed)?;
+        Store::open(&path, id, &m).map_err(|e| Off::Failed(format!("{e:?}")))
+    }
+
     /// A phone's cache deleted: its key out of the keyring first (what is
     /// left of the file is unreadable from then on), then its files. The
-    /// open handle goes stale.
+    /// open handle goes stale. An explicit act: done in privacy mode too
+    /// (it deletes; it never makes or reads).
     pub fn clear(&self, id: &str) -> Result<(), String> {
         if !valid_id(id) {
             return Err("not a phone id".into());
@@ -381,6 +545,7 @@ impl Cache {
             None => Ok(()),
         };
         let files = self.delete_files(id);
+        let _ = std::fs::remove_file(lock_path(&self.inner.root, id));
         drop(g);
         match (files, key) {
             (Err(e), _) => Err(format!("its files can't be deleted: {e}")),
@@ -389,6 +554,16 @@ impl Cache {
             )),
             (Ok(()), Ok(())) => Ok(()),
         }
+    }
+
+    /// A phone forgotten: its cache cleared and not made again this run,
+    /// even while it stays connected (until it connects again or the
+    /// switch is turned on again).
+    pub fn forget(&self, id: &str) -> Result<(), String> {
+        if valid_id(id) {
+            self.inner.forgotten.lock().unwrap().insert(id.to_owned());
+        }
+        self.clear(id)
     }
 
     /// The phones with a file here (ids), and those open.
@@ -427,8 +602,12 @@ impl Cache {
         (n, errs)
     }
 
-    /// The phones with a cache, their labels read where the key is there.
+    /// The phones with a cache: their ids (hashes) and sizes from the file
+    /// names alone; their labels only while the cache is in use (not
+    /// blocked) - in privacy mode or with the cache off, no keyring is asked
+    /// and no file opened (review cache-030, M1).
     pub fn list(&self) -> Vec<Cached> {
+        let read_labels = self.blocked().is_none() && self.inner.keyring.is_some();
         let mut out = Vec::new();
         for id in self.ids() {
             let path = self.path(&id);
@@ -441,7 +620,11 @@ impl Cache {
                 continue;
             }
             out.push(Cached {
-                label: self.label_of(&id),
+                label: if read_labels {
+                    self.label_of(&id)
+                } else {
+                    None
+                },
                 id,
                 bytes,
             });
@@ -449,32 +632,25 @@ impl Cache {
         out
     }
 
+    /// A phone's label: from its open file, else read with a key the
+    /// keyring gives - the file closed again (never kept open for a list).
     fn label_of(&self, id: &str) -> Option<Label> {
         let slot = self.slot(id);
-        let mut g = slot.store.lock().unwrap();
-        if let Some(s) = g.as_ref() {
-            return s.meta("label").ok().flatten();
+        let g = slot.store.lock().unwrap();
+        if let Some(o) = g.as_ref() {
+            return o.store.meta("label").ok().flatten();
         }
         let k = self.inner.keyring.as_ref()?;
-        let m = Master::from_hex(&k.get_key(&account(id)).ok()??)?;
-        let s = Store::open(&self.path(id), id, &m).ok()?;
-        let l = s.meta("label").ok().flatten();
-        // (kept open: the next use needs no keyring call)
-        *g = Some(s);
-        l
-    }
-
-    /// The caches of a phone by its own serial (a Wi-Fi phone forgotten):
-    /// cleared; how many.
-    pub fn forget_serial(&self, serialno: &str) -> usize {
-        if serialno.is_empty() {
-            return 0;
+        let _lock = take_lock(&self.inner.root, id).ok()?;
+        for key in k.get_keys(&account(id)).ok()? {
+            let Some(m) = Master::from_hex(&key) else {
+                continue;
+            };
+            if let Ok(s) = Store::open(&self.path(id), id, &m) {
+                return s.meta("label").ok().flatten();
+            }
         }
-        self.list()
-            .into_iter()
-            .filter(|c| c.label.as_ref().is_some_and(|l| l.serialno == serialno))
-            .filter(|c| self.clear(&c.id).is_ok())
-            .count()
+        None
     }
 }
 
@@ -493,20 +669,23 @@ impl std::fmt::Debug for Device {
 }
 
 impl Device {
-    /// `f` on the open file; a damaged file is deleted on the spot (and
-    /// this handle goes stale).
+    /// `f` on the open file. Blocked (privacy mode, off): nothing done, the
+    /// file closed. Cleared or replaced by another process: Gone. A
+    /// damaged file is deleted on the spot (and this handle goes stale).
     fn with<R>(&self, f: impl FnOnce(&mut Store) -> Result<R, StoreError>) -> Result<R, Error> {
         let mut g = self.slot.store.lock().unwrap();
-        let Some(s) = g.as_mut() else {
+        if let Some(b) = self.cache.blocked() {
+            *g = None;
+            return Err(Error::Off(b.text().into()));
+        }
+        let Some(o) = g.as_mut() else {
             return Err(Error::Gone);
         };
-        // (cleared by another process - another window: its file gone, the
-        // connection would go on in a deleted file)
-        if !s.path.exists() {
+        if !o.same_file() {
             *g = None;
             return Err(Error::Gone);
         }
-        match f(s) {
+        match f(&mut o.store) {
             Ok(r) => Ok(r),
             Err(StoreError::Io(e)) => Err(Error::Io(e)),
             Err(StoreError::Damaged(why)) => {
@@ -518,9 +697,48 @@ impl Device {
         }
     }
 
-    /// Whether this handle still has its file (not cleared meanwhile).
+    /// Whether this handle still has its file (not cleared meanwhile, not
+    /// blocked).
     pub fn is_open(&self) -> bool {
-        self.slot.store.lock().unwrap().is_some()
+        self.cache.blocked().is_none() && self.slot.store.lock().unwrap().is_some()
+    }
+
+    /// Closes the file at once when the cache is blocked (the worker told
+    /// of privacy mode): nothing open meanwhile.
+    pub fn release_if_blocked(&self) {
+        if self.cache.blocked().is_some() {
+            *self.slot.store.lock().unwrap() = None;
+        }
+    }
+
+    /// Whether the cache is blocked now (privacy mode, off): a job about
+    /// to write checks it (the write itself is refused anyway).
+    pub fn blocked(&self) -> Option<Block> {
+        self.cache.blocked()
+    }
+
+    /// A list replaced by a whole read only when the read is not far
+    /// shorter than what is kept: a read of none or of less than half is
+    /// taken only when the next read says the same (a glitch, a list read
+    /// while it changed - review cache-030, Q4). True: replace.
+    pub fn accept_whole(&self, name: &str, kept: usize, read: usize) -> Result<bool, Error> {
+        let mut st = self.state(name)?;
+        if read * 2 >= kept {
+            if st.pending_short.is_some() {
+                st.pending_short = None;
+                self.set_state(name, &st)?;
+            }
+            return Ok(true);
+        }
+        if st.pending_short == Some(read as u64) {
+            st.pending_short = None;
+            self.set_state(name, &st)?;
+            return Ok(true);
+        }
+        log::info!("cache: a list read far shorter than kept: kept until a second read agrees");
+        st.pending_short = Some(read as u64);
+        self.set_state(name, &st)?;
+        Ok(false)
     }
 
     pub fn state(&self, name: &str) -> Result<SourceState, Error> {
@@ -613,8 +831,14 @@ impl Device {
         Ok(v.into_iter().map(|(_, c)| c).collect())
     }
 
-    /// The contacts replaced by a whole read (their order kept).
-    pub fn replace_contacts(&self, list: &[Contact]) -> Result<(), Error> {
+    /// The contacts replaced by a whole read (their order kept) - unless
+    /// the read is far shorter than what is kept and not confirmed yet
+    /// ([`Device::accept_whole`]). True: replaced.
+    pub fn replace_contacts(&self, list: &[Contact]) -> Result<bool, Error> {
+        let kept = self.with(|s| s.count(Tbl::Contact))? as usize;
+        if !self.accept_whole(source::CONTACTS, kept, list.len())? {
+            return Ok(false);
+        }
         let rows: Vec<(u64, &Contact)> = list
             .iter()
             .enumerate()
@@ -633,9 +857,10 @@ impl Device {
                 synced_ms: now_ms(),
                 complete: true,
                 count: list.len() as u64,
-                counts: None,
+                ..Default::default()
             },
-        )
+        )?;
+        Ok(true)
     }
 
     /// Rows of a list kept whole by key (the call log's).
@@ -652,6 +877,16 @@ impl Device {
             s.put_all(tbl, rows.iter().map(|(k, v)| (k.clone(), None, v)))
                 .map(|_| ())
         })
+    }
+
+    /// Rows of a list kept by key deleted (those past its cap).
+    pub(crate) fn delete_rows(
+        &self,
+        tbl: Tbl,
+        naturals: impl IntoIterator<Item = String>,
+    ) -> Result<(), Error> {
+        let n: Vec<String> = naturals.into_iter().collect();
+        self.with(|s| s.delete_all(tbl, n).map(|_| ()))
     }
 
     /// A list kept whole by key replaced by a whole read (the call log
@@ -697,8 +932,13 @@ impl Device {
         )))
     }
 
-    /// A read of Google Messages' database kept, instead of the last.
-    pub fn put_bugle(&self, b: &Bugle) -> Result<(), Error> {
+    /// A read of Google Messages' database kept, instead of the last -
+    /// unless far shorter than the last and not confirmed. True: kept.
+    pub fn put_bugle(&self, b: &Bugle) -> Result<bool, Error> {
+        let kept = self.with(|s| s.count(Tbl::BugleThread))? as usize;
+        if !self.accept_whole(source::BUGLE, kept, b.threads.len())? {
+            return Ok(false);
+        }
         self.with(|s| {
             s.replace_all(
                 Tbl::BugleThread,
@@ -724,8 +964,10 @@ impl Device {
                 complete: true,
                 count: b.threads.len() as u64,
                 counts: Some(b.counts.clone()),
+                ..Default::default()
             },
-        )
+        )?;
+        Ok(true)
     }
 
     /// The sealed label (the tests).
@@ -746,7 +988,12 @@ impl Device {
     /// The raw connection (the tests: rows moved, damage made).
     #[doc(hidden)]
     pub fn with_raw<R>(&self, f: impl FnOnce(&rusqlite::Connection) -> R) -> Option<R> {
-        self.slot.store.lock().unwrap().as_ref().map(|s| f(s.raw()))
+        self.slot
+            .store
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|o| f(o.store.raw()))
     }
 }
 

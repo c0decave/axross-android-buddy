@@ -70,6 +70,10 @@ async fn connect() -> Result<Connection, KeyError> {
 
 fn attributes(account: &str) -> HashMap<&'static str, String> {
     HashMap::from([
+        (
+            "xdg:schema",
+            "io.github.c0decave.AxrossAndroidBuddy.CacheKey".to_owned(),
+        ),
         ("application", SERVICE.to_owned()),
         ("kind", "cache-key".to_owned()),
         ("device", account.to_owned()),
@@ -116,16 +120,78 @@ async fn close(c: &Connection, session: &OwnedObjectPath) {
         .await;
 }
 
-async fn get(account: String) -> Result<Option<Vec<u8>>, KeyError> {
+/// What a search says: read the unlocked items, or the key is locked
+/// away, or there is none. "None" only when no collection is locked: a
+/// backend that hides the items of a locked (or closed) database -
+/// KeePassXC, KWallet - must not make the cache think the key is gone
+/// (review cache-030, M3).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Found {
+    Read,
+    Locked,
+    None,
+}
+
+pub(super) fn decide(unlocked: usize, locked: usize, any_collection_locked: bool) -> Found {
+    if unlocked > 0 {
+        Found::Read
+    } else if locked > 0 || any_collection_locked {
+        Found::Locked
+    } else {
+        Found::None
+    }
+}
+
+/// Whether any collection of the service is locked.
+async fn any_locked(c: &Connection) -> Result<bool, KeyError> {
+    let prop = |path: OwnedObjectPath, iface: &'static str, name: &'static str| async move {
+        let r = c
+            .call_method(
+                Some(DEST),
+                &path,
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(iface, name),
+            )
+            .await
+            .map_err(unavailable)?;
+        let v: OwnedValue = r.body().deserialize().map_err(unavailable)?;
+        Ok::<OwnedValue, KeyError>(v)
+    };
+    let root = OwnedObjectPath::try_from(PATH).map_err(|e| KeyError::Failed(e.to_string()))?;
+    let v = prop(root, SERVICE_IF, "Collections").await?;
+    let cols: Vec<OwnedObjectPath> = v
+        .try_into()
+        .map_err(|e: zbus::zvariant::Error| KeyError::Failed(e.to_string()))?;
+    for col in cols {
+        let v = prop(col, COLLECTION_IF, "Locked").await?;
+        let locked: bool = v
+            .try_into()
+            .map_err(|e: zbus::zvariant::Error| KeyError::Failed(e.to_string()))?;
+        if locked {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn get(account: String) -> Result<Vec<Vec<u8>>, KeyError> {
     let c = connect().await?;
     let (unlocked, locked) = search(&c, &account).await?;
-    if unlocked.is_empty() {
-        if !locked.is_empty() {
+    let any = if unlocked.is_empty() && locked.is_empty() {
+        any_locked(&c).await?
+    } else {
+        false
+    };
+    match decide(unlocked.len(), locked.len(), any) {
+        Found::Read => {}
+        Found::Locked => {
             return Err(KeyError::Locked(
-                "the cache's key is in a locked collection: unlock the keyring, then retry".into(),
+                "the cache's key may be in a locked collection: unlock the keyring, then retry"
+                    .into(),
             ));
         }
-        return Ok(None);
+        Found::None => return Ok(Vec::new()),
     }
     let s = session(&c).await?;
     let r = c
@@ -140,11 +206,13 @@ async fn get(account: String) -> Result<Option<Vec<u8>>, KeyError> {
         .map_err(unavailable);
     close(&c, &s).await;
     let all: HashMap<OwnedObjectPath, Secret> = r?.body().deserialize().map_err(unavailable)?;
-    // (the first item that has a secret; more than one is a leftover)
+    // (every item's secret, in the search's order: the cache tries each
+    // against its file - one left in another collection is no wipe)
     Ok(unlocked
         .iter()
-        .find_map(|p| all.get(p))
-        .map(|(_, _, value, _)| value.clone()))
+        .filter_map(|p| all.get(p))
+        .map(|(_, _, value, _)| value.clone())
+        .collect())
 }
 
 async fn set(account: String, label: String, secret: Vec<u8>) -> Result<(), KeyError> {
@@ -229,6 +297,9 @@ impl Keyring for SecretService {
         "Secret Service"
     }
     fn get_key(&self, account: &str) -> Result<Option<Vec<u8>>, KeyError> {
+        run(get(account.to_owned())).map(|v| v.into_iter().next())
+    }
+    fn get_keys(&self, account: &str) -> Result<Vec<Vec<u8>>, KeyError> {
         run(get(account.to_owned()))
     }
     fn set_key(&self, account: &str, label: &str, secret: &[u8]) -> Result<(), KeyError> {
@@ -242,6 +313,17 @@ impl Keyring for SecretService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Nothing found while a collection is locked: locked, never "none"
+    /// (the cache would make a new key and wipe its file).
+    #[test]
+    fn nothing_found_in_a_locked_keyring_is_locked() {
+        assert_eq!(decide(1, 0, false), Found::Read);
+        assert_eq!(decide(1, 1, true), Found::Read);
+        assert_eq!(decide(0, 1, false), Found::Locked);
+        assert_eq!(decide(0, 0, true), Found::Locked);
+        assert_eq!(decide(0, 0, false), Found::None);
+    }
 
     /// No session bus at all: "unavailable" at once, never a hang.
     #[test]

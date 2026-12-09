@@ -41,9 +41,9 @@ async-io = "2.6.0"
 futures-lite = "2.6.1"
 
 [target.'cfg(windows)'.dependencies]
-# (Credential Manager and the cache folder's DACL: the same windows-sys as
+# (Credential Manager and the cache folder's owner and DACL: the same windows-sys as
 # buddy-modem, two more of its features - no new crate)
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Authorization"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # (the Keychain: Security.framework's SecItem calls, declared here, on

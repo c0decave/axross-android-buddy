@@ -5,10 +5,13 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## Unreleased (0.2.2)
+## 0.2.2 - unreleased
 
 An APK whose app is installed already is no longer simply sent: the
-buddy compares first, and asks.
+buddy compares first, and asks. Several apps are installed and
+uninstalled at once, each step a row of one job. The ADB helpers run from
+the installed companion's APK (companion 0.4.0) instead of being pushed.
+Quit asks, whatever the key.
 
 ### Apps
 
@@ -154,6 +157,39 @@ buddy compares first, and asks.
 - The start command single-quotes the APK's path, and only a path of
   PackageManager's shape is taken; the screen-off helper is given the
   APK's digest and checks it once more before it starts its guard.
+
+### Companion 0.4.0
+
+- The companion the release ships and the live view needs is 0.4.0
+  (`setup::NEEDED_RELEASE`), pinned by its APK's SHA-256; the three
+  helpers' jars are pinned at 0.4.0 too (audio, fast mode, screen-off).
+  The four digests were checked against the release's `SHA256SUMS`, and
+  its `SHA256SUMS.sig` against the pinned companion release key.
+- The quickstart and SECURITY name the 0.4.0 download.
+
+### Security and robustness
+
+- **An APK's signature is checked as the file is read** (before an
+  uninstall that makes room for it): only its end record, its signing
+  block (at most 16 MiB) and one 1 MiB chunk at a time are held, however
+  large the APK - before, an APK up to 1 GiB was read whole into memory,
+  and a larger one was not checked at all. Tested with a 1.1 GiB APK.
+- **serde 1.0.228:** 1.0.229 was yanked on crates.io; back to 1.0.228
+  after a review of the difference (the supply-chain gate's baseline).
+
+### Tests and CI
+
+- The fake phone's package manager refuses a session that mixes apps,
+  has two bases or none, as pm does - so a grouping that would send two
+  apps in one session can't pass a test unseen.
+- On Windows the fake ADB server keeps its connection threads for the
+  whole test binary (a thread took up to 1.6 s to start on the runners),
+  and the install tests share one job runtime: there `install_replace`
+  took 1112 s, now each of its tests stays under 5 s. A slow test of it says where its
+  time went, as a notice on the check run.
+- The fake's open-connection list loses a connection however its serving
+  ends; `buddy_adb::conn::set_connect_hook` (tests only) is hidden from
+  the crate's documentation.
 
 ## 0.2.1 - 2026-12-06
 

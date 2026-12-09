@@ -309,7 +309,8 @@ current rotation.
     Android's refusal for that reason; what can't simply go on is asked (gate B): reinstall the
     same file, update in place, allow older, or uninstall (`--user <current user>`, the APKs
     backed up first unless unticked, the backup checked against the phone's SHA-256) and
-    install. Before an uninstall the new APK's signature, minSdk and ABIs are checked and the
+    install. Before an uninstall the new APK's signature (read as the file is read: its end record,
+    signing block and one 1 MiB chunk at a time), minSdk and ABIs are checked and the
     APKs written into an install session, committed after the uninstall. Never a system app's
     uninstall, never one another user has (users from `pm list users`), nor where the users
     don't read; the answer is carried out only once the installed app and the APK (where it

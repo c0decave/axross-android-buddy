@@ -864,9 +864,10 @@ fn clear_and_forget() {
             .all(|f| !f.exists())
     );
     assert_eq!(k.accounts(), [buddy_cache::account(&b)], "its key is gone");
-    // (Windows deletes no file another process has open: that one ends)
+    // (Windows deletes no file another process has open: that one ends -
+    // every handle of it, each holds its Cache)
     #[cfg(not(unix))]
-    drop((db, c));
+    drop((da, db, c));
     // a new cache in another process lists what is on disk, labels read
     let c2 = cache(&dir, &k);
     let l = c2.list();

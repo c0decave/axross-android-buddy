@@ -917,6 +917,8 @@ fn a_long_shell_line_stays_within_the_frame_budget() {
     });
     let key = g.app.selected.clone().unwrap();
     g.app.sessions.get_mut(&key).unwrap().tab = Tab::Shell;
+    // (the one-shot mode, "Run command": its lines)
+    g.app.sessions.get_mut(&key).unwrap().shell.mode = axross_android_buddy::ui::shell::Mode::Run;
     g.for_time(Duration::from_millis(300));
     let chunk: String = "{\"k\":\"vvvvvvvvvvvvvvv\"},".repeat(1 << 20 >> 5);
     for _ in 0..4 {
@@ -925,11 +927,12 @@ fn a_long_shell_line_stays_within_the_frame_budget() {
             .get_mut(&key)
             .unwrap()
             .shell
+            .run
             .output(0, &chunk, false);
         g.frame();
     }
     g.for_time(Duration::from_secs(1));
-    let lines = &g.app.sessions[&key].shell.lines;
+    let lines = &g.app.sessions[&key].shell.run.lines;
     let longest = lines.iter().map(|l| l.0.len()).max().unwrap();
     assert!(longest > 100_000, "the text was not kept ({longest})");
     let (shown, cut) = axross_android_buddy::ui::shell::shown(&lines.back().unwrap().0);
@@ -2702,4 +2705,57 @@ fn a_big_phone_folder_sorts_and_filters_within_a_frame() {
         glob_cpu < FRAME_CPU && glob2_cpu < FRAME_CPU,
         "a wildcard keystroke froze the window: {glob_cpu:?} / {glob2_cpu:?}"
     );
+}
+
+/// 0.3.0 (docs/SHELL.md 4): a flood of output into a terminal holds the
+/// frame budgets - the emulator is fed within FEED_BUDGET a frame, the rest
+/// waits in the pipe (the phone's program waits, never the window) - and
+/// a frame with nothing new lays out no row again (dirty rows only).
+#[test]
+fn a_terminal_flood_stays_within_the_frame_budget() {
+    use axross_android_buddy::term_session::ShellKind;
+    let f = FakeServer::start();
+    f.add_phone("FLOODT", Phone::default());
+    let mut g = Gui::new(&f);
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    let key = g.app.selected.clone().unwrap();
+    g.app.sessions.get_mut(&key).unwrap().tab = Tab::Shell;
+    g.frame();
+    let dev = g.app.sessions[&key].device.clone().unwrap();
+    let settings = g.app.settings.clone();
+    let jobs = g.app.jobs.clone();
+    g.app
+        .sessions
+        .get_mut(&key)
+        .unwrap()
+        .shell
+        .open(&jobs, &dev, ShellKind::Plain, &settings);
+    g.until(Duration::from_secs(10), "the prompt", |a| {
+        a.sessions[&key].shell.tabs[0]
+            .term
+            .cursor_line_text()
+            .contains("fake:/ $")
+    });
+    g.app.sessions[&key].shell.tabs[0]
+        .handle
+        .as_ref()
+        .unwrap()
+        .input(b"fake-flood 200000\r".to_vec());
+    g.until(Duration::from_secs(60), "the flood's end", |a| {
+        let t = &a.sessions[&key].shell.tabs[0].term;
+        t.screen_text().contains("line 0199999") && t.cursor_line_text().contains("fake:/ $")
+    });
+    assert!(g.frames > 20, "the flood took frames ({})", g.frames);
+    g.frame();
+    g.frame();
+    assert_eq!(
+        g.app.sessions[&key].shell.tabs[0].cache.laid_last, 0,
+        "rows laid out again with nothing new"
+    );
+    // (every frame's limits are checked by frame() and the p95 on drop)
 }

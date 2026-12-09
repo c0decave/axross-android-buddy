@@ -1406,7 +1406,6 @@ impl MessagesPane {
             }
         }
         privacy_banner(ui, &mut self.privacy);
-        self.cache_tell();
         self.cache_strip(ui);
         self.notice_line(ui);
         self.missing_card(ui, jobs, key, dev);
@@ -3928,10 +3927,12 @@ impl MessagesPane {
     }
 
     /// The worker told when the cache may or may not be used now (the
-    /// setting, privacy mode) - once per change.
+    /// setting, privacy mode) - once per change, retried while its queue is
+    /// full; App::sync_privacy calls it for every phone on every frame
+    /// (the cache itself enforces it anyway: buddy_cache::Cache::block).
     pub fn cache_tell(&mut self) {
         let now = if self.privacy {
-            Some(crate::cache::why_off(true, true).unwrap_or_default())
+            crate::cache::why_off(true, true)
         } else {
             self.cache_not_now.clone()
         };
@@ -3951,7 +3952,15 @@ impl MessagesPane {
         let Some(v) = self.cache_view.clone() else {
             return;
         };
-        let text = cache_text(&v, crate::cache::clock_text);
+        let mut text = cache_text(&v, crate::cache::clock_text);
+        // (this conversation: its last read failed - what shows is the
+        // cache's, not the phone's now)
+        if self.selected.is_some_and(|t| v.stale.contains(&t)) && v.off.is_none() {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str("this conversation is from the cache: its last sync failed");
+        }
         if text.is_empty() {
             return;
         }
@@ -4354,7 +4363,13 @@ pub fn cache_text(v: &crate::messages::CacheView, clock: fn(u64) -> String) -> S
         .progress
         .map(|(n, of)| format!(" · syncing {n} of {of} conversations"))
         .unwrap_or_default();
-    if v.from_cache {
+    let stale = match v.stale.len() {
+        0 => String::new(),
+        1 => " · 1 conversation not synced".into(),
+        n => format!(" · {n} conversations not synced"),
+    };
+    let progress = progress + &stale;
+    if v.from_cache || (!stale.is_empty() && v.progress.is_none()) {
         format!("From cache, {when}{progress}")
     } else if !progress.is_empty() {
         format!("Cached, {when}{progress}")

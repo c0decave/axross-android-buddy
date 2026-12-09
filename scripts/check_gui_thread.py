@@ -42,7 +42,8 @@ FORBIDDEN = [
     # (the local cache: SQLite and the OS keyring - docs/CACHE.md)
     (r"\bbuddy_cache::sync::|\bbuddy_cache::keyring::system\(|\bcache::(open_for|phone_ids)\(", "cache call"),
     (r"\.(get_key|set_key|delete_key)\(", "keyring call"),
-    (r"\.(clear_all|forget_serial|put_bugle|replace_contacts|replace_rows|put_threads|drop_threads)\(", "cache call"),
+    (r"\.(clear_all|forget|put_bugle|replace_contacts|replace_rows|put_threads|drop_threads|release_if_blocked)\(", "cache call"),
+    (r"\bcache\.(open|list|clear)\(|\bdev\.(threads|thread|contacts|chats|bugle|rows|state)\(", "cache call"),
 ]
 
 # calls that look alike but do not block: the checks above are textual

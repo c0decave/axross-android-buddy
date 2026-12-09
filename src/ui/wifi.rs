@@ -224,6 +224,26 @@ pub fn same_wireless_phone(app: &App, old: &str, new: &str) -> bool {
         && hw_serial(app, old).is_some_and(|a| Some(a) == hw_serial(app, new))
 }
 
+/// A phone's cache id noted in its Wi-Fi entry (the worker opened its
+/// cache): Forget then forgets that cache.
+pub fn note_cache_id(app: &mut App, key: &crate::jobs::DeviceKey, id: &str) {
+    let Some(e) = app.sessions.get(key).map(|s| s.entry.clone()) else {
+        return;
+    };
+    let Some(k) = known_of(app, &e).cloned() else {
+        return;
+    };
+    if let Some(x) = app
+        .settings
+        .wifi_phones
+        .iter_mut()
+        .find(|x| x.guid == k.guid && x.serial == k.serial)
+        && x.cache_id.as_deref() != Some(id)
+    {
+        x.cache_id = Some(id.to_owned());
+    }
+}
+
 /// Which known phone a transport is.
 fn known_of<'a>(app: &'a App, e: &DeviceEntry) -> Option<&'a KnownPhone> {
     if !wifi::is_wireless(&e.serial) {
@@ -264,6 +284,7 @@ fn remember(app: &mut App, r: &Reached, tcpip: bool) {
         last_addr: r.addr.clone(),
         reconnect: true,
         tcpip,
+        cache_id: None,
     };
     if !k.valid() {
         return;
@@ -1153,7 +1174,7 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                 }
                 if ui
                     .button("Forget")
-                    .on_hover_text("Removes it from this list and deletes its local cache and key (the phone still trusts this computer until it is removed under Paired devices on the phone)")
+                    .on_hover_text("Removes it from this list and deletes its local cache and key, where buddy has opened one for it (the phone still trusts this computer until it is removed under Paired devices on the phone)")
                     .clicked()
                 {
                     forget = Some(i);
@@ -1177,9 +1198,12 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
     {
         let k = app.settings.wifi_phones.remove(i);
         app.wifi.watch.remove(&k.id());
-        // (a phone forgotten: its local cache and its key too - docs/CACHE.md)
-        crate::cache::forget_serial(&app.jobs, &app.cache, k.serial.clone());
-        app.cache_panel.list = None;
+        // (a phone forgotten: its local cache and its key too, by its cache
+        // id - never by a serial, which twins may share: docs/CACHE.md)
+        if let Some(id) = k.cache_id.clone() {
+            crate::cache::forget(&app.jobs, &app.cache, id);
+            app.cache_panel.list = None;
+        }
     }
     // paired phones on the network this list does not have (paired from
     // another program, or before this list)

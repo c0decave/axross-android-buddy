@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// What kind of call (Android's CallLog.Calls TYPE).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CallKind {
     Incoming,
     Outgoing,
@@ -34,6 +34,7 @@ pub enum CallKind {
     Blocked,
     /// Answered on another device.
     Elsewhere,
+    #[default]
     Other,
 }
 
@@ -87,7 +88,9 @@ impl CallKind {
     ];
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// (a field added later reads as its default: the cache stays readable)
+#[serde(default)]
 pub struct Call {
     pub id: u64,
     /// As the phone keeps it; empty for a hidden or unknown number.
@@ -481,7 +484,8 @@ pub fn read(dev: &Device, trust: Trust, cancel: &Cancel) -> Result<CallLog, Call
 
 /// A call as the local cache keeps it: with the companion's account
 /// label, so the SIMs are named again over the whole kept list.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Kept {
     pub call: Call,
     pub account: Option<String>,
@@ -510,17 +514,15 @@ pub fn read_cached(
     cache: Option<&buddy_cache::Cache>,
     shown: &mut dyn FnMut(CallLog),
 ) -> Result<CallLog, CallError> {
-    let Some(kept_in) =
-        cache
-            .filter(|c| c.off().is_none())
-            .and_then(|c| match crate::cache::open_for(c, dev) {
-                Ok(d) => Some(d),
-                Err(e) => {
-                    log::info!("call log: no cache for this phone: {e}");
-                    None
-                }
-            })
-    else {
+    let Some(kept_in) = cache.filter(|c| c.off().is_none()).and_then(|c| {
+        match crate::cache::open_for(c, dev, false) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                log::info!("call log: no cache for this phone: {e}");
+                None
+            }
+        }
+    }) else {
         return read(dev, trust, cancel);
     };
     let tbl = buddy_cache::store::Tbl::Call;

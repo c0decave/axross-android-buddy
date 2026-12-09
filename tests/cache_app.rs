@@ -465,7 +465,11 @@ fn clear_from_the_settings_page() {
     let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
     until(&ctx, &mut app, "filled", |a| synced(a, &key));
     assert_eq!(k.accounts().len(), 1);
-    axross_android_buddy::cache::clear(&app.jobs, &app.cache, None);
+    axross_android_buddy::cache::clear(
+        &app.jobs,
+        &app.cache,
+        axross_android_buddy::cache::Clear::All,
+    );
     until(&ctx, &mut app, "cleared", |a| {
         a.cache_panel
             .note
@@ -536,4 +540,395 @@ fn the_cache_strip_says_what_is_shown() {
         ..Default::default()
     };
     assert_eq!(cache_text(&v, clock), "");
+}
+
+// ---- review cache-030: the reviewer's repros (they fail on cd9c6d0) and
+// the fixes' own tests ----
+
+fn changed(f: &FakeServer, id: u64, edit: impl FnOnce(&mut BTreeMap<u64, Vec<Value>>)) {
+    let p = f.phone(id);
+    let mut p = p.lock().unwrap();
+    let c = p.companion.as_mut().unwrap();
+    let mut s = store();
+    edit(&mut s);
+    set_store(c, &s);
+    c.requests.clear();
+    let fr = buddy_fake::companion::json_frame(&json!({"event": "messages.changed", "data": {}}));
+    for tx in c.hub.lock().unwrap().iter() {
+        let _ = tx.try_send(fr.clone());
+    }
+}
+
+/// H1: privacy mode turned on in Settings while the phone's Messages tab
+/// is not shown; a message arrives (messages.changed): the cache is not
+/// written, not read, the keyring not asked.
+#[test]
+fn review_privacy_on_in_settings_while_the_tab_is_not_shown() {
+    let dir = state_dir().join("review-hidden");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let id = f.add_phone("CR1", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    for _ in 0..50 {
+        frame(&ctx, &mut app);
+    }
+    // the Settings page, privacy mode on there
+    app.appearance.settings_open = true;
+    app.settings.privacy = true;
+    for _ in 0..30 {
+        frame(&ctx, &mut app);
+    }
+    let before = cache_files(&dir);
+    let calls = k.calls().len();
+    changed(&f, id, |s| {
+        s.get_mut(&3)
+            .unwrap()
+            .push(msg(9999, 1_765_000_000_000, 3, "arrived in privacy mode"));
+    });
+    for _ in 0..300 {
+        frame(&ctx, &mut app);
+    }
+    assert_eq!(
+        before,
+        cache_files(&dir),
+        "the cache was written in privacy mode"
+    );
+    assert_eq!(
+        k.calls().len(),
+        calls,
+        "the keyring was asked in privacy mode"
+    );
+    let v = app.sessions[&key].messages.cache_view.clone().unwrap();
+    assert!(v.off.as_deref().unwrap_or("").contains("privacy"), "{v:?}");
+    // Clear in privacy mode: deleted, and nothing made again - no key, no file
+    axross_android_buddy::cache::clear(
+        &app.jobs,
+        &app.cache,
+        axross_android_buddy::cache::Clear::All,
+    );
+    until(&ctx, &mut app, "cleared", |a| a.cache_panel.note.is_some());
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        assert!(s.messages.handle.as_ref().unwrap().send(MsgCmd::Reload));
+    }
+    for _ in 0..300 {
+        frame(&ctx, &mut app);
+    }
+    assert!(k.accounts().is_empty(), "a new key in privacy mode");
+    assert!(cache_files(&dir).is_empty(), "a new file in privacy mode");
+}
+
+/// H1: a second phone, not selected, whose worker runs: privacy mode
+/// stops its cache too.
+#[test]
+fn privacy_stops_every_phones_cache() {
+    let dir = state_dir().join("review-two");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let mut p2 = phone(true);
+    p2.android_id = "0011223344556677".into();
+    let id1 = f.add_phone("CR6", phone(true));
+    let id2 = f.add_phone("CR7", p2);
+    let ctx = egui::Context::default();
+    let mut app = App::with_settings(
+        &ctx,
+        Adb::new(Server::new(f.addr).unwrap()),
+        std::env::temp_dir(),
+        Default::default(),
+    );
+    app.cache = Cache::new(dir.clone(), k.clone());
+    until(&ctx, &mut app, "two listed", |a| a.devices.len() == 2);
+    let keys: Vec<DeviceKey> = [("CR6", id1), ("CR7", id2)]
+        .iter()
+        .map(|(s, i)| DeviceKey {
+            serial: (*s).into(),
+            transport_id: Some(*i),
+        })
+        .collect();
+    for k in &keys {
+        app.selected = Some(k.clone());
+        until(&ctx, &mut app, "opened", |a| {
+            a.sessions.get(k).is_some_and(|s| s.device.is_some())
+        });
+        frame(&ctx, &mut app);
+        let s = app.sessions.get_mut(k).unwrap();
+        s.tab = Tab::Messages;
+        s.messages.allow_unpinned = true;
+        let dev = s.device.clone().unwrap();
+        s.messages.start(&app.jobs, k, &dev);
+    }
+    let (key, other) = (keys[0].clone(), keys[1].clone());
+    // (the first one shown; the second's worker runs unseen)
+    app.selected = Some(key.clone());
+    until(&ctx, &mut app, "both filled", |a| {
+        synced(a, &key) && synced(a, &other)
+    });
+    app.settings.privacy = true;
+    for _ in 0..30 {
+        frame(&ctx, &mut app);
+    }
+    let before = cache_files(&dir);
+    changed(&f, id2, |s| {
+        s.get_mut(&2)
+            .unwrap()
+            .push(msg(8888, 1_765_000_000_000, 2, "x"));
+    });
+    for _ in 0..300 {
+        frame(&ctx, &mut app);
+    }
+    assert_eq!(
+        before,
+        cache_files(&dir),
+        "the other phone's cache written in privacy mode"
+    );
+}
+
+/// M1: Settings → Privacy and messages in privacy mode: the phones are
+/// listed by their files; the keyring is not asked, no label read.
+#[test]
+fn review_settings_page_in_privacy_mode_asks_the_keyring() {
+    let dir = state_dir().join("review-settings");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("CR2", phone(true));
+    let ctx = egui::Context::default();
+    {
+        let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+        until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    }
+    // a new run, privacy mode on from the start
+    let (mut app, _key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), true);
+    for _ in 0..20 {
+        frame(&ctx, &mut app);
+    }
+    let calls = k.calls().len();
+    app.appearance.settings_open = true;
+    app.appearance.section = axross_android_buddy::ui::appearance::Section::Messages;
+    until(&ctx, &mut app, "listed", |a| a.cache_panel.list.is_some());
+    assert_eq!(
+        k.calls().len(),
+        calls,
+        "the keyring was asked in privacy mode: {:?}",
+        &k.calls()[calls..]
+    );
+    let l = app.cache_panel.list.clone().unwrap();
+    assert_eq!(l.len(), 1);
+    assert!(l[0].label.is_none(), "a label read in privacy mode");
+}
+
+fn open_three(app: &mut App, ctx: &egui::Context, key: &DeviceKey) {
+    {
+        let s = app.sessions.get_mut(key).unwrap();
+        s.messages.selected = Some(3);
+        assert!(
+            s.messages
+                .handle
+                .as_ref()
+                .unwrap()
+                .send(MsgCmd::Messages(3))
+        );
+    }
+    until(ctx, app, "shown", |a| {
+        a.sessions[key].messages.messages.len() == 30
+    });
+    for _ in 0..50 {
+        frame(ctx, app);
+    }
+}
+
+/// M2: a status change in the open conversation (date and count as they
+/// were) is shown after the phone's messages.changed - one short page read.
+#[test]
+fn review_status_change_of_the_open_conversation() {
+    for with_cache in [true, false] {
+        let dir = state_dir().join(format!("review-status-{with_cache}"));
+        let k = Memory::new();
+        let f = FakeServer::start();
+        let id = f.add_phone("CR3", phone(true));
+        let ctx = egui::Context::default();
+        let cache = if with_cache {
+            Cache::new(dir.clone(), k.clone())
+        } else {
+            axross_android_buddy::cache::none()
+        };
+        let (mut app, key) = opened(&f, &ctx, cache, false);
+        until(&ctx, &mut app, "listed", |a| {
+            a.sessions[&key].messages.threads.len() == 6 && (!with_cache || synced(a, &key))
+        });
+        open_three(&mut app, &ctx, &key);
+        changed(&f, id, |s| {
+            for m in s.get_mut(&3).unwrap().iter_mut() {
+                m["status"] = json!("failed");
+            }
+        });
+        until(&ctx, &mut app, "the new status", |a| {
+            let m = &a.sessions[&key].messages.messages;
+            m.len() == 30 && m.iter().rev().take(3).all(|m| m.status == "failed")
+        });
+        if with_cache {
+            let lists: Vec<Value> = requests(&f, id)
+                .into_iter()
+                .filter(|(m, _)| m == "messages.list")
+                .map(|(_, p)| p)
+                .collect();
+            assert_eq!(lists.len(), 1, "{lists:?}");
+            assert_eq!(lists[0]["limit"], json!(buddy_cache::sync::FIRST_PAGE));
+        }
+    }
+}
+
+/// M4: a conversation whose read fails is not "synced now": it stays
+/// marked, the strip says so, and opening it reads it from the phone.
+#[test]
+fn a_failed_read_is_never_shown_as_synced() {
+    let dir = state_dir().join("stale");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let id = f.add_phone("CR5", phone(true));
+    let ctx = egui::Context::default();
+    {
+        let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+        until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    }
+    // a new message in conversation 4, whose read now fails
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        let c = p.companion.as_mut().unwrap();
+        let mut s = store();
+        s.get_mut(&4)
+            .unwrap()
+            .push(msg(7777, 1_765_100_000_000, 4, "new"));
+        set_store(c, &s);
+        c.fail_threads = vec![4];
+    }
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "the sync pass done", |a| {
+        a.sessions[&key]
+            .messages
+            .cache_view
+            .as_ref()
+            .is_some_and(|v| v.progress.is_none() && v.stale == [4])
+    });
+    let v = app.sessions[&key].messages.cache_view.clone().unwrap();
+    assert!(v.from_cache, "still marked as from the cache: {v:?}");
+    let text = axross_android_buddy::ui::messages::cache_text(&v, |_| "T".into());
+    assert!(text.contains("1 conversation not synced"), "{text}");
+    // the read works again: the next Reload brings it, the mark goes
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .fail_threads
+        .clear();
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        assert!(s.messages.handle.as_ref().unwrap().send(MsgCmd::Reload));
+    }
+    until(&ctx, &mut app, "synced", |a| {
+        synced(a, &key)
+            && a.sessions[&key]
+                .messages
+                .cache_view
+                .as_ref()
+                .is_some_and(|v| v.stale.is_empty())
+    });
+}
+
+/// Q7: Forget of a connected phone is not undone by its next sync.
+#[test]
+fn forget_of_a_connected_phone_holds() {
+    let dir = state_dir().join("forget");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("CR8", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    let id = app.sessions[&key]
+        .messages
+        .cache_view
+        .clone()
+        .unwrap()
+        .id
+        .unwrap();
+    axross_android_buddy::cache::forget(&app.jobs, &app.cache, id);
+    until(&ctx, &mut app, "forgotten", |a| {
+        a.cache_panel.note.is_some()
+    });
+    assert!(k.accounts().is_empty());
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        assert!(s.messages.handle.as_ref().unwrap().send(MsgCmd::Reload));
+    }
+    until(&ctx, &mut app, "listed again", |a| {
+        !a.sessions[&key].messages.loading_threads
+    });
+    for _ in 0..200 {
+        frame(&ctx, &mut app);
+    }
+    assert!(k.accounts().is_empty(), "made again after Forget");
+    let dbs = std::fs::read_dir(&dir)
+        .map(|d| {
+            d.filter_map(|e| e.ok())
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".db"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(dbs, 0, "a file made again after Forget");
+}
+
+/// H1: the call log read while privacy mode is on writes nothing.
+#[test]
+fn the_call_log_in_privacy_mode_is_not_kept() {
+    let dir = state_dir().join("calls-privacy");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let mut p = phone(true);
+    {
+        let c = p.companion.as_mut().unwrap();
+        c.revision = 5;
+        c.calls = Some(
+            (1..=20u64)
+                .rev()
+                .map(|i| json!({"id": i, "number": NUMBER, "name": NAME, "type": "incoming", "date": 1_000 * i,
+                               "duration": 5, "presentation": "allowed", "sim_slot": 0, "account": "a1", "video": false}))
+                .collect(),
+        );
+    }
+    f.add_phone("CR9", p);
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), true);
+    for _ in 0..10 {
+        frame(&ctx, &mut app);
+    }
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        let trust = buddy_companion::setup::Trust {
+            allow_unpinned: true,
+            allow_debug: false,
+            accept: None,
+        };
+        s.backup.read_calls(&app.jobs, &key, &dev, trust, true);
+    }
+    until(&ctx, &mut app, "the calls", |a| {
+        a.sessions[&key]
+            .backup
+            .calls_for_tests()
+            .is_some_and(|l| l.calls.len() == 20)
+    });
+    assert!(
+        k.calls().is_empty(),
+        "the keyring was asked: {:?}",
+        k.calls()
+    );
+    assert!(
+        cache_files(&dir).is_empty(),
+        "the call log kept in privacy mode"
+    );
 }

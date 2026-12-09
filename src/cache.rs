@@ -32,15 +32,38 @@ pub fn none() -> Cache {
     Cache::disabled(root(), "no keyring was set up for this window")
 }
 
-/// Why the cache is not used for a phone now, if it is not: the setting,
-/// then privacy mode.
-pub fn why_off(setting: bool, privacy: bool) -> Option<String> {
+/// What blocks the cache now: the switch, then privacy mode. The App
+/// gives it to the cache on every frame (`Cache::block`), which enforces it
+/// on every read, write and keyring call - whatever tab is shown.
+pub fn block_of(setting: bool, privacy: bool) -> Option<buddy_cache::Block> {
     if !setting {
-        Some("the local cache is turned off (Settings → Privacy and messages)".into())
+        Some(buddy_cache::Block::Off)
     } else if privacy {
-        Some("privacy mode is on: nothing is read from or written to the cache".into())
+        Some(buddy_cache::Block::Privacy)
     } else {
         None
+    }
+}
+
+/// Why the cache is not used for a phone now, if it is not.
+pub fn why_off(setting: bool, privacy: bool) -> Option<String> {
+    block_of(setting, privacy).map(|b| b.text().to_owned())
+}
+
+/// Why a phone's cache could not be opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenFailed {
+    /// The keyring (missing, locked): asked again only on the user's
+    /// Reload.
+    Keyring(String),
+    Other(String),
+}
+
+impl std::fmt::Display for OpenFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpenFailed::Keyring(s) | OpenFailed::Other(s) => f.write_str(s),
+        }
     }
 }
 
@@ -74,18 +97,33 @@ pub fn phone_ids(dev: &Device) -> Result<(String, String), String> {
 }
 
 /// The phone's cache, opened (made with a new key when it has none).
+/// `fresh`: the phone connected anew (a worker's first open) - one
+/// forgotten earlier this run is allowed again.
 // gui-worker: the Messages worker and the call log's job
-pub fn open_for(cache: &Cache, dev: &Device) -> Result<buddy_cache::Device, String> {
+pub fn open_for(
+    cache: &Cache,
+    dev: &Device,
+    fresh: bool,
+) -> Result<buddy_cache::Device, OpenFailed> {
+    if let Some(b) = cache.blocked() {
+        return Err(OpenFailed::Other(b.text().into()));
+    }
     // (a placeholder serial is told apart by the android_id)
-    let (serialno, android_id) = phone_ids(dev)?;
+    let (serialno, android_id) = phone_ids(dev).map_err(OpenFailed::Other)?;
     let model = dev
         .text(&buddy_device::Cmd::new("getprop").lit("ro.product.model"))
         .map(|m| buddy_adb::text::clean_line(m.trim(), 64))
         .unwrap_or_default();
     let id = buddy_cache::device_id(&serialno, &android_id);
+    if fresh {
+        cache.unforget(&id);
+    }
     cache
         .open(&id, &Label { model, serialno })
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            buddy_cache::Off::Keyring(k) => OpenFailed::Keyring(k.to_string()),
+            e => OpenFailed::Other(e.to_string()),
+        })
 }
 
 /// What the Settings page's cache jobs answer.
@@ -107,18 +145,34 @@ pub fn list(jobs: &Jobs, cache: &Cache) {
     });
 }
 
-/// One phone's cache cleared (`id`), or every phone's (None).
-pub fn clear(jobs: &Jobs, cache: &Cache, id: Option<String>) {
+/// What a clear does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Clear {
+    /// Every phone's cache (filled again at the next sync while it is on).
+    All,
+    /// Every phone's, and the switch turned off (the caller turns it off).
+    AllAndOff,
+    /// One phone's, forgotten: not made again this run, even while it
+    /// stays connected.
+    Forget(String),
+}
+
+/// A clear on a worker: the keys out of the keyring, the files deleted.
+pub fn clear(jobs: &Jobs, cache: &Cache, what: Clear) {
     let cache = cache.clone();
     jobs.spawn("cache-clear", move |jobs| {
-        let r = match &id {
-            Some(id) => cache
-                .clear(id)
-                .map(|()| "The phone's cache and its key were deleted.".to_owned()),
-            None => match cache.clear_all() {
-                (n, e) if e.is_empty() => Ok(format!(
-                    "Every phone's cache was deleted ({n}), and their keys."
-                )),
+        let r = match &what {
+            Clear::Forget(id) => cache.forget(id).map(|()| {
+                "The phone's cache and its key were deleted; it is not kept again until it connects anew.".to_owned()
+            }),
+            Clear::All | Clear::AllAndOff => match cache.clear_all() {
+                (n, e) if e.is_empty() => Ok(if what == Clear::All {
+                    format!(
+                        "Every phone's cache was deleted ({n}), and their keys. While the cache is on, it is filled again at the next sync."
+                    )
+                } else {
+                    format!("Every phone's cache was deleted ({n}), and their keys; the cache is off.")
+                }),
                 (n, e) => Err(format!("{n} deleted; {}", e.join("; "))),
             },
         };
@@ -128,21 +182,10 @@ pub fn clear(jobs: &Jobs, cache: &Cache, id: Option<String>) {
     });
 }
 
-/// The caches of a phone forgotten by its own serial (Connect over Wi-Fi →
-/// Forget).
-pub fn forget_serial(jobs: &Jobs, cache: &Cache, serialno: String) {
-    let cache = cache.clone();
-    jobs.spawn("cache-forget", move |jobs| {
-        let n = cache.forget_serial(&serialno);
-        if n > 0 {
-            jobs.send(
-                Event::Cache(CacheEvent::Cleared(Ok(format!(
-                    "The forgotten phone's cache was deleted ({n})."
-                )))),
-                None,
-            );
-        }
-    });
+/// A forgotten Wi-Fi phone's cache, by its cache id only - never by a
+/// serial (two phones with one placeholder serial: review cache-030, L5).
+pub fn forget(jobs: &Jobs, cache: &Cache, id: String) {
+    clear(jobs, cache, Clear::Forget(id));
 }
 
 /// A moment (ms since 1970) as the computer's local time, "2026-12-09

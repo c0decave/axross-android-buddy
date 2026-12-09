@@ -997,6 +997,11 @@ impl App {
                 // (a result is said whoever sent it; a state only from the
                 // worker that runs now)
                 let result = matches!(ev, crate::messages::MsgEvent::Done(..));
+                if let crate::messages::MsgEvent::Cache(v) = &ev
+                    && let Some(id) = v.id.clone()
+                {
+                    wifi::note_cache_id(self, &key, &id);
+                }
                 if let Some(s) = self.sessions.get_mut(&key)
                     && (result || s.messages.handle.as_ref().is_some_and(|h| h.id == worker))
                 {
@@ -1581,16 +1586,27 @@ impl App {
         }
         self.settings.privacy = now;
         self.privacy_given = now;
-        let not_now = crate::cache::why_off(self.settings.cache, now);
+        // (the cache: never in privacy mode, never while turned off - the
+        // cache itself refuses every read, write and keyring call from this
+        // frame on, whatever tab shows and whichever job runs: review
+        // cache-030, H1. A lock-free store: no wait on the GUI thread)
+        let block = crate::cache::block_of(self.settings.cache, now);
+        self.cache.block(block);
+        if self.settings.cache && !self.cache_panel.was_on {
+            // (turned on again: a phone forgotten this run is kept again)
+            self.cache.unforget_all();
+        }
+        self.cache_panel.was_on = self.settings.cache;
+        let not_now = block.map(|b| b.text().to_owned());
         for s in self.sessions.values_mut() {
             s.messages.privacy = now;
             s.screen.privacy = now;
             s.apps.privacy = now;
-            // (the cache: never in privacy mode - told to the worker by the
-            // pane, MessagesPane::cache_tell)
             s.messages.cache = Some(self.cache.clone());
             s.messages.cache_not_now = not_now.clone();
-            s.backup.cache = not_now.is_none().then(|| self.cache.clone());
+            // (every phone's worker told at once, not only the one shown)
+            s.messages.cache_tell();
+            s.backup.cache = Some(self.cache.clone());
         }
     }
 

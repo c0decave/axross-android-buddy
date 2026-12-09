@@ -672,7 +672,7 @@ impl Worker {
                             .unwrap_or_default(),
                     });
                     self.name_missing();
-                    self.cache_again();
+                    self.cache_again(false);
                     // (the conversations and the contacts, and a
                     // conversation asked for while not connected: MR-M1)
                     self.start_threads();
@@ -755,7 +755,10 @@ impl Worker {
         if let Ok(c) = self.cmds.recv_timeout(Duration::from_millis(100)) {
             match c {
                 MsgCmd::Forget(r) => self.forget(&r),
-                MsgCmd::Reload => self.reconnect_now = true,
+                MsgCmd::Reload => {
+                    self.c.keyring_failed = false;
+                    self.reconnect_now = true
+                }
                 MsgCmd::Threads => self.emit(MsgEvent::Done("Threads".into(), Err(NOT_YET.into()))),
                 MsgCmd::Contacts => {
                     self.emit(MsgEvent::Done("Contacts".into(), Err(NOT_YET.into())))
@@ -1066,7 +1069,12 @@ impl Worker {
         if self.c.dev.is_some() {
             match part {
                 Part::Open if self.cache_open_thread(thread) => return,
-                Part::Refresh => return,
+                // (the listing that follows reads its newest page again:
+                // cache_threads' window)
+                Part::Refresh => {
+                    self.c.window = true;
+                    return;
+                }
                 _ => {}
             }
         }
@@ -1108,7 +1116,7 @@ impl Worker {
             MsgCmd::Close => self.open_thread = None,
             MsgCmd::Contacts => self.start_contacts(),
             MsgCmd::Reload => {
-                self.cache_again();
+                self.cache_again(true);
                 self.reloaded_at = Some(Instant::now());
                 self.start_threads();
                 self.start_contacts();
@@ -1140,7 +1148,7 @@ impl Worker {
             MsgCmd::CacheMode(m) => self.cache_mode(m),
             MsgCmd::FullCheck => {
                 self.c.full = true;
-                self.cache_again();
+                self.cache_again(true);
                 self.reloaded_at = Some(Instant::now());
                 self.start_threads();
                 self.start_contacts();
@@ -1387,10 +1395,16 @@ impl Worker {
             move |jobs| {
                 let r = crate::rcs::read_google_messages(&dev, &cancel).map(Arc::new);
                 // (kept in the cache, sealed - unless it is off for now)
-                if let (Ok(b), Some(c)) = (&r, kept)
-                    && let Err(e) = c.put_bugle(b)
-                {
-                    log::info!("messages: Google Messages' read not kept: {e}");
+                // (blocked meanwhile - privacy mode turned on: the cache
+                // refuses the write itself)
+                if let (Ok(b), Some(c)) = (&r, kept) {
+                    match c.put_bugle(b) {
+                        Ok(true) => {}
+                        Ok(false) => log::info!(
+                            "messages: Google Messages' read far shorter than the kept one: kept until a second read agrees"
+                        ),
+                        Err(e) => log::info!("messages: Google Messages' read not kept: {e}"),
+                    }
                 }
                 busy.store(false, Ordering::SeqCst);
                 jobs.send(

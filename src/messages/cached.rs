@@ -2,11 +2,16 @@
 //! phone's kept lists shown at once, then brought up to date - the
 //! conversation list compared with the kept fingerprints, the open
 //! conversation first, then every other one whose fingerprint moved, one
-//! between two commands. Everything here runs on the worker's thread.
+//! between two commands; on every change and Reload the open
+//! conversation's newest page is read again whatever its fingerprint (a
+//! status moves neither date nor count). A conversation whose read failed
+//! stays marked as not synced. Everything here runs on the worker's
+//! thread; privacy mode and the switch are enforced by the cache itself
+//! (buddy_cache::Cache::block), whatever this worker was told.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 
-use buddy_cache::sync::{self, Outcome, SyncError};
+use buddy_cache::sync::{self, How, Outcome, SyncError};
 use buddy_cache::{Cache, MsgKey, source};
 
 use super::*;
@@ -24,6 +29,11 @@ pub struct CacheView {
     pub synced_ms: Option<u64>,
     /// Conversations synced of those due, while a sync runs.
     pub progress: Option<(usize, usize)>,
+    /// Conversations whose last read failed: shown from the cache, not
+    /// synced.
+    pub stale: Vec<u64>,
+    /// The phone's id in the cache (the Wi-Fi list's Forget).
+    pub id: Option<String>,
 }
 
 /// The worker's cache state.
@@ -34,21 +44,33 @@ pub(super) struct CacheSide {
     pub dev: Option<buddy_cache::Device>,
     /// Why it could not be opened (the keyring, the file).
     pub failed: Option<String>,
-    /// Conversations to sync: (id, the phone's date, its message_count).
-    pub due: VecDeque<(u64, u64, u64)>,
+    /// Conversations to sync: (id, the phone's date, its message_count,
+    /// how).
+    pub due: VecDeque<(u64, u64, u64, How)>,
     pub due_total: usize,
     /// The conversation list being read: each one's message_count.
     pub counts: HashMap<u64, u64>,
     /// A full re-check asked (the next sync reads everything).
     pub full: bool,
     /// The conversations due are read whole (a full re-check's pass).
-    pub full_pass: bool,
     /// The chat copy's next read is whole (a full re-check).
     pub full_chats: bool,
     pub from_cache: bool,
     pub synced_ms: Option<u64>,
     /// Open it again at the next sync (it was damaged and deleted).
     pub reopen: bool,
+    /// The keyring failed (missing, locked): not asked again on its own -
+    /// only on the user's Reload (a Keychain dialog at every connect).
+    pub keyring_failed: bool,
+    /// The open conversation's newest page to be read again with the next
+    /// listing (a change, a Reload).
+    pub window: bool,
+    /// Conversations whose last read failed.
+    pub stale: BTreeSet<u64>,
+    /// The first open of this worker: a phone forgotten earlier this run
+    /// is allowed again (it connected anew).
+    pub fresh: bool,
+    pub id: Option<String>,
 }
 
 impl CacheSide {
@@ -62,11 +84,15 @@ impl CacheSide {
             due_total: 0,
             counts: HashMap::new(),
             full: false,
-            full_pass: false,
             full_chats: false,
             from_cache: false,
             synced_ms: None,
             reopen: false,
+            keyring_failed: false,
+            window: false,
+            stale: BTreeSet::new(),
+            fresh: true,
+            id: None,
         }
     }
 }
@@ -76,8 +102,10 @@ impl Worker {
     pub(super) fn cache_view(&self) {
         let c = &self.c;
         let off = c
-            .not_now
-            .clone()
+            .cache
+            .blocked()
+            .map(|b| b.text().to_owned())
+            .or_else(|| c.not_now.clone())
             .or_else(|| c.failed.clone())
             .or_else(|| c.dev.is_none().then(|| "not open yet".to_owned()));
         self.emit(MsgEvent::Cache(CacheView {
@@ -87,6 +115,8 @@ impl Worker {
             synced_ms: c.synced_ms,
             progress: (c.dev.is_some() && c.due_total > 0)
                 .then(|| (c.due_total - c.due.len(), c.due_total)),
+            stale: c.stale.iter().copied().collect(),
+            id: c.id.clone(),
         }));
     }
 
@@ -95,12 +125,14 @@ impl Worker {
         log::info!("messages: the cache is gone for now ({e})");
         self.c.reopen = matches!(e, buddy_cache::Error::Wiped(_));
         self.c.dev = None;
+        self.c.stale.clear();
         self.c.due.clear();
         self.c.due_total = 0;
         self.c.from_cache = false;
         self.c.failed = Some(match e {
             buddy_cache::Error::Gone => {
-                "the cache was cleared: it is filled again at the next sync (Reload)".into()
+                "the cache was cleared: it is filled again at the next sync (Reload) while it is on"
+                    .into()
             }
             e => e.to_string(),
         });
@@ -109,7 +141,7 @@ impl Worker {
 
     /// The phone's cache opened and its lists shown (once per open).
     pub(super) fn cache_open(&mut self) {
-        if self.c.not_now.is_some() {
+        if self.c.not_now.is_some() || self.c.cache.blocked().is_some() {
             self.c.dev = None;
             self.cache_view();
             return;
@@ -124,21 +156,33 @@ impl Worker {
             return;
         }
         self.c.reopen = false;
-        let dev = match crate::cache::open_for(&self.c.cache, &self.dev) {
+        let fresh = std::mem::take(&mut self.c.fresh);
+        let dev = match crate::cache::open_for(&self.c.cache, &self.dev, fresh) {
             Ok(d) => d,
             Err(e) => {
                 log::info!("messages: no cache for this phone: {e}");
+                self.c.keyring_failed = matches!(e, crate::cache::OpenFailed::Keyring(_));
                 self.c.dev = None;
-                self.c.failed = Some(e);
+                self.c.failed = Some(e.to_string());
                 self.cache_view();
                 return;
             }
         };
         self.c.failed = None;
+        self.c.keyring_failed = false;
+        self.c.id = Some(dev.id.clone());
         let shown = (|| -> Result<(), buddy_cache::Error> {
             let st = dev.state(source::THREADS)?;
             self.c.synced_ms = (st.synced_ms > 0).then_some(st.synced_ms);
-            let threads: Vec<Thread> = dev.threads()?.into_iter().map(|t| t.thread).collect();
+            let rows = dev.threads()?;
+            // (conversations whose kept messages are not the phone's last
+            // listing: marked until a read brings them)
+            self.c.stale = rows
+                .iter()
+                .filter(|t| t.stale())
+                .map(|t| t.thread.id)
+                .collect();
+            let threads: Vec<Thread> = rows.into_iter().map(|t| t.thread).collect();
             if !threads.is_empty() {
                 self.c.from_cache = true;
                 self.threads_shown = threads.len();
@@ -190,7 +234,9 @@ impl Worker {
         let was = self.c.not_now.is_some();
         self.c.not_now = not_now;
         if self.c.not_now.is_some() {
-            self.c.dev = None;
+            if let Some(d) = self.c.dev.take() {
+                d.release_if_blocked();
+            }
             self.c.due.clear();
             self.c.due_total = 0;
             self.c.from_cache = false;
@@ -204,8 +250,13 @@ impl Worker {
         }
     }
 
-    /// Before a sync: the cache opened again where it was lost.
-    pub(super) fn cache_again(&mut self) {
+    /// Before a sync: the cache opened again where it was lost. `user`:
+    /// the user's Reload or re-check - only then is a keyring that failed
+    /// asked again (never at each connect: review cache-030, L10).
+    pub(super) fn cache_again(&mut self, user: bool) {
+        if self.c.keyring_failed && !user {
+            return;
+        }
         if self.c.not_now.is_none()
             && (self.c.dev.as_ref().is_none_or(|d| !d.is_open()) || self.c.reopen)
         {
@@ -249,7 +300,7 @@ impl Worker {
         self.c.counts.clear();
         match sync::apply_threads(&dev, &live, complete) {
             Ok(due) => {
-                self.c.full_pass = self.c.full;
+                let how = if self.c.full { How::Full } else { How::Changed };
                 let due: Vec<(u64, u64, u64)> = if self.c.full {
                     self.c.full = false;
                     self.c.full_chats = true;
@@ -257,13 +308,24 @@ impl Worker {
                 } else {
                     due
                 };
-                self.c.due = due.into();
-                // (the open conversation first)
-                if let Some(t) = self.open_thread
-                    && let Some(i) = self.c.due.iter().position(|d| d.0 == t)
-                {
-                    let d = self.c.due.remove(i).unwrap();
-                    self.c.due.push_front(d);
+                self.c.due = due.into_iter().map(|(t, d, n)| (t, d, n, how)).collect();
+                // (the open conversation first; on a change or a Reload its
+                // newest page is read again even when nothing moved - a
+                // status, read or delivery change: review cache-030, M2)
+                if let Some(t) = self.open_thread {
+                    let window = std::mem::take(&mut self.c.window);
+                    match self.c.due.iter().position(|d| d.0 == t) {
+                        Some(i) => {
+                            let d = self.c.due.remove(i).unwrap();
+                            self.c.due.push_front(d);
+                        }
+                        None if window => {
+                            if let Some((th, n)) = live.iter().find(|(x, _)| x.id == t) {
+                                self.c.due.push_front((t, th.date, *n, How::Window));
+                            }
+                        }
+                        None => {}
+                    }
                 }
                 self.c.due_total = self.c.due.len();
                 if self.c.due.is_empty() {
@@ -276,11 +338,15 @@ impl Worker {
         }
     }
 
+    /// The due conversations done: synced now - unless some read failed
+    /// (they stay marked, "last synced" stays what it was: review
+    /// cache-030, M4).
     fn cache_synced(&mut self) {
-        self.c.full_pass = false;
-        self.c.from_cache = false;
         self.c.due_total = 0;
-        self.c.synced_ms = Some(buddy_cache::now_ms());
+        if self.c.stale.is_empty() {
+            self.c.from_cache = false;
+            self.c.synced_ms = Some(buddy_cache::now_ms());
+        }
         self.cache_view();
     }
 
@@ -289,10 +355,21 @@ impl Worker {
         if !complete {
             return;
         }
-        if let Some(dev) = self.c.dev.clone()
-            && let Err(e) = dev.replace_contacts(list)
-        {
-            self.cache_lost(e);
+        if let Some(dev) = self.c.dev.clone() {
+            match dev.replace_contacts(list) {
+                Ok(true) => {}
+                // (far shorter than kept: the kept ones shown until a second
+                // read agrees)
+                Ok(false) => match dev.contacts() {
+                    Ok(kept) => self.emit(MsgEvent::Contacts {
+                        total: Some(kept.len() as u64),
+                        list: kept,
+                        done: true,
+                    }),
+                    Err(e) => self.cache_lost(e),
+                },
+                Err(e) => self.cache_lost(e),
+            }
         }
     }
 
@@ -329,7 +406,9 @@ impl Worker {
             self.c.due.push_front(d);
             return true;
         }
-        row.complete
+        // (kept and up to date - not a conversation whose last read failed
+        // or whose listing moved since)
+        !row.stale() && !self.c.stale.contains(&thread)
     }
 
     /// One conversation due synced (between two commands); false when
@@ -338,7 +417,7 @@ impl Worker {
         let Some(dev) = self.c.dev.clone() else {
             return false;
         };
-        let Some((thread, date, count)) = self.c.due.pop_front() else {
+        let Some((thread, date, count, how)) = self.c.due.pop_front() else {
             return false;
         };
         let session = self.session.as_ref();
@@ -364,18 +443,11 @@ impl Worker {
                 });
                 Ok((page, next))
             };
-            sync::sync_thread(
-                &dev,
-                thread,
-                date,
-                count,
-                self.c.full_pass,
-                MESSAGES_PAGE,
-                &mut fetch,
-            )
+            sync::sync_thread(&dev, thread, date, count, how, MESSAGES_PAGE, &mut fetch)
         };
         match r {
             Ok(o) => {
+                self.c.stale.remove(&thread);
                 if !matches!(o, Outcome::Unchanged) && Some(thread) == self.open_thread {
                     match cached_page(&dev, thread) {
                         Ok(m) => self.emit(MsgEvent::Messages {
@@ -396,6 +468,9 @@ impl Worker {
                 return true;
             }
             Err(SyncError::Phone(e)) => {
+                // (marked: shown from the cache as not synced; the next
+                // listing asks again)
+                self.c.stale.insert(thread);
                 // (said where it matters: the open conversation)
                 if Some(thread) == self.open_thread {
                     self.emit(MsgEvent::Done("Messages".into(), Err(e)));

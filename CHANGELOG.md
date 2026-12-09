@@ -5,6 +5,29 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## 0.3.0 - unreleased
+
+### Local cache
+
+- **Messages, contacts and the call log kept on this computer**, per
+  phone, so the Messages tab shows them at once and only what is new is
+  read: a conversation is read again only when its date or message count
+  moved, and then only until a kept message; a delete further back is
+  found by the count and the conversation read whole. RCS too (the chat
+  copy, Google Messages' root read). "From cache, last synced …" says
+  what is shown.
+- **Encrypted, the key in the system's keyring** (Secret Service,
+  Credential Manager, Keychain): every row sealed with ChaCha20-Poly1305
+  under the phone's own key, bound to its phone, table and row. No
+  keyring, no cache; never in privacy mode.
+- **Settings → Privacy and messages → Local cache:** on or off, the
+  phones with a cache, Forget per phone, Clear all, Full re-check.
+  Forgetting a Wi-Fi phone forgets its cache. Design: docs/CACHE.md.
+- New crates (reviewed for the supply-chain gate): rusqlite 0.43.0 and
+  libsqlite3-sys 0.40.0 (SQLite 3.54.1 compiled in), fallible-iterator,
+  fallible-streaming-iterator, vcpkg (build time only). A new workspace
+  crate, `axross-buddy-cache`.
+
 ## 0.2.2 - 2026-12-10
 
 An APK whose app is installed already is no longer simply sent: the

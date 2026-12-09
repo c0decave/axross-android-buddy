@@ -148,7 +148,7 @@ READMEs and the tag `v0.2.0-preview.1`. The differences:
 
 `cargo install --locked axross-android-buddy` builds the program from
 crates.io. It needs the workspace's library crates there too, so each
-release publishes ten crates of one version:
+release publishes eleven crates of one version:
 
 | crate on crates.io | in Rust | folder |
 |---|---|---|
@@ -160,6 +160,7 @@ release publishes ten crates of one version:
 | `axross-buddy-companion` | `buddy_companion` | `crates/buddy-companion` |
 | `axross-buddy-cert` | `buddy_cert` | `crates/buddy-cert` |
 | `axross-buddy-messages` | `buddy_messages` | `crates/buddy-messages` |
+| `axross-buddy-cache` | `buddy_cache` | `crates/buddy-cache` |
 | `axross-buddy-modem` | `buddy_modem` | `crates/buddy-modem` |
 | `axross-android-buddy` | (the program) | the repository's root |
 

@@ -41,6 +41,7 @@ ORDER=(
     axross-buddy-companion
     axross-buddy-cert
     axross-buddy-messages
+    axross-buddy-cache
     axross-buddy-modem
     axross-android-buddy
 )

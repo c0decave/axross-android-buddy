@@ -314,7 +314,8 @@ written fresh, and goes further.
       the read is stopped; a cut cable's leftover goes at the next
       connect or root read - and its RCS
       chats, SMS and MMS are shown together, each bubble marked `[chat]`,
-      `[SMS]` or `[MMS]`, read-only, in memory until the program ends.
+      `[SMS]` or `[MMS]`, read-only; what was read is kept only in the
+      encrypted local cache, while that is on (below).
       Google Messages' files are only read, never written. Attachments'
       files are not copied (named only).
   - **Contacts:** a name or a number opens the conversation with that
@@ -805,6 +806,39 @@ there, and the Dock's Quit and logging out still end the program without
 the question. **F1** (or **Keyboard** in the `…` menu)
 lists the keys. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
+
+## The local cache
+
+buddy keeps each phone's messages (SMS, MMS and RCS - the chat copy and
+Google Messages' root read), contacts and call log in a local SQLite
+file of its own, so the Messages tab shows them at once and only what is
+new is read from the phone. The design: [CACHE](CACHE.md).
+
+- **Encrypted, the key in the keyring:** every row is sealed with
+  ChaCha20-Poly1305 under the phone's own random key, which only the
+  system's keyring holds - the Secret Service on Linux (GNOME Keyring,
+  KWallet, KeePassXC), Credential Manager on Windows, the Keychain on
+  macOS. Names, numbers, texts and dates are never in the file as they
+  are. **No keyring (or a locked one), no cache:** the tab says why; a key
+  is never written to disk.
+- **Incremental:** a conversation is read again only when its date or
+  its message count on the phone moved, and then only its newest page
+  until a kept message; a count that does not add up (a delete further
+  back) reads it whole. The call log is read until a kept call, the chat
+  copy until a kept id. Contacts are read whole (the phone gives no change
+  marker) but shown from the cache at once.
+- **Marked:** "From cache, last synced …" while what is shown came from
+  the cache, and "syncing 12 of 340 conversations" while a sync runs.
+- **Privacy mode:** nothing is read from or written to the cache.
+- **Settings → Privacy and messages → Local cache:** the switch (on by
+  default), the phones with a cache, **Forget…** per phone (its cache and
+  its key), **Clear every phone's cache…**, and **Full re-check** (read
+  everything again - for an edit the quick sync does not see).
+  Forgetting a Wi-Fi phone forgets its cache too.
+- The files: `axross-android-buddy/cache/` in the user's local data
+  folder, the folder 0700 and the files 0600 (Windows: a protected ACL,
+  the owner and SYSTEM only). A damaged file, or one the key does not
+  open, is deleted and the phone read again.
 
 ## Wireless
 
@@ -1740,6 +1774,7 @@ committing one.
 | `crates/buddy-device` | Typed operations on one device: files, packages, logcat, info, identity. Commands are built from quoted argv. |
 | `crates/buddy-companion` | The companion's protocol 2 client (revisions 3 and 4): the mutual HMAC handshake, sessions whose reader never waits, the APK pin, screen, input, the field token, the clipboard, the notification mirror. |
 | `crates/buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. |
+| `crates/buddy-cache` | The local cache ([CACHE](CACHE.md)): one SQLite file per phone, every row sealed with ChaCha20-Poly1305 under the phone's key, which only the OS keyring holds (Secret Service, Credential Manager, Keychain); the incremental sync of messages, contacts and the call log. |
 | `crates/buddy-modem` | The modem: Pixel model detection (SoC, modem, baseband, the AT transport per model), the AT channel (a Pixel's `/dev/umts_router` through a shell relay as root; serial ports), one command at a time with its final codes, the embedded research catalog with the risk gate (identity writers never sent), masking, response parsers, `dumpsys telephony.registry`, SMS PDUs, USSD, a read-only devinfo report. |
 | `crates/buddy-cert` | A minimal, fuzzed DER/X.509 reader for display, PEM, Android's CA file names; the phone's CA stores. |
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
@@ -1754,6 +1789,8 @@ tests' only and is not published ([RELEASING](RELEASING.md#cratesio)).
 
 ## Documentation
 
+- [CACHE](CACHE.md): the local cache - storage, keys, the sync, its
+  lifecycle.
 - [SPEC](SPEC.md): the architecture, the ADB layer, the companion
   protocol extension, the security model, freeze safety and the phase plan.
 - [SECURITY](../SECURITY.md): what goes where - messenger apps, the

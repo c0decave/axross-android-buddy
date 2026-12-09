@@ -1,0 +1,22 @@
+[package]
+name = "axross-buddy-term"
+version.workspace = true
+description = "A VT/xterm terminal emulator without I/O: the parser, the screens and scrollback, selection, search, and the key, mouse and paste encoders of axross-android-buddy's shell"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["terminal", "vt100", "xterm", "emulator", "ansi"]
+categories = ["command-line-interface", "parser-implementations"]
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-term, named buddy_term in Rust)
+[lib]
+name = "buddy_term"
+
+[dependencies]
+# (a character's cell width, East Asian wide and zero width: already in
+# the lock through egui and reviewed - security/cargo_baseline; no new
+# crate. docs/SHELL.md, section 2)
+unicode-width = "0.2.3"

@@ -38,7 +38,7 @@ include = [
 ]
 
 [workspace]
-members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake", "crates/buddy-rt", "crates/buddy-modem"]
+members = ["crates/buddy-adb", "crates/buddy-device", "crates/buddy-companion", "crates/buddy-media", "crates/buddy-messages", "crates/buddy-fastboot", "crates/buddy-cert", "crates/buddy-fake", "crates/buddy-rt", "crates/buddy-modem", "crates/buddy-term"]
 
 [workspace.package]
 # (one version for the program and its crates: the release workflow checks
@@ -72,6 +72,7 @@ axross-buddy-media = { path = "crates/buddy-media", version = "=0.2.2" }
 axross-buddy-messages = { path = "crates/buddy-messages", version = "=0.2.2" }
 axross-buddy-modem = { path = "crates/buddy-modem", version = "=0.2.2" }
 axross-buddy-rt = { path = "crates/buddy-rt", version = "=0.2.2" }
+axross-buddy-term = { path = "crates/buddy-term", version = "=0.2.2" }
 # (the tests' fake phones: a dev-dependency only, never published)
 buddy-fake = { path = "crates/buddy-fake" }
 
@@ -85,6 +86,7 @@ axross-buddy-media.workspace = true
 axross-buddy-messages.workspace = true
 axross-buddy-modem.workspace = true
 axross-buddy-rt.workspace = true
+axross-buddy-term.workspace = true
 # (phone audio's output, src/audio/output.rs: axross-amp's reviewed audio
 # stack, the same version - ALSA on Linux (libasound.so.2 at run time),
 # CoreAudio on macOS, WASAPI on Windows. Default features only: no JACK,
@@ -193,6 +195,12 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 2
 debug = false
+
+# (the terminal emulator too: the shell's frame budget is measured in the
+# tests' dev build, and a flood of output is parsed on the GUI thread
+# within it - docs/SHELL.md, section 1)
+[profile.dev.package.axross-buddy-term]
+opt-level = 2
 
 [profile.test]
 debug = "line-tables-only"

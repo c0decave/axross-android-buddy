@@ -580,6 +580,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "axross-buddy-term"
+version = "0.2.2"
+dependencies = [
+ "unicode-width",
+]
+
+[[package]]
 name = "base64"
 version = "0.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

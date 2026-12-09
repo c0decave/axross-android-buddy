@@ -175,6 +175,19 @@ Quit asks, whatever the key.
   The four digests were checked against the release's `SHA256SUMS`, and
   its `SHA256SUMS.sig` against the pinned companion release key.
 - The quickstart and SECURITY name the 0.4.0 download.
+- **Companion updates install the offered release** (reported against
+  0.2.1: "the update says 0.4.0, but it installs 0.3.1"). With a Messages
+  session open - it has no "stop" - or the live view running, the
+  **Update** button of "Companion updates" stayed disabled, and the one
+  install button beside it, "Reinstall 0.3.1 from this download", put the
+  carried, older release back on. Now **Update** works while they run (the
+  click is the yes; they connect again to the updated companion; the
+  automatic update still waits for an idle phone); the carried release's
+  install is not offered beside a newer verified release, nor over a
+  companion newer than it - and the install itself refuses that before
+  anything reaches the phone; an update's outcome names the version read
+  back from the phone, not just pm's "Success". A newer companion release
+  installs this way without a new buddy, as before.
 
 ### Security and robustness
 

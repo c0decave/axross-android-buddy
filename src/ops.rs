@@ -2176,6 +2176,21 @@ pub fn companion_install(jobs: &Jobs, key: DeviceKey, dev: Device, from: Compani
         use crate::companion_get as get;
         use buddy_companion::setup::NEEDED_RELEASE;
         let r = (|| -> Result<String, String> {
+            // never over a newer companion (one a companion update put on,
+            // verified by its signed SHA256SUMS): no downgrade, no "repair" -
+            // asked before anything is read or downloaded
+            let carried = crate::update::Version::parse(NEEDED_RELEASE)
+                .ok_or("the carried companion's version is not understood")?;
+            // (a phone that can't be read here: Android's own check - no
+            // `-d` - still refuses a downgrade)
+            let phone = crate::companion_update::read_phone(&dev, false, &Cancel::new())
+                .unwrap_or_else(|e| {
+                    log::info!("companion: the installed companion is not read first: {e}");
+                    None
+                });
+            if let Some(why) = crate::companion_update::carried_refused(phone.as_ref(), carried) {
+                return Err(why);
+            }
             let bytes = match &from {
                 CompanionFrom::Bundled(p) => {
                     get::read_apk(p, get::READ_TIMEOUT)?.ok_or("the APK file is gone")?

@@ -323,6 +323,7 @@ fn connected_shows_revision_switches_and_sessions() {
             trust: Default::default(),
             link: None,
             messages: None,
+            update_to: None,
         });
     assert!(d.contains("protocol revision: 4"), "{d}");
     assert!(d.contains("control=off"), "{d}");

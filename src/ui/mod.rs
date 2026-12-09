@@ -1945,7 +1945,7 @@ impl App {
                 let trust = s.trust();
                 let twin =
                     buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
-                let v = companion_view(
+                let mut v = companion_view(
                     &s.screen,
                     &s.messages,
                     self.companion_bundle.as_deref(),
@@ -1954,6 +1954,10 @@ impl App {
                     twin,
                     trust,
                 );
+                v.update_to = match self.companion_update.decision(&key) {
+                    Some(crate::companion_update::Decision::Update { to, .. }) => Some(to),
+                    _ => None,
+                };
                 // companion updates from this computer (src/companion_update.rs)
                 let idle = companion_update::idle(s, self.companion_busy.contains(&key));
                 match companion_update::section(
@@ -1969,7 +1973,9 @@ impl App {
                         &mut self.settings,
                         true,
                     ),
-                    Some(companion_update::Out::Update) if idle => companion_update::start_install(
+                    // (not only when idle: the click is the yes - the
+                    // section's note)
+                    Some(companion_update::Out::Update) => companion_update::start_install(
                         &mut self.companion_update,
                         &jobs,
                         &key,
@@ -3119,6 +3125,7 @@ fn companion_view<'a>(
             .handle
             .as_ref()
             .map(|_| (messages.connected, messages.detail.as_str())),
+        update_to: None,
     }
 }
 

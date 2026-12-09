@@ -40,6 +40,7 @@ use egui_kittest::kittest::Queryable;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 
 // the fakes' APK signer
+use buddy_fake::apk::FakeManifest;
 use buddy_fake::zipw::{self, File, TestSigner};
 
 // --------------------------------------------------------------------------
@@ -96,21 +97,29 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// A versionCode for *version* (`X.Y.Z` -> X*10000 + Y*100 + Z; 1 for
+/// anything else), as the companion numbers its builds.
+fn code(version: &str) -> u64 {
+    Version::parse(version)
+        .map(|Version(a, b, c)| u64::from(a) * 10_000 + u64::from(b) * 100 + u64::from(c))
+        .unwrap_or(1)
+}
+
+/// A companion APK of *version* signed by *s* (APK Signature Scheme v2): a
+/// test APK the fake package manager installs as Android does - base.apk
+/// replaced at a new path, its versionName and versionCode taken, a lower
+/// versionCode refused (no `-d`).
 fn signed_apk(s: &TestSigner, version: &str) -> Vec<u8> {
-    let manifest = format!("<manifest versionName=\"{version}\"/>");
-    let dex: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-    s.sign(&[
-        File {
-            name: "AndroidManifest.xml",
-            data: manifest.as_bytes(),
-            deflate: false,
+    buddy_fake::apk::apk(
+        &FakeManifest {
+            package: buddy_fake::companion::PACKAGE.into(),
+            version_code: code(version),
+            version_name: version.into(),
+            ..Default::default()
         },
-        File {
-            name: "classes.dex",
-            data: &dex,
-            deflate: true,
-        },
-    ])
+        s,
+        300_000,
+    )
 }
 
 /// One fake companion release and the world it is published in.
@@ -451,6 +460,7 @@ fn phone_with(apk: &[u8], version: &str) -> Phone {
     for pkg in &mut p.packages {
         if pkg.name == buddy_fake::companion::PACKAGE {
             pkg.version_name = version.into();
+            pkg.version_code = code(version);
         }
     }
     p
@@ -868,6 +878,140 @@ fn an_installed_companion_with_another_certificate_says_reinstall() {
         h.query_by_label_contains("Uninstall it on the phone")
             .is_some()
     );
+    drop(h);
+    f.close_streams(None);
+}
+
+/// The user's report against 0.2.1 ("the companion update says 0.4.0, but
+/// it installs 0.3.1"): with a Messages session open - it has no "stop" -
+/// the Update button stayed disabled, and the one install button beside it
+/// put the carried, older release on. Now the click installs exactly the
+/// offered, verified release, the window says the version the phone has
+/// afterwards (read back), and nothing offers the older carried release
+/// beside the update or over it.
+#[test]
+fn the_update_during_a_messages_session_installs_the_offered_release() {
+    use buddy_companion::setup::NEEDED_RELEASE as CARRIED;
+    let Some(Version(a, b, c)) = Version::parse(CARRIED) else {
+        panic!("NEEDED_RELEASE {CARRIED}")
+    };
+    // (the next companion release: one this build does not pin)
+    let newer = Version(a, b, c + 1).to_string();
+    let w = World::new("msgs");
+    let new = w.publish(Publish::good(&newer));
+    let f = FakeServer::start();
+    let id = f.add_phone("MSG1", phone_with(&signed_apk(&w.signer, CARRIED), CARRIED));
+    let mut h = harness(f.addr, w.testing(), Default::default());
+    until(&mut h, "the phone opened", |a| {
+        a.sessions
+            .values()
+            .next()
+            .is_some_and(|s| s.device.is_some())
+    });
+    {
+        let app = h.state_mut().as_mut().unwrap();
+        let key = app.selected.clone().unwrap();
+        let s = app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        // Messages connected once: its session runs on
+        s.messages.start(&app.jobs, &key, &dev);
+        s.tab = Tab::Companion;
+    }
+    steps(&mut h, 3);
+    h.get_by_label("Check now").click();
+    until(&mut h, "the update offered", |a| {
+        let key = a.selected.clone().unwrap();
+        matches!(
+            a.companion_update.decision(&key),
+            Some(Decision::Update { .. })
+        )
+    });
+    steps(&mut h, 3);
+    assert!(
+        h.state()
+            .as_ref()
+            .unwrap()
+            .sessions
+            .values()
+            .all(|s| s.messages.handle.is_some()),
+        "the Messages session is not running"
+    );
+    assert!(
+        h.query_by_label(&format!("Update available: {CARRIED} → {newer}"))
+            .is_some()
+    );
+    // no install of the older carried release beside the update
+    for carried in [
+        format!("Reinstall {CARRIED} from this download"),
+        format!("Reinstall {CARRIED}: download from GitHub"),
+    ] {
+        assert!(h.query_by_label(&carried).is_none(), "{carried} offered");
+    }
+    h.get_by_label("Update").click();
+    until(&mut h, "updated", |a| {
+        a.companion_update
+            .phones
+            .values()
+            .any(|p| p.result.is_some())
+    });
+    {
+        let app = h.state().as_ref().unwrap();
+        let r = app
+            .companion_update
+            .phones
+            .values()
+            .find_map(|p| p.result.clone());
+        assert_eq!(
+            r,
+            Some(Ok(format!(
+                "the companion is updated from {CARRIED} to {newer}"
+            )))
+        );
+    }
+    // exactly the offered, verified release went on - nothing else
+    {
+        let ph = f.phone(id);
+        let p = ph.lock().unwrap();
+        assert!(
+            p.installed == vec![new.clone()],
+            "installed: {} APKs",
+            p.installed.len()
+        );
+        let pkg = p
+            .packages
+            .iter()
+            .find(|x| x.name == buddy_fake::companion::PACKAGE)
+            .unwrap();
+        assert_eq!(pkg.version_name, newer);
+    }
+    // the window: the version the phone has, read back
+    until(&mut h, "the phone read again", |a| {
+        let key = a.selected.clone().unwrap();
+        let s = &a.sessions[&key];
+        a.companion_update.decision(&key)
+            == Some(Decision::UpToDate(Version::parse(&newer).unwrap()))
+            && s.companion.probe.as_ref().is_some_and(|p| {
+                matches!(&p.install, axross_android_buddy::companion_status::Install::Release { release, .. } if *release == newer)
+            })
+    });
+    steps(&mut h, 3);
+    assert!(
+        h.query_by_label_contains(&format!("up to date ({newer})"))
+            .is_some()
+    );
+    // nothing offers the older carried release over the newer one
+    for carried in [
+        format!("Reinstall {CARRIED} from this download"),
+        format!("Reinstall {CARRIED}: download from GitHub"),
+    ] {
+        assert!(h.query_by_label(&carried).is_none(), "{carried} offered");
+    }
+    assert!(
+        h.query_by_label_contains(&format!("is newer than the {CARRIED} this program carries"))
+            .is_some()
+    );
+    steps(&mut h, 30);
+    assert_eq!(f.phone(id).lock().unwrap().installed.len(), 1);
     drop(h);
     f.close_streams(None);
 }

@@ -473,7 +473,13 @@ pub enum Out {
 
 /// The section: this phone's companion against the newest release, Update,
 /// Check now, the automatic mode. *idle*: nothing on the phone uses the
-/// companion now (an update stops it).
+/// companion now. The Update button does not wait for that: the click is
+/// the user's yes (as the Companion tab's install), the live view and
+/// Messages connect again to the updated companion by themselves - a
+/// button that waited for them (Messages has no "stop") left only the
+/// carried, older release's install beside it (the user's report: "the
+/// update says 0.4.0, but it installs 0.3.1"). The automatic update still
+/// waits for an idle phone.
 pub fn section(
     ui: &mut Ui,
     u: &Updater,
@@ -491,15 +497,16 @@ pub fn section(
                 ui.colored_label(pal.warn, format!("Update available: {from} → {to}"));
                 let installing = p.is_some_and(|p| p.installing);
                 let r = ui
-                    .add_enabled(idle && !installing, egui::Button::new("Update"))
+                    .add_enabled(!installing, egui::Button::new("Update"))
                     .on_hover_text(format!(
-                        "Installs the companion {to} over ADB: its SHA256SUMS signed with the companion release key, the APK's SHA-256 and signing certificate checked first"
+                        "Installs the companion {to} over ADB: its SHA256SUMS signed with the companion release key, the APK's SHA-256 and signing certificate checked first{}",
+                        if idle {
+                            ""
+                        } else {
+                            ". The update restarts the companion: the live view and Messages lose it for a moment and connect again"
+                        }
                     ))
-                    .on_disabled_hover_text(if installing {
-                        "Installing…"
-                    } else {
-                        "The live view or Messages uses the companion now: stop them first (an update restarts it)"
-                    });
+                    .on_disabled_hover_text("Installing…");
                 if r.clicked() {
                     out = Some(Out::Update);
                 }

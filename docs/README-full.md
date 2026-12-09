@@ -1186,7 +1186,11 @@ signed with the companion release key pinned in the program, its version
 line names the release, the APK's SHA-256 is the signed one and its
 signing certificate the companion's, over a companion signed with that
 certificate and never as a downgrade (a companion signed otherwise must be
-uninstalled on the phone first: the section says so). With **Update the
+uninstalled on the phone first: the section says so). **Update** works
+while the live view or Messages runs: the update restarts the companion,
+and they connect again to the new one. The install of the companion this
+program carries steps aside while a newer verified release is offered,
+and never goes over a newer companion. With **Update the
 companion automatically when a phone connects** (off unless you turn it
 on) a verified release kept on this computer goes on without a click -
 never while the live view or Messages runs: it waits until they stop. The

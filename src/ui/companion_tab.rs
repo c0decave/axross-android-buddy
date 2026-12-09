@@ -67,6 +67,9 @@ pub struct View<'a> {
     pub link: Option<(LinkState, &'a str, Option<&'a LinkInfo>)>,
     /// The Messages tab: running, connected, its detail.
     pub messages: Option<(bool, &'a str)>,
+    /// The verified release "Companion updates" offers this phone (its
+    /// Update), if any: the carried release's button then steps aside.
+    pub update_to: Option<crate::update::Version>,
 }
 
 /// What the tab asks the window to do.
@@ -74,6 +77,43 @@ pub enum Out {
     Install(CompanionFrom),
     /// Accept this unknown build (its SHA-256) for this phone, this run.
     Accept([u8; 32]),
+}
+
+/// The uninstall question for `pkg` of `user`.
+fn uninstall_ask(pkg: &str, user: u32) -> (String, String, String, AskAction) {
+    (
+        "Uninstall the companion".into(),
+        format!(
+            "Removes {pkg} for user {user}: its switches, its send journal and its permissions go with it. The live view and the Messages tab work over ADB only until it is installed again."
+        ),
+        "Uninstall".into(),
+        AskAction::UninstallCompanion(pkg.to_owned(), user),
+    )
+}
+
+/// Why the install of the release this program carries
+/// (`setup::NEEDED_RELEASE`) is not offered for the phone *p* (None: it
+/// is): the phone's companion is newer than it (a downgrade - a verified
+/// release a companion update put on is kept), or a newer verified
+/// release (*update_to*) is offered by "Companion updates" - then that
+/// Update is the one install button, never the older carried one beside it.
+pub fn carried_steps_aside(p: &Probe, update_to: Option<crate::update::Version>) -> Option<String> {
+    use crate::update::Version;
+    let needed = Version::parse(setup::NEEDED_RELEASE)?;
+    let on_phone = match &p.install {
+        Install::Release { release, .. } => Version::parse(release),
+        Install::Unknown { .. } => p.version_name.as_deref().and_then(Version::parse),
+        Install::Missing | Install::NotRead => return None,
+    };
+    if let Some(v) = on_phone.filter(|v| *v > needed) {
+        return Some(format!(
+            "The companion {v} on the phone is newer than the {needed} this program carries: it is kept. Newer releases come from \"Companion updates\" above."
+        ));
+    }
+    let to = update_to.filter(|t| *t > needed)?;
+    Some(format!(
+        "The companion {to} is available: \"Update\" under \"Companion updates\" above installs it (the {needed} this program carries is older)."
+    ))
 }
 
 fn perm_word(p: Perm) -> &'static str {
@@ -724,6 +764,22 @@ impl CompanionPane {
         out: &mut Option<Out>,
     ) {
         let needed = setup::NEEDED_RELEASE;
+        // (never the carried release over a newer companion - one a
+        // companion update put on - and never beside the update's own
+        // button as if it were the update: the user's report, "the update
+        // says 0.4.0, but it installs 0.3.1")
+        if let Some(why) = carried_steps_aside(p, v.update_to) {
+            ui.label(RichText::new(why).weak());
+            if let Some(pkg) = p.install.package()
+                && ui
+                    .add_enabled(!v.busy && !v.twin, egui::Button::new("Uninstall…"))
+                    .on_hover_text("Removes the companion from the phone (asked first)")
+                    .clicked()
+            {
+                *ask = Some(uninstall_ask(pkg, p.current_user.unwrap_or(0)));
+            }
+            return;
+        }
         let verb = match (&p.install, p.older()) {
             (Install::Missing, _) => "Install",
             (_, Some(_)) => "Update",
@@ -771,15 +827,7 @@ impl CompanionPane {
                     .on_hover_text("Removes the companion from the phone (asked first)")
                     .clicked()
             {
-                let user = p.current_user.unwrap_or(0);
-                *ask = Some((
-                    "Uninstall the companion".into(),
-                    format!(
-                        "Removes {pkg} for user {user}: its switches, its send journal and its permissions go with it. The live view and the Messages tab work over ADB only until it is installed again."
-                    ),
-                    "Uninstall".into(),
-                    AskAction::UninstallCompanion(pkg.to_owned(), user),
-                ));
+                *ask = Some(uninstall_ask(pkg, p.current_user.unwrap_or(0)));
             }
             if v.busy {
                 ui.spinner();

@@ -1032,8 +1032,36 @@ pub fn install(
     };
     packages::install_bytes(dev, &v.apk, opts, cancel, &mut |_, _| {})
         .map_err(|e| e.to_string())?;
-    log::info!("companion update: {from} → {to} installed");
-    Ok(format!("the companion is updated from {from} to {to}"))
+    // (what the phone has now, read back: "Success" alone is not taken as
+    // the update - the words name the version that is installed)
+    match read_phone(dev, false, cancel)? {
+        Some(p) if p.sha256 == v.apk_sha256 => {
+            log::info!("companion update: {from} → {to} installed");
+            Ok(format!("the companion is updated from {from} to {to}"))
+        }
+        Some(p) => Err(format!(
+            "the phone answered the install, but its companion is still {}, not {to}",
+            p.version
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "a build that is not known".into())
+        )),
+        None => Err(format!(
+            "the phone answered the install, but no companion is installed now ({to} was installed)"
+        )),
+    }
+}
+
+/// Whether the release this program carries (`carried`: the bundled APK,
+/// or the one downloaded by its pin) may go over the phone's companion: never
+/// over a newer one - a verified release from the companion's GitHub
+/// releases ([`install`]) or any other - since that is a downgrade (Android
+/// refuses it without `-d`, and an older companion is never put back here).
+/// None: it may; else the words.
+pub fn carried_refused(phone: Option<&OnPhone>, carried: Version) -> Option<String> {
+    let v = phone?.version.filter(|v| *v > carried)?;
+    Some(format!(
+        "the companion {v} on the phone is newer than the {carried} this program carries: it is kept (updates come from \"Companion updates\")"
+    ))
 }
 
 #[cfg(test)]
@@ -1207,6 +1235,22 @@ mod tests {
             ),
             Decision::Refused(_)
         ));
+    }
+
+    /// The carried release goes over an older or the same companion, or
+    /// none - never over a newer one (a verified release an update put on).
+    #[test]
+    fn the_carried_release_never_goes_over_a_newer_companion() {
+        let carried = Version(0, 4, 0);
+        assert_eq!(carried_refused(None, carried), None);
+        for same_or_older in [Version(0, 4, 0), Version(0, 3, 1)] {
+            let p = phone(Some(same_or_older), None);
+            assert_eq!(carried_refused(Some(&p), carried), None);
+        }
+        // a version that can't be told: Android's own check decides
+        assert_eq!(carried_refused(Some(&phone(None, None)), carried), None);
+        let e = carried_refused(Some(&phone(Some(Version(0, 4, 1)), None)), carried).unwrap();
+        assert!(e.contains("0.4.1") && e.contains("is kept"), "{e}");
     }
 
     #[test]

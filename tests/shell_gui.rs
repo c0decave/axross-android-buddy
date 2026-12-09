@@ -201,8 +201,14 @@ fn typing_and_every_kind_of_key_reach_the_phone() {
             .count()
             >= 2
     });
-    // Ctrl+C is egui's Copy: in a terminal it is the interrupt
-    h.event(Event::Copy);
+    // Ctrl+C: egui's Copy on Linux and Windows (egui-winit turns it into
+    // one), a plain key on macOS (Copy is ⌘C there) - the interrupt either way
+    let mac = cfg!(target_os = "macos");
+    if mac {
+        h.key_press_modifiers(Modifiers::CTRL, Key::C);
+    } else {
+        h.event(Event::Copy);
+    }
     h.key_press_modifiers(Modifiers::CTRL, Key::A);
     h.key_press(Key::ArrowUp);
     h.key_press(Key::F5);
@@ -210,7 +216,8 @@ fn typing_and_every_kind_of_key_reach_the_phone() {
     h.key_press_modifiers(Modifiers::CTRL, Key::ArrowRight);
     h.key_press(Key::Tab);
     h.key_press(Key::Escape);
-    // Alt+b: Meta (ESC b), its text not typed again
+    // Alt+b: Meta (ESC b), its text not typed again (macOS: Option types
+    // its own characters - no Meta there)
     h.event(Event::Key {
         key: Key::B,
         physical_key: None,
@@ -232,7 +239,6 @@ fn typing_and_every_kind_of_key_reach_the_phone() {
         ("Home", b"\x1b[H"),
         ("Ctrl+Right", b"\x1b[1;5C"),
         ("Tab", b"\t"),
-        ("Alt+b", b"\x1bb"),
         ("IME", "日本".as_bytes()),
     ] {
         assert!(
@@ -241,11 +247,16 @@ fn typing_and_every_kind_of_key_reach_the_phone() {
             String::from_utf8_lossy(&raw)
         );
     }
-    assert!(
-        !contains(&raw, b"\x1bbb"),
-        "Alt+b typed twice: {:?}",
-        String::from_utf8_lossy(&raw)
-    );
+    if !mac {
+        assert!(contains(&raw, b"\x1b\x1bb"), "Esc, then Alt+b as ESC b");
+        assert!(
+            !contains(&raw, b"\x1bbb"),
+            "Alt+b typed twice: {:?}",
+            String::from_utf8_lossy(&raw)
+        );
+    } else {
+        assert!(contains(&raw, b"\x1bb"), "Esc, then the text b");
+    }
     // still the terminal's focus: Tab and Escape did not move it
     assert!(app(&h).sessions[&key].shell.tabs[0].had_focus);
 }

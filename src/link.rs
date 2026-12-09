@@ -252,6 +252,24 @@ pub const SWITCH_FRESH: Duration = Duration::from_secs(1);
 /// mirror takes about half of one.)
 pub const INPUT_QUEUE_EXPIRY: Duration = Duration::from_secs(1);
 
+/// A piece of typing may wait this long here (the user's report after
+/// 0.2.1: on a slow phone typing stopped again and again - its pieces
+/// waited past [`INPUT_QUEUE_EXPIRY`] behind each other and were dropped,
+/// and the run held). Only where it can't land anywhere else than where
+/// the typing began: the companion checks it against the run's field right
+/// before it is typed, or the app in front - looked at just now - is the
+/// one the run began in ([`Supervisor::typing_may_wait`]). Taps, swipes and
+/// the other keys keep [`INPUT_QUEUE_EXPIRY`] (chaos BUG-15).
+pub const TYPING_QUEUE_EXPIRY: Duration = Duration::from_secs(5);
+
+/// Typing that waited longer than this is said to be behind (the view
+/// shows how far - every key still goes, in order).
+pub const TYPING_BEHIND: Duration = Duration::from_millis(700);
+
+/// The most text one piece carries when queued pieces are joined
+/// ([`coalesce_text`]): well under what one message to the phone takes.
+pub const TEXT_PIECE_MAX: usize = 1024;
+
 /// The fast mode's and the views' heartbeat (review 020-robustness M1): a
 /// helper silent this long is asked (PING), ...
 pub const HELPER_PING_AFTER: Duration = Duration::from_secs(2);
@@ -367,6 +385,13 @@ pub enum LinkEvent {
     Hid {
         keyboard: bool,
         gamepad: bool,
+    },
+    /// Typing's state, said when it changes: how far behind the typed
+    /// pieces go (ms; 0: in time), and whether the run is held (nothing
+    /// more is typed until the user clicks into the view).
+    Typing {
+        behind_ms: u32,
+        held: bool,
     },
 }
 
@@ -544,6 +569,13 @@ impl LinkHandle {
         self.cmds.try_send((Instant::now(), c)).is_ok()
     }
 
+    /// A command made at `at` (its wait counts from then), or - the queue
+    /// full - the command back, for the caller to keep and send later in
+    /// its order: input is never dropped on the way here.
+    pub fn try_send_at(&self, at: Instant, c: Cmd2) -> Result<(), Cmd2> {
+        self.cmds.try_send((at, c)).map_err(|e| e.into_inner().1)
+    }
+
     pub fn stop(&self) {
         self.cancel.cancel();
     }
@@ -599,11 +631,15 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             run_field: None,
             run_broken: false,
             run_password: String::new(),
+            run_app: None,
+            typing_last: None,
+            typing_said: (0, false),
             enter_told: std::collections::BTreeSet::new(),
             inst: None,
             stale: false,
             no_session: None,
             own_checked: None,
+            front_watch: None,
             h264_off: None,
             hid_open: (false, false),
             want_pad: false,
@@ -706,6 +742,14 @@ struct Supervisor {
     run_field: Option<remote::Field>,
     run_broken: bool,
     run_password: String,
+    /// The app in front when this typing run's first piece went (as looked
+    /// at then): a later piece may wait longer only into the same app
+    /// ([`Supervisor::typing_may_wait`]).
+    run_app: Option<String>,
+    /// The last piece of typing that went: when, and how long it waited.
+    typing_last: Option<(Instant, Duration)>,
+    /// What the view was last told of typing (behind ms, held).
+    typing_said: (u32, bool),
     /// The apps told once that the phone can't confirm a send by Enter
     /// (buddy review "messages", CM-M1 / MR-L4).
     enter_told: std::collections::BTreeSet<String>,
@@ -719,8 +763,13 @@ struct Supervisor {
     /// just "needs the companion" (the user's U1).
     no_session: Option<String>,
     /// The companion's own screen was in front (or not) when last looked
-    /// at, and when: typing does not ask again per key.
-    own_checked: Option<(Instant, bool)>,
+    /// at, and when: typing does not ask again per key. With the app seen
+    /// then (None: no look answered - the last one known was used).
+    own_checked: Option<OwnLook>,
+    /// The window in front looked at by `dumpsys` on a worker of its own
+    /// while the user steers the phone (no companion that says it): input
+    /// does not wait for the look ([`FrontWatch`]).
+    front_watch: Option<FrontWatch>,
     /// H.264 could not be decoded here (why): JPEG for the rest of this
     /// view (crate::media's decoder gave it up).
     h264_off: Option<String>,
@@ -729,6 +778,112 @@ struct Supervisor {
     hid_open: (bool, bool),
     want_pad: bool,
     pad_stop: Option<Arc<AtomicBool>>,
+}
+
+/// A look at the window in front: when it began and ended, whether it was
+/// the companion's own screen, the app seen (None: no look answered).
+#[derive(Clone, Debug)]
+struct OwnLook {
+    started: Instant,
+    ended: Instant,
+    own: bool,
+    seen: Option<String>,
+}
+
+/// A look at the window in front is used for input it ended at most this
+/// long before (as before the front watch: the guard's own freshness).
+pub const OWN_LOOK_FRESH: Duration = Duration::from_millis(300);
+/// ... and for a piece of an ongoing typing run one begun at most this long
+/// before: a run's pieces open no other screen (a tap, Back or Tab ends the
+/// run), and `dumpsys window` itself takes up to [`ADB_FRONT_TIMEOUT`].
+pub const OWN_LOOK_TYPING: Duration = Duration::from_millis(1200);
+/// The front watch keeps looking this long after the last input.
+const FRONT_WATCH_FOR: Duration = Duration::from_secs(5);
+/// `dumpsys window windows`'s time limit.
+const ADB_FRONT_TIMEOUT: Duration = Duration::from_millis(700);
+
+impl OwnLook {
+    fn fresh(&self, typing: bool) -> bool {
+        self.ended.elapsed() < OWN_LOOK_FRESH
+            || (typing && self.started.elapsed() < OWN_LOOK_TYPING)
+    }
+}
+
+/// The window in front by `dumpsys window windows`, looked at over and over
+/// on a worker of its own while the user steers the phone (for
+/// [`FRONT_WATCH_FOR`] after each input): the link's input then does not
+/// wait for a look that takes a real phone 100-700 ms (the user's report
+/// after 0.2.1: typing stopped, input to picture was slow). Ends with the
+/// link.
+struct FrontWatch {
+    latest: Arc<Mutex<Option<OwnLook>>>,
+    until: Arc<Mutex<Instant>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl FrontWatch {
+    fn start(jobs: &Jobs, dev: Device, cancel: &Cancel) -> FrontWatch {
+        let w = FrontWatch {
+            latest: Arc::new(Mutex::new(None)),
+            until: Arc::new(Mutex::new(Instant::now())),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let (latest, until, stop, cancel) = (
+            w.latest.clone(),
+            w.until.clone(),
+            w.stop.clone(),
+            cancel.clone(),
+        );
+        // gui-worker: the front watch's own job
+        jobs.spawn("front-watch", move |_| {
+            while !stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
+                if Instant::now() >= *until.lock().unwrap() {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                let started = Instant::now();
+                let seen = adb_foreground(&dev);
+                *latest.lock().unwrap() = Some(OwnLook {
+                    started,
+                    ended: Instant::now(),
+                    own: false,
+                    seen,
+                });
+                // (a look every 250 ms at most - back to back on a phone
+                // slower than that)
+                let next = started + Duration::from_millis(250);
+                if let Some(d) = next.checked_duration_since(Instant::now()) {
+                    thread::sleep(d);
+                }
+            }
+        });
+        w
+    }
+
+    // gui-worker: the link's thread (own_screen)
+    fn want(&self, for_: Duration) {
+        *self.until.lock().unwrap() = Instant::now() + for_;
+    }
+
+    // gui-worker: the link's thread (own_screen)
+    fn latest(&self) -> Option<OwnLook> {
+        self.latest.lock().unwrap().clone()
+    }
+
+    /// A look made elsewhere (newer than the watch's): kept as the latest.
+    // gui-worker: the link's thread (own_screen)
+    fn put(&self, l: OwnLook) {
+        let mut g = self.latest.lock().unwrap();
+        if g.as_ref().is_none_or(|o| o.started < l.started) {
+            *g = Some(l);
+        }
+    }
+}
+
+impl Drop for FrontWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+    }
 }
 
 enum Outcome {
@@ -1553,12 +1708,52 @@ impl Supervisor {
             while let Ok(c) = self.cmds.try_recv() {
                 all.push(c);
             }
-            for (at, c) in coalesce_moves(coalesce_keys(all)) {
+            for (at, c) in coalesce_moves(coalesce_keys(coalesce_text(all))) {
                 self.cmd_at(at, c);
             }
         }
+        self.say_typing();
         self.fast_timed();
         self.check_phone_rec();
+    }
+
+    /// Typing's state to the view when it changed: behind (in steps of a
+    /// quarter second, so it is not said per piece), held.
+    fn say_typing(&mut self) {
+        let behind = match self.typing_last {
+            // (a backlog's last piece said long ago: in time again)
+            Some((at, waited))
+                if waited >= TYPING_BEHIND && at.elapsed() < Duration::from_secs(3) =>
+            {
+                (waited.as_millis().min(60_000) as u32).div_ceil(250) * 250
+            }
+            _ => 0,
+        };
+        let now = (behind, self.run_broken);
+        if now != self.typing_said {
+            self.typing_said = now;
+            self.emit(LinkEvent::Typing {
+                behind_ms: behind,
+                held: self.run_broken,
+            });
+        }
+    }
+
+    /// Whether a piece of typing may wait up to [`TYPING_QUEUE_EXPIRY`]: it
+    /// can only land where the typing began. The companion checks it
+    /// against the run's field right before it is typed (a checked run), or
+    /// the app in front - looked at just now ([`Supervisor::own_screen`]) -
+    /// is the one this run began in. Else [`INPUT_QUEUE_EXPIRY`] holds.
+    fn typing_may_wait(&self) -> bool {
+        if self.fast.is_none() && self.can_control() && self.info.focus {
+            return true;
+        }
+        let seen = self
+            .own_checked
+            .as_ref()
+            .filter(|l| l.fresh(true))
+            .and_then(|l| l.seen.as_ref());
+        matches!((&self.run_app, seen), (Some(a), Some(b)) if a == b && !a.is_empty())
     }
 
     /// The display's pixels for a fraction of the picture.
@@ -1708,28 +1903,67 @@ impl Supervisor {
     /// Whether the companion's own screen is in front (its switches): the
     /// computer never taps, types or presses keys there - those switches
     /// are turned on by the phone's user, on the phone (012-security L4).
-    fn own_screen(&mut self) -> bool {
-        if let Some((at, own)) = self.own_checked
-            && at.elapsed() < Duration::from_millis(300)
+    ///
+    /// `typing`: a piece of an ongoing typing run (it can't open another
+    /// screen - a tap, Back or Tab would have ended the run): a look by
+    /// `dumpsys` begun within [`OWN_LOOK_TYPING`] will do. Anything else
+    /// takes a look ended within [`OWN_LOOK_FRESH`], as before.
+    fn own_screen(&mut self, typing: bool) -> bool {
+        if let Some(l) = &self.own_checked
+            && l.fresh(typing)
         {
-            return own;
+            return l.own;
         }
         // (the window in front, never input.focus: that is the typing
         // run's own binding to its field)
+        let started = Instant::now();
         let p = match self.control.as_ref().filter(|c| c.is_open()) {
             Some(c) if self.info.foreground => remote::foreground(c).ok(),
             _ => None,
         };
         // (no companion session that says it - ADB input, a companion
         // without window.foreground, an answer that did not come: the
-        // window in front as `dumpsys window windows` says, read on the
-        // link's thread - 012-confirmation N3)
-        let p = p
-            .or_else(|| adb_foreground(&self.dev))
-            .unwrap_or_else(|| self.foreground.clone());
+        // window in front as `dumpsys window windows` says - looked at
+        // ahead by the front watch while the user steers the phone, else
+        // here on the link's thread - 012-confirmation N3)
+        let (seen, started, ended) = match p {
+            Some(p) => (Some(p), started, Instant::now()),
+            None => self.adb_front(typing),
+        };
+        let p = seen.clone().unwrap_or_else(|| self.foreground.clone());
         let own = p == setup::PACKAGE || p == setup::DEBUG_PACKAGE;
-        self.own_checked = Some((Instant::now(), own));
+        self.own_checked = Some(OwnLook {
+            started,
+            ended,
+            own,
+            seen,
+        });
         own
+    }
+
+    /// The window in front by `dumpsys`: the front watch's look when it is
+    /// fresh enough ([`OwnLook::fresh`]), else one made now (and the watch
+    /// asked to keep looking while the user steers the phone).
+    fn adb_front(&mut self, typing: bool) -> (Option<String>, Instant, Instant) {
+        let w = self
+            .front_watch
+            .get_or_insert_with(|| FrontWatch::start(&self.jobs, self.dev.clone(), &self.cancel));
+        w.want(FRONT_WATCH_FOR);
+        if let Some(l) = w.latest()
+            && l.fresh(typing)
+        {
+            return (l.seen, l.started, l.ended);
+        }
+        let started = Instant::now();
+        let seen = adb_foreground(&self.dev);
+        let ended = Instant::now();
+        w.put(OwnLook {
+            started,
+            ended,
+            own: false,
+            seen: seen.clone(),
+        });
+        (seen, started, ended)
     }
 
     /// Why a tap can't go: the companion is there, its control is not.
@@ -1750,6 +1984,7 @@ impl Supervisor {
     /// or comes while the picture is stale is dropped and said - never
     /// done later on whatever the screen shows by then (chaos BUG-15).
     fn cmd_at(&mut self, at: Instant, c: Cmd2) {
+        let began = Instant::now();
         // (nothing the computer types, taps or presses reaches the
         // companion's own switches: 012-security L4)
         if matches!(
@@ -1762,7 +1997,7 @@ impl Supervisor {
                 | Cmd2::Text(_)
                 | Cmd2::Paste(_)
                 | Cmd2::Enter { .. }
-        ) && self.own_screen()
+        ) && self.own_screen(c.is_typing() && self.run_app.is_some() && !self.run_broken)
         {
             let what = c.input_name().unwrap_or("Input");
             if c.is_typing() {
@@ -1771,13 +2006,22 @@ impl Supervisor {
             self.emit(LinkEvent::Done(what.into(), Err(OWN_SCREEN.into())));
             return;
         }
+        let typing = c.is_typing();
+        let mut waited = Duration::ZERO;
         if let Some(what) = c.input_name() {
             // (measured after the look at the screen in front: that look
             // may wait on the phone too - input is never done late)
-            let waited = at.elapsed();
+            waited = at.elapsed();
+            // (typing may wait longer where it can only land where it
+            // began - TYPING_QUEUE_EXPIRY; everything else: BUG-15's limit)
+            let limit = if typing && !self.run_broken && self.typing_may_wait() {
+                TYPING_QUEUE_EXPIRY
+            } else {
+                INPUT_QUEUE_EXPIRY
+            };
             let why = if self.stale {
                 Some("input paused: the phone does not answer - not done".to_owned())
-            } else if waited > INPUT_QUEUE_EXPIRY {
+            } else if waited > limit {
                 Some(format!(
                     "dropped: it waited {} ms for the phone - input is never done late",
                     waited.as_millis()
@@ -1788,10 +2032,16 @@ impl Supervisor {
             if let Some(why) = why {
                 // a dropped piece of typing (or its Enter, or an editing
                 // key) is a hole in the message: the rest is not typed and
-                // Enter is held, as after a refusal (review 5, N5-M2)
-                let why = if c.is_typing() {
+                // Enter is held, as after a refusal (review 5, N5-M2). A
+                // dropped tap (or Back, Home, ...) chose a field or a
+                // screen the phone never got: typing after it would go to
+                // the one before - held too, until the user clicks again
+                let why = if typing {
                     self.hold_run();
                     format!("{why}: {HELD}")
+                } else if c.ends_run() {
+                    self.hold_run();
+                    format!("{why}: {HELD_AFTER}")
                 } else {
                     why
                 };
@@ -1799,7 +2049,26 @@ impl Supervisor {
                 return;
             }
         }
+        let held = self.run_broken;
+        let named = c.input_name().is_some();
+        let checked = Instant::now();
         self.cmd(c);
+        if named {
+            // (for the view's "input to picture" by stage)
+            self.media.input_marks.push(crate::media::InputMark {
+                made: at,
+                began,
+                checked,
+                done: Instant::now(),
+            });
+        }
+        if typing && !held && !self.run_broken {
+            self.typing_last = Some((Instant::now(), waited));
+            // (the run's app: what was in front at its first piece)
+            if self.run_app.is_none() {
+                self.run_app = self.own_checked.as_ref().and_then(|l| l.seen.clone());
+            }
+        }
     }
 
     fn cmd(&mut self, c: Cmd2) {
@@ -2037,7 +2306,11 @@ impl Supervisor {
                     return (what, Err(format!("{action}: not in the fast mode")));
                 }
             },
-            Cmd2::Text(t) | Cmd2::Paste(t) => msgs.push(Control::Text(t)),
+            // (a TEXT carries at most 4096 bytes: longer text in pieces,
+            // never cut)
+            Cmd2::Text(t) | Cmd2::Paste(t) => {
+                msgs.extend(text_chunks(&t, 4096).into_iter().map(Control::Text))
+            }
             // (Shift+Enter: META_SHIFT_ON)
             Cmd2::Enter { shift } => msgs.extend(key(66, if shift { 1 } else { 0 })),
             Cmd2::Hid(h) => {
@@ -2221,6 +2494,7 @@ impl Supervisor {
     fn end_run(&mut self) {
         self.run_field = None;
         self.run_broken = false;
+        self.run_app = None;
         wipe(&mut self.run_password);
     }
 
@@ -3351,9 +3625,7 @@ fn adb_foreground(dev: &Device) -> Option<String> {
     // (input is never done late - INPUT_QUEUE_EXPIRY counts this look
     // too: a phone slower than this keeps the last app seen)
     let c = Cmd::new("dumpsys").lit("window").lit("windows");
-    let o = dev
-        .run_ok(&c, &Ctl::timeout(Duration::from_millis(700)))
-        .ok()?;
+    let o = dev.run_ok(&c, &Ctl::timeout(ADB_FRONT_TIMEOUT)).ok()?;
     window_focus(&o.stdout_text())
 }
 
@@ -3403,6 +3675,9 @@ fn global_key(action: &str) -> Option<u32> {
 const HELD: &str =
     "the rest of this typing was not typed and Enter is held - click into the view to type again";
 
+/// What is said when a dropped tap (or Back, Home, ...) holds typing.
+const HELD_AFTER: &str = "typing is held too (where it would go is not sure any more) - click into the view to type again";
+
 const KEY_BACKSPACE: u32 = 67;
 
 /// The most repeats of one key sent as one command.
@@ -3448,6 +3723,43 @@ pub fn coalesce_keys(cmds: Vec<(Instant, Cmd2)>) -> Vec<(Instant, Cmd2)> {
             }
         }
         out.push((at, c));
+    }
+    out
+}
+
+/// Queued pieces of typed text that follow each other made one, up to
+/// [`TEXT_PIECE_MAX`] bytes, timed by the first (its wait counts): one
+/// call to the phone instead of one per piece - typing faster than the
+/// phone takes a piece no longer queues up (the user's report after
+/// 0.2.1). Everything else keeps its place and order; nothing is lost.
+pub fn coalesce_text(cmds: Vec<(Instant, Cmd2)>) -> Vec<(Instant, Cmd2)> {
+    let mut out: Vec<(Instant, Cmd2)> = Vec::with_capacity(cmds.len());
+    for (at, c) in cmds {
+        if let Cmd2::Text(t) = &c
+            && let Some((_, Cmd2::Text(last))) = out.last_mut()
+            && last.len() + t.len() <= TEXT_PIECE_MAX
+        {
+            last.push_str(t);
+            continue;
+        }
+        out.push((at, c));
+    }
+    out
+}
+
+/// Text in pieces of at most `max` bytes, cut between characters only
+/// (`max` at least 4: one character fits).
+pub fn text_chunks(t: &str, max: usize) -> Vec<String> {
+    let max = max.max(4);
+    let mut out = Vec::new();
+    let mut rest = t;
+    while !rest.is_empty() {
+        let mut end = rest.len().min(max);
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push(rest[..end].to_owned());
+        rest = &rest[end..];
     }
     out
 }

@@ -139,6 +139,58 @@ Quit asks, whatever the key.
   All and its Quit item; the Dock's Quit and logging out still quit
   without the question.
 
+### Typing into the live view
+
+Typing on a slow phone stopped again and again (the user's report after
+0.2.1): every piece of typing waited for the one before it, each a call
+to the phone (100-500 ms through the companion or `adb shell input`); past
+1 s a piece was dropped ("dropped: it waited N ms for the phone") and the
+rest of the run held until a click. On the fake phone, typing a terminal
+command line at ~10 keys a second (bursts of 20 at 25 a second), 14 of 127
+keys arrived through a companion whose insert takes 150 ms, 5 of 127 by
+`adb shell input` (250 ms a call). Now all of them arrive, once and in
+order:
+
+- **Pieces joined:** typed text waiting in the link's queue goes as one
+  piece (one call) instead of one per piece, up to 1 KiB.
+- **Typing may wait longer, where it can't land elsewhere:** a piece of a
+  typing run goes up to 5 s late (`TYPING_QUEUE_EXPIRY`; taps, swipes and
+  the other keys keep the 1 s limit of chaos BUG-15) - when the companion
+  checks it against the run's field right before it is typed, or the app
+  in front, looked at just now, is the one the run began in. Past that a
+  piece is dropped and the run held, as before (no message with a hole,
+  review 5 N5-M2). A tap (or Back, Home, ...) dropped as late now holds
+  typing too: it would go to the field the tap meant to leave.
+- **Said in the view:** "Typing is N s behind: the phone is slow - every
+  key still goes, in order", and while a run is held, that a click into
+  the view types again.
+- **Never dropped on the way:** keys the link's queue has no room for wait
+  in the window, in order, said as "N key(s) wait here"; before, they were
+  dropped without a word.
+- **The look at the window in front** (the guard for the companion's own
+  screen) by `dumpsys window windows` - the fast mode, ADB input - is made
+  ahead on a worker while the user types or taps, instead of on the
+  link's thread before each piece (100-700 ms on a phone): typing in the
+  fast mode went from 318 ms to 85 ms (median, fake phone with a 600 ms
+  `dumpsys`). Taps and keys use a look ended at most 300 ms before, as
+  before; a piece of an ongoing typing run one begun at most 1.2 s before.
+- **The focus** stays on the view in the narrow and the wide layout (its
+  id no longer depends on the layout); an input method's committed text
+  (a dead key's accent) is typed too.
+- **The fast mode's TEXT** carries at most 4096 bytes: a longer paste goes
+  in pieces instead of being cut.
+
+### Input to picture, by stage
+
+"Input to picture" now counts to the first picture that came after the
+phone was asked (a picture already on its way said nothing about the
+input), and is told by stage: the wait here, the look at the window in
+front, the call that injects the input, the phone (the app's redraw,
+capture, encoding and the way here), decoding and showing. On the fake
+phone everything on this computer's side - wait, decode, show - takes
+under 25 ms; the rest is the phone's. The companion's encoder had no
+latency settings (companion branch `low-latency-mirror`).
+
 ### The ADB helpers from the companion's APK
 
 - The companion 0.4.0 carries the code of the three ADB helpers (the

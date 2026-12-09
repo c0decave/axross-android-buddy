@@ -395,6 +395,11 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         .commands
         .push(words.iter().map(|w| s(w)).collect::<Vec<_>>().join(" "));
     let ph = &slot.phone;
+    // (the phone's own time for the command: the typing tests' latency)
+    let delay = ph.lock().unwrap().cmd_delay_ms.get(&name).copied();
+    if let Some(ms) = delay.filter(|ms| *ms > 0) {
+        thread::sleep(Duration::from_millis(ms));
+    }
     // (the switches, the screen-off helper, bug reports: crate::tools)
     if let Some(r) = crate::tools::run(slot, &name, args, sink) {
         return r;
@@ -639,6 +644,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 b.touch();
             }
             let a: Vec<String> = args.iter().map(|x| s(x)).collect();
+            ph.lock()
+                .unwrap()
+                .input_log
+                .push((std::time::Instant::now(), a.join(" ")));
             let r = match ph.lock().unwrap().keyguard.as_mut() {
                 Some(k) => k.input(&a),
                 None => Ok(()),

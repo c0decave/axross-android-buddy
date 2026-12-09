@@ -120,7 +120,89 @@ pub struct Media {
     /// JPEG (the companion) or ends the fast mode, and says so. Cleared by
     /// a new decoder.
     pub h264_broken: Watch<Option<String>>,
+    /// The last inputs' times through the link (the view's "input to
+    /// picture" by stage).
+    pub input_marks: InputMarks,
     seq: Arc<AtomicU64>,
+}
+
+/// One input's way through the link: made (in the window), taken by the
+/// link, the look at the window in front done (the guard), the call that
+/// injects it on the phone answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InputMark {
+    pub made: Instant,
+    pub began: Instant,
+    pub checked: Instant,
+    pub done: Instant,
+}
+
+/// "Input to picture" by stage, in ms: waiting (in the window and the
+/// link's queue), the look at the window in front, the call that injects
+/// it, the phone (the app's redraw, capture, encoding, the way here - from
+/// the call's answer to the picture's last byte here), decoding, showing
+/// (from the picture ready to the frame that shows it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputStages {
+    pub total: u32,
+    pub wait: u32,
+    pub look: u32,
+    pub inject: u32,
+    pub phone: u32,
+    pub decode: u32,
+    pub show: u32,
+}
+
+impl InputStages {
+    /// The stages of the input made at `mark.made`, its picture's bytes
+    /// here at `arrived`, ready at `ready`, shown at `shown`.
+    pub fn of(mark: &InputMark, arrived: Instant, ready: Instant, shown: Instant) -> InputStages {
+        let ms =
+            |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis().min(600_000) as u32;
+        InputStages {
+            total: ms(mark.made, shown),
+            wait: ms(mark.made, mark.began),
+            look: ms(mark.began, mark.checked),
+            inject: ms(mark.checked, mark.done),
+            // (a picture may come while the call still waits for its answer
+            // - a gesture is answered when it has played)
+            phone: ms(mark.done, arrived),
+            decode: ms(arrived.max(mark.made), ready),
+            show: ms(ready.max(mark.made), shown),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        format!(
+            "wait {} · look {} · inject {} · phone {} · decode {} · show {}",
+            self.wait, self.look, self.inject, self.phone, self.decode, self.show
+        )
+    }
+}
+
+/// The last few [`InputMark`]s (shared by the link and the window).
+#[derive(Clone, Default)]
+pub struct InputMarks(Arc<std::sync::Mutex<std::collections::VecDeque<InputMark>>>);
+
+impl InputMarks {
+    const KEEP: usize = 32;
+
+    // gui-worker: the link's thread (each input it did)
+    pub fn push(&self, m: InputMark) {
+        let mut q = self.0.lock().unwrap();
+        if q.len() >= Self::KEEP {
+            q.pop_front();
+        }
+        q.push_back(m);
+    }
+
+    /// The mark of the input made at `made`.
+    pub fn find(&self, made: Instant) -> Option<InputMark> {
+        // (the link holds this lock only to push a mark: never across a
+        // call)
+        let q = self.0.lock().unwrap(); // gui-ok: held by the link only to push one mark
+        q.iter().rev().find(|m| m.made == made).copied()
+    }
 }
 
 impl Media {
@@ -133,6 +215,7 @@ impl Media {
             black_since: Watch::new(None, None),
             clock: Watch::new(None, None),
             h264_broken: Watch::new(None, None),
+            input_marks: InputMarks::default(),
             seq: Arc::new(AtomicU64::new(0)),
         }
     }

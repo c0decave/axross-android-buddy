@@ -57,6 +57,14 @@ pub struct FakeCompanion {
     pub frames: Arc<Vec<Vec<u8>>>,
     pub frame_size: (u32, u32),
     pub inputs: Vec<(String, Value)>,
+    /// Each call of a method named here takes this long on the phone (its
+    /// answer comes that much later; the method's own check of
+    /// `not_after_ms` is made as it arrives, as the companion does): a
+    /// real phone's accessibility work, the typing tests' latency.
+    pub call_delay_ms: std::collections::BTreeMap<String, u64>,
+    /// Every `input.*` and `window.foreground` call as it was answered:
+    /// when, the method, its parameters, whether it was done (ok).
+    pub input_log: Vec<(std::time::Instant, String, Value, bool)>,
     pub clipboard: Option<String>,
     pub streams_started: u32,
     /// The screen additions (screen.lowlatency, screen.adapt, screen.clock,
@@ -307,6 +315,8 @@ impl FakeCompanion {
             frames: Arc::new(frames),
             frame_size: (w, h),
             inputs: Vec::new(),
+            call_delay_ms: std::collections::BTreeMap::new(),
+            input_log: Vec::new(),
             clipboard: None,
             streams_started: 0,
             stream_extras: false,
@@ -1605,6 +1615,21 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 },
                 _ => err(&id, "unknown_method", Value::Null),
             };
+            // (the phone's own time for the call: its answer waits)
+            if let Some(ms) = c.call_delay_ms.get(&method).copied().filter(|ms| *ms > 0) {
+                thread::sleep(Duration::from_millis(ms));
+            }
+            if method.starts_with("input.") || method == "window.foreground" {
+                let done = !reply.windows(10).any(|w| w == b"\"ok\":false");
+                if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                    cc.input_log.push((
+                        std::time::Instant::now(),
+                        method.clone(),
+                        params.clone(),
+                        done,
+                    ));
+                }
+            }
             if ctrl_tx.send(reply).is_err() {
                 return Ok(());
             }

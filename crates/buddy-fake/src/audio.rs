@@ -255,8 +255,15 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     };
     let sdk = sdk(slot);
     let result = (|| -> io::Result<()> {
+        // (run from a companion APK - no jar to delete - its protocol is
+        // the phone's apk_helper_protocol)
+        let protocol = if args.contains_key("cleanup") {
+            1
+        } else {
+            slot.phone.lock().unwrap().apk_helper_protocol
+        };
         let mut hello = b"AXAU".to_vec();
-        hello.extend_from_slice(&1u16.to_be_bytes());
+        hello.extend_from_slice(&protocol.to_be_bytes());
         let caps: u16 = if sdk >= 33 { 1 | 2 | 4 } else { 2 | 4 };
         hello.extend_from_slice(&caps.to_be_bytes());
         hello.extend_from_slice(version.as_bytes());

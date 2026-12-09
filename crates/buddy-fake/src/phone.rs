@@ -214,6 +214,9 @@ pub struct Phone {
     /// `sha256sum` of these paths hashes these bytes instead of the file's
     /// (a file that changed after it was hashed: what is read back differs).
     pub sha_as: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The protocol a helper started from a companion APK speaks (its
+    /// HELLO, display's READY): 1, or another - a newer companion's.
+    pub apk_helper_protocol: u16,
     /// The CPU cores `/proc/stat`, `ps` and the cpufreq files show
     /// (crate::health).
     pub cpus: u16,
@@ -514,6 +517,7 @@ impl Phone {
             swap_at_hash: None,
             helper_runs: Vec::new(),
             sha_as: BTreeMap::new(),
+            apk_helper_protocol: 1,
             cpus: 8,
             health_reads: 0,
             df: None,

@@ -114,6 +114,8 @@ pub struct FakeTools {
     /// Helpers started, and the ones running now.
     pub display_starts: u32,
     pub display_running: u32,
+    /// The arguments of the helper's last start.
+    pub display_args: String,
     /// Activities opened with `am start -a <action>`.
     pub opened: Vec<String>,
     pub bugreport: FakeBugreport,
@@ -135,6 +137,7 @@ impl Default for FakeTools {
             display_wake: false,
             display_starts: 0,
             display_running: 0,
+            display_args: String::new(),
             opened: Vec::new(),
             bugreport: FakeBugreport::default(),
         }
@@ -407,6 +410,7 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
         };
         p.helper_runs
             .push((DISPLAY_MAIN.to_owned(), jar.to_owned()));
+        p.tools.display_args = args.join(" ");
         let own = apk_version.unwrap_or_else(|| p.tools.display_version.clone());
         if kv.get("version") != Some(&own.as_str()) {
             let v = own;
@@ -441,7 +445,12 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
         Some(v) if v >= 34 => "display-control",
         _ => "surface-control",
     };
-    let r = display_loop(slot, way, sink);
+    let protocol = if kv.contains_key("cleanup") {
+        1
+    } else {
+        ph.lock().unwrap().apk_helper_protocol
+    };
+    let r = display_loop(slot, way, protocol, sink);
     // the end, however it came: the helper (or its guard) turns the display on
     let mut p = ph.lock().unwrap();
     p.tools.display_running -= 1;
@@ -452,9 +461,9 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
     r
 }
 
-fn display_loop(slot: &Slot, way: &str, sink: &mut dyn Sink) -> io::Result<i32> {
+fn display_loop(slot: &Slot, way: &str, protocol: u16, sink: &mut dyn Sink) -> io::Result<i32> {
     let ph = &slot.phone;
-    sink.out(format!("READY 1 {way}\n").as_bytes())?;
+    sink.out(format!("READY {protocol} {way}\n").as_bytes())?;
     let mut line = Vec::new();
     let mut b = [0u8; 64];
     loop {

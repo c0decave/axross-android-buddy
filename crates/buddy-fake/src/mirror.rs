@@ -445,8 +445,15 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
         if uhid && control {
             caps |= 0x200;
         }
+        // (run from a companion APK - no jar to delete - its protocol is
+        // the phone's apk_helper_protocol)
+        let protocol = if args.contains_key("cleanup") {
+            1
+        } else {
+            slot.phone.lock().unwrap().apk_helper_protocol
+        };
         let mut hello = b"AXMR".to_vec();
-        hello.extend_from_slice(&1u16.to_be_bytes());
+        hello.extend_from_slice(&protocol.to_be_bytes());
         hello.extend_from_slice(&caps.to_be_bytes());
         hello.extend_from_slice(version.as_bytes());
         peer.send(&packet(1, 0, 0, &hello))?;

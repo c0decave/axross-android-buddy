@@ -74,6 +74,17 @@ fn denied_in(list: &[&str], sha256: &str) -> bool {
     list.iter().any(|d| d.eq_ignore_ascii_case(sha256))
 }
 
+/// Whether *sha256* (hex) is denied: [`DENIED_APKS`], and in a debug
+/// build's tests also `BUDDY_HELPER_APK_TEST_DENY` (digests, `,` between).
+pub fn denied(sha256: &str) -> bool {
+    if denied_in(DENIED_APKS, sha256) {
+        return true;
+    }
+    cfg!(debug_assertions)
+        && std::env::var("BUDDY_HELPER_APK_TEST_DENY")
+            .is_ok_and(|v| denied_in(&v.split(',').map(str::trim).collect::<Vec<_>>(), sha256))
+}
+
 /// The most APK digests whose certificate is remembered as checked.
 const MAX_CHECKED: usize = 16;
 
@@ -317,7 +328,7 @@ pub fn from_companion(dev: &Device, h: &Helper, cancel: &Cancel) -> Result<Place
         "the phone has no sha256sum to check the companion's APK with right before the start",
     )?;
     let digest = setup::digest_bytes(&have).ok_or("sha256sum gave no digest")?;
-    if denied_in(DENIED_APKS, &have) {
+    if denied(&have) {
         return Err(format!(
             "the companion on the phone is a release whose helpers are not run (SHA-256 {have})"
         ));

@@ -213,8 +213,13 @@ impl Store {
     /// The file at `path` (made 0600 when new) opened with `master`.
     pub fn open(path: &Path, device: &str, master: &Master) -> Result<Store, OpenError> {
         crate::fsperm::private_file(path).map_err(|e| OpenError::Io(e.to_string()))?;
+        // (SQLite's NOFOLLOW refuses a link anywhere in the path - macOS's
+        // /var -> /private/var, a linked home: the folder's own path is
+        // resolved first; the folder and the file themselves were checked
+        // above to be no links)
+        let real = real_path(path).map_err(|e| OpenError::Io(e.to_string()))?;
         let conn = Connection::open_with_flags(
-            path,
+            &real,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
@@ -779,6 +784,18 @@ fn insert<T: Serialize>(
     Ok(())
 }
 
+/// The file's path with its folder's links resolved (Unix; Windows has
+/// none of SQLite's NOFOLLOW checks).
+fn real_path(path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+            return Ok(std::fs::canonicalize(dir)?.join(name));
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
 /// SQLite's defences on: no schema trusted to run functions, no writable
 /// schema, no extension loading (libsqlite3-sys compiles it in).
 fn harden(c: &Connection) -> rusqlite::Result<()> {
@@ -1108,6 +1125,24 @@ mod tests {
             Store::open(&p, "dev", &master()),
             Err(OpenError::Corrupt(_))
         ));
+    }
+
+    /// A folder reached through a link higher up (macOS's /var ->
+    /// /private/var, a linked home) opens - SQLite's NOFOLLOW is kept for
+    /// the file itself.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_parent_folder_opens() {
+        let p = tmp("linked");
+        let real = p.parent().unwrap().to_path_buf();
+        let link = real.with_file_name(format!(
+            "{}-link",
+            real.file_name().unwrap().to_string_lossy()
+        ));
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let s = Store::open(&link.join("cache").join("x.db"), "dev", &master());
+        assert!(s.is_ok(), "{:?}", s.err());
     }
 
     /// Rows without a key check: not taken as ours.

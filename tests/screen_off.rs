@@ -25,7 +25,9 @@ fn helper() {
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("buddy-display-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let jar = dir.join("axross-adb-display-0.3.1.jar");
+        let jar = dir.join(axross_android_buddy::display::jar_name(
+            axross_android_buddy::display::DISPLAY_RELEASE,
+        ));
         std::fs::write(&jar, buddy_fake::tools::DISPLAY_JAR).unwrap();
         let pin = axross_android_buddy::display::hex(&axross_android_buddy::companion_get::sha256(
             buddy_fake::tools::DISPLAY_JAR,
@@ -297,7 +299,7 @@ fn a_refusing_or_wrong_helper_is_said() {
         let p = f.phone(id);
         let mut p = p.lock().unwrap();
         p.tools.display_fails = None;
-        p.tools.display_version = "0.4.0".into();
+        p.tools.display_version = "0.9.9".into();
     }
     want(&mut g, &key, true);
     g.until(Duration::from_secs(10), "the version said", |a| {
@@ -306,7 +308,7 @@ fn a_refusing_or_wrong_helper_is_said() {
             .screen_off
             .failed
             .as_ref()
-            .is_some_and(|f| f.contains("version 0.4.0"))
+            .is_some_and(|f| f.contains("version 0.9.9"))
     });
     assert!(!off(&f, id));
     assert_eq!(jars_left(&f, id), 0);

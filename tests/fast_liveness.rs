@@ -57,7 +57,9 @@ fn helper_jar() {
     ONCE.get_or_init(|| {
         let dir = std::env::temp_dir().join(format!("buddy-liveness-jar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let jar = dir.join("axross-adb-mirror-0.3.1.jar");
+        let jar = dir.join(axross_android_buddy::fastmode::jar_name(
+            axross_android_buddy::fastmode::MIRROR_RELEASE,
+        ));
         std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
         // SAFETY: set once, before any worker reads them
         unsafe {

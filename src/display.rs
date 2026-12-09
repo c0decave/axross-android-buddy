@@ -38,13 +38,17 @@ use crate::helper_source::{self, HelperWay, PlaceError, Placed};
 use crate::jobs::Jobs;
 
 /// The helper's release (the companion's version that ships it).
-pub const DISPLAY_RELEASE: &str = "0.3.1";
+pub const DISPLAY_RELEASE: &str = "0.4.0";
 
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 /// Empty until the companion release that carries the helper is out: the
 /// switch then says why it is unavailable, and a release build of the
 /// buddy is refused (src/lib.rs).
 pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.4.0",
+        "d4aa94011fe7b09f3f40444a8d15a19dafdf16e3f7d4a2726ff9acf1bdcc08a2",
+    ),
     (
         "0.3.1",
         "d427d5ac42d35c7f7a9c6b5237f019724f3d613efb9b84302c288e4f094c688c",

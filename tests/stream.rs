@@ -70,7 +70,9 @@ fn the_fast_mode_runs_only_when_chosen() {
     fixture_decoder();
     let jar_dir = std::env::temp_dir().join(format!("buddy-stream-test-{}", std::process::id()));
     std::fs::create_dir_all(&jar_dir).unwrap();
-    let jar = jar_dir.join("axross-adb-mirror-0.3.1.jar");
+    let jar = jar_dir.join(axross_android_buddy::fastmode::jar_name(
+        axross_android_buddy::fastmode::MIRROR_RELEASE,
+    ));
     std::fs::write(&jar, buddy_fake::mirror::JAR).unwrap();
     // SAFETY: this test binary's only reader of these is the link, later
     unsafe {
@@ -108,7 +110,10 @@ fn the_fast_mode_runs_only_when_chosen() {
         let p = p.lock().unwrap();
         assert_eq!(p.mirror.starts, 1);
         let args = &p.mirror.args;
-        assert_eq!(args.get("version").map(String::as_str), Some("0.3.1"));
+        assert_eq!(
+            args.get("version").map(String::as_str),
+            Some(axross_android_buddy::fastmode::MIRROR_RELEASE)
+        );
         let socket = args.get("socket").unwrap();
         assert!(socket.starts_with("axross-mirror-") && socket.len() == 30);
         let cleanup = args.get("cleanup").unwrap();

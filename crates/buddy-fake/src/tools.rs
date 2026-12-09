@@ -132,7 +132,7 @@ impl Default for FakeTools {
             display_off: false,
             display_offs: 0,
             display_restores: 0,
-            display_version: "0.3.1".into(),
+            display_version: "0.4.0".into(),
             display_fails: None,
             display_wake: false,
             display_starts: 0,

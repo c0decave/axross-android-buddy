@@ -1056,10 +1056,10 @@ mod tests {
             vec![("axross-adb-audio-0.2.97.jar".into(), get::sha256(old))],
         );
         setup::add_verified(
-            "0.3.97",
+            "0.4.97",
             [8; 32],
             vec![
-                ("axross-adb-audio-0.3.97.jar".into(), get::sha256(new)),
+                ("axross-adb-audio-0.4.97.jar".into(), get::sha256(new)),
                 ("axross-adb-audio-0.2.96.jar".into(), get::sha256(relisted)),
             ],
         );

@@ -23,6 +23,10 @@ pub const CLASS_PREFIX: &str = "io.github.c0decave.axross.companion";
 /// ([`Trust::accept`]).
 pub const PINNED: &[(&str, &str)] = &[
     (
+        "0.4.0",
+        "24a71b7e1e2d9ca92e6499e64986fcba3fcc3b133297e9bf5a162bbfc026f5c6",
+    ),
+    (
         "0.3.1",
         "5dd9c76e8e9de04f2ba7663b2669294a6c73b511d186ee8bcb7a4310766501ec",
     ),
@@ -60,7 +64,7 @@ pub const PINNED: &[(&str, &str)] = &[
 /// `thread.open`). A release of the buddy is refused while it is not in
 /// [`PINNED`] (review 2, N-M4): `cargo build --release --features release`
 /// fails then, and so does CI's release gate.
-pub const NEEDED_RELEASE: &str = "0.3.1";
+pub const NEEDED_RELEASE: &str = "0.4.0";
 
 /// The SHA-256 of the certificate the companion's release APKs are signed
 /// with (APK Signature Scheme v2/v3; `apksigner verify --print-certs`, the

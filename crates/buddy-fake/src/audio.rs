@@ -59,7 +59,7 @@ pub struct FakeAudio {
 impl Default for FakeAudio {
     fn default() -> Self {
         FakeAudio {
-            version: "0.3.1".into(),
+            version: "0.4.0".into(),
             args: BTreeMap::new(),
             starts: 0,
             served: 0,

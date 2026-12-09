@@ -111,7 +111,7 @@ tcpip` ([Wireless](docs/README-full.md#wireless)).
 ### 5. The companion app (for the screen, remote control and messages)
 
 The live screen, taps and typing, the clipboard and SMS go through the
-[axross companion 0.3.1](https://github.com/c0decave/axross-android-companion/releases/tag/v0.3.1)
+[axross companion 0.4.0](https://github.com/c0decave/axross-android-companion/releases/tag/v0.4.0)
 (released and pinned: the program checks the APK against the companion's
 signed `SHA256SUMS`).
 Its APK is in the release archive beside the program: when a phone has no
@@ -129,7 +129,7 @@ you allow, the program's only network access; see
 # companion release key, checked by its repository's script), then the APK:
 python3 axross-android-companion/scripts/sign_release.py verify SHA256SUMS
 sha256sum -c --ignore-missing SHA256SUMS
-adb install -r axross-android-companion-0.3.1.apk
+adb install -r axross-android-companion-0.4.0.apk
 ```
 
 Then open **axross companion** on the phone and turn on what you want,

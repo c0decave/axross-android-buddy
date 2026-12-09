@@ -790,6 +790,8 @@ fn keyring_missing_locked_or_losing_the_key() {
         "the key is not in the file"
     );
     drop(dev);
+    // (the first "process" ends: Windows deletes no file open elsewhere)
+    drop(c);
     // the key lost (a keyring reset) - a new process opens: wiped, empty
     k.lose(&buddy_cache::account(&id));
     let c2 = cache(&dir, &k);
@@ -800,6 +802,7 @@ fn keyring_missing_locked_or_losing_the_key() {
     );
     dev.put_threads(&[CachedThreadRow::make(2)]).unwrap();
     drop(dev);
+    drop(c2);
     // another key in the keyring: the check fails, wiped
     k.replace(&buddy_cache::account(&id), &[b'a'; 64]);
     let c3 = cache(&dir, &k);
@@ -861,6 +864,9 @@ fn clear_and_forget() {
             .all(|f| !f.exists())
     );
     assert_eq!(k.accounts(), [buddy_cache::account(&b)], "its key is gone");
+    // (Windows deletes no file another process has open: that one ends)
+    #[cfg(not(unix))]
+    drop((db, c));
     // a new cache in another process lists what is on disk, labels read
     let c2 = cache(&dir, &k);
     let l = c2.list();
@@ -871,12 +877,15 @@ fn clear_and_forget() {
     assert_eq!(c2.forget_serial("SB"), 1);
     assert!(c2.list().is_empty());
     assert!(k.accounts().is_empty());
+    #[cfg(unix)]
     assert_eq!(
         db.threads(),
         Err(Error::Gone),
         "another Cache's handle: its file is gone"
     );
+    drop(c2);
     // clear all
+    let c = cache(&dir, &k);
     let d1 = c.open(&a, &label()).unwrap();
     d1.put_threads(&[CachedThreadRow::make(1)]).unwrap();
     let (n, errs) = c.clear_all();
@@ -925,9 +934,7 @@ fn a_damaged_file_is_wiped() {
     assert!(dev.threads().unwrap().is_empty(), "wiped, empty");
     // garbage from the start
     drop(dev);
-    let c = cache(&dir, &k);
     c.clear(&id).unwrap();
-    let c = cache(&dir, &k);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(&path, b"SQLite format 3\0this is not a database at all").unwrap();
     let dev = c.open(&id, &label()).unwrap();

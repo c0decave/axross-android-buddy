@@ -564,31 +564,134 @@ fn one_apk_installs_as_before_without_rows() {
 }
 
 #[test]
-fn a_phones_apks_are_grouped_by_their_names() {
-    let names = |src: &ApkSource| -> Vec<Vec<String>> {
-        ops::units(src).apps.iter().map(ApkSource::names).collect()
+fn apks_are_grouped_by_their_manifests_and_strictly_by_name_otherwise() {
+    use ops::group_apks;
+    let n = |v: &[&str]| -> Vec<Vec<u8>> { v.iter().map(|x| x.as_bytes().to_vec()).collect() };
+    let m = |pkg: &str, base: bool| Some((pkg.to_owned(), base));
+    // read: by package, base first; two bases of one app each alone;
+    // a split without its base alone
+    let (g, by_name) = group_apks(
+        &n(&["de.apk", "a.apk", "b.apk", "b2.apk", "c-split.apk"]),
+        &[
+            m("x.a", false),
+            m("x.a", true),
+            m("x.b", true),
+            m("x.b", true),
+            m("x.c", false),
+        ],
+    );
+    assert_eq!(g, vec![vec![1, 0], vec![2], vec![3], vec![4]]);
+    assert_eq!(by_name, 0);
+    // not read: one plain name and splits are one app
+    let (g, by_name) = group_apks(
+        &n(&["split_de.apk", "app.apk", "config.xxhdpi.apk"]),
+        &[None, None, None],
+    );
+    assert_eq!(g, vec![vec![1, 2, 0]]);
+    assert_eq!(by_name, 3);
+    // not read: two plain names never share a session (base.apk too)
+    let (g, by_name) = group_apks(
+        &n(&["base.apk", "other.apk", "split_de.apk"]),
+        &[None, None, None],
+    );
+    assert_eq!(g, vec![vec![0], vec![1], vec![2]]);
+    assert_eq!(by_name, 0);
+}
+
+#[test]
+fn a_phones_apks_are_read_in_place_to_group_them() {
+    let a = TestSigner::new("a");
+    let split = |pkg: &str, s: &str| {
+        apk(
+            &FakeManifest {
+                package: pkg.into(),
+                version_code: 3,
+                version_name: "1.3".into(),
+                split: Some(s.into()),
+                ..Default::default()
+            },
+            &a,
+            500,
+        )
     };
-    let phone = |v: &[&str]| ApkSource::Phone {
-        paths: v.iter().map(|p| p.as_bytes().to_vec()).collect(),
+    let mut phone = Phone::new("Pixel_9");
+    // names that say nothing: the manifests do
+    for (name, data) in [
+        ("first.apk", base("org.example.game", 3, &a)),
+        ("second.apk", split("org.example.game", "config.de")),
+        ("third.apk", base("org.example.cam", 3, &a)),
+        // (two that do not read, named as one app)
+        ("base.apk", b"PK\x03\x04 nothing".to_vec()),
+        ("split_x.apk", b"PK\x03\x04 nothing".to_vec()),
+    ] {
+        phone.files.insert(
+            format!("/sdcard/Download/{name}").into_bytes(),
+            buddy_fake::Node::file(&data),
+        );
+    }
+    let t = setup("MULTIPHONE", phone);
+    let src = |names: &[&str]| ApkSource::Phone {
+        paths: names
+            .iter()
+            .map(|n| format!("/sdcard/Download/{n}").into_bytes())
+            .collect(),
         from: None,
     };
-    assert_eq!(
-        names(&phone(&[
-            "/sdcard/Download/split_de.apk",
-            "/sdcard/Download/base.apk"
-        ])),
-        vec![vec!["base.apk".to_owned(), "split_de.apk".to_owned()]]
+    let u = ops::units(
+        &t.dev,
+        &src(&[
+            "second.apk",
+            "third.apk",
+            "first.apk",
+            "split_x.apk",
+            "base.apk",
+            "Splits",
+        ]),
+        &Cancel::new(),
     );
+    let names: Vec<Vec<String>> = u.apps.iter().map(ApkSource::names).collect();
     assert_eq!(
-        names(&phone(&[
-            "/sdcard/Download/a.apk",
-            "/sdcard/Download/b.apk",
-            "/sdcard/Download/Splits"
-        ])),
+        names,
         vec![
+            vec!["first.apk".to_owned(), "second.apk".to_owned()],
+            vec!["third.apk".to_owned()],
+            vec!["base.apk".to_owned(), "split_x.apk".to_owned()],
             vec!["Splits".to_owned()],
-            vec!["a.apk".to_owned()],
-            vec!["b.apk".to_owned()]
         ]
     );
+    assert_eq!(
+        u.note.as_deref(),
+        Some("2 APK(s) grouped by their file names: their manifests did not read")
+    );
+    // installed as grouped: the game's base and split in one session
+    let id = axross_android_buddy::jobs::worker_id();
+    appbatch::install_many(
+        &t.jobs,
+        t.key.clone(),
+        t.dev.clone(),
+        id,
+        src(&["second.apk", "third.apk", "first.apk"]),
+        InstallOptions::default(),
+        None,
+        Cancel::new(),
+    );
+    let seen = t.wait(id, |_, _| {});
+    assert!(
+        seen.summary.starts_with("2 of 2 installed"),
+        "{}",
+        seen.summary
+    );
+    assert_eq!(
+        t.f.phone(t.id).lock().unwrap().apps["org.example.game"]
+            .apks
+            .len(),
+        2
+    );
+    // more than the cap: by their names, said
+    let many: Vec<String> = (0..=ops::MAX_PHONE_READS)
+        .map(|i| format!("a{i}.apk"))
+        .collect();
+    let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+    let u = ops::units(&t.dev, &src(&refs), &Cancel::new());
+    assert_eq!(u.apps.len(), ops::MAX_PHONE_READS + 1, "each alone");
 }

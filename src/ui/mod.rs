@@ -2815,16 +2815,15 @@ impl App {
                     .start_uninstall_many(&jobs, &ask.key, &dev, identity, &r)
                 {
                     s.notice = Some((
-                        format!(
-                            "Uninstalling {} apps… (their rows show the progress)",
-                            r.count()
-                        ),
+                        match r.count() {
+                            1 => "Uninstalling 1 app… (its row shows the progress)".to_owned(),
+                            n => format!("Uninstalling {n} apps… (their rows show the progress)"),
+                        },
                         false,
                     ));
                 } else {
                     s.notice = Some((
-                        "An uninstall of several apps runs already: nothing more was started."
-                            .into(),
+                        "An uninstall runs on this phone already: nothing more was started.".into(),
                         true,
                     ));
                 }

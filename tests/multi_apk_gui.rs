@@ -262,7 +262,11 @@ fn several_apps_are_picked_with_the_keys_asked_once_and_uninstalled_once() {
     // a second answer while the job runs: nothing more is started
     app_mut(&mut h).ask = again;
     app_mut(&mut h).ask_yes();
-    assert!(notice(&h).contains("runs already"), "{}", notice(&h));
+    assert!(
+        notice(&h).contains("runs on this phone already"),
+        "{}",
+        notice(&h)
+    );
     until(&mut h, "the job's end", |h| {
         session(h).apps.batches.iter().any(|b| b.summary.is_some())
     });
@@ -351,5 +355,103 @@ fn several_apks_dropped_install_as_one_job_and_skip_all_leaves_the_installed_one
         "replaced without an answer"
     );
     drop(p);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// One app's "Uninstall…" is a batch of one: the same question - the
+/// backup on, checked; a system app left out until ticked - the same armed
+/// confirm and job.
+#[test]
+fn one_app_is_uninstalled_as_a_batch_of_one_with_its_backup() {
+    let a = TestSigner::new("a");
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone(
+        "MGUI3",
+        Phone::new("Pixel_9")
+            .with_app(&[base(A, 1, &a)], &[0])
+            .with_app(&[base(SYS, 1, &a)], &[0])
+            .as_system(SYS),
+    );
+    let home = tmpdir("one");
+    let mut h = open(&f, home.clone());
+    h.get_by_label_contains(&row(A)).click();
+    h.step();
+    h.step();
+    h.get_by_label("Uninstall…").click();
+    until(&mut h, "asked, armed", |h| {
+        app(h)
+            .ask
+            .as_ref()
+            .is_some_and(|q| matches!(q.action, AskAction::UninstallMany(_)) && q.armed)
+    });
+    for text in [
+        "Uninstall the app below for user 0 on Pixel 9 (MGUI3)? Its data is deleted for user 0",
+        "org.example.a · version 1.1 (1) · user app",
+        "First back up the app's APK(s) to this computer",
+    ] {
+        assert!(
+            h.query_by_label_contains(text).is_some(),
+            "the question does not say \"{text}\""
+        );
+    }
+    assert!(
+        h.query_by_label("Uninstall org.example.a").is_some(),
+        "the title"
+    );
+    // (the backup on: kept)
+    h.get_by_label("Uninstall 1 app").click();
+    until(&mut h, "the job's end", |h| {
+        session(h).apps.batches.iter().any(|b| b.summary.is_some())
+    });
+    assert_eq!(
+        f.phone(id).lock().unwrap().uninstalls,
+        vec![format!("{A} Some(0)")]
+    );
+    assert!(
+        h.query_by_label_contains("Uninstall of 1 app ended")
+            .is_some()
+    );
+    let backup = session(&h).files.local_path.join(format!("{A}-1"));
+    assert!(
+        backup.join("meta.json").is_file(),
+        "no backup at {}",
+        backup.display()
+    );
+    assert!(
+        notice(&h).contains("1 of 1 uninstalled for user 0"),
+        "{}",
+        notice(&h)
+    );
+    // a system app alone: nothing until it is ticked
+    h.get_by_label("System apps").click();
+    h.step();
+    h.step();
+    h.get_by_label_contains(&row(SYS)).click();
+    h.step();
+    h.step();
+    h.get_by_label("Uninstall…").click();
+    until(&mut h, "asked, armed", |h| {
+        app(h)
+            .ask
+            .as_ref()
+            .is_some_and(|q| matches!(q.action, AskAction::UninstallMany(_)) && q.armed)
+    });
+    assert!(
+        h.query_by_label_contains("Nothing to uninstall: tick the system apps")
+            .is_some()
+    );
+    assert!(h.query_by_label("Uninstall 1 app").is_none());
+    h.get_by_label_contains("Also uninstall the 1 system app(s)")
+        .click();
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Uninstall 1 app").is_some());
+    h.get_by_label("Cancel").click();
+    until(&mut h, "closed", |h| app(h).ask.is_none());
+    assert_eq!(
+        f.phone(id).lock().unwrap().uninstalls.len(),
+        1,
+        "the system app kept"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

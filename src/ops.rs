@@ -487,33 +487,96 @@ impl Check {
 }
 
 /// What an install of several things is made of (several APKs, folders,
-/// a base and its splits picked together): each app's own install, and
-/// what was left out - neither an APK nor a folder - with why.
+/// a base and its splits picked together): each app's own install, what
+/// was left out - neither an APK nor a folder - with why, and a note where
+/// APKs were grouped by their names (their manifests did not read).
 #[derive(Debug, Default)]
 pub struct Units {
     pub apps: Vec<ApkSource>,
     pub left: Vec<(String, String)>,
+    pub note: Option<String>,
 }
 
-/// An APK of an app on this computer: its name, its path, whether it is
-/// the base (its manifest has no `split`).
-type ApkItem = (Vec<u8>, PathBuf, bool);
+/// At most this many APKs on a phone are read (their manifests, in place
+/// with `dd`) to group them: more are grouped by their names.
+pub const MAX_PHONE_READS: usize = 16;
 
-/// A base first, then its splits by name; on this computer each APK's
-/// manifest says its app (`package`, `split`).
-fn split_first(v: &mut [ApkItem]) {
-    v.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| apk_order(&a.0, &b.0)));
+/// A name a split APK has (`split_*`, `config.*`, `*.split.*`).
+fn split_named(n: &[u8]) -> bool {
+    let l = n.to_ascii_lowercase();
+    l.starts_with(b"split_") || l.starts_with(b"config.") || l.windows(7).any(|w| w == b".split.")
+}
+
+/// Several APKs grouped into apps (`metas`: each one's package and whether
+/// it is the base, as its manifest says - None where it did not read):
+/// groups of their indices, each group one install (base first), in the
+/// order given. Read ones by their package: one base and its splits
+/// together; two bases of one app, or splits without their base, each on
+/// its own. The ones that did not read by their names, strictly: one not
+/// named as a split and the rest named as splits are one app, else each
+/// on its own - two apps never go into one install session. The second
+/// value: how many were grouped by their names.
+pub fn group_apks(names: &[Vec<u8>], metas: &[Option<(String, bool)>]) -> (Vec<Vec<usize>>, usize) {
+    // (each group with the index it starts at)
+    let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
+    let mut by_pkg: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut unread: Vec<usize> = Vec::new();
+    for (i, m) in metas.iter().enumerate() {
+        match m {
+            Some((pkg, _)) => match by_pkg.iter_mut().find(|(p, _)| p == pkg) {
+                Some((_, v)) => v.push(i),
+                None => by_pkg.push((pkg.clone(), vec![i])),
+            },
+            None => unread.push(i),
+        }
+    }
+    let base_first = |v: &mut Vec<usize>, is_base: &dyn Fn(usize) -> bool| {
+        v.sort_by(|&a, &b| {
+            is_base(b)
+                .cmp(&is_base(a))
+                .then_with(|| apk_order(&names[a], &names[b]))
+        });
+    };
+    let read_base = |i: usize| metas[i].as_ref().is_some_and(|m| m.1);
+    for (_, mut v) in by_pkg {
+        let bases = v.iter().filter(|&&i| read_base(i)).count();
+        if bases == 1 {
+            let first = v[0];
+            base_first(&mut v, &read_base);
+            out.push((first, v));
+        } else {
+            out.extend(v.into_iter().map(|i| (i, vec![i])));
+        }
+    }
+    let mut by_name = 0;
+    if !unread.is_empty() {
+        let plain: Vec<usize> = unread
+            .iter()
+            .copied()
+            .filter(|&i| !split_named(&names[i]))
+            .collect();
+        if unread.len() > 1 && plain.len() == 1 {
+            let first = unread[0];
+            let base = plain[0];
+            let mut v = unread;
+            base_first(&mut v, &|i| i == base);
+            by_name = v.len();
+            out.push((first, v));
+        } else {
+            out.extend(unread.into_iter().map(|i| (i, vec![i])));
+        }
+    }
+    out.sort_by_key(|(first, _)| *first);
+    (out.into_iter().map(|(_, v)| v).collect(), by_name)
 }
 
 /// The installs `src` is made of. A folder: one app's APKs (as before).
-/// Several things: each folder its own app; the APKs on
-/// this computer grouped by the app their manifest names (a base and its
-/// splits one install; two bases of one app each their own); APKs whose
-/// manifest does not read, and a phone's APKs, by their names
-/// ([`one_app`]: one session for a base and its splits, else each on its
-/// own - 012-correctness F12).
+/// Several things: each folder its own app; the APKs grouped into apps by
+/// their manifests ([`group_apks`]) - on this computer read here, on a
+/// phone read in place (at most [`MAX_PHONE_READS`], else by their names,
+/// said in the note); anything else is left with why.
 // gui-worker: the install jobs
-pub fn units(src: &ApkSource) -> Units {
+pub fn units(dev: &Device, src: &ApkSource, cancel: &Cancel) -> Units {
     let mut out = Units::default();
     // (one thing on a phone: itself - a folder is listed by its install;
     // one on this computer is looked at below: neither an APK nor a
@@ -522,6 +585,15 @@ pub fn units(src: &ApkSource) -> Units {
         out.apps.push(src.clone());
         return out;
     }
+    // (each install with the index of the first thing it was given as)
+    let mut units: Vec<(usize, ApkSource)> = Vec::new();
+    let unread_note = |out: &mut Units, by_name: usize, why: &str| {
+        if by_name > 0 {
+            out.note = Some(format!(
+                "{by_name} APK(s) grouped by their file names: {why}"
+            ));
+        }
+    };
     match src {
         ApkSource::Pc(v) => {
             let name_of = |p: &Path| {
@@ -529,120 +601,97 @@ pub fn units(src: &ApkSource) -> Units {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| p.display().to_string())
             };
-            // (package, its APKs: name, path, whether the base)
-            let mut groups: Vec<(String, Vec<ApkItem>)> = Vec::new();
-            let mut unread: Vec<PathBuf> = Vec::new();
-            // (each app's install where its first part was given)
-            let mut order: Vec<(bool, usize)> = Vec::new();
-            for p in v {
+            let mut apks: Vec<(usize, PathBuf)> = Vec::new();
+            for (k, p) in v.iter().enumerate() {
                 let name = name_of(p);
                 match fs::metadata(p) {
-                    Ok(m) if m.is_dir() => {
-                        order.push((false, out.apps.len()));
-                        out.apps.push(ApkSource::Pc(vec![p.clone()]));
-                        continue;
-                    }
+                    Ok(m) if m.is_dir() => units.push((k, ApkSource::Pc(vec![p.clone()]))),
                     Ok(_) if !is_apk_name(name.as_bytes()) => {
-                        out.left.push((name, "neither an APK nor a folder".into()));
-                        continue;
+                        out.left.push((name, "neither an APK nor a folder".into()))
                     }
-                    Err(e) if !is_apk_name(name.as_bytes()) => {
-                        out.left.push((name, e.to_string()));
-                        continue;
-                    }
-                    _ => {}
-                }
-                match crate::apkinfo::inspect_local(p) {
-                    Ok(meta) => {
-                        let base = meta.manifest.split.is_none();
-                        let pkg = meta.manifest.package;
-                        let item = (name.into_bytes(), p.clone(), base);
-                        match groups.iter_mut().find(|(g, _)| *g == pkg) {
-                            Some((_, items)) => items.push(item),
-                            None => {
-                                order.push((true, groups.len()));
-                                groups.push((pkg, vec![item]));
-                            }
-                        }
-                    }
-                    Err(_) => unread.push(p.clone()),
+                    Err(e) if !is_apk_name(name.as_bytes()) => out.left.push((name, e.to_string())),
+                    _ => apks.push((k, p.clone())),
                 }
             }
-            let mut grouped: Vec<Vec<ApkSource>> = Vec::new();
-            for (_, mut items) in groups {
-                let bases = items.iter().filter(|i| i.2).count();
-                if bases == 1 {
-                    split_first(&mut items);
-                    grouped.push(vec![ApkSource::Pc(
-                        items.into_iter().map(|i| i.1).collect(),
-                    )]);
-                } else if bases > 1 {
-                    // (two versions of one app: each its own install - its
-                    // splits, where any, go nowhere: they are said by pm)
-                    grouped.push(
-                        items
-                            .into_iter()
-                            .map(|i| ApkSource::Pc(vec![i.1]))
-                            .collect(),
-                    );
-                } else {
-                    // (splits without their base: by their names, below)
-                    unread.extend(items.into_iter().map(|i| i.1));
-                    grouped.push(Vec::new());
-                }
-            }
-            // (the folders kept where they were given, the apps after them
-            // in the order given)
-            let folders = std::mem::take(&mut out.apps);
-            for (app, i) in order {
-                if app {
-                    out.apps.append(&mut grouped[i]);
-                } else {
-                    out.apps.push(folders[i].clone());
-                }
-            }
-            let names: Vec<Vec<u8>> = unread.iter().map(|p| name_of(p).into_bytes()).collect();
-            if names.len() > 1 && one_app(&names) {
-                let mut items: Vec<ApkItem> = names
-                    .into_iter()
-                    .zip(unread)
-                    .map(|(n, p)| (n, p, false))
-                    .collect();
-                split_first(&mut items);
-                out.apps
-                    .push(ApkSource::Pc(items.into_iter().map(|i| i.1).collect()));
-            } else {
-                out.apps
-                    .extend(unread.into_iter().map(|p| ApkSource::Pc(vec![p])));
+            let names: Vec<Vec<u8>> = apks.iter().map(|(_, p)| name_of(p).into_bytes()).collect();
+            let metas: Vec<Option<(String, bool)>> = apks
+                .iter()
+                .map(|(_, p)| {
+                    crate::apkinfo::inspect_local(p)
+                        .ok()
+                        .map(|m| (m.manifest.package, m.manifest.split.is_none()))
+                })
+                .collect();
+            let (groups, by_name) = group_apks(&names, &metas);
+            unread_note(&mut out, by_name, "their manifests did not read");
+            for g in groups {
+                // (where the app was first given)
+                units.push((
+                    g.iter().map(|&i| apks[i].0).min().unwrap_or(0),
+                    ApkSource::Pc(g.iter().map(|&i| apks[i].1.clone()).collect()),
+                ));
             }
         }
         ApkSource::Phone { paths, from } => {
+            let on = from.as_ref().unwrap_or(dev);
             // (no command to sort them: a name that is no APK's is a
             // folder - its APKs are listed by its own install)
-            let (apks, dirs): (Vec<&Vec<u8>>, Vec<&Vec<u8>>) =
-                paths.iter().partition(|p| is_apk_name(files::base_name(p)));
-            for d in dirs {
-                out.apps.push(ApkSource::Phone {
-                    paths: vec![d.clone()],
-                    from: from.clone(),
-                });
+            let mut apks: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (k, p) in paths.iter().enumerate() {
+                if is_apk_name(files::base_name(p)) {
+                    apks.push((k, p.clone()));
+                } else {
+                    units.push((
+                        k,
+                        ApkSource::Phone {
+                            paths: vec![p.clone()],
+                            from: from.clone(),
+                        },
+                    ));
+                }
             }
-            let names: Vec<Vec<u8>> = apks.iter().map(|p| files::base_name(p).to_vec()).collect();
-            if names.len() > 1 && one_app(&names) {
-                let mut v: Vec<&Vec<u8>> = apks;
-                v.sort_by(|a, b| apk_order(files::base_name(a), files::base_name(b)));
-                out.apps.push(ApkSource::Phone {
-                    paths: v.into_iter().cloned().collect(),
-                    from: from.clone(),
-                });
-            } else {
-                out.apps.extend(apks.into_iter().map(|p| ApkSource::Phone {
-                    paths: vec![p.clone()],
-                    from: from.clone(),
-                }));
+            let names: Vec<Vec<u8>> = apks
+                .iter()
+                .map(|(_, p)| files::base_name(p).to_vec())
+                .collect();
+            // (one APK needs no reading; too many are not read: a few
+            // reads each)
+            let read = apks.len() > 1 && apks.len() <= MAX_PHONE_READS;
+            let metas: Vec<Option<(String, bool)>> = apks
+                .iter()
+                .map(|(_, p)| {
+                    if !read || cancel.is_cancelled() {
+                        return None;
+                    }
+                    crate::apkinfo::PhoneFile::open(on, p, cancel)
+                        .and_then(crate::apkinfo::inspect)
+                        .ok()
+                        .map(|m| (m.manifest.package, m.manifest.split.is_none()))
+                })
+                .collect();
+            let (groups, by_name) = group_apks(&names, &metas);
+            unread_note(
+                &mut out,
+                by_name,
+                if read {
+                    "their manifests did not read"
+                } else {
+                    "too many to read on the phone"
+                },
+            );
+            for g in groups {
+                units.push((
+                    g.iter().map(|&i| apks[i].0).min().unwrap_or(0),
+                    ApkSource::Phone {
+                        paths: g.iter().map(|&i| apks[i].1.clone()).collect(),
+                        from: from.clone(),
+                    },
+                ));
             }
         }
     }
+    units.sort_by_key(|(k, _)| *k);
+    out.apps = units.into_iter().map(|(_, u)| u).collect();
     out
 }
 
@@ -657,11 +706,11 @@ pub(crate) fn install_from(
     // several things given: each app installed on its own - one session
     // for two apps fails in pm (012-correctness F12)
     let u = if src.count() > 1 {
-        units(src)
+        units(dev, src, &Cancel::new())
     } else {
         Units {
             apps: vec![src.clone()],
-            left: Vec::new(),
+            ..Units::default()
         }
     };
     if let ([one], []) = (u.apps.as_slice(), u.left.as_slice()) {
@@ -853,7 +902,7 @@ pub(crate) fn install_checked(
 
 /// An install's outcome in words, its held installs sent as questions.
 // gui-worker: the install jobs
-fn held_words(
+pub(crate) fn held_words(
     jobs: &Jobs,
     key: &DeviceKey,
     dev: &Device,

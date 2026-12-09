@@ -239,7 +239,10 @@ fn run_uninstalls(
     backup: Option<&Path>,
     cancel: &Cancel,
 ) -> (String, Result<String, String>) {
-    let what = format!("Uninstall {} apps", apps.len());
+    let what = match apps {
+        [one] => format!("Uninstall {one}"),
+        v => format!("Uninstall {} apps", v.len()),
+    };
     if let Err(e) = identity::verify(dev, identity) {
         for i in 0..apps.len() {
             row(jobs, key, id, i, RowState::Skipped("not done".into()));
@@ -394,14 +397,17 @@ fn run_installs(
     {
         return ("Install".into(), Err(format!("{e}: nothing was installed")));
     }
-    let units = ops::units(src);
+    let units = ops::units(dev, src, cancel);
     // one app: as one install always was (its words, no rows)
     if let ([one], []) = (units.apps.as_slice(), units.left.as_slice()) {
         let what = match one.names().as_slice() {
             [n] => format!("Install {n}"),
             v => format!("Install {} APKs", v.len()),
         };
-        return (what, ops::install_checked(jobs, key, dev, one, opts));
+        // (its APKs grouped already: not read again)
+        let mut check = Check::on(opts);
+        let r = ops::install_one(dev, one, opts, &mut check);
+        return (what, ops::held_words(jobs, key, dev, check, r));
     }
     let mut names: Vec<String> = units.apps.iter().map(ApkSource::label).collect();
     names.extend(units.left.iter().map(|(n, _)| n.clone()));
@@ -452,6 +458,9 @@ fn run_installs(
     }
     let asked = ops::send_held(jobs, key, dev, &mut check);
     let mut t = format!("{} of {all} installed", installed.len());
+    if let Some(n) = &units.note {
+        t.push_str(&format!(" ({n})"));
+    }
     if !asked.is_empty() {
         t.push_str(&format!(
             "; {} installed already - each is asked about: {}",

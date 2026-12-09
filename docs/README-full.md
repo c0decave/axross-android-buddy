@@ -576,14 +576,19 @@ written fresh, and goes further.
     twice. It runs as one job with a row per app; **Stop after this app**
     ends it before the next one; the summary says what was uninstalled,
     what failed and what was not done. With several phones connected only
-    the current one is touched.
+    the current one is touched. One app's **Uninstall…** is the same - a
+    batch of one: its question, the backup (on), a system app left out
+    until ticked, the armed confirm.
   - **Several APKs at once:** Install APK… picks several (Ctrl/Shift-click)
     - single APKs, a base and its splits, and folders that hold one app's
     split APKs; a drop of several files or folders on the window and
-    Files → Install on Android with several selected go the same way. On
-    this computer each APK's manifest says which app it belongs to (a
-    base and its splits go in one session, two apps never); on the phone
-    the names do (`base.apk`, `split_*`). Each app is checked against the
+    Files → Install on Android with several selected go the same way. Each
+    APK's manifest says which app it belongs to - on the phone read in
+    place with `dd`, at most 16 APKs - so a base and its splits go in one
+    session and two apps never do. APKs whose manifest does not read are
+    grouped by their names only where one plain name has split-named ones
+    (`split_*`, `config.*`) with it, else each goes alone; the summary
+    says so. Each app is checked against the
     installed one as above (one question per app, **Skip all**), all in
     one job with a row per app, Stop, and a summary. The several-phones
     view installs the same way on each phone.

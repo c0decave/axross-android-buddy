@@ -15,7 +15,8 @@
 //!
 //! Several apps at once: the list picks several (Ctrl/Shift-click, Ctrl+A,
 //! as the Files tab's rows), and they are uninstalled after one question
-//! that names every app ([`uninstall_many_question`]); "Install APK…",
+//! that names every app ([`uninstall_many_question`]) - one app's
+//! "Uninstall…" is the same, a batch of one; "Install APK…",
 //! a drop on the window and the Files tab install several APKs and
 //! folders. Both run as one job with a row per app (crate::appbatch).
 
@@ -581,11 +582,16 @@ impl AppsPane {
             let ended = b.rows.iter().filter(|r| !r.1.open()).count();
             super::kit::group_frame(ui).show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let apps = if n == 1 {
+                        "1 app".to_owned()
+                    } else {
+                        format!("{n} apps")
+                    };
                     let head = match (b.uninstall, b.running()) {
-                        (true, true) => format!("Uninstalling {n} apps - {ended} of {n} done"),
-                        (false, true) => format!("Installing {n} apps - {ended} of {n} done"),
-                        (true, false) => format!("Uninstall of {n} apps ended"),
-                        (false, false) => format!("Install of {n} apps ended"),
+                        (true, true) => format!("Uninstalling {apps} - {ended} of {n} done"),
+                        (false, true) => format!("Installing {apps} - {ended} of {n} done"),
+                        (true, false) => format!("Uninstall of {apps} ended"),
+                        (false, false) => format!("Install of {apps} ended"),
                     };
                     ui.label(super::kit::medium(&head).color(pal.ink));
                     if b.running() {
@@ -1547,6 +1553,7 @@ impl AppsPane {
                 ui.label(RichText::new(&p.path).weak().small());
             }
         });
+        let mut uninstall = false;
         ui.horizontal(|ui| {
             if ui.button("Force stop").clicked() {
                 ops::change(jobs, key.clone(), dev.clone(), crate::jobs::Pane::Apps, ops::Change::ForceStop(name.clone()));
@@ -1566,45 +1573,30 @@ impl AppsPane {
                     AskAction::ClearData(name.clone()),
                 ));
             }
-            // (for the phone's current user only; the others are named:
-            // buddy review 1, M8 - needs the details read)
-            // (and only when the phone said who that is: review 2, N-L11)
-            let details = self.details.as_ref().filter(|(p, _)| p == &name).and_then(|(_, d)| d.as_ref().ok());
-            let user = details.and_then(|d| d.current_user);
+            // (an uninstall of one app is one of several: the same read,
+            // question - the backup, the system app apart, the armed
+            // confirm - and job; for the phone's current user only, the
+            // other users named: buddy review 1, M8, review 2, N-L11)
+            let reading = self.plan_wait.is_some();
+            let running = self.uninstalling();
             if ui
-                .add_enabled(user.is_some(), egui::Button::new("Uninstall…"))
-                .on_disabled_hover_text(if details.is_some() {
-                    "The phone did not say its current user: nothing is uninstalled"
+                .add_enabled(!reading && !running, egui::Button::new("Uninstall…"))
+                .on_disabled_hover_text(if running {
+                    "An uninstall runs: wait for its end"
                 } else {
-                    "Reading the app's details…"
+                    "Reading the app…"
                 })
                 .clicked()
-                && let (Some(d), Some(user)) = (details, user)
             {
-                let system = pkg.as_ref().is_some_and(|p| p.system);
-                let others: Vec<String> = d
-                    .installed_users
-                    .iter()
-                    .filter(|u| **u != user)
-                    .map(|u| format!("user {u}"))
-                    .collect();
-                let keep = if others.is_empty() {
-                    String::new()
-                } else {
-                    format!(" It stays installed for {} (another user or a work profile).", others.join(", "))
-                };
-                *ask = Some((
-                    "Uninstall".into(),
-                    if system {
-                        format!("{name} is a system app: its updates and data are removed for user {user}, and the app is hidden for that user. It can come back with `cmd package install-existing --user {user} {name}`. Uninstalling it may leave the phone without a function it needs.{keep}")
-                    } else {
-                        format!("Uninstall {name} for user {user} and delete its data for that user?{keep}")
-                    },
-                    "Uninstall".into(),
-                    AskAction::Uninstall(name.clone(), user),
-                ));
+                uninstall = true;
+            }
+            if reading {
+                delayed_spinner(ui, self.plan_since);
             }
         });
+        if uninstall {
+            self.ask_uninstall_many(jobs, key, dev);
+        }
         self.details_ui(ui, jobs, key, dev, &name, pkg.as_ref(), pc_folder);
     }
 
@@ -1884,6 +1876,7 @@ impl UninstallManyAsk {
     /// The confirming button's words.
     pub fn confirm(&self) -> String {
         match self.count() {
+            0 => "Uninstall".to_owned(),
             1 => "Uninstall 1 app".to_owned(),
             n => format!("Uninstall {n} apps"),
         }
@@ -1901,12 +1894,28 @@ pub fn uninstall_many_question(
     others: usize,
 ) -> (String, String, String, AskAction) {
     let user = plan.user;
-    let title = format!("Uninstall {} apps", plan.apps.len());
-    let mut b = format!(
-        "Uninstall the apps below for user {user} on {phone}? Each app's data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
-    );
+    let one = plan.apps.len() == 1;
+    let (title, mut b) = if one {
+        (
+            format!("Uninstall {}", plan.apps[0].package),
+            format!(
+                "Uninstall the app below for user {user} on {phone}? Its data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
+            ),
+        )
+    } else {
+        (
+            format!("Uninstall {} apps", plan.apps.len()),
+            format!(
+                "Uninstall the apps below for user {user} on {phone}? Each app's data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
+            ),
+        )
+    };
     if plan.apps.iter().any(|a| !a.others.is_empty()) {
-        b.push_str(" An app that another user or a work profile has stays installed there.");
+        b.push_str(if one {
+            " Another user or a work profile that has it keeps it."
+        } else {
+            " An app that another user or a work profile has stays installed there."
+        });
     }
     if others > 0 {
         b.push_str(&format!(
@@ -2027,12 +2036,18 @@ pub fn uninstall_many_controls(ui: &mut Ui, r: &mut UninstallManyAsk) {
     }
     r.system = system;
     ui.add_space(4.0);
+    let to = r.backup_to.display().to_string();
     ui.checkbox(
         &mut r.backup,
-        format!(
-            "First back up each app's APK(s) to this computer (into {}) - each file checked against the phone's SHA-256; an app whose backup fails is not uninstalled. The apps' data is not in it.",
-            r.backup_to.display()
-        ),
+        if r.plan.apps.len() == 1 {
+            format!(
+                "First back up the app's APK(s) to this computer (into {to}) - each file checked against the phone's SHA-256; if the backup fails, the app is not uninstalled. Its data is not in it."
+            )
+        } else {
+            format!(
+                "First back up each app's APK(s) to this computer (into {to}) - each file checked against the phone's SHA-256; an app whose backup fails is not uninstalled. The apps' data is not in it."
+            )
+        },
     );
     if r.count() == 0 {
         ui.label(

@@ -86,12 +86,16 @@ buddy compares first, and asks.
   default, checked against the phone's SHA-256; a failed backup leaves
   that app installed). The red confirm arms after 0.7 s and takes only a
   fresh press. One job with a row per app, **Stop after this app**, and a
-  summary of what was uninstalled, failed and not done.
+  summary of what was uninstalled, failed and not done. One app's
+  **Uninstall…** is the same, a batch of one: it now offers the backup
+  too, and its confirm arms the same way.
 - **Several APKs at once:** Install APK… picks several files and folders
   (single APKs, a base and its splits, folders of split sets); a drop of
   several files or folders and Files → Install on Android with several
-  selected go the same way. Each APK's manifest says its app, so a base
-  and its splits go in one session and two apps never do; one job with a
+  selected go the same way. Each APK's manifest says its app (on the
+  phone read in place, at most 16), so a base and its splits go in one
+  session and two apps never do; APKs that don't read are grouped by
+  name only as one plain name with split-named ones, and that is said; one job with a
   row per app, Stop, and a summary; held installs asked as above.
 - Every install path goes through the one check: Install APK… (this
   computer or the phone), the path field, a dropped APK, Files → Install

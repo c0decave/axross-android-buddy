@@ -1015,3 +1015,51 @@ fn the_update_during_a_messages_session_installs_the_offered_release() {
     drop(h);
     f.close_streams(None);
 }
+
+/// The next companion release (0.4.1 for this build, which pins 0.4.0) -
+/// signed by the release key, its APK by the pinned certificate, published
+/// on GitHub - goes on by "Companion updates" and is then a trusted
+/// companion everywhere, with no new pin in this program: the live view
+/// finds it a release (not an unknown build to accept, not older than
+/// needed), and the ADB helpers may run from its APK.
+#[test]
+fn the_next_release_is_installed_and_trusted_without_a_new_pin() {
+    use buddy_companion::setup::{self, NEEDED_RELEASE as CARRIED, PINNED, Trust};
+    let Some(Version(a, b, c)) = Version::parse(CARRIED) else {
+        panic!("NEEDED_RELEASE {CARRIED}")
+    };
+    let next = Version(a, b, c + 1).to_string();
+    assert!(
+        !PINNED.iter().any(|(v, _)| *v == next),
+        "{next} is pinned already: this test is for the next, unpinned release"
+    );
+    let w = World::new("next");
+    let new = w.publish(Publish::good(&next));
+    let offer = w.check().unwrap().expect("the next release offered");
+    assert_eq!(offer.version.to_string(), next);
+    let v = w.download(&offer).unwrap();
+    let f = FakeServer::start();
+    let id = f.add_phone(
+        "NEXT1",
+        phone_with(&signed_apk(&w.signer, CARRIED), CARRIED),
+    );
+    let d = device(&f, "NEXT1", id);
+    let cancel = Cancel::new();
+    let t = cu::install(&d, &v, &w.source().cert, &cancel).unwrap();
+    assert!(t.contains(&next), "{t}");
+    assert!(f.phone(id).lock().unwrap().installed == vec![new.clone()]);
+    // the live view's trust: a release (by its signed sums), as needed
+    let inst = setup::find(&d, Trust::default()).expect("a trusted companion");
+    assert_eq!(inst.sha256, hex(&sha256(&new)));
+    assert_eq!(inst.release.map(str::to_owned), Some(next.clone()));
+    assert_eq!(axross_android_buddy::link::older(&inst), None);
+    // the helpers from its APK: a known release
+    assert_eq!(
+        axross_android_buddy::helper_source::release_of(&inst.sha256),
+        Some(next.clone())
+    );
+    // (an APK of the same version that is not the signed one stays unknown)
+    let stranger = signed_apk(&w.signer, &format!("{next}-other"));
+    assert_eq!(setup::release_of(&hex(&sha256(&stranger))), None);
+    f.close_streams(None);
+}

@@ -11,7 +11,11 @@ An APK whose app is installed already is no longer simply sent: the
 buddy compares first, and asks. Several apps are installed and
 uninstalled at once, each step a row of one job. The ADB helpers run from
 the installed companion's APK (companion 0.4.0) instead of being pushed.
-Quit asks, whatever the key.
+Quit asks, whatever the key. Two reports against 0.2.1 are fixed: typing
+into the live view no longer stops on a slow phone (no key is lost; what
+0.2.1's users can do meanwhile is under "Typing into the live view"), and
+a companion update installs the release it offers, never the older one
+this program carries.
 
 ### Apps
 

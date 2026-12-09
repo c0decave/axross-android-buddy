@@ -212,6 +212,8 @@ pub struct Phone {
     /// The quick switches' settings, the screen-off helper, bug reports
     /// (crate::tools).
     pub tools: crate::tools::FakeTools,
+    /// The interactive shells with a PTY (crate::pty, 0.3.0).
+    pub pty: crate::pty::FakePty,
     /// The call log as `content query --uri content://call_log/calls`
     /// gives it to the shell.
     pub call_log: Vec<FakeCall>,
@@ -539,6 +541,7 @@ impl Phone {
             session_flags: BTreeMap::new(),
             dd_reads: 0,
             tools: Default::default(),
+            pty: Default::default(),
             call_log: Vec::new(),
             call_log_denied: false,
             media_owners: Vec::new(),

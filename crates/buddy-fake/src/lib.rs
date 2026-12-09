@@ -24,6 +24,7 @@ pub mod keyguard;
 pub mod mirror;
 pub mod modem;
 mod phone;
+pub mod pty;
 pub mod screen;
 mod shell;
 mod sync;
@@ -958,6 +959,21 @@ fn device_service(
     }
     if s == "usb:" {
         return wifi::usb(peer, slot, shared);
+    }
+    if let Some((opts, cmd)) = pty::v2_pty(service) {
+        let refuse = {
+            let p = slot.phone.lock().unwrap();
+            !p.shell_v2 || p.pty.refuse_v2_pty
+        };
+        if refuse {
+            return peer.fail("unknown service");
+        }
+        peer.okay()?;
+        return pty::serve(&mut peer, slot, pty::Wire::V2, &opts, cmd);
+    }
+    if service == b"shell:" {
+        peer.okay()?;
+        return pty::serve(&mut peer, slot, pty::Wire::Legacy, "", b"");
     }
     if let Some(rest) = strip(service, b"shell,v2,raw:").or_else(|| shell_v2_args(service)) {
         if !slot.phone.lock().unwrap().shell_v2 {

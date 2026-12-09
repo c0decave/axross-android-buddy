@@ -518,6 +518,29 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             Ok(0)
         }
+        // run-as <pkg> <cmd>: the debuggable apps of the PTY fake
+        // (crate::pty) only, as Android's run-as refuses the others
+        "run-as" if !args.is_empty() => {
+            let pkg = s(&args[0]);
+            let (known, debuggable) = {
+                let p = ph.lock().unwrap();
+                let d = p.pty.debuggable.contains(&pkg);
+                (d || p.packages.iter().any(|x| x.name == pkg), d)
+            };
+            if !known {
+                sink.err(format!("run-as: unknown package: {pkg}\n").as_bytes())?;
+                return Ok(1);
+            }
+            if !debuggable {
+                sink.err(format!("run-as: package not debuggable: {pkg}\n").as_bytes())?;
+                return Ok(1);
+            }
+            if args.get(1).map(|a| a.as_slice()) == Some(b"id") {
+                sink.out(b"uid=10123(u0_a123) gid=10123(u0_a123)\n")?;
+                return Ok(0);
+            }
+            run_one(slot, &args[1..], sink)
+        }
         // (toybox which: the path, or exit 1)
         "which" if args.len() == 1 && s(&args[0]) == "su" => {
             if ph.lock().unwrap().su {

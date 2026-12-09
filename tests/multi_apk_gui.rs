@@ -518,7 +518,7 @@ fn ask_one(h: &mut Harness<'_, State>, p: &str) -> egui::Pos2 {
         h.query_by_label("Uninstall…").is_some()
     });
     h.get_by_label("Uninstall…").click();
-    until(h, "asked, armed", |h| {
+    until(h, &format!("{p} asked, armed"), |h| {
         app(h)
             .ask
             .as_ref()
@@ -593,8 +593,22 @@ fn the_keyboard_and_a_screen_reader_confirm_once_armed() {
     // opens (egui marks what comes while it is held as repeats) - its
     // repeats on the armed, focused confirm do nothing; a pointer press
     // that began within the dwell, released after it, does nothing either
+    // (Enter goes down with nothing focused: it presses nothing in the pane)
+    until(&mut h, "the list read again", |h| {
+        session(h).apps.list.iter().all(|x| x.name != C)
+            && session(h).apps.batches.iter().all(|b| b.summary.is_some())
+    });
+    if let Some(id) = h.ctx.memory(|m| m.focused()) {
+        h.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    h.step();
     key(&h, egui::Key::Enter, true, false);
     h.step();
+    h.step();
+    assert!(
+        app(&h).ask.is_none() && session(&h).apps.plan_wait.is_none(),
+        "the held Enter pressed something"
+    );
     let pos = ask_one(&mut h, D);
     h.get_by_label("Uninstall 1 app").focus();
     h.step();

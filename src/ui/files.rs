@@ -153,9 +153,50 @@ impl PeerView {
 }
 
 /// Back and forward through the folders seen.
-struct History<T> {
-    back: Vec<T>,
-    fwd: Vec<T>,
+pub(super) struct History<T> {
+    pub(super) back: Vec<T>,
+    pub(super) fwd: Vec<T>,
+}
+
+impl<T: PartialEq> History<T> {
+    /// From `from` to a folder (`to`): `from` is the one Back goes to, and
+    /// Forward is forgotten - as a browser's. The same folder again: none.
+    pub(super) fn went(&mut self, from: T, to: &T) {
+        if from != *to {
+            self.back.push(from);
+            self.fwd.clear();
+        }
+    }
+}
+
+/// The mouse's history buttons, clicked this frame over `rect` of `layer`
+/// (nothing over it: another window, a question, a menu): Back - the
+/// middle (third) button, or the side "back" button (`Extra1`) - and
+/// Forward - the side "forward" button (`Extra2`). As a browser has them:
+/// on the click, the button let go where it was pressed.
+pub(super) fn mouse_history(
+    ctx: &egui::Context,
+    layer: egui::LayerId,
+    rect: egui::Rect,
+) -> (bool, bool) {
+    let (pos, back, fwd) = ctx.input(|i| {
+        (
+            i.pointer.interact_pos(),
+            i.pointer.button_clicked(egui::PointerButton::Middle)
+                || i.pointer.button_clicked(egui::PointerButton::Extra1),
+            i.pointer.button_clicked(egui::PointerButton::Extra2),
+        )
+    });
+    if !(back || fwd) {
+        return (false, false);
+    }
+    let Some(pos) = pos.filter(|p| rect.contains(*p)) else {
+        return (false, false);
+    };
+    if ctx.layer_id_at(pos) != Some(layer) {
+        return (false, false);
+    }
+    (back, fwd)
 }
 
 impl<T> Default for History<T> {
@@ -829,11 +870,8 @@ impl FilesPane {
 
     /// Goes to a folder of the other phone (kept in its history).
     fn go_peer(&mut self, jobs: &Jobs, key: &DeviceKey, path: Vec<u8>) {
-        if let Some(p) = &mut self.peer
-            && path != p.path
-        {
-            p.hist.back.push(p.path.clone());
-            p.hist.fwd.clear();
+        if let Some(p) = &mut self.peer {
+            p.hist.went(p.path.clone(), &path);
         }
         self.list_peer(jobs, key, path);
     }
@@ -886,19 +924,13 @@ impl FilesPane {
 
     /// Goes to a folder of this computer (kept in the history).
     fn go_local(&mut self, jobs: &Jobs, key: &DeviceKey, path: PathBuf) {
-        if path != self.local_path {
-            self.hist_local.back.push(self.local_path.clone());
-            self.hist_local.fwd.clear();
-        }
+        self.hist_local.went(self.local_path.clone(), &path);
         self.list_local(jobs, key, path);
     }
 
     /// Goes to a folder of the phone (kept in the history).
     fn go_remote(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
-        if path != self.remote_path {
-            self.hist_remote.back.push(self.remote_path.clone());
-            self.hist_remote.fwd.clear();
-        }
+        self.hist_remote.went(self.remote_path.clone(), &path);
         self.list_remote(jobs, key, dev, path);
     }
 
@@ -1821,6 +1853,7 @@ impl FilesPane {
         let preview_h = if self.preview_on { 210.0 } else { 0.0 };
         let h = (ui.available_height() - transfers_h - preview_h).max(160.0);
         self.hint = None;
+        let mut panes = (egui::Rect::NOTHING, egui::Rect::NOTHING);
         ui.columns(2, |cols| {
             cols[0].set_min_height(h);
             cols[1].set_min_height(h);
@@ -1837,7 +1870,22 @@ impl FilesPane {
                 phones,
                 out,
             );
+            panes = (cols[0].min_rect(), cols[1].min_rect());
         });
+        // the mouse's Back (the middle button, the side "back" one) and
+        // Forward, in the pane under the pointer - as Alt+Left/Right there
+        for (rect, side) in [(panes.0, self.left()), (panes.1, Side::Phone)] {
+            let (back, fwd) = mouse_history(ui.ctx(), ui.layer_id(), rect);
+            if back || fwd {
+                self.focus = side;
+            }
+            if back {
+                self.back(jobs, key, dev, side);
+            }
+            if fwd {
+                self.forward(jobs, key, dev, side);
+            }
+        }
         if self.preview_on {
             self.preview_area(ui);
         }

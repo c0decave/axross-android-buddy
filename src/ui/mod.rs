@@ -3012,6 +3012,10 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Enter", "Files: open the folder or file (\"..\": up)"),
     ("Backspace, Alt+Up", "Files: up one folder"),
     ("Alt+Left / Alt+Right", "Files: back / forward"),
+    (
+        "Middle mouse button, mouse Back / Forward",
+        "Files and the APK browser: back / forward (the pane under the pointer)",
+    ),
     ("F5 / F6", "Files: copy / move to the other side"),
     ("F2 / F7", "Files: rename / new folder"),
     ("Del, F8", "Files: delete (asked first)"),

@@ -133,6 +133,10 @@ pub struct ApkPicker {
     /// A text field had the keys at the end of the last frame (its Esc
     /// and Enter are its own: egui takes its focus before the frame).
     field_keys: bool,
+    /// Back and forward through each source's folders (the mouse's Back
+    /// and Forward buttons, Alt+Left/Right - as the Files tab's).
+    hist_pc: super::files::History<PathBuf>,
+    hist_phone: super::files::History<Vec<u8>>,
 }
 
 /// This computer's home folder, as the environment says (no file read).
@@ -173,10 +177,18 @@ impl ApkPicker {
             finder_phone: Finder::default(),
             home: home_dir(),
             field_keys: false,
+            hist_pc: Default::default(),
+            hist_phone: Default::default(),
         }
     }
 
+    /// Goes to a folder of this computer (kept in the history).
     fn go_pc(&mut self, jobs: &Jobs, key: &DeviceKey, p: PathBuf) {
+        self.hist_pc.went(self.pc_path.clone(), &p);
+        self.list_pc(jobs, key, p);
+    }
+
+    fn list_pc(&mut self, jobs: &Jobs, key: &DeviceKey, p: PathBuf) {
         if p != self.pc_path {
             self.pc.going();
             self.finder_pc.reset();
@@ -188,7 +200,49 @@ impl ApkPicker {
         ops::list_local(jobs, key.clone(), p, ListTo::Picker);
     }
 
+    /// Goes to a folder of the phone (kept in the history).
     fn go_phone(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, p: Vec<u8>) {
+        self.hist_phone.went(self.phone_path.clone(), &p);
+        self.list_phone(jobs, key, dev, p);
+    }
+
+    /// Back to the folder before (none: nothing happens).
+    fn back(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        match self.from {
+            PickFrom::Pc => {
+                if let Some(p) = self.hist_pc.back.pop() {
+                    self.hist_pc.fwd.push(self.pc_path.clone());
+                    self.list_pc(jobs, key, p);
+                }
+            }
+            PickFrom::Phone => {
+                if let Some(p) = self.hist_phone.back.pop() {
+                    self.hist_phone.fwd.push(self.phone_path.clone());
+                    self.list_phone(jobs, key, dev, p);
+                }
+            }
+        }
+    }
+
+    /// Forward again, after a Back (none: nothing happens).
+    fn forward(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        match self.from {
+            PickFrom::Pc => {
+                if let Some(p) = self.hist_pc.fwd.pop() {
+                    self.hist_pc.back.push(self.pc_path.clone());
+                    self.list_pc(jobs, key, p);
+                }
+            }
+            PickFrom::Phone => {
+                if let Some(p) = self.hist_phone.fwd.pop() {
+                    self.hist_phone.back.push(self.phone_path.clone());
+                    self.list_phone(jobs, key, dev, p);
+                }
+            }
+        }
+    }
+
+    fn list_phone(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, p: Vec<u8>) {
         if p != self.phone_path {
             self.phone.going();
             self.finder_phone.reset();
@@ -868,7 +922,7 @@ impl AppsPane {
             (self.recent_pc.clone(), self.recent_phone.clone())
         };
         let mut clear_recent = false;
-        egui::Window::new("Install APK")
+        let shown = egui::Window::new("Install APK")
             .id(egui::Id::unique("apk-picker"))
             .open(&mut open)
             .default_size([620.0, 440.0])
@@ -1093,6 +1147,12 @@ impl AppsPane {
                     if k(egui::Key::Backspace, egui::Modifiers::NONE) {
                         p.up(jobs, key, dev);
                     }
+                    if k(egui::Key::ArrowLeft, egui::Modifiers::ALT) {
+                        p.back(jobs, key, dev);
+                    }
+                    if k(egui::Key::ArrowRight, egui::Modifiers::ALT) {
+                        p.forward(jobs, key, dev);
+                    }
                     if k(egui::Key::Escape, egui::Modifiers::NONE) {
                         let (l, f) = match p.from {
                             PickFrom::Pc => (&mut p.pc.filter, &mut p.finder_pc),
@@ -1174,6 +1234,18 @@ impl AppsPane {
             self.clear_recent();
         }
         let Some(p) = &mut self.picker else { return };
+        // the mouse's Back (the middle button, the side "back" one) and
+        // Forward over the browser - as in the Files tab
+        if let Some(w) = &shown {
+            let (back, fwd) =
+                super::files::mouse_history(ctx, w.response.layer_id, w.response.rect);
+            if back {
+                p.back(jobs, key, dev);
+            }
+            if fwd {
+                p.forward(jobs, key, dev);
+            }
+        }
         if let Some(src) = install {
             self.last_pc_dir = Some(p.pc_path.clone());
             self.last_phone_dir = Some(p.phone_path.clone());

@@ -832,3 +832,154 @@ fn the_apps_browser_installs_from_this_computer_and_the_phone() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A mouse button clicked (pressed and let go) at `pos`.
+fn mouse(h: &mut Harness<'_, State>, pos: Pos2, button: egui::PointerButton) {
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    steps(h, 3);
+}
+
+fn remote_at(h: &mut Harness<'_, State>, path: &[u8]) {
+    let want = path.to_vec();
+    until(
+        h,
+        &format!("{} listed", String::from_utf8_lossy(path)),
+        |h| {
+            let f = &session(h).files;
+            f.remote_path == want && f.remote.dir == want && f.remote.loading_since.is_none()
+        },
+    );
+}
+
+/// The mouse's Back (the middle button, the side "back" one: Extra1) and
+/// Forward (Extra2) walk a pane's folders as a browser's buttons do: in
+/// the pane under the pointer; nothing with no history; a middle click on
+/// a folder's row never opens or selects it; a new folder forgets the way
+/// forward.
+#[test]
+fn the_mouse_buttons_go_back_and_forward_in_the_pane_under_them() {
+    use egui::PointerButton::{Extra1, Extra2, Middle};
+    let f = FakeServer::start();
+    let mut p = phone("Pixel_9");
+    p.files.insert(b"/sdcard/Music".to_vec(), Node::dir());
+    f.add_phone("MBACK", p);
+    let dir = home("mback");
+    let mut h = harness(f.addr, dir.clone());
+    ready(&mut h);
+    // this computer's pane has no history: a middle click on its folder
+    // "stuff" changes nothing - not opened, not selected
+    let stuff = row(&h, "stuff", false);
+    for b in [Middle, Extra1, Extra2] {
+        mouse(&mut h, stuff, b);
+    }
+    assert_eq!(session(&h).files.local_path, dir, "moved without a history");
+    assert!(
+        session(&h).files.local.selected.is_empty(),
+        "a middle click selected"
+    );
+    // the phone's: /sdcard, then its Download (ready) - a middle click on
+    // the folder "inbox" goes back, never into inbox
+    let inbox = row(&h, "inbox", true);
+    mouse(&mut h, inbox, Middle);
+    remote_at(&mut h, b"/sdcard");
+    // forward with the side button
+    let (_, pane) = session(&h).files.pane_rects();
+    mouse(&mut h, pane.center(), Extra2);
+    remote_at(&mut h, b"/sdcard/Download");
+    // into inbox, back with the side "back" button
+    {
+        let a = app_mut(&mut h);
+        let jobs = a.jobs.clone();
+        let key = a.selected.clone().unwrap();
+        let s = a.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.files
+            .open_phone_folder(&jobs, &key, &dev, b"/sdcard/Download/inbox");
+    }
+    remote_at(&mut h, b"/sdcard/Download/inbox");
+    mouse(&mut h, pane.center(), Extra1);
+    remote_at(&mut h, b"/sdcard/Download");
+    // a new folder now: the way forward (inbox) is forgotten
+    {
+        let a = app_mut(&mut h);
+        let jobs = a.jobs.clone();
+        let key = a.selected.clone().unwrap();
+        let s = a.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.files
+            .open_phone_folder(&jobs, &key, &dev, b"/sdcard/Music");
+    }
+    remote_at(&mut h, b"/sdcard/Music");
+    mouse(&mut h, pane.center(), Extra2);
+    steps(&mut h, 5);
+    assert_eq!(
+        session(&h).files.remote_path,
+        b"/sdcard/Music".to_vec(),
+        "forward after a new folder"
+    );
+    // ... and back goes where it came from
+    mouse(&mut h, pane.center(), Middle);
+    remote_at(&mut h, b"/sdcard/Download");
+    // the PC pane was not touched by any of it
+    assert_eq!(session(&h).files.local_path, dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The "Install APK…" browser takes the mouse's Back and Forward too.
+#[test]
+fn the_apk_browser_goes_back_and_forward_with_the_mouse() {
+    use egui::PointerButton::{Extra2, Middle};
+    let f = FakeServer::start();
+    f.add_phone("MBACKAPK", phone("Pixel_9"));
+    let dir = home("mbackapk");
+    let mut h = harness(f.addr, dir.clone());
+    ready(&mut h);
+    {
+        let a = app_mut(&mut h);
+        let key = a.selected.clone().unwrap();
+        let s = a.sessions.get_mut(&key).unwrap();
+        s.tab = Tab::Apps;
+        s.apps.open_picker(&dir);
+    }
+    let picker_at = |h: &Harness<'_, State>| {
+        session(h).apps.picker.as_ref().map(|p| {
+            (
+                p.pc_path.clone(),
+                p.pc.dir.clone(),
+                p.pc.loading_since.is_none(),
+            )
+        })
+    };
+    until(&mut h, "the browser listed", |h| has(h, "stuff"));
+    // no history yet: nothing
+    let win = h.get_by_label("stuff").rect().center();
+    mouse(&mut h, win, Middle);
+    assert_eq!(picker_at(&h).unwrap().0, dir);
+    // into "stuff" (selected, Enter), then back with the middle button
+    h.get_by_label("stuff").click();
+    steps(&mut h, 2);
+    h.key_press(egui::Key::Enter);
+    let stuff = dir.join("stuff");
+    until(&mut h, "stuff listed", |h| {
+        picker_at(h).is_some_and(|(p, d, done)| {
+            p == stuff && d == stuff.to_string_lossy().as_bytes() && done
+        })
+    });
+    mouse(&mut h, win, Middle);
+    until(&mut h, "back in the home folder", |h| {
+        picker_at(h).is_some_and(|(p, _, done)| p == dir && done)
+    });
+    mouse(&mut h, win, Extra2);
+    until(&mut h, "forward in stuff", |h| {
+        picker_at(h).is_some_and(|(p, _, _)| p == stuff)
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -491,7 +491,11 @@ written fresh, and goes further.
     folder, Del/F8 delete, Ctrl+R refresh, Tab or Ctrl+Left/Right for the
     other side, Alt+Enter properties, Ctrl+Shift+C the path, Ctrl+I
     install, Ctrl+F the filter, Esc (a search's results closed, else the
-    filter emptied), letters to jump to a name (F1 lists them all). The
+    filter emptied), letters to jump to a name (F1 lists them all); the
+    mouse's middle (third) button and its side "back" button go back to
+    the folder before, its side "forward" button forward again - in the
+    pane under the pointer, as in a browser (a new folder forgets the way
+    forward), and in the "Install APK…" browser too. The
     side with the keyboard has a ▶, "(keyboard)" and a frame. Folders of 200,000 entries sort and filter within a frame;
   - Ctrl+V pastes what was copied or cut in the program (files copied in
     the system's file manager are not seen: egui hands over no file

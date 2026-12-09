@@ -116,6 +116,15 @@ Quit asks, whatever the key.
   several-phones view. The companion's and Magisk's installs keep their
   own pinned-certificate checks.
 
+### Files
+
+- **The mouse's Back:** the middle (third) button and a mouse's side
+  "back" button go back to the folder before, its side "forward" button
+  forward again - in the pane under the pointer (this computer's, the
+  phone's, another phone's) and in the "Install APK…" browser, as
+  Alt+Left/Right do; a new folder forgets the way forward, as in a
+  browser. A middle click never opens, selects or drags a row.
+
 ### Window
 
 - **Quit asks, whatever the key:** egui's own Quit keys are off - they

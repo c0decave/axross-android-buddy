@@ -1142,8 +1142,9 @@ pub fn table<T: Entry, P: std::any::Any + Send + Sync>(
                     weak,
                 );
             }
-            // the mouse
-            if resp.drag_started() {
+            // the mouse (a drag with the main button only: the middle one
+            // is Back - it never selects or carries a row)
+            if resp.drag_started_by(egui::PointerButton::Primary) {
                 if !sel {
                     l.selected = [i].into();
                     l.anchor = Some(i);

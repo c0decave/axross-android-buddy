@@ -761,7 +761,10 @@ pub struct FastSession {
     sock: Conn,
     process: Conn,
     dev: Device,
-    path: String,
+    /// Where the helper runs from (a pushed jar is deleted at the end).
+    placed: crate::helper_source::Placed,
+    /// How the helper got onto the phone (the window says it).
+    pub way: crate::helper_source::HelperWay,
 }
 
 // gui-worker: the link's thread uses a session (crate::link::Supervisor)
@@ -897,13 +900,8 @@ impl Drop for FastSession {
         self.sock.shutdown();
         self.process.shutdown();
         // (the helper deleted its jar when it started; once more, in case
-        // it never got that far)
-        if let Ok(c) = buddy_device::Cmd::new("rm")
-            .lit("-f")
-            .path(self.path.as_bytes())
-        {
-            let _ = self.dev.run(&c, &Ctl::timeout(Duration::from_secs(3)));
-        }
+        // it never got that far - nothing for the companion's APK)
+        self.placed.remove(&self.dev, Duration::from_secs(3));
     }
 }
 
@@ -918,15 +916,35 @@ fn random_hex16() -> String {
 pub struct StartError {
     pub fatal: bool,
     pub msg: String,
+    /// The helper started from the companion's APK changed, refused its
+    /// arguments or speaks another protocol: the jar instead
+    /// (crate::helper_source; internal to [`start`]).
+    jar: bool,
 }
 
 impl StartError {
     pub fn fatal(msg: String) -> StartError {
-        StartError { fatal: true, msg }
+        StartError {
+            fatal: true,
+            msg,
+            jar: false,
+        }
     }
 
     pub fn again(msg: String) -> StartError {
-        StartError { fatal: false, msg }
+        StartError {
+            fatal: false,
+            msg,
+            jar: false,
+        }
+    }
+
+    fn jar(msg: String) -> StartError {
+        StartError {
+            fatal: true,
+            msg,
+            jar: true,
+        }
     }
 }
 
@@ -942,87 +960,106 @@ impl std::fmt::Display for StartError {
     }
 }
 
-/// Pushes the pinned helper, checks it on the phone, starts it and
-/// connects. On a worker.
+/// What a start without any helper says (no companion to run it from,
+/// and no jar here).
+pub fn no_jar_text() -> String {
+    format!(
+        "the fast mode's helper ({}) is not here: it comes with the program's release, or download it in the Screen tab",
+        jar_name(MIRROR_RELEASE)
+    )
+}
+
+/// The fast mode's helper for crate::helper_source.
+pub const HELPER: crate::helper_source::Helper = crate::helper_source::Helper {
+    kind: "mirror",
+    release: MIRROR_RELEASE,
+    verify,
+};
+
+/// Starts the helper - from the installed companion's APK when it checks
+/// out, else *jar* (the pinned helper, asked for only then) pushed and
+/// checked on the phone - and connects. On a worker.
 // gui-worker: the link's thread
 pub fn start(
     dev: &Device,
-    jar: &[u8],
+    jar: &dyn Fn() -> Option<Vec<u8>>,
     params: FastParams,
     cancel: &Cancel,
 ) -> Result<FastSession, StartError> {
-    // the pin, before anything touches the phone; and what it is asked to
-    // show, checked
-    verify(jar).map_err(StartError::fatal)?;
+    use crate::helper_source::{self as hs, PlaceError};
+    // what it is asked to show, checked before anything touches the phone
     let extra = source_args(&params).map_err(|e| StartError::fatal(format!("fast mode: {e}")))?;
-    let id = random_hex16();
-    let path = format!("/data/local/tmp/axross-adb-mirror-{id}.jar");
     let socket = format!("axross-mirror-{}", random_hex16());
-    let ctl = Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel);
-    {
-        let mut sync = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)
-            .map_err(|e| format!("fast mode: {e}"))?;
-        sync.send(
-            path.as_bytes(),
-            0o644,
-            buddy_adb::sync::now_mtime(),
-            &mut &jar[..],
-            &mut |_| {},
-        )
-        .map_err(|e| format!("fast mode: pushing the helper: {e}"))?;
-        sync.quit();
-    }
-    let cleanup = |dev: &Device| {
-        if let Ok(c) = buddy_device::Cmd::new("rm").lit("-f").path(path.as_bytes()) {
-            let _ = dev.run(&c, &Ctl::timeout(Duration::from_secs(3)));
-        }
+    let place_err = |e: PlaceError| match e {
+        PlaceError::NoJar => StartError::fatal(no_jar_text()),
+        PlaceError::Again(m) => StartError::again(format!("fast mode: {m}")),
+        PlaceError::Fatal(m) => StartError::fatal(format!("fast mode: {m}")),
     };
-    // and on the phone, before it runs
-    let want = hex(&crate::companion_get::sha256(jar));
-    let sum = buddy_device::Cmd::new("sha256sum")
-        .path(path.as_bytes())
-        .map_err(|e| e.to_string())
-        .and_then(|c| {
-            dev.run(
-                &c,
-                &Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel),
-            )
-            .map_err(|e| e.to_string())
-        });
-    let ok = sum
-        .as_ref()
-        .is_ok_and(|o| o.stdout_text().split_whitespace().next() == Some(want.as_str()));
-    if !ok {
-        cleanup(dev);
-        return Err(StartError::fatal(
-            "fast mode: the helper on the phone is not the one pushed: not run".into(),
-        ));
-    }
-    let cmd = format!(
-        "exec:CLASSPATH={path} app_process / {MAIN_CLASS} version={MIRROR_RELEASE} socket={socket} {extra} cleanup={path}"
-    );
-    let mut process = dev
-        .adb
-        .open(
-            &dev.t,
-            cmd.as_bytes(),
-            &Ctl::until_cancelled().with_cancel(cancel),
-        )
-        .map_err(|e| format!("fast mode: starting the helper: {e}"))?;
-    // its answer: READY <name> or ERROR ... (adbd's exec: gives the
-    // helper's stderr in the same stream: its short "what failed" lines -
-    // "axross-adb-mirror: <what> (<class>)" - may come first and are
-    // passed over; see answer_line)
-    process.set_ctl(Ctl::timeout(Duration::from_secs(15)).with_cancel(cancel));
-    let line = match answer_line(&mut process) {
-        Ok(l) => l,
-        Err(e) => {
-            cleanup(dev);
-            return Err(format!("fast mode: the helper did not start: {e}").into());
+    let mut placed = hs::place(dev, &HELPER, jar, cancel).map_err(place_err)?;
+    loop {
+        let from_apk = placed.from_apk();
+        match start_from(dev, placed, &socket, &extra, cancel) {
+            // (the APK changed between its check and the start, or its
+            // helper is one this build does not speak with: the jar instead
+            // - never a second try from the APK)
+            Err(e) if e.jar && from_apk => {
+                log::warn!("fast mode: {}: the helper is pushed", e.msg);
+                placed = hs::push_instead(dev, &HELPER, jar, &e.msg, cancel).map_err(place_err)?;
+            }
+            r => return r,
         }
+    }
+}
+
+/// One start of the helper from *placed* (crate::helper_source) and its
+/// connection; `StartError::jar` when the APK's helper is not to be used.
+// gui-worker: the link's thread
+fn start_from(
+    dev: &Device,
+    placed: crate::helper_source::Placed,
+    socket: &str,
+    extra: &str,
+    cancel: &Cancel,
+) -> Result<FastSession, StartError> {
+    use crate::helper_source as hs;
+    let cleanup = |placed: &hs::Placed| placed.remove(dev, Duration::from_secs(3));
+    let (mut process, line) = {
+        let cmd = placed.command(MAIN_CLASS, &format!("socket={socket} {extra}"));
+        let mut process = dev
+            .adb
+            .open(
+                &dev.t,
+                cmd.as_bytes(),
+                &Ctl::until_cancelled().with_cancel(cancel),
+            )
+            .map_err(|e| {
+                cleanup(&placed);
+                format!("fast mode: starting the helper: {e}")
+            })?;
+        // its answer: READY <name> or ERROR ... (adbd's exec: gives the
+        // helper's stderr in the same stream: its short "what failed" lines -
+        // "axross-adb-mirror: <what> (<class>)" - may come first and are
+        // passed over; see answer_line)
+        process.set_ctl(Ctl::timeout(Duration::from_secs(15)).with_cancel(cancel));
+        let line = match answer_line(&mut process) {
+            Ok(l) => l,
+            Err(e) => {
+                cleanup(&placed);
+                return Err(format!("fast mode: the helper did not start: {e}").into());
+            }
+        };
+        if placed.from_apk() && (line == hs::APK_CHANGED || hs::incompatible(&line)) {
+            process.shutdown();
+            return Err(StartError::jar(if line == hs::APK_CHANGED {
+                "the companion's APK changed since it was checked".into()
+            } else {
+                format!("the companion's helper said: {line}")
+            }));
+        }
+        (process, line)
     };
     if line != format!("READY {socket}") {
-        cleanup(dev);
+        cleanup(&placed);
         let shown: String = line.chars().filter(|c| !c.is_control()).take(120).collect();
         // (a refusal is final - another try would be refused again; an end
         // without an answer may be a moment's)
@@ -1032,7 +1069,8 @@ pub fn start(
             )
         } else if let Some(v) = shown.strip_prefix("ERROR version ") {
             StartError::fatal(format!(
-                "fast mode: the helper on the phone is version {v}, this program needs {MIRROR_RELEASE}"
+                "fast mode: the helper on the phone is version {v}, this program needs {}",
+                placed.version
             ))
         } else if let Some(level) = shown.strip_prefix("ERROR android ") {
             StartError::fatal(format!(
@@ -1054,7 +1092,7 @@ pub fn start(
         loop {
             match dev.adb.local_abstract(
                 &dev.t,
-                &socket,
+                socket,
                 &Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel),
             ) {
                 Ok(c) => break c,
@@ -1079,6 +1117,14 @@ pub fn start(
     sock.read_exact(&mut p)
         .map_err(|e| format!("fast mode: {e}"))?;
     let hello = wire::hello(&p)?;
+    if hello.protocol != 1 && placed.from_apk() {
+        sock.shutdown();
+        process.shutdown();
+        return Err(StartError::jar(format!(
+            "the companion's helper speaks protocol {} (1 needed)",
+            hello.protocol
+        )));
+    }
     if hello.protocol != 1 {
         return Err(StartError::fatal(format!(
             "fast mode: the helper speaks protocol {} (1 needed)",
@@ -1188,7 +1234,8 @@ pub fn start(
         sock,
         process,
         dev: dev.clone(),
-        path,
+        way: placed.way.clone(),
+        placed,
     })
 }
 

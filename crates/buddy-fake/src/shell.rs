@@ -127,24 +127,127 @@ pub(crate) fn run_script(slot: &Slot, script: &[u8], sink: &mut dyn Sink) -> io:
         thread::sleep(Duration::from_millis(delay));
     }
     let mut status = 0;
-    for (cmd, and) in split_commands(script) {
-        if and && status != 0 {
-            continue;
+    for (cmd, op) in split_commands(script) {
+        match op {
+            Op::And if status != 0 => continue,
+            Op::Or if status == 0 => continue,
+            _ => {}
         }
-        let words = words(&cmd, status);
+        let cmd = substitute(slot, &cmd)?;
+        let mut words = words(&cmd, status);
         if words.is_empty() {
             continue;
         }
+        // `exec`, after any assignments: the command replaces the shell -
+        // nothing after it runs
+        let first = words.iter().position(|w| !is_assignment(w));
+        let exec = first.is_some_and(|i| words[i] == b"exec");
+        if let Some(i) = first.filter(|_| exec) {
+            words.remove(i);
+            if words.is_empty() {
+                continue;
+            }
+        }
         status = run_one(slot, &words, sink)?;
+        if exec {
+            return Ok(status);
+        }
     }
     Ok(status)
 }
 
-/// Commands and whether each follows `&&` (else `;`).
-fn split_commands(s: &[u8]) -> Vec<(Vec<u8>, bool)> {
+/// `NAME=value` (a word before a command).
+fn is_assignment(w: &[u8]) -> bool {
+    match w.iter().position(|&c| c == b'=') {
+        Some(i) if i > 0 => w[..i]
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == b'_'),
+        _ => false,
+    }
+}
+
+/// What a command's output is collected into (`$(...)`).
+struct Capture(Vec<u8>);
+
+impl Sink for Capture {
+    fn out(&mut self, b: &[u8]) -> io::Result<()> {
+        self.0.extend_from_slice(b);
+        Ok(())
+    }
+    fn err(&mut self, _b: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+    fn input(&mut self, _n: usize) -> io::Result<Vec<u8>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn wait_closed(&mut self) {}
+}
+
+/// `$(...)` outside single quotes replaced by the inner command line's
+/// output, its trailing newlines cut (one level, as the buddy writes it).
+fn substitute(slot: &Slot, s: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let (mut sq, mut dq, mut i) = (false, false, 0);
+    while i < s.len() {
+        let c = s[i];
+        if c == b'\\' && !sq && i + 1 < s.len() {
+            // (an escaped character: as it is)
+            out.extend_from_slice(&s[i..i + 2]);
+            i += 2;
+            continue;
+        }
+        if c == b'\'' && !dq {
+            sq = !sq;
+        } else if c == b'"' && !sq {
+            dq = !dq;
+        } else if !sq && c == b'$' && s.get(i + 1) == Some(&b'(') {
+            let start = i + 2;
+            let mut depth = 1;
+            let mut j = start;
+            while j < s.len() {
+                match s[j] {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                j += 1;
+            }
+            let mut cap = Capture(Vec::new());
+            run_script(slot, &s[start..j.min(s.len())], &mut cap)?;
+            while cap.0.last() == Some(&b'\n') {
+                cap.0.pop();
+            }
+            out.extend_from_slice(&cap.0);
+            i = j + 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    Ok(out)
+}
+
+/// How a command follows the one before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Op {
+    /// `;` (or the first)
+    Seq,
+    /// `&&`
+    And,
+    /// `||`
+    Or,
+}
+
+/// Commands and how each follows the one before.
+fn split_commands(s: &[u8]) -> Vec<(Vec<u8>, Op)> {
     let mut out = Vec::new();
     let mut cur = Vec::new();
-    let mut and = false;
+    let mut and = Op::Seq;
     let (mut sq, mut dq, mut esc) = (false, false, false);
     let mut i = 0;
     while i < s.len() {
@@ -180,11 +283,16 @@ fn split_commands(s: &[u8]) -> Vec<(Vec<u8>, bool)> {
                 }
                 b';' | b'\n' => {
                     out.push((std::mem::take(&mut cur), and));
-                    and = false;
+                    and = Op::Seq;
                 }
                 b'&' if s.get(i + 1) == Some(&b'&') => {
                     out.push((std::mem::take(&mut cur), and));
-                    and = true;
+                    and = Op::And;
+                    i += 1;
+                }
+                b'|' if s.get(i + 1) == Some(&b'|') => {
+                    out.push((std::mem::take(&mut cur), and));
+                    and = Op::Or;
                     i += 1;
                 }
                 _ => cur.push(c),
@@ -310,6 +418,25 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             run_script(slot, &args[1], sink)
         }
         "true" => Ok(0),
+        // `[ a = b ]`, `[ a != b ]`, `[ a ]` (what the helpers' start
+        // command checks the companion's APK digest with)
+        "[" | "test" => {
+            let mut a: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+            if name == "[" {
+                if a.last() != Some(&&b"]"[..]) {
+                    sink.err(b"[: missing ]\n")?;
+                    return Ok(2);
+                }
+                a.pop();
+            }
+            Ok(match a.as_slice() {
+                [x, b"=", y] => i32::from(x != y),
+                [x, b"!=", y] => i32::from(x == y),
+                [x] => i32::from(x.is_empty()),
+                [] => 1,
+                _ => 2,
+            })
+        }
         // (the fake's files have no owners or modes: nothing to change)
         "umask" | "chown" | "chmod" | "restorecon" => Ok(0),
         "false" => Ok(1),
@@ -1372,17 +1499,40 @@ fn sha256sum(
     let mut status = 0;
     for a in operands(args) {
         let data = {
-            let p = ph.lock().unwrap();
-            match p.resolve(&a) {
-                // (a path whose digest lies: a copy a verification must
-                // refuse)
-                Some((_, Node::File { data, .. })) if p.sha_lies.contains(&a) => {
-                    let mut d = data.clone();
-                    d.push(b'!');
-                    Some(d)
+            let mut p = ph.lock().unwrap();
+            // (a file changed between a check and a start: crate::companion::SwapAt)
+            let swap = match &mut p.swap_at_hash {
+                Some(w) if normalize(&w.path) == normalize(&a) => {
+                    w.seen += 1;
+                    (w.seen > w.after).then(|| w.data.take())
                 }
-                Some((_, Node::File { data, .. })) => Some(data.clone()),
                 _ => None,
+            };
+            if let Some(data) = swap {
+                p.swap_at_hash = None;
+                match data {
+                    Some(d) => {
+                        p.files.insert(normalize(&a), Node::file(&d));
+                    }
+                    None => {
+                        p.files.remove(&normalize(&a));
+                    }
+                }
+            }
+            if let Some(d) = p.sha_as.get(&normalize(&a)) {
+                Some(d.clone())
+            } else {
+                match p.resolve(&a) {
+                    // (a path whose digest lies: a copy a verification must
+                    // refuse)
+                    Some((_, Node::File { data, .. })) if p.sha_lies.contains(&a) => {
+                        let mut d = data.clone();
+                        d.push(b'!');
+                        Some(d)
+                    }
+                    Some((_, Node::File { data, .. })) => Some(data.clone()),
+                    _ => None,
+                }
             }
         };
         match data {

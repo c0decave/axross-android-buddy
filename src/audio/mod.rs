@@ -287,27 +287,12 @@ impl Supervisor {
             self.state(AudioState::Failed, e);
             return;
         }
-        // (the helper of the companion release on the phone, when it is a
-        // verified one; else the pinned helper)
-        let Some(jar) = crate::companion_update::phone_jar(&self.dev, "audio", &self.cancel)
-            .or_else(helper::find_jar)
-        else {
-            self.emit(AudioEvent::NeedHelper);
-            self.state(
-                AudioState::Failed,
-                if helper::pin().is_some() {
-                    format!(
-                        "phone audio needs its helper ({}), from the companion's release: download it below",
-                        helper::jar_name(helper::AUDIO_RELEASE)
-                    )
-                } else {
-                    format!(
-                        "phone audio needs the helper of companion {} - this build has none pinned yet",
-                        helper::AUDIO_RELEASE
-                    )
-                },
-            );
-            return;
+        // (the helper from the companion's APK when it checks out; the jar
+        // - the phone's companion release's when it is a verified one, else
+        // the pinned helper - only when it is pushed: crate::helper_source)
+        let (dev, cancel) = (self.dev.clone(), self.cancel.clone());
+        let jar = move || {
+            crate::companion_update::phone_jar(&dev, "audio", &cancel).or_else(helper::find_jar)
         };
         let sdk = match helper::sdk(&self.dev, &self.cancel) {
             Ok(s) => s,
@@ -336,25 +321,48 @@ impl Supervisor {
                 return;
             }
             self.jitter.lock().unwrap().clear();
-            let end =
-                match helper::start(&self.dev, &jar, params, self.jitter.clone(), &self.cancel) {
-                    Ok(session) => {
-                        tries = 0;
-                        let how = match (session.format.source, session.format.keep) {
-                            (helper::wire::SOURCE_SUBMIX, _) => {
-                                "the phone's whole sound (the phone is quiet meanwhile)"
-                            }
-                            (_, true) => "the phone's sound (it plays on the phone too)",
-                            (_, false) => "the phone's sound (the phone is quiet meanwhile)",
-                        };
-                        self.state(AudioState::Playing, how);
-                        let end = self.play(&session);
-                        drop(session);
-                        end
-                    }
-                    Err(e) if !e.retry => End::Fail(e.text),
-                    Err(e) => End::Again(e.text),
-                };
+            let end = match helper::start(
+                &self.dev,
+                &jar,
+                params,
+                self.jitter.clone(),
+                &self.cancel,
+            ) {
+                Ok(session) => {
+                    tries = 0;
+                    let how = match (session.format.source, session.format.keep) {
+                        (helper::wire::SOURCE_SUBMIX, _) => {
+                            "the phone's whole sound (the phone is quiet meanwhile)"
+                        }
+                        (_, true) => "the phone's sound (it plays on the phone too)",
+                        (_, false) => "the phone's sound (the phone is quiet meanwhile)",
+                    };
+                    self.state(
+                        AudioState::Playing,
+                        format!("{how} · {}", session.way.label()),
+                    );
+                    let end = self.play(&session);
+                    drop(session);
+                    end
+                }
+                Err(e) if e.no_jar => {
+                    self.emit(AudioEvent::NeedHelper);
+                    self.state(
+                            AudioState::Failed,
+                            if helper::pin().is_some() {
+                                e.text
+                            } else {
+                                format!(
+                                    "phone audio needs the helper of companion {} - this build has none pinned yet",
+                                    helper::AUDIO_RELEASE
+                                )
+                            },
+                        );
+                    return;
+                }
+                Err(e) if !e.retry => End::Fail(e.text),
+                Err(e) => End::Again(e.text),
+            };
             match end {
                 End::Stop => return,
                 End::Fail(why) => {

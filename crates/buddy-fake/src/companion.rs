@@ -422,6 +422,48 @@ pub const PACKAGE: &str = "io.github.c0decave.axross.companion";
 pub const APK_PATH: &[u8] = b"/data/app/~~c==/io.github.c0decave.axross.companion-d==/base.apk";
 pub const APK: &[u8] = b"PK\x03\x04 the fake companion's APK";
 
+/// What a fake companion APK's dex carries when the ADB helpers are inside
+/// it (the companion 0.4.0 and newer: axross-android-companion's
+/// docs/HELPERS-IN-APK.md), then the helpers' version and `;`.
+pub const HELPERS_MARKER: &[u8] = b"axross-fake-helpers-in-apk version=";
+
+/// A fake `classes.dex` with the helpers inside, of *version* (stored, not
+/// deflated, in a test's APK: the fake finds the marker in the file).
+pub fn helpers_dex(version: &str) -> Vec<u8> {
+    let mut d = b"dex\n035\0".to_vec();
+    d.extend_from_slice(HELPERS_MARKER);
+    d.extend_from_slice(version.as_bytes());
+    d.push(b';');
+    d
+}
+
+/// What a CLASSPATH file holds for a helper whose own jar is *jar*: None
+/// no helper; Some(None) that jar (the version: the fake helper's own);
+/// Some(Some(v)) a companion APK with the helpers of version v inside.
+pub fn helper_code(data: &[u8], jar: &[u8]) -> Option<Option<String>> {
+    if data == jar {
+        return Some(None);
+    }
+    let at = data
+        .windows(HELPERS_MARKER.len())
+        .position(|w| w == HELPERS_MARKER)?;
+    let rest = &data[at + HELPERS_MARKER.len()..];
+    let end = rest.iter().position(|&c| c == b';')?;
+    Some(Some(String::from_utf8_lossy(&rest[..end]).into_owned()))
+}
+
+/// A file changed between a check and a start: before the `sha256sum` of
+/// `path` that comes after `after` of them, its bytes become `data` (None:
+/// the file is gone - the package moved, as an update does).
+#[derive(Clone, Debug)]
+pub struct SwapAt {
+    pub path: Vec<u8>,
+    pub after: usize,
+    pub data: Option<Vec<u8>>,
+    /// The hashes of `path` so far.
+    pub seen: usize,
+}
+
 pub fn sha256_hex(b: &[u8]) -> String {
     digest::digest(&digest::SHA256, b)
         .as_ref()

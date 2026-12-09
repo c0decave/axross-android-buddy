@@ -426,7 +426,10 @@ pub struct AudioSession {
     sock: Conn,
     process: Conn,
     dev: Device,
-    path: String,
+    /// Where the helper runs from (a pushed jar is deleted at the end).
+    placed: crate::helper_source::Placed,
+    /// How the helper got onto the phone (the window says it).
+    pub way: crate::helper_source::HelperWay,
     /// Android 11's foreground trick to undo at the end (it was undone
     /// once the capture ran; again in case it never got that far).
     shell_activity: bool,
@@ -461,9 +464,7 @@ impl Drop for AudioSession {
         // (the helper deleted its jar when it started; once more, in case
         // it never got that far - quickly: the phone may be gone)
         let quick = Ctl::timeout(Duration::from_secs(2));
-        if let Ok(c) = Cmd::new("rm").lit("-f").path(self.path.as_bytes()) {
-            let _ = self.dev.run(&c, &quick);
-        }
+        self.placed.remove(&self.dev, Duration::from_secs(2));
         if self.shell_activity {
             let _ = self.dev.run(&shell_activity_stop(), &quick);
         }
@@ -505,6 +506,13 @@ pub struct StartParams {
 pub struct StartError {
     pub text: String,
     pub retry: bool,
+    /// No companion to run the helper from and no jar here: the view
+    /// offers the download.
+    pub no_jar: bool,
+    /// The helper started from the companion's APK changed, refused its
+    /// arguments or speaks another protocol: the jar instead
+    /// (crate::helper_source; internal to [`start`]).
+    jar: bool,
 }
 
 impl StartError {
@@ -512,6 +520,8 @@ impl StartError {
         StartError {
             text: text.into(),
             retry: true,
+            no_jar: false,
+            jar: false,
         }
     }
 
@@ -519,67 +529,86 @@ impl StartError {
         StartError {
             text: text.into(),
             retry: false,
+            no_jar: false,
+            jar: false,
+        }
+    }
+
+    fn jar(text: impl Into<String>) -> StartError {
+        StartError {
+            text: text.into(),
+            retry: false,
+            no_jar: false,
+            jar: true,
         }
     }
 }
 
-/// Pushes the pinned helper, checks it on the phone, starts it, connects
-/// and reads its HELLO and FORMAT; the PCM then goes into `jitter` on a
-/// reader thread of the session's own. On a worker.
+/// The phone audio's helper for crate::helper_source.
+pub const HELPER: crate::helper_source::Helper = crate::helper_source::Helper {
+    kind: "audio",
+    release: AUDIO_RELEASE,
+    verify,
+};
+
+/// Starts the helper - from the installed companion's APK when it checks
+/// out, else *jar* (the pinned helper, asked for only then) pushed and
+/// checked on the phone - connects and reads its HELLO and FORMAT; the PCM
+/// then goes into `jitter` on a reader thread of the session's own. On a
+/// worker.
 // gui-worker: the audio worker
 pub fn start(
     dev: &Device,
-    jar: &[u8],
+    jar: &dyn Fn() -> Option<Vec<u8>>,
     params: StartParams,
     jitter: Arc<Mutex<Jitter>>,
     cancel: &Cancel,
 ) -> Result<AudioSession, StartError> {
-    // the pin, before anything touches the phone
-    verify(jar).map_err(StartError::fatal)?;
-    let keep = params.keep_playing && params.source == Source::Playback;
-    let id = random_hex16();
-    let path = format!("/data/local/tmp/axross-adb-audio-{id}.jar");
+    use crate::helper_source::{self as hs, PlaceError};
     let socket = format!("axross-audio-{}", random_hex16());
-    let ctl = Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel);
-    {
-        let mut sync = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)
-            .map_err(|e| StartError::again(format!("phone audio: {e}")))?;
-        sync.send(
-            path.as_bytes(),
-            0o644,
-            buddy_adb::sync::now_mtime(),
-            &mut &jar[..],
-            &mut |_| {},
-        )
-        .map_err(|e| StartError::again(format!("phone audio: pushing the helper: {e}")))?;
-        sync.quit();
-    }
-    let cleanup = |dev: &Device| {
-        if let Ok(c) = Cmd::new("rm").lit("-f").path(path.as_bytes()) {
-            let _ = dev.run(&c, &Ctl::timeout(Duration::from_secs(3)));
-        }
+    let place_err = |e: PlaceError| match e {
+        PlaceError::NoJar => StartError {
+            text: format!(
+                "phone audio needs its helper ({}), from the companion's release: download it below",
+                jar_name(AUDIO_RELEASE)
+            ),
+            retry: false,
+            no_jar: true,
+            jar: false,
+        },
+        PlaceError::Again(m) => StartError::again(format!("phone audio: {m}")),
+        PlaceError::Fatal(m) => StartError::fatal(format!("phone audio: {m}")),
     };
-    // and on the phone, before it runs
-    let want = hex(&crate::companion_get::sha256(jar));
-    let sum = Cmd::new("sha256sum")
-        .path(path.as_bytes())
-        .map_err(|e| e.to_string())
-        .and_then(|c| {
-            dev.run(
-                &c,
-                &Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel),
-            )
-            .map_err(|e| e.to_string())
-        });
-    let ok = sum
-        .as_ref()
-        .is_ok_and(|o| o.stdout_text().split_whitespace().next() == Some(want.as_str()));
-    if !ok {
-        cleanup(dev);
-        return Err(StartError::fatal(
-            "phone audio: the helper on the phone is not the one pushed: not run",
-        ));
+    let mut placed = hs::place(dev, &HELPER, jar, cancel).map_err(place_err)?;
+    loop {
+        let from_apk = placed.from_apk();
+        match start_from(dev, placed, params, jitter.clone(), &socket, cancel) {
+            // (the APK changed between its check and the start, or its
+            // helper is one this build does not speak with: the jar instead
+            // - never a second try from the APK)
+            Err(e) if e.jar && from_apk => {
+                log::warn!("phone audio: {}: the helper is pushed", e.text);
+                placed = hs::push_instead(dev, &HELPER, jar, &e.text, cancel).map_err(place_err)?;
+            }
+            r => return r,
+        }
     }
+}
+
+/// One start of the helper from *placed* (crate::helper_source) and its
+/// connection; `StartError::jar` when the APK's helper is not to be used.
+// gui-worker: the audio worker
+fn start_from(
+    dev: &Device,
+    placed: crate::helper_source::Placed,
+    params: StartParams,
+    jitter: Arc<Mutex<Jitter>>,
+    socket: &str,
+    cancel: &Cancel,
+) -> Result<AudioSession, StartError> {
+    use crate::helper_source as hs;
+    let keep = params.keep_playing && params.source == Source::Playback;
+    let cleanup = |placed: &hs::Placed| placed.remove(dev, Duration::from_secs(3));
     let shell_activity = params.sdk == 30 && params.source == Source::Submix;
     if shell_activity {
         let _ = dev.run(
@@ -595,41 +624,56 @@ pub fn start(
             );
         }
     };
-    let cmd = format!(
-        "exec:CLASSPATH={path} app_process / {MAIN_CLASS} version={AUDIO_RELEASE} socket={socket} source={} keep={} cleanup={path}",
+    let args = format!(
+        "socket={socket} source={} keep={}",
         params.source.arg(),
         u8::from(keep),
     );
+    let (mut process, line) = {
+        let fail = |e: StartError| {
+            cleanup(&placed);
+            undo_activity(dev);
+            e
+        };
+        let mut process = dev
+            .adb
+            .open(
+                &dev.t,
+                placed.command(MAIN_CLASS, &args).as_bytes(),
+                &Ctl::until_cancelled().with_cancel(cancel),
+            )
+            .map_err(|e| {
+                fail(StartError::again(format!(
+                    "phone audio: starting the helper: {e}"
+                )))
+            })?;
+        // its line READY <name> or ERROR ... (adbd's exec: gives stderr in
+        // the same stream: the helper's short failure lines may come first -
+        // "axross-adb-audio: <what>" - and are passed over)
+        process.set_ctl(Ctl::timeout(Duration::from_secs(15)).with_cancel(cancel));
+        let line = match first_line(&mut process) {
+            Ok(l) => l,
+            Err(e) => {
+                return Err(fail(StartError::again(format!(
+                    "phone audio: the helper did not start: {e}"
+                ))));
+            }
+        };
+        if placed.from_apk() && (line == hs::APK_CHANGED || hs::incompatible(&line)) {
+            process.shutdown();
+            undo_activity(dev);
+            return Err(StartError::jar(if line == hs::APK_CHANGED {
+                "the companion's APK changed since it was checked".to_owned()
+            } else {
+                format!("the companion's helper said: {line}")
+            }));
+        }
+        (process, line)
+    };
     let fail = |dev: &Device, e: StartError| {
-        cleanup(dev);
+        cleanup(&placed);
         undo_activity(dev);
         e
-    };
-    let mut process = dev
-        .adb
-        .open(
-            &dev.t,
-            cmd.as_bytes(),
-            &Ctl::until_cancelled().with_cancel(cancel),
-        )
-        .map_err(|e| {
-            fail(
-                dev,
-                StartError::again(format!("phone audio: starting the helper: {e}")),
-            )
-        })?;
-    // its line READY <name> or ERROR ... (adbd's exec: gives stderr in
-    // the same stream: the helper's short failure lines may come first -
-    // "axross-adb-audio: <what>" - and are passed over)
-    process.set_ctl(Ctl::timeout(Duration::from_secs(15)).with_cancel(cancel));
-    let line = match first_line(&mut process) {
-        Ok(l) => l,
-        Err(e) => {
-            return Err(fail(
-                dev,
-                StartError::again(format!("phone audio: the helper did not start: {e}")),
-            ));
-        }
     };
     if line != format!("READY {socket}") {
         let shown: String = line.chars().filter(|c| !c.is_control()).take(120).collect();
@@ -639,7 +683,8 @@ pub fn start(
                 "phone audio: the helper ended at once".to_owned()
             } else if let Some(v) = shown.strip_prefix("ERROR version ") {
                 format!(
-                    "phone audio: the helper on the phone is version {v}, this program needs {AUDIO_RELEASE}"
+                    "phone audio: the helper on the phone is version {v}, this program needs {}",
+                    placed.version
                 )
             } else if shown.starts_with("ERROR android") {
                 "phone audio needs Android 11 or newer".to_owned()
@@ -655,7 +700,7 @@ pub fn start(
         loop {
             match dev.adb.local_abstract(
                 &dev.t,
-                &socket,
+                socket,
                 &Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel),
             ) {
                 Ok(c) => break c,
@@ -689,6 +734,17 @@ pub fn start(
         ));
     }
     let hello = wire::hello(&p).map_err(|e| fail(dev, StartError::fatal(e)))?;
+    if hello.protocol != 1 && placed.from_apk() {
+        sock.shutdown();
+        process.shutdown();
+        return Err(fail(
+            dev,
+            StartError::jar(format!(
+                "the companion's helper speaks protocol {} (1 needed)",
+                hello.protocol
+            )),
+        ));
+    }
     if hello.protocol != 1 {
         return Err(fail(
             dev,
@@ -802,7 +858,8 @@ pub fn start(
         sock,
         process,
         dev: dev.clone(),
-        path,
+        way: placed.way.clone(),
+        placed,
         shell_activity,
     })
 }

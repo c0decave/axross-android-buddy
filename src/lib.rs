@@ -24,6 +24,7 @@ pub mod fileops;
 pub mod fonts;
 pub mod gamepad;
 pub mod health;
+pub mod helper_source;
 pub mod hid;
 pub mod hub;
 pub mod install_check;

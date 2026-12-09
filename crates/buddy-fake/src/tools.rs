@@ -114,6 +114,8 @@ pub struct FakeTools {
     /// Helpers started, and the ones running now.
     pub display_starts: u32,
     pub display_running: u32,
+    /// The arguments of the helper's last start.
+    pub display_args: String,
     /// Activities opened with `am start -a <action>`.
     pub opened: Vec<String>,
     pub bugreport: FakeBugreport,
@@ -135,6 +137,7 @@ impl Default for FakeTools {
             display_wake: false,
             display_starts: 0,
             display_running: 0,
+            display_args: String::new(),
             opened: Vec::new(),
             bugreport: FakeBugreport::default(),
         }
@@ -391,23 +394,42 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
     let kv: BTreeMap<&str, &str> = args.iter().filter_map(|x| x.split_once('=')).collect();
     {
         let mut p = ph.lock().unwrap();
-        let ok = matches!(
-            p.files.get(&normalize(jar.as_bytes())),
-            Some(Node::File { data, .. }) if data.as_slice() == DISPLAY_JAR
-        );
+        // (its own jar, or a companion APK with the helpers inside - then
+        // its version is the APK's)
+        let code = match p.files.get(&normalize(jar.as_bytes())) {
+            Some(Node::File { data, .. }) => crate::companion::helper_code(data, DISPLAY_JAR),
+            _ => None,
+        };
         if let Some(c) = kv.get("cleanup") {
             p.files.remove(&normalize(c.as_bytes()));
         }
-        if !ok {
+        let Some(apk_version) = code else {
             drop(p);
             sink.err(b"Error: Could not find or load main class\n")?;
             return Ok(1);
-        }
-        if kv.get("version") != Some(&p.tools.display_version.as_str()) {
-            let v = p.tools.display_version.clone();
+        };
+        p.helper_runs
+            .push((DISPLAY_MAIN.to_owned(), jar.to_owned()));
+        p.tools.display_args = args.join(" ");
+        let own = apk_version.unwrap_or_else(|| p.tools.display_version.clone());
+        if kv.get("version") != Some(&own.as_str()) {
+            let v = own;
             drop(p);
             sink.out(format!("ERROR version {v}\n").as_bytes())?;
             return Ok(2);
+        }
+        // (run from the companion's APK: its digest checked again before
+        // the guard starts from it)
+        if let Some(want) = kv.get("apk_sha256") {
+            let have = match p.files.get(&normalize(jar.as_bytes())) {
+                Some(Node::File { data, .. }) => crate::companion::sha256_hex(data),
+                _ => String::new(),
+            };
+            if have != *want {
+                drop(p);
+                sink.out(b"ERROR companion-apk\n")?;
+                return Ok(1);
+            }
         }
         p.tools.display_starts += 1;
         p.tools.display_running += 1;
@@ -423,7 +445,12 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
         Some(v) if v >= 34 => "display-control",
         _ => "surface-control",
     };
-    let r = display_loop(slot, way, sink);
+    let protocol = if kv.contains_key("cleanup") {
+        1
+    } else {
+        ph.lock().unwrap().apk_helper_protocol
+    };
+    let r = display_loop(slot, way, protocol, sink);
     // the end, however it came: the helper (or its guard) turns the display on
     let mut p = ph.lock().unwrap();
     p.tools.display_running -= 1;
@@ -434,9 +461,9 @@ fn display_helper(slot: &Slot, jar: &str, args: &[&str], sink: &mut dyn Sink) ->
     r
 }
 
-fn display_loop(slot: &Slot, way: &str, sink: &mut dyn Sink) -> io::Result<i32> {
+fn display_loop(slot: &Slot, way: &str, protocol: u16, sink: &mut dyn Sink) -> io::Result<i32> {
     let ph = &slot.phone;
-    sink.out(format!("READY 1 {way}\n").as_bytes())?;
+    sink.out(format!("READY {protocol} {way}\n").as_bytes())?;
     let mut line = Vec::new();
     let mut b = [0u8; 64];
     loop {

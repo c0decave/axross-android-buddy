@@ -184,17 +184,27 @@ pub(crate) fn app_process(
         .iter()
         .map(|a| String::from_utf8_lossy(a).into_owned())
         .collect();
-    let jar_ok = {
-        let p = slot.phone.lock().unwrap();
-        matches!(p.resolve(classpath.as_bytes()), Some((_, crate::Node::File { data, .. })) if data == JAR)
+    // (the helper's own jar, or a companion APK with the helpers inside:
+    // crate::companion::helper_code - then its version is the APK's)
+    let code = {
+        let mut p = slot.phone.lock().unwrap();
+        let code = match p.resolve(classpath.as_bytes()) {
+            Some((_, crate::Node::File { data, .. })) => crate::companion::helper_code(data, JAR),
+            _ => None,
+        };
+        if code.is_some() {
+            p.helper_runs.push((MAIN.to_owned(), classpath.to_owned()));
+        }
+        code
     };
     if words.first().map(String::as_str) != Some("/")
         || words.get(1).map(String::as_str) != Some(MAIN)
-        || !jar_ok
+        || code.is_none()
     {
         out(b"Error: Could not find or load main class\n")?;
         return Ok(1);
     }
+    let apk_version = code.flatten();
     let kv: BTreeMap<String, String> = words[2..]
         .iter()
         .filter_map(|w| w.split_once('=').map(|(k, v)| (k.to_owned(), v.to_owned())))
@@ -211,6 +221,7 @@ pub(crate) fn app_process(
             m.sdk,
         )
     };
+    let version = apk_version.unwrap_or(version);
     // (adbd's exec: gives stderr in the same stream: the helper's
     // content-free failure lines may come before its answer - as on a
     // phone whose framework lacks what a workaround fills in)
@@ -434,8 +445,15 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
         if uhid && control {
             caps |= 0x200;
         }
+        // (run from a companion APK - no jar to delete - its protocol is
+        // the phone's apk_helper_protocol)
+        let protocol = if args.contains_key("cleanup") {
+            1
+        } else {
+            slot.phone.lock().unwrap().apk_helper_protocol
+        };
         let mut hello = b"AXMR".to_vec();
-        hello.extend_from_slice(&1u16.to_be_bytes());
+        hello.extend_from_slice(&protocol.to_be_bytes());
         hello.extend_from_slice(&caps.to_be_bytes());
         hello.extend_from_slice(version.as_bytes());
         peer.send(&packet(1, 0, 0, &hello))?;

@@ -1498,24 +1498,32 @@ mod tests {
         let items: Vec<LocalEntry> = (0..100_000)
             .map(|i| entry(&format!("IMG_{i:06}_Été.jpg"), false, 1, 1))
             .collect();
-        let t = std::time::Instant::now();
-        let p = Prepared::new(items);
-        let made = t.elapsed();
-        let mut l = Listing::<LocalEntry>::default();
-        l.set_prepared(p);
-        l.view();
-        let mut worst = std::time::Duration::ZERO;
-        for (k, text) in ["i", "i", "m", "g", "_", "0", "9", "9", "z", "x"]
-            .iter()
-            .enumerate()
-        {
+        // (the least of three runs of the whole typing: a loaded machine
+        // delays a run, it never makes one faster - a slow algorithm stays
+        // slow in all three)
+        let mut made = std::time::Duration::MAX;
+        let mut worst = std::time::Duration::MAX;
+        for _ in 0..3 {
             let t = std::time::Instant::now();
-            l.type_ahead(text, k as f64 * 0.1);
-            worst = worst.max(t.elapsed());
+            let p = Prepared::new(items.clone());
+            made = made.min(t.elapsed());
+            let mut l = Listing::<LocalEntry>::default();
+            l.set_prepared(p);
+            l.view();
+            let mut run = std::time::Duration::ZERO;
+            for (k, text) in ["i", "i", "m", "g", "_", "0", "9", "9", "z", "x"]
+                .iter()
+                .enumerate()
+            {
+                let t = std::time::Instant::now();
+                l.type_ahead(text, k as f64 * 0.1);
+                run = run.max(t.elapsed());
+            }
+            let t = std::time::Instant::now();
+            assert_eq!(l.type_ahead("q", 100.0), Some(false));
+            run = run.max(t.elapsed());
+            worst = worst.min(run);
         }
-        let t = std::time::Instant::now();
-        assert_eq!(l.type_ahead("q", 100.0), Some(false));
-        worst = worst.max(t.elapsed());
         // (debug build on a loaded CI machine: still far below a frame's
         // budget once built with optimisations)
         assert!(

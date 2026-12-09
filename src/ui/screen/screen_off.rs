@@ -23,6 +23,8 @@ pub enum Shown {
     Off {
         displays: u32,
         way: String,
+        /// Where the helper runs from (crate::helper_source).
+        helper: crate::helper_source::HelperWay,
     },
 }
 
@@ -104,15 +106,24 @@ impl ScreenOff {
         for ev in events {
             match ev {
                 DisplayEvent::Starting => self.shown = Shown::Starting,
-                DisplayEvent::Off { displays, way } => {
+                DisplayEvent::Off {
+                    displays,
+                    way,
+                    helper,
+                } => {
                     self.note = Some((
                         format!(
-                            "The phone's screen is off ({}); it comes back when you turn this off, stop the view or unplug the phone - or with its power button.",
-                            display::way_label(&way)
+                            "The phone's screen is off ({}; {}); it comes back when you turn this off, stop the view or unplug the phone - or with its power button.",
+                            display::way_label(&way),
+                            helper.label()
                         ),
                         false,
                     ));
-                    self.shown = Shown::Off { displays, way };
+                    self.shown = Shown::Off {
+                        displays,
+                        way,
+                        helper,
+                    };
                 }
                 DisplayEvent::Woke => {
                     self.want = false;

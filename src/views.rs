@@ -60,6 +60,8 @@ pub struct ViewInfo {
     pub gamepad: bool,
     /// The last thing the helper could not do (said, never logged).
     pub notice: Option<String>,
+    /// How the helper got onto the phone (crate::helper_source).
+    pub helper: Option<crate::helper_source::HelperWay>,
 }
 
 impl ViewInfo {
@@ -156,17 +158,14 @@ fn run(
     cmds: &Receiver<ViewCmd>,
     cancel: &Cancel,
 ) -> String {
-    let Some(jar) = crate::companion_update::phone_jar(dev, "mirror", cancel)
-        .or_else(crate::fastmode::find_jar)
-    else {
-        return format!(
-            "the fast mode's helper ({}) is not here: it comes with the program's release, or download it in the Screen tab",
-            crate::fastmode::jar_name(crate::fastmode::MIRROR_RELEASE)
-        );
-    };
     if !buddy_media::h264_ready() {
         return "this view needs H.264: turn on OpenH264 in the Screen tab first".into();
     }
+    // (from the companion's APK when it checks out; the jar only when it is
+    // pushed: crate::helper_source)
+    let jar = || {
+        crate::companion_update::phone_jar(dev, "mirror", cancel).or_else(crate::fastmode::find_jar)
+    };
     let fs = match crate::fastmode::start(dev, &jar, params, cancel) {
         Ok(f) => f,
         Err(e) => return e.msg,
@@ -180,6 +179,7 @@ fn run(
     info.update(|v| ViewInfo {
         phase: Phase::Live,
         caps: fs.hello.caps,
+        helper: Some(fs.way.clone()),
         ..v.clone()
     });
     let mut s = Session {

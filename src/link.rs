@@ -640,6 +640,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             no_session: None,
             own_checked: None,
             front_watch: None,
+            held: Vec::new(),
+            held_since: None,
             h264_off: None,
             hid_open: (false, false),
             want_pad: false,
@@ -770,6 +772,10 @@ struct Supervisor {
     /// while the user steers the phone (no companion that says it): input
     /// does not wait for the look ([`FrontWatch`]).
     front_watch: Option<FrontWatch>,
+    /// Commands held behind a touch whose look at the window in front is
+    /// not here yet (the touch first; nothing overtakes it), and since when.
+    held: Vec<(Instant, Cmd2)>,
+    held_since: Option<Instant>,
     /// H.264 could not be decoded here (why): JPEG for the rest of this
     /// view (crate::media's decoder gave it up).
     h264_off: Option<String>,
@@ -797,6 +803,9 @@ pub const OWN_LOOK_FRESH: Duration = Duration::from_millis(300);
 /// before: a run's pieces open no other screen (a tap, Back or Tab ends the
 /// run), and `dumpsys window` itself takes up to [`ADB_FRONT_TIMEOUT`].
 pub const OWN_LOOK_TYPING: Duration = Duration::from_millis(1200);
+/// A touch held for a look at the window in front ([`Supervisor::touch_look`])
+/// waits at most this long for one; then it is not done.
+const TOUCH_LOOK_WAIT: Duration = Duration::from_secs(1);
 /// The front watch keeps looking this long after the last input.
 const FRONT_WATCH_FOR: Duration = Duration::from_secs(5);
 /// `dumpsys window windows`'s time limit.
@@ -819,6 +828,9 @@ struct FrontWatch {
     latest: Arc<Mutex<Option<OwnLook>>>,
     until: Arc<Mutex<Instant>>,
     stop: Arc<AtomicBool>,
+    /// The companion's session to ask (`window.foreground`) where it says
+    /// the window in front; else (or when it does not answer) `dumpsys`.
+    companion: Arc<Mutex<Option<buddy_companion::Caller>>>,
 }
 
 impl FrontWatch {
@@ -827,22 +839,27 @@ impl FrontWatch {
             latest: Arc::new(Mutex::new(None)),
             until: Arc::new(Mutex::new(Instant::now())),
             stop: Arc::new(AtomicBool::new(false)),
+            companion: Arc::new(Mutex::new(None)),
         };
-        let (latest, until, stop, cancel) = (
+        let (latest, until, stop, cancel, companion) = (
             w.latest.clone(),
             w.until.clone(),
             w.stop.clone(),
             cancel.clone(),
+            w.companion.clone(),
         );
         // gui-worker: the front watch's own job
         jobs.spawn("front-watch", move |_| {
             while !stop.load(Ordering::Acquire) && !cancel.is_cancelled() {
                 if Instant::now() >= *until.lock().unwrap() {
-                    thread::sleep(Duration::from_millis(50));
+                    thread::sleep(Duration::from_millis(15));
                     continue;
                 }
                 let started = Instant::now();
-                let seen = adb_foreground(&dev);
+                let via = companion.lock().unwrap().clone().filter(|c| c.is_open());
+                let seen = via
+                    .and_then(|c| remote::foreground_via(&c).ok())
+                    .or_else(|| adb_foreground(&dev));
                 *latest.lock().unwrap() = Some(OwnLook {
                     started,
                     ended: Instant::now(),
@@ -858,6 +875,12 @@ impl FrontWatch {
             }
         });
         w
+    }
+
+    /// The companion's session to ask, or none (`dumpsys`).
+    // gui-worker: the link's thread (touch_look)
+    fn ask(&self, c: Option<buddy_companion::Caller>) {
+        *self.companion.lock().unwrap() = c;
     }
 
     // gui-worker: the link's thread (own_screen)
@@ -1702,6 +1725,12 @@ impl Supervisor {
             .map(|(t, _)| t.saturating_duration_since(Instant::now()))
             .min()
             .map_or(wait, |d| d.min(wait));
+        // (a held touch is looked after often: its look may come any moment)
+        let wait = if self.held_since.is_some() {
+            wait.min(Duration::from_millis(10))
+        } else {
+            wait
+        };
         if let Ok(first) = self.cmds.recv_timeout(wait) {
             // the rest that is waiting, without waiting again
             let mut all = vec![first];
@@ -1712,6 +1741,7 @@ impl Supervisor {
                 self.cmd_at(at, c);
             }
         }
+        self.release_touch();
         self.say_typing();
         self.fast_timed();
         self.check_phone_rec();
@@ -1900,6 +1930,63 @@ impl Supervisor {
         format!("{what} needs the companion: {why}")
     }
 
+    /// Whether the companion's own screen is in front for a touch, from a
+    /// look ended within [`OWN_LOOK_FRESH`] (the front watch's, or one made
+    /// for a tap or a key) - None when there is none yet: never waited for
+    /// here. The watch is asked to keep looking.
+    fn touch_look(&mut self) -> Option<bool> {
+        let via = self
+            .control
+            .as_ref()
+            .filter(|c| c.is_open() && self.info.foreground)
+            .map(Session::caller);
+        let w = self
+            .front_watch
+            .get_or_insert_with(|| FrontWatch::start(&self.jobs, self.dev.clone(), &self.cancel));
+        w.ask(via);
+        w.want(FRONT_WATCH_FOR);
+        let look = [w.latest(), self.own_checked.clone()]
+            .into_iter()
+            .flatten()
+            .filter(|l| l.ended.elapsed() < OWN_LOOK_FRESH)
+            .max_by_key(|l| l.ended)?;
+        let p = look.seen.unwrap_or_else(|| self.foreground.clone());
+        Some(p == setup::PACKAGE || p == setup::DEBUG_PACKAGE)
+    }
+
+    /// A held touch, once a fresh look is here: refused (and what came
+    /// behind it from the same stroke goes nowhere) on the companion's own
+    /// screen, else done with everything held behind it, in order. Without
+    /// a look within [`TOUCH_LOOK_WAIT`] it is not done, said.
+    fn release_touch(&mut self) {
+        let Some(since) = self.held_since else {
+            return;
+        };
+        let verdict = self.touch_look();
+        if verdict.is_none() && since.elapsed() < TOUCH_LOOK_WAIT {
+            return;
+        }
+        self.held_since = None;
+        let mut held = std::mem::take(&mut self.held).into_iter();
+        // (the touch's down first)
+        let Some((at, down)) = held.next() else {
+            return;
+        };
+        match verdict {
+            Some(false) => self.cmd_after_look(at, down),
+            Some(true) => self.emit(LinkEvent::Done("Touch".into(), Err(OWN_SCREEN.into()))),
+            None => self.emit(LinkEvent::Done(
+                "Touch".into(),
+                Err("the window in front could not be looked at in time - not done".into()),
+            )),
+        }
+        // (the rest as it came: a refused down's moves and up go nowhere -
+        // their down was never done)
+        for (at, c) in held {
+            self.cmd_at(at, c);
+        }
+    }
+
     /// Whether the companion's own screen is in front (its switches): the
     /// computer never taps, types or presses keys there - those switches
     /// are turned on by the phone's user, on the phone (012-security L4).
@@ -1984,6 +2071,35 @@ impl Supervisor {
     /// or comes while the picture is stale is dropped and said - never
     /// done later on whatever the screen shows by then (chaos BUG-15).
     fn cmd_at(&mut self, at: Instant, c: Cmd2) {
+        // (behind a held touch: nothing overtakes it)
+        if self.held_since.is_some() {
+            self.held.push((at, c));
+            return;
+        }
+        // a touch as it happens (the fast mode, the companion's
+        // input.touch) goes nowhere near the companion's own screen either
+        // (012-security L4) - looked at ahead by the front watch, never
+        // waited for on this thread: a stroke whose look is not fresh
+        // waits, with everything after it, until one is (release_touch)
+        if let Cmd2::Touch(TouchPhase::Down, ..) = c {
+            match self.touch_look() {
+                Some(true) => {
+                    self.emit(LinkEvent::Done("Touch".into(), Err(OWN_SCREEN.into())));
+                    return;
+                }
+                Some(false) => {}
+                None => {
+                    self.held_since = Some(Instant::now());
+                    self.held.push((at, c));
+                    return;
+                }
+            }
+        }
+        self.cmd_after_look(at, c);
+    }
+
+    /// [`Supervisor::cmd_at`] once a touch's look said yes.
+    fn cmd_after_look(&mut self, at: Instant, c: Cmd2) {
         let began = Instant::now();
         // (nothing the computer types, taps or presses reaches the
         // companion's own switches: 012-security L4)

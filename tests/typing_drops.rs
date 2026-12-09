@@ -1056,3 +1056,132 @@ fn input_to_picture_by_stage_in_the_fast_mode() {
         g.app.sessions.get_mut(&key).unwrap().screen.input_stages = None;
     }
 }
+
+// ---------------------------------------------------------------------------
+// touches as they happen: never on the companion's own screen
+// ---------------------------------------------------------------------------
+
+fn touches(f: &FakeServer, id: u64) -> usize {
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .mirror
+        .controls_at
+        .iter()
+        .filter(|(_, t, _)| *t == 1)
+        .count()
+}
+
+/// The fast mode's touches (a tap is one: down, up) are checked against
+/// the window in front like taps and keys (012-security L4): on the
+/// companion's own screen nothing of the stroke is done, said; elsewhere
+/// the stroke goes - first, before what was typed after it.
+#[test]
+fn touches_never_land_on_the_companions_own_screen_in_the_fast_mode() {
+    use axross_android_buddy::link::{Cmd2, TouchPhase};
+    let _s = serial();
+    fixture_decoder();
+    helper_jar();
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    p.bench = Some(BenchScreen::new(270, 600, 8));
+    let own = format!(
+        "  mCurrentFocus=Window{{9 u0 {}/{}.MainActivity}}\n",
+        buddy_companion::setup::PACKAGE,
+        buddy_companion::setup::PACKAGE
+    );
+    p.dumpsys.insert("window windows".into(), own);
+    let id = f.add_phone("OWNTOUCH", p);
+    let mut g = Gui::new(&f);
+    let key = g.start(true);
+    g.until(Duration::from_secs(20), "the fast mode streams", |a| {
+        let s = &a.sessions[&key].screen;
+        s.state == LinkState::Streaming && s.has_picture()
+    });
+    let before = touches(&f, id);
+    let stroke = |g: &mut Gui| {
+        let s = &g.app.sessions[&key].screen;
+        s.send(Cmd2::Touch(TouchPhase::Down, 0.5, 0.5));
+        s.send(Cmd2::Touch(TouchPhase::Move, 0.5, 0.6));
+        s.send(Cmd2::Touch(TouchPhase::Up, 0.5, 0.6));
+    };
+    stroke(&mut g);
+    g.for_time(Duration::from_millis(1500));
+    let n = g.app.sessions[&key].screen.notice.clone();
+    assert_eq!(
+        touches(&f, id),
+        before,
+        "a touch on the companion's own screen: {n:?}"
+    );
+    assert!(
+        n.as_ref()
+            .is_some_and(|(t, e)| *e && t.contains("companion's own screen")),
+        "{n:?}"
+    );
+    // another app in front: the stroke goes, and what is typed after it
+    // comes after it
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .dumpsys
+        .insert("window windows".into(), TERMUX_FRONT.into());
+    g.for_time(Duration::from_millis(800));
+    stroke(&mut g);
+    g.app.sessions[&key].screen.send(Cmd2::Text("x".into()));
+    g.until(Duration::from_secs(5), "the stroke and the text", |_| {
+        fast_arrivals(&f, id).iter().any(|a| a.1 == "x")
+    });
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    let order: Vec<u8> = p
+        .mirror
+        .controls_at
+        .iter()
+        .map(|c| c.1)
+        .filter(|t| *t == 1 || *t == 3)
+        .collect();
+    let tail = &order[order.len() - 4..];
+    assert_eq!(
+        tail,
+        &[1, 1, 1, 3],
+        "the stroke whole, then the text: {order:?}"
+    );
+}
+
+/// A touch after a quiet while (no fresh look yet) waits for the front
+/// watch's look - on its worker, not on the link's thread - and goes.
+#[test]
+fn a_touch_after_a_quiet_while_waits_for_its_look_and_goes() {
+    use axross_android_buddy::link::{Cmd2, TouchPhase};
+    let _s = serial();
+    fixture_decoder();
+    helper_jar();
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    p.bench = Some(BenchScreen::new(270, 600, 8));
+    p.dumpsys
+        .insert("window windows".into(), TERMUX_FRONT.into());
+    p.cmd_delay_ms.insert("dumpsys".into(), 400);
+    let id = f.add_phone("QUIETTOUCH", p);
+    let mut g = Gui::new(&f);
+    let key = g.start(true);
+    g.until(Duration::from_secs(20), "the fast mode streams", |a| {
+        let s = &a.sessions[&key].screen;
+        s.state == LinkState::Streaming && s.has_picture()
+    });
+    g.for_time(Duration::from_millis(1000));
+    let before = touches(&f, id);
+    let t = Instant::now();
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::Touch(TouchPhase::Down, 0.5, 0.5));
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::Touch(TouchPhase::Up, 0.5, 0.5));
+    g.until(Duration::from_secs(5), "the touch", |_| {
+        touches(&f, id) >= before + 2
+    });
+    let took = t.elapsed();
+    eprintln!("a touch after a quiet while: {took:?} (a look takes 400 ms)");
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+}

@@ -179,6 +179,18 @@ order:
   (a dead key's accent) is typed too.
 - **The fast mode's TEXT** carries at most 4096 bytes: a longer paste goes
   in pieces instead of being cut.
+- **Touches as they happen** (the fast mode's taps and swipes, the
+  companion's `input.touch`) went to the phone without the guard for the
+  companion's own screen that taps and keys have (012-security L4): now
+  checked too, from the front watch's look (ended within 300 ms, as for
+  taps) - never waited for on the link's thread. A stroke without a fresh
+  look waits for the next one (at most 1 s; everything after it waits
+  behind it, nothing overtakes it); on the companion's own screen nothing
+  of it is done, said.
+- **With 0.2.1** (before this release): type into the side panel's "Text:"
+  field and press "Type", or paste with Ctrl+V - each goes as one piece; or
+  use the fast mode with "Keyboard as a real keyboard (HID)", whose keys go
+  to the phone as a keyboard's and never wait in the link's queue.
 
 ### Input to picture, by stage
 

@@ -503,6 +503,20 @@ fn send(conn: &mut Conn, v: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// Requests on a [`Session`] from another thread ([`Session::caller`]).
+#[derive(Clone)]
+pub struct Caller(Arc<Wire>);
+
+impl Caller {
+    pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
+        self.0.call(method, params, timeout)
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.0.closed.load(Ordering::SeqCst)
+    }
+}
+
 impl Session {
     /// Connects and does the handshake: the companion proves the token
     /// first; nothing but `hello` is sent before that.
@@ -655,6 +669,12 @@ impl Session {
     /// A request and its answer's `result`.
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, Error> {
         self.wire.call(method, params, timeout)
+    }
+
+    /// A handle that makes requests on this session from another thread
+    /// (it does not keep the session open: once it ends, calls fail).
+    pub fn caller(&self) -> Caller {
+        Caller(self.wire.clone())
     }
 
     /// How long nothing has come from the companion (frames, answers,

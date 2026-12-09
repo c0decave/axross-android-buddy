@@ -1,0 +1,61 @@
+[package]
+name = "axross-buddy-cache"
+version.workspace = true
+description = "The program's local cache: one SQLite file per phone, every row sealed with ChaCha20-Poly1305 under a key kept in the OS keyring (Secret Service, Credential Manager, Keychain), and the incremental sync of messages, contacts and calls"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+keywords = ["cache", "sqlite", "encryption", "keyring", "android"]
+categories = ["database", "cryptography"]
+# (the code and its licence: the tests need the workspace's fake phones,
+# buddy-fake, which is not published)
+include = ["/src/**/*", "/README.md", "/LICENSE"]
+
+# (published as axross-buddy-cache, named buddy_cache in Rust)
+[lib]
+name = "buddy_cache"
+
+[dependencies]
+axross-buddy-messages.workspace = true
+# (SQLite 3.54.1 compiled in - no system SQLite, no OpenSSL; no default
+# features: no prepared-statement cache (hashlink), no wasm VFS. Reviewed
+# 2026-12-09 with libsqlite3-sys, fallible-iterator,
+# fallible-streaming-iterator and vcpkg - security/cargo_baseline;
+# docs/CACHE.md)
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled"] }
+# (the log facade, in the lock: wipes and their reasons, never a row)
+log = "0.4.35"
+# (in the lock and reviewed: the AEAD, HKDF, HMAC, the random keys)
+ring = "0.17.14"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+
+# The OS keyrings: each through crates the lock has already.
+[target.'cfg(target_os = "linux")'.dependencies]
+# (the Secret Service over D-Bus: accesskit's zbus, the same features - its
+# async API run to the end by async-io's block_on, with a deadline)
+zbus = { version = "5.19.0", default-features = false, features = ["async-io"] }
+async-io = "2.6.0"
+futures-lite = "2.6.1"
+
+[target.'cfg(windows)'.dependencies]
+# (Credential Manager and the cache folder's DACL: the same windows-sys as
+# buddy-modem, two more of its features - no new crate)
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Credentials", "Win32_Security_Authorization"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# (the Keychain: Security.framework's SecItem calls, declared here, on
+# winit's core-foundation - no new crate)
+core-foundation = "0.9.4"
+core-foundation-sys = "0.8.7"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[dev-dependencies]
+axross-buddy-adb.workspace = true
+axross-buddy-companion.workspace = true
+axross-buddy-device.workspace = true
+buddy-fake.workspace = true

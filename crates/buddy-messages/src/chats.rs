@@ -4,12 +4,13 @@
 //! `chats.list`, grouped here into conversations as the tab shows them.
 
 use buddy_adb::text::{clean_line, clean_text};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{Message, Thread};
 
 /// One kept message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: u64,
     pub app: String,

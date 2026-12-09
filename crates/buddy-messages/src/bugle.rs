@@ -29,6 +29,8 @@ use std::path::Path;
 
 use buddy_adb::text::{clean_line, clean_text};
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::{Attachment, Message, Thread};
 use crate::sqlite::{Db, Value};
 
@@ -46,7 +48,7 @@ pub const ID_BIT: u64 = 1 << 62;
 const OTHER_THAN_SELF: i64 = -2;
 
 /// A conversation of the database.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BugleThread {
     pub thread: Thread,
     pub sms: u64,
@@ -57,7 +59,7 @@ pub struct BugleThread {
 }
 
 /// How much of what was read.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub conversations: u64,
     pub sms: u64,
@@ -84,6 +86,30 @@ impl Bugle {
     /// A conversation's messages, oldest first.
     pub fn messages(&self, thread: u64) -> Vec<Message> {
         self.messages.get(&thread).cloned().unwrap_or_default()
+    }
+
+    /// Every conversation's messages (oldest first each): what the local
+    /// cache keeps of a read (crates/buddy-cache).
+    pub fn all_messages(&self) -> impl Iterator<Item = (u64, &[Message])> {
+        self.messages.iter().map(|(t, m)| (*t, m.as_slice()))
+    }
+
+    /// A read as the local cache gives it back: the conversations (newest
+    /// first), each one's messages (sorted here, oldest first) and the counts.
+    pub fn from_parts(
+        threads: Vec<BugleThread>,
+        messages: HashMap<u64, Vec<Message>>,
+        counts: Counts,
+    ) -> Bugle {
+        let mut messages = messages;
+        for m in messages.values_mut() {
+            m.sort_by_key(|m| (m.date, m.id));
+        }
+        Bugle {
+            threads,
+            messages,
+            counts,
+        }
     }
 }
 

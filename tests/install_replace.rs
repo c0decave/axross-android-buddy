@@ -35,6 +35,9 @@ struct T {
     rx: Receiver<Event>,
     dir: PathBuf,
     _ctx: egui::Context,
+    /// The test's name and start (a slow one's timing as a CI notice).
+    name: String,
+    started: Instant,
     _turn: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -78,12 +81,36 @@ fn setup(name: &str, phone: Phone) -> T {
         rx,
         dir,
         _ctx: ctx,
+        name: name.into(),
+        started: Instant::now(),
         _turn: turn,
     }
 }
 
+/// Notices written so far (GitHub shows a few a step: the first ones).
+static NOTICES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Drop for T {
     fn drop(&mut self) {
+        // (a slow test on CI says where its time went, as a notice read
+        // from the check run without the job's log - the Windows stall,
+        // review 0.2.2 final N-9; straight to the process's stdout, past
+        // the test harness's capture)
+        let took = self.started.elapsed();
+        if std::env::var_os("GITHUB_ACTIONS").is_some()
+            && took > Duration::from_secs(5)
+            && NOTICES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 6
+        {
+            use std::io::Write;
+            let line = format!(
+                "::notice title=install_replace {} took {:.1}s ({})::{}\n",
+                self.name,
+                took.as_secs_f64(),
+                std::env::consts::OS,
+                self.f.timing()
+            );
+            let _ = std::io::stdout().write_all(line.as_bytes());
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

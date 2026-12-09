@@ -437,6 +437,80 @@ impl FakeServer {
         )
     }
 
+    /// Where a slow test's time went, in one line (a CI notice): over the
+    /// connections since the server started (the last 256) - how many,
+    /// the accept loop's and the thread start's waits (sum and worst),
+    /// the time serving, and the time with none open (the client's own
+    /// time between commands, its connects included); then the machine
+    /// now - a bare thread start and join, a loopback connect to this
+    /// server, a fixed CPU loop.
+    pub fn timing(&self) -> String {
+        let recs: Vec<ConnRecord> = self
+            .shared
+            .conns
+            .lock()
+            .map(|c| c.iter().cloned().collect())
+            .unwrap_or_default();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        let (mut loop_sum, mut loop_max, mut start_sum, mut start_max) = (0.0, 0.0f64, 0.0, 0.0f64);
+        let mut serve_sum = 0.0;
+        for r in &recs {
+            if let Some(sp) = r.spawning {
+                let w = ms(sp - r.accepted);
+                loop_sum += w;
+                loop_max = loop_max.max(w);
+                if let Some(st) = r.started {
+                    let w = ms(st - sp);
+                    start_sum += w;
+                    start_max = start_max.max(w);
+                    if let Some(e) = r.ended {
+                        serve_sum += ms(e - st);
+                    }
+                }
+            }
+        }
+        // (the time no connection was open, from the first accept to the
+        // last end: the client's)
+        let mut spans: Vec<(Instant, Instant)> = recs
+            .iter()
+            .filter_map(|r| r.ended.map(|e| (r.accepted, e)))
+            .collect();
+        spans.sort_by_key(|s| s.0);
+        let (mut idle, mut reach) = (0.0, None::<Instant>);
+        for (a, e) in &spans {
+            if let Some(r) = reach
+                && *a > r
+            {
+                idle += ms(*a - r);
+            }
+            reach = Some(reach.map_or(*e, |r: Instant| r.max(*e)));
+        }
+        let wall = match (spans.first(), reach) {
+            (Some(f), Some(r)) => ms(r - f.0),
+            _ => 0.0,
+        };
+        let t = Instant::now();
+        let _ = thread::Builder::new().spawn(|| ()).map(|h| h.join());
+        let spawn = ms(t.elapsed());
+        let t = Instant::now();
+        let connect = TcpStream::connect_timeout(&self.addr, Duration::from_secs(10)).map(drop);
+        let connect = format!(
+            "{:.1}ms{}",
+            ms(t.elapsed()),
+            if connect.is_ok() { "" } else { " (failed)" }
+        );
+        let t = Instant::now();
+        let mut x = 0u64;
+        for i in 0..20_000_000u64 {
+            x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(i));
+        }
+        let cpu = ms(t.elapsed());
+        format!(
+            "{n} conns over {wall:.0}ms: accept loop {loop_sum:.0}ms (worst {loop_max:.0}), thread start {start_sum:.0}ms (worst {start_max:.0}), serving {serve_sum:.0}ms, none open {idle:.0}ms; now: thread spawn+join {spawn:.1}ms, connect {connect}, cpu loop {cpu:.0}ms",
+            n = recs.len()
+        )
+    }
+
     /// The connections open now (a test's diagnosis of a hang).
     pub fn connections(&self) -> usize {
         self.shared.live.lock().map(|l| l.len()).unwrap_or(0)

@@ -208,9 +208,9 @@ LICENSE (Apache-2.0).
 | scopeguard | 1.2.0 | MIT OR Apache-2.0 |
 | sctk-adwaita | 0.10.1 | MIT |
 | self_cell | 1.3.0 | Apache-2.0 OR GPL-2.0-only |
-| serde | 1.0.229 | MIT OR Apache-2.0 |
-| serde_core | 1.0.229 | MIT OR Apache-2.0 |
-| serde_derive | 1.0.229 | MIT OR Apache-2.0 |
+| serde | 1.0.228 | MIT OR Apache-2.0 |
+| serde_core | 1.0.228 | MIT OR Apache-2.0 |
+| serde_derive | 1.0.228 | MIT OR Apache-2.0 |
 | serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | serde_repr | 0.1.21 | MIT OR Apache-2.0 |
 | serde_spanned | 1.1.3 | MIT OR Apache-2.0 |
@@ -1177,7 +1177,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### adler2 2.0.1 (LICENSE-MIT), allocator-api2 0.2.21 (LICENSE-MIT), async-channel 2.5.0 (LICENSE-MIT), async-executor 1.14.1 (LICENSE-MIT), async-io 2.6.0 (LICENSE-MIT), async-lock 3.5.0 (LICENSE-MIT), async-process 2.5.0 (LICENSE-MIT), async-recursion 1.2.0 (LICENSE-MIT), async-signal 0.2.14 (LICENSE-MIT), async-task 4.7.1 (LICENSE-MIT), async-trait 0.1.92 (LICENSE-MIT), atomic-waker 1.1.2 (LICENSE-MIT), blocking 1.7.0 (LICENSE-MIT), concurrent-queue 2.5.0 (LICENSE-MIT), displaydoc 0.2.7 (LICENSE-MIT), endi 1.1.1 (LICENSE-MIT), event-listener 5.4.2 (LICENSE-MIT), event-listener-strategy 0.5.4 (LICENSE-MIT), fastrand 2.5.0 (LICENSE-MIT), futures-lite 2.6.1 (LICENSE-MIT), glow 0.17.0 (LICENSE-MIT), itoa 1.0.19 (LICENSE-MIT), khronos-egl 6.0.0 (LICENSE-MIT), linux-raw-sys 0.12.1 (LICENSE-MIT), linux-raw-sys 0.4.15 (LICENSE-MIT), once_cell 1.21.4 (LICENSE-MIT), ordered-stream 0.2.0 (LICENSE-MIT), parking 2.2.1 (LICENSE-MIT), pin-project-lite 0.2.19 (LICENSE-MIT), piper 0.2.5 (LICENSE-MIT), polling 3.11.0 (LICENSE-MIT), proc-macro-crate 3.5.0 (LICENSE-MIT), proc-macro2 1.0.107 (LICENSE-MIT), quote 1.0.47 (LICENSE-MIT), rustc-hash 1.1.0 (LICENSE-MIT), rustc-hash 2.1.3 (LICENSE-MIT), rustix 0.38.44 (LICENSE-MIT), rustix 1.1.6 (LICENSE-MIT), serde 1.0.229 (LICENSE-MIT), serde_core 1.0.229 (LICENSE-MIT), serde_derive 1.0.229 (LICENSE-MIT), serde_json 1.0.157 (LICENSE-MIT), serde_repr 0.1.21 (LICENSE-MIT), smol_str 0.2.2 (LICENSE-MIT), syn 2.0.119 (LICENSE-MIT), syn 3.0.9 (LICENSE-MIT), thiserror 1.0.69 (LICENSE-MIT), thiserror 2.0.21 (LICENSE-MIT), thiserror-impl 1.0.69 (LICENSE-MIT), thiserror-impl 2.0.21 (LICENSE-MIT), unicode-ident 1.0.27 (LICENSE-MIT), utf8-zero 0.8.1 (LICENSE-MIT), x11-dl 2.21.0 (LICENSE-MIT), zbus-lockstep 0.5.2 (LICENSE-MIT), zbus-lockstep-macros 0.5.2 (LICENSE-MIT), zmij 1.0.23 (LICENSE-MIT), zvariant_utils 4.2.0 (LICENSE)
+### adler2 2.0.1 (LICENSE-MIT), allocator-api2 0.2.21 (LICENSE-MIT), async-channel 2.5.0 (LICENSE-MIT), async-executor 1.14.1 (LICENSE-MIT), async-io 2.6.0 (LICENSE-MIT), async-lock 3.5.0 (LICENSE-MIT), async-process 2.5.0 (LICENSE-MIT), async-recursion 1.2.0 (LICENSE-MIT), async-signal 0.2.14 (LICENSE-MIT), async-task 4.7.1 (LICENSE-MIT), async-trait 0.1.92 (LICENSE-MIT), atomic-waker 1.1.2 (LICENSE-MIT), blocking 1.7.0 (LICENSE-MIT), concurrent-queue 2.5.0 (LICENSE-MIT), displaydoc 0.2.7 (LICENSE-MIT), endi 1.1.1 (LICENSE-MIT), event-listener 5.4.2 (LICENSE-MIT), event-listener-strategy 0.5.4 (LICENSE-MIT), fastrand 2.5.0 (LICENSE-MIT), futures-lite 2.6.1 (LICENSE-MIT), glow 0.17.0 (LICENSE-MIT), itoa 1.0.19 (LICENSE-MIT), khronos-egl 6.0.0 (LICENSE-MIT), linux-raw-sys 0.12.1 (LICENSE-MIT), linux-raw-sys 0.4.15 (LICENSE-MIT), once_cell 1.21.4 (LICENSE-MIT), ordered-stream 0.2.0 (LICENSE-MIT), parking 2.2.1 (LICENSE-MIT), pin-project-lite 0.2.19 (LICENSE-MIT), piper 0.2.5 (LICENSE-MIT), polling 3.11.0 (LICENSE-MIT), proc-macro-crate 3.5.0 (LICENSE-MIT), proc-macro2 1.0.107 (LICENSE-MIT), quote 1.0.47 (LICENSE-MIT), rustc-hash 1.1.0 (LICENSE-MIT), rustc-hash 2.1.3 (LICENSE-MIT), rustix 0.38.44 (LICENSE-MIT), rustix 1.1.6 (LICENSE-MIT), serde 1.0.228 (LICENSE-MIT), serde_core 1.0.228 (LICENSE-MIT), serde_derive 1.0.228 (LICENSE-MIT), serde_json 1.0.157 (LICENSE-MIT), serde_repr 0.1.21 (LICENSE-MIT), smol_str 0.2.2 (LICENSE-MIT), syn 2.0.119 (LICENSE-MIT), syn 3.0.9 (LICENSE-MIT), thiserror 1.0.69 (LICENSE-MIT), thiserror 2.0.21 (LICENSE-MIT), thiserror-impl 1.0.69 (LICENSE-MIT), thiserror-impl 2.0.21 (LICENSE-MIT), unicode-ident 1.0.27 (LICENSE-MIT), utf8-zero 0.8.1 (LICENSE-MIT), x11-dl 2.21.0 (LICENSE-MIT), zbus-lockstep 0.5.2 (LICENSE-MIT), zbus-lockstep-macros 0.5.2 (LICENSE-MIT), zmij 1.0.23 (LICENSE-MIT), zvariant_utils 4.2.0 (LICENSE)
 
 ```text
 Permission is hereby granted, free of charge, to any
@@ -1441,7 +1441,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### allocator-api2 0.2.21 (LICENSE-APACHE), async-trait 0.1.92 (LICENSE-APACHE), glifo 0.3.0 (LICENSE-APACHE), itoa 1.0.19 (LICENSE-APACHE), libc 0.2.191 (LICENSE-APACHE), litrs 1.0.1 (LICENSE-APACHE), proc-macro2 1.0.107 (LICENSE-APACHE), quote 1.0.47 (LICENSE-APACHE), rustc-hash 2.1.3 (LICENSE-APACHE), serde 1.0.229 (LICENSE-APACHE), serde_core 1.0.229 (LICENSE-APACHE), serde_derive 1.0.229 (LICENSE-APACHE), serde_json 1.0.157 (LICENSE-APACHE), serde_repr 0.1.21 (LICENSE-APACHE), syn 2.0.119 (LICENSE-APACHE), syn 3.0.9 (LICENSE-APACHE), thiserror 1.0.69 (LICENSE-APACHE), thiserror 2.0.21 (LICENSE-APACHE), thiserror-impl 1.0.69 (LICENSE-APACHE), thiserror-impl 2.0.21 (LICENSE-APACHE), unicode-ident 1.0.27 (LICENSE-APACHE), utf8-zero 0.8.1 (LICENSE-APACHE)
+### allocator-api2 0.2.21 (LICENSE-APACHE), async-trait 0.1.92 (LICENSE-APACHE), glifo 0.3.0 (LICENSE-APACHE), itoa 1.0.19 (LICENSE-APACHE), libc 0.2.191 (LICENSE-APACHE), litrs 1.0.1 (LICENSE-APACHE), proc-macro2 1.0.107 (LICENSE-APACHE), quote 1.0.47 (LICENSE-APACHE), rustc-hash 2.1.3 (LICENSE-APACHE), serde 1.0.228 (LICENSE-APACHE), serde_core 1.0.228 (LICENSE-APACHE), serde_derive 1.0.228 (LICENSE-APACHE), serde_json 1.0.157 (LICENSE-APACHE), serde_repr 0.1.21 (LICENSE-APACHE), syn 2.0.119 (LICENSE-APACHE), syn 3.0.9 (LICENSE-APACHE), thiserror 1.0.69 (LICENSE-APACHE), thiserror 2.0.21 (LICENSE-APACHE), thiserror-impl 1.0.69 (LICENSE-APACHE), thiserror-impl 2.0.21 (LICENSE-APACHE), unicode-ident 1.0.27 (LICENSE-APACHE), utf8-zero 0.8.1 (LICENSE-APACHE)
 
 ```text
 Apache License

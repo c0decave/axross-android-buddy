@@ -117,7 +117,7 @@ qrcodegen = "1.8.0"
 regex-lite = "0.1.9"
 # (in the lock already through the workspace's crates: the log's serial hash)
 ring = "0.17.14"
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.157"
 # (the companion's download from its GitHub release, on an explicit click
 # only - src/companion_get.rs; axross-amp's and files-matrix's reviewed

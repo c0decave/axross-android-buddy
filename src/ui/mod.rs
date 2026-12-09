@@ -241,6 +241,14 @@ pub struct Ask {
     pub arm_at: Option<f64>,
     /// When (egui's time) the last pointer press began.
     pub press_at: Option<f64>,
+    /// When (egui's time) Enter or Space last went down (not a repeat):
+    /// the keyboard's answer counts only for a key pressed after the
+    /// confirm armed (review 0.2.2 final, N-1).
+    pub key_at: Option<f64>,
+    /// When Enter or Space last went down, a repeat too: a click within
+    /// [`KEY_CLICK`] of it is the keyboard's (egui may report it a frame
+    /// later), else an assistive technology's.
+    pub keyed_at: Option<f64>,
     pub key: DeviceKey,
     pub generation: u64,
     pub title: String,
@@ -307,6 +315,10 @@ pub enum AskAction {
 /// How long (s) a held install's question shows, its phone checked,
 /// before its confirm takes a click (review 0.2.2 H-1).
 pub const ARM_DWELL: f64 = 0.7;
+
+/// How long after Enter or Space went down a click on the question's
+/// confirm is the keyboard's (seconds).
+pub const KEY_CLICK: f64 = 0.25;
 
 /// Ctrl+Q (⌘Q on macOS) and nothing else - not with Shift, not with Alt:
 /// taken out of the frame's input; whether it was there.
@@ -631,7 +643,7 @@ impl App {
         nav::remember(self);
         // Ctrl+Q (⌘Q on macOS): Quit, as the app menu's - asked first
         // while a change is written. Exactly that: not with Shift or Alt
-        // (Ctrl+Alt+Q is AltGr+Q, "@" on a German keyboard under Windows)
+        // (Ctrl+Alt+Q is also "@" on a German keyboard under Windows)
         if ctx.input_mut(take_quit_keys) {
             self.request_quit(ctx);
         }
@@ -2152,6 +2164,8 @@ impl App {
             armed: false,
             arm_at: None,
             press_at: None,
+            key_at: None,
+            keyed_at: None,
         });
     }
 
@@ -2245,6 +2259,8 @@ impl App {
                 armed: false,
                 arm_at: None,
                 press_at: None,
+                key_at: None,
+                keyed_at: None,
             });
             return;
         }
@@ -2419,6 +2435,12 @@ impl App {
         // consequences, the typed serial; every other question a dialog
         // of its own - Cancel has the focus where it can't be undone)
         let danger = ask.typed_needed;
+        // (a held install's question, and an uninstall's of apps: its
+        // confirm arms after a dwell - review 0.2.2 H-1)
+        let dwell = matches!(
+            ask.action,
+            AskAction::ReplaceInstall(_) | AskAction::UninstallMany(_)
+        );
         let destructive = match &ask.action {
             AskAction::Reboot(_) => false,
             AskAction::ReplaceInstall(r) => r.choice.destructive(),
@@ -2491,13 +2513,19 @@ impl App {
                 }
                 ui.add_space(8.0);
                 ui.add(egui::Label::new(RichText::new(&ask.body).color(pal.ink)).wrap());
+                // (the question's own controls take nothing until its
+                // confirm is armed: a stray press of a double click on the
+                // question before never changes this one's choice, backup
+                // or system-app tick - review 0.2.2 final, N-3)
+                let gated = ask.armed || !dwell;
                 if let AskAction::ReplaceInstall(r) = &mut ask.action {
-                    apps::replace_controls(ui, r);
+                    ui.add_enabled_ui(gated, |ui| apps::replace_controls(ui, r));
                     ask.confirm = r.confirm().to_owned();
                 }
                 if let AskAction::UninstallMany(r) = &mut ask.action {
-                    apps::uninstall_many_controls(ui, r);
+                    ui.add_enabled_ui(gated, |ui| apps::uninstall_many_controls(ui, r));
                     ask.confirm = r.confirm();
+                    ask.title = r.title();
                 }
                 if ask.typed_needed {
                     ui.add_space(8.0);
@@ -2539,16 +2567,31 @@ impl App {
                 }
                 // (a held install's confirm: armed after a dwell, for a
                 // press that began after it - review 0.2.2 H-1)
-                let (now, pressed) = ui.input(|i| (i.time, i.pointer.any_pressed()));
+                let (now, pressed, key_down, keyed) = ui.input(|i| {
+                    let key = |repeat_too: bool| {
+                        i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::Key {
+                                    key: egui::Key::Enter | egui::Key::Space,
+                                    pressed: true,
+                                    repeat,
+                                    ..
+                                } if repeat_too || !*repeat
+                            )
+                        })
+                    };
+                    (i.time, i.pointer.any_pressed(), key(false), key(true))
+                });
+                if keyed {
+                    ask.keyed_at = Some(now);
+                }
                 if pressed {
                     ask.press_at = Some(now);
                 }
-                // (an uninstall of several apps too: its question opens
-                // after a read, where a double click may still land)
-                let dwell = matches!(
-                    ask.action,
-                    AskAction::ReplaceInstall(_) | AskAction::UninstallMany(_)
-                );
+                if key_down {
+                    ask.key_at = Some(now);
+                }
                 if checked && ask.arm_at.is_none() {
                     ask.arm_at = Some(now + if dwell { ARM_DWELL } else { 0.0 });
                 }
@@ -2557,11 +2600,19 @@ impl App {
                     ui.ctx()
                         .request_repaint_after(Duration::from_secs_f64((t - now).max(0.0)));
                 }
-                let fresh = !dwell
-                    || ask
-                        .arm_at
-                        .zip(ask.press_at)
-                        .is_some_and(|(arm, press)| press >= arm);
+                // (the dwell holds for every input; on top of it a pointer's
+                // click counts only for a press that began after arming, a
+                // key's only for Enter or Space pressed after arming - a
+                // key held through the dwell repeats, never answers; an
+                // assistive technology's click on the armed button counts:
+                // it has no press - review 0.2.2 final, N-1)
+                let after = |t: Option<f64>| {
+                    ask.arm_at.zip(t).is_some_and(|(arm, at)| at >= arm)
+                };
+                // (Enter or Space down lately, its repeats too: a click by
+                // key - an AccessKit click comes with no key)
+                let by_key = ask.keyed_at.is_some_and(|t| now - t <= KEY_CLICK);
+                let (pointer_fresh, key_fresh) = (after(ask.press_at), after(ask.key_at));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let something = match &ask.action {
                         AskAction::UninstallMany(r) => r.count() > 0,
@@ -2573,6 +2624,14 @@ impl App {
                     } else {
                         kit::primary_button_enabled(ui, on, &ask.confirm)
                     };
+                    let fresh = !dwell
+                        || if yes.clicked_by(egui::PointerButton::Primary) {
+                            pointer_fresh
+                        } else if by_key {
+                            key_fresh
+                        } else {
+                            true
+                        };
                     if yes.clicked() && on && fresh {
                         answer = Some(true);
                     }

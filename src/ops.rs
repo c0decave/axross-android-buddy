@@ -507,16 +507,26 @@ fn split_named(n: &[u8]) -> bool {
     l.starts_with(b"split_") || l.starts_with(b"config.") || l.windows(7).any(|w| w == b".split.")
 }
 
+/// Several APKs grouped into apps: see [`group_apks`].
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Grouped {
+    /// Each one install (base first), in the order given.
+    pub groups: Vec<Vec<usize>>,
+    /// An app given in two versions (two bases): none of its APKs, and why.
+    pub refused: Vec<(Vec<usize>, String)>,
+    /// How many were grouped by their names.
+    pub by_name: usize,
+}
+
 /// Several APKs grouped into apps (`metas`: each one's package and whether
-/// it is the base, as its manifest says - None where it did not read):
-/// groups of their indices, each group one install (base first), in the
-/// order given. Read ones by their package: one base and its splits
-/// together; two bases of one app, or splits without their base, each on
-/// its own. The ones that did not read by their names, strictly: one not
-/// named as a split and the rest named as splits are one app, else each
-/// on its own - two apps never go into one install session. The second
-/// value: how many were grouped by their names.
-pub fn group_apks(names: &[Vec<u8>], metas: &[Option<(String, bool)>]) -> (Vec<Vec<usize>>, usize) {
+/// it is the base, as its manifest says - None where it did not read). Read
+/// ones by their package: one base and its splits together; a split
+/// without its base on its own (pm says what it lacks); two bases of one
+/// app - two versions given together - refused as a whole, never broken
+/// up (review 0.2.2 final, N-7). The ones that did not read by their
+/// names, strictly: one not named as a split and the rest named as splits
+/// are one app, else each on its own (review N-4).
+pub fn group_apks(names: &[Vec<u8>], metas: &[Option<(String, bool)>]) -> Grouped {
     // (each group with the index it starts at)
     let mut out: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut by_pkg: Vec<(String, Vec<usize>)> = Vec::new();
@@ -538,12 +548,25 @@ pub fn group_apks(names: &[Vec<u8>], metas: &[Option<(String, bool)>]) -> (Vec<V
         });
     };
     let read_base = |i: usize| metas[i].as_ref().is_some_and(|m| m.1);
-    for (_, mut v) in by_pkg {
+    let mut refused = Vec::new();
+    for (pkg, mut v) in by_pkg {
         let bases = v.iter().filter(|&&i| read_base(i)).count();
         if bases == 1 {
             let first = v[0];
             base_first(&mut v, &read_base);
             out.push((first, v));
+        } else if bases > 1 {
+            let files: Vec<String> = v
+                .iter()
+                .map(|&i| buddy_adb::text::show_bytes(&names[i], 80))
+                .collect();
+            refused.push((
+                v,
+                format!(
+                    "{bases} versions of {pkg} given together ({}): pick one - none of them was installed",
+                    files.join(", ")
+                ),
+            ));
         } else {
             out.extend(v.into_iter().map(|i| (i, vec![i])));
         }
@@ -567,7 +590,23 @@ pub fn group_apks(names: &[Vec<u8>], metas: &[Option<(String, bool)>]) -> (Vec<V
         }
     }
     out.sort_by_key(|(first, _)| *first);
-    (out.into_iter().map(|(_, v)| v).collect(), by_name)
+    Grouped {
+        groups: out.into_iter().map(|(_, v)| v).collect(),
+        refused,
+        by_name,
+    }
+}
+
+/// A group's files in a few words (the first one's name, how many more).
+fn label_of(names: &[Vec<u8>], v: &[usize]) -> String {
+    let first = v
+        .first()
+        .map(|&i| buddy_adb::text::show_bytes(&names[i], 80))
+        .unwrap_or_default();
+    match v.len() {
+        0 | 1 => first,
+        n => format!("{first} (+{} more)", n - 1),
+    }
 }
 
 /// The installs `src` is made of. A folder: one app's APKs (as before).
@@ -622,9 +661,12 @@ pub fn units(dev: &Device, src: &ApkSource, cancel: &Cancel) -> Units {
                         .map(|m| (m.manifest.package, m.manifest.split.is_none()))
                 })
                 .collect();
-            let (groups, by_name) = group_apks(&names, &metas);
-            unread_note(&mut out, by_name, "their manifests did not read");
-            for g in groups {
+            let g = group_apks(&names, &metas);
+            unread_note(&mut out, g.by_name, "their manifests did not read");
+            for (v, why) in g.refused {
+                out.left.push((label_of(&names, &v), why));
+            }
+            for g in g.groups {
                 // (where the app was first given)
                 units.push((
                     g.iter().map(|&i| apks[i].0).min().unwrap_or(0),
@@ -669,17 +711,20 @@ pub fn units(dev: &Device, src: &ApkSource, cancel: &Cancel) -> Units {
                         .map(|m| (m.manifest.package, m.manifest.split.is_none()))
                 })
                 .collect();
-            let (groups, by_name) = group_apks(&names, &metas);
+            let grouped = group_apks(&names, &metas);
+            for (v, why) in &grouped.refused {
+                out.left.push((label_of(&names, v), why.clone()));
+            }
             unread_note(
                 &mut out,
-                by_name,
+                grouped.by_name,
                 if read {
                     "their manifests did not read"
                 } else {
                     "too many to read on the phone"
                 },
             );
-            for g in groups {
+            for g in grouped.groups {
                 units.push((
                     g.iter().map(|&i| apks[i].0).min().unwrap_or(0),
                     ApkSource::Phone {
@@ -713,6 +758,18 @@ pub(crate) fn install_from(
             ..Units::default()
         }
     };
+    install_units(dev, &u, opts, check)
+}
+
+/// Each app of `u` installed on its own ([`install_one`]); what was left
+/// and what failed said together.
+// gui-worker: install_from's, install_one's
+fn install_units(
+    dev: &Device,
+    u: &Units,
+    opts: packages::InstallOptions,
+    check: &mut Check,
+) -> buddy_adb::Result<()> {
     if let ([one], []) = (u.apps.as_slice(), u.left.as_slice()) {
         return install_one(dev, one, opts, check);
     }
@@ -751,9 +808,12 @@ pub(crate) fn install_one(
     check: &mut Check,
 ) -> buddy_adb::Result<()> {
     let cancel = Cancel::new();
-    // (a folder: the APKs in it, as one app)
+    // (a folder: the APKs in it - one app's base and splits one session,
+    // several apps each its own, as loose APKs are: review 0.2.2 final,
+    // N-2)
     if let Some(inner) = expand_folder(dev, src)? {
-        return install_one(dev, &inner, opts, check);
+        let u = units(dev, &inner, &cancel);
+        return install_units(dev, &u, opts, check);
     }
     // (one app's APKs on this computer or the phone itself: checked
     // against the installed app first - another phone's are checked as

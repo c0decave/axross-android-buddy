@@ -604,7 +604,7 @@ impl AppsPane {
                         } else if ui
                             .button("Stop after this app")
                             .on_hover_text(
-                                "The app at work is finished; the ones after it are not started",
+                                "The step at work is finished - an app whose backup is still running is then not uninstalled; the apps after it are not started",
                             )
                             .clicked()
                         {
@@ -1873,6 +1873,17 @@ impl UninstallManyAsk {
         self.plan.chosen(self.system).len()
     }
 
+    /// The question's title: one app by its name, else as many as the
+    /// confirm uninstalls (it follows the system apps' tick).
+    pub fn title(&self) -> String {
+        match (self.plan.apps.as_slice(), self.count()) {
+            ([one], _) => format!("Uninstall {}", one.package),
+            (_, 0) => "Uninstall apps: none chosen".to_owned(),
+            (_, 1) => "Uninstall 1 app".to_owned(),
+            (_, n) => format!("Uninstall {n} apps"),
+        }
+    }
+
     /// The confirming button's words.
     pub fn confirm(&self) -> String {
         match self.count() {
@@ -1895,19 +1906,13 @@ pub fn uninstall_many_question(
 ) -> (String, String, String, AskAction) {
     let user = plan.user;
     let one = plan.apps.len() == 1;
-    let (title, mut b) = if one {
-        (
-            format!("Uninstall {}", plan.apps[0].package),
-            format!(
-                "Uninstall the app below for user {user} on {phone}? Its data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
-            ),
+    let mut b = if one {
+        format!(
+            "Uninstall the app below for user {user} on {phone}? Its data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
         )
     } else {
-        (
-            format!("Uninstall {} apps", plan.apps.len()),
-            format!(
-                "Uninstall the apps below for user {user} on {phone}? Each app's data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
-            ),
+        format!(
+            "Uninstall the apps below for user {user} on {phone}? Each app's data is deleted for user {user}: its settings, accounts and files inside the app. This cannot be undone."
         )
     };
     if plan.apps.iter().any(|a| !a.others.is_empty()) {
@@ -1928,7 +1933,7 @@ pub fn uninstall_many_question(
         backup: true,
         backup_to,
     };
-    let confirm = r.confirm();
+    let (title, confirm) = (r.title(), r.confirm());
     (title, b, confirm, AskAction::UninstallMany(Box::new(r)))
 }
 

@@ -330,6 +330,27 @@ impl Phone {
             .iter()
             .map(|a| note(a.as_slice()))
             .collect::<Option<_>>()?;
+        // (one session is one app, as pm has it: never two packages, never
+        // two bases, never splits without their base - review 0.2.2 final,
+        // N-2: a session that mixes apps must never pass here)
+        let first = &notes.first()?.0.package;
+        if let Some((o, _)) = notes.iter().find(|(m, _)| &m.package != first) {
+            return Some(Err(format!(
+                "INSTALL_FAILED_INVALID_APK: Inconsistent package {} in the session; expected {first}",
+                o.package
+            )));
+        }
+        let bases = notes.iter().filter(|(m, _)| m.split.is_none()).count();
+        if bases > 1 {
+            return Some(Err(
+                "INSTALL_FAILED_INVALID_APK: Split null was defined multiple times".into(),
+            ));
+        }
+        if bases == 0 {
+            return Some(Err(format!(
+                "INSTALL_FAILED_INVALID_APK: Full install must include a base package ({first})"
+            )));
+        }
         let (m, signer) = notes.iter().find(|(m, _)| m.split.is_none())?.clone();
         let name = m.package.clone();
         let sdk: u32 = self

@@ -328,12 +328,15 @@ current rotation.
     (0.7 s, a fresh press) and one such job runs per phone at a time. The job checks the
     phone's identity first, then does one app after another (`pm uninstall --user <n>`), a row
     per app; Stop ends it before the next app; the summary names what was uninstalled, failed
-    or not done. Only the phone it was asked on. One app's Uninstall… is a batch of one (the
-    same question, backup and armed confirm). **Install of several:** APKs, folders and a
+    or not done; a Stop that came while an app's backup ran leaves that app installed. Only
+    the phone it was asked on. One app's Uninstall… is a batch of one (the same question,
+    backup and armed confirm). The dwell holds for every input and for the question's own
+    controls; once armed a pointer click counts for a press begun after arming, Enter or Space
+    for a key pressed after arming (not a repeat), and an AccessKit click as it comes. **Install of several:** APKs, folders and a
     base with its splits from the browser, a drop or Files → Install on Android are split into
     apps on the worker (`ops::units`: on this computer by each APK's manifest package, a base
     and its splits one session, two bases of one app each their own; unreadable ones and a
-    phone's read in place with `dd`, at most 16, else by name; a folder is one app; anything else is left and said; unread ones grouped by name only where one plain name has split-named ones with it, else alone - two apps never share a session), each app
+    phone's read in place with `dd`, at most 16, else by name; a folder's APKs grouped the same way; two bases of one app refused as a whole ("pick one"); anything else is left and said; unread ones grouped by name only where one plain name has split-named ones with it, else alone), each app
     through the same check as one install (held ones asked one after another, Skip all), one
     job with a row per app, Stop, and a summary.
   - **Backup:** `pm path` → pull every split into `<pkg>-<versionCode>/` with a `meta.json`

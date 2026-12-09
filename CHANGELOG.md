@@ -94,9 +94,19 @@ buddy compares first, and asks.
   several files or folders and Files → Install on Android with several
   selected go the same way. Each APK's manifest says its app (on the
   phone read in place, at most 16), so a base and its splits go in one
-  session and two apps never do; APKs that don't read are grouped by
-  name only as one plain name with split-named ones, and that is said; one job with a
-  row per app, Stop, and a summary; held installs asked as above.
+  session and APKs of different apps go in separate ones - a folder's
+  APKs too; two versions of one app given together are refused ("pick
+  one"). APKs whose manifest doesn't read (on the phone: also more than
+  16) are grouped by their file names only where one plain name has
+  split-named ones (`split_*`, `config.*`) with it - those names are then
+  all there is to go by - and the summary says so; otherwise each goes
+  alone. One job with a row per app, Stop, and a summary; held installs
+  asked as above.
+- **The question's controls wait too:** within a question's 0.7 s its
+  choices, backup and system-app tick take no click either. Once armed,
+  its confirm takes a mouse click that began after arming, Enter or Space
+  pressed on it after arming (a key held through the wait does nothing),
+  and a screen reader's click.
 - Every install path goes through the one check: Install APK… (this
   computer or the phone), the path field, a dropped APK, Files → Install
   on Android (this phone, another phone, a folder of splits), and the
@@ -107,13 +117,15 @@ buddy compares first, and asks.
 
 - **Quit asks, whatever the key:** egui's own Quit keys are off - they
   closed the window on Ctrl+Q, Ctrl+Shift+Q and Ctrl+Alt+Q past the
-  question asked while a change is written (and Ctrl+Alt+Q is AltGr+Q, "@"
-  on a German keyboard under Windows). Quit is exactly Ctrl+Q (⌘Q on
+  question asked while a change is written (Ctrl+Alt+Q is also how "@" is
+  typed on a German keyboard under Windows). Quit is exactly Ctrl+Q (⌘Q on
   macOS), asked first as before.
 - **macOS:** the window starts without winit's default app menu, whose
   Quit took ⌘Q before the window saw it and quit without asking. ⌘Q now
-  asks as everywhere; Hide and Services are gone with that menu, and the
-  Dock's Quit and logging out still quit without the question.
+  asks as everywhere. Gone with that menu is the whole app menu: About
+  axross-android-buddy, Services, Hide (⌘H), Hide Others (⌥⌘H), Show
+  All and its Quit item; the Dock's Quit and logging out still quit
+  without the question.
 
 ## 0.2.1 - 2026-12-06
 

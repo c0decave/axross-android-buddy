@@ -5,7 +5,8 @@
 //! CA, an app's data restored, an installed app replaced: App::busy).
 //! Without the menu ⌘Q comes to the window as a key, and the window's Quit
 //! takes it as Ctrl+Q elsewhere (the amp quit-menu review, M2, holds here
-//! too). (Lost with the menu: Hide and Services; the Dock's Quit and the
+//! too). (Lost with the menu: the whole app menu - About, Services, Hide,
+//! Hide Others, Show All and its Quit item; the Dock's Quit and the
 //! system's logout still end the program without the question.)
 //!
 //! `AXROSS_BUDDY_CHECK_MENU=1 axross-android-buddy` starts the event loop as the window

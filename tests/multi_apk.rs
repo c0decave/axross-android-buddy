@@ -568,34 +568,125 @@ fn apks_are_grouped_by_their_manifests_and_strictly_by_name_otherwise() {
     use ops::group_apks;
     let n = |v: &[&str]| -> Vec<Vec<u8>> { v.iter().map(|x| x.as_bytes().to_vec()).collect() };
     let m = |pkg: &str, base: bool| Some((pkg.to_owned(), base));
-    // read: by package, base first; two bases of one app each alone;
-    // a split without its base alone
-    let (g, by_name) = group_apks(
-        &n(&["de.apk", "a.apk", "b.apk", "b2.apk", "c-split.apk"]),
+    // read: by package, base first; a split without its base alone
+    let g = group_apks(
+        &n(&["de.apk", "a.apk", "b.apk", "c-split.apk"]),
         &[
             m("x.a", false),
             m("x.a", true),
             m("x.b", true),
-            m("x.b", true),
             m("x.c", false),
         ],
     );
-    assert_eq!(g, vec![vec![1, 0], vec![2], vec![3], vec![4]]);
-    assert_eq!(by_name, 0);
+    assert_eq!(g.groups, vec![vec![1, 0], vec![2], vec![3]]);
+    assert!(g.refused.is_empty());
+    assert_eq!(g.by_name, 0);
+    // two versions of one app, each with its split: refused as a whole,
+    // never broken up (review 0.2.2 final, N-7); the other app goes on
+    let g = group_apks(
+        &n(&["v5.apk", "v5-de.apk", "v6.apk", "v6-de.apk", "other.apk"]),
+        &[
+            m("x.a", true),
+            m("x.a", false),
+            m("x.a", true),
+            m("x.a", false),
+            m("x.o", true),
+        ],
+    );
+    assert_eq!(g.groups, vec![vec![4]]);
+    assert_eq!(g.refused.len(), 1);
+    assert_eq!(g.refused[0].0, vec![0, 1, 2, 3]);
+    assert!(
+        g.refused[0].1.starts_with(
+            "2 versions of x.a given together (v5.apk, v5-de.apk, v6.apk, v6-de.apk): pick one"
+        ),
+        "{}",
+        g.refused[0].1
+    );
     // not read: one plain name and splits are one app
-    let (g, by_name) = group_apks(
+    let g = group_apks(
         &n(&["split_de.apk", "app.apk", "config.xxhdpi.apk"]),
         &[None, None, None],
     );
-    assert_eq!(g, vec![vec![1, 2, 0]]);
-    assert_eq!(by_name, 3);
-    // not read: two plain names never share a session (base.apk too)
-    let (g, by_name) = group_apks(
+    assert_eq!(g.groups, vec![vec![1, 2, 0]]);
+    assert_eq!(g.by_name, 3);
+    // not read: names that look like a split set never merge two apps -
+    // base.apk twice, from two folders, and another app (review N-4)
+    let g = group_apks(
+        &n(&["base.apk", "maps.apk", "base.apk"]),
+        &[None, None, None],
+    );
+    assert_eq!(g.groups, vec![vec![0], vec![1], vec![2]]);
+    let g = group_apks(
         &n(&["base.apk", "other.apk", "split_de.apk"]),
         &[None, None, None],
     );
-    assert_eq!(g, vec![vec![0], vec![1], vec![2]]);
-    assert_eq!(by_name, 0);
+    assert_eq!(g.groups, vec![vec![0], vec![1], vec![2]]);
+    assert_eq!(g.by_name, 0);
+}
+
+/// Review 0.2.2 final, N-4: the review's own case - unreadable APKs on
+/// the phone named base.apk in two folders, and maps.apk - each alone.
+#[test]
+fn split_like_names_never_merge_unrelated_apps() {
+    let t = setup("MULTIN4", Phone::new("Pixel_9"));
+    let u = ops::units(
+        &t.dev,
+        &ApkSource::Phone {
+            paths: vec![
+                b"/sdcard/Download/base.apk".to_vec(),
+                b"/sdcard/Download/maps.apk".to_vec(),
+                b"/sdcard/Other/base.apk".to_vec(),
+            ],
+            from: None,
+        },
+        &Cancel::new(),
+    );
+    assert_eq!(u.apps.len(), 3, "{:?}", u.apps);
+    assert!(u.apps.iter().all(|a| a.count() == 1));
+}
+
+/// Review 0.2.2 final, N-2: a folder that holds two apps' APKs installs
+/// each app on its own (as 0.2.1 did) - and the fake refuses a session
+/// that mixes apps, as pm does, so this can't pass unseen again.
+#[test]
+fn a_folder_of_two_apps_installs_each_on_its_own() {
+    let a = TestSigner::new("a");
+    let t = setup("MULTIN2", Phone::new("Pixel_9"));
+    t.file("two/one.apk", &base("org.example.one", 1, &a));
+    t.file("two/two.apk", &base("org.example.two", 1, &a));
+    let id = axross_android_buddy::jobs::worker_id();
+    appbatch::install_many(
+        &t.jobs,
+        t.key.clone(),
+        t.dev.clone(),
+        id,
+        ApkSource::Pc(vec![t.dir.join("two")]),
+        InstallOptions::default(),
+        None,
+        Cancel::new(),
+    );
+    let seen = t.wait(id, |_, _| {});
+    assert_eq!(seen.result, Some(Ok("installed".into())), "{seen:?}");
+    let p = t.f.phone(t.id);
+    let p = p.lock().unwrap();
+    assert!(p.apps.contains_key("org.example.one"));
+    assert!(p.apps.contains_key("org.example.two"));
+    drop(p);
+    // the fake itself: one session for two apps is refused
+    let sid = {
+        let p = t.f.phone(t.id);
+        let mut p = p.lock().unwrap();
+        p.install_now(vec![
+            base("org.example.three", 1, &a),
+            base("org.example.four", 1, &a),
+        ])
+    };
+    assert!(
+        sid.as_ref()
+            .is_err_and(|e| e.contains("INSTALL_FAILED_INVALID_APK")),
+        "{sid:?}"
+    );
 }
 
 #[test]

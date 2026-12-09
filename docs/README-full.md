@@ -585,10 +585,11 @@ written fresh, and goes further.
     Files → Install on Android with several selected go the same way. Each
     APK's manifest says which app it belongs to - on the phone read in
     place with `dd`, at most 16 APKs - so a base and its splits go in one
-    session and two apps never do. APKs whose manifest does not read are
-    grouped by their names only where one plain name has split-named ones
-    (`split_*`, `config.*`) with it, else each goes alone; the summary
-    says so. Each app is checked against the
+    session and APKs of different apps go in separate ones - a folder's
+    APKs too; two versions of one app given together are refused ("pick
+    one"). APKs whose manifest does not read are grouped by their names
+    only where one plain name has split-named ones (`split_*`,
+    `config.*`) with it, else each goes alone; the summary says so. Each app is checked against the
     installed one as above (one question per app, **Skip all**), all in
     one job with a row per app, Stop, and a summary. The several-phones
     view installs the same way on each phone.
@@ -760,14 +761,15 @@ the PC folder, hidden files, the ".." row, the window's size) are kept
 between runs, in the user's config folder.
 
 **Quit:** the `…` menu beside the name → Quit, or Ctrl+Q (⌘Q on macOS) -
-exactly those keys: Ctrl+Shift+Q and Ctrl+Alt+Q (AltGr+Q, "@" on a German
-keyboard under Windows) are not Quit. While a change runs that
+exactly those keys: Ctrl+Shift+Q and Ctrl+Alt+Q (also how "@" is typed on
+a German keyboard under Windows) are not Quit. While a change runs that
 quitting would cut off (a fastboot change, the system CA overlay, an app's
 data restored, an installed app being replaced) it asks first, as the
 window's close button does. On macOS the program has no app menu of its
-own (winit's default one took ⌘Q and quit without asking): Hide and
-Services are not there, and the Dock's Quit and logging out still end the
-program without the question. **F1** (or **Keyboard** in the `…` menu)
+own (winit's default one took ⌘Q and quit without asking): its About,
+Services, Hide (⌘H), Hide Others (⌥⌘H), Show All and Quit items are not
+there, and the Dock's Quit and logging out still end the program without
+the question. **F1** (or **Keyboard** in the `…` menu)
 lists the keys. Earlier fastboot changes are listed at start-up, and one
 that never said how it ended is flagged.
 

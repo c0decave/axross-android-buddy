@@ -2,7 +2,8 @@
 //! Ctrl+Q (⌘Q on macOS) quits - asked first while a change is written.
 //! egui's own Quit keys are off: they closed the window on Ctrl+Q,
 //! Ctrl+Shift+Q and Ctrl+Alt+Q past that question, and Ctrl+Alt+Q is
-//! AltGr+Q - "@" on a German keyboard under Windows, typed into a field.
+//! also how "@" is typed on a German keyboard under Windows (Left Ctrl +
+//! Left Alt + Q; a real AltGr arrives from winit with no modifiers).
 //! Ctrl+Shift+Q and Ctrl+Alt+Q are neither a quit nor a question.
 
 use axross_android_buddy::App;
@@ -78,7 +79,7 @@ fn ctrl_shift_q_and_ctrl_alt_q_are_not_quit() {
     let mut w = W::new();
     for (what, m) in [
         ("Ctrl+Shift+Q", Modifiers::COMMAND | Modifiers::SHIFT),
-        ("Ctrl+Alt+Q (AltGr+Q)", Modifiers::COMMAND | Modifiers::ALT),
+        ("Ctrl+Alt+Q", Modifiers::COMMAND | Modifiers::ALT),
         (
             "Ctrl+Alt+Shift+Q",
             Modifiers::COMMAND | Modifiers::ALT | Modifiers::SHIFT,

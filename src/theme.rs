@@ -829,7 +829,7 @@ pub fn no_egui_zoom_keys(ctx: &egui::Context) {
 }
 
 /// egui's own Quit keys off: they closed the window on Ctrl+Q,
-/// Ctrl+Shift+Q and Ctrl+Alt+Q (AltGr+Q, "@" on a German keyboard under
+/// Ctrl+Shift+Q and Ctrl+Alt+Q (also "@" on a German keyboard under
 /// Windows) past the question asked while a change is written. Quit's keys
 /// are the window's: ui::take_quit_keys (the amp quit-menu review, L1).
 pub fn no_egui_quit_keys(ctx: &egui::Context) {

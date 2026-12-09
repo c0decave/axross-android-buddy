@@ -1624,6 +1624,8 @@ fn certificates_listed_and_the_system_store_behind_the_typed_serial() {
         armed: false,
         arm_at: None,
         press_at: None,
+        key_at: None,
+        keyed_at: None,
     };
     g.app.ask = Some(ask("CERT2"));
     g.app.ask_yes();

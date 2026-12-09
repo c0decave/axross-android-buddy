@@ -211,7 +211,13 @@ fn several_apps_are_picked_with_the_keys_asked_once_and_uninstalled_once() {
             matches!(q.action, AskAction::UninstallMany(_)) && q.identity.is_some()
         })
     });
-    assert!(h.query_by_label("Uninstall 5 apps").is_some(), "the title");
+    // (the title counts what the confirm uninstalls: the system app left
+    // out, four - review 0.2.2 final, N-6)
+    assert_eq!(
+        h.query_all_by_label("Uninstall 4 apps").count(),
+        2,
+        "the title and the confirm"
+    );
     for text in [
         "Uninstall the apps below for user 0 on Pixel 9 (MGUI1)?",
         "Each app's data is deleted for user 0",
@@ -228,14 +234,49 @@ fn several_apps_are_picked_with_the_keys_asked_once_and_uninstalled_once() {
             "the question does not say \"{text}\""
         );
     }
-    // (the system app left out: four)
-    assert!(h.query_by_label("Uninstall 4 apps").is_some());
-    // ticked: five; back out again
+    // within the dwell: the confirm and the question's own controls take
+    // no click (review 0.2.2 final, N-3 and the mutation gap)
+    assert!(!app(&h).ask.as_ref().unwrap().armed, "armed at once");
+    let tick = h
+        .get_by_label_contains("Also uninstall the 1 system app(s)")
+        .rect()
+        .center();
+    let backup = h
+        .get_by_label_contains("First back up each app's APK(s)")
+        .rect()
+        .center();
+    for at in [tick, backup] {
+        click_at(&h, at);
+        h.step();
+    }
+    let pos = h
+        .query_all_by_label("Uninstall 4 apps")
+        .map(|n| n.rect())
+        .max_by(|a, b| a.center().y.total_cmp(&b.center().y))
+        .unwrap()
+        .center();
+    click_at(&h, pos);
+    h.step();
+    {
+        let q = app(&h).ask.as_ref().expect("answered within the dwell");
+        assert!(!q.armed, "the clicks above took longer than the dwell");
+        match &q.action {
+            AskAction::UninstallMany(r) => {
+                assert!(!r.system, "the tick took a click within the dwell");
+                assert!(r.backup, "the backup took a click within the dwell");
+            }
+            _ => panic!("another question"),
+        }
+    }
+    assert!(f.phone(id).lock().unwrap().uninstalls.is_empty());
+    until(&mut h, "armed", |h| {
+        app(h).ask.as_ref().is_some_and(|q| q.armed)
+    });
+    // ticked: five, the title too; back out again
     h.get_by_label_contains("Also uninstall the 1 system app(s)")
         .click();
     h.step();
     h.step();
-    // (the title and the confirm)
     assert_eq!(h.query_all_by_label("Uninstall 5 apps").count(), 2);
     h.get_by_label_contains("Also uninstall the 1 system app(s)")
         .click();
@@ -243,9 +284,7 @@ fn several_apps_are_picked_with_the_keys_asked_once_and_uninstalled_once() {
     h.get_by_label_contains("First back up each app's APK(s)")
         .click();
     h.step();
-    until(&mut h, "armed", |h| {
-        app(h).ask.as_ref().is_some_and(|q| q.armed)
-    });
+    h.step();
     assert!(
         f.phone(id).lock().unwrap().uninstalls.is_empty(),
         "uninstalled before the confirm"
@@ -253,7 +292,13 @@ fn several_apps_are_picked_with_the_keys_asked_once_and_uninstalled_once() {
     // the same question kept, to answer it again while its job runs
     let again = app(&h).ask.clone();
     // a double click on the red confirm
-    let pos = h.get_by_label("Uninstall 4 apps").rect().center();
+    // (the confirm: the lower of the two labels - the title is above)
+    let pos = h
+        .query_all_by_label("Uninstall 4 apps")
+        .map(|n| n.rect())
+        .max_by(|a, b| a.center().y.total_cmp(&b.center().y))
+        .unwrap()
+        .center();
     click_at(&h, pos);
     h.step();
     click_at(&h, pos);
@@ -453,5 +498,192 @@ fn one_app_is_uninstalled_as_a_batch_of_one_with_its_backup() {
         1,
         "the system app kept"
     );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// One app's question, asked and armed; its confirm's centre.
+fn ask_one(h: &mut Harness<'_, State>, p: &str) -> egui::Pos2 {
+    // (picked as a click does, through the pane: the list read again after
+    // the last uninstall moves the rows under a click)
+    until(h, "the list read again", |h| {
+        session(h).apps.list.iter().any(|x| x.name == p)
+            && session(h).apps.batches.iter().all(|b| b.summary.is_some())
+    });
+    {
+        let a = app_mut(h);
+        let k = a.selected.clone().unwrap();
+        a.sessions.get_mut(&k).unwrap().apps.select(p);
+    }
+    until(h, "its actions", |h| {
+        h.query_by_label("Uninstall…").is_some()
+    });
+    h.get_by_label("Uninstall…").click();
+    until(h, "asked, armed", |h| {
+        app(h)
+            .ask
+            .as_ref()
+            .is_some_and(|q| matches!(q.action, AskAction::UninstallMany(_)) && q.armed)
+    });
+    let q = app(h).ask.as_ref().unwrap();
+    assert_eq!(
+        q.confirm, "Uninstall 1 app",
+        "{p}: {} / {}",
+        q.title, q.body
+    );
+    h.get_by_label("Uninstall 1 app").rect().center()
+}
+
+fn key(h: &Harness<'_, State>, key: egui::Key, pressed: bool, repeat: bool) {
+    h.event(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat,
+        modifiers: Modifiers::NONE,
+    });
+}
+
+/// Review 0.2.2 final, N-1: a keyboard and a screen reader can confirm -
+/// Enter or Space pressed on the armed, focused confirm, an accesskit
+/// click on it - while a key held through the dwell (its repeats) and a
+/// pointer press that began within the dwell never answer.
+#[test]
+fn the_keyboard_and_a_screen_reader_confirm_once_armed() {
+    let a = TestSigner::new("a");
+    let mut phone = Phone::new("Pixel_9");
+    for p in [A, B, C, D] {
+        phone = phone.with_app(&[base(p, 1, &a)], &[0]);
+    }
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone("MGUIKEY", phone);
+    let home = tmpdir("keys-a11y");
+    let mut h = open(&f, home.clone());
+    let uninstalls = |f: &FakeServer| f.phone(id).lock().unwrap().uninstalls.clone();
+    let done = |h: &mut Harness<'_, State>, n: usize| {
+        until(h, "uninstalled", |_| uninstalls(&f).len() == n);
+        until(h, "the job's end", |h| {
+            session(h).apps.batches.iter().all(|b| b.summary.is_some())
+        });
+    };
+    // Enter on the focused confirm
+    ask_one(&mut h, A);
+    h.get_by_label("Uninstall 1 app").focus();
+    h.step();
+    key(&h, egui::Key::Enter, true, false);
+    key(&h, egui::Key::Enter, false, false);
+    h.step();
+    h.step();
+    done(&mut h, 1);
+    // Space
+    ask_one(&mut h, B);
+    h.get_by_label("Uninstall 1 app").focus();
+    h.step();
+    key(&h, egui::Key::Space, true, false);
+    key(&h, egui::Key::Space, false, false);
+    h.step();
+    h.step();
+    done(&mut h, 2);
+    // a screen reader's click
+    ask_one(&mut h, C);
+    h.get_by_label("Uninstall 1 app").click_accesskit();
+    h.step();
+    h.step();
+    done(&mut h, 3);
+    // a key held through the dwell: Enter already down when the question
+    // opens (egui marks what comes while it is held as repeats) - its
+    // repeats on the armed, focused confirm do nothing; a pointer press
+    // that began within the dwell, released after it, does nothing either
+    key(&h, egui::Key::Enter, true, false);
+    h.step();
+    let pos = ask_one(&mut h, D);
+    h.get_by_label("Uninstall 1 app").focus();
+    h.step();
+    for _ in 0..3 {
+        key(&h, egui::Key::Enter, true, true);
+        h.step();
+    }
+    key(&h, egui::Key::Enter, false, false);
+    h.step();
+    assert!(
+        app(&h).ask.is_some(),
+        "a held key's repeat answered: {} uninstalls, notice {}",
+        uninstalls(&f).len(),
+        notice(&h)
+    );
+    app_mut(&mut h).ask.as_mut().unwrap().arm_at = Some(1.0e9);
+    app_mut(&mut h).ask.as_mut().unwrap().armed = false;
+    h.event(egui::Event::PointerMoved(pos));
+    h.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    app_mut(&mut h).ask.as_mut().unwrap().arm_at = None;
+    until(&mut h, "armed again", |h| {
+        app(h).ask.as_ref().is_some_and(|q| q.armed)
+    });
+    h.event(egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        app(&h).ask.is_some(),
+        "a press from within the dwell answered"
+    );
+    assert_eq!(uninstalls(&f).len(), 3);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// An app hidden by the search is no longer picked: never acted on unseen
+/// (the mutation gap of review 0.2.2 final, N-10).
+#[test]
+fn a_picked_app_the_search_hides_is_left_out() {
+    let a = TestSigner::new("a");
+    let mut phone = Phone::new("Pixel_9");
+    for p in [A, B] {
+        phone = phone.with_app(&[base(p, 1, &a)], &[0]);
+    }
+    let f = FakeServer::start().with_small_buffers();
+    f.add_phone("MGUIHIDE", phone);
+    let home = tmpdir("hide");
+    let mut h = open(&f, home.clone());
+    h.get_by_label_contains(&row(A)).click();
+    h.step();
+    h.get_by_label_contains(&row(B))
+        .click_modifiers(Modifiers::COMMAND);
+    h.step();
+    assert_eq!(picked(&h), vec![A, B]);
+    {
+        let a = app_mut(&mut h);
+        let k = a.selected.clone().unwrap();
+        a.sessions.get_mut(&k).unwrap().apps.focus_filter();
+    }
+    h.step();
+    h.step();
+    h.event(egui::Event::Text("example.a".into()));
+    h.step();
+    h.step();
+    assert_eq!(picked(&h), vec![A], "a hidden app stayed picked");
+    h.get_by_label("Uninstall…").click();
+    until(&mut h, "asked", |h| {
+        app(h)
+            .ask
+            .as_ref()
+            .is_some_and(|q| matches!(q.action, AskAction::UninstallMany(_)))
+    });
+    match &app(&h).ask.as_ref().unwrap().action {
+        AskAction::UninstallMany(r) => {
+            let names: Vec<&str> = r.plan.apps.iter().map(|a| a.package.as_str()).collect();
+            assert_eq!(names, vec![A]);
+        }
+        _ => unreachable!(),
+    }
     let _ = std::fs::remove_dir_all(&home);
 }

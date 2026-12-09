@@ -113,6 +113,14 @@ fn read_plan(dev: &Device, apps: &[(String, bool)]) -> Result<UninstallPlan, Str
         user,
         apps: Vec::new(),
     };
+    // (who has each app: from `pm list users` and `pm list packages
+    // --user`, never from dumpsys's text - a version name can imitate it;
+    // review 0.2.2 L-2, final N-6)
+    let users = match packages::users(dev) {
+        Ok(u) => u,
+        Err(e) if e.is_connection() => return Err(e.to_string()),
+        Err(_) => Vec::new(),
+    };
     for (package, system) in apps {
         let mut a = PlanApp {
             package: package.clone(),
@@ -128,17 +136,23 @@ fn read_plan(dev: &Device, apps: &[(String, bool)]) -> Result<UninstallPlan, Str
                     (true, Some(c)) => format!("({c})"),
                     (true, None) => "unknown".into(),
                 };
-                a.others = d
-                    .installed_users
-                    .iter()
-                    .copied()
-                    .filter(|u| *u != user)
-                    .collect();
-                // (the users list read and this user not in it: nothing to
-                // uninstall for this user - review 0.2.2 L-2)
-                if !d.installed_users.is_empty() && !d.installed_users.contains(&user) {
+                // (this user first: an app it does not have is left out)
+                let mut has: Vec<u32> = Vec::new();
+                for u in std::iter::once(user).chain(users.iter().copied().filter(|u| *u != user)) {
+                    match packages::installed_for(dev, package, u) {
+                        Ok(true) => has.push(u),
+                        Ok(false) => {}
+                        Err(e) if e.is_connection() => return Err(e.to_string()),
+                        Err(_) => {}
+                    }
+                    if u == user && !has.contains(&user) {
+                        break;
+                    }
+                }
+                if !has.contains(&user) {
                     a.problem = Some(format!("not installed for user {user}"));
                 }
+                a.others = has.into_iter().filter(|u| *u != user).collect();
             }
             Err(e) if e.is_connection() || e == AdbError::Cancelled => return Err(e.to_string()),
             Err(e) => a.problem = Some(format!("its details did not read ({e})")),
@@ -221,6 +235,7 @@ pub fn uninstall_many(
             &apps,
             backup.as_deref(),
             &cancel,
+            &|_| {},
         );
         finish(jobs, key, id, what, result);
     });
@@ -238,6 +253,8 @@ fn run_uninstalls(
     apps: &[String],
     backup: Option<&Path>,
     cancel: &Cancel,
+    // (the tests: a Stop right after an app's backup ended)
+    after_backup: &dyn Fn(usize),
 ) -> (String, Result<String, String>) {
     let what = match apps {
         [one] => format!("Uninstall {one}"),
@@ -275,7 +292,10 @@ fn run_uninstalls(
         if let Some(into) = backup {
             row(jobs, key, id, i, RowState::Running("backing up"));
             match packages::backup(dev, pkg, into, cancel, &mut |_| {}) {
-                Ok(dir) => folders.push(dir),
+                Ok(dir) => {
+                    folders.push(dir);
+                    after_backup(i);
+                }
                 Err(AdbError::Cancelled) => {
                     stop = Some("cancelled: not uninstalled".into());
                     row(
@@ -298,6 +318,20 @@ fn run_uninstalls(
                     continue;
                 }
             }
+        }
+        // (Stop while the backup ran, its end just after: not uninstalled -
+        // its backup is kept; review 0.2.2 final, N-5)
+        if cancel.is_cancelled() {
+            stop = Some("cancelled: not uninstalled".into());
+            row(
+                jobs,
+                key,
+                id,
+                i,
+                RowState::Skipped("cancelled: not uninstalled (its backup is kept)".into()),
+            );
+            skipped.push(pkg);
+            continue;
         }
         row(jobs, key, id, i, RowState::Running("uninstalling"));
         match packages::uninstall(dev, pkg, user) {
@@ -448,7 +482,9 @@ fn run_installs(
                 installed.push(name);
             }
             Err(e) => {
-                if gone(&e) || e == AdbError::Cancelled {
+                if e == AdbError::Cancelled {
+                    stop = Some("cancelled: not installed".into());
+                } else if gone(&e) {
                     stop = Some("not installed: the phone is gone".into());
                 }
                 row(jobs, key, id, i, RowState::Failed(e.to_string()));
@@ -487,4 +523,76 @@ fn run_installs(
             Err(t)
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buddy_adb::{Adb, Ctl, Server, Transport};
+    use buddy_fake::apk::base;
+    use buddy_fake::zipw::TestSigner;
+    use buddy_fake::{FakeServer, Phone};
+    use std::time::Duration;
+
+    /// Review 0.2.2 final, N-5: Stop pressed while an app's backup ran,
+    /// the backup ending just after - the app is not uninstalled, its
+    /// backup kept, and nothing after it starts.
+    #[test]
+    fn stop_right_after_a_backup_leaves_the_app_installed() {
+        let a = TestSigner::new("a");
+        let f = FakeServer::start();
+        let id = f.add_phone(
+            "N5",
+            Phone::new("Pixel_9")
+                .with_app(&[base("org.example.one", 1, &a)], &[0])
+                .with_app(&[base("org.example.two", 1, &a)], &[0]),
+        );
+        let dev = Device::open(
+            &Adb::new(Server::new(f.addr).unwrap()),
+            &Transport {
+                serial: "N5".into(),
+                transport_id: Some(id),
+            },
+            &Ctl::timeout(Duration::from_secs(20)),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        let (jobs, _rx) = Jobs::new(&ctx);
+        let key = DeviceKey {
+            serial: "N5".into(),
+            transport_id: Some(id),
+        };
+        let dir = std::env::temp_dir().join(format!("buddy-n5-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let identity = identity::read(&dev).unwrap();
+        let cancel = Cancel::new();
+        let apps = vec!["org.example.one".to_owned(), "org.example.two".to_owned()];
+        let (_, r) = run_uninstalls(
+            &jobs,
+            &key,
+            &dev,
+            1,
+            &identity,
+            0,
+            &apps,
+            Some(&dir),
+            &cancel,
+            &|_| cancel.cancel(),
+        );
+        let t = r.unwrap_err();
+        assert!(f.phone(id).lock().unwrap().uninstalls.is_empty(), "{t}");
+        assert!(
+            t.starts_with("0 of 2 uninstalled for user 0; 2 not done (cancelled)"),
+            "{t}"
+        );
+        assert!(
+            dir.join("org.example.one-1").join("meta.json").is_file(),
+            "the backup kept"
+        );
+        assert!(
+            !dir.join("org.example.two-1").exists(),
+            "the next app started"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

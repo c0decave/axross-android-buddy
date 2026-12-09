@@ -20,10 +20,11 @@ use std::time::Duration;
 use buddy_adb::{Cancel, Ctl};
 use buddy_companion::setup::Trust;
 use buddy_device::{Cmd, Device};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 /// What kind of call (Android's CallLog.Calls TYPE).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CallKind {
     Incoming,
     Outgoing,
@@ -86,7 +87,7 @@ impl CallKind {
     ];
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Call {
     pub id: u64,
     /// As the phone keeps it; empty for a hidden or unknown number.
@@ -121,6 +122,8 @@ impl Call {
 pub enum Via {
     Companion,
     Shell,
+    /// The local cache: shown at once, the phone is being read.
+    Cache,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -473,6 +476,151 @@ pub fn read(dev: &Device, trust: Trust, cancel: &Cancel) -> Result<CallLog, Call
             grant_to,
         }),
         Err(e) => Err(CallError::Other(format!("{e} (the companion: {why_not})"))),
+    }
+}
+
+/// A call as the local cache keeps it: with the companion's account
+/// label, so the SIMs are named again over the whole kept list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Kept {
+    pub call: Call,
+    pub account: Option<String>,
+}
+
+fn kept_key(k: &Kept) -> (u64, u64) {
+    (k.call.id, k.call.date)
+}
+
+fn labelled(rows: Vec<Kept>) -> Vec<Call> {
+    let mut out = label_accounts(rows.into_iter().map(|k| (k.call, k.account)).collect());
+    out.sort_by(|a, b| b.date.cmp(&a.date).then(b.id.cmp(&a.id)));
+    out
+}
+
+/// The call log with the local cache (docs/CACHE.md): what is kept is
+/// given to `shown` at once; then only the new calls are read through the
+/// companion (a total that does not add up: all of them) and kept. The
+/// shell's way reads all and replaces the kept list. No cache (off, no
+/// keyring, privacy mode): [`read`].
+// gui-worker: the call log's worker
+pub fn read_cached(
+    dev: &Device,
+    trust: Trust,
+    cancel: &Cancel,
+    cache: Option<&buddy_cache::Cache>,
+    shown: &mut dyn FnMut(CallLog),
+) -> Result<CallLog, CallError> {
+    let Some(kept_in) =
+        cache
+            .filter(|c| c.off().is_none())
+            .and_then(|c| match crate::cache::open_for(c, dev) {
+                Ok(d) => Some(d),
+                Err(e) => {
+                    log::info!("call log: no cache for this phone: {e}");
+                    None
+                }
+            })
+    else {
+        return read(dev, trust, cancel);
+    };
+    let tbl = buddy_cache::store::Tbl::Call;
+    match kept_in.rows::<Kept>(tbl) {
+        Ok(rows) if !rows.is_empty() => shown(CallLog {
+            calls: labelled(rows),
+            via: Via::Cache,
+            note: Some("from the cache: the phone is being read for new calls".into()),
+        }),
+        _ => {}
+    }
+    let how = buddy_cache::sync::Keyed {
+        tbl,
+        name: buddy_cache::source::CALLS,
+        page: 500,
+        cap: MAX_CALLS,
+        key: &kept_key,
+    };
+    let through_companion = (|| -> Result<Option<Vec<Kept>>, (CallError, Option<String>)> {
+        let s = crate::export::connect(dev, trust).map_err(|e| (CallError::Other(e), None))?;
+        if !s.hello.has("calls.list") {
+            s.close();
+            return Ok(None);
+        }
+        let package = s.hello.package.clone();
+        let mut denied = false;
+        let mut fetch = |offset: u64,
+                         limit: u64|
+         -> Result<buddy_cache::sync::Rows<Kept>, String> {
+            if cancel.is_cancelled() {
+                return Err("cancelled".into());
+            }
+            match s.call(
+                "calls.list",
+                json!({"offset": offset, "limit": limit}),
+                Duration::from_secs(30),
+            ) {
+                Ok(v) => Ok((
+                    from_companion(&v)
+                        .into_iter()
+                        .map(|(call, account)| Kept { call, account })
+                        .collect(),
+                    v.get("total").and_then(Value::as_u64),
+                    v.get("next_offset").and_then(Value::as_u64),
+                )),
+                Err(buddy_companion::Error::Remote { code, .. }) if code == "permission_denied" => {
+                    denied = true;
+                    Err("permission_denied".into())
+                }
+                Err(e) => Err(e.to_string()),
+            }
+        };
+        let r = buddy_cache::sync::sync_keyed(&kept_in, &how, false, &mut fetch);
+        s.close();
+        match r {
+            Ok((rows, _)) => Ok(Some(rows)),
+            Err(_) if denied => Err((
+                CallError::Permission {
+                    text: "the companion lacks READ_CALL_LOG".into(),
+                    grant_to: Some(package),
+                },
+                None,
+            )),
+            Err(e) => Err((CallError::Other(e.to_string()), None)),
+        }
+    })();
+    match through_companion {
+        Ok(Some(rows)) => {
+            log::info!(
+                "call log: {} calls kept, new ones through the companion",
+                rows.len()
+            );
+            Ok(CallLog {
+                calls: labelled(rows),
+                via: Via::Companion,
+                note: None,
+            })
+        }
+        // (no calls.list, refused: the shell's way, kept whole)
+        _ => {
+            let r = read(dev, trust, cancel)?;
+            if r.via == Via::Shell {
+                let rows: Vec<(String, Kept)> = r
+                    .calls
+                    .iter()
+                    .map(|c| {
+                        let k = Kept {
+                            call: c.clone(),
+                            account: None,
+                        };
+                        let (id, date) = kept_key(&k);
+                        (format!("{id}:{date}"), k)
+                    })
+                    .collect();
+                if let Err(e) = kept_in.replace_rows(tbl, &rows) {
+                    log::info!("call log: not kept ({e})");
+                }
+            }
+            Ok(r)
+        }
     }
 }
 

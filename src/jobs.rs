@@ -254,6 +254,8 @@ pub enum Event {
         key: DeviceKey,
         ev: crate::ui::backup::BackupEvent,
     },
+    /// The local cache's jobs for the Settings page (crate::cache).
+    Cache(crate::cache::CacheEvent),
     /// The custom themes read again (crate::theme::load_custom).
     Themes(Vec<crate::theme::Palette>, Vec<String>),
     /// What the system says about animations (reduce motion), read once

@@ -32,6 +32,9 @@ use std::sync::Arc;
 
 use crate::jobs::{DeviceKey, Event, Jobs};
 
+mod cached;
+pub use cached::CacheView;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum MsgCmd {
     /// The conversations, read again (page by page).
@@ -91,6 +94,12 @@ pub enum MsgCmd {
     /// The conversation opened on the phone's screen (`thread.open`,
     /// companion 0.3.1; else over ADB with `am start`).
     OpenThread(u64),
+    /// The local cache may be used (None), or not and why (the setting,
+    /// privacy mode): docs/CACHE.md.
+    CacheMode(Option<String>),
+    /// Everything read again from the phone and the cache's copy replaced
+    /// (Settings → Local cache → Full re-check).
+    FullCheck,
 }
 
 /// The largest thumbnail side asked for (points; the bubble's picture).
@@ -248,6 +257,9 @@ pub enum MsgEvent {
         query: String,
         result: Result<Vec<Message>, String>,
     },
+    /// The local cache: on or off and why, whether what is shown came
+    /// from it, when it was synced, a sync's progress.
+    Cache(CacheView),
 }
 
 /// What the worker reads.
@@ -407,7 +419,16 @@ pub fn outbox_root() -> PathBuf {
         .join("outbox")
 }
 
-pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandle {
+/// `cache`: the program's local cache; `not_now`: why it is not to be
+/// used for now (None: use it).
+pub fn start(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    trust: Trust,
+    cache: buddy_cache::Cache,
+    not_now: Option<String>,
+) -> MsgHandle {
     let (tx, rx) = bounded(256);
     let cancel = Cancel::new();
     let c2 = cancel.clone();
@@ -439,6 +460,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) -> MsgHandl
             reconnect_now: false,
             stats_due: false,
             rcs_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            c: cached::CacheSide::new(cache, not_now),
         };
         w.run();
     });
@@ -488,6 +510,8 @@ struct Worker {
     stats_due: bool,
     /// Google Messages' database is being read (one read at a time).
     rcs_busy: Arc<std::sync::atomic::AtomicBool>,
+    /// The local cache (src/messages/cached.rs).
+    c: cached::CacheSide,
 }
 
 /// A list being read page by page.
@@ -533,31 +557,9 @@ impl Worker {
     /// Second, the older key (adb serial and android_id), to take an
     /// outbox kept under it over.
     fn outbox_key(&self) -> Result<(String, String), String> {
-        let id = self
-            .dev
-            .text(
-                &buddy_device::Cmd::new("settings")
-                    .lit("get")
-                    .lit("secure")
-                    .lit("android_id"),
-            )
-            .map_err(|e| format!("the phone's identity can't be read: {e}"))?;
-        let id = id.trim();
-        if id.is_empty() || id == "null" || !id.bytes().all(|c| c.is_ascii_alphanumeric()) {
-            return Err("the phone's identity (android_id) can't be read".into());
-        }
-        let serialno = self
-            .dev
-            .text(&buddy_device::Cmd::new("getprop").lit("ro.serialno"))
-            .map_err(|e| format!("the phone's identity can't be read: {e}"))?;
-        let serialno: String = serialno
-            .trim()
-            .chars()
-            .filter(|c| c.is_ascii_graphic())
-            .take(64)
-            .collect();
+        let (serialno, id) = crate::cache::phone_ids(&self.dev)?;
         Ok((
-            buddy_messages::outbox::phone_key(&serialno, id),
+            buddy_messages::outbox::phone_key(&serialno, &id),
             format!("phone:{}:android_id:{id}", self.key.serial),
         ))
     }
@@ -646,6 +648,8 @@ impl Worker {
 
     fn run(&mut self) {
         self.open_outbox();
+        // (the kept lists at once, before the companion is reached)
+        self.cache_open();
         // (reset only after a healthy stretch: chaos BUG-09)
         let mut backoff = crate::backoff::Backoff::new();
         while !self.cancel.is_cancelled() {
@@ -668,6 +672,7 @@ impl Worker {
                             .unwrap_or_default(),
                     });
                     self.name_missing();
+                    self.cache_again();
                     // (the conversations and the contacts, and a
                     // conversation asked for while not connected: MR-M1)
                     self.start_threads();
@@ -757,6 +762,8 @@ impl Worker {
                 }
                 MsgCmd::Messages(t) => {
                     self.open_thread = Some(t);
+                    // (kept: shown while the companion is reached)
+                    self.cache_open_thread(t);
                     self.emit(MsgEvent::Done("Messages".into(), Err(NOT_YET.into())))
                 }
                 MsgCmd::Older { .. } => self.emit(MsgEvent::Done(
@@ -795,6 +802,11 @@ impl Worker {
                 }),
                 // (ADB alone: no companion needed)
                 MsgCmd::OpenThread(t) => self.open_thread_on_phone(t),
+                MsgCmd::CacheMode(m) => self.cache_mode(m),
+                MsgCmd::FullCheck => {
+                    self.c.full = true;
+                    self.reconnect_now = true;
+                }
             }
         }
     }
@@ -806,7 +818,8 @@ impl Worker {
             }
             // (while pages are read: no wait - a click is served between
             // two pages)
-            let paging = self.threads_job.is_some() || self.contacts_job.is_some();
+            let paging =
+                self.threads_job.is_some() || self.contacts_job.is_some() || !self.c.due.is_empty();
             let c = if paging {
                 self.cmds.try_recv().ok()
             } else {
@@ -833,6 +846,11 @@ impl Worker {
                 }
             }
             self.page();
+            // (the cache's sync: one conversation between two commands,
+            // once the lists are read)
+            if self.threads_job.is_none() && self.contacts_job.is_none() {
+                self.cache_step();
+            }
             if self.stats_due && self.threads_job.is_none() && self.contacts_job.is_none() {
                 self.stats_due = false;
                 self.stats();
@@ -901,6 +919,7 @@ impl Worker {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Thread::parse).collect())
             .unwrap_or_default();
+        self.cache_counts(&v);
         let got = page.len();
         for t in page {
             // (a conversation that moved up while the pages were read is
@@ -929,6 +948,7 @@ impl Worker {
             }
             _ => {
                 self.threads_shown = j.acc.len();
+                self.cache_threads(&j.acc, !(capped && next.is_some()));
                 self.emit(MsgEvent::Threads {
                     list: j.acc,
                     done: true,
@@ -986,6 +1006,7 @@ impl Worker {
                 self.contacts_shown = j.acc.len();
                 // (more than said: the phone's count was a lower bound)
                 let total = j.total.map(|t| t.max(j.acc.len() as u64));
+                self.cache_contacts(&j.acc, !capped);
                 self.emit(MsgEvent::Contacts {
                     list: j.acc,
                     done: true,
@@ -1040,6 +1061,15 @@ impl Worker {
     /// before a message.
     fn load_messages(&mut self, thread: u64, part: Part, before: Option<Before>) {
         self.open_thread = Some(thread);
+        // (the cache: shown from it, read from the phone only when due -
+        // the conversation list's sync brings it up to date)
+        if self.c.dev.is_some() {
+            match part {
+                Part::Open if self.cache_open_thread(thread) => return,
+                Part::Refresh => return,
+                _ => {}
+            }
+        }
         if part != Part::Refresh {
             self.emit(MsgEvent::Loading(Load::Messages(thread)));
         }
@@ -1078,6 +1108,7 @@ impl Worker {
             MsgCmd::Close => self.open_thread = None,
             MsgCmd::Contacts => self.start_contacts(),
             MsgCmd::Reload => {
+                self.cache_again();
                 self.reloaded_at = Some(Instant::now());
                 self.start_threads();
                 self.start_contacts();
@@ -1106,6 +1137,14 @@ impl Worker {
             MsgCmd::Chats => self.chats(),
             MsgCmd::ReadRcs => self.read_rcs(),
             MsgCmd::ShowSwitch(s) => self.show_switch(s),
+            MsgCmd::CacheMode(m) => self.cache_mode(m),
+            MsgCmd::FullCheck => {
+                self.c.full = true;
+                self.cache_again();
+                self.reloaded_at = Some(Instant::now());
+                self.start_threads();
+                self.start_contacts();
+            }
         }
     }
 
@@ -1278,22 +1317,26 @@ impl Worker {
             return;
         }
         self.emit(MsgEvent::Loading(Load::Chats));
+        if let Some(r) = self.cache_chats() {
+            self.emit(MsgEvent::Chats(r));
+            return;
+        }
         let mut all: Vec<ChatMessage> = Vec::new();
         let mut before = 0u64;
         loop {
-            let r = self.session.as_ref().ok_or("not connected").map_err(str::to_owned).and_then(|s| {
-                s.call(
-                    "chats.list",
-                    json!({"limit": CHATS_PAGE, "before": before}),
-                    Duration::from_secs(30),
-                )
-                .map_err(|e| match e {
-                    buddy_companion::Error::Remote { code, .. } if code == "opt_in_required" => {
-                        "the chat copy is off on the phone: turn on \"Keep a copy of new chat messages\" in the companion app (it keeps new chats from then on)".to_owned()
-                    }
-                    e => e.to_string(),
-                })
-            });
+            let r = self
+                .session
+                .as_ref()
+                .ok_or("not connected")
+                .map_err(str::to_owned)
+                .and_then(|s| {
+                    s.call(
+                        "chats.list",
+                        json!({"limit": CHATS_PAGE, "before": before}),
+                        Duration::from_secs(30),
+                    )
+                    .map_err(cached::chats_error)
+                });
             match r {
                 Ok(v) => {
                     let (page, next) = buddy_messages::chats::parse_page(&v);
@@ -1338,10 +1381,17 @@ impl Worker {
             self.rcs_busy.clone(),
         );
         let (aborted_key, aborted_busy) = (key.clone(), busy.clone());
+        let kept = self.c.dev.clone();
         self.jobs.spawn_or(
             "rcs",
             move |jobs| {
                 let r = crate::rcs::read_google_messages(&dev, &cancel).map(Arc::new);
+                // (kept in the cache, sealed - unless it is off for now)
+                if let (Ok(b), Some(c)) = (&r, kept)
+                    && let Err(e) = c.put_bugle(b)
+                {
+                    log::info!("messages: Google Messages' read not kept: {e}");
+                }
                 busy.store(false, Ordering::SeqCst);
                 jobs.send(
                     Event::Messages {

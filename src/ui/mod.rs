@@ -438,6 +438,11 @@ pub struct App {
     /// The sidebar's picker, the "go to" box, the keyboard sheet, the
     /// start page (src/ui/nav.rs).
     pub nav: nav::Nav,
+    /// The local cache (docs/CACHE.md): main gives it the system's
+    /// keyring; a window a test builds has none unless the test sets one.
+    pub cache: buddy_cache::Cache,
+    /// Settings → Privacy and messages → Local cache.
+    pub cache_panel: appearance::CachePanel,
 }
 
 impl App {
@@ -536,6 +541,8 @@ impl App {
             boot: bootroot::BootUi::default(),
             companion_update: Default::default(),
             nav: nav::Nav::default(),
+            cache: crate::cache::none(),
+            cache_panel: appearance::CachePanel::default(),
         }
     }
 
@@ -1006,6 +1013,7 @@ impl App {
                 }
             }
             Event::Themes(list, notes) => self.appearance.set_custom(list, notes),
+            Event::Cache(ev) => self.cache_panel.event(ev),
             Event::ReduceMotion(m) => self.appearance.os_reduce_motion = m.unwrap_or(false),
             Event::LocalTime => self.ctx.request_repaint(),
             Event::Wifi(ev) => wifi::event(self, ev),
@@ -1573,10 +1581,16 @@ impl App {
         }
         self.settings.privacy = now;
         self.privacy_given = now;
+        let not_now = crate::cache::why_off(self.settings.cache, now);
         for s in self.sessions.values_mut() {
             s.messages.privacy = now;
             s.screen.privacy = now;
             s.apps.privacy = now;
+            // (the cache: never in privacy mode - told to the worker by the
+            // pane, MessagesPane::cache_tell)
+            s.messages.cache = Some(self.cache.clone());
+            s.messages.cache_not_now = not_now.clone();
+            s.backup.cache = not_now.is_none().then(|| self.cache.clone());
         }
     }
 

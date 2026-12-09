@@ -14,8 +14,8 @@
 //! 3. the folder on the phone is deleted (as the shell user, and with
 //!    `su` if that is not enough) - also when anything went wrong;
 //! 4. the copy is read here (crates/buddy-messages: sqlite, bugle) and the
-//!    local folder deleted; what was read stays in memory only, never
-//!    written, never logged.
+//!    local folder deleted; what was read is never logged, and kept only
+//!    sealed in the local cache when that is on (docs/CACHE.md).
 //!
 //! The copy is of a database in use: the database file and its log are
 //! copied by one command, milliseconds apart; a copy that does not read
@@ -39,7 +39,7 @@ const PREFIX: &str = "axross-rcs-";
 const PHONE_TMP: &str = "/data/local/tmp";
 
 /// What the user is told before the copy is made (the button's question).
-pub const NOTICE: &str = "Reads Google Messages' own database (bugle_db) through root: a copy is made on the phone with su, pulled to this computer, read here and deleted - on the phone and here. Your RCS chats, SMS and MMS are then shown read-only in this tab until the program ends; nothing is saved, nothing is written to Google Messages. The phone may ask to grant root (Magisk) - allow it once.";
+pub const NOTICE: &str = "Reads Google Messages' own database (bugle_db) through root: a copy is made on the phone with su, pulled to this computer, read here and deleted - on the phone and here. Your RCS chats, SMS and MMS are then shown read-only in this tab; the copy itself is not kept. What was read is kept only in buddy's encrypted local cache (when it is on and privacy mode is off - Settings → Privacy and messages → Local cache), nothing is written to Google Messages. The phone may ask to grant root (Magisk) - allow it once.";
 
 /// A random name for this copy's folders (unguessable: another app can't
 /// prepare a folder of the same name), held while it is in use so a sweep

@@ -39,6 +39,10 @@ FORBIDDEN = [
     (r"\bbuddy_device::(files|packages|info|logcat|identity)::[a-z_]+\(", "device call"),
     (r"\bimage::(load|open|ImageReader)\b", "image decode"),
     (r"\.to_socket_addrs\(|\blookup_host\b", "DNS"),
+    # (the local cache: SQLite and the OS keyring - docs/CACHE.md)
+    (r"\bbuddy_cache::sync::|\bbuddy_cache::keyring::system\(|\bcache::(open_for|phone_ids)\(", "cache call"),
+    (r"\.(get_key|set_key|delete_key)\(", "keyring call"),
+    (r"\.(clear_all|forget_serial|put_bugle|replace_contacts|replace_rows|put_threads|drop_threads)\(", "cache call"),
 ]
 
 # calls that look alike but do not block: the checks above are textual
@@ -144,6 +148,14 @@ fn worker() {
 fn after() {
     std::thread::sleep(d);
 }
+
+fn cache_on_the_gui(app: &App) {
+    let _ = crate::cache::open_for(&app.cache, &dev);
+    let _ = keyring.get_key("cache-1");
+    jobs.spawn("c", move |_| {
+        let _ = cache.clear_all();
+    });
+}
 """
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "ops.rs"
@@ -155,7 +167,7 @@ fn after() {
         finally:
             ROOT = old
     lines = sorted({int(h.split(":")[1]) for h in hits})
-    want = [4, 9, 18]
+    want = [4, 9, 18, 22, 23]
     if lines != want:
         print(f"self-test: hits on lines {lines}, want {want}", file=sys.stderr)
         return 1

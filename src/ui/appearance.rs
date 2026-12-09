@@ -616,6 +616,18 @@ fn messages_section(ui: &mut Ui, app: &mut super::App) {
                 ui,
                 "Also above the Screen page's notification mirror and in Modem/AT. Kept between runs.",
             ));
+            if app.settings.privacy {
+                ui.add_space(kit::SPACE[1]);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(kit::meta(
+                        ui,
+                        "The local cache is neither read nor written while privacy mode is on.",
+                    ));
+                    if ui.small_button("Clear every phone's cache…").clicked() {
+                        app.cache_panel.confirm = Some(None);
+                    }
+                });
+            }
         },
     );
     // (the open phone's Messages follow the switch: their pane holds it)
@@ -660,6 +672,183 @@ fn messages_section(ui: &mut Ui, app: &mut super::App) {
             });
         },
     );
+    ui.add_space(kit::SPACE[4]);
+    cache_confirm(ui, app);
+    cache_panel(ui, app);
+}
+
+/// Settings → Privacy and messages → Local cache (docs/CACHE.md): the
+/// switch, the keyring, the phones with a cache, clear and re-check.
+#[derive(Default)]
+pub struct CachePanel {
+    /// The phones with a cache (None: not listed yet).
+    pub list: Option<Vec<buddy_cache::Cached>>,
+    pub listing: bool,
+    /// What the last clear said (error: true).
+    pub note: Option<(String, bool)>,
+    /// A clear asked and not confirmed yet: one phone's (its id) or all.
+    pub confirm: Option<Option<String>>,
+    pub busy: bool,
+}
+
+impl CachePanel {
+    pub fn event(&mut self, ev: crate::cache::CacheEvent) {
+        match ev {
+            crate::cache::CacheEvent::List(l) => {
+                self.list = Some(l);
+                self.listing = false;
+            }
+            crate::cache::CacheEvent::Cleared(r) => {
+                self.busy = false;
+                self.note = Some(match r {
+                    Ok(t) => (t, false),
+                    Err(e) => (e, true),
+                });
+            }
+        }
+    }
+}
+
+fn size_text(b: u64) -> String {
+    if b >= 1 << 20 {
+        format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", b.div_ceil(1024))
+    }
+}
+
+fn cache_panel(ui: &mut Ui, app: &mut super::App) {
+    let mut relist = false;
+    kit::panel(
+        ui,
+        "Local cache",
+        |ui| {
+            if ui
+                .add_enabled(!app.cache_panel.listing, egui::Button::new("Refresh"))
+                .clicked()
+            {
+                relist = true;
+            }
+        },
+        |ui| {
+            kit::switch(
+                ui,
+                &mut app.settings.cache,
+                "Keep an encrypted local cache of messages, contacts and the call log",
+            );
+            let keyring = app.cache.keyring_name();
+            ui.label(kit::meta(
+                ui,
+                format!(
+                    "The Messages tab then shows a phone's conversations at once and reads only what is new. Each phone has a file of its own; every row in it is encrypted with that phone's key, which only the system's keyring holds ({}). No keyring, no cache - a key is never written to disk. Nothing is read or written in privacy mode.",
+                    keyring.unwrap_or("none here: the cache is off")
+                ),
+            ));
+            if app.settings.privacy {
+                ui.label(kit::meta(
+                    ui,
+                    "Privacy mode is on: the cache is not used now.",
+                ));
+            }
+            ui.add_space(kit::SPACE[2]);
+            match &app.cache_panel.list {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(kit::meta(ui, "Listing the phones with a cache…"));
+                    });
+                }
+                Some(l) if l.is_empty() => {
+                    ui.label(kit::meta(ui, "No phone has a cache on this computer."));
+                }
+                Some(l) => {
+                    let mut ask = None;
+                    for c in l {
+                        ui.horizontal_wrapped(|ui| {
+                            let name = match &c.label {
+                                Some(lb) if app.settings.privacy => {
+                                    format!("{} (serial hidden)", lb.model)
+                                }
+                                Some(lb) => format!("{} · {}", lb.model, lb.serialno),
+                                None => "A phone whose key the keyring does not give".into(),
+                            };
+                            ui.label(format!("{name} - {}", size_text(c.bytes)));
+                            if ui
+                                .add_enabled(!app.cache_panel.busy, egui::Button::new("Forget…"))
+                                .on_hover_text("Delete this phone's cache and its key")
+                                .clicked()
+                            {
+                                ask = Some(Some(c.id.clone()));
+                            }
+                        });
+                    }
+                    if ask.is_some() {
+                        app.cache_panel.confirm = ask;
+                    }
+                }
+            }
+            ui.add_space(kit::SPACE[2]);
+            ui.horizontal_wrapped(|ui| {
+                let on = app.settings.cache && !app.settings.privacy;
+                if ui
+                    .add_enabled(on, egui::Button::new("Full re-check"))
+                    .on_hover_text(
+                        "Every open phone's conversations, messages and contacts read again from the phone and the cache's copy replaced (deletes and edits the quick sync does not see)",
+                    )
+                    .clicked()
+                {
+                    for s in app.sessions.values() {
+                        if let Some(h) = &s.messages.handle {
+                            h.send(crate::messages::MsgCmd::FullCheck);
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(!app.cache_panel.busy, egui::Button::new("Clear every phone's cache…"))
+                    .clicked()
+                {
+                    app.cache_panel.confirm = Some(None);
+                }
+            });
+            if let Some((t, err)) = &app.cache_panel.note {
+                if *err {
+                    ui.colored_label(ui.visuals().error_fg_color, t);
+                } else {
+                    ui.label(kit::meta(ui, t));
+                }
+            }
+        },
+    );
+    if relist || (app.cache_panel.list.is_none() && !app.cache_panel.listing) {
+        app.cache_panel.listing = true;
+        crate::cache::list(&app.jobs, &app.cache);
+    }
+}
+
+/// The question before a clear (one phone's cache, or every phone's).
+fn cache_confirm(ui: &mut Ui, app: &mut super::App) {
+    let Some(which) = app.cache_panel.confirm.clone() else {
+        return;
+    };
+    let text = match &which {
+        Some(_) => {
+            "Delete this phone's cache and its key? Its messages, contacts and call log are read from the phone again next time."
+        }
+        None => {
+            "Delete every phone's cache and their keys? Messages, contacts and call logs are read from the phones again next time."
+        }
+    };
+    match kit::banner(ui, Banner::Warn, text, &["Delete", "Cancel"], false) {
+        Some(0) => {
+            app.cache_panel.confirm = None;
+            app.cache_panel.busy = true;
+            app.cache_panel.note = None;
+            crate::cache::clear(&app.jobs, &app.cache, which);
+        }
+        Some(_) => app.cache_panel.confirm = None,
+        None => {}
+    }
+    ui.add_space(kit::SPACE[2]);
 }
 
 fn files_section(ui: &mut Ui, app: &mut super::App) {

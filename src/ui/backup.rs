@@ -40,6 +40,8 @@ pub enum BackupEvent {
     /// A vCard handed to the phone (its path there).
     Imported(Result<String, String>),
     Calls(Result<CallLog, CallError>),
+    /// The kept call log, shown while the phone is read (the local cache).
+    CallsKept(CallLog),
     Granted(Result<(), String>),
     CsvWritten(Result<PathBuf, String>),
 }
@@ -73,6 +75,9 @@ struct Running {
 #[derive(Default)]
 pub struct BackupPane {
     pub view: View,
+    /// The local cache for the call log (App sets it; None: not to be
+    /// used now - off, privacy mode).
+    pub cache: Option<buddy_cache::Cache>,
     pub phone: Option<PhoneId>,
     pub state: Option<PhoneState>,
     loading: bool,
@@ -321,6 +326,12 @@ impl BackupPane {
                 self.importing = false;
                 self.imported = Some(r);
             }
+            BackupEvent::CallsKept(l) => {
+                if self.reading_calls.is_some() {
+                    self.calls = Some(l);
+                    self.calls_error = None;
+                }
+            }
             BackupEvent::Calls(r) => {
                 self.reading_calls = None;
                 match r {
@@ -488,6 +499,18 @@ impl BackupPane {
         });
     }
 
+    /// The call log shown (the tests).
+    #[doc(hidden)]
+    pub fn calls_for_tests(&self) -> Option<&CallLog> {
+        self.calls.as_ref()
+    }
+
+    /// Whether the call log is being read (the tests).
+    #[doc(hidden)]
+    pub fn calls_reading(&self) -> bool {
+        self.reading_calls.is_some()
+    }
+
     pub fn read_calls(
         &mut self,
         jobs: &Jobs,
@@ -501,9 +524,18 @@ impl BackupPane {
         }
         let cancel = Cancel::new();
         self.reading_calls = Some(cancel.clone());
-        let (key, dev) = (key.clone(), dev.clone());
+        let (key, dev, cache) = (key.clone(), dev.clone(), self.cache.clone());
         jobs.spawn("calls", move |jobs| {
-            let r = crate::calllog::read(&dev, trust, &cancel);
+            let k2 = key.clone();
+            let r = crate::calllog::read_cached(&dev, trust, &cancel, cache.as_ref(), &mut |l| {
+                jobs.send(
+                    Event::Backup {
+                        key: k2.clone(),
+                        ev: BackupEvent::CallsKept(l),
+                    },
+                    None,
+                );
+            });
             jobs.send(
                 Event::Backup {
                     key,
@@ -1116,6 +1148,7 @@ impl BackupPane {
                         match l.via {
                             crate::calllog::Via::Companion => "the companion",
                             crate::calllog::Via::Shell => "the ADB shell",
+                            crate::calllog::Via::Cache => "the local cache (reading the phone…)",
                         }
                     ))
                     .weak(),

@@ -181,6 +181,9 @@ fn main() -> eframe::Result<()> {
             // (the window is made: a parent waiting in the terminal ends)
             detach::report_started();
             let mut app = App::with_settings(&cc.egui_ctx, Adb::new(server), home, settings);
+            // (the local cache with the system's keyring: docs/CACHE.md -
+            // nothing is opened here, the workers do)
+            app.cache = axross_android_buddy::cache::system();
             // the custom themes are read by a worker (review 3, N3-L6)
             axross_android_buddy::ui::appearance::reload(&mut app);
             // the question at the first start, or the daily check (with

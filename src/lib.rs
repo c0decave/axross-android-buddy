@@ -10,6 +10,7 @@ pub mod backoff;
 pub mod backup;
 pub mod bootroot;
 pub mod bugreport;
+pub mod cache;
 pub mod calllog;
 pub mod companion_get;
 pub mod companion_status;

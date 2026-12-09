@@ -19,6 +19,9 @@ pub struct Settings {
     pub use_companion: bool,
     /// Messages: numbers and texts hidden.
     pub privacy: bool,
+    /// The encrypted local cache of messages, contacts and the call log
+    /// (docs/CACHE.md): on unless turned off; never used in privacy mode.
+    pub cache: bool,
     pub preview: bool,
     /// "skip", "overwrite" or "newer".
     pub conflict: String,
@@ -189,6 +192,7 @@ impl Default for Settings {
         Settings {
             use_companion: true,
             privacy: false,
+            cache: true,
             preview: true,
             conflict: "skip".into(),
             pc_folder: None,

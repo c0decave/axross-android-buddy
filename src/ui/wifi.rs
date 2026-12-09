@@ -1153,7 +1153,7 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                 }
                 if ui
                     .button("Forget")
-                    .on_hover_text("Removes it from this list (the phone still trusts this computer until it is removed under Paired devices on the phone)")
+                    .on_hover_text("Removes it from this list and deletes its local cache and key (the phone still trusts this computer until it is removed under Paired devices on the phone)")
                     .clicked()
                 {
                     forget = Some(i);
@@ -1177,6 +1177,9 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
     {
         let k = app.settings.wifi_phones.remove(i);
         app.wifi.watch.remove(&k.id());
+        // (a phone forgotten: its local cache and its key too - docs/CACHE.md)
+        crate::cache::forget_serial(&app.jobs, &app.cache, k.serial.clone());
+        app.cache_panel.list = None;
     }
     // paired phones on the network this list does not have (paired from
     // another program, or before this list)

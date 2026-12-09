@@ -5,6 +5,44 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## 0.3.0 - unreleased
+
+The Shell tab is a real terminal ([SHELL.md](docs/SHELL.md)): interactive
+PTY sessions in tabs, an emulator of its own, root and app shells.
+
+### Shell
+
+- **Terminals:** the phone's shell with a PTY (shell protocol v2, resized
+  with the window; the legacy `shell:` on phones without v2, said in the
+  tab), the exit status and Restart when a session ends, reconnected
+  when the same phone comes back - never on another phone with its
+  serial.
+- **The emulator** (`axross-buddy-term`, no new crate): xterm-256color
+  and truecolor, the alternate screen, scroll regions, wide and combining
+  characters, mouse reporting (Shift goes around it), bracketed paste,
+  the title, the cursor's style and blink. No clipboard access (OSC 52)
+  and no title or colour reports for the phone.
+- **Keys and text:** every key in both cursor modes, Ctrl and Alt combos,
+  the function keys, IME. Ctrl+C is the interrupt; Ctrl+Shift+C copies,
+  Ctrl+V and Ctrl+Shift+V paste; a paste of several lines asks first.
+- **Scrollback** with a limit of your choice, search (Ctrl+Shift+F),
+  selection by word and line; the view stays put on new output while
+  scrolled back.
+- **Tabs** per phone, labelled by phone, a split view; Ctrl+Shift+T,
+  Ctrl+Shift+W, Ctrl+PgUp/PgDn, Ctrl+Shift+E leaves the terminal.
+- **Root shell (su)** only when root is found and only on your click,
+  marked red; a prompt in `#` is marked too. **App shell (run-as)** from
+  the Apps tab, for debuggable apps.
+- **Display:** font, size, colour scheme (the themes'), cursor style - as
+  the default or for one tab.
+- **History** per phone between runs is opt-in (by the phone's hash);
+  privacy mode keeps none; Clear history. **Snippets** are inserted
+  without Enter.
+- **A dropped file** goes to /sdcard/Download (or your folder), its
+  quoted path typed without Enter.
+- **Recording** a terminal to a file: opt-in, a new file only, "● REC".
+- **Run command:** the one-shot mode of before.
+
 ## 0.2.2 - 2026-12-10
 
 An APK whose app is installed already is no longer simply sent: the

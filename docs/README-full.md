@@ -663,8 +663,34 @@ written fresh, and goes further.
   - Each change is journaled (its last line says how it ended, with a
     random token). Closing the window during a write asks first, "Keep
     waiting" being the default; a flash left running keeps its journal.
-- **Shell.** Commands with stdout and stderr apart, the exit status, cancel
-  and history.
+- **Shell** (a real terminal since 0.3.0, [SHELL.md](SHELL.md)):
+  - **Terminals in tabs**, several per phone and several phones at once,
+    each tab named by its phone, with a split view. They are interactive
+    PTY sessions: `top`, `vi`, `less`, `su` and ncurses programs work.
+  - **Protocol:** shell protocol v2 with window-size packets and the exit
+    status. On a phone without v2, the legacy `shell:` is used (said in
+    the tab).
+  - **Emulator:** its own, with no extra crate. It does xterm-256color
+    and truecolor, the alternate screen, scroll regions, wide and
+    combining characters, mouse reporting (Shift goes around it),
+    bracketed paste and the window title. A phone's output can never
+    read the clipboard or make the terminal answer with its title.
+  - **Keys and scrolling:** every key works (both cursor modes, the
+    function keys, Ctrl and Alt). A large scrollback with search
+    (Ctrl+Shift+F), selection by word and by line, and copy.
+  - **Root shell (su):** offered only when root is found, opened only on
+    your click, and marked red.
+  - **App shell (run-as):** for a debuggable app, from the Apps tab.
+  - **Pastes:** a paste of several lines asks first.
+  - **Dropping a file** copies it to /sdcard/Download and types its path
+    (no Enter).
+  - **Recording to a file** is opt-in and marked "● REC".
+  - **Per-phone history** is kept between runs only if you turn it on,
+    and never in privacy mode. Snippets can be saved.
+  - **Display:** fonts, sizes, colour schemes (the window's themes) and
+    the cursor style, as a default or for one tab.
+  - **Run command** keeps the one-shot mode: stdout and stderr apart,
+    the exit status, cancel.
 - **Health** (0.2.0), read through ADB as the shell user, no root, and
   only while the tab shows (one shell command per tick, every 2-5 s):
   - **Battery:** level, charger and charging state, temperature, voltage,
@@ -1745,6 +1771,7 @@ committing one.
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
 | `crates/buddy-media` | The stream's pictures in the texture's layout: JPEG (zune-jpeg), H.264 through Cisco's OpenH264 loaded at run time (pinned), YUV, raw `screencap`, a bzip2 decompressor for Cisco's downloads, the MJPEG AVI writer. |
 | `crates/buddy-rt` | The job runtime on std threads: hierarchical cancel, deadlines, the scheduler (classes, per-phone limits, an Interactive reserve) and its worker pool. |
+| `crates/buddy-term` | The shell's VT/xterm emulator (0.3.0), without I/O: the parser, the primary and alternate screens, a scrollback of stable line ids, selection, search, and the key, mouse and paste encoders. Only unicode-width. |
 | `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
 | `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |
 

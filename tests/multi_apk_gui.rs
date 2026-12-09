@@ -599,6 +599,9 @@ fn the_keyboard_and_a_screen_reader_confirm_once_armed() {
             && session(h).apps.batches.iter().all(|b| b.summary.is_some())
     });
     if let Some(id) = h.ctx.memory(|m| m.focused()) {
+        // (the focus only - no style option: what the lint keeps to
+        // src/theme.rs)
+        #[allow(clippy::disallowed_methods)]
         h.ctx.memory_mut(|m| m.surrender_focus(id));
     }
     h.step();

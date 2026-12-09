@@ -1,9 +1,10 @@
 //! Review M3 (shell-030): a phone program flooding terminal queries
 //! (`ESC[c`) and never reading its input gets no more answers once 64 KiB
 //! wait for it (the queue's own cap: term_session's unit test) - the emulator keeps at most 4 KiB between two takes and
-//! the queue to the phone at most 64 KiB; both drops are counted. A test
-//! binary of its own: every connection of it has the smallest socket
-//! buffers (on Unix), so what is not read really waits here.
+//! the queue to the phone at most 64 KiB; both drops are counted. (The
+//! queue's own cap is tested alone in term_session's unit tests: here the
+//! socket's buffers take what the phone does not read. The smallest
+//! buffers made this crawl on a CI runner - CI run 48406238161.)
 
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,7 @@ type State = Option<App>;
 
 #[test]
 fn answers_to_a_query_flood_are_bounded() {
-    buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
-    let f = FakeServer::start().with_small_buffers();
+    let f = FakeServer::start();
     f.add_phone("QFLOOD", Phone::default());
     let addr = f.addr;
     let home = std::env::temp_dir();
@@ -82,7 +82,7 @@ fn answers_to_a_query_flood_are_bounded() {
         .handle
         .as_ref()
         .unwrap()
-        .input(b"fake-query-flood 60000\r".to_vec());
+        .input(b"fake-query-flood 400000\r".to_vec());
     // (typed keys are never dropped: a few bytes over at most)
     let cap = MAX_ANSWERS_QUEUED + 64;
     let t = Instant::now();

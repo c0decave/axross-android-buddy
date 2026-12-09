@@ -209,7 +209,13 @@ impl ShellPane {
 
     /// A terminal has the keyboard (the window's keys are then its).
     pub fn has_focus(&self) -> bool {
-        self.mode == Mode::Terminal && self.tabs.iter().any(|t| t.had_focus)
+        // (the tabs shown only: a hidden tab's last state is stale)
+        self.mode == Mode::Terminal
+            && self
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(i, t)| (i == self.active || self.split == Some(t.id)) && t.had_focus)
     }
 
     /// The active tab.
@@ -577,6 +583,18 @@ impl ShellPane {
                     egui::FontId::proportional(15.0),
                     pal.ink,
                 );
+            }
+        }
+        // a tab no longer shown has no focus (its program is told, 1004)
+        for (i, t) in self.tabs.iter_mut().enumerate() {
+            if t.had_focus && !order.contains(&i) {
+                t.had_focus = false;
+                if let (Some(b), Some(h)) = (
+                    buddy_term::input::encode_focus(false, t.term.modes()),
+                    &t.handle,
+                ) {
+                    h.input(b);
+                }
             }
         }
         // a paste of several lines: asked first

@@ -314,8 +314,9 @@ pub fn show(
         crate::ui::keys_lock::keep_keys(ui, id);
     }
     if focused != tab.had_focus {
-        if let Some(b) = input::encode_focus(focused, tab.term.modes()) {
-            tab.send(b);
+        // (a focus report does not move the view: not typing)
+        if let (Some(b), Some(h)) = (input::encode_focus(focused, tab.term.modes()), &tab.handle) {
+            h.input(b);
         }
         tab.had_focus = focused;
     }

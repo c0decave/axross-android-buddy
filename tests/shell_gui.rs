@@ -906,3 +906,53 @@ fn the_terminal_is_a_node_for_screen_readers() {
         egui::accesskit::Role::Terminal
     );
 }
+
+#[test]
+fn tabs_by_keyboard_and_the_window_keys_are_the_terminals() {
+    let f = FakeServer::start();
+    let id = f.add_phone("TABS", Phone::default());
+    let mut h = harness(f.addr, tmpdir("tabs"), Default::default());
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    open_terminal(&mut h, &key);
+    assert_eq!(app(&h).sessions[&key].shell.tabs.len(), 2);
+    assert_eq!(app(&h).sessions[&key].shell.active, 1);
+    // each tab names its phone
+    step(&mut h);
+    assert!(
+        h.query_all_by_label_contains("● Pixel Fake · shell")
+            .count()
+            >= 2
+    );
+    h.key_press_modifiers(Modifiers::CTRL, Key::PageUp);
+    step(&mut h);
+    assert_eq!(app(&h).sessions[&key].shell.active, 0);
+    h.key_press_modifiers(Modifiers::CTRL, Key::PageDown);
+    step(&mut h);
+    assert_eq!(app(&h).sessions[&key].shell.active, 1);
+    step(&mut h);
+    // Ctrl+K in a terminal is the shell's (kill to the line's end), not
+    // the window's "go to" box
+    h.key_press_modifiers(Modifiers::CTRL, Key::K);
+    step(&mut h);
+    assert!(app(&h).nav.palette.is_none(), "the window took Ctrl+K");
+    let t = Instant::now();
+    while !contains(&input_of(&f, id), b"\x0b") {
+        assert!(t.elapsed() < WAIT, "Ctrl+K did not reach the phone");
+        step(&mut h);
+    }
+    // Ctrl+Shift+E leaves the terminal: the window's keys are its again
+    h.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::E);
+    step(&mut h);
+    step(&mut h);
+    assert!(!app(&h).sessions[&key].shell.has_focus());
+    // Ctrl+Shift+W closes the terminal shown (its session ends)
+    h.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::W);
+    step(&mut h);
+    assert_eq!(app(&h).sessions[&key].shell.tabs.len(), 1);
+    let t = Instant::now();
+    while f.phone(id).lock().unwrap().pty.live != 1 {
+        assert!(t.elapsed() < WAIT, "the closed tab's session lives on");
+        step(&mut h);
+    }
+}

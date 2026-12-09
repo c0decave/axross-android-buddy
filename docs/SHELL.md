@@ -388,7 +388,13 @@ The emulator implements:
     claimed here as checked, but the benign flood did not catch its
     removal (review M15): it is checked now by the hostile floods of
     tests/gui.rs (see section 6).
-  - second round (after the review): see section 6.
+  - second round (after the review, 16 guards): the REP cap, the
+    history's and the recording's 0600, the 1 MiB paste cap, no root
+    shell offered without root, the feed's quantum and its deadline, the
+    answers sent, the paste question's control characters, a root tab
+    waiting after a reconnect, the root marker not from a prompt, the
+    answer queue's cap and the emulator's, ICH on wide characters, the
+    stepped search and the copy over frames - all caught.
 
 ## 6. The review of 2026-12-09
 

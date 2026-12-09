@@ -248,8 +248,10 @@ impl Session<'_> {
             if let Some(why) = media.h264_broken.get().as_ref().clone() {
                 return format!("H.264 could not be decoded here ({why})");
             }
-            if self.fs.gate.take_key_request() {
-                self.fs.send(&wire::Control::Keyframe);
+            if self.fs.gate.take_key_request() && !self.fs.send(&wire::Control::Keyframe) {
+                log::debug!(
+                    "view: a key frame asked for, not sent (the helper is behind): asked again"
+                );
             }
             if let Some(why) = self.heartbeat() {
                 return why;

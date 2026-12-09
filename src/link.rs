@@ -1225,8 +1225,13 @@ impl Supervisor {
                 return Outcome::Again(said);
             }
             // a key frame, once per gap (the queue dropped, a decode failed)
-            if screen.media_gate().take_key_request() {
-                let _ = remote::screen_keyframe(&screen);
+            // (asked again every second while it is waited for: a request
+            // that failed or was lost is not the end of it - review of
+            // companion 0.4.1, F2)
+            if screen.media_gate().take_key_request()
+                && let Err(e) = remote::screen_keyframe(&screen)
+            {
+                log::debug!("live view: a key frame asked for, not answered ({e}): asked again");
             }
             if clocked && clock_at.is_none_or(|t| t.elapsed() > CLOCK_EVERY) {
                 clock_at = Some(Instant::now());
@@ -1573,8 +1578,10 @@ impl Supervisor {
                     "fast mode: H.264 could not be decoded here ({why}) - start the view without the fast mode"
                 )));
             }
-            if fs.gate.take_key_request() {
-                fs.send(&wire::Control::Keyframe);
+            if fs.gate.take_key_request() && !fs.send(&wire::Control::Keyframe) {
+                log::debug!(
+                    "fast mode: a key frame asked for, not sent (the helper is behind): asked again"
+                );
             }
             if fs.has(wire::CAP_CLOCK) && ping_at.is_none_or(|t| t.elapsed() > CLOCK_EVERY) {
                 ping_at = Some(Instant::now());

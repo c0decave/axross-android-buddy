@@ -51,14 +51,21 @@ impl MediaFrame {
 /// oldest; H.264 never drops a delta from the middle - when the queue is
 /// full the new delta goes, and every delta after it, until a key frame
 /// (which then clears the queue of everything older): a slow consumer sees
-/// fewer pictures, never broken ones. A key frame is asked for once per
-/// gap ([`MediaGate::take_key_request`]).
+/// fewer pictures, never broken ones. A key frame is asked for at the gap
+/// and again every [`KEY_AGAIN`] while it is still waited for
+/// ([`MediaGate::take_key_request`]): a request can be lost on the way or
+/// by the encoder, and the phone's safety key frame may be 10 s away.
 #[derive(Debug, Default)]
 pub struct MediaGate {
     need_key: AtomicBool,
     want_key: AtomicBool,
     dropped: AtomicU64,
+    /// When a key frame was last asked for (the gap's first request on).
+    key_asked: std::sync::Mutex<Option<Instant>>,
 }
+
+/// A key frame still waited for is asked for again this often.
+pub const KEY_AGAIN: std::time::Duration = std::time::Duration::from_secs(1);
 
 impl MediaGate {
     /// Frames let go so far.
@@ -66,9 +73,23 @@ impl MediaGate {
         self.dropped.load(Ordering::Relaxed)
     }
 
-    /// Whether a key frame should be asked for now (true once per gap).
+    /// Whether a key frame should be asked for now: at a gap, and again
+    /// every [`KEY_AGAIN`] while one is still waited for.
     pub fn take_key_request(&self) -> bool {
-        self.want_key.swap(false, Ordering::AcqRel)
+        self.take_key_request_at(Instant::now())
+    }
+
+    /// [`MediaGate::take_key_request`] at `now`.
+    pub fn take_key_request_at(&self, now: Instant) -> bool {
+        let first = self.want_key.swap(false, Ordering::AcqRel);
+        let mut asked = self.key_asked.lock().unwrap_or_else(|e| e.into_inner());
+        let again = self.need_key.load(Ordering::Acquire)
+            && asked.is_some_and(|t| now.saturating_duration_since(t) >= KEY_AGAIN);
+        if first || again {
+            *asked = Some(now);
+            return true;
+        }
+        false
     }
 
     /// The consumer lost the stream (a decode error): deltas wait for the
@@ -311,6 +332,36 @@ mod tests {
 
     fn queue(rx: &Receiver<MediaFrame>) -> Vec<(MediaType, u8)> {
         rx.try_iter().map(|m| (m.kind, m.data[0])).collect()
+    }
+
+    /// A key frame still waited for is asked for again every KEY_AGAIN
+    /// (review of companion 0.4.1, F2: a lost request froze the picture
+    /// until the phone's safety key frame); none once it came.
+    #[test]
+    fn a_key_frame_waited_for_is_asked_again_every_second() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let g = MediaGate::default();
+        let t0 = Instant::now();
+        assert!(!g.take_key_request_at(t0), "no gap: nothing asked");
+        g.lost();
+        assert!(g.take_key_request_at(t0), "the gap: asked");
+        assert!(!g.take_key_request_at(t0 + KEY_AGAIN / 2));
+        assert!(
+            g.take_key_request_at(t0 + KEY_AGAIN),
+            "still waited for: asked again"
+        );
+        assert!(!g.take_key_request_at(t0 + KEY_AGAIN + KEY_AGAIN / 2));
+        assert!(g.take_key_request_at(t0 + KEY_AGAIN * 2));
+        // (deltas still wait)
+        g.offer(&tx, &rx, mf(MediaType::H264, false, 1));
+        assert!(queue(&rx).is_empty());
+        // the key frame came: nothing more asked
+        g.offer(&tx, &rx, mf(MediaType::H264, true, 2));
+        assert!(!g.waiting_for_key());
+        assert!(!g.take_key_request_at(t0 + KEY_AGAIN * 5));
+        // a new gap is asked for at once again
+        g.lost();
+        assert!(g.take_key_request_at(t0 + KEY_AGAIN * 5));
     }
 
     /// JPEG: the newest wins, the oldest goes.

@@ -68,70 +68,6 @@ fn seq(mut b: &[u8]) -> Result<Vec<&[u8]>> {
     Ok(out)
 }
 
-/// Where things are in the APK.
-struct Layout {
-    block_start: usize,
-    cd_start: usize,
-    eocd_start: usize,
-    /// The signing block's (id, value) pairs.
-    pairs: Vec<(u32, std::ops::Range<usize>)>,
-}
-
-fn layout(apk: &[u8]) -> Result<Layout> {
-    if apk.len() < 22 {
-        return Err("not an APK (too short)".into());
-    }
-    let lowest = apk.len().saturating_sub(22 + 65_535);
-    let eocd_start = (lowest..=apk.len() - 22)
-        .rev()
-        .find(|&i| apk[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
-        .ok_or("not an APK (no ZIP end record)")?;
-    let cd_size = u32le(apk, eocd_start + 12)? as usize;
-    let cd_start = u32le(apk, eocd_start + 16)? as usize;
-    if cd_start.checked_add(cd_size) != Some(eocd_start) {
-        return Err("the central directory is not right before the end record".into());
-    }
-    if cd_start < 32 || &apk[cd_start - 16..cd_start] != MAGIC {
-        return Err(
-            "no APK Signing Block: the APK has no v2/v3 signature (a v1-only APK is not accepted)"
-                .into(),
-        );
-    }
-    let size = usize::try_from(u64le(apk, cd_start - 24)?)
-        .map_err(|_| "a signing block larger than the APK")?;
-    let block_start = size
-        .checked_add(8)
-        .and_then(|n| cd_start.checked_sub(n))
-        .ok_or("a signing block larger than the APK")?;
-    if u64le(apk, block_start)? != size as u64 {
-        return Err("the signing block's two sizes differ".into());
-    }
-    let mut pairs = Vec::new();
-    let mut at = block_start + 8;
-    let end = cd_start - 24;
-    while at < end {
-        let len = u64le(apk, at)?;
-        let next = usize::try_from(len)
-            .ok()
-            .and_then(|l| l.checked_add(8))
-            .and_then(|l| l.checked_add(at))
-            .filter(|&n| len >= 4 && n <= end)
-            .ok_or("a broken signing block")?;
-        let id = u32le(apk, at + 8)?;
-        pairs.push((id, at + 12..next));
-        at = next;
-        if pairs.len() > 64 {
-            return Err("too many entries in the signing block".into());
-        }
-    }
-    Ok(Layout {
-        block_start,
-        cd_start,
-        eocd_start,
-        pairs,
-    })
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Hash {
     Sha256,
@@ -144,34 +80,6 @@ fn hash_of(alg: u32) -> Option<Hash> {
         0x0102 | 0x0104 => Some(Hash::Sha512),
         _ => None,
     }
-}
-
-/// The content digest (the chunked one of v2/v3) for `hash`.
-fn content_digest(apk: &[u8], l: &Layout, hash: Hash) -> Vec<u8> {
-    let alg = match hash {
-        Hash::Sha256 => &ring::digest::SHA256,
-        Hash::Sha512 => &ring::digest::SHA512,
-    };
-    let mut eocd = apk[l.eocd_start..].to_vec();
-    eocd[16..20].copy_from_slice(&(l.block_start as u32).to_le_bytes());
-    let sections: [&[u8]; 3] = [&apk[..l.block_start], &apk[l.cd_start..l.eocd_start], &eocd];
-    let mut digests = Vec::new();
-    let mut count = 0u32;
-    for s in sections {
-        for chunk in s.chunks(CHUNK) {
-            let mut c = ring::digest::Context::new(alg);
-            c.update(&[0xa5]);
-            c.update(&(chunk.len() as u32).to_le_bytes());
-            c.update(chunk);
-            digests.extend_from_slice(c.finish().as_ref());
-            count += 1;
-        }
-    }
-    let mut top = ring::digest::Context::new(alg);
-    top.update(&[0x5a]);
-    top.update(&count.to_le_bytes());
-    top.update(&digests);
-    top.finish().as_ref().to_vec()
 }
 
 /// The SubjectPublicKeyInfo of a certificate (its raw DER).
@@ -247,20 +155,180 @@ fn verify_sig(alg: u32, spki: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
 /// if a maker rotates its key, the pin no longer matches and the APK is
 /// refused - never taken under another key.
 pub fn verify(apk: &[u8]) -> Result<Signer> {
-    let l = layout(apk)?;
-    let (scheme, range) = l
-        .pairs
+    verify_file(std::io::Cursor::new(apk))
+}
+
+/// The most a signing block may hold here (a real one is a few KiB, a
+/// padded one to 4 KiB, with a source stamp some more).
+pub const MAX_BLOCK: u64 = 16 << 20;
+
+/// [`verify`] of an APK read in place (review 0.2.2 final, N-8): only the
+/// end record (at most 64 KiB), the signing block (at most [`MAX_BLOCK`])
+/// and one 1 MiB chunk at a time are held - however large the APK, the
+/// content digest is computed as the file is read.
+pub fn verify_file<R: std::io::Read + std::io::Seek>(mut r: R) -> Result<Signer> {
+    use std::io::SeekFrom;
+    let io = |e: std::io::Error| format!("the APK does not read: {e}");
+    let len = r.seek(SeekFrom::End(0)).map_err(io)?;
+    if len < 22 {
+        return Err("not an APK (too short)".into());
+    }
+    // the end record: in the last 64 KiB and 22 bytes
+    let tail_len = len.min(22 + 65_535);
+    let tail_at = len - tail_len;
+    let mut tail = vec![0u8; tail_len as usize];
+    r.seek(SeekFrom::Start(tail_at)).map_err(io)?;
+    r.read_exact(&mut tail).map_err(io)?;
+    let e = (0..=tail.len() - 22)
+        .rev()
+        .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
+        .ok_or("not an APK (no ZIP end record)")?;
+    let eocd_start = tail_at + e as u64;
+    let eocd = tail[e..].to_vec();
+    let cd_size = u64::from(u32le(&eocd, 12)?);
+    let cd_start = u64::from(u32le(&eocd, 16)?);
+    if cd_start.checked_add(cd_size) != Some(eocd_start) {
+        return Err("the central directory is not right before the end record".into());
+    }
+    if cd_start < 32 {
+        return Err(
+            "no APK Signing Block: the APK has no v2/v3 signature (a v1-only APK is not accepted)"
+                .into(),
+        );
+    }
+    let mut foot = [0u8; 24];
+    r.seek(SeekFrom::Start(cd_start - 24)).map_err(io)?;
+    r.read_exact(&mut foot).map_err(io)?;
+    if &foot[8..] != MAGIC {
+        return Err(
+            "no APK Signing Block: the APK has no v2/v3 signature (a v1-only APK is not accepted)"
+                .into(),
+        );
+    }
+    let size = u64le(&foot, 0)?;
+    let block_start = size
+        .checked_add(8)
+        .and_then(|n| cd_start.checked_sub(n))
+        .ok_or("a signing block larger than the APK")?;
+    if size + 8 > MAX_BLOCK {
+        return Err("the signing block is too large".into());
+    }
+    let mut block = vec![0u8; (size + 8) as usize];
+    r.seek(SeekFrom::Start(block_start)).map_err(io)?;
+    r.read_exact(&mut block).map_err(io)?;
+    let pairs = block_pairs(&block, size)?;
+    let digest = |hash: Hash| -> Result<Vec<u8>> {
+        let mut e = eocd.clone();
+        e[16..20].copy_from_slice(
+            &u32::try_from(block_start)
+                .map_err(|_| "an APK over 4 GiB")?
+                .to_le_bytes(),
+        );
+        content_digest_of(
+            &mut r,
+            &[(0, block_start), (cd_start, eocd_start)],
+            &e,
+            hash,
+        )
+    };
+    verify_block(&block, &pairs, digest)
+}
+
+/// The signing block's (id, value) pairs, their ranges in `block` (its
+/// first 8 bytes the size, its last 24 the size again and the magic).
+fn block_pairs(block: &[u8], size: u64) -> Result<Vec<(u32, std::ops::Range<usize>)>> {
+    if u64le(block, 0)? != size {
+        return Err("the signing block's two sizes differ".into());
+    }
+    let mut pairs = Vec::new();
+    let mut at = 8usize;
+    let end = block
+        .len()
+        .checked_sub(24)
+        .ok_or("a broken signing block")?;
+    while at < end {
+        let len = u64le(block, at)?;
+        let next = usize::try_from(len)
+            .ok()
+            .and_then(|l| l.checked_add(8))
+            .and_then(|l| l.checked_add(at))
+            .filter(|&n| len >= 4 && n <= end)
+            .ok_or("a broken signing block")?;
+        let id = u32le(block, at + 8)?;
+        pairs.push((id, at + 12..next));
+        at = next;
+        if pairs.len() > 64 {
+            return Err("too many entries in the signing block".into());
+        }
+    }
+    Ok(pairs)
+}
+
+/// The content digest (chunked, as v2/v3 define it) of the `sections` of
+/// `r` (start, end) and the end record `eocd`, read one 1 MiB chunk at a
+/// time.
+fn content_digest_of<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    sections: &[(u64, u64)],
+    eocd: &[u8],
+    hash: Hash,
+) -> Result<Vec<u8>> {
+    let alg = match hash {
+        Hash::Sha256 => &ring::digest::SHA256,
+        Hash::Sha512 => &ring::digest::SHA512,
+    };
+    let mut digests = Vec::new();
+    let mut count = 0u32;
+    let mut one = |chunk: &[u8]| {
+        let mut c = ring::digest::Context::new(alg);
+        c.update(&[0xa5]);
+        c.update(&(chunk.len() as u32).to_le_bytes());
+        c.update(chunk);
+        digests.extend_from_slice(c.finish().as_ref());
+        count += 1;
+    };
+    let mut buf = vec![0u8; CHUNK];
+    for &(start, end) in sections {
+        r.seek(std::io::SeekFrom::Start(start))
+            .map_err(|e| format!("the APK does not read: {e}"))?;
+        let mut at = start;
+        while at < end {
+            let n = (end - at).min(CHUNK as u64) as usize;
+            r.read_exact(&mut buf[..n])
+                .map_err(|e| format!("the APK does not read: {e}"))?;
+            one(&buf[..n]);
+            at += n as u64;
+        }
+    }
+    for chunk in eocd.chunks(CHUNK) {
+        one(chunk);
+    }
+    let mut top = ring::digest::Context::new(alg);
+    top.update(&[0x5a]);
+    top.update(&count.to_le_bytes());
+    top.update(&digests);
+    Ok(top.finish().as_ref().to_vec())
+}
+
+/// The signature in `block` verified (v3 before v2, one signer, its key
+/// its certificate's) and its content digest compared with `digest`'s.
+fn verify_block(
+    block: &[u8],
+    pairs: &[(u32, std::ops::Range<usize>)],
+    mut digest: impl FnMut(Hash) -> Result<Vec<u8>>,
+) -> Result<Signer> {
+    let (scheme, range) = pairs
         .iter()
         .find(|(id, _)| *id == V3)
         .map(|(_, r)| (3u8, r.clone()))
         .or_else(|| {
-            l.pairs
+            pairs
                 .iter()
                 .find(|(id, _)| *id == V2)
                 .map(|(_, r)| (2u8, r.clone()))
         })
         .ok_or("no v2 or v3 signature in the signing block")?;
-    let block = &apk[range];
+    let block = &block[range];
     let (signers, _) = lp(block)?;
     let signers = seq(signers)?;
     let [signer] = signers.as_slice() else {
@@ -288,7 +356,7 @@ pub fn verify(apk: &[u8]) -> Result<Signer> {
     let mut verified = Vec::new();
     for s in seq(sigs)? {
         let alg = u32le(s, 0)?;
-        let (sig, _) = lp(&s[4..])?;
+        let (sig, _) = lp(s.get(4..).ok_or("cut short")?)?;
         if hash_of(alg).is_none() {
             continue;
         }
@@ -301,13 +369,13 @@ pub fn verify(apk: &[u8]) -> Result<Signer> {
     let mut checked = [false, false];
     for d in seq(digests)? {
         let alg = u32le(d, 0)?;
-        let (want, _) = lp(&d[4..])?;
+        let (want, _) = lp(d.get(4..).ok_or("cut short")?)?;
         if !verified.contains(&alg) {
             continue;
         }
         let Some(h) = hash_of(alg) else { continue };
         let idx = usize::from(h == Hash::Sha512);
-        if content_digest(apk, &l, h) != want {
+        if digest(h)? != want {
             return Err(
                 "the APK's content does not match its signature (changed after signing)".into(),
             );

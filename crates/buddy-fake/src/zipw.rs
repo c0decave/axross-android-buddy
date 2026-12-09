@@ -190,8 +190,22 @@ impl TestSigner {
         top.extend_from_slice(&n.to_le_bytes());
         top.extend_from_slice(&chunks);
         let digest = ring::digest::digest(&ring::digest::SHA256, &top);
+        let block = self.sign_digest(digest.as_ref());
+        let mut out = body.clone();
+        out.extend_from_slice(&block);
+        out.extend_from_slice(&cd);
+        let mut e = eocd;
+        e[16..20].copy_from_slice(&((body.len() + block.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&e);
+        out
+    }
+
+    /// A v2 signing block (its sizes and magic included) for an APK whose
+    /// content digest (the chunked SHA-256) is `digest` - for an APK too
+    /// large to hold, its digest computed by the test.
+    pub fn sign_digest(&self, digest: &[u8]) -> Vec<u8> {
         let alg = 0x0201u32.to_le_bytes();
-        let digests = lp(&lp(&[&alg[..], &lp(digest.as_ref())].concat()));
+        let digests = lp(&lp(&[&alg[..], &lp(digest)].concat()));
         let certs = lp(&lp(&self.cert));
         let signed = [digests, certs, lp(&[])].concat();
         let rng = SystemRandom::new();
@@ -209,13 +223,7 @@ impl TestSigner {
         block.extend_from_slice(&pair);
         block.extend_from_slice(&size.to_le_bytes());
         block.extend_from_slice(b"APK Sig Block 42");
-        let mut out = body.clone();
-        out.extend_from_slice(&block);
-        out.extend_from_slice(&cd);
-        let mut e = eocd;
-        e[16..20].copy_from_slice(&((body.len() + block.len()) as u32).to_le_bytes());
-        out.extend_from_slice(&e);
-        out
+        block
     }
 }
 

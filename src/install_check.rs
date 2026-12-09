@@ -542,10 +542,6 @@ impl Drop for Running {
     }
 }
 
-/// The largest APK whose signature is checked before an uninstall (read
-/// whole into memory); a larger one is still sent before the uninstall.
-const VERIFY_MAX: u64 = 1 << 30;
-
 /// A signature check that could not be made here - not a bad APK: only
 /// the v1 scheme, more than one signer, an algorithm ring does not have.
 fn unverifiable(e: &str) -> bool {
@@ -555,6 +551,8 @@ fn unverifiable(e: &str) -> bool {
         "is not verified here",
         "no signature with an algorithm verified here",
         "no v2 or v3 signature",
+        "the signing block is too large",
+        "an APK over 4 GiB",
     ]
     .iter()
     .any(|k| e.contains(k))
@@ -610,29 +608,22 @@ fn local(dev: &Device, src: &ApkSource, cancel: &Cancel) -> Result<Local, AdbErr
 fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<(), String> {
     let mut sums = Vec::new();
     for f in &l.files {
-        let size = std::fs::metadata(f)
-            .map_err(|e| format!("{}: {e}", f.display()))?
-            .len();
-        if size <= VERIFY_MAX {
-            let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
-            sums.push(hex(
-                ring::digest::digest(&ring::digest::SHA256, &bytes).as_ref()
-            ));
-            match buddy_cert::apk::verify(&bytes) {
-                Ok(_) => {}
-                Err(e) if unverifiable(&e) => {}
-                Err(e) => {
-                    return Err(format!(
-                        "the new APK's signature does not check out ({e}) - Android would refuse it"
-                    ));
-                }
+        // (read as it is hashed and verified: never whole in memory, however
+        // large - review 0.2.2 final, N-8)
+        sums.push(hex(&buddy_fastboot::zip::sha256_file(
+            f,
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| format!("{}: {e}", f.display()))?));
+        let file = std::fs::File::open(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        match buddy_cert::apk::verify_file(std::io::BufReader::new(file)) {
+            Ok(_) => {}
+            Err(e) if unverifiable(&e) => {}
+            Err(e) => {
+                return Err(format!(
+                    "the new APK's signature does not check out ({e}) - Android would refuse it"
+                ));
             }
-        } else {
-            sums.push(hex(&buddy_fastboot::zip::sha256_file(
-                f,
-                &AtomicBool::new(false),
-            )
-            .map_err(|e| e.to_string())?));
         }
     }
     sums.sort();

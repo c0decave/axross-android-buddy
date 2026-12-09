@@ -416,7 +416,7 @@ fn answers() {
     t.advance(b"\x1b[c");
     assert_eq!(t.take_responses(), b"\x1b[?62;22c");
     t.advance(b"\x1b[0c\x1b[>c");
-    assert_eq!(t.take_responses(), b"\x1b[?62;22c\x1b[>1;10;0c");
+    assert_eq!(t.take_responses(), b"\x1b[?62;22c\x1b[>41;380;0c");
     t.advance(b"\x1b[5n");
     assert_eq!(t.take_responses(), b"\x1b[0n");
     t.advance(b"\x1b[3;4H\x1b[6n");
@@ -751,8 +751,189 @@ fn random_bytes_never_panic() {
         let _ = t.take_responses();
         let (r, c) = t.cursor();
         assert!(r < t.rows() && c < t.cols());
+        // (review M4: a wide character and its spacer always together)
+        let top = t.screen_top();
+        for i in 0..t.rows() as u64 {
+            assert!(
+                t.line(top + i).unwrap().wide_pairs_ok(),
+                "row {i} after {sent} bytes"
+            );
+        }
     }
     let _ = t.screen_text();
+}
+
+/// Review M4: ICH (and insert mode) on either half of a wide character
+/// leaves no lone half: what is drawn is what is copied.
+#[test]
+fn inserting_onto_a_wide_character() {
+    let check = |t: &Term| {
+        let top = t.screen_top();
+        for i in 0..t.rows() as u64 {
+            assert!(t.line(top + i).unwrap().wide_pairs_ok(), "row {i}");
+        }
+    };
+    // the cursor on the right half: both halves become blanks
+    let mut t = Term::new(3, 10, 0);
+    t.advance("日x\r\x1b[C\x1b[@".as_bytes());
+    check(&t);
+    assert_eq!(t.line(t.screen_top()).unwrap().text(), "   x");
+    t.advance(b"y");
+    check(&t);
+    // the cursor on the left half: the character moves whole
+    let mut t = Term::new(3, 10, 0);
+    t.advance("日x\r\x1b[@".as_bytes());
+    check(&t);
+    assert_eq!(t.line(t.screen_top()).unwrap().text(), " 日x");
+    // insert mode, both halves
+    let mut t = Term::new(3, 10, 0);
+    t.advance("日本\r\x1b[4h\x1b[Cz".as_bytes());
+    check(&t);
+    let mut t = Term::new(3, 10, 0);
+    t.advance("日本\r\x1b[4hz".as_bytes());
+    check(&t);
+    assert_eq!(t.line(t.screen_top()).unwrap().text(), "z日本");
+    // pushed past the end: cut, no half left
+    let mut t = Term::new(3, 4, 0);
+    t.advance("ab日\r\x1b[@".as_bytes());
+    check(&t);
+}
+
+/// Review H1 (M7): a REP repeats at most one line: ESC[65535b costs a
+/// row, not a screen.
+#[test]
+fn rep_is_one_line_at_most() {
+    let mut t = Term::new(50, 200, 1000);
+    t.advance(b"x");
+    let w = t.work();
+    t.advance(b"\x1b[65535b");
+    assert!(t.work() - w <= 2 * 200 + 8, "{}", t.work() - w);
+    assert_eq!(t.cursor().0, 1, "one line's worth, wrapped once");
+}
+
+/// The expensive sequences, each a few bytes (review H1).
+const HOSTILE: &[&[u8]] = &[
+    b"\x1b[65535b",
+    b"\x1b[999S",
+    b"\x1b[999T",
+    b"\x1b#8",
+    b"\x1b[999L",
+    b"\x1b[999M",
+    b"\x1b[2J",
+    b"\x1b[3J",
+    b"\x1b[999@",
+    b"\x1b[999P",
+    b"\x1b[?1049h\x1b[?1049l",
+    b"\x1b[5;20r\x1b[999S\x1b[r",
+    b"\x1b[1;1H\x1b[999X",
+    b"\x1b[0J\x1b[1J",
+];
+
+/// Review H1: every operation's work is bounded by about two screens,
+/// whatever its numbers - a fuzz over the expensive sequences and random
+/// bytes at the largest size, the worst operation measured.
+#[test]
+fn every_operation_costs_at_most_a_few_screens() {
+    let (rows, cols) = (1000usize, 1000usize);
+    let mut t = Term::new(rows as u16, cols as u16, Term::MAX_SCROLLBACK);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let bound = 3 * (rows * cols) as u64 + 4096;
+    let (mut worst_work, mut worst_time) = (0u64, std::time::Duration::ZERO);
+    t.advance(b"x");
+    for i in 0..3000 {
+        let op: Vec<u8> = if i % 3 == 0 {
+            (0..(rng.next() % 16 + 1))
+                .map(|_| {
+                    const A: &[u8] = b"\x1b[0123456789;?bSTLM@PJKX#8xh";
+                    A[(rng.next() as usize) % A.len()]
+                })
+                .collect()
+        } else {
+            HOSTILE[(rng.next() as usize) % HOSTILE.len()].to_vec()
+        };
+        let w = t.work();
+        let s = std::time::Instant::now();
+        t.advance(&op);
+        let took = s.elapsed();
+        worst_work = worst_work.max(t.work() - w);
+        worst_time = worst_time.max(took);
+        assert!(
+            t.work() - w <= bound,
+            "{:?} cost {}",
+            String::from_utf8_lossy(&op),
+            t.work() - w
+        );
+    }
+    eprintln!("worst operation at {rows}x{cols}: {worst_work} cells, {worst_time:?}");
+    // (an operation is about a screen of cells at worst: a millisecond or
+    // so here; generous for a loaded machine)
+    assert!(
+        worst_time < std::time::Duration::from_millis(250),
+        "{worst_time:?}"
+    );
+}
+
+/// Review H1: advance_budget stops right after the operation that used up
+/// its budget, mid-slice; the rest goes on where it stopped.
+#[test]
+fn the_budget_is_charged_per_operation() {
+    let (rows, cols) = (120usize, 400usize);
+    for seq in HOSTILE {
+        let mut t = Term::new(rows as u16, cols as u16, 10_000);
+        t.advance(b"x");
+        let slice: Vec<u8> = seq.iter().copied().cycle().take(16 * 1024).collect();
+        let budget = 64 * 1024;
+        let mut at = 0;
+        let mut calls = 0;
+        while at < slice.len() {
+            let w = t.work();
+            let n = t.advance_budget(&slice[at..], budget);
+            assert!(n > 0);
+            // (never more than the budget and one operation past it)
+            assert!(
+                t.work() - w <= budget + 3 * (rows * cols) as u64,
+                "{:?}",
+                String::from_utf8_lossy(seq)
+            );
+            at += n;
+            calls += 1;
+        }
+        let cheap = seq == b"\x1b[3J" || seq == b"\x1b[999X";
+        assert!(
+            cheap || calls > 1,
+            "{:?} was fed in one go",
+            String::from_utf8_lossy(seq)
+        );
+    }
+    // the parser's state carries over a stop: the same screen either way
+    let text: Vec<u8> = b"ab\x1b[31mcd\x1b[2;3Hef\x1b[65535b\x1b[999S gh"
+        .iter()
+        .copied()
+        .cycle()
+        .take(5000)
+        .collect();
+    let mut a = Term::new(10, 30, 100);
+    a.advance(&text);
+    let mut b = Term::new(10, 30, 100);
+    let mut at = 0;
+    while at < text.len() {
+        at += b.advance_budget(&text[at..], 7);
+    }
+    assert_eq!(a.screen_text(), b.screen_text());
+    assert_eq!(a.cursor(), b.cursor());
+}
+
+/// Review L3: the scrollback is cut by its cells too.
+#[test]
+fn the_scrollback_holds_at_most_its_cells() {
+    let mut t = Term::new(10, 1000, Term::MAX_SCROLLBACK);
+    let row = format!("\x1b[41m{}\x1b[0m\r\n", "x".repeat(1000));
+    for _ in 0..(crate::term::MAX_HISTORY_CELLS / 1000 + 500) {
+        t.advance(row.as_bytes());
+    }
+    assert!(t.history_cells() <= crate::term::MAX_HISTORY_CELLS);
+    assert!(t.scrollback_len() <= crate::term::MAX_HISTORY_CELLS / 1000);
+    assert!(t.scrollback_len() > 4000);
 }
 
 #[test]
@@ -824,4 +1005,17 @@ fn tui_replay() {
 fn a_term_goes_to_another_thread() {
     fn send<T: Send + 'static>() {}
     send::<Term>();
+}
+
+/// Review M3: a flood of queries keeps at most MAX_RESPONSES of answers
+/// between two takes, the rest counted.
+#[test]
+fn answers_are_bounded() {
+    let mut t = Term::new(24, 80, 0);
+    t.advance(&b"\x1b[c".repeat(10_000));
+    assert!(t.take_responses().len() <= crate::term::MAX_RESPONSES);
+    assert!(t.responses_dropped() > 0);
+    // (taken, there is room again)
+    t.advance(b"\x1b[5n");
+    assert_eq!(t.take_responses(), b"\x1b[0n");
 }

@@ -143,8 +143,14 @@ const GRAPHICS: [char; 32] = [
     '⎼', '⎽', '├', '┤', '┴', '┬', '│', '≤', '≥', 'π', '≠', '£', '·',
 ];
 
-/// The most cells a REP repeats (more is a waste of time, not a picture).
-const MAX_REP: usize = 1 << 16;
+/// The most cells the scrollback holds, all rows together (16 bytes a
+/// cell: 64 MiB): a long scrollback of full coloured rows is cut by this
+/// before its line limit (review L3). The screens come on top (rows x cols
+/// each, at most 1000 x 1000).
+pub const MAX_HISTORY_CELLS: usize = 4 << 20;
+
+/// The most answer bytes kept between two takes.
+pub const MAX_RESPONSES: usize = 4096;
 
 /// The longest window title kept, in characters.
 pub const MAX_TITLE: usize = 80;
@@ -176,6 +182,14 @@ pub struct Term {
     last: Option<char>,
     /// A row let go, its cells reused for the next new one.
     spare: Option<Row>,
+    /// The cells in the scrollback (its rows trimmed).
+    history_cells: usize,
+    /// Answers let go: [`MAX_RESPONSES`] waited already.
+    responses_dropped: u64,
+    /// The work done so far, in cells touched (rows moved count one each):
+    /// what [`Term::advance_budget`] charges - an escape sequence of a few
+    /// bytes can cost a whole screen (review H1).
+    work: u64,
 }
 
 impl Term {
@@ -210,6 +224,9 @@ impl Term {
             sel: None,
             last: None,
             spare: None,
+            history_cells: 0,
+            responses_dropped: 0,
+            work: 0,
         };
         t.primary = t.blank_screen();
         t.alt = t.blank_screen();
@@ -235,6 +252,33 @@ impl Term {
         parser.advance(self, bytes);
         self.parser = parser;
         self.counter += 1;
+    }
+
+    /// Feeds output until `max_work` cells of work were done (checked after
+    /// every escape sequence, control and run of text - never more than one
+    /// operation past it, and no operation costs more than about two
+    /// screens); the bytes taken. The rest is fed by the next call, the
+    /// parser's state kept in between.
+    pub fn advance_budget(&mut self, bytes: &[u8], max_work: u64) -> usize {
+        if bytes.is_empty() {
+            return 0;
+        }
+        let stop = self.work.saturating_add(max_work.max(1));
+        let mut parser = std::mem::take(&mut self.parser);
+        let n = parser.advance_until(self, bytes, &|t: &Term| t.work >= stop);
+        self.parser = parser;
+        self.counter += 1;
+        n
+    }
+
+    /// The work done so far (cells touched; [`Term::advance_budget`]).
+    pub fn work(&self) -> u64 {
+        self.work
+    }
+
+    /// The cells the scrollback holds now.
+    pub fn history_cells(&self) -> usize {
+        self.history_cells
     }
 
     pub fn rows(&self) -> u16 {
@@ -421,6 +465,7 @@ impl Term {
                 let pull = (rows - self.rows).min(self.scrollback.len());
                 for _ in 0..pull {
                     if let Some(mut r) = self.scrollback.pop_back() {
+                        self.history_cells -= r.cells.len();
                         r.set_width(cols);
                         self.primary.insert(0, r);
                     }
@@ -516,6 +561,7 @@ impl Term {
     /// A blank row with the current background (recycled when one is
     /// spare).
     fn new_row(&mut self) -> Row {
+        self.work += self.cols as u64;
         let blank = self.blank();
         let g = self.next_gen();
         match self.spare.take() {
@@ -534,10 +580,12 @@ impl Term {
     /// A row off the top of the primary screen into the scrollback.
     fn push_history(&mut self, mut row: Row) {
         row.trim();
+        self.work += row.cells.len() as u64 + 1;
         if self.limit == 0 {
             self.first += 1;
             self.spare = Some(row);
         } else {
+            self.history_cells += row.cells.len();
             self.scrollback.push_back(row);
             if self.offset > 0 {
                 self.offset += 1;
@@ -548,9 +596,15 @@ impl Term {
     }
 
     fn trim_history(&mut self) {
-        while self.scrollback.len() > self.limit {
+        while self.scrollback.len() > self.limit
+            || (self.history_cells > MAX_HISTORY_CELLS && !self.scrollback.is_empty())
+        {
             self.spare = self.scrollback.pop_front();
+            if let Some(r) = &self.spare {
+                self.history_cells -= r.cells.len();
+            }
             self.first += 1;
+            self.work += 1;
         }
         self.offset = self.offset.min(self.scrollback.len());
         self.check_sel();
@@ -565,15 +619,21 @@ impl Term {
 
     /// The region's lines up by `n`: off the top into the scrollback when
     /// the region starts at the primary screen's top.
+    ///
+    /// One rotation of the region's rows (they move once, whatever `n`,
+    /// review H1), then the `n` rows that came round replaced by blanks.
     fn scroll_up(&mut self, n: usize) {
         let (top, bottom) = (self.top, self.bottom);
         let n = n.min(bottom - top + 1);
+        if n == 0 {
+            return;
+        }
         let history = !self.modes.alt_screen && top == 0;
-        for _ in 0..n {
+        self.work += (bottom - top + 1) as u64;
+        self.screen_mut()[top..=bottom].rotate_left(n);
+        for i in bottom + 1 - n..=bottom {
             let new = self.new_row();
-            let scr = self.screen_mut();
-            let old = scr.remove(top);
-            scr.insert(bottom, new);
+            let old = std::mem::replace(&mut self.screen_mut()[i], new);
             if history {
                 self.push_history(old);
             } else {
@@ -584,13 +644,35 @@ impl Term {
 
     fn scroll_down(&mut self, n: usize) {
         let (top, bottom) = (self.top, self.bottom);
-        let n = n.min(bottom - top + 1);
-        for _ in 0..n {
+        self.shift_down(top, bottom, n);
+    }
+
+    /// Rows `at..=bottom` down by `n` (blanks in at `at`; the last ones let go).
+    fn shift_down(&mut self, at: usize, bottom: usize, n: usize) {
+        let n = n.min(bottom - at + 1);
+        if n == 0 {
+            return;
+        }
+        self.work += (bottom - at + 1) as u64;
+        self.screen_mut()[at..=bottom].rotate_right(n);
+        for i in at..at + n {
             let new = self.new_row();
-            let scr = self.screen_mut();
-            let old = scr.remove(bottom);
-            scr.insert(top, new);
-            self.spare = Some(old);
+            self.spare = Some(std::mem::replace(&mut self.screen_mut()[i], new));
+        }
+    }
+
+    /// Rows `at..=bottom` up by `n` (blanks in at the bottom; the first
+    /// ones let go).
+    fn shift_up(&mut self, at: usize, bottom: usize, n: usize) {
+        let n = n.min(bottom - at + 1);
+        if n == 0 {
+            return;
+        }
+        self.work += (bottom - at + 1) as u64;
+        self.screen_mut()[at..=bottom].rotate_left(n);
+        for i in bottom + 1 - n..=bottom {
+            let new = self.new_row();
+            self.spare = Some(std::mem::replace(&mut self.screen_mut()[i], new));
         }
     }
 
@@ -711,6 +793,7 @@ impl Term {
     }
 
     fn clear_alt(&mut self) {
+        self.work += (self.rows * self.cols) as u64;
         let blank = self.blank();
         for i in 0..self.rows {
             let g = self.next_gen();
@@ -723,6 +806,7 @@ impl Term {
 
     /// Rows `from..to` of the screen erased whole.
     fn erase_rows(&mut self, from: usize, to: usize) {
+        self.work += (to.min(self.rows).saturating_sub(from) * self.cols) as u64;
         let blank = self.blank();
         for i in from..to.min(self.rows) {
             let g = self.next_gen();
@@ -735,6 +819,7 @@ impl Term {
 
     /// Part of the cursor's row erased.
     fn erase_in_row(&mut self, from: usize, to: usize, unwrap: bool) {
+        self.work += (to.min(self.cols).saturating_sub(from) + 1) as u64;
         let blank = self.blank();
         let row = self.cur.row;
         let r = &mut self.screen_mut()[row];
@@ -750,15 +835,8 @@ impl Term {
         if row < self.top || row > self.bottom {
             return;
         }
-        let n = n.min(self.bottom - row + 1);
-        for _ in 0..n {
-            let new = self.new_row();
-            let bottom = self.bottom;
-            let scr = self.screen_mut();
-            let old = scr.remove(bottom);
-            scr.insert(row, new);
-            self.spare = Some(old);
-        }
+        let bottom = self.bottom;
+        self.shift_down(row, bottom, n);
         self.cur.col = 0;
         self.cur.wrap = false;
     }
@@ -768,15 +846,8 @@ impl Term {
         if row < self.top || row > self.bottom {
             return;
         }
-        let n = n.min(self.bottom - row + 1);
-        for _ in 0..n {
-            let new = self.new_row();
-            let bottom = self.bottom;
-            let scr = self.screen_mut();
-            let old = scr.remove(row);
-            scr.insert(bottom, new);
-            self.spare = Some(old);
-        }
+        let bottom = self.bottom;
+        self.shift_up(row, bottom, n);
         self.cur.col = 0;
         self.cur.wrap = false;
     }
@@ -963,8 +1034,19 @@ impl Term {
         }
     }
 
+    /// An answer for the host; dropped (counted) when [`MAX_RESPONSES`]
+    /// wait already - a flood of queries cannot grow memory (review M3).
     fn reply(&mut self, s: &str) {
+        if self.responses.len() + s.len() > MAX_RESPONSES {
+            self.responses_dropped += 1;
+            return;
+        }
         self.responses.extend_from_slice(s.as_bytes());
+    }
+
+    /// Answers the terminal let go so far (too many waited).
+    pub fn responses_dropped(&self) -> u64 {
+        self.responses_dropped
     }
 }
 
@@ -1011,6 +1093,7 @@ fn clean_title(b: &[u8]) -> String {
 
 impl Perform for Term {
     fn print(&mut self, mut c: char) {
+        self.work += 1;
         if self.cur.charsets[self.cur.gl] == Charset::Graphics && ('\x5f'..='\x7e').contains(&c) {
             c = GRAPHICS[c as usize - 0x5f];
         }
@@ -1083,6 +1166,7 @@ impl Perform for Term {
             }
             return;
         }
+        self.work += s.len() as u64;
         let pen = self.cur.pen;
         let mut s = s;
         while !s.is_empty() {
@@ -1117,6 +1201,7 @@ impl Perform for Term {
     }
 
     fn execute(&mut self, b: u8) {
+        self.work += 1;
         match b {
             0x07 => self.bell = true,
             0x08 => {
@@ -1141,10 +1226,12 @@ impl Perform for Term {
     }
 
     fn csi(&mut self, p: &Params, private: u8, inter: &[u8], fin: u8) {
+        self.work += 1;
         let n = |i: usize| p.or(i, 1) as usize;
         match (private, inter, fin) {
             (0, [], b'@') => {
                 let (row, col, blank) = (self.cur.row, self.cur.col, self.blank());
+                self.work += self.cols as u64;
                 self.screen_mut()[row].insert_blanks(col, n(0), blank);
                 self.cur.wrap = false;
                 self.touch(row);
@@ -1212,8 +1299,10 @@ impl Perform for Term {
                         self.sel = None;
                     }
                     3 => {
+                        self.work += self.scrollback.len() as u64;
                         self.first += self.scrollback.len() as u64;
                         self.scrollback.clear();
+                        self.history_cells = 0;
                         self.offset = 0;
                         self.sel = None;
                     }
@@ -1235,6 +1324,7 @@ impl Perform for Term {
             (0, [], b'M') => self.delete_lines(n(0)),
             (0, [], b'P') => {
                 let (row, col, blank) = (self.cur.row, self.cur.col, self.blank());
+                self.work += self.cols as u64;
                 self.screen_mut()[row].delete_cells(col, n(0), blank);
                 self.cur.wrap = false;
                 self.touch(row);
@@ -1247,15 +1337,19 @@ impl Perform for Term {
                 self.cur.wrap = false;
             }
             (0, [], b'Z') => self.tab_back(n(0)),
+            // REP: at most one line's worth (as ncurses uses it - within a
+            // line): ESC[65535b costs a row, not a screen (review H1)
             (0, [], b'b') => {
                 if let Some(c) = self.last {
-                    for _ in 0..n(0).min(MAX_REP).min(self.rows * self.cols) {
+                    for _ in 0..n(0).min(self.cols) {
                         self.print(c);
                     }
                 }
             }
             (0, [], b'c') if p.get(0) == 0 => self.reply("\x1b[?62;22c"),
-            (b'>', [], b'c') if p.get(0) == 0 => self.reply("\x1b[>1;10;0c"),
+            // (DA2 as a current xterm: VT420, patch 380 - an old patch level makes
+            // vim and tmux fall back to the X10 mouse encoding, review L4)
+            (b'>', [], b'c') if p.get(0) == 0 => self.reply("\x1b[>41;380;0c"),
             (0, [], b'd') => {
                 let col = self.cur.col;
                 self.goto(n(0) - 1, col);
@@ -1342,6 +1436,7 @@ impl Perform for Term {
     }
 
     fn esc(&mut self, inter: &[u8], fin: u8) {
+        self.work += 1;
         match (inter, fin) {
             ([], b'7') => self.save_cursor(),
             ([], b'8') => self.restore_cursor(),
@@ -1367,6 +1462,7 @@ impl Perform for Term {
                 };
             }
             ([b'#'], b'8') => {
+                self.work += (self.rows * self.cols) as u64;
                 self.top = 0;
                 self.bottom = self.rows - 1;
                 for i in 0..self.rows {
@@ -1390,6 +1486,7 @@ impl Perform for Term {
     }
 
     fn osc(&mut self, data: &[u8]) {
+        self.work += data.len() as u64 + 1;
         let (ps, rest) = match data.iter().position(|&b| b == b';') {
             Some(i) => (&data[..i], &data[i + 1..]),
             None => (data, &b""[..]),

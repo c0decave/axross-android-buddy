@@ -189,10 +189,20 @@ impl Row {
             return;
         }
         let n = n.min(len - col);
-        self.split_wide(col);
+        // on a wide character's right half: the character is broken, both
+        // halves blanks (never a lone spacer moved on); on its left half
+        // it moves whole, its spacer with it (review M4)
+        if self.cells[col].width == 0 {
+            if col > 0 {
+                let o = &mut self.cells[col - 1];
+                *o = Cell::blank(o.bg);
+            }
+            let o = &mut self.cells[col];
+            *o = Cell::blank(o.bg);
+        }
         self.cells[col..].rotate_right(n);
         self.cells[col..col + n].fill(blank);
-        // (a wide character cut at the end)
+        // (a wide character cut at the end; a spacer pushed past it is gone)
         if self.cells[len - 1].width == 2 {
             self.cells[len - 1] = Cell::blank(self.cells[len - 1].bg);
         }
@@ -247,6 +257,17 @@ impl Row {
         } else {
             self.cells.resize(cols, Cell::default());
         }
+    }
+
+    /// Every wide character has its spacer right after it and every spacer
+    /// a wide character right before it (the tests' invariant).
+    pub fn wide_pairs_ok(&self) -> bool {
+        let c = &self.cells;
+        (0..c.len()).all(|i| match c[i].width {
+            2 => c.get(i + 1).is_some_and(|x| x.width == 0),
+            0 => i > 0 && c[i - 1].width == 2,
+            _ => true,
+        })
     }
 
     /// Trailing default blanks cut (a row going into the scrollback).

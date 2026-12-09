@@ -148,6 +148,39 @@ impl Parser {
         }
     }
 
+    /// As [`Parser::advance`], stopping as soon as `stop` holds (looked
+    /// at after every byte that ended an action, and within a run of
+    /// text every 4 KiB): the bytes taken. The state is kept for the rest.
+    pub fn advance_until<P: Perform>(
+        &mut self,
+        p: &mut P,
+        bytes: &[u8],
+        stop: &dyn Fn(&P) -> bool,
+    ) -> usize {
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.state == State::Ground && self.need == 0 {
+                let start = i;
+                while i < bytes.len() && i - start < 4096 && (0x20..0x7f).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i > start {
+                    p.print_ascii(&bytes[start..i]);
+                    if stop(p) {
+                        return i;
+                    }
+                    continue;
+                }
+            }
+            self.byte(p, bytes[i]);
+            i += 1;
+            if stop(p) {
+                return i;
+            }
+        }
+        i
+    }
+
     fn clear_seq(&mut self) {
         self.params.clear();
         self.cur = 0;

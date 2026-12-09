@@ -33,6 +33,9 @@ pub(crate) struct Sel {
     pub(crate) end: Point,
 }
 
+/// The most rows a soft-wrapped line is followed for (a line selection).
+pub const MAX_LOGICAL: u64 = 4096;
+
 /// Characters that belong to a word besides letters and digits (paths,
 /// addresses, options).
 const WORD_EXTRA: &str = "_-./~+@%:#=";
@@ -153,19 +156,74 @@ impl Term {
     }
 
     /// The first line of the soft-wrapped line `id` is part of.
+    /// (at most [`MAX_LOGICAL`] rows back: a line never broken is taken
+    /// in pieces - review H2)
     pub(crate) fn logical_start(&self, mut id: u64) -> u64 {
-        while id > self.first && self.line(id - 1).is_some_and(Row::wrapped) {
+        let stop = id.saturating_sub(MAX_LOGICAL);
+        while id > self.first && id > stop && self.line(id - 1).is_some_and(Row::wrapped) {
             id -= 1;
         }
         id
     }
 
-    /// The last line of the soft-wrapped line `id` is part of.
+    /// The last line of the soft-wrapped line `id` is part of (at most
+    /// [`MAX_LOGICAL`] rows on).
     pub(crate) fn logical_end(&self, mut id: u64) -> u64 {
-        while self.line(id).is_some_and(Row::wrapped) && self.line(id + 1).is_some() {
+        let stop = id.saturating_add(MAX_LOGICAL);
+        while id < stop && self.line(id).is_some_and(Row::wrapped) && self.line(id + 1).is_some() {
             id += 1;
         }
         id
+    }
+
+    /// The selected text from line `from` on, at most `max_lines` lines of
+    /// it appended to `out`: the next line to go on from, None when done
+    /// (a large selection's copy is made over several frames).
+    pub fn selection_text_part(
+        &self,
+        from: u64,
+        max_lines: usize,
+        out: &mut String,
+    ) -> Option<u64> {
+        let s = self.sel?;
+        let from = from.max(s.start.line);
+        let end = s
+            .end
+            .line
+            .min(from.saturating_add(max_lines.max(1) as u64 - 1));
+        for id in from..=end {
+            let Some(row) = self.line(id) else {
+                continue;
+            };
+            let a = if id == s.start.line {
+                s.start.col as usize
+            } else {
+                0
+            };
+            let b = if id == s.end.line {
+                s.end.col as usize + 1
+            } else {
+                usize::MAX
+            };
+            let len = row.cells().len();
+            let at = out.len();
+            for c in a..b.min(len) {
+                row.push_cell_text(c, out);
+            }
+            if !(row.wrapped() && id != s.end.line) && b >= len {
+                let keep = at + out[at..].trim_end_matches(' ').len();
+                out.truncate(keep);
+            }
+            if id != s.end.line && !row.wrapped() {
+                out.push('\n');
+            }
+        }
+        (end < s.end.line).then_some(end + 1)
+    }
+
+    /// The selection's line count.
+    pub fn selection_lines(&self) -> u64 {
+        self.sel.map_or(0, |s| s.end.line - s.start.line + 1)
     }
 
     fn sel_range(&mut self) {

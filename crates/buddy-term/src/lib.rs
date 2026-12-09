@@ -21,6 +21,6 @@ mod term_tests;
 
 pub use color::{Color, xterm_256};
 pub use grid::{Attrs, Cell, Row};
-pub use search::Match;
+pub use search::{MAX_QUERY, Match, Query, Searcher, Step};
 pub use selection::{Point, SelKind};
 pub use term::{CursorStyle, Modes, MouseEncoding, MouseMode, Term};

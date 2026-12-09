@@ -333,11 +333,26 @@ impl FakeServer {
                     let conn = Arc::new(conn);
                     s.live.lock().unwrap().push((cid, None, conn.clone()));
                     s.conn_note(cid, |r| r.spawning = Some(Instant::now()));
+                    // (the connection leaves the open list however its
+                    // serving ends - a panic too, or a job never run: its
+                    // client is not left waiting for its own timeout -
+                    // review 0.2.2 final, N-9)
+                    struct Live(Arc<Shared>, u64);
+                    impl Drop for Live {
+                        fn drop(&mut self) {
+                            let cid = self.1;
+                            self.0.conn_note(cid, |r| r.ended = Some(Instant::now()));
+                            if let Ok(mut l) = self.0.live.lock() {
+                                l.retain(|(c, _, _)| *c != cid);
+                            }
+                        }
+                    }
+                    let live = Live(s.clone(), cid);
                     let job: Job = Box::new(move || {
+                        let live = live;
                         s.conn_note(cid, |r| r.started = Some(Instant::now()));
                         let _ = serve(conn, &s, cid);
-                        s.conn_note(cid, |r| r.ended = Some(Instant::now()));
-                        s.live.lock().unwrap().retain(|(c, _, _)| *c != cid);
+                        drop(live);
                     });
                     pool.run(job);
                 }

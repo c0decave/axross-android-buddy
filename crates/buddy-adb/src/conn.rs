@@ -55,7 +55,9 @@ fn shutdown_on_cancel(stream: &Arc<TcpStream>, ctl: &Ctl) -> Vec<HookGuard> {
 /// shows on every system). None in the program.
 static CONNECT_HOOK: std::sync::OnceLock<fn(&TcpStream)> = std::sync::OnceLock::new();
 
-/// Sets [`CONNECT_HOOK`] (once a process; tests only).
+/// Sets [`CONNECT_HOOK`] (once a process; tests only - not part of the
+/// crate's API: review 0.2.2 final, N-9).
+#[doc(hidden)]
 pub fn set_connect_hook(f: fn(&TcpStream)) {
     let _ = CONNECT_HOOK.set(f);
 }

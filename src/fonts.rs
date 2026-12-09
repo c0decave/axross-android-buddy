@@ -79,8 +79,17 @@ pub fn definitions() -> egui::FontDefinitions {
     }
     let m = d.families.entry(egui::FontFamily::Monospace).or_default();
     m.insert(0, MEASURED_FONT.to_owned());
+    // the terminal's second font (docs/SHELL.md 3.8): egui's Hack first,
+    // the monospace family's fallbacks behind it
+    let mut hack: Vec<String> = vec!["Hack".to_owned()];
+    hack.extend(m.iter().filter(|f| *f != "Hack").cloned());
+    d.families
+        .insert(egui::FontFamily::Name(TERM_HACK.into()), hack);
     d
 }
+
+/// The terminal's Hack family (src/ui/shell).
+pub const TERM_HACK: &str = "term-hack";
 
 /// The program's fonts for this window (its fallback providers are kept).
 pub fn install(ctx: &egui::Context) {

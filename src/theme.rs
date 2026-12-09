@@ -970,6 +970,97 @@ pub fn design_of(scale: f32, density: &str, rounding: u8) -> (Design, Vec<String
     (d, notes)
 }
 
+// --- the terminal's colours (src/ui/shell) -----------------------------------------------
+
+/// A terminal's colours (docs/SHELL.md 3.8): its ground and ink, the
+/// cursor, the selection and search marks, and the 16 ANSI colours.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TermColours {
+    pub bg: Color32,
+    pub fg: Color32,
+    pub cursor: Color32,
+    /// Behind the selected cells.
+    pub selection: Color32,
+    /// Behind a search match, and the current one.
+    pub found: Color32,
+    pub found_now: Color32,
+    pub ansi: [Color32; 16],
+}
+
+/// `a` towards `b` by `t` (0 ..= 1).
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// The terminal's colours made from a theme: its sunken ground, its ink,
+/// its status colours as the ANSI ones (bright: lighter on a dark theme,
+/// darker on a light one).
+pub fn term_colours(p: &Palette) -> TermColours {
+    let bright = |c: Color32| {
+        if p.dark {
+            mix(c, Color32::WHITE, 0.25)
+        } else {
+            mix(c, Color32::BLACK, 0.2)
+        }
+    };
+    let (black, white) = if p.dark {
+        (mix(p.sunken, Color32::BLACK, 0.4), p.ink_2)
+    } else {
+        (p.ink, mix(p.sunken, Color32::WHITE, 0.5))
+    };
+    let base = [
+        black,
+        p.bad,
+        p.ok,
+        p.warn,
+        p.accent_strong,
+        p.avatar_5,
+        p.cool,
+        white,
+    ];
+    let mut ansi = [Color32::BLACK; 16];
+    for (i, c) in base.iter().enumerate() {
+        ansi[i] = *c;
+        ansi[i + 8] = bright(*c);
+    }
+    ansi[8] = p.muted;
+    ansi[15] = if p.dark { p.ink } else { p.ink_2 };
+    TermColours {
+        bg: p.sunken,
+        fg: p.ink,
+        cursor: p.accent_strong,
+        selection: p.accent_soft,
+        found: p.warn_soft,
+        found_now: p.accent,
+        ansi,
+    }
+}
+
+/// xterm's own colours on black (its 16, as buddy_term::xterm_256 says).
+pub fn term_xterm() -> TermColours {
+    let mut ansi = [Color32::BLACK; 16];
+    for (i, c) in ansi.iter_mut().enumerate() {
+        let (r, g, b) = buddy_term::xterm_256(i as u8);
+        *c = Color32::from_rgb(r, g, b);
+    }
+    TermColours {
+        bg: Color32::BLACK,
+        fg: rgb(0xE5E5E5),
+        cursor: rgb(0xE5E5E5),
+        selection: rgb(0x445588),
+        found: rgb(0x6E5A14),
+        found_now: rgb(0xC88C00),
+        ansi,
+    }
+}
+
+/// A colour a terminal program sent (xterm's 256 or truecolor): the
+/// phone's content, drawn as it is - as a picture's pixels are.
+pub fn term_rgb(r: u8, g: u8, b: u8) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
 // --- custom themes ------------------------------------------------------------------------
 
 /// The custom themes' file: `themes.toml` beside the settings.

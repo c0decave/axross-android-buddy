@@ -616,6 +616,14 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(50));
             }
         }
+        // the terminals are fed whichever tab shows (docs/SHELL.md 1: the
+        // phone's programs never wait on a hidden tab), within a budget
+        let shell_end = Instant::now() + shell::FEED_BUDGET;
+        for s in self.sessions.values_mut() {
+            if s.shell.pump(shell_end) {
+                ctx.request_repaint();
+            }
+        }
         // the battery history goes on while another tab shows (once the
         // Health tab was opened and "Keep recording" is on)
         let shown = self.selected.clone();
@@ -944,12 +952,17 @@ impl App {
                 stderr,
             } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    s.shell.output(run, &text, stderr);
+                    s.shell.run.output(run, &text, stderr);
                 }
             }
             Event::ShellDone { key, run, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    s.shell.done(run, result);
+                    s.shell.run.done(run, result);
+                }
+            }
+            Event::Shell { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.shell.event(ev);
                 }
             }
             Event::Info { key, result } => {
@@ -1116,7 +1129,7 @@ impl App {
             return;
         }
         self.following = None;
-        let Some(old) = self.sessions.remove(&old_key) else {
+        let Some(mut old) = self.sessions.remove(&old_key) else {
             return;
         };
         let Some(s) = self.sessions.get_mut(key) else {
@@ -1143,7 +1156,7 @@ impl App {
         if same {
             s.tab = old.tab;
             s.files.carry_view(&old.files);
-            s.shell.carry_view(&old.shell);
+            s.shell.carry_view(&mut old.shell);
             s.logcat.carry_view(&old.logcat);
             s.modem.carry_view(&old.modem);
             s.notice = Some(("The phone is back (connected again).".into(), false));
@@ -1350,6 +1363,11 @@ impl App {
             }
             Tab::Files => {
                 s.files.os_drop(&self.jobs, &key, &dev, dropped, None);
+            }
+            // a terminal: copied to the phone, its path typed (no Enter)
+            Tab::Shell => {
+                let folder = self.settings.shell_drop_folder.clone();
+                s.shell.drop_files(&self.jobs, &key, &dev, dropped, &folder);
             }
             // (a tab that takes no files: said, nothing is copied out of
             // sight - 012-ui L9)
@@ -1577,6 +1595,7 @@ impl App {
             s.messages.privacy = now;
             s.screen.privacy = now;
             s.apps.privacy = now;
+            s.shell.privacy = now;
         }
     }
 
@@ -1987,11 +2006,30 @@ impl App {
                 s.files
                     .ui(ui, &jobs, &key, &dev, &mut ask, &phones, &mut outs)
             }
-            Tab::Apps => s
-                .apps
-                .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+            Tab::Apps => {
+                s.apps
+                    .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask);
+                // "App shell (run-as)": the Shell tab, a terminal as that app
+                if let Some(pkg) = s.apps.shell_for.take() {
+                    s.shell.open_app = Some(pkg);
+                    s.shell.mode = shell::Mode::Terminal;
+                    s.tab = Tab::Shell;
+                }
+            }
             Tab::Logcat => s.logcat.ui(ui, &jobs, &key, &dev, &s.files.local_path),
-            Tab::Shell => s.shell.ui(ui, &jobs, &key, &dev),
+            Tab::Shell => {
+                let phone = nav::phone_name(&s.entry.model, &key.serial);
+                let colour =
+                    crate::theme::phone_colour(self.colours.get(&key).copied().unwrap_or(0));
+                let mut cx = shell::Cx {
+                    settings: &mut self.settings,
+                    settings_file: &self.settings_file,
+                    phone,
+                    colour,
+                    pc_folder: &s.files.local_path,
+                };
+                s.shell.ui(ui, &jobs, &key, &dev, &mut cx)
+            }
             Tab::Companion => {
                 let trust = s.trust();
                 let twin =

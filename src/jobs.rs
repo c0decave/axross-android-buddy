@@ -174,6 +174,12 @@ pub enum Event {
         run: u64,
         result: Result<i32, String>,
     },
+    /// The terminal's other work (src/term_session.rs, 0.3.0): the root
+    /// check, a dropped file's push, the saved history, session logs.
+    Shell {
+        key: DeviceKey,
+        ev: crate::term_session::ShellEv,
+    },
     Info {
         key: DeviceKey,
         result: Result<Info, String>,
@@ -336,6 +342,11 @@ const STREAMS: &[&str] = &[
     // src/views.rs - never a pool slot for its whole life, review
     // 020-robustness I1)
     "view",
+    // (a terminal's two sides and its recording, for as long as the tab
+    // is open: src/term_session.rs - never pool slots)
+    "shell-pty",
+    "shell-pty-in",
+    "shell-log",
 ];
 
 /// Changes the user asked for: closing the program does not cancel them -

@@ -48,6 +48,7 @@ pub mod search;
 pub mod secret;
 pub mod settings;
 pub mod switches;
+pub mod term_session;
 pub mod texture;
 pub mod theme;
 pub mod unlock;

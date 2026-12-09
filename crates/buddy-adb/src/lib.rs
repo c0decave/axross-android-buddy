@@ -19,6 +19,7 @@ pub mod error;
 pub mod guard;
 pub mod host;
 pub mod live;
+pub mod pty;
 pub mod shell;
 pub mod sideload;
 pub mod sync;

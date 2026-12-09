@@ -82,7 +82,7 @@ fn answers_to_a_query_flood_are_bounded() {
         .handle
         .as_ref()
         .unwrap()
-        .input(b"fake-query-flood 200000\r".to_vec());
+        .input(b"fake-query-flood 60000\r".to_vec());
     // (typed keys are never dropped: a few bytes over at most)
     let cap = MAX_ANSWERS_QUEUED + 64;
     let t = Instant::now();

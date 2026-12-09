@@ -512,7 +512,7 @@ pub fn visible(c: char) -> String {
 
 /// A paste as its question shows it: its lines (split at \r\n, \r and
 /// \n, as the shell will take them), each whole over as many rows as it
-/// needs, its control characters visible, a line that runs marked ⏎.
+/// needs, its control characters visible, a line that runs marked [Enter].
 pub fn paste_view(text: &str) -> PasteAsk {
     let mut lines: Vec<(String, bool)> = Vec::new();
     let mut cur = String::new();
@@ -558,7 +558,7 @@ pub fn paste_view(text: &str) -> PasteAsk {
             first = false;
             if at >= chars.len() {
                 if *run {
-                    row.push_str("  ⏎");
+                    row.push_str("  [Enter]");
                 }
                 rows.push(row);
                 break;

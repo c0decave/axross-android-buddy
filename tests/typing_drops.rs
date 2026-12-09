@@ -721,7 +721,9 @@ fn shell_characters_arrive_as_typed_by_adb_input() {
     });
     focus_view(&mut g, &key);
     g.for_time(Duration::from_millis(1000));
-    let want = "a%sb 'q' \"d\" $HOME `x`; & | < > ( ) * ? # ! 100% sure";
+    // (">" first: the first piece begins with it - a quoted '>' is an
+    // argument, never a redirection)
+    let want = "> a%sb 'q' \"d\" $HOME `x`; & | < > ( ) * ? # ! 100% sure";
     let evs: Vec<Vec<egui::Event>> = want
         .chars()
         .map(|c| vec![egui::Event::Text(c.to_string())])

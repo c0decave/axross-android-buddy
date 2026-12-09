@@ -305,20 +305,24 @@ fn split_commands(s: &[u8]) -> Vec<(Vec<u8>, Op)> {
 }
 
 /// The words of one command: quotes removed, `$?` expanded outside single
-/// quotes, redirections like `2>/dev/null` dropped.
+/// quotes, redirections like `2>/dev/null` dropped - only unquoted ones (a
+/// quoted '>' is an argument: `input text '>'` types it).
 fn words(s: &[u8], status: i32) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out: Vec<(Vec<u8>, bool)> = Vec::new();
     let mut cur: Option<Vec<u8>> = None;
+    let mut quoted = false;
     let mut i = 0;
     while i < s.len() {
         let c = s[i];
         match c {
             b' ' | b'\t' => {
                 if let Some(w) = cur.take() {
-                    out.push(w);
+                    out.push((w, quoted));
                 }
+                quoted = false;
             }
             b'\'' => {
+                quoted = true;
                 let w = cur.get_or_insert_with(Vec::new);
                 i += 1;
                 while i < s.len() && s[i] != b'\'' {
@@ -327,6 +331,7 @@ fn words(s: &[u8], status: i32) -> Vec<Vec<u8>> {
                 }
             }
             b'"' => {
+                quoted = true;
                 let w = cur.get_or_insert_with(Vec::new);
                 i += 1;
                 while i < s.len() && s[i] != b'"' {
@@ -351,10 +356,12 @@ fn words(s: &[u8], status: i32) -> Vec<Vec<u8>> {
         i += 1;
     }
     if let Some(w) = cur {
-        out.push(w);
+        out.push((w, quoted));
     }
-    out.retain(|w| !(w.starts_with(b"2>") || w.starts_with(b">") || w == b"</dev/null"));
-    out
+    out.into_iter()
+        .filter(|(w, q)| *q || !(w.starts_with(b"2>") || w.starts_with(b">") || w == b"</dev/null"))
+        .map(|(w, _)| w)
+        .collect()
 }
 
 /// The health services' default answers (a phone's own `dumpsys` map

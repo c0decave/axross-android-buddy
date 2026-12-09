@@ -8,6 +8,8 @@
 //! capped by the caller) and takes what came (`try_recv`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use buddy_adb::pty::{self, Ended, Proto, PtyRequest};
@@ -113,19 +115,47 @@ impl EndReason {
 pub const PIPE_ITEMS: usize = 256;
 pub const PIPE_BYTES: usize = 4 << 20;
 
+/// The most bytes waiting for the phone (sent, not yet written) before
+/// the terminal's own answers (DA, DSR) are dropped: a program that floods
+/// queries and never reads cannot grow memory (review M3).
+pub const MAX_ANSWERS_QUEUED: usize = 64 * 1024;
+
 /// A running session, held by its tab. Dropping it ends the session.
 pub struct PtyHandle {
     tx: Sender<PtyCmd>,
     pub rx: PipeRx<PtyOut>,
     cancel: Cancel,
+    /// Bytes sent and not yet written to the phone.
+    queued: Arc<AtomicUsize>,
+    /// Answers dropped because too much waited.
+    pub answers_dropped: u64,
 }
 
 impl PtyHandle {
-    /// Typed bytes (never waits).
+    /// Typed bytes (never waits; a paste is capped by its caller).
     pub fn input(&self, b: Vec<u8>) {
         if !b.is_empty() {
-            let _ = self.tx.send(PtyCmd::Input(b));
+            self.queued.fetch_add(b.len(), Ordering::AcqRel);
+            if self.tx.send(PtyCmd::Input(b)).is_err() {
+                self.queued.store(0, Ordering::Release);
+            }
         }
+    }
+
+    /// The terminal's answer to a query: dropped (and counted) while too
+    /// much waits for the phone - answers are best effort, as in xterm.
+    pub fn answer(&mut self, b: Vec<u8>) -> bool {
+        if self.queued() + b.len() > MAX_ANSWERS_QUEUED {
+            self.answers_dropped += 1;
+            return false;
+        }
+        self.input(b);
+        true
+    }
+
+    /// Bytes waiting for the phone.
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::Acquire)
     }
 
     pub fn resize(&self, rows: u16, cols: u16, w: u16, h: u16) {
@@ -166,6 +196,8 @@ pub struct Start {
 /// Starts a session on workers.
 pub fn start(jobs: &Jobs, dev: Device, st: Start) -> PtyHandle {
     let (tx, in_rx) = unbounded();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let q2 = queued.clone();
     let j = jobs.clone();
     let repaint = Repaint::new(move || j.repaint_once());
     let (out_tx, rx) = pipe(PIPE_ITEMS, PIPE_BYTES, Overflow::Block, Some(repaint));
@@ -173,12 +205,18 @@ pub fn start(jobs: &Jobs, dev: Device, st: Start) -> PtyHandle {
     let c2 = cancel.clone();
     let j2 = jobs.clone();
     jobs.spawn("shell-pty", move |_| {
-        let why = run(&j2, &dev, &st, &out_tx, in_rx, &c2);
+        let why = run(&j2, &dev, &st, &out_tx, in_rx, &c2, q2);
         // (the writer ends with it)
         c2.cancel();
         let _ = out_tx.send(PtyOut::Ended(why), 64, &Cancel::new());
     });
-    PtyHandle { tx, rx, cancel }
+    PtyHandle {
+        tx,
+        rx,
+        cancel,
+        queued,
+        answers_dropped: 0,
+    }
 }
 
 // gui-worker: the session's reader job
@@ -189,6 +227,7 @@ fn run(
     out: &PipeTx<PtyOut>,
     input: Receiver<PtyCmd>,
     cancel: &Cancel,
+    queued: Arc<AtomicUsize>,
 ) -> EndReason {
     let Some(command) = st.kind.command() else {
         return EndReason::Failed("not a package name".into());
@@ -237,7 +276,17 @@ fn run(
         loop {
             match input.recv_timeout(Duration::from_millis(100)) {
                 Ok(PtyCmd::Input(b)) => {
-                    if writer.input(&b).is_err() {
+                    let r = writer.input(&b);
+                    let mut q = queued.load(Ordering::Acquire);
+                    while let Err(now) = queued.compare_exchange_weak(
+                        q,
+                        q.saturating_sub(b.len()),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        q = now;
+                    }
+                    if r.is_err() {
                         break;
                     }
                 }
@@ -450,6 +499,32 @@ fn push_one(dev: &Device, local: &Path, dir: &[u8], cancel: &Cancel) -> Result<V
     Ok(p)
 }
 
+/// The key a phone's saved history is kept under (review L1): its
+/// identity - serialno, build fingerprint and android_id, as the reconnect
+/// check compares them (two phones sharing a serial have two histories) -
+/// hashed with this installation's random salt (the settings'): the file
+/// does not let a phone's serial be confirmed by hashing guesses.
+pub fn history_key(
+    salt: &str,
+    serialno: &str,
+    fingerprint: &str,
+    android_id: Option<&str>,
+) -> String {
+    let d = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!(
+            "axross-android-buddy shell history\0{salt}\0{serialno}\0{fingerprint}\0{}",
+            android_id.unwrap_or("")
+        )
+        .as_bytes(),
+    );
+    let mut out = String::from("phone-");
+    for b in &d.as_ref()[..16] {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
 /// The history file beside the settings: `{ "<phone hash>": [commands] }`.
 pub fn history_path(settings_file: &Path) -> PathBuf {
     settings_file.with_file_name("shell-history.json")
@@ -566,10 +641,15 @@ pub fn open_log(jobs: &Jobs, key: DeviceKey, tab: u64, path: PathBuf, header: St
     let (tx, rx) = unbounded::<Vec<u8>>();
     jobs.spawn("shell-log", move |jobs| {
         use std::io::Write;
-        let f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path);
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create_new(true);
+        // (only this user may read it: a root shell's output - review M5)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let f = o.open(&path);
         let mut f = match f {
             Ok(f) => std::io::BufWriter::new(f),
             Err(e) => {

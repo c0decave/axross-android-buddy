@@ -268,6 +268,66 @@ fn button_of(b: egui::PointerButton) -> Option<MouseButton> {
 }
 
 /// Shows `tab` in `rect`.
+/// The settings the view's keys follow.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeyOpts {
+    /// Ctrl+V sends ^V (Ctrl+Shift+V and Shift+Insert paste).
+    pub ctrl_v_literal: bool,
+    /// macOS: Option is Meta.
+    pub option_meta: bool,
+}
+
+/// The most lines of a selection copied at once; a larger one is copied
+/// over several frames ([`step_copy`]).
+pub const COPY_AT_ONCE: u64 = 2000;
+/// The most text a copy takes (the rest is said, not copied).
+pub const MAX_COPY: usize = 32 << 20;
+
+/// Copies the selection: at once when small, else over the next frames.
+pub fn copy_selection(ui: &Ui, tab: &mut TermTab) {
+    let Some((s, _, _)) = tab.term.selection() else {
+        return;
+    };
+    if tab.term.selection_lines() <= COPY_AT_ONCE {
+        if let Some(t) = tab.term.selection_text() {
+            ui.ctx().copy_text(t);
+        }
+    } else {
+        tab.copy_job = Some(super::tab::CopyJob {
+            next: s.line,
+            text: String::new(),
+        });
+    }
+}
+
+/// A large copy's next part, until `deadline`: true when done (copied).
+pub fn step_copy(ui: &Ui, tab: &mut TermTab, deadline: std::time::Instant) -> Option<String> {
+    let job = tab.copy_job.as_mut()?;
+    loop {
+        let next = tab.term.selection_text_part(job.next, 200, &mut job.text);
+        match next {
+            Some(n) if job.text.len() < MAX_COPY => {
+                job.next = n;
+                if std::time::Instant::now() >= deadline {
+                    ui.ctx().request_repaint();
+                    return None;
+                }
+            }
+            _ => {
+                let cut = next.is_some();
+                let job = tab.copy_job.take()?;
+                ui.ctx().copy_text(job.text);
+                return Some(if cut {
+                    format!("Copied the first {} MiB of the selection.", MAX_COPY >> 20)
+                } else {
+                    String::new()
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
     rect: Rect,
@@ -276,6 +336,7 @@ pub fn show(
     scheme: &Scheme,
     label: &str,
     focus: bool,
+    opts: KeyOpts,
 ) -> ViewOut {
     let mut out = ViewOut {
         rect: Some(rect),
@@ -323,17 +384,29 @@ pub fn show(
     let origin = text_rect.min;
     tab.origin = origin;
     tab.cell = Vec2::new(m.cell_w, m.row_h);
-    events(ui, tab, &resp, focused, origin, text_rect, &m, &mut out);
+    events(
+        ui, tab, &resp, focused, origin, text_rect, &m, &mut out, opts,
+    );
+    // a large copy goes on (a few ms a frame)
+    if tab.copy_job.is_some()
+        && let Some(note) = step_copy(
+            ui,
+            tab,
+            std::time::Instant::now() + std::time::Duration::from_millis(3),
+        )
+        && !note.is_empty()
+    {
+        out.notice = Some(note);
+    }
     paint(ui, rect, text_rect, tab, disp, scheme, &m, focused);
     scrollbar(ui, rect, id, tab, &m);
     // the screen's text for screen readers (accesskit), once per change
+    // (the rows shown only, made once per change - never the scrollback
+    // or a selection of it: review H2)
     if tab.a11y.0 != tab.term.r#gen() {
         tab.a11y = (tab.term.r#gen(), tab.term.screen_text());
     }
-    let text = tab
-        .term
-        .selection_text()
-        .unwrap_or_else(|| tab.a11y.1.clone());
+    let text = tab.a11y.1.clone();
     let name = format!("Terminal: {label}");
     resp.widget_info(|| {
         let mut wi = egui::WidgetInfo::new(egui::Role::Terminal);
@@ -366,16 +439,32 @@ fn menu(ui: &mut Ui, tab: &mut TermTab) {
         .add_enabled(tab.term.selection().is_some(), egui::Button::new("Copy"))
         .clicked()
     {
-        if let Some(t) = tab.term.selection_text() {
-            ui.ctx().copy_text(t);
-        }
+        copy_selection(ui, tab);
         ui.close();
     }
     if ui.button("Paste").clicked() {
+        tab.paste_requested = true;
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         ui.close();
     }
+    // keys the window or the platform keep for themselves (review L2)
+    ui.menu_button("Send key", |ui| {
+        for (name, b) in [
+            ("Ctrl+V (^V: literal next)", 0x16u8),
+            ("Ctrl+C (^C)", 0x03),
+            ("Ctrl+Z (^Z)", 0x1a),
+            ("Ctrl+\\ (^\\: quit)", 0x1c),
+            ("Ctrl+Q (^Q)", 0x11),
+            ("Ctrl+S (^S)", 0x13),
+            ("Esc", 0x1b),
+        ] {
+            if ui.button(name).clicked() {
+                tab.send(vec![b]);
+                ui.close();
+            }
+        }
+    });
     if ui.button("Select all").clicked() {
         tab.term.select_all();
         ui.close();
@@ -406,8 +495,12 @@ fn events(
     text_rect: Rect,
     m: &Metrics,
     out: &mut ViewOut,
+    opts: KeyOpts,
 ) {
     let mac = cfg!(target_os = "macos");
+    let windows = cfg!(windows);
+    // Alt is Meta off macOS, and on macOS with "Option as Meta"
+    let meta = !mac || opts.option_meta;
     let events = ui.input(|i| i.events.clone());
     let now = ui.input(|i| i.time);
     let hovered = resp.hovered() || resp.contains_pointer();
@@ -415,6 +508,20 @@ fn events(
     // (an Alt key's text is let go when it did not come within 2 frames)
     if tab.skip_text.as_ref().is_some_and(|(_, f)| frame > f + 2) {
         tab.skip_text = None;
+    }
+    // (Windows: Ctrl+Alt+key with no text after it is Meta+Ctrl, not AltGr)
+    if let Some((k, f)) = tab.ctrl_alt
+        && frame > f + 1
+    {
+        tab.ctrl_alt = None;
+        tab.key(
+            k,
+            Mods {
+                ctrl: true,
+                alt: true,
+                shift: false,
+            },
+        );
     }
     for ev in events {
         match ev {
@@ -429,12 +536,11 @@ fn events(
                 if ctrl && shift && !alt {
                     match key {
                         egui::Key::C => {
-                            if let Some(t) = tab.term.selection_text() {
-                                ui.ctx().copy_text(t);
-                            }
+                            copy_selection(ui, tab);
                             continue;
                         }
                         egui::Key::V => {
+                            tab.paste_requested = true;
                             ui.ctx()
                                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                             continue;
@@ -474,23 +580,50 @@ fn events(
                 if mac && modifiers.mac_cmd {
                     continue;
                 }
-                // (Ctrl+Alt is AltGr on Windows and Linux: its text comes
-                // as a Text event)
-                if ctrl && alt && !mac {
+                // Shift+Insert pastes everywhere (egui-winit makes it a
+                // Paste on Windows only)
+                if shift && !ctrl && !alt && key == egui::Key::Insert {
+                    tab.paste_requested = true;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     continue;
                 }
                 let Some(tk) = term_key(key, shift) else {
                     continue;
                 };
+                // Ctrl+Alt: Meta+Ctrl. On Windows it is AltGr too: sent only
+                // when no text follows within a frame (review L2)
+                if ctrl && alt && meta && !is_named(&tk) {
+                    if windows {
+                        tab.ctrl_alt = Some((tk, frame));
+                    } else {
+                        tab.key(
+                            tk,
+                            Mods {
+                                ctrl: true,
+                                alt: true,
+                                shift: false,
+                            },
+                        );
+                    }
+                    continue;
+                }
                 if is_named(&tk) {
+                    // (the history: only a line the user typed something on
+                    // - review L4: never a line the phone drew alone)
                     if tk == TKey::Enter
                         && !ctrl
                         && !alt
+                        && !tab.typed.trim().is_empty()
                         && let Some(c) = tab.command_line()
                     {
                         out.entered = Some(c);
                     }
-                    tab.key(tk, mods_of(modifiers));
+                    let mods = Mods {
+                        alt: modifiers.alt && meta,
+                        ..mods_of(modifiers)
+                    };
+                    tab.key(tk, mods);
                 } else if ctrl {
                     tab.key(
                         tk,
@@ -500,7 +633,7 @@ fn events(
                             shift: false,
                         },
                     );
-                } else if alt && !mac {
+                } else if alt && meta {
                     // Alt as Meta: ESC and the character; its Text event
                     // is not typed again
                     if let TKey::Char(c) = tk {
@@ -520,29 +653,52 @@ fn events(
                     tab.skip_text = None;
                     continue;
                 }
+                // (AltGr's text on Windows: the Ctrl+Alt before it was not Meta)
+                tab.ctrl_alt = None;
                 let clean: String = t.chars().filter(|c| !c.is_control()).collect();
-                tab.send(clean.into_bytes());
+                tab.type_text(&clean);
             }
             Event::Ime(egui::ImeEvent::Commit(t)) if focused => {
                 let clean: String = t.chars().filter(|c| !c.is_control()).collect();
-                tab.send(clean.into_bytes());
+                tab.type_text(&clean);
             }
             Event::Paste(t) if focused => {
-                if let Err(e) = tab.paste(&t) {
+                let requested = std::mem::take(&mut tab.paste_requested);
+                let ctrl_v = ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift);
+                if opts.ctrl_v_literal && !requested && ctrl_v && !mac {
+                    // (the setting: Ctrl+V is ^V, quoted insert)
+                    tab.send(vec![0x16]);
+                } else if let Err(e) = tab.paste(&t) {
                     out.notice = Some(e);
                 }
             }
             Event::Copy if focused => {
                 if mac {
-                    if let Some(t) = tab.term.selection_text() {
-                        ui.ctx().copy_text(t);
-                    }
+                    copy_selection(ui, tab);
+                } else if windows && tab.term.selection().is_some() {
+                    // (Windows: Ctrl+Insert is a Copy too - with a selection
+                    // it copies, as Windows Terminal does; else ^C)
+                    copy_selection(ui, tab);
+                    tab.term.select_clear();
                 } else {
                     // (Ctrl+C: the program's interrupt, as in every terminal)
-                    tab.send(vec![0x03]);
+                    tab.type_text_raw(&[0x03]);
                 }
             }
-            Event::Cut if focused && !mac => tab.send(vec![0x18]),
+            Event::Cut if focused && !mac => {
+                // (Windows: Shift+Delete is a Cut too)
+                if ui.input(|i| i.modifiers.shift) {
+                    tab.key(
+                        TKey::Delete,
+                        Mods {
+                            shift: true,
+                            ..Default::default()
+                        },
+                    );
+                } else {
+                    tab.send(vec![0x18]);
+                }
+            }
             Event::PointerButton {
                 pos,
                 button,
@@ -608,6 +764,10 @@ fn events(
                         }
                     }
                     (egui::PointerButton::Middle, true) => {
+                        // (a middle click's paste always asks: the button
+                        // is Back elsewhere in the window - review L5)
+                        tab.force_ask = true;
+                        tab.paste_requested = true;
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     }
@@ -729,9 +889,27 @@ fn paint(
     cache.laid_last = 0;
     let frame = cache.frame;
     // the search's matches on the rows shown
+    // the search's matches on the rows shown: worked out once per query,
+    // view and change of the screen (review H2)
     let found = if tab.search.open && !tab.search.query.is_empty() {
-        tab.term
-            .matches_in(&tab.search.query, tab.search.case, top..top + rows as u64)
+        let k = (
+            tab.search.query.clone(),
+            tab.search.case,
+            top,
+            rows,
+            tab.term.r#gen(),
+        );
+        if tab.search.shown.as_ref().is_none_or(|(kk, _)| *kk != k) {
+            let ms =
+                tab.term
+                    .matches_in(&tab.search.query, tab.search.case, top..top + rows as u64);
+            tab.search.shown = Some((k, ms));
+        }
+        tab.search
+            .shown
+            .as_ref()
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -877,6 +1055,35 @@ fn paint(
                     }
                 }
             }
+        }
+    }
+    let pal = crate::theme::palette(ui.ctx());
+    // a recording: said on the terminal itself too (SHELL.md 11)
+    if tab.recording.is_some() {
+        painter.text(
+            Pos2::new(rect.right() - BAR - 6.0, rect.top() + 4.0),
+            egui::Align2::RIGHT_TOP,
+            "● REC",
+            FontId::proportional(12.0),
+            pal.bad,
+        );
+    }
+    // the bell: the edge flashes a moment (none with reduced motion)
+    let t = ui.input(|i| i.time);
+    if let Some(b) = tab.bell_at {
+        let at = if b.is_nan() { t } else { b };
+        tab.bell_at = Some(at);
+        if t - at < 0.25 && !crate::theme::reduce_motion(ui.ctx()) {
+            painter.rect_stroke(
+                rect,
+                0.0,
+                Stroke::new(3.0, pal.warn),
+                egui::StrokeKind::Inside,
+            );
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(80));
+        } else if t - at >= 0.25 {
+            tab.bell_at = None;
         }
     }
     // the keyboard focus, as everywhere in the window

@@ -58,6 +58,9 @@ pub struct Cx<'a> {
     pub colour: Colour,
     /// This computer's folder of the Files tab (logs are suggested there).
     pub pc_folder: &'a Path,
+    /// The phone's saved history's key: its identity hashed with this
+    /// installation's salt (term_session::history_key; review L1).
+    pub history_key: String,
 }
 
 #[derive(Default)]
@@ -100,6 +103,9 @@ pub struct ShellPane {
     pub dropping: usize,
 }
 
+/// How long a search runs per frame (it goes on over the next ones).
+pub const SEARCH_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+
 /// How long the shell's tabs are fed per frame, all phones together.
 pub const FEED_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
 
@@ -122,7 +128,13 @@ impl ShellPane {
             // again when the same phone is back - not one that ended)
             let lost = matches!(t.state, TabState::Ended(EndReason::Lost(_)));
             if t.handle.is_some() || t.state == TabState::Starting || lost {
-                t.reconnect = true;
+                // a root shell never starts su again by itself: it waits
+                // for a click (review H4)
+                if t.kind == ShellKind::Root {
+                    t.root_wait = true;
+                } else {
+                    t.reconnect = true;
+                }
                 t.ended(EndReason::Lost("the phone went away".into()));
             }
             // (a recording ends with its session)
@@ -147,6 +159,11 @@ impl ShellPane {
             if t.reconnect {
                 t.term.advance(
                     b"\r\n\x1b[0m\x1b[2m-- the phone is back: a new session --\x1b[0m\r\n",
+                );
+            }
+            if t.root_wait {
+                t.term.advance(
+                    b"\r\n\x1b[0m\x1b[2m-- the phone is back; the root session ended --\x1b[0m\r\n",
                 );
             }
         }
@@ -229,7 +246,7 @@ impl ShellPane {
 
     /// A command into the history (none in privacy mode; saved when the
     /// setting is on).
-    pub fn remember(&mut self, jobs: &Jobs, cmd: String, cx: &Cx<'_>, key: &DeviceKey) {
+    pub fn remember(&mut self, jobs: &Jobs, cmd: String, cx: &Cx<'_>, _key: &DeviceKey) {
         if self.privacy || cmd.is_empty() || cmd.len() > term_session::MAX_COMMAND {
             return;
         }
@@ -242,19 +259,19 @@ impl ShellPane {
             term_session::save_history(
                 jobs,
                 term_session::history_path(cx.settings_file),
-                crate::logfile::serial(&key.serial),
+                cx.history_key.clone(),
                 self.history.clone(),
             );
         }
     }
 
     /// Clears this phone's history, here and in the file.
-    pub fn clear_history(&mut self, jobs: &Jobs, cx: &Cx<'_>, key: &DeviceKey) {
+    pub fn clear_history(&mut self, jobs: &Jobs, cx: &Cx<'_>, _key: &DeviceKey) {
         self.history.clear();
         term_session::save_history(
             jobs,
             term_session::history_path(cx.settings_file),
-            crate::logfile::serial(&key.serial),
+            cx.history_key.clone(),
             Vec::new(),
         );
         self.notice = Some(("This phone's shell history was cleared.".into(), false));
@@ -280,7 +297,17 @@ impl ShellPane {
                                 }
                                 self.run.input.push_str(&q);
                             } else if let Some(t) = self.tab_by_id(tab) {
-                                // typed, never run: no Enter
+                                // typed, never run: no Enter - and never into
+                                // a full-screen program (vi would take it as
+                                // commands - review L4)
+                                if t.term.modes().alt_screen {
+                                    let path = buddy_adb::text::show_bytes(&path, 200);
+                                    self.notice = Some((
+                                        format!("Copied to the phone as {path}; not typed: a full-screen program has the terminal."),
+                                        false,
+                                    ));
+                                    return;
+                                }
                                 t.send(q.into_bytes());
                             }
                             self.notice = Some((
@@ -365,6 +392,14 @@ impl ShellPane {
         let tab = match self.mode {
             Mode::Run => 0,
             Mode::Terminal => match self.tabs.get(self.active) {
+                Some(t) if t.handle.is_some() && t.term.modes().alt_screen => {
+                    self.notice = Some((
+                        "A full-screen program has the terminal: leave it first, then drop the file (its path is typed at the prompt)."
+                            .into(),
+                        true,
+                    ));
+                    return;
+                }
                 Some(t) if t.handle.is_some() => t.id,
                 _ => {
                     self.notice = Some((
@@ -385,11 +420,20 @@ impl ShellPane {
 
     pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, cx: &mut Cx<'_>) {
         if self.privacy {
-            // (privacy mode keeps no history - not even this run's)
+            // (privacy mode keeps no history - not even this run's - and no
+            // recording: one going on stops)
             self.history.clear();
+            for t in &mut self.tabs {
+                if t.recording.take().is_some() {
+                    self.notice = Some((
+                        "Privacy mode is on: the terminal's recording stopped.".into(),
+                        false,
+                    ));
+                }
+            }
         }
         // the saved history, once per phone (when kept)
-        let hash = crate::logfile::serial(&key.serial);
+        let hash = cx.history_key.clone();
         if cx.settings.shell_history && !self.privacy && self.history_for.as_deref() != Some(&hash)
         {
             self.history_for = Some(hash.clone());
@@ -408,8 +452,9 @@ impl ShellPane {
             self.add_tab(jobs, dev, ShellKind::App(pkg), cx.settings);
         }
         // the sessions of a phone that came back start again
+        // (a root shell waits for its click: status_line)
         for t in &mut self.tabs {
-            if t.reconnect && t.handle.is_none() {
+            if t.reconnect && t.handle.is_none() && t.kind != ShellKind::Root {
                 t.reconnect = false;
                 start_tab(t, jobs, dev);
             }
@@ -560,7 +605,11 @@ impl ShellPane {
             let disp = t.own.clone().unwrap_or(defaults);
             let sch = scheme::scheme(&disp.scheme, &pal);
             let label = format!("{} · {}", cx.phone, t.label());
-            let out = view::show(ui, rect, t, &disp, &sch, &label, focus && n == 0);
+            let opts = view::KeyOpts {
+                ctrl_v_literal: cx.settings.shell_ctrl_v_literal,
+                option_meta: cx.settings.shell_option_meta,
+            };
+            let out = view::show(ui, rect, t, &disp, &sch, &label, focus && n == 0, opts);
             if out.focused && n == 1 {
                 // (the split's other side was clicked: it is the active one now)
                 self.split = Some(self.tabs[self.active].id);
@@ -645,7 +694,7 @@ impl ShellPane {
                         if t.kind == ShellKind::Root {
                             "A root shell (su): every command runs as root."
                         } else {
-                            "The prompt ends in #: this shell runs as root now (su was typed in it)."
+                            "Probably root: su was typed here and a root prompt (#) followed. It stays marked until exit is typed and a user prompt ($) follows - a prompt alone never sets or clears it."
                         },
                     );
                 }
@@ -744,7 +793,11 @@ impl ShellPane {
                             ui.close();
                         }
                     } else if ui
-                        .add_enabled(t.handle.is_some(), egui::Button::new("Record to a file…"))
+                        .add_enabled(
+                            t.handle.is_some() && !self.privacy,
+                            egui::Button::new("Record to a file…"),
+                        )
+                        .on_disabled_hover_text("Not in privacy mode, and only while the session runs")
                         .clicked()
                     {
                         let stamp = crate::logfile::timestamp(std::time::SystemTime::now())
@@ -778,6 +831,25 @@ impl ShellPane {
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
+        if t.root_wait && t.handle.is_none() {
+            // (review H4: su runs again only on this click)
+            if kit::banner(
+                ui,
+                kit::Banner::Warn,
+                "The root session ended (the phone went away and came back). su runs again only when you ask.",
+                &["Open root shell again"],
+                false,
+            ) == Some(0)
+            {
+                t.root_wait = false;
+                t.reconnect = false;
+                t.term
+                    .advance(b"\r\n\x1b[0m\x1b[2m-- root shell opened again --\x1b[0m\r\n");
+                start_tab(t, jobs, dev);
+                self.focus_term = true;
+            }
+            return;
+        }
         match &t.state {
             TabState::Starting => {
                 kit::spinner(ui, None, "Opening the shell…");
@@ -792,6 +864,14 @@ impl ShellPane {
                 }
             }
             TabState::Live => {
+                let dropped =
+                    t.term.responses_dropped() + t.handle.as_ref().map_or(0, |h| h.answers_dropped);
+                if dropped > 0 {
+                    ui.label(kit::meta(
+                        ui,
+                        format!("{dropped} answers to the program's terminal queries were dropped (it asked faster than it read)."),
+                    ));
+                }
                 if let Some(f) = &t.fallback {
                     ui.label(kit::meta(
                         ui,
@@ -814,6 +894,7 @@ impl ShellPane {
             ui.label("Find:");
             let r = ui.add(
                 egui::TextEdit::singleline(&mut t.search.query)
+                    .char_limit(buddy_term::MAX_QUERY)
                     .desired_width(240.0)
                     .hint_text("in the scrollback and the screen"),
             );
@@ -851,64 +932,117 @@ impl ShellPane {
                 go = Some(false);
             }
             if let Some(back) = go {
-                // (from the end, backwards: the newest match first)
+                // a new search, run a few rows a frame (review H2): from
+                // the end, backwards - the newest match first
                 let from = t.search.current.map(|m| if back { m.start } else { m.end });
-                let found = t.term.search(&t.search.query, t.search.case, from, back);
-                t.search.none = found.is_none() && !t.search.query.is_empty();
-                t.search.current = found;
-                if let Some(m) = found {
-                    // the match in view
-                    let top = t.term.view_top();
-                    let rows = t.term.rows() as u64;
-                    if m.start.line < top || m.start.line >= top + rows {
-                        let want = t.term.screen_top().saturating_sub(
-                            m.start
-                                .line
-                                .saturating_sub(rows / 2)
-                                .max(t.term.first_line())
-                                .min(t.term.screen_top()),
-                        );
-                        let now = t.term.display_offset() as isize;
-                        t.term.scroll_view(want as isize - now);
-                    }
-                }
+                t.search.job = Some(t.term.searcher(&t.search.query, t.search.case, from, back));
+                t.search.none = false;
             }
-            if t.search.none {
+            if t.search.job.is_some() {
+                ui.label(kit::meta(ui, "searching…"));
+            } else if t.search.none {
                 ui.label(kit::meta(ui, "no match"));
             }
             if ui.button("Close").clicked() {
                 close = true;
             }
         });
+        // the search's next rows, within this frame's share
+        if let Some(job) = t.search.job.as_mut() {
+            let end = Instant::now() + SEARCH_BUDGET;
+            loop {
+                match t.term.search_step(job, 64) {
+                    buddy_term::Step::More if Instant::now() < end => continue,
+                    buddy_term::Step::More => {
+                        ui.ctx().request_repaint();
+                        break;
+                    }
+                    buddy_term::Step::NotFound => {
+                        t.search.job = None;
+                        t.search.none = !t.search.query.is_empty();
+                        break;
+                    }
+                    buddy_term::Step::Found(m) => {
+                        t.search.job = None;
+                        t.search.current = Some(m);
+                        // the match in view
+                        let top = t.term.view_top();
+                        let rows = t.term.rows() as u64;
+                        if m.start.line < top || m.start.line >= top + rows {
+                            let want = t.term.screen_top().saturating_sub(
+                                m.start
+                                    .line
+                                    .saturating_sub(rows / 2)
+                                    .max(t.term.first_line())
+                                    .min(t.term.screen_top()),
+                            );
+                            let now = t.term.display_offset() as isize;
+                            t.term.scroll_view(want as isize - now);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         if close {
             t.search = Default::default();
             self.focus_term = true;
         }
     }
 
+    /// The paste question (review H3, M1): how many lines and how many run,
+    /// the control characters named, every line whole in a list that
+    /// scrolls (only the rows in view are drawn).
     fn paste_question(&mut self, ui: &mut Ui) {
         let Some(t) = self.tabs.get_mut(self.active) else {
             return;
         };
-        let Some(text) = t.paste_ask.clone() else {
+        let Some(ask) = t.paste_ask.as_ref() else {
             return;
         };
-        let (lines, more) = tab::paste_preview(&text);
-        let n = text.lines().count();
         let mut answer = None;
+        let pal = crate::theme::palette(ui.ctx());
         egui::Modal::new(egui::Id::unique(("shell-paste", t.id))).show(ui.ctx(), |ui| {
-            ui.heading(format!("Paste {n} lines into the shell?"));
-            ui.label("Each line may run as a command on the phone.");
+            ui.set_max_width(760.0);
+            let title = if ask.lines > 1 {
+                format!("Paste {} lines into the shell?", ask.lines)
+            } else if ask.runs > 0 {
+                "Paste a line that runs?".to_owned()
+            } else {
+                "Paste text with control characters?".to_owned()
+            };
+            ui.heading(title);
+            if ask.runs > 0 {
+                ui.label(format!(
+                    "{} of them end in a line break: each of those runs as a command on the phone.",
+                    ask.runs
+                ));
+            }
+            if !ask.controls.is_empty() {
+                ui.label(
+                    RichText::new(format!(
+                        "It holds control characters: {} - a shell can run or change a line with them (^O runs it in mksh and bash).",
+                        ask.controls.join(" ")
+                    ))
+                    .color(pal.bad),
+                );
+            }
             egui::Frame::new()
-                .fill(crate::theme::palette(ui.ctx()).sunken)
+                .fill(pal.sunken)
                 .inner_margin(6.0)
                 .show(ui, |ui| {
-                    for l in &lines {
-                        ui.label(RichText::new(l).monospace());
-                    }
-                    if more > 0 {
-                        ui.label(kit::meta(ui, format!("… and {more} more lines")));
-                    }
+                    let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+                    egui::ScrollArea::both()
+                        .id_salt("paste-rows")
+                        .max_height(320.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, row_h, ask.rows.len(), |ui, range| {
+                            for r in &ask.rows[range] {
+                                ui.add(
+                                    egui::Label::new(RichText::new(r).monospace()).extend(),
+                                );
+                            }
+                        });
                 });
             if t.term.modes().bracketed_paste {
                 ui.label(kit::meta(
@@ -927,8 +1061,9 @@ impl ShellPane {
         });
         match answer {
             Some(true) => {
-                t.paste_ask = None;
-                t.paste_now(&text);
+                if let Some(a) = t.paste_ask.take() {
+                    t.paste_now(&a.text);
+                }
                 self.focus_term = true;
             }
             Some(false) => {
@@ -1118,6 +1253,26 @@ impl ShellPane {
                 }
             }
         });
+        ui.separator();
+        ui.checkbox(
+            &mut cx.settings.shell_ctrl_v_literal,
+            "Ctrl+V sends ^V to the phone (Ctrl+Shift+V and Shift+Insert paste)",
+        );
+        if cfg!(target_os = "macos") {
+            ui.checkbox(
+                &mut cx.settings.shell_option_meta,
+                "Option is Meta (Esc and the key, for the shell's Alt keys)",
+            );
+        }
+        ui.label(kit::meta(
+            ui,
+            format!(
+                "A terminal keeps at most {} lines and {} MiB of scrollback (whichever is reached first), at most {} terminals a phone.",
+                buddy_term::Term::MAX_SCROLLBACK,
+                (buddy_term::term::MAX_HISTORY_CELLS * 16) >> 20,
+                MAX_TABS
+            ),
+        ));
         ui.horizontal(|ui| {
             ui.label("Dropped files go to");
             ui.add(

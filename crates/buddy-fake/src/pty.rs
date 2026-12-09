@@ -468,6 +468,59 @@ impl Session<'_> {
                 self.io.write(&buf)?;
                 self.status = 0;
             }
+            // the terminal's answers reach the phone: a cursor position
+            // report asked for and said back (toybox top's size probe)
+            "fake-cpr" => {
+                self.io.write(b"\x1b[999C\x1b[999B\x1b[6n")?;
+                let mut got: Vec<u8> = Vec::new();
+                while !got.contains(&b'R') && got.len() < 64 {
+                    let Some(d) = self.next()? else {
+                        return Ok(false);
+                    };
+                    got.extend_from_slice(&d);
+                }
+                let shown = String::from_utf8_lossy(&got).replace('\x1b', "<ESC>");
+                self.seen(format!("cpr:{shown}"));
+                self.io.write(format!("\r\ncpr {shown}\r\n").as_bytes())?;
+                self.status = 0;
+            }
+            // a flood of one expensive sequence (the GUI's frame budget)
+            "fake-flood-seq" => {
+                let seq: &[u8] = match words.get(1).copied().unwrap_or("") {
+                    "rep" => b"x\x1b[65535b",
+                    "su" => b"\x1b[999S",
+                    "sd" => b"\x1b[999T",
+                    "decaln" => b"\x1b#8",
+                    "il" => b"\x1b[999L",
+                    "dl" => b"\x1b[999M",
+                    "ed" => b"\x1b[2J",
+                    "ich" => b"\x1b[999@",
+                    "alt" => b"\x1b[?1049h\x1b[?1049l",
+                    _ => b"x",
+                };
+                let n: usize = words.get(2).and_then(|w| w.parse().ok()).unwrap_or(10_000);
+                let chunk: Vec<u8> = seq.iter().copied().cycle().take(seq.len() * 2000).collect();
+                let mut sent = 0;
+                while sent < n {
+                    self.io.write(&chunk)?;
+                    sent += 2000;
+                }
+                self.io
+                    .write(b"\x1b[?1049l\x1b[r\x1b[H\x1b[2Jflood done\r\n")?;
+                self.status = 0;
+            }
+            // queries without end, the input never read (review M3)
+            "fake-query-flood" => {
+                let n: usize = words.get(1).and_then(|w| w.parse().ok()).unwrap_or(100_000);
+                let chunk = b"\x1b[c".repeat(4096);
+                let mut sent = 0;
+                while sent < n {
+                    self.io.write(&chunk)?;
+                    sent += 4096;
+                }
+                self.io.write(b"queries done\r\n")?;
+                self.status = 0;
+            }
             "fake-tui" => return self.tui(words.get(1) != Some(&"nomouse")),
             "fake-paste" => return self.paste(),
             _ => self.script(line)?,

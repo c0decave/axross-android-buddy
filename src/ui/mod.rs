@@ -572,7 +572,16 @@ impl App {
         self.appearance.ensure(ctx, &mut self.settings);
         // the scale's keys: Ctrl+0, Ctrl+plus, Ctrl+minus (review 3,
         // N3-M2: the scale can always be put back from the keyboard)
-        appearance::scale_keys(ctx, &mut self.settings);
+        // (not while a terminal has the keys: Ctrl+- is the shell's ^_ there,
+        // Ctrl+0 and Ctrl+= its own - review L2)
+        let term_keys = self
+            .selected
+            .as_ref()
+            .and_then(|k| self.sessions.get(k))
+            .is_some_and(|s| s.tab == Tab::Shell && s.shell.has_focus());
+        if !term_keys {
+            appearance::scale_keys(ctx, &mut self.settings);
+        }
         // (the workers scale pictures to what this GPU takes)
         crate::texture::set_max_side(ctx.input(|i| i.max_texture_side));
         // work that could not start: said, and nothing waits for it
@@ -2021,12 +2030,26 @@ impl App {
                 let phone = nav::phone_name(&s.entry.model, &key.serial);
                 let colour =
                     crate::theme::phone_colour(self.colours.get(&key).copied().unwrap_or(0));
+                // the saved history's key: the phone's identity (as the
+                // reconnect check has it) with this installation's salt
+                if self.settings.shell_history_salt.is_empty() {
+                    self.settings.shell_history_salt = buddy_adb::shell::marker(); // gui-ok: random hex from std, no I/O
+                }
+                let history_key = crate::term_session::history_key(
+                    &self.settings.shell_history_salt,
+                    s.identity
+                        .as_ref()
+                        .map_or(key.serial.as_str(), |i| i.serialno.as_str()),
+                    s.identity.as_ref().map_or("", |i| i.fingerprint.as_str()),
+                    dev.android_id.as_deref(),
+                );
                 let mut cx = shell::Cx {
                     settings: &mut self.settings,
                     settings_file: &self.settings_file,
                     phone,
                     colour,
                     pc_folder: &s.files.local_path,
+                    history_key,
                 };
                 s.shell.ui(ui, &jobs, &key, &dev, &mut cx)
             }

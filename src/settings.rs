@@ -151,6 +151,17 @@ pub struct Settings {
     /// Where a file dropped on a terminal goes on the phone.
     #[serde(deserialize_with = "lenient_string")]
     pub shell_drop_folder: String,
+    /// This installation's random salt for the history's phone keys
+    /// (made at the first use; review L1).
+    #[serde(deserialize_with = "lenient_string")]
+    pub shell_history_salt: String,
+    /// Ctrl+V sends ^V to the phone (vim's block selection, the shell's
+    /// quoted insert) - Ctrl+Shift+V and Shift+Insert paste then. Off: it
+    /// pastes.
+    pub shell_ctrl_v_literal: bool,
+    /// macOS: Option is Meta in a terminal (ESC and the key, as Alt on
+    /// Linux and Windows); off, Option types its own characters.
+    pub shell_option_meta: bool,
 }
 
 /// A saved command of the shell.
@@ -295,6 +306,9 @@ impl Default for Settings {
             shell_history: false,
             shell_snippets: Vec::new(),
             shell_drop_folder: "/sdcard/Download".into(),
+            shell_history_salt: String::new(),
+            shell_ctrl_v_literal: false,
+            shell_option_meta: false,
         }
     }
 }

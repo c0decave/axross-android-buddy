@@ -86,6 +86,12 @@ pub struct Phone {
     pub reboots: Vec<String>,
     /// Commands run (as the fake parsed them, words joined by spaces).
     pub commands: Vec<String>,
+    /// Each command whose first word is named here takes this long (`input`
+    /// starts a Java program on a real phone: some 100-500 ms; `dumpsys
+    /// window` reads every window) - the typing tests' latency.
+    pub cmd_delay_ms: BTreeMap<String, u64>,
+    /// Every `input` command as it was done: when, its words.
+    pub input_log: Vec<(std::time::Instant, String)>,
     pub installed: Vec<Vec<u8>>,
     pub abstract_sockets: BTreeSet<String>,
     /// Whether `su` gives root.
@@ -480,6 +486,8 @@ impl Phone {
             mirror: Default::default(),
             reboots: Vec::new(),
             commands: Vec::new(),
+            cmd_delay_ms: BTreeMap::new(),
+            input_log: Vec::new(),
             installed: Vec::new(),
             abstract_sockets: BTreeSet::new(),
             su: false,

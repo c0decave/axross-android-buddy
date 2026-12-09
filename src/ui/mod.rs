@@ -606,6 +606,9 @@ impl App {
                 None
             };
             s.screen.tick_screen_off(&self.jobs, dev);
+            // (input kept for room in the link's queue goes on, whichever
+            // tab shows)
+            s.screen.flush_input();
             let more = s.logcat.ingest(budget_end);
             s.logcat.tick(&self.jobs, &s.key);
             if more || s.logcat.waiting() {

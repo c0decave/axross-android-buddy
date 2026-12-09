@@ -111,6 +111,8 @@ pub struct FakeMirror {
     /// The control messages received, of every session: (type, payload) -
     /// input past its DEADLINE is not among them (it was not done).
     pub controls: Vec<(u8, Vec<u8>)>,
+    /// The same, each with when it was done (the typing tests' timing).
+    pub controls_at: Vec<(std::time::Instant, u8, Vec<u8>)>,
     /// Input that came past its DEADLINE and was not done.
     pub late: u32,
     /// DEADLINE messages received (not among `controls`).
@@ -146,6 +148,7 @@ impl Default for FakeMirror {
             starts: 0,
             served: 0,
             controls: Vec::new(),
+            controls_at: Vec::new(),
             late: 0,
             deadlines: 0,
             fps: 60,
@@ -707,6 +710,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot, name: &str) -> io::Result<()> 
                     _ => {}
                 }
                 s.controls.push((head[0], body.clone()));
+                ph.mirror
+                    .controls_at
+                    .push((std::time::Instant::now(), head[0], body.clone()));
                 ph.mirror.controls.push((head[0], body));
                 drop(ph);
                 if head[0] == 9 {

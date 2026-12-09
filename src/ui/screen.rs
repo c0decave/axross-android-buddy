@@ -50,6 +50,8 @@ pub struct ScreenPane {
     input_at: std::cell::Cell<Option<Instant>>,
     /// The last tap-to-photon, in ms.
     pub tap_to_photon: Option<u32>,
+    /// ... and by stage, where the link said the input's way.
+    pub input_stages: Option<crate::media::InputStages>,
     /// The ADB fast mode's notice is open (it starts only from there).
     fast_ask: bool,
     /// The OpenH264 notice is open (the download starts only from there).
@@ -134,6 +136,16 @@ pub struct ScreenPane {
     pub hid_gamepad: bool,
     pub hid_open: (bool, bool),
     keyboard: crate::hid::Keyboard,
+    /// Input the link's queue had no room for: kept here, in order, each
+    /// with when it was made, and sent first as soon as there is room -
+    /// never dropped on the way (the user's report after 0.2.1).
+    pending: std::cell::RefCell<std::collections::VecDeque<(Instant, Cmd2)>>,
+    /// Typing's state as the link said it: how far behind (ms), held.
+    pub typing_behind: u32,
+    pub typing_held: bool,
+    /// The live view's id (fixed for the pane: the focus stays on the view
+    /// whatever is shown around it - the window's width included).
+    pub view_id: Option<egui::Id>,
 }
 
 impl Default for ScreenPane {
@@ -146,6 +158,7 @@ impl Default for ScreenPane {
             media_seq: 0,
             input_at: std::cell::Cell::new(None),
             tap_to_photon: None,
+            input_stages: None,
             fast_ask: false,
             h264_ask: false,
             fast: false,
@@ -194,6 +207,10 @@ impl Default for ScreenPane {
             hid_gamepad: false,
             hid_open: (false, false),
             keyboard: crate::hid::Keyboard::default(),
+            pending: Default::default(),
+            typing_behind: 0,
+            typing_held: false,
+            view_id: None,
         }
     }
 }
@@ -251,6 +268,10 @@ impl ScreenPane {
         self.hid_gamepad = false;
         self.hid_open = (false, false);
         self.keyboard = crate::hid::Keyboard::default();
+        // (input not sent yet goes with the view: it was the user's stop)
+        self.pending.get_mut().clear();
+        self.typing_behind = 0;
+        self.typing_held = false;
         // (the phone's display back on: the helper ends with the view)
         self.screen_off.stop();
     }
@@ -310,6 +331,10 @@ impl ScreenPane {
             LinkEvent::Secure(n) => self.secure = n,
             LinkEvent::PhoneClipboard(t) => self.copy_out = Some(t),
             LinkEvent::Companion(c) => self.companion = c,
+            LinkEvent::Typing { behind_ms, held } => {
+                self.typing_behind = behind_ms;
+                self.typing_held = held;
+            }
             LinkEvent::Hid { keyboard, gamepad } => {
                 if !keyboard {
                     self.keyboard = crate::hid::Keyboard::default();
@@ -330,12 +355,53 @@ impl ScreenPane {
     }
 
     pub fn send(&self, c: Cmd2) {
-        if let Some(l) = &self.link {
-            if c.input_name().is_some() && self.input_at.get().is_none() {
-                self.input_at.set(Some(Instant::now()));
-            }
-            l.send(c);
+        let Some(l) = &self.link else { return };
+        let at = Instant::now();
+        if c.input_name().is_some() && self.input_at.get().is_none() {
+            self.input_at.set(Some(at));
         }
+        // input (and the HID keyboard's reports) keeps its order: behind
+        // what waits here already, and kept here when the link's queue is
+        // full - sent as soon as there is room, never dropped on the way
+        if c.input_name().is_some() || matches!(c, Cmd2::Hid(_)) {
+            let mut q = self.pending.borrow_mut();
+            if q.is_empty() {
+                match l.try_send_at(at, c) {
+                    Ok(()) => {}
+                    Err(c) => q.push_back((at, c)),
+                }
+            } else {
+                q.push_back((at, c));
+            }
+            return;
+        }
+        l.send(c);
+    }
+
+    /// Input kept here (the link's queue was full) sent, in order, as far
+    /// as there is room now (every frame: ui::App::logic).
+    pub fn flush_input(&self) {
+        let Some(l) = &self.link else { return };
+        let mut q = self.pending.borrow_mut();
+        while let Some((at, c)) = q.pop_front() {
+            if let Err(c) = l.try_send_at(at, c) {
+                q.push_front((at, c));
+                break;
+            }
+        }
+    }
+
+    /// Keys typed here that wait for room in the link's queue (a piece of
+    /// text counts its characters).
+    pub fn input_waiting(&self) -> usize {
+        self.pending
+            .borrow()
+            .iter()
+            .map(|(_, c)| match c {
+                Cmd2::Text(t) => t.chars().count(),
+                _ => 1,
+            })
+            .sum()
     }
 
     /// The newest picture into the texture (the upload only: decoded on
@@ -372,8 +438,22 @@ impl ScreenPane {
         self.shown_seq += 1;
         self.frames_shown += 1;
         self.size = f.size;
-        if let Some(t) = self.input_at.take() {
-            self.tap_to_photon = Some(t.elapsed().as_millis().min(60_000) as u32);
+        // (input to picture: to the first picture whose bytes came after
+        // the phone was asked - one already on its way before says nothing
+        // of the input; an input that never went is forgotten)
+        if let Some(t) = self.input_at.get() {
+            let shown = Instant::now();
+            match l.media.input_marks.find(t) {
+                Some(m) if f.arrived >= m.checked => {
+                    self.input_at.set(None);
+                    self.tap_to_photon =
+                        Some(shown.duration_since(t).as_millis().min(60_000) as u32);
+                    self.input_stages =
+                        Some(crate::media::InputStages::of(&m, f.arrived, f.ready, shown));
+                }
+                None if t.elapsed() > std::time::Duration::from_secs(10) => self.input_at.set(None),
+                _ => {}
+            }
         }
         if f.jpeg.is_some() {
             self.last_jpeg = f.jpeg.clone();
@@ -385,6 +465,14 @@ impl ScreenPane {
     pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, pc: &Path) {
         // (no polling: a picture wakes the window when it is ready)
         self.take_frame(ui.ctx());
+        // (the view's id from the pane's own place: the same in the narrow
+        // and the wide layout - the focus stays on the view)
+        self.view_id = Some(ui.scope_id().with("live-view"));
+        self.flush_input();
+        if !self.pending.borrow().is_empty() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
         if let Some(t) = self.copy_out.take() {
             // (this computer's clipboard; never logged or kept)
             ui.ctx().copy_text(t);
@@ -484,6 +572,32 @@ impl ScreenPane {
     /// The live view's notes: a protected screen, the last result, the
     /// companion's switch that is off.
     fn banners(&mut self, ui: &mut Ui) {
+        let pal = crate::theme::palette(ui.ctx());
+        let waiting = self.input_waiting();
+        if waiting > 0 {
+            ui.label(
+                RichText::new(format!(
+                    "Typing faster than the phone takes it: {waiting} key(s) wait here - they go in order, none is lost"
+                ))
+                .color(pal.warn),
+            );
+        }
+        if self.typing_held && self.link.is_some() {
+            ui.label(
+                RichText::new(
+                    "Typing is held: a piece could not be typed (see the note) - click into the view to type again",
+                )
+                .color(pal.warn),
+            );
+        } else if self.typing_behind > 0 && self.link.is_some() {
+            ui.label(
+                RichText::new(format!(
+                    "Typing is {:.1} s behind: the phone is slow - every key still goes, in order",
+                    self.typing_behind as f32 / 1000.0
+                ))
+                .weak(),
+            );
+        }
         if let Some(t) = &self.secure {
             crate::ui::kit::banner(ui, crate::ui::kit::Banner::Cool, t, &[], false);
         }
@@ -867,6 +981,9 @@ impl ScreenPane {
                     }
                     if let Some(tp) = self.tap_to_photon {
                         t.push_str(&format!(" · input to picture {tp} ms"));
+                        if let Some(st) = &self.input_stages {
+                            t.push_str(&format!(" ({})", st.text()));
+                        }
                     }
                     if s.dropped > 0 {
                         t.push_str(&format!(" · {} let go", s.dropped));
@@ -1076,11 +1193,10 @@ impl ScreenPane {
         // (a fixed id: the focus stays on the view when a notice or a row
         // appears above it - typed text never goes nowhere)
         let (rect, _) = ui.allocate_exact_size(shown, Sense::hover());
-        let response = ui.interact(
-            rect,
-            ui.scope_id().with("live-view"),
-            Sense::click_and_drag(),
-        );
+        let id = *self
+            .view_id
+            .get_or_insert_with(|| ui.scope_id().with("live-view"));
+        let response = ui.interact(rect, id, Sense::click_and_drag());
         ui.painter().image(
             tex.id(),
             rect,
@@ -1237,6 +1353,9 @@ impl ScreenPane {
         for e in events {
             match e {
                 egui::Event::Text(t) => self.batch.push(&t),
+                // (text an input method composed - a dead key's accent, a
+                // CJK word: as typed text, in its place)
+                egui::Event::Ime(egui::ImeEvent::Commit(t)) => self.batch.push(&t),
                 egui::Event::Paste(t) => {
                     self.flush_text(true);
                     self.send(Cmd2::Paste(t));
@@ -1470,5 +1589,85 @@ impl ScreenPane {
                     }
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A view whose link's queue holds `cap` commands (nobody takes them
+    /// until the test does).
+    fn pane(cap: usize) -> (ScreenPane, crossbeam_channel::Receiver<(Instant, Cmd2)>) {
+        let (tx, rx) = crossbeam_channel::bounded(cap);
+        let p = ScreenPane {
+            link: Some(LinkHandle {
+                id: 1,
+                cmds: tx,
+                media: crate::media::Media::new(None),
+                repaint: buddy_rt::Repaint::none(),
+                cancel: buddy_adb::Cancel::new(),
+            }),
+            ..Default::default()
+        };
+        (p, rx)
+    }
+
+    /// The link's queue full: keys wait here, in order, are counted for
+    /// the view's note, and go first as soon as there is room - none
+    /// dropped, none overtaken by a later one.
+    #[test]
+    fn input_waits_here_in_order_when_the_link_is_full() {
+        let (p, rx) = pane(2);
+        let typed: Vec<Cmd2> = vec![
+            Cmd2::Text("ab".into()),
+            Cmd2::Key(67),
+            Cmd2::Text("c".into()),
+            Cmd2::Enter { shift: false },
+            Cmd2::Hid(HidCmd::Report([0; crate::hid::KEYBOARD_REPORT])),
+            Cmd2::Text("äö".into()),
+        ];
+        for c in typed.clone() {
+            p.send(c);
+        }
+        // (two went; the rest wait here: "c", Enter, the report, "äö")
+        assert_eq!(p.input_waiting(), 1 + 1 + 1 + 2);
+        let mut got: Vec<Cmd2> = Vec::new();
+        for _ in 0..10 {
+            got.extend(rx.try_iter().map(|x| x.1));
+            p.flush_input();
+        }
+        assert_eq!(got, typed);
+        assert_eq!(p.input_waiting(), 0);
+        // (what is not input goes as before: never held behind keys)
+        p.send(Cmd2::EnterMap(Default::default()));
+        assert!(matches!(rx.try_recv(), Ok((_, Cmd2::EnterMap(_)))));
+    }
+
+    /// A key kept here goes with the time it was typed: the link's limits
+    /// count the wait here too.
+    #[test]
+    fn input_kept_here_keeps_its_time() {
+        let (p, rx) = pane(1);
+        p.send(Cmd2::Text("a".into()));
+        let t = Instant::now();
+        p.send(Cmd2::Text("b".into()));
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let _ = rx.try_recv();
+        p.flush_input();
+        let (at, c) = rx.try_recv().unwrap();
+        assert_eq!(c, Cmd2::Text("b".into()));
+        assert!(at <= t + std::time::Duration::from_millis(5));
+    }
+
+    /// Stopped: what waited here goes with the view.
+    #[test]
+    fn stop_lets_waiting_input_go() {
+        let (mut p, _rx) = pane(1);
+        p.send(Cmd2::Text("a".into()));
+        p.send(Cmd2::Text("b".into()));
+        assert_eq!(p.input_waiting(), 1);
+        p.stop();
+        assert_eq!(p.input_waiting(), 0);
     }
 }

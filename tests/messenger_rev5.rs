@@ -291,11 +291,12 @@ fn a_key_after_a_refusal_never_releases_the_held_enter() {
 
 // ---------------------------------------------------------------- new: M2
 
-/// A piece of the sentence waits > 1 s behind a slow call and is dropped
-/// (chaos BUG-15): the run goes on, the rest and the Enter go - the message
-/// sent is not the one typed ("nicht" is missing).
+/// A piece of the sentence waits > 1 s behind a slow call: typing in a
+/// checked run may wait up to TYPING_QUEUE_EXPIRY (the user's report after
+/// 0.2.1 - typing stopped again and again on a slow phone), so it goes,
+/// whole and in its place: no hole, the Enter after it goes too.
 #[test]
-fn a_dropped_piece_holds_the_rest_and_its_enter() {
+fn a_piece_that_waited_goes_whole_and_in_order() {
     let f = FakeServer::start();
     let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
     let anna = FakeField::chat("com.whatsapp", 1);
@@ -323,6 +324,47 @@ fn a_dropped_piece_holds_the_rest_and_its_enter() {
     g.for_time(Duration::from_millis(200));
     g.events = vec![key_ev(egui::Key::Enter)];
     g.frame();
+    g.until(Duration::from_secs(5), "the Enter", |_| {
+        !enters(&f, id).is_empty()
+    });
+    let t = typed(&f, id, &anna.name);
+    let n = notice(&g, &key);
+    assert_eq!(t, "Ich komme heute nicht mehr vorbei.", "{n:?}");
+    assert_eq!(enters(&f, id), vec![anna.name.clone()]);
+}
+
+/// A piece that waited past TYPING_QUEUE_EXPIRY is dropped (chaos BUG-15
+/// still holds for typing, only later): the rest of the run and its Enter
+/// are held - never a message with a hole (N5-M2).
+#[test]
+fn a_dropped_piece_holds_the_rest_and_its_enter() {
+    use axross_android_buddy::link::TYPING_QUEUE_EXPIRY;
+    let f = FakeServer::start();
+    let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
+    let anna = FakeField::chat("com.whatsapp", 1);
+    g.events = vec![egui::Event::Text("Ich komme heute ".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "first piece", |_| {
+        typed(&f, id, &anna.name) == "Ich komme heute "
+    });
+    {
+        // the phone answers nothing for longer than typing may wait
+        let phone = f.phone(id);
+        let _slow = phone.lock().unwrap();
+        g.app.sessions[&key]
+            .screen
+            .send(Cmd2::ClipboardSet("x".into()));
+        std::thread::sleep(Duration::from_millis(50));
+        g.events = vec![egui::Event::Text("nicht ".into())];
+        g.frame();
+        g.for_time(TYPING_QUEUE_EXPIRY + Duration::from_millis(600));
+    }
+    g.for_time(Duration::from_millis(300));
+    g.events = vec![egui::Event::Text("mehr vorbei.".into())];
+    g.frame();
+    g.for_time(Duration::from_millis(200));
+    g.events = vec![key_ev(egui::Key::Enter)];
+    g.frame();
     g.for_time(Duration::from_millis(1500));
     let t = typed(&f, id, &anna.name);
     let e = enters(&f, id);
@@ -330,9 +372,8 @@ fn a_dropped_piece_holds_the_rest_and_its_enter() {
     eprintln!("anna={t:?} enters={e:?} notice={n:?}");
     assert_eq!(t, "Ich komme heute ", "nothing after the hole is typed");
     assert!(
-        n.as_ref()
-            .is_some_and(|(m, _)| m.contains("dropped") && m.contains("Enter is held")),
-        "{n:?}"
+        g.app.sessions[&key].screen.typing_held,
+        "the view says typing is held"
     );
     assert!(
         e.is_empty(),

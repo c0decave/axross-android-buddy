@@ -295,6 +295,11 @@ pub fn keep_awake(s: &Session, on: bool) -> Result<(), Error> {
 
 /// `window.foreground`: the app whose window is active ("" when unknown).
 pub fn foreground(s: &Session) -> Result<String, Error> {
+    foreground_via(&s.caller())
+}
+
+/// [`foreground`] from another thread than the session's owner.
+pub fn foreground_via(s: &crate::Caller) -> Result<String, Error> {
     let v = s.call("window.foreground", json!({}), QUICK)?;
     Ok(v.get("package")
         .and_then(Value::as_str)

@@ -17,4 +17,4 @@ pub mod setup;
 
 pub use auth::Token;
 pub use frame::{MediaFrame, MediaType};
-pub use session::{Error, Event, Hello, Session};
+pub use session::{Caller, Error, Event, Hello, Session};

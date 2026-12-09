@@ -679,9 +679,10 @@ written fresh, and goes further.
     function keys, Ctrl and Alt). A large scrollback with search
     (Ctrl+Shift+F), selection by word and by line, and copy.
   - **Root shell (su):** offered only when root is found, opened only on
-    your click, and marked red.
+    your click - also after a reconnect - and marked red.
   - **App shell (run-as):** for a debuggable app, from the Apps tab.
-  - **Pastes:** a paste of several lines asks first.
+  - **Pastes:** a paste with a line break or a control character (^O
+    runs a line in mksh) asks first, every line shown whole.
   - **Dropping a file** copies it to /sdcard/Download and types its path
     (no Enter).
   - **Recording to a file** is opt-in and marked "● REC".

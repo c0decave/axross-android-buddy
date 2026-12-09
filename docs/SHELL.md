@@ -1,6 +1,8 @@
 # The shell (0.3.0): a real terminal for the phone
 
-Status: design for 0.3.0, written before the code (branch `shell-030`).
+Status: design for 0.3.0, written before the code (branch `shell-030`);
+brought in line with the review of 2026-12-09 (/work/review-buddy-shell-030.md,
+findings H1-H4, M1-M5, L1-L5 - see section 6).
 User request, 2026-12-09: "fuer android buddy - full blown shell support
 einbauen mit allen features" (full-blown shell support, with all the
 features).
@@ -54,7 +56,12 @@ root and app shells. The old mode stays as "Run command".
   lock and reviewed. No I/O and no threads.
 - **The GUI** (src/ui/shell/): it owns each tab's `Term` and feeds it in
   `App::logic` within a time budget (`FEED_BUDGET`, 3 ms a frame across
-  all tabs; the rest waits in the pipe). It draws only the visible rows.
+  all tabs; the rest waits in the pipe). The budget is charged by work,
+  not by bytes: every operation of the emulator counts the cells it
+  touches, `Term::advance_budget` stops right after the operation that
+  used up a quantum (32 Ki cells), and the clock is looked at between
+  quanta - a few bytes such as `ESC[2J` can cost a screen, and no piece
+  of output is fed whole any more (review H1). It draws only the visible rows.
   Each row's galley is cached under the row's generation, so a row is laid
   out again only when it changed. Glyphs come from egui's font atlas.
   Nothing on the GUI thread blocks (`scripts/check_gui_thread.py`): input
@@ -110,16 +117,29 @@ The emulator implements:
   default, 1005, 1006 (SGR) and 1015, focus events (1004), cursor visible
   (25), cursor style and blink (DECSCUSR, 12), reverse video (5) and
   alternate scroll (1007, on by default).
-- **Answers:** DA1, DA2, DSR 5 and 6 (CPR), and DECRQM for the modes
-  above.
+- **Answers:** DA1, DA2 (`>41;380;0c`, as a current xterm: an old
+  patch level made vim fall back to the X10 mouse encoding - review L4),
+  DSR 5 and 6 (CPR), and DECRQM for the modes above. At most 4 KiB of
+  answers wait between two takes, and the GUI drops answers while 64 KiB
+  wait for the phone; both drops are counted and said in the tab (a
+  program that floods queries and never reads cannot grow memory -
+  review M3).
 - **Never answered or done, for security:** title reports (CSI 21 t),
   colour queries (OSC 4/10/11 queries), OSC 52 clipboard access, and
   font and window manipulation. A phone's output can neither read this
   computer's clipboard nor type into it.
 - **OSC 0/1/2 window title:** shown as the tab's name, cleaned and cut to
   80 characters.
+- **Bounded work (review H1):** no operation costs more than about two
+  screens of cells (measured: at most 2 Mi cells, ~20 ms at 1000x1000,
+  the largest grid; the window's grid at 8 pt on a 4K screen is about a
+  tenth of it). REP repeats at most one line; SU, SD, IL and DL rotate
+  the region's rows once and blank the rows that came round, whatever
+  their count; ED, DECALN and the alternate screen's clear write every
+  cell once (rows x cols) - they are charged that.
 - **Scrollback:** a configurable limit (default 10 000 lines, at most
-  200 000). Trailing blank cells are trimmed as a row leaves the screen.
+  200 000), and at most 4 Mi cells (64 MiB) whichever comes first:
+  a scrollback of full coloured rows is cut by its cells (review L3). Trailing blank cells are trimmed as a row leaves the screen.
   Line ids are absolute (`u64`), so a selection or a search match keeps
   its place while old lines are trimmed. While the view is scrolled back
   it stays on its lines as output comes in. The alternate screen has no
@@ -130,8 +150,12 @@ The emulator implements:
   click). The copied text joins soft-wrapped rows and drops trailing
   blanks.
 - **Search:** plain text, with or without case, forwards and backwards
-  from a point. It covers the scrollback and the screen, and a match may
-  cross a soft wrap.
+  from a point, in steps (`Searcher`, `search_step`) so the GUI runs a
+  few rows a frame. A row is looked at with the query's length of the
+  rows after it (a match may cross a soft wrap); a line that is never
+  broken (base64, minified code) costs per row what any line does. KMP:
+  linear whatever the query, which is cut at 256 characters. The
+  highlights look at the rows shown only (review H2).
 - **Encoding:** keys (both cursor modes, xterm modifier parameters,
   Ctrl and Alt combos, F1–F12, Home, End, PgUp, PgDn, Insert, Delete,
   BackTab), paste (bracketed or not: a `ESC[201~` inside a paste is
@@ -149,24 +173,48 @@ The emulator implements:
      offers Restart.
    - Reconnect: when the selected phone comes back and its identity
      (serialno, fingerprint, android_id) is the one before, its tabs
-     carry over with their scrollback. The ones that were live start a
-     new session, marked by a "reconnected" line. A different phone under
-     the same serial gets none of it: the existing identity check of
-     chaos BUG-10 decides, and the shell never mixes devices.
+     carry over with their scrollback. The plain and app tabs that were
+     live start a new session, marked by a "reconnected" line. A root
+     tab does not: it says "the root session ended" and offers "Open
+     root shell again" - su runs only on that click (review H4). A
+     different phone under the same serial gets none of it: the existing
+     identity check of chaos BUG-10 decides, and the shell never mixes
+     devices. A phone that comes back while another phone is shown keeps
+     its tabs ended, with Restart.
 2. **VT emulator:** as in section 2.
 3. **Input.**
    - Every key with Ctrl and Alt, the function keys, Home, End, PgUp,
      PgDn and the arrows in both cursor modes. IME and typed text arrive
      as egui's Text events.
    - egui turns Ctrl+C, Ctrl+X and Ctrl+V into Copy, Cut and Paste. In
-     the terminal, Ctrl+C sends ^C and Ctrl+X sends ^X, and Ctrl+V,
-     Shift+Insert and Ctrl+Shift+V paste (Ctrl+Shift+V asks egui for the
-     clipboard).
+     the terminal, Ctrl+C sends ^C and Ctrl+X sends ^X, and Ctrl+V and
+     Ctrl+Shift+V paste (Ctrl+Shift+V asks egui for the clipboard).
+     Shift+Insert pastes on every platform. A setting makes Ctrl+V send
+     ^V (vim's block selection, the shell's quoted insert) - Ctrl+Shift+V
+     and Shift+Insert paste then. The context menu's "Send key" sends
+     ^V, ^C, ^Z, ^\\, ^Q, ^S and Esc whatever the platform keeps.
+   - Windows: egui turns Ctrl+Insert into Copy and Shift+Delete into Cut
+     too. With a selection, Copy copies (as Windows Terminal does), else
+     it is ^C; a Cut with Shift held is Shift+Delete.
    - Ctrl+Shift+C copies the selection. On macOS, Cmd+C and Cmd+V copy
-     and paste, and Ctrl+C is ^C.
-   - A paste of several lines asks first and shows them (the count, and
-     the first 12 lines). A paste is sent bracketed when the program
-     turned 2004 on. A paste of more than 1 MiB is refused.
+     and paste, and Ctrl+C is ^C. "Option as Meta" (a setting, off by
+     default) makes Option send ESC and the key there.
+   - Ctrl+Alt+key is Meta+Ctrl (ESC and the control character). On
+     Windows Ctrl+Alt is AltGr too: it is sent only when no text follows
+     within a frame.
+   - While a terminal has the focus, the window's keys (Ctrl+K, Ctrl+P,
+     F1, Alt/Ctrl+digits) and its zoom keys (Ctrl+0, Ctrl+=, Ctrl+-) are
+     the phone's; Ctrl+Shift+E leaves the terminal. Ctrl+Q still asks to
+     quit. Not reachable: the keypad's own keys (egui has none), F13-F24.
+   - **The paste question** (reviews H3, M1): a paste asks first when it
+     has a line break (CR, LF or CRLF) or any control character but Tab
+     - ^O runs the line in mksh and bash, ESC drives vi. It says how many
+     lines it is and how many of them end in a line break (each runs),
+     names the control characters (^O, ^[, ^?, <U+0085>) and shows every
+     line whole - a long one goes on over several rows, in a list that
+     scrolls. A middle click's paste always asks. A paste is sent
+     bracketed when the program turned 2004 on (a `ESC[201~` inside it
+     removed). A paste of more than 1 MiB is refused.
 4. **Scrollback.** The limit is set in the display settings. The wheel and
    the touchpad scroll it (the touchpad's fine delta is added up), and so
    do Shift+PgUp, Shift+PgDn, Shift+Home and Shift+End. In the alternate
@@ -175,9 +223,11 @@ The emulator implements:
 5. **Selection and copy.**
    - A drag selects (mouse reporting takes the mouse, and Shift goes
      around it), a double click selects a word, a triple click a line.
-   - Copy and Paste are in the context menu. Ctrl+Shift+F opens the
-     search bar (Enter next, Shift+Enter previous, case toggle, the
-     match count and highlights).
+   - Copy and Paste are in the context menu. A selection of more than
+     2000 lines is copied over the next frames (3 ms each, at most
+     32 MiB). Ctrl+Shift+F opens the search bar (Enter next, Shift+Enter
+     previous, case toggle, highlights); a search runs 3 ms a frame and
+     says "searching…" (review H2).
 6. **Tabs.**
    - Each phone has its own tabs. A tab's label names the phone (its
      colour and model) and the shell type. Several phones each keep their
@@ -192,9 +242,15 @@ The emulator implements:
      on a worker the way the Boot and root tab does it: a `su` at one of
      `bootroot::SU_PATHS`, or a root app of `bootroot::ROOT_APPS`. It
      opens only on the user's click: no auto-escalation, no `su -c`
-     behind the user's back. A root tab has a red "ROOT" marker. A plain
-     tab whose prompt line ends in `# ` also gets a red "root prompt"
-     marker, since the user typed `su` there.
+     behind the user's back. A root tab has a red "ROOT" marker.
+   - **ROOT in a plain tab** (review M2) is the tab's state, not its
+     prompt: it is set when the user typed `su` (not `su -c`) and a root
+     prompt (`#`) followed, and cleared only when the user typed `exit`
+     (or ^D on an empty line) and a user prompt (`$`) followed. A prompt
+     alone, which a program can draw, neither sets nor clears it; it
+     stays while a command is typed and in full-screen programs. (No
+     `id` is run in the user's shell to check it: that would type into
+     it.)
    - **App:** `run-as <package>`, with the package name checked
      (Android's package-name rule). It is started from the Apps tab
      ("App shell (run-as)") or from the new-tab menu. It is probed first
@@ -212,11 +268,17 @@ The emulator implements:
 9. **History and snippets.**
    - **History:** commands from Run command, and the line after the
      prompt when Enter is pressed in a terminal outside the alternate
-     screen. It is kept in memory for the run, per tab.
+     screen on a line the user typed something on (never a line the
+     phone drew alone). It is kept in memory for the run, per phone (all
+     its tabs).
    - **Saved history:** off by default (`shell_history`). When on, it is
-     kept per phone, keyed by the hash the log uses for the phone (never
-     the serial), in `shell-history.json` beside the settings (at most
-     500 commands per phone, written by a worker).
+     kept per phone in `shell-history.json` beside the settings (0600;
+     at most 500 commands per phone, written by a worker), keyed by the
+     phone's identity - serialno, build fingerprint and android_id, as
+     the reconnect check compares them - hashed (SHA-256) with this
+     installation's random salt (settings.json), so two phones sharing a
+     serial have two histories and a key cannot be confirmed by hashing
+     guessed serials (review L1).
    - **Privacy mode:** keeps none, neither in memory nor on disk, and
      says so.
    - **Clear history** removes this phone's history from memory and from
@@ -231,21 +293,27 @@ The emulator implements:
       Quoting is POSIX single quoting, so a name with spaces or `'` stays
       one word.
     - A folder is pushed whole and its path typed.
+    - Never into a full-screen program: a drop while one runs is refused,
+      and a path whose push ends while one runs is said, not typed.
 11. **Session logging.**
     - Opt-in, per tab: "Record to file…" with a path field that suggests
       `<PC folder>/shell-<model>-<time>.log`.
     - The file is created new: an existing file is never overwritten
       (the user picks another name). It is written by a worker. The log
       holds the raw output, as `script(1)` writes it.
-    - A red "● REC" marker shows on the tab and the terminal while it
+    - The file is created 0600 on Unix (review M5; on Windows it gets the
+      folder's permissions - the user's profile is private by default).
+    - A red "● REC" marker shows on the tab and on the terminal while it
       records. It is never on by default and never carried over a restart
-      of the program.
+      of the program. Privacy mode stops a recording and refuses a new one.
 12. **Run command:** the old one-shot mode as a sub-mode. Output and
     errors stay apart, the exit status shows, and Cancel works.
 13. **Accessibility.**
-    - The terminal is one widget for accesskit (role: a multi-line text
-      area). Its value is the screen's text (or the selected text), and
-      its name is the tab's label.
+    - The terminal is one widget for accesskit (role: Terminal). Its value
+      is the text of the rows shown, made once per change - never the
+      scrollback or a selection of it (review H2) - and its name is the
+      tab's label.
+    - The bell flashes the terminal's edge (not with reduced motion).
     - The tab bar is buttons, reachable with Tab, and the keys of item 6
       move between tabs.
     - The keyboard sheet (F1) lists the shell's keys.
@@ -256,8 +324,14 @@ The emulator implements:
   capped at 1 MiB and typed keys are tiny. Output is a bounded pipe.
   Feeding the emulator has a time budget per frame, and the frame
   budgets of tests/gui.rs hold under a flood.
-- Memory: the scrollback is capped (lines × trimmed rows). A tab whose
-  view is not shown is still fed, so the phone's program never stalls.
+- No work on the GUI thread scales with the scrollback or with what an
+  escape sequence asks for: feeding is charged by work, search and large
+  copies run in steps, the highlights and the screen reader's text cover
+  the rows shown (review H1, H2).
+- Memory: a tab's scrollback holds at most 200 000 lines and 4 Mi cells
+  (64 MiB) - with its two screens (at most rows x cols each) and 12 tabs
+  per phone. A tab whose view is not shown is still fed, so the phone's
+  program never stalls. The terminal's answers are bounded (section 2).
 - Nothing typed or shown in a shell is logged by the program's own log
   (src/logfile.rs), only the session's start and end and the status.
   History follows privacy mode.
@@ -305,11 +379,49 @@ The emulator implements:
   into the terminal widget, the paste question, tab keys, the
   accessibility node, and frame budgets under a flood of output (the
   WAIT_SLACK rule).
-- **Mutation checks of the guards:** each guard is broken by hand and the
-  test that catches it is named in the commit:
-  - the paste bracket strip;
-  - the package-name check;
-  - the identity check on reconnect;
-  - privacy keeps no history;
-  - logging off by default;
-  - the feed budget.
+- **Mutation checks of the guards** (each broken alone, the named tests
+  run; scratchpad scripts `mutate.py`, `mutate2.py`):
+  - first round: the paste bracket strip, the package-name check, the
+    identity check on reconnect, privacy keeps no history, history off by
+    default, no root without a click, a dropped path without Enter, Alt's
+    text not typed twice - caught. The feed budget's deadline check was
+    claimed here as checked, but the benign flood did not catch its
+    removal (review M15): it is checked now by the hostile floods of
+    tests/gui.rs (see section 6).
+  - second round (after the review): see section 6.
+
+## 6. The review of 2026-12-09
+
+The independent review (NO-SHIP, 6/10) found the following; each is fixed
+and tested:
+
+- **H1** hostile output froze the GUI (REP, SU, DECALN, IL/DL, ED cost up
+  to 874 ms a 16 KiB piece): work-charged feeding, REP one line, rotated
+  scrolling; tests: buddy-term `every_operation_costs_at_most_a_few_screens`,
+  `the_budget_is_charged_per_operation`, `rep_is_one_line_at_most`;
+  tests/gui.rs `hostile_output_stays_within_the_frame_budget`.
+- **H2** search, highlights, Select all and the screen reader's text were
+  whole-scrollback work per keystroke or frame: stepped search, row
+  windows, KMP, the 256-character cap, view-only highlights and
+  accessibility text, copies over frames; test:
+  `search_and_select_all_on_a_full_scrollback_stay_within_the_frame_budget`.
+- **H3** the paste question missed control characters; **M1** it cut
+  lines and missed CR: section 3.3; tests `pastes_that_ask_and_how_they_show`,
+  `control_characters_in_a_paste_ask_and_show`.
+- **H4** a reconnect ran su again: `a_root_shell_is_not_started_again_by_a_reconnect`.
+- **M2** the root marker followed the prompt: section 3.7;
+  `root_is_marked_offered_only_when_found_and_never_started_alone`.
+- **M3** answers could pile up: section 2; `answers_are_bounded`,
+  `answers_to_a_query_flood_are_bounded`.
+- **M4** ICH on a wide character left a lone half: `inserting_onto_a_wide_character`
+  and the pairing invariant in the fuzz.
+- **M5** recordings were world-readable: 0600, checked in the recording test.
+- **L1** history keyed by the serial's hash; **L2** keys (section 3.3);
+  **L3** scrollback memory; **L4** DA2, the pending piece's offset, the
+  bell, REC on the terminal, privacy and recording, per-phone history,
+  history from typed lines, drops into full-screen programs; **L5** the
+  middle click's paste asks.
+- Mutation survivors of the review, now caught: M7 (REP cap), M9
+  (history 0600), M11 (1 MiB paste cap), M13 (root shell offered without
+  root), M15 (the feed budget: by the hostile floods), M18 (answers
+  reaching the phone, `the_terminals_answers_reach_the_phone`).

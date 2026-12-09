@@ -46,8 +46,21 @@ struct T {
 /// connections, stalled the runner's loopback for minutes).
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// One job runtime for every test of this binary (its worker threads kept
+/// from test to test: on the Windows runners each new thread takes about a
+/// second to start - CI run 48282743125).
+fn one_runtime() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let rt = buddy_rt::Runtime::start(buddy_rt::Limits::default(), None).expect("runtime");
+        axross_android_buddy::jobs::use_runtime(&rt);
+        let _ = rt.detach();
+    });
+}
+
 fn setup(name: &str, phone: Phone) -> T {
     let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    one_runtime();
     // (the smallest socket buffers on both ends, as on Windows: a side
     // that writes without reading deadlocks here too)
     buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);

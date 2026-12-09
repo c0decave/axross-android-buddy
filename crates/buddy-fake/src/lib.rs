@@ -124,12 +124,14 @@ struct Shared {
 type Job = Box<dyn FnOnce() + Send>;
 
 /// The connections' threads, on Windows kept and reused: a thread is
-/// started only when none waits (on the Windows runners a new thread took
-/// 1.4-2.5 s to start - CI run 48067402326 - and every connection paid it). Each job
-/// sent has a waiting thread claimed for it first, so a long connection
-/// (a stream, track-devices) never holds up another. A thread idle for
-/// [`Pool::IDLE`] ends; all end with the server (its accept loop drops
-/// the sender).
+/// started only when none waits (on the Windows runners a new thread takes
+/// 0.6-1.6 s to start - a bare spawn and join measured in CI run
+/// 48282743125, and every connection paid it). One pool for every fake
+/// server of the process: a test's server finds the threads the tests
+/// before it started. Each job sent has a waiting thread claimed for it
+/// first, so a long connection (a stream, track-devices) never holds up
+/// another. A thread idle for [`Pool::IDLE`] ends. (The leak tests count
+/// threads on Linux only, where a connection has a thread of its own.)
 struct Pool {
     tx: crossbeam_channel::Sender<Job>,
     rx: crossbeam_channel::Receiver<Job>,
@@ -137,9 +139,15 @@ struct Pool {
 }
 
 impl Pool {
-    /// How long a thread waits for a connection before it ends (no
-    /// thread outlives its work for long: the leak tests count them).
-    const IDLE: Duration = Duration::from_millis(500);
+    /// How long a thread waits for a connection before it ends: long - a
+    /// start costs seconds on the Windows runners.
+    const IDLE: Duration = Duration::from_secs(120);
+
+    /// The process's pool (Windows).
+    fn shared() -> &'static Pool {
+        static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+        POOL.get_or_init(Pool::new)
+    }
 
     fn new() -> Pool {
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -295,7 +303,7 @@ impl FakeServer {
         thread::Builder::new()
             .name("fake-adb-accept".into())
             .spawn(move || {
-                let pool = Pool::new();
+                let pool = Pool::shared();
                 for conn in listener.incoming() {
                     if s.stop.load(Ordering::SeqCst) {
                         break;

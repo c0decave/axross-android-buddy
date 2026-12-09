@@ -12,6 +12,16 @@ the phone. The user's decisions (2026-12-09):
 - **Retention:** until the user deletes it, per phone. Forgetting a phone
   deletes its cache and its key. The cache can be cleared at any time.
 
+**Threat model.** The cache protects the data against offline access to
+the file: a backup, a copied or stolen disk without the login secret,
+another user of the computer. It does not protect against malware running
+as the same user: any process of the user can ask the Secret Service or
+Credential Manager for the key (the macOS Keychain's per-app access list
+is the strongest of the three), and with GNOME auto-login and an empty
+keyring password the key is effectively on disk. Rolling the whole file
+back to an older, consistent state is not told (the phone is the truth;
+the next sync repairs it).
+
 Code: `crates/buddy-cache` (published as `axross-buddy-cache`), used by
 `src/messages.rs` (the Messages worker), `src/calllog.rs` (the call log)
 and the Settings page (Privacy and messages → Local cache).
@@ -40,7 +50,7 @@ meta (name TEXT PRIMARY KEY, blob BLOB NOT NULL)
 items(tbl INTEGER NOT NULL, grp BLOB NOT NULL, rk BLOB NOT NULL, blob BLOB NOT NULL,
       PRIMARY KEY (tbl, rk)) WITHOUT ROWID
 CREATE INDEX items_grp ON items (tbl, grp)            -- schema 2
-PRAGMA application_id = 0x42444331 ('BDC1'); PRAGMA user_version = 2
+PRAGMA application_id = 0x42444331 ('BDC1'); PRAGMA user_version = 3
 ```
 
 - `tbl`: what the row is - 1 conversation (with its sync state), 2
@@ -51,16 +61,26 @@ PRAGMA application_id = 0x42444331 ('BDC1'); PRAGMA user_version = 2
   conversation a message is in (empty for others) - the one lookup buddy
   needs, "the messages of conversation N", without the conversation's id
   in the file.
-- `blob` = `01` ‖ nonce (12 random bytes) ‖ ChaCha20-Poly1305(plaintext),
-  associated data `"axross-buddy-cache v1" ‖ device id ‖ tbl ‖ rk`. A row
-  copied to another row key, another table or another phone's file fails
-  authentication.
+- `blob` = `02` ‖ nonce (12 random bytes) ‖ ChaCha20-Poly1305(plaintext),
+  associated data `"axross-buddy-cache v2" ‖ format ‖ device id ‖ tbl ‖ rk
+  ‖ grp` (each length-prefixed). A row copied to another row key, another
+  table, another conversation or another phone's file fails
+  authentication. Format 1 (no group bound; 0.3.0's first files) is read
+  once, by the migration to schema 3, and sealed again.
+- **Manifests:** each group (a conversation's messages; a table's rows
+  without a group) has a sealed `meta` row `m:<tbl>:<grp>` holding the
+  SHA-256 of its row keys and of each row's blob, written in the same
+  transaction. A row rolled back to an older blob of itself, a row
+  deleted or copied in is told at the next read of its group: the file is
+  reported damaged and deleted.
 - The plaintext is the row as JSON (buddy's own model types: serde),
   padded with spaces to a multiple of 64 bytes (a body's length is not
   told to the byte).
 - `meta`: `check` (a known text sealed under the key: a wrong or lost key
   is told from a damaged file), `label` (the phone's model and serial for
-  the Settings list - sealed too).
+  the Settings list - sealed too), the manifests.
+- The cached types read fields added later as their defaults
+  (`#[serde(default)]`): an upgrade that adds a field never wipes a cache.
 
 Phone numbers, names, texts, dates, ids of the phone's rows: none in the
 clear. What the file tells: how many rows of each kind, how many messages
@@ -68,11 +88,31 @@ each (unnamed) conversation has, and sizes in steps of 64 bytes.
 
 **File and folder.** `<data>/axross-android-buddy/cache/<device id>.db`
 (`<data>`: `BUDDY_STATE_DIR`, else the user's local data folder, as the
-outbox). The folder 0700, the database created 0600 before SQLite opens
-it; SQLite gives its `-wal` and `-shm` files the database's mode. On
-Windows the folder gets a protected DACL: full control for its owner
-(`OW`) and SYSTEM only, nothing inherited. `PRAGMA secure_delete = ON`:
-a deleted row's bytes are overwritten.
+outbox), beside a lock file `<device id>.lock`.
+
+- Unix: the folder 0700, checked with lstat to be a folder (never a link)
+  owned by this user; the database created 0600 (`O_NOFOLLOW`) before
+  SQLite opens it with `SQLITE_OPEN_NOFOLLOW`; SQLite gives its `-wal` and
+  `-shm` files the database's mode; an existing file of a looser mode is
+  made 0600.
+- Windows: the folder's owner is set to this user (the process token's
+  SID - an elevated start would otherwise make it the Administrators
+  group's) and its DACL to this user and SYSTEM, protected (nothing
+  inherited). A folder whose owner can't be set is refused with a message.
+- **One process per phone:** the lock file is held (`File::try_lock`)
+  while the file is open; another window gets no cache for that phone.
+  A handle whose file was deleted or replaced by another process (device
+  and inode compared) goes stale.
+- **SQLite hardened:** `SQLITE_DBCONFIG_DEFENSIVE` on, `TRUSTED_SCHEMA`,
+  triggers and views off, extension loading off (libsqlite3-sys compiles
+  it in; SQL's `load_extension()` answers "not authorized"); the file
+  must hold exactly buddy's tables and indexes (a planted trigger or view:
+  refused). The SQLite linked is checked by its source id in the tests.
+- **Deletes:** `secure_delete` overwrites deleted rows in the database
+  file; after every delete the log is checkpointed and truncated
+  (`wal_checkpoint(TRUNCATE)`, `journal_size_limit = 0`), and on close.
+  What the file system keeps of freed blocks is out of reach: the real
+  deletion is Clear and Forget, which delete the key first.
 
 **Device id.** `SHA-256("axross-buddy-cache\n" ‖ ro.serialno ‖ "\n" ‖
 android_id)`, the first 16 bytes in hex: the phone's own serial and its
@@ -96,9 +136,23 @@ ChaCha20-Poly1305 key (`enc`) and the HMAC key for row keys (`idx`).
 - **No keyring** (no Secret Service on the bus, no D-Bus, the call times
   out after 5 s, an OS without one) or a **locked** one: the cache is OFF
   and the Messages tab and Settings say why. There is never a key on disk.
+  After such a failure the keyring is asked again only on the user's
+  Reload, never at each connect.
+- **Secret Service:** items carry `xdg:schema`
+  `io.github.c0decave.AxrossAndroidBuddy.CacheKey`. A search that finds
+  nothing while any collection is locked is "locked", never "no key"
+  (KeePassXC and KWallet hide a locked database's items). Several items
+  for one phone (one left in another collection): each is tried against
+  the file's check row; the one that opens it is used.
+- **macOS:** the item is `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`
+  (readable only while the Mac is unlocked, never synced to another Mac);
+  a keychain that refuses the attribute gets it without (the login
+  keychain is this Mac's anyway).
 - **Key lost** (the keyring was reset, the entry deleted) or **another
-  key**: the `check` row fails → the file is deleted, a new key made, and
-  the next sync reads everything again.
+  key**: no key opens the file → a new key is made and **stored first**;
+  only once the keyring took it is the old file deleted and the phone read
+  again. A keyring that refuses the new key leaves the file as it is - no
+  wipe, no wipe loop.
 - The keyring is only ever called on workers.
 
 ## 3. Sync
@@ -108,12 +162,12 @@ kept up to date:
 
 | List | Phone side | Incremental rule | Deletes and edits |
 |---|---|---|---|
-| Conversations | `threads.list` (paged, newest first; `date`, `message_count`) | read whole every time (one call per 250); each conversation's fingerprint `(date, message_count)` compared with the cached one | a conversation missing from a complete listing is deleted with its messages |
+| Conversations | `threads.list` (paged, newest first; `date`, `message_count`) | read whole every time (one call per 250); each conversation's fingerprint `(date, message_count)` compared with the cached one; only rows that changed are written | a conversation missing from a complete listing is marked, and deleted with its messages only when a **later** complete listing lacks it too (a glitch that lists none, a conversation skipped while the pages moved) |
 | Messages | `messages.list` (cursor, newest first: date, kind, id) | only conversations whose fingerprint changed; pages read newest first **until one reaches a message already cached** | count check: phone's count change ≠ new messages read → the conversation is read again whole and replaced; in the pages read, cached messages missing are deleted and the others overwritten (status edits of recent messages) |
-| Contacts | `contacts.list` (offset, by name; no change marker) | shown from the cache at once; read again whole (one call per 500) and replaced | replace |
-| Call log | `calls.list` (offset, newest first; `total`) | pages until one reaches a cached call (same id and date) | `total` ≠ cached + new → read whole and replace |
-| RCS: chat copy | `chats.list` (ids rising, newest first, `before`) | pages until an id at or below the newest cached | `kept` ≠ cached count → read whole and replace |
-| RCS: Google Messages (root) | the user's "Read Google Messages" click: a copy of `bugle_db` | the copy is whole by nature; its conversations and messages replace the cached ones | replace |
+| Contacts | `contacts.list` (offset, by name; no change marker) | shown from the cache at once; read again whole (one call per 500) and replaced | replace - a read of none or of less than half of what is kept only when the next read agrees |
+| Call log | `calls.list` (offset, newest first; `total`) | pages until one reaches a cached call (same id and date); above the cap (100 000) the newest are kept and it stays incremental | `total` ≠ last total + new → read whole; a whole read that is not `total` long changes nothing |
+| RCS: chat copy | `chats.list` (ids rising, newest first, `before`) | pages until an id at or below the newest cached (cap 5000, as the tab) | `kept` ≠ last kept + new → read whole and replace (same guards) |
+| RCS: Google Messages (root) | the user's "Read Google Messages" click: a copy of `bugle_db` | the copy is whole by nature; its conversations and messages replace the cached ones | replace - a read of less than half only when the next agrees |
 
 The Messages tab shows the cached lists at once ("From cache · last
 synced …"), connects, then syncs: the conversation list, then the open
@@ -124,29 +178,46 @@ what changed. A conversation opened is served from the cache when it is
 complete and its fingerprint is the phone's - no `messages.list` at all.
 
 Reconciliation runs on every conversation listing (at connect, on
-Reload, after the phone's `messages.changed`). **Full re-check** (Settings
-→ Local cache, or the tab's menu) reads everything again and replaces it.
-Known limit: an edit that changes neither a conversation's date nor its
-count (a status of an old message) is seen at the next full re-check.
+Reload, after the phone's `messages.changed`). On every change and Reload
+the **open conversation's newest page (50) is read again** whatever its
+fingerprint: a status, read or delivery change moves neither date nor
+count. A conversation whose read fails stays marked: the strip says "N
+conversations not synced", "last synced" keeps its time, and opening it
+reads it from the phone. **Full re-check** (Settings → Local cache) reads
+everything again and replaces it. Known limit: an edit deep in an old
+conversation that moves neither date nor count is seen at the next full
+re-check.
 
 ## 4. Lifecycle
 
-- **Privacy mode on:** no reads, no writes; the worker drops its handle.
-  Settings and the privacy strip offer to clear the caches.
-- **The switch "Keep an encrypted local cache"** (Settings, on by default):
-  off → no cache, the same offer.
-- **Clear:** per phone, or all phones; each behind a confirmation. Order:
-  the key out of the keyring first (what is left of the file is unreadable
-  from then on), then the database and its `-wal`, `-shm`, `-journal`.
-- **Forget a phone:** Settings → Local cache lists the cached phones (model
-  and serial, decrypted on a worker); Forget deletes its cache and its key.
-  Forgetting a Wi-Fi phone (Connect over Wi-Fi → Forget) forgets its cache
-  too.
+- **Privacy mode on, or the switch off:** the program sets a block on the
+  cache on every frame (`Cache::block`, lock-free); the cache itself then
+  refuses every read, write and keyring call, closes the open files at
+  their next use, and opens nothing - whatever tab is shown, for every
+  phone's worker and for the call-log and RCS jobs already running.
+  Settings lists the phones by their file names only (hashes, sizes): no
+  label is decrypted, no keyring asked. Clear and Forget, explicit acts,
+  still delete (keys and files) - and nothing is made again meanwhile.
+- **The switch "Keep an encrypted local cache"** (Settings, on by default).
+- **Clear every phone's cache:** behind a confirmation that says it is
+  filled again at the next sync while the cache is on; **Clear and turn
+  the cache off** stops that. Order: the key out of the keyring first
+  (what is left of the file is unreadable from then on), then the database
+  and its `-wal`, `-shm`, `-journal` and lock.
+- **Forget a phone:** Settings → Local cache lists the cached phones;
+  Forget deletes its cache and its key, and the phone's cache is not made
+  again this run - even while it stays connected - until it connects anew
+  or the switch is turned on again. Forgetting a Wi-Fi phone (Connect
+  over Wi-Fi → Forget) forgets its cache by its cache id (noted when its
+  cache was opened) - never by a serial, which twins may share.
 - **Schema:** `user_version`; migrations run in a transaction, one step
-  each (1 → 2 adds the group index). A file of a newer schema, a foreign
-  `application_id`, a failing `PRAGMA quick_check`, SQLite's NOTADB or
-  CORRUPT, or a row that fails authentication: the file is deleted and the
-  phone read again (it is a cache). The key stays unless it is the cause.
+  each (1 → 2 adds the group index, 2 → 3 seals every row again with its
+  group bound and writes the manifests). A foreign `application_id`,
+  other objects in the file, a failing `PRAGMA quick_check`, SQLite's
+  NOTADB or CORRUPT, a row or manifest that fails: the file is deleted and
+  the phone read again (it is a cache); the key stays. A file of a
+  **newer** schema (a newer buddy's) is left alone: no cache for that
+  phone in this build.
 
 ## 5. Concurrency
 
@@ -154,10 +225,10 @@ count (a status of an old message) is seen at the next full re-check.
   call-log job and a settings job call it (`scripts/check_gui_thread.py`
   flags `buddy_cache::` calls and the keyring's calls outside workers).
 - One `Cache` per process holds each phone's open database behind a mutex
-  (one connection, one writer); WAL mode, `busy_timeout` 5 s for a second
-  process. Clear and Forget close the connection under the same mutex
-  before deleting; a worker that held the phone's handle opens again (and
-  makes a new key) only through the `Cache`, never with a stale key.
+  (one connection, one writer) and its lock file (one process). Clear and
+  Forget close the connection under the same mutex before deleting; a
+  worker that held the phone's handle opens again only through the
+  `Cache`, never with a stale key.
 
 ## 6. What is never done
 

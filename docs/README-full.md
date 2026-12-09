@@ -824,21 +824,35 @@ new is read from the phone. The design: [CACHE](CACHE.md).
 - **Incremental:** a conversation is read again only when its date or
   its message count on the phone moved, and then only its newest page
   until a kept message; a count that does not add up (a delete further
-  back) reads it whole. The call log is read until a kept call, the chat
-  copy until a kept id. Contacts are read whole (the phone gives no change
-  marker) but shown from the cache at once.
+  back) reads it whole. The open conversation's newest 50 messages are
+  read again on every change, so a status or read change shows at once.
+  The call log is read until a kept call, the chat copy until a kept id.
+  Contacts are read whole (the phone gives no change marker) but shown
+  from the cache at once.
+- **Never stale as current:** a conversation whose read failed is marked
+  ("1 conversation not synced"); a conversation missing from one listing
+  goes only when a second lacks it too; a list read far shorter than the
+  kept one is taken only when the next read agrees.
 - **Marked:** "From cache, last synced …" while what is shown came from
   the cache, and "syncing 12 of 340 conversations" while a sync runs.
-- **Privacy mode:** nothing is read from or written to the cache.
+- **Privacy mode:** nothing is read from or written to the cache, and the
+  keyring is not asked - for every phone and every running read, whatever
+  page is shown. Settings then lists the cached phones by their file
+  names only.
 - **Settings → Privacy and messages → Local cache:** the switch (on by
   default), the phones with a cache, **Forget…** per phone (its cache and
-  its key), **Clear every phone's cache…**, and **Full re-check** (read
+  its key; not kept again until the phone connects anew), **Clear every
+  phone's cache…** (filled again at the next sync while the cache is on),
+  **Clear and turn the cache off…**, and **Full re-check** (read
   everything again - for an edit the quick sync does not see).
   Forgetting a Wi-Fi phone forgets its cache too.
 - The files: `axross-android-buddy/cache/` in the user's local data
-  folder, the folder 0700 and the files 0600 (Windows: a protected ACL,
-  the owner and SYSTEM only). A damaged file, or one the key does not
-  open, is deleted and the phone read again.
+  folder, the folder 0700 and the files 0600 (Windows: owned by the user,
+  a protected ACL for the user and SYSTEM only); one buddy window at a
+  time uses a phone's cache. A damaged file, a tampered one, or one no
+  key opens is deleted and the phone read again - a locked keyring never
+  causes that. What the cache protects against, and what not: the threat
+  model in [CACHE](CACHE.md).
 
 ## Wireless
 

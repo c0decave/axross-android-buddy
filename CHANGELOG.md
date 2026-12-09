@@ -18,11 +18,30 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   what is shown.
 - **Encrypted, the key in the system's keyring** (Secret Service,
   Credential Manager, Keychain): every row sealed with ChaCha20-Poly1305
-  under the phone's own key, bound to its phone, table and row. No
-  keyring, no cache; never in privacy mode.
+  under the phone's own key, bound to its phone, table, row and
+  conversation; each conversation's rows covered by a sealed manifest (a
+  row rolled back, deleted or added is told). SQLite hardened (defensive,
+  no triggers, views or extensions), deletes truncated from the log, one
+  process per phone (a lock file). No keyring, no cache.
+- **Privacy mode means no cache at all:** the cache itself refuses every
+  read, write and keyring call from the moment privacy mode is on (or the
+  cache is turned off) - for every phone and every running job, whatever
+  tab is shown; Settings then lists the cached phones by their file names
+  only.
+- **The open conversation's newest messages are read again on every
+  change** (a status, read or delivery change shows at once); a
+  conversation whose read failed is marked "not synced", never "synced
+  now".
+- **Safe against glitches:** a conversation missing from one listing is
+  deleted only when a second listing lacks it too; a list read far
+  shorter than the kept one is taken only when the next read agrees; a
+  keyring that is locked never makes the cache be wiped (a new key is
+  stored before an old file goes).
 - **Settings → Privacy and messages → Local cache:** on or off, the
-  phones with a cache, Forget per phone, Clear all, Full re-check.
-  Forgetting a Wi-Fi phone forgets its cache. Design: docs/CACHE.md.
+  phones with a cache, Forget per phone (not kept again until it connects
+  anew), Clear all (filled again while on), Clear and turn off, Full
+  re-check. Forgetting a Wi-Fi phone forgets its cache (by its cache id).
+  Design and threat model: docs/CACHE.md.
 - New crates (reviewed for the supply-chain gate): rusqlite 0.43.0 and
   libsqlite3-sys 0.40.0 (SQLite 3.54.1 compiled in), fallible-iterator,
   fallible-streaming-iterator, vcpkg (build time only). A new workspace

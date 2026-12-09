@@ -1,0 +1,46 @@
+{
+ "name": "fallible-iterator",
+ "versions": {
+  "0.3.0": {
+   "accepted_findings": [],
+   "archive": {
+    "build_scripts": {},
+    "files": 11,
+    "links": "",
+    "manifest": "987105ce6258d1f12f7860054c11eff69625dcac8ebd361e21cdcb06e3e1e7ff",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649",
+    "vcs": {
+     "git": {
+      "sha1": "11cfa0558045e52bdb473c9eab6a1eb35a54e302"
+     },
+     "path_in_vcs": ""
+    }
+   },
+   "crates_io": {
+    "checksum": "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649",
+    "crate_size": 19639,
+    "created_at": "2023-05-22T23:12:37.497125Z",
+    "description": "Fallible iterator traits",
+    "license": "MIT/Apache-2.0",
+    "published_by": "dpc",
+    "repository": "https://github.com/sfackler/rust-fallible-iterator"
+   },
+   "name": "fallible-iterator",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-09",
+    "note": "New for buddy 0.3.0 (dependency of rusqlite, the cache crate crates/buddy-cache). Read in full: src/lib.rs (2808 lines) + src/test.rs (tests only); #![no_std] with optional alloc (default feature, used here), only core/alloc imports, no unsafe, no build script, no proc macro, no dependencies, no binary; pure iterator adaptors - no I/O, env, threads, network or fs. Checksum = crates.io's = Cargo.lock's. .cargo_vcs_info sha1 11cfa055 is upstream's PR #37 head and is contained in master and in tag v0.3.0 (485e1f82) with an identical tree (git diff empty); all 9 files of the crate are byte-identical to github.com/sfackler/rust-fallible-iterator at that commit. Published 2023-05-22 by dpc, a listed crates.io co-owner (owners: sfackler, dpc); MIT OR Apache-2.0. No RustSec/OSV advisory."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "0.3.0"
+  }
+ }
+}

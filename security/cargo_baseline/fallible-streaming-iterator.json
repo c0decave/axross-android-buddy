@@ -1,0 +1,40 @@
+{
+ "name": "fallible-streaming-iterator",
+ "versions": {
+  "0.1.9": {
+   "accepted_findings": [],
+   "archive": {
+    "build_scripts": {},
+    "files": 8,
+    "links": "",
+    "manifest": "0e8f95750edb6223b3134bd1c75210a624ca3c1ff773c92c5bb85f03d5c944dc",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a",
+    "vcs": {}
+   },
+   "crates_io": {
+    "checksum": "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a",
+    "crate_size": 9249,
+    "created_at": "2018-05-02T20:02:49.746627Z",
+    "description": "Fallible streaming iteration",
+    "license": "MIT/Apache-2.0",
+    "repository": "https://github.com/sfackler/fallible-streaming-iterator"
+   },
+   "name": "fallible-streaming-iterator",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-09",
+    "note": "New for buddy 0.3.0 (dependency of rusqlite, the cache crate crates/buddy-cache). Read in full: src/lib.rs (899 lines); no_std unless the 'std' feature (not enabled by rusqlite), only core::cmp/marker imports, no unsafe, no build script, no proc macro, no dependencies, no binary; a streaming-iterator trait and adaptors - no I/O, env, threads, network or fs. Checksum = crates.io's = Cargo.lock's. Published 2018-05-02 (before crates.io recorded publishers and .cargo_vcs_info); all 7 files are byte-identical to github.com/sfackler/fallible-streaming-iterator tag v0.1.9 (9217bc5e, = master HEAD; Cargo.toml.orig = the tag's Cargo.toml). Sole crates.io owner sfackler (also rust-postgres, openssl); MIT OR Apache-2.0. No RustSec/OSV advisory."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "0.1.9"
+  }
+ }
+}

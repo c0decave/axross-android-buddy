@@ -3341,6 +3341,8 @@ impl eframe::App for Window {
     }
 
     fn on_exit(&mut self) {
+        // (the window closes: the stall watchdog stops - src/diag.rs)
+        crate::diag::gui_closed();
         // the window really closes: "Restart now" starts the new program
         // once main is done with this one
         if let Some(exe) = self.app.update.restart.take() {

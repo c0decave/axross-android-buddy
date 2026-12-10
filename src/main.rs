@@ -46,6 +46,9 @@ fn unknown_option(args: &[String]) -> Option<&str> {
 }
 
 fn main() -> eframe::Result<()> {
+    // (first, before any thread: SIGUSR1 - the thread dump - goes to diag's
+    // own thread only, never to a library's: src/diag.rs)
+    axross_android_buddy::diag::early();
     // (macOS: the window's event loop looked at - no menu item takes ⌘Q;
     // tests/macos_menu.rs. First: before the program leaves the terminal)
     #[cfg(target_os = "macos")]
@@ -139,6 +142,9 @@ fn main() -> eframe::Result<()> {
     // the job runtime, outside the window: its panics are reported by place
     // only (SPEC 8.6), and it is joined after the window closed (9.7)
     buddy_rt::thread::install_panic_hook(buddy_rt::thread::PanicReport::Quiet);
+    // (every thread of the job runtime is one of ours: a thread dump may take
+    // its stack - src/diag.rs)
+    buddy_rt::thread::set_start_hook(axross_android_buddy::diag::register_thread);
     // crash.log beside the log: a line for this start, every panic (its
     // place and stack, never its text), a dump of every thread on kill
     // -USR1 and when the window stops answering (src/diag.rs; the log
@@ -206,6 +212,8 @@ fn main() -> eframe::Result<()> {
             Ok(Box::new(Window { app }))
         }),
     );
+    // (the window is gone: a slow end is no stall)
+    axross_android_buddy::diag::gui_closed();
     match &result {
         Ok(()) => log::info!("the window closed"),
         Err(e) => {

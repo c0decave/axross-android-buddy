@@ -14,6 +14,8 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   window stops answering for 5 s, one such dump by itself (docs/README-full.md, "Logs and crash
   reports"). The same module as the other axross Rust tools (axross-shared `diag/diag.rs`, kept
   by `kit.lock`); the log stays `src/logfile.rs`'s; no new dependency.
+- buddy-rt: `thread::set_start_hook`, a function every registered thread calls first; the program
+  hands diag's `register_thread`, so a thread dump takes the job runtime's stacks too.
 
 ## 0.2.2 - 2026-12-10
 

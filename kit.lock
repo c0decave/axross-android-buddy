@@ -1,7 +1,7 @@
 {
   "kit_lock": 1,
   "source": "axross-shared",
-  "commit": "e0fab0d404036e6e0945480d28ae982593a5f35e",
+  "commit": "8c8a8bb0058dc8b4c765a33f4bdc1b59e40f1533",
   "files": [
     {
       "path": "scripts/kit/kit_sync.py",
@@ -11,7 +11,7 @@
     {
       "path": "src/diag.rs",
       "from": "diag/diag.rs",
-      "sha256": "3ae44939295684609ae86bcd5db550e492d163ea562d2442d9f5d707419f939a"
+      "sha256": "ac45b33c03c8a4cf702c19f31388a120406f302a346fc253f4fa9a2d1b5531d8"
     }
   ]
 }

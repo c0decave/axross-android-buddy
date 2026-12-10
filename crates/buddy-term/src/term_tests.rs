@@ -1224,6 +1224,16 @@ fn the_charges_are_what_operations_do() {
         charged(&mut t, b"q") >= 500,
         "print_ascii looks at the marks"
     );
+    // (review L-4) bytes taken one by one: a unit per 8; a CSI per parameter
+    let dcs: Vec<u8> = [0x1b, b'P']
+        .into_iter()
+        .chain(std::iter::repeat_n(b'x', 8000))
+        .collect();
+    assert!(charged(&mut t, &dcs) >= 1000, "a string's bytes");
+    assert!(charged(&mut t, &[0x7f; 8000]) >= 1000, "a DEL run");
+    t.advance(b"\x1b\\");
+    let sgr = format!("\x1b[{}m", vec!["1"; 32].join(";"));
+    assert!(charged(&mut t, sgr.as_bytes()) >= 32, "a CSI per parameter");
 }
 
 /// Review H5 (RIS in place): `P, ESC c, S` gives what a fresh terminal

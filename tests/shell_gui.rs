@@ -1611,7 +1611,10 @@ fn privacy_is_taken_before_the_feed() {
             Some(axross_android_buddy::ui::shell::tab::Recording::On(..))
         )
     });
-    // (as a switch in the window sets it: the setting only)
+    // (another tab shown: only the feed and the sync touch the terminal;
+    // as a switch in the window sets it: the setting only)
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Files;
+    h.step();
     app_mut(&mut h).settings.privacy = true;
     h.step();
     assert!(

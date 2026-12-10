@@ -249,7 +249,8 @@ impl Term {
             return;
         }
         let mut parser = std::mem::take(&mut self.parser);
-        parser.advance(self, bytes);
+        // (the same path as advance_budget's, every byte charged the same)
+        parser.advance_until(self, bytes, &|_: &Term| false);
         self.parser = parser;
         self.counter += 1;
     }

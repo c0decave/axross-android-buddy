@@ -135,6 +135,9 @@ pub(crate) struct Parser {
 }
 
 impl Parser {
+    /// All of `bytes` (the parser's own tests; Term feeds through
+    /// [`Parser::advance_until`], which charges as it goes).
+    #[cfg(test)]
     pub fn advance<P: Perform>(&mut self, p: &mut P, bytes: &[u8]) {
         let mut i = 0;
         while i < bytes.len() {

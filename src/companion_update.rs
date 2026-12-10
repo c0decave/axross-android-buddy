@@ -384,6 +384,10 @@ pub fn check(fetch: &dyn Fetch, source: &Source) -> Result<Option<Offer>, String
         update::MAX_SUMS_BYTES,
     )?;
     let parsed = verify_sums(&sums, &sig, &source.keys, v)?;
+    // (its signed sums verified: the release is known from now on, before
+    // anything of it is downloaded - a companion installed another way,
+    // an APK fetched from GitHub by hand, is then a released build too)
+    register(&parsed);
     let name = get::apk_name(&v.to_string());
     let apk_sha256 = parsed
         .digest(&name)
@@ -787,13 +791,30 @@ pub fn jar_trusted(kind: &str, jar: &[u8]) -> bool {
     let d = get::sha256(jar);
     let prefix = format!("axross-adb-{kind}-");
     setup::verified().iter().any(|r| {
-        r.files.iter().any(|(n, h)| {
-            *h == d
-                && n.strip_prefix(&prefix)
-                    .and_then(|v| v.strip_suffix(".jar"))
-                    .is_some_and(|v| v == r.version && Version::parse(v).is_some_and(|v| v >= min))
-        })
+        !release_denied(r.version)
+            && r.files.iter().any(|(n, h)| {
+                *h == d
+                    && n.strip_prefix(&prefix)
+                        .and_then(|v| v.strip_suffix(".jar"))
+                        .is_some_and(|v| {
+                            v == r.version && Version::parse(v).is_some_and(|v| v >= min)
+                        })
+            })
     })
+}
+
+/// A companion release whose APK is denied (helper_source::DENIED_APKS):
+/// its helpers are run neither from the APK nor as its jar (review 0.2.2
+/// release, L-1).
+pub fn release_denied(version: &str) -> bool {
+    use crate::helper_source::denied;
+    let hex = |d: &[u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    setup::PINNED
+        .iter()
+        .any(|(v, d)| *v == version && denied(d))
+        || setup::verified()
+            .iter()
+            .any(|r| r.version == version && denied(&hex(&r.apk)))
 }
 
 // gui-worker: the helpers' workers only
@@ -804,6 +825,12 @@ pub fn jar_trusted(kind: &str, jar: &[u8]) -> bool {
 /// is then looked for).
 pub fn phone_jar(dev: &Device, kind: &str, cancel: &Cancel) -> Option<Vec<u8>> {
     let p = read_phone(dev, false, cancel).ok()??;
+    // (a denied APK's release: never its jar either - review 0.2.2
+    // release, L-1)
+    let digest: String = p.sha256.iter().map(|b| format!("{b:02x}")).collect();
+    if crate::helper_source::denied(&digest) {
+        return None;
+    }
     let v = p.version.filter(|_| p.known)?.to_string();
     let jar = cached_jar(&v, kind).map(|(_, b)| b);
     if jar.is_some() {
@@ -817,6 +844,9 @@ pub fn phone_jar(dev: &Device, kind: &str, cancel: &Cancel) -> Option<Vec<u8>> {
 /// companion release *version*, from the cache folder, checked against its
 /// signed `SHA256SUMS` (None: not kept, or not it).
 pub fn cached_jar(version: &str, kind: &str) -> Option<(String, Vec<u8>)> {
+    if release_denied(version) {
+        return None;
+    }
     let name = jar_name(kind, version);
     let path = releases_dir()?.join(version).join(&name);
     let bytes = get::read_apk(&path, get::READ_TIMEOUT).ok()??;
@@ -1099,6 +1129,32 @@ mod tests {
             "not the release's own version"
         );
         assert!(!jar_trusted("nothing", new));
+    }
+
+    /// Review 0.2.2 release, L-1: a release whose APK is denied has its
+    /// jars refused too - the helper code of a denied release is never
+    /// run, from the APK or as its jar.
+    #[test]
+    fn a_denied_releases_jar_is_not_trusted() {
+        let jar = b"PK\x03\x04 the helper of a release whose APK is denied";
+        let apk = [0x5d_u8; 32];
+        setup::add_verified(
+            "0.4.96",
+            apk,
+            vec![
+                ("axross-android-companion-0.4.96.apk".into(), apk),
+                ("axross-adb-audio-0.4.96.jar".into(), get::sha256(jar)),
+            ],
+        );
+        assert!(jar_trusted("audio", jar), "the release's own jar");
+        assert!(!release_denied("0.4.96"));
+        let hex: String = apk.iter().map(|b| format!("{b:02x}")).collect();
+        // SAFETY: this digest is this test's alone (no other reads it)
+        unsafe { std::env::set_var("BUDDY_HELPER_APK_TEST_DENY", &hex) };
+        assert!(release_denied("0.4.96"));
+        assert!(!jar_trusted("audio", jar), "a denied release's jar");
+        assert!(cached_jar("0.4.96", "audio").is_none());
+        unsafe { std::env::remove_var("BUDDY_HELPER_APK_TEST_DENY") };
     }
 
     /// (review 020-robustness I3) a quit mid-write leaves a part file: the

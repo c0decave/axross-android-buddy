@@ -1028,7 +1028,12 @@ fn the_next_release_is_installed_and_trusted_without_a_new_pin() {
     let Some(Version(a, b, c)) = Version::parse(CARRIED) else {
         panic!("NEEDED_RELEASE {CARRIED}")
     };
-    let next = Version(a, b, c + 1).to_string();
+    // (a version of its own: the verified releases are one list for the
+    // process, and the update during a messages session publishes the one
+    // after the carried release at the same time - a version is one APK,
+    // so two tests must never publish the same one: review 0.2.2 release,
+    // R-1)
+    let next = Version(a, b, c + 2).to_string();
     assert!(
         !PINNED.iter().any(|(v, _)| *v == next),
         "{next} is pinned already: this test is for the next, unpinned release"
@@ -1062,4 +1067,29 @@ fn the_next_release_is_installed_and_trusted_without_a_new_pin() {
     let stranger = signed_apk(&w.signer, &format!("{next}-other"));
     assert_eq!(setup::release_of(&hex(&sha256(&stranger))), None);
     f.close_streams(None);
+}
+
+/// A newer release whose signed sums the check verified is known at once,
+/// before anything of it is downloaded: a companion installed another way
+/// (an APK fetched from GitHub by hand) is a released build.
+#[test]
+fn a_checked_release_is_known_before_its_download() {
+    use buddy_companion::setup::{self, NEEDED_RELEASE as CARRIED};
+    let Some(Version(a, b, c)) = Version::parse(CARRIED) else {
+        panic!("NEEDED_RELEASE {CARRIED}")
+    };
+    // (a version of its own: R-1)
+    let v = Version(a, b, c + 3).to_string();
+    let w = World::new("known");
+    let apk = w.publish(Publish::good(&v));
+    let digest = hex(&sha256(&apk));
+    assert_eq!(setup::release_of(&digest), None, "known before the check");
+    let offer = w.check().unwrap().expect("offered");
+    assert_eq!(offer.version.to_string(), v);
+    // (nothing downloaded: only the check)
+    assert_eq!(
+        setup::release_of(&digest),
+        Some(v.as_str()),
+        "the checked release's APK is not known"
+    );
 }

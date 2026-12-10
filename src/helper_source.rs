@@ -42,7 +42,7 @@
 //! ([`HelperWay::label`]).
 
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use buddy_adb::{Cancel, Ctl};
 use buddy_companion::setup;
@@ -296,14 +296,73 @@ pub fn check_apk_cert(
     digest: &[u8; 32],
     cancel: &Cancel,
 ) -> Result<(), String> {
-    if cert_checked(digest) {
-        return Ok(());
+    check_apk_cert_within(dev, path, digest, cancel, CERT_READ_WITHIN)
+}
+
+/// How long one check of an APK's certificate may take in all (its
+/// read-back included, a waiting for another's read of the same digest).
+pub const CERT_READ_WITHIN: Duration = Duration::from_secs(60);
+
+/// The digests whose APK is being read back now: one read per digest at a
+/// time, whoever asks (review 0.2.2 confirmation 2, C2-4).
+static READING: (Mutex<Vec<[u8; 32]>>, std::sync::Condvar) =
+    (Mutex::new(Vec::new()), std::sync::Condvar::new());
+
+/// A digest's read in [`READING`], gone (and said) when it ends.
+struct Reading([u8; 32]);
+
+impl Drop for Reading {
+    // gui-worker: check_apk_cert_within's
+    fn drop(&mut self) {
+        let mut g = READING.0.lock().unwrap_or_else(|e| e.into_inner());
+        g.retain(|d| *d != self.0);
+        READING.1.notify_all();
     }
-    let bytes = crate::companion_update::pull(
+}
+
+// gui-worker: from_companion's, setup::find's (set_cert_check)
+/// [`check_apk_cert`] done within *within* in all; stopped by *cancel*. A
+/// read of the same digest already under way (another worker's) is waited
+/// for, not made again.
+pub fn check_apk_cert_within(
+    dev: &Device,
+    path: &[u8],
+    digest: &[u8; 32],
+    cancel: &Cancel,
+    within: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    let _reading = {
+        let mut g = READING.0.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cert_checked(digest) {
+                return Ok(());
+            }
+            if !g.contains(digest) {
+                break;
+            }
+            if cancel.is_cancelled() {
+                return Err("the check of the companion's APK was stopped".into());
+            }
+            let Some(left) = within.checked_sub(start.elapsed()) else {
+                return Err("the companion's APK could not be read in time".into());
+            };
+            g = READING
+                .1
+                .wait_timeout(g, left.min(Duration::from_millis(100)))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        g.push(*digest);
+        Reading(*digest)
+    };
+    let left = within.saturating_sub(start.elapsed());
+    let bytes = crate::companion_update::pull_within(
         dev,
         path,
         crate::companion_get::MAX_APK_BYTES as usize,
         cancel,
+        Some(left),
     )
     .map_err(|e| format!("the companion's APK could not be read: {e}"))?;
     if crate::companion_get::sha256(&bytes) != *digest {
@@ -326,8 +385,8 @@ pub fn check_apk_cert(
 /// start - and by the tests).
 pub fn install_cert_check() {
     // gui-worker: setup::find's
-    fn check(dev: &Device, path: &[u8], digest: &[u8; 32]) -> bool {
-        match check_apk_cert(dev, path, digest, &Cancel::new()) {
+    fn check(dev: &Device, path: &[u8], digest: &[u8; 32], cancel: &Cancel) -> bool {
+        match check_apk_cert(dev, path, digest, cancel) {
             Ok(()) => true,
             Err(e) => {
                 log::warn!("companion: a release known by its signed sums only: {e}");

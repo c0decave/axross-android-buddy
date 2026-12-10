@@ -206,9 +206,14 @@ order:
   screen": nothing is typed or tapped, said ("the window in front could
   not be read"). A phone whose look takes 0.7-1.5 s (an older phone, ADB
   over Wi-Fi) still works: the link's own look by `dumpsys` waits up to
-  1.5 s, as the front watch's, and the time input waited behind such
-  looks counts as the phone's (up to 1.5 s), not as the input's own wait
-  (still at most 1 s); a touch waits up to 2 s for its look. Inside a typing run a look
+  1.5 s, as the front watch's, and a touch up to 2 s for its look. The
+  time input waited behind such `dumpsys` looks, or behind a touch held
+  for its look, counts as the phone's, not as the input's own wait (still
+  at most 1 s) - each input only its own wait, and at most 1.5 s in all:
+  nothing is done more than 2.5 s after it was made. The companion's
+  look at the window in front never counts so (its answer tells the
+  window as of when it was asked): typing right after a click keeps its
+  own 1 s there, and never lands in an app that came up meanwhile. Inside a typing run a look
   that did not come in time is stood in for by the last one that did,
   begun at most 2.7 s before - a verdict kept from such a look is never
   reused past that bound.
@@ -272,7 +277,9 @@ latency settings (companion branch `low-latency-mirror`).
   signing certificate, read back from the phone, is the pinned one too:
   the release key alone never makes an APK of another certificate a
   release. A release on the program's deny-list is never offered or
-  trusted on a phone.
+  trusted on a phone. That read-back of the APK stops with what asked for
+  it (the live view, Messages), is done within a minute, and once per APK
+  at a time.
 - The companion the release ships and the live view needs is **0.4.1**
   (`setup::NEEDED_RELEASE`) - its low-latency screen encoder and faster
   key-frame recovery - pinned by its APK's SHA-256; the three helpers'

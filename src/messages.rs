@@ -729,7 +729,7 @@ impl Worker {
     }
 
     fn connect(&mut self) -> Result<Session, SetupError> {
-        let inst = setup::find(&self.dev, self.trust)?;
+        let inst = setup::find_with(&self.dev, self.trust, &self.cancel)?;
         self.package = Some(inst.package.clone());
         self.emit(MsgEvent::Companion(crate::link::older(&inst)));
         let token = Token::generate();
@@ -1367,7 +1367,7 @@ impl Worker {
 
     /// The companion's screen at a switch (its capability `optins.show`).
     fn show_switch(&mut self, switch: &'static str) {
-        let r = setup::find(&self.dev, self.trust)
+        let r = setup::find_with(&self.dev, self.trust, &self.cancel)
             .map_err(|e| e.to_string())
             .and_then(|inst| {
                 setup::show_optin(&self.dev, &inst, switch).map_err(|e| e.to_string())

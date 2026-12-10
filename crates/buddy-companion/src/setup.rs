@@ -6,7 +6,7 @@
 
 use std::time::{Duration, Instant};
 
-use buddy_adb::{AdbError, Ctl};
+use buddy_adb::{AdbError, Cancel, Ctl};
 use buddy_device::{Cmd, Device, SHORT};
 
 use crate::auth::Token;
@@ -102,8 +102,9 @@ static LOADED: std::sync::Once = std::sync::Once::new();
 /// Checks the certificate of the APK at `path` on a phone (digest
 /// `sha256`) against the pin: set once at the start by the program (it
 /// reads the APK back); without it a release known by its sums only is
-/// never trusted.
-type CertCheck = fn(&Device, &[u8], &[u8; 32]) -> bool;
+/// never trusted. It stops when the caller's cancel is set, and within a
+/// deadline of its own (review 0.2.2 confirmation 2, C2-4).
+type CertCheck = fn(&Device, &[u8], &[u8; 32], &Cancel) -> bool;
 static CERT_CHECK: std::sync::OnceLock<CertCheck> = std::sync::OnceLock::new();
 
 /// Sets the check of an installed APK's certificate ([`CertCheck`]).
@@ -333,6 +334,12 @@ impl From<Error> for SetupError {
 
 /// The installed companion, its digest checked against the pins.
 pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
+    find_with(dev, trust, &Cancel::new())
+}
+
+/// [`find`], stopped when *cancel* is set (the caller's: a live view
+/// stopped ends the read-back of a certificate too - C2-4).
+pub fn find_with(dev: &Device, trust: Trust, cancel: &Cancel) -> Result<Installed, SetupError> {
     let mut packages = vec![PACKAGE];
     if trust.allow_debug {
         packages.push(DEBUG_PACKAGE);
@@ -340,7 +347,7 @@ pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
     for package in packages {
         let out = dev.run(
             &Cmd::new("pm").lit("path").arg(package)?,
-            &Ctl::timeout(SHORT),
+            &Ctl::timeout(SHORT).with_cancel(cancel),
         )?;
         let Some(apk) = out
             .stdout
@@ -353,7 +360,7 @@ pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
         };
         let sums = dev.run_ok(
             &Cmd::new("sha256sum").lit("--").path(apk)?,
-            &Ctl::timeout(Duration::from_secs(30)),
+            &Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel),
         )?;
         let sha256: String = sums
             .stdout_text()
@@ -378,7 +385,7 @@ pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
             let digest = digest_bytes(&sha256)?;
             CERT_CHECK
                 .get()
-                .is_some_and(|check| check(dev, apk, &digest))
+                .is_some_and(|check| check(dev, apk, &digest, cancel))
                 .then_some(v)
         });
         if release.is_none() && !trust.takes_unpinned(&sha256) {

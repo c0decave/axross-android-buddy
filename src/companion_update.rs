@@ -978,7 +978,24 @@ pub(crate) fn pull(
     max: usize,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, String> {
-    let ctl = Ctl::stall(buddy_device::files::STALL).with_cancel(cancel);
+    pull_within(dev, path, max, cancel, None)
+}
+
+// gui-worker: the companion update's workers, the certificate check's
+/// [`pull`], done within *within* at most (None: no deadline - only the
+/// stall limit).
+pub(crate) fn pull_within(
+    dev: &Device,
+    path: &[u8],
+    max: usize,
+    cancel: &Cancel,
+    within: Option<std::time::Duration>,
+) -> Result<Vec<u8>, String> {
+    let mut ctl = Ctl::stall(buddy_device::files::STALL).with_cancel(cancel);
+    if let Some(w) = within {
+        let d = std::time::Instant::now() + w;
+        ctl.deadline = Some(ctl.deadline.map_or(d, |e| e.min(d)));
+    }
     let mut s = buddy_adb::sync::Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)
         .map_err(|e| e.to_string())?;
     let mut out = Capped {

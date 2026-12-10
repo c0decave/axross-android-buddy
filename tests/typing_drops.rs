@@ -1764,3 +1764,76 @@ fn a_late_hid_key_report_is_sent_as_let_go() {
         "a key pressed late: {got:?}"
     );
 }
+
+/// Review 0.2.2 confirmation 2, C2-1: a companion that streams touches
+/// (`input.touch`), after a pause. The user clicks into the view and types
+/// at once; the companion's look at the window in front takes 1.4 s (or
+/// 1.9 s) - its answer tells the chat app, as when the call began - and
+/// 200 ms after the click a bank app comes to the front, its field
+/// focused. What was typed waited behind the click's look: it keeps its
+/// own age (1 s, R-3), and nothing is typed into the bank app.
+fn bank_after_a_slow_companion_look(look_ms: u64, serial_no: &str) {
+    use buddy_fake::FakeField;
+    let mut c = FakeCompanion::new();
+    c.stream_extras = true;
+    let chat = FakeField::chat("org.example.chat", 1);
+    c.focus = Some(chat.clone());
+    c.foreground = "org.example.chat".into();
+    let f = FakeServer::start();
+    let id = f.add_phone(serial_no, Phone::new("Pixel_9").with_companion(c));
+    let mut g = Gui::new(&f);
+    let key = g.start(false);
+    g.until(Duration::from_secs(20), "a picture and touch", |a| {
+        let s = &a.sessions[&key].screen;
+        s.has_picture() && s.info.as_ref().is_some_and(|i| i.touch)
+    });
+    g.for_time(Duration::from_millis(500));
+    let set = |f: &FakeServer, apply: &dyn Fn(&mut FakeCompanion)| {
+        apply(f.phone(id).lock().unwrap().companion.as_mut().unwrap())
+    };
+    set(&f, &|c| {
+        c.call_delay_ms.insert("window.foreground".into(), look_ms);
+    });
+    let bank = FakeField::chat("com.bank.app", 2);
+    let t0 = Instant::now();
+    focus_view(&mut g, &key);
+    g.events = vec![egui::Event::Text("secret".into())];
+    g.frame();
+    let (mut switched, mut lifted) = (false, false);
+    while t0.elapsed() < Duration::from_millis(look_ms + 3000) {
+        if !switched && t0.elapsed() >= Duration::from_millis(200) {
+            let b = bank.clone();
+            set(&f, &move |c| {
+                c.focus = Some(b.clone());
+                c.foreground = "com.bank.app".into();
+            });
+            switched = true;
+        }
+        if !lifted && t0.elapsed() >= Duration::from_millis(1000) {
+            set(&f, &|c| {
+                c.call_delay_ms.remove("window.foreground");
+            });
+            lifted = true;
+        }
+        g.frame();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    let typed = &p.companion.as_ref().unwrap().typed;
+    eprintln!(
+        "look {look_ms} ms: typed {typed:?}, notice {:?}",
+        g.app.sessions[&key].screen.notice
+    );
+    assert!(
+        !typed.get(&bank.name).is_some_and(|t| t.contains("secret")),
+        "look {look_ms} ms: typed into the bank app: {typed:?}"
+    );
+}
+
+#[test]
+fn typing_after_a_click_never_lands_in_an_app_that_came_up_during_a_slow_companion_look() {
+    let _s = serial();
+    bank_after_a_slow_companion_look(1400, "BANKLOOK14");
+    bank_after_a_slow_companion_look(1900, "BANKLOOK19");
+}

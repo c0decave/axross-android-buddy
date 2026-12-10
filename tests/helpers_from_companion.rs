@@ -73,6 +73,10 @@ struct Apks {
     /// 0.4.8, another certificate, not pinned: its digest in signed sums
     /// (setup::add_verified_sums) in one test - C-3.
     sums_foreign: Vec<u8>,
+    /// 0.4.9 and 0.4.10, the pinned certificate, not pinned: known by
+    /// their signed sums only, read back from a slow phone (C2-4).
+    slow_a: Vec<u8>,
+    slow_b: Vec<u8>,
 }
 
 fn apk(s: &TestSigner, version: &str, helpers: bool) -> Vec<u8> {
@@ -123,6 +127,8 @@ fn apks() -> &'static Apks {
             denied: apk_with(&signer, "0.4.6", Some("0.4.6")),
             sums_ok: apk_with(&signer, "0.4.7", Some("0.4.7")),
             sums_foreign: apk_with(&stranger, "0.4.8", Some("0.4.8")),
+            slow_a: apk_with(&signer, "0.4.9", Some("0.4.9")),
+            slow_b: apk_with(&signer, "0.4.10", Some("0.4.10")),
         };
         let cert = ring::digest::digest(&ring::digest::SHA256, &signer.cert);
         let cert: String = cert.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -791,5 +797,83 @@ fn the_screen_off_switch_says_where_its_helper_came_from() {
         ran.iter()
             .any(|(_, cp)| cp.starts_with("/data/local/tmp/axross-adb-display-")),
         "{ran:?}"
+    );
+}
+
+/// Review 0.2.2 confirmation 2, C2-4: the read-back of a certificate for
+/// setup::find stops with the caller's cancel, has a deadline of its own,
+/// and is made once per digest at a time - a second caller waits for the
+/// first one's read and takes its result.
+#[test]
+fn the_certificate_read_back_is_cancelled_bounded_and_made_once() {
+    use buddy_companion::setup::{self, SetupError, Trust};
+    let _s = serial();
+    let a = apks();
+    let digest = |apk: &[u8]| -> [u8; 32] {
+        ring::digest::digest(&ring::digest::SHA256, apk)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    };
+    setup::add_verified_sums("0.4.9", digest(&a.slow_a), Vec::new());
+    setup::add_verified_sums("0.4.10", digest(&a.slow_b), Vec::new());
+    helper_source::install_cert_check();
+    let f = FakeServer::start();
+    // a phone whose APK read stops for 8 s (its last bytes not said done)
+    let mut p = phone(Some(&a.slow_a));
+    p.stall_recv_at = Some((0, 8000));
+    let id = f.add_phone("CERTSLOW1", p);
+    let dev = device(&f, "CERTSLOW1", id);
+    // the caller's cancel ends it
+    let cancel = Cancel::new();
+    let c2 = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        c2.cancel();
+    });
+    let t = Instant::now();
+    let r = setup::find_with(&dev, Trust::default(), &cancel);
+    stopper.join().unwrap();
+    assert!(
+        t.elapsed() < Duration::from_secs(4),
+        "not stopped: {:?}",
+        t.elapsed()
+    );
+    assert!(matches!(r, Err(SetupError::NotTrusted { .. })), "{r:?}");
+    // ... and its own deadline (made short here)
+    f.phone(id).lock().unwrap().stall_recv_at = Some((0, 8000));
+    let t = Instant::now();
+    let r = helper_source::check_apk_cert_within(
+        &dev,
+        APK_PATH,
+        &digest(&a.slow_a),
+        &Cancel::new(),
+        Duration::from_millis(500),
+    );
+    assert!(r.is_err());
+    assert!(
+        t.elapsed() < Duration::from_secs(4),
+        "past its deadline: {:?}",
+        t.elapsed()
+    );
+    // two callers at once: one read, both trusted
+    let mut p = phone(Some(&a.slow_b));
+    p.stall_recv_at = Some((0, 1500));
+    let id = f.add_phone("CERTSLOW2", p);
+    let dev = device(&f, "CERTSLOW2", id);
+    let both: Vec<_> = (0..2)
+        .map(|_| {
+            let dev = dev.clone();
+            std::thread::spawn(move || setup::find_with(&dev, Trust::default(), &Cancel::new()))
+        })
+        .collect();
+    for h in both {
+        let r = h.join().unwrap();
+        assert_eq!(r.map(|i| i.release), Ok(Some("0.4.10")));
+    }
+    assert_eq!(
+        f.phone(id).lock().unwrap().sync_peak,
+        1,
+        "the APK was read twice at once"
     );
 }

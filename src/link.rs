@@ -637,6 +637,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             run_broken: false,
             front_unknown: false,
             adb_looks: std::collections::VecDeque::new(),
+            touch_verdict: None,
             run_password: String::new(),
             run_app: None,
             typing_last: None,
@@ -759,6 +760,9 @@ struct Supervisor {
     /// The link's own looks by `dumpsys` (each began, ended), the last
     /// few: the time input waited behind them is the phone's (C-1).
     adb_looks: std::collections::VecDeque<(Instant, Instant)>,
+    /// The look the last touch_look answered by: (it began, the companion
+    /// was asked).
+    touch_verdict: Option<(Instant, bool)>,
     run_password: String,
     /// The app in front when this typing run's first piece went (as looked
     /// at then): a later piece may wait longer only into the same app
@@ -810,6 +814,10 @@ struct OwnLook {
     ended: Instant,
     own: bool,
     seen: Option<String>,
+    /// The companion was asked (`window.foreground` - its answer can wait
+    /// behind anything on the phone, and tells the window when the call
+    /// began): never a credit for what waited behind it (R-3, C2-1).
+    by_companion: bool,
 }
 
 /// A look at the window in front is used for input it ended at most this
@@ -883,6 +891,7 @@ impl FrontWatch {
                 }
                 let started = Instant::now();
                 let via = companion.lock().unwrap().clone().filter(|c| c.is_open());
+                let by_companion = via.is_some();
                 let seen = via
                     .and_then(|c| remote::foreground_via(&c).ok())
                     .or_else(|| adb_foreground(&dev, ADB_FRONT_WATCH_TIMEOUT));
@@ -893,6 +902,7 @@ impl FrontWatch {
                     ended: Instant::now(),
                     own: false,
                     seen,
+                    by_companion,
                 };
                 let mut l = latest.lock().unwrap();
                 let keep = look.seen.is_none()
@@ -1086,7 +1096,7 @@ impl Supervisor {
     fn companion(&mut self) -> Outcome {
         self.state(LinkState::Starting, "connecting to the companion");
         self.adb_input = false;
-        let inst = match setup::find(&self.dev, self.opts.trust) {
+        let inst = match setup::find_with(&self.dev, self.opts.trust, &self.cancel) {
             Ok(i) => i,
             Err(SetupError::NotTrusted { sha256 }) => {
                 self.emit(LinkEvent::Untrusted(sha256));
@@ -2003,6 +2013,7 @@ impl Supervisor {
             .flatten()
             .filter(|l| l.ended.elapsed() < OWN_LOOK_FRESH)
             .max_by_key(|l| l.ended)?;
+        self.touch_verdict = Some((look.started, look.by_companion));
         // (a look that did not read: not known - the touch is not done)
         let p = look
             .seen
@@ -2024,16 +2035,19 @@ impl Supervisor {
             return;
         }
         self.held_since = None;
+        let look = self.touch_verdict.take().filter(|_| verdict.is_some());
         let mut held = std::mem::take(&mut self.held).into_iter();
         // (the touch's down first)
-        // (the time held for the look is the phone's, not the touch's wait,
-        // nor that of what came behind it - C-1)
-        let credit = since.elapsed();
         let Some((at, down)) = held.next() else {
             return;
         };
+        let now = Instant::now();
+        let credit = |a: Instant, c: &Cmd2| hold_credit(now, since, at, a, c, look);
         match verdict {
-            Some(false) => self.cmd_after_look(at, down, credit),
+            Some(false) => {
+                let k = credit(at, &down);
+                self.cmd_after_look(at, down, k)
+            }
             Some(true) => {
                 self.hold_run();
                 self.emit(LinkEvent::Done(
@@ -2053,8 +2067,9 @@ impl Supervisor {
         }
         // (the rest as it came: a refused down's moves and up go nowhere -
         // their down was never done)
-        for (at, c) in held {
-            self.cmd_at_after(at, c, credit);
+        for (a, c) in held {
+            let k = credit(a, &c);
+            self.cmd_at_after(a, c, k);
         }
     }
 
@@ -2094,6 +2109,7 @@ impl Supervisor {
         // window in front as `dumpsys window windows` says - looked at
         // ahead by the front watch while the user steers the phone, else
         // here on the link's thread - 012-confirmation N3)
+        let by_companion = p.is_some();
         let (seen, started, ended) = match p {
             Some(p) => (Some(p), started, Instant::now()),
             None => self.adb_front(typing),
@@ -2116,13 +2132,14 @@ impl Supervisor {
         // decided by: a stand-in's verdict is never reused for longer than
         // that look's own age allows - its bound is LOOK_KEPT, not more:
         // review 0.2.2 confirmation, L-d)
-        let (known, started, ended) = match (&seen, &before) {
-            (Some(p), _) => (Some(p.clone()), started, ended),
-            (None, Some(b)) => (b.seen.clone(), b.started, b.ended),
+        let (known, started, ended, by_companion) = match (&seen, &before) {
+            (Some(p), _) => (Some(p.clone()), started, ended, by_companion),
+            (None, Some(b)) => (b.seen.clone(), b.started, b.ended, b.by_companion),
             (None, None) => (
                 (!self.foreground.is_empty()).then(|| self.foreground.clone()),
                 started,
                 ended,
+                by_companion,
             ),
         };
         let own = match &known {
@@ -2139,6 +2156,7 @@ impl Supervisor {
             } else {
                 seen
             },
+            by_companion,
         });
         own
     }
@@ -2164,6 +2182,7 @@ impl Supervisor {
             ended,
             own: false,
             seen: seen.clone(),
+            by_companion: false,
         });
         if self.adb_looks.len() >= 8 {
             self.adb_looks.pop_front();
@@ -2281,14 +2300,17 @@ impl Supervisor {
             // looks by `dumpsys` meanwhile - this input's and those of the
             // input before it: a slow phone's look takes up to
             // ADB_FRONT_TIMEOUT, the input is done right after the look
-            // that let it go; that much at most is the phone's, never more
-            // - input is never done late: review 0.2.2 confirmation, C-1.
-            // The companion's look is not taken off: its answer can wait
-            // behind anything on the phone - R-3)
-            waited = at
-                .elapsed()
-                .saturating_sub(self.adb_look_time(at).min(ADB_FRONT_TIMEOUT))
-                .saturating_sub(credit);
+            // that let it go - and its wait behind a held touch's look
+            // (hold_credit); together at most ADB_FRONT_TIMEOUT: input is
+            // never done more than 2.5 s after it was made - review 0.2.2
+            // confirmation, C-1, C2-2. The companion's own look is never
+            // taken off: its answer can wait behind anything on the phone
+            // - R-3, C2-1. Where the companion's look failed (or it has
+            // none) and `dumpsys` was asked instead, that `dumpsys` look is
+            // taken off as for ADB input: typing through the companion then
+            // goes up to 2.5 s late into the field in front, as ADB input's
+            // does - C2-3)
+            waited = input_age(at.elapsed(), self.adb_look_time(at), credit);
             // (typing may wait longer where it can only land where it
             // began - TYPING_QUEUE_EXPIRY; everything else: BUG-15's limit)
             let limit = if typing && !self.run_broken && self.typing_may_wait() {
@@ -3977,6 +3999,48 @@ fn global_key(action: &str) -> Option<u32> {
 }
 
 /// What is said when a typing run is held (a refusal, a dropped piece).
+/// The time an input held behind a touch (held since *since*, let go
+/// *now*, its stroke's down made at *down_at*) waited for that touch's
+/// look that is the phone's, not its own age (review 0.2.2 confirmation 2,
+/// C2-1/C2-2): only what it waited behind the hold itself, and only
+/// - for the touch's own stroke, where the look that let it go began after
+///   the touch was made (it says the window as of then);
+/// - for anything else behind it (typing, keys, taps), where that look was
+///   by `dumpsys` - as ADB input's own look - never the companion's
+///   `window.foreground`, whose answer tells the window when the call
+///   began and can wait behind anything (R-3: the first piece of typing is
+///   bound to no field and keeps its own 1 s).
+fn hold_credit(
+    now: Instant,
+    since: Instant,
+    down_at: Instant,
+    at: Instant,
+    c: &Cmd2,
+    look: Option<(Instant, bool)>,
+) -> Duration {
+    let Some((started, by_companion)) = look else {
+        return Duration::ZERO;
+    };
+    let ok = match c {
+        Cmd2::Touch(..) => started >= down_at,
+        _ => !by_companion,
+    };
+    if ok {
+        now.saturating_duration_since(at.max(since))
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// An input's age when it is about to be done: the time since it was
+/// made, less the phone's time - the link's own `dumpsys` looks meanwhile
+/// (*looks*) and its wait for a touch's look (*held*) - together at most
+/// [`ADB_FRONT_TIMEOUT`]: no input is done more than 1 s + 1.5 s after it
+/// was made (C2-2).
+fn input_age(since_made: Duration, looks: Duration, held: Duration) -> Duration {
+    since_made.saturating_sub(looks.saturating_add(held).min(ADB_FRONT_TIMEOUT))
+}
+
 const HELD: &str =
     "the rest of this typing was not typed and Enter is held - click into the view to type again";
 
@@ -4110,4 +4174,50 @@ pub fn older(inst: &setup::Installed) -> Option<String> {
     (parse(v) < parse(needed)).then(|| {
         format!("The companion app on the phone is {v}, older than the {needed} this program needs")
     })
+}
+
+#[cfg(test)]
+mod credit_tests {
+    use super::*;
+
+    /// Review 0.2.2 confirmation 2, C2-1/C2-2: the hold's credit goes to
+    /// each input for its own wait behind the hold only; typing behind a
+    /// touch let go by the companion's look gets none; the stroke only
+    /// when its look began after it; the whole credit at most 1.5 s.
+    #[test]
+    fn the_holds_credit_is_each_inputs_own_wait_and_bounded() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let (since, now) = (t0 + ms(10), t0 + ms(1900));
+        let down = Cmd2::Touch(TouchPhase::Down, 0.5, 0.5);
+        let text = Cmd2::Text("secret".into());
+        let by_dumpsys = Some((t0 + ms(20), false));
+        let by_companion = Some((t0 + ms(20), true));
+        // the stroke: its look began after it
+        assert_eq!(
+            hold_credit(now, since, t0, t0, &down, by_companion),
+            ms(1890)
+        );
+        // ... a look begun before the touch: no credit
+        let early = Some((t0 - ms(100), false));
+        assert_eq!(
+            hold_credit(now, since, t0, t0, &down, early),
+            Duration::ZERO
+        );
+        // typing behind it: by dumpsys only, never the companion's look
+        assert_eq!(hold_credit(now, since, t0, t0, &text, by_dumpsys), ms(1890));
+        assert_eq!(
+            hold_credit(now, since, t0, t0, &text, by_companion),
+            Duration::ZERO
+        );
+        // an input made just before the release: its own few ms
+        let late = now - ms(30);
+        assert_eq!(hold_credit(now, since, t0, late, &text, by_dumpsys), ms(30));
+        // no look: nothing
+        assert_eq!(hold_credit(now, since, t0, t0, &down, None), Duration::ZERO);
+        // the bound: 1 s of its own + at most 1.5 s of the phone's
+        assert_eq!(input_age(ms(4000), ms(1500), ms(2000)), ms(2500));
+        assert_eq!(input_age(ms(1200), ms(0), ms(1100)), ms(100));
+        assert_eq!(input_age(ms(3000), ms(800), ms(800)), ms(1500));
+    }
 }

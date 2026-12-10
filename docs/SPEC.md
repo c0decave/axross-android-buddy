@@ -254,9 +254,17 @@ companion's own screen; a look that does not come within its time is "not known"
 goes) and against its age when it is about to be done: a piece of a typing run already bound to
 its field (the companion checks it against that field) may be up to 5 s old, everything else -
 the first piece after a tap, taps, keys, swipes, a HID key report with keys down - 1 s; older
-is dropped and said, never done late. The time the link spent on its own looks by `dumpsys`
-(up to 1.5 s each, a slow phone's) is the phone's, not the input's: up to 1.5 s of it is not
-counted as its age, nor the time a touch is held for its look (up to 2 s). A dropped or refused piece, tap or key holds the typing
+is dropped and said, never done late. Part of the wait is the phone's, not the input's, and is
+not counted as its age - at most 1.5 s of it in all, so no input is done more than 2.5 s after
+it was made: the link's own looks by `dumpsys` meanwhile (up to 1.5 s each, a slow phone's),
+also where the companion's look failed and `dumpsys` was asked instead (typing through the
+companion then goes up to 2.5 s late into the field in front, as ADB input's does); and the wait
+behind a touch held for its look (up to 2 s) - for the touch's own stroke only where that look
+began after the touch was made, for what came behind it (typing, keys, taps) only where that
+look was by `dumpsys`, and for each input only its own wait behind the hold. The companion's
+`window.foreground` look is never counted as the phone's: its answer tells the window as of
+when the call began and can wait behind anything, so the first typing after a click keeps its
+own 1 s there. A dropped or refused piece, tap or key holds the typing
 after it (its Enter too), with or without the companion and in the fast mode, until the user
 acts on the view again. A touch as it happens (the fast mode, `input.touch`) is held until a
 fresh look at the window in front says it may go. The view reports input to picture by stage.

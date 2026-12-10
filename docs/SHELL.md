@@ -493,3 +493,6 @@ NO-SHIP, 8/10; each finding fixed and tested:
   (`the_history_key_depends_on_the_salt`), the copy cap
   (`a_copy_takes_at_most_its_cap`), the line selection's cap
   (`a_line_selection_is_capped`).
+- Third mutation round (17 guards, scratchpad `mutate3.py`): all caught
+  but one equivalent mutant - removing CHT's `n.min(cols)` changes
+  nothing, as its single pass stops at the last column anyway.

@@ -908,7 +908,7 @@ fn push_checked(
     let paths = match r {
         Ok(p) => p,
         Err(e) => {
-            let _ = files::delete(dev, &[dir.clone()], &Cancel::new());
+            let _ = files::delete(dev, std::slice::from_ref(&dir), &Cancel::new());
             return Err(format!("the new APK could not be sent to the phone ({e})"));
         }
     };
@@ -920,7 +920,7 @@ fn push_checked(
                 .all(|(p, want)| p.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(want)))
     });
     if !same {
-        let _ = files::delete(dev, &[dir.clone()], &Cancel::new());
+        let _ = files::delete(dev, std::slice::from_ref(&dir), &Cancel::new());
         return Err(
             "the APK's copy on the phone is not the APK checked (it changed while it was sent)"
                 .into(),
@@ -953,7 +953,7 @@ fn uninstall_first(
     // ... on the phone, checked there
     let (dir, copies) = push_checked(dev, &l, &sums, cancel).map_err(nothing)?;
     let gone = || {
-        let _ = files::delete(dev, &[dir.clone()], &Cancel::new());
+        let _ = files::delete(dev, std::slice::from_ref(&dir), &Cancel::new());
     };
     // the backup, checked against the phone's SHA-256
     let saved = match backup {

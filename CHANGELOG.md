@@ -9,7 +9,7 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ### Added
 - **crash.log** beside `buddy.log` (0600): a line for every start, every panic with its place
-  and stack (never its text); `kill -USR1 <pid>` (Linux, macOS) writes every thread's stack
+  and stack (never its text); `kill -USR1 <pid>` (Linux, macOS) writes every thread (its own with stacks)
   there and the program goes on (Windows: a named event, the threads' names); and when the
   window stops answering for 5 s, one such dump by itself (docs/README-full.md, "Logs and crash
   reports"). The same module as the other axross Rust tools (axross-shared `diag/diag.rs`, kept

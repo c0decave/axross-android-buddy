@@ -22,7 +22,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -701,14 +701,12 @@ fn write_panic(info: &std::panic::PanicHookInfo<'_>) {
     if let Some(line) = mine().and_then(|c| phases_line(&c.snapshot(), now_ms())) {
         let _ = writeln!(out, "{line}");
     }
-    platform::unwinding(tid, true);
     let bt = std::backtrace::Backtrace::force_capture().to_string();
     let raw = if bt.lines().any(|l| l.contains("::")) {
         Vec::new()
     } else {
         platform::capture_here()
     };
-    platform::unwinding(tid, false);
     out.push_str("backtrace:\n");
     out.push_str(&scrub(&bt));
     if !out.ends_with('\n') {
@@ -735,6 +733,11 @@ struct Crumbs {
     ptr: [AtomicUsize; CRUMBS],
     len: [AtomicUsize; CRUMBS],
     since: [AtomicU64; CRUMBS],
+    /// One of ours: a dump may interrupt it for its stack (Linux).
+    ours: AtomicBool,
+    /// Its stack (Linux): the most a dump copies.
+    stack_lo: AtomicUsize,
+    stack_hi: AtomicUsize,
 }
 
 struct Snapshot {
@@ -752,6 +755,18 @@ impl Crumbs {
             ptr: std::array::from_fn(|_| AtomicUsize::new(0)),
             len: std::array::from_fn(|_| AtomicUsize::new(0)),
             since: std::array::from_fn(|_| AtomicU64::new(0)),
+            ours: AtomicBool::new(false),
+            stack_lo: AtomicUsize::new(0),
+            stack_hi: AtomicUsize::new(0),
+        }
+    }
+
+    fn mark_ours(&self) {
+        if !self.ours.load(Ordering::Relaxed) {
+            let (lo, hi) = platform::stack_bounds();
+            self.stack_lo.store(lo, Ordering::Relaxed);
+            self.stack_hi.store(hi, Ordering::Relaxed);
+            self.ours.store(true, Ordering::Release);
         }
     }
 
@@ -903,7 +918,12 @@ pub struct Frame {
 /// `App::logic` and `App::ui`); the frame lasts until the guard drops. The
 /// first caller is the GUI thread. The watchdog watches these.
 pub fn heartbeat() -> Frame {
-    let tid = MINE.try_with(|c| c.tid).unwrap_or(0);
+    let tid = MINE
+        .try_with(|c| {
+            c.mark_ours();
+            c.tid
+        })
+        .unwrap_or(0);
     let _ = GUI_TID.compare_exchange(0, tid, Ordering::Relaxed, Ordering::Relaxed);
     LAST_BEGIN.store(now_ms(), Ordering::Relaxed);
     FRAME_DEPTH.fetch_add(1, Ordering::Relaxed);
@@ -911,6 +931,14 @@ pub fn heartbeat() -> Frame {
     Frame {
         _phase: phase("frame"),
     }
+}
+
+/// Marks the calling thread as one of the tool's own: a dump (Linux) may
+/// then interrupt it for its stack. Threads of libraries (audio, graphics
+/// drivers, runtimes) are never interrupted, only listed; the GUI thread is
+/// marked by [`heartbeat`].
+pub fn register_thread() {
+    let _ = MINE.try_with(|c| c.mark_ours());
 }
 
 /// Frames begun so far: for a tool's test that its window calls
@@ -1051,11 +1079,11 @@ fn diag_thread(stall: Option<Duration>) {
     loop {
         let usr1 = platform::wait(TICK_MS);
         if usr1 {
-            dump(platform::TRIGGER_NAME);
+            dump(platform::TRIGGER_NAME, Scope::All);
         }
         let asked = std::mem::take(&mut *lock(&REQUESTS));
         for reason in asked {
-            dump(&reason);
+            dump(&reason, Scope::All);
         }
         let Some(w) = watch.as_mut() else { continue };
         let waker = lock(&WAKER).is_some();
@@ -1068,7 +1096,8 @@ fn diag_thread(stall: Option<Duration>) {
             }
             Act::Stall(why, true) => {
                 log::warn!(target: "diag", "the GUI thread is stalled ({why}); thread dump written to crash.log");
-                dump(&format!("GUI stall: {why}"));
+                let gui = GUI_TID.load(Ordering::Relaxed);
+                dump(&format!("GUI stall: {why}"), Scope::Gui(gui));
             }
             Act::Stall(why, false) => {
                 log::warn!(target: "diag", "the GUI thread is stalled ({why}); no dump, one was written less than 10 minutes ago");
@@ -1081,6 +1110,15 @@ fn diag_thread(stall: Option<Duration>) {
 }
 
 // ---------------------------------------------------------------- the dump
+
+/// Which threads a dump may interrupt for their stacks (Linux).
+#[derive(Clone, Copy, Debug)]
+enum Scope {
+    /// Every thread of ours.
+    All,
+    /// Only this one (the watchdog's: the stalled GUI thread).
+    Gui(u64),
+}
 
 /// One thread in a dump.
 struct ThreadDump {
@@ -1110,11 +1148,11 @@ fn gui_summary(now: u64) -> String {
     }
 }
 
-fn dump(reason: &str) {
+fn dump(reason: &str, scope: Scope) {
     let Some(st) = STATE.get() else { return };
     let crumbs = registry();
     let gui = GUI_TID.load(Ordering::Relaxed);
-    let mut threads = platform::threads();
+    let mut threads = platform::threads(scope, &crumbs);
     if threads.is_empty() {
         // (no list of the system's: the threads that left breadcrumbs)
         threads = crumbs
@@ -1341,7 +1379,9 @@ mod unix {
     }
 
     pub fn hint(_tool: &str, pid: u32) -> String {
-        format!("(hanging? kill -USR1 {pid} writes every thread's stack here)")
+        format!(
+            "(hanging? kill -USR1 {pid} writes every thread here, with the stacks of the program's own)"
+        )
     }
 
     /// Wakes the diag thread (a dump asked for by [`super::write_dump`]).
@@ -1385,6 +1425,8 @@ mod unix {
     }
 
     /// `module+0xoffset (symbol+0xoffset)`: file names only, never paths.
+    /// (Linux has its own, from the module list: no loader lock.)
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn describe(ip: usize, is_return: bool) -> String {
         // (a return address can be one past its function's end)
         let probe = if is_return { ip.saturating_sub(1) } else { ip };
@@ -1435,44 +1477,56 @@ mod unix {
 // event or writes to a non-blocking pipe
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::unix::{_Unwind_Backtrace, Walk, errno_ptr, install, trace};
     pub use super::unix::{
-        TRIGGER_NAME, capture_here, describe, hint, poke, release, trigger as usr1_trigger, wait,
+        TRIGGER_NAME, capture_here, hint, poke, release, trigger as usr1_trigger, wait,
     };
-    use super::{MAX_FRAMES, ThreadDump};
+    use super::unix::{errno_ptr, install};
+    use super::{Crumbs, MAX_FRAMES, Scope, ThreadDump};
     use std::cell::UnsafeCell;
-    use std::ffi::{c_int, c_void};
+    use std::collections::HashMap;
+    use std::ffi::{CStr, c_int, c_void};
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    /// The signal that asks one thread for its stack.
+    /// The signal that asks one of our own threads for its registers and stack.
     const SIG: c_int = libc::SIGUSR2;
-    /// Room for the handler's own frames above the interrupted one.
-    const SLOT: usize = MAX_FRAMES + 16;
+    /// How much of a thread's stack (above its stack pointer) is copied.
+    const WINDOW: usize = 256 * 1024;
+    /// DWARF register numbers kept (x86_64: 0-16, 16 the return address;
+    /// aarch64: x0-x30 and sp 31); the last slot is the pc.
+    const NREGS: usize = 33;
 
     const IDLE: u64 = 0;
     const REQUESTED: u64 = 1;
     const CAPTURING: u64 = 2;
     const DONE: u64 = 3;
-    const SKIPPED: u64 = 4;
 
     /// The request: thread id (32 bits), generation (29), state (3), so a
     /// late handler of an older request never takes a newer one.
     static REQUEST: AtomicU64 = AtomicU64::new(0);
-    static COUNT: AtomicUsize = AtomicUsize::new(0);
-    static PC: AtomicUsize = AtomicUsize::new(0);
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
     static CAPTURE: AtomicBool = AtomicBool::new(false);
     /// A handler that never finished: the slot is never read or asked for again.
     static BROKEN: AtomicBool = AtomicBool::new(false);
-    /// The thread inside our own panic hook's unwind (not interrupted).
-    static UNWINDING: AtomicU64 = AtomicU64::new(0);
-    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    /// The asked thread's stack, as it registered it.
+    static REQ_LO: AtomicUsize = AtomicUsize::new(0);
+    static REQ_HI: AtomicUsize = AtomicUsize::new(0);
+    /// What the handler copied: from this address, this many bytes.
+    static COPY_BASE: AtomicUsize = AtomicUsize::new(0);
+    static COPY_LEN: AtomicUsize = AtomicUsize::new(0);
 
-    struct Slot(UnsafeCell<[usize; SLOT]>);
+    struct Slot {
+        regs: UnsafeCell<[u64; NREGS + 1]>,
+        stack: UnsafeCell<[u8; WINDOW]>,
+    }
     // SAFETY: written only by the one handler that won REQUESTED ->
     // CAPTURING, read only by the diag thread after DONE.
     unsafe impl Sync for Slot {}
-    static FRAMES: Slot = Slot(UnsafeCell::new([0; SLOT]));
+    static SLOT: Slot = Slot {
+        regs: UnsafeCell::new([0; NREGS + 1]),
+        stack: UnsafeCell::new([0; WINDOW]),
+    };
 
     fn pack(tid: u64, generation: u64, state: u64) -> u64 {
         ((tid & 0xffff_ffff) << 32) | ((generation & 0x1fff_ffff) << 3) | state
@@ -1483,31 +1537,76 @@ mod platform {
         unsafe { libc::syscall(libc::SYS_gettid) as u64 }
     }
 
-    pub fn unwinding(tid: u64, on: bool) {
-        UNWINDING.store(if on { tid } else { 0 }, Ordering::Relaxed);
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    unsafe fn interrupted_pc(uc: *mut c_void) -> usize {
-        // SAFETY: the kernel's ucontext of this signal.
+    /// The calling thread's stack: (lowest, highest address).
+    pub fn stack_bounds() -> (usize, usize) {
+        // SAFETY: the calling thread's attributes into a local, destroyed after.
         unsafe {
-            (*(uc as *const libc::ucontext_t)).uc_mcontext.gregs[libc::REG_RIP as usize] as usize
+            let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+            if libc::pthread_getattr_np(libc::pthread_self(), &mut attr) != 0 {
+                return (0, 0);
+            }
+            let mut addr: *mut c_void = std::ptr::null_mut();
+            let mut size: libc::size_t = 0;
+            let ok = libc::pthread_attr_getstack(&attr, &mut addr, &mut size) == 0;
+            libc::pthread_attr_destroy(&mut attr);
+            if ok {
+                (addr as usize, addr as usize + size)
+            } else {
+                (0, 0)
+            }
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
-    unsafe fn interrupted_pc(uc: *mut c_void) -> usize {
+    /// The interrupted registers, by DWARF number; returns the stack pointer.
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn context_regs(uc: *mut c_void, regs: &mut [u64; NREGS + 1]) -> usize {
         // SAFETY: the kernel's ucontext of this signal.
-        unsafe { (*(uc as *const libc::ucontext_t)).uc_mcontext.pc as usize }
+        let g = unsafe { &(*(uc as *const libc::ucontext_t)).uc_mcontext.gregs };
+        let order = [
+            libc::REG_RAX,
+            libc::REG_RDX,
+            libc::REG_RCX,
+            libc::REG_RBX,
+            libc::REG_RSI,
+            libc::REG_RDI,
+            libc::REG_RBP,
+            libc::REG_RSP,
+            libc::REG_R8,
+            libc::REG_R9,
+            libc::REG_R10,
+            libc::REG_R11,
+            libc::REG_R12,
+            libc::REG_R13,
+            libc::REG_R14,
+            libc::REG_R15,
+            libc::REG_RIP,
+        ];
+        for (i, r) in order.iter().enumerate() {
+            regs[i] = g[*r as usize] as u64;
+        }
+        regs[NREGS] = g[libc::REG_RIP as usize] as u64;
+        g[libc::REG_RSP as usize] as usize
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn context_regs(uc: *mut c_void, regs: &mut [u64; NREGS + 1]) -> usize {
+        // SAFETY: the kernel's ucontext of this signal.
+        let m = unsafe { &(*(uc as *const libc::ucontext_t)).uc_mcontext };
+        regs[..31].copy_from_slice(&m.regs);
+        regs[31] = m.sp;
+        regs[NREGS] = m.pc;
+        m.sp as usize
     }
 
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    unsafe fn interrupted_pc(_uc: *mut c_void) -> usize {
+    unsafe fn context_regs(_uc: *mut c_void, _regs: &mut [u64; NREGS + 1]) -> usize {
         0
     }
 
-    /// SIGUSR2: only the asked thread, only once per request, only the
-    /// unwind into the static slot. No allocation, no lock of ours.
+    /// SIGUSR2: only the asked thread, only once per request. It copies its
+    /// registers and a bounded window of its own stack into the static slot:
+    /// plain memory copies, async-signal-safe; no unwinder, no lock, no
+    /// allocation. The diag thread unwinds the copy afterwards ([`unwind`]).
     extern "C" fn on_capture(_sig: c_int, _info: *mut libc::siginfo_t, uc: *mut c_void) {
         let e = errno_ptr();
         // SAFETY: errno is this thread's own.
@@ -1520,23 +1619,30 @@ mod platform {
                 .compare_exchange(req, base | CAPTURING, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                if UNWINDING.load(Ordering::Relaxed) == me {
-                    REQUEST.store(base | SKIPPED, Ordering::Release);
-                } else {
-                    // SAFETY: the ucontext is the kernel's; the slot is ours
-                    // (we won the request); trace() stays within SLOT.
-                    unsafe {
-                        PC.store(interrupted_pc(uc), Ordering::Relaxed);
-                        let mut w = Walk {
-                            buf: FRAMES.0.get() as *mut usize,
-                            cap: SLOT,
-                            n: 0,
-                        };
-                        _Unwind_Backtrace(trace, &mut w as *mut Walk as *mut c_void);
-                        COUNT.store(w.n, Ordering::Relaxed);
+                // SAFETY: the slot is ours (we won the request); the copy
+                // stays inside this thread's own stack ([sp, its top)) and
+                // inside the slot (at most WINDOW bytes).
+                unsafe {
+                    let regs = &mut *SLOT.regs.get();
+                    let sp = context_regs(uc, regs);
+                    let lo = REQ_LO.load(Ordering::Relaxed);
+                    let hi = REQ_HI.load(Ordering::Relaxed);
+                    let len = if sp >= lo && sp < hi {
+                        (hi - sp).min(WINDOW)
+                    } else {
+                        0
+                    };
+                    if len > 0 {
+                        std::ptr::copy_nonoverlapping(
+                            sp as *const u8,
+                            SLOT.stack.get() as *mut u8,
+                            len,
+                        );
                     }
-                    REQUEST.store(base | DONE, Ordering::Release);
+                    COPY_BASE.store(sp, Ordering::Relaxed);
+                    COPY_LEN.store(len, Ordering::Relaxed);
                 }
+                REQUEST.store(base | DONE, Ordering::Release);
             }
         }
         // SAFETY: as above.
@@ -1546,11 +1652,19 @@ mod platform {
     pub fn trigger(tool: &str) -> Option<usize> {
         let handler = on_capture as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void);
         CAPTURE.store(install(SIG, handler as usize, true), Ordering::Relaxed);
+        // (the module list, before any dump needs it)
+        let _ = modules();
         usr1_trigger(tool)
     }
 
-    /// One thread's stack: ask it, wait for it (a second), copy it out.
-    fn capture(tid: u64) -> Result<Vec<usize>, &'static str> {
+    /// One of our threads' registers and stack copy: ask it, wait (a
+    /// second), take the copy out, unwind it here.
+    fn capture(
+        tid: u64,
+        lo: usize,
+        hi: usize,
+        mods: &[Module],
+    ) -> Result<Vec<usize>, &'static str> {
         if !CAPTURE.load(Ordering::Relaxed) {
             return Err("SIGUSR2 is taken: no stacks");
         }
@@ -1559,7 +1673,8 @@ mod platform {
         }
         let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
         let asked = pack(tid, generation, REQUESTED);
-        COUNT.store(0, Ordering::Relaxed);
+        REQ_LO.store(lo, Ordering::Relaxed);
+        REQ_HI.store(hi, Ordering::Relaxed);
         REQUEST.store(asked, Ordering::Release);
         // SAFETY: tgkill to a thread of this process.
         let sent =
@@ -1573,20 +1688,15 @@ mod platform {
             let now = REQUEST.load(Ordering::Acquire);
             match now & 7 {
                 DONE => {
-                    let n = COUNT.load(Ordering::Relaxed).min(SLOT);
                     // SAFETY: DONE (acquire) - the handler is finished with it.
-                    let all = unsafe { (&*FRAMES.0.get())[..n].to_vec() };
-                    let pc = PC.load(Ordering::Relaxed);
+                    let regs = unsafe { *SLOT.regs.get() };
+                    let base = COPY_BASE.load(Ordering::Relaxed);
+                    let len = COPY_LEN.load(Ordering::Relaxed).min(WINDOW);
+                    // SAFETY: as above; the slot is not written until the next request.
+                    let stack = unsafe { &(&*SLOT.stack.get())[..len] };
+                    let frames = unwind(&regs, base, stack, mods);
                     REQUEST.store(pack(0, generation, IDLE), Ordering::Release);
-                    // (the handler's own frames: up to the interrupted one)
-                    let from = all.iter().position(|&ip| ip == pc).unwrap_or(0);
-                    let mut frames = all[from..].to_vec();
-                    frames.truncate(MAX_FRAMES);
                     return Ok(frames);
-                }
-                SKIPPED => {
-                    REQUEST.store(pack(0, generation, IDLE), Ordering::Release);
-                    return Err("the thread was unwinding its own stack");
                 }
                 REQUESTED if started.elapsed() > Duration::from_secs(1) => {
                     if REQUEST
@@ -1609,6 +1719,646 @@ mod platform {
             }
         }
     }
+
+    // ------------------------------------------------------------ modules
+
+    /// A loaded ELF object: its segments and its `.eh_frame_hdr`.
+    pub struct Module {
+        name: String,
+        /// (start, end, executable) of each readable PT_LOAD segment.
+        segs: Vec<(usize, usize, bool)>,
+        base: usize,
+        hdr: usize,
+    }
+
+    impl Module {
+        fn exec_contains(&self, a: usize) -> bool {
+            self.segs.iter().any(|&(s, e, x)| x && a >= s && a < e)
+        }
+
+        /// `n` bytes at `a`, when they lie in one of its loaded segments.
+        fn bytes(&self, a: usize, n: usize) -> Option<&[u8]> {
+            let end = a.checked_add(n)?;
+            self.segs.iter().find(|&&(s, e, _)| a >= s && end <= e)?;
+            // SAFETY: inside a PT_LOAD segment of a loaded object.
+            Some(unsafe { std::slice::from_raw_parts(a as *const u8, n) })
+        }
+    }
+
+    static MODULES: Mutex<Option<Arc<Vec<Module>>>> = Mutex::new(None);
+    static MODULES_BUSY: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn each_object(
+        info: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        data: *mut c_void,
+    ) -> c_int {
+        // SAFETY: the loader's own record of one object, for this call;
+        // `data` is the Vec handed to dl_iterate_phdr.
+        unsafe {
+            let out = &mut *(data as *mut Vec<Module>);
+            let i = &*info;
+            let base = i.dlpi_addr as usize;
+            let mut segs = Vec::new();
+            let mut hdr = 0;
+            for k in 0..usize::from(i.dlpi_phnum) {
+                let p = &*i.dlpi_phdr.add(k);
+                match p.p_type {
+                    1 if p.p_flags & 4 != 0 => {
+                        let s = base + p.p_vaddr as usize;
+                        segs.push((s, s + p.p_memsz as usize, p.p_flags & 1 != 0));
+                    }
+                    0x6474_e550 => hdr = base + p.p_vaddr as usize,
+                    _ => {}
+                }
+            }
+            let name = if i.dlpi_name.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(i.dlpi_name).to_string_lossy().into_owned()
+            };
+            out.push(Module {
+                name,
+                segs,
+                base,
+                hdr,
+            });
+        }
+        0
+    }
+
+    fn enumerate() -> Vec<Module> {
+        let mut out: Vec<Module> = Vec::new();
+        // SAFETY: the callback only reads the loader's records into `out`.
+        unsafe {
+            libc::dl_iterate_phdr(
+                Some(each_object),
+                &mut out as *mut Vec<Module> as *mut c_void,
+            )
+        };
+        let exe = std::fs::read_link("/proc/self/exe")
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "exe".into());
+        for m in &mut out {
+            if m.name.is_empty() {
+                m.name = exe.clone();
+            } else {
+                m.name = super::file_name(&m.name).to_string();
+            }
+        }
+        out
+    }
+
+    /// The loaded objects: a fresh list, taken on a thread of its own (the
+    /// loader's lock may be held - a dlopen that never ends), else the last
+    /// one taken. Never waits more than half a second.
+    pub fn modules() -> Arc<Vec<Module>> {
+        let cached = || super::lock(&MODULES).clone().unwrap_or_default();
+        if MODULES_BUSY.swap(true, Ordering::AcqRel) {
+            return cached();
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("diag-modules".into())
+            .spawn(move || {
+                let list = Arc::new(enumerate());
+                *super::lock(&MODULES) = Some(Arc::clone(&list));
+                MODULES_BUSY.store(false, Ordering::Release);
+                let _ = tx.send(list);
+            });
+        if spawned.is_err() {
+            MODULES_BUSY.store(false, Ordering::Release);
+            return cached();
+        }
+        rx.recv_timeout(Duration::from_millis(500))
+            .unwrap_or_else(|_| cached())
+    }
+
+    /// `module+0xoffset`: file names only, never paths.
+    pub fn describe(ip: usize, is_return: bool) -> String {
+        describe_in(&modules(), ip, is_return)
+    }
+
+    fn describe_in(mods: &[Module], ip: usize, is_return: bool) -> String {
+        let probe = if is_return { ip.saturating_sub(1) } else { ip };
+        match mods
+            .iter()
+            .find(|m| m.segs.iter().any(|&(s, e, _)| probe >= s && probe < e))
+        {
+            Some(m) => format!("{}+{:#x}", m.name, ip.wrapping_sub(m.base)),
+            None => "?".into(),
+        }
+    }
+
+    // ------------------------------------------------------------ DWARF CFI
+
+    #[cfg(target_arch = "x86_64")]
+    const SP: usize = 7;
+    #[cfg(target_arch = "x86_64")]
+    const RA: usize = 16;
+    #[cfg(not(target_arch = "x86_64"))]
+    const SP: usize = 31;
+    #[cfg(not(target_arch = "x86_64"))]
+    const RA: usize = 30;
+
+    /// A reader over a module's mapped bytes.
+    struct Cur<'a> {
+        m: &'a Module,
+        pos: usize,
+    }
+
+    impl Cur<'_> {
+        fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+            let b = self.m.bytes(self.pos, N)?;
+            self.pos += N;
+            b.try_into().ok()
+        }
+        fn u8(&mut self) -> Option<u8> {
+            self.take::<1>().map(|b| b[0])
+        }
+        fn u16(&mut self) -> Option<u16> {
+            self.take::<2>().map(u16::from_le_bytes)
+        }
+        fn u32(&mut self) -> Option<u32> {
+            self.take::<4>().map(u32::from_le_bytes)
+        }
+        fn u64(&mut self) -> Option<u64> {
+            self.take::<8>().map(u64::from_le_bytes)
+        }
+        fn uleb(&mut self) -> Option<u64> {
+            let (mut v, mut shift) = (0u64, 0u32);
+            loop {
+                let b = self.u8()?;
+                if shift < 64 {
+                    v |= u64::from(b & 0x7f) << shift;
+                }
+                shift += 7;
+                if b & 0x80 == 0 {
+                    return Some(v);
+                }
+            }
+        }
+        fn sleb(&mut self) -> Option<i64> {
+            let (mut v, mut shift) = (0i64, 0u32);
+            loop {
+                let b = self.u8()?;
+                if shift < 64 {
+                    v |= i64::from(b & 0x7f) << shift;
+                }
+                shift += 7;
+                if b & 0x80 == 0 {
+                    if shift < 64 && b & 0x40 != 0 {
+                        v |= -1i64 << shift;
+                    }
+                    return Some(v);
+                }
+            }
+        }
+        /// A pointer in a DW_EH_PE encoding (absolute, pc-relative or
+        /// relative to `data`; never indirect).
+        fn ptr(&mut self, enc: u8, data: usize) -> Option<usize> {
+            if enc == 0xff {
+                return None;
+            }
+            let at = self.pos;
+            let raw: i64 = match enc & 0x0f {
+                0x00 => self.u64()? as i64,
+                0x01 => self.uleb()? as i64,
+                0x02 => i64::from(self.u16()?),
+                0x03 => i64::from(self.u32()?),
+                0x04 => self.u64()? as i64,
+                0x09 => self.sleb()?,
+                0x0a => i64::from(self.u16()? as i16),
+                0x0b => i64::from(self.u32()? as i32),
+                0x0c => self.u64()? as i64,
+                _ => return None,
+            };
+            let base = match enc & 0x70 {
+                0x00 => 0,
+                0x10 => at,
+                0x30 => data,
+                _ => return None,
+            };
+            if enc & 0x80 != 0 {
+                return None;
+            }
+            Some((base as i64).wrapping_add(raw) as usize)
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Rule {
+        Same,
+        Undefined,
+        Offset(i64),
+        ValOffset(i64),
+        Register(u16),
+        /// A DWARF expression: not followed.
+        Other,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Cfa {
+        RegOffset(u16, i64),
+        Other,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Row {
+        cfa: Cfa,
+        regs: [Rule; NREGS],
+    }
+
+    struct Cie {
+        code_align: u64,
+        data_align: i64,
+        ra: usize,
+        fde_enc: u8,
+        aug_z: bool,
+        instr: (usize, usize),
+    }
+
+    /// The length field of a CIE or FDE: (start of the body, its end).
+    fn entry(c: &mut Cur<'_>) -> Option<(usize, usize)> {
+        let len = c.u32()?;
+        let len = if len == 0xffff_ffff {
+            c.u64()? as usize
+        } else {
+            len as usize
+        };
+        if len == 0 {
+            return None;
+        }
+        Some((c.pos, c.pos.checked_add(len)?))
+    }
+
+    fn cie(m: &Module, at: usize) -> Option<Cie> {
+        let mut c = Cur { m, pos: at };
+        let (_, end) = entry(&mut c)?;
+        if c.u32()? != 0 {
+            return None; // (not a CIE)
+        }
+        let version = c.u8()?;
+        let mut aug = Vec::new();
+        loop {
+            let b = c.u8()?;
+            if b == 0 {
+                break;
+            }
+            aug.push(b);
+        }
+        if aug.starts_with(b"eh") {
+            return None;
+        }
+        let code_align = c.uleb()?;
+        let data_align = c.sleb()?;
+        let ra = if version == 1 {
+            u64::from(c.u8()?)
+        } else {
+            c.uleb()?
+        } as usize;
+        let mut fde_enc = 0;
+        let aug_z = aug.first() == Some(&b'z');
+        if aug_z {
+            let len = c.uleb()? as usize;
+            let data_end = c.pos + len;
+            for &a in &aug[1..] {
+                match a {
+                    b'R' => fde_enc = c.u8()?,
+                    b'P' => {
+                        let e = c.u8()?;
+                        c.ptr(e & 0x7f, 0)?;
+                    }
+                    b'L' => {
+                        c.u8()?;
+                    }
+                    b'S' | b'B' => {}
+                    _ => break,
+                }
+            }
+            c.pos = data_end;
+        }
+        (ra < NREGS).then_some(Cie {
+            code_align,
+            data_align,
+            ra,
+            fde_enc,
+            aug_z,
+            instr: (c.pos, end),
+        })
+    }
+
+    /// The FDE at `at` when it covers `pc`: its CIE, its first address and
+    /// its instructions.
+    fn fde(m: &Module, at: usize, pc: usize) -> Option<(Cie, usize, (usize, usize))> {
+        let mut c = Cur { m, pos: at };
+        let (body, end) = entry(&mut c)?;
+        let id = c.u32()?;
+        if id == 0 {
+            return None;
+        }
+        let cie = cie(m, body.checked_sub(id as usize)?)?;
+        let begin = c.ptr(cie.fde_enc, 0)?;
+        let range = c.ptr(cie.fde_enc & 0x0f, 0)?;
+        if pc < begin || pc >= begin.wrapping_add(range) {
+            return None;
+        }
+        if cie.aug_z {
+            let len = c.uleb()? as usize;
+            c.pos += len;
+        }
+        let instr = (c.pos, end);
+        Some((cie, begin, instr))
+    }
+
+    /// Runs CFA instructions up to `pc` (`row` is the CIE's initial row when
+    /// running an FDE; `init` the same, for DW_CFA_restore).
+    fn run(
+        m: &Module,
+        cie: &Cie,
+        span: (usize, usize),
+        mut loc: usize,
+        pc: usize,
+        row: &mut Row,
+        init: &Row,
+    ) -> Option<()> {
+        let mut c = Cur { m, pos: span.0 };
+        let mut stack: Vec<Row> = Vec::new();
+        let reg = |r: u64| -> Option<usize> { ((r as usize) < NREGS).then_some(r as usize) };
+        while c.pos < span.1 {
+            let op = c.u8()?;
+            let (high, low) = (op >> 6, u64::from(op & 0x3f));
+            match high {
+                1 => {
+                    loc = loc.wrapping_add((low * cie.code_align) as usize);
+                    if loc > pc {
+                        return Some(());
+                    }
+                    continue;
+                }
+                2 => {
+                    let off = c.uleb()? as i64 * cie.data_align;
+                    if let Some(r) = reg(low) {
+                        row.regs[r] = Rule::Offset(off);
+                    }
+                    continue;
+                }
+                3 => {
+                    if let Some(r) = reg(low) {
+                        row.regs[r] = init.regs[r];
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let advance = |delta: u64, loc: &mut usize| -> bool {
+                *loc = loc.wrapping_add((delta * cie.code_align) as usize);
+                *loc > pc
+            };
+            match op {
+                0x00 => {}
+                0x01 => {
+                    loc = c.ptr(cie.fde_enc, 0)?;
+                    if loc > pc {
+                        return Some(());
+                    }
+                }
+                0x02 => {
+                    if advance(u64::from(c.u8()?), &mut loc) {
+                        return Some(());
+                    }
+                }
+                0x03 => {
+                    if advance(u64::from(c.u16()?), &mut loc) {
+                        return Some(());
+                    }
+                }
+                0x04 => {
+                    if advance(u64::from(c.u32()?), &mut loc) {
+                        return Some(());
+                    }
+                }
+                0x05 => {
+                    let r = c.uleb()?;
+                    let off = c.uleb()? as i64 * cie.data_align;
+                    if let Some(r) = reg(r) {
+                        row.regs[r] = Rule::Offset(off);
+                    }
+                }
+                0x06 => {
+                    if let Some(r) = reg(c.uleb()?) {
+                        row.regs[r] = init.regs[r];
+                    }
+                }
+                0x07 => {
+                    if let Some(r) = reg(c.uleb()?) {
+                        row.regs[r] = Rule::Undefined;
+                    }
+                }
+                0x08 => {
+                    if let Some(r) = reg(c.uleb()?) {
+                        row.regs[r] = Rule::Same;
+                    }
+                }
+                0x09 => {
+                    let r = c.uleb()?;
+                    let r2 = c.uleb()?;
+                    if let Some(r) = reg(r) {
+                        row.regs[r] = Rule::Register(r2 as u16);
+                    }
+                }
+                0x0a => stack.push(*row),
+                // (the whole row, the CFA too: an epilogue's
+                // remember_state ... restore_state brings its CFA back)
+                0x0b => *row = stack.pop()?,
+                0x0c => {
+                    let r = c.uleb()?;
+                    let off = c.uleb()? as i64;
+                    row.cfa = Cfa::RegOffset(r as u16, off);
+                }
+                0x0d => {
+                    let r = c.uleb()?;
+                    row.cfa = match row.cfa {
+                        Cfa::RegOffset(_, off) => Cfa::RegOffset(r as u16, off),
+                        Cfa::Other => Cfa::RegOffset(r as u16, 0),
+                    };
+                }
+                0x0e => {
+                    let off = c.uleb()? as i64;
+                    if let Cfa::RegOffset(r, _) = row.cfa {
+                        row.cfa = Cfa::RegOffset(r, off);
+                    }
+                }
+                0x0f => {
+                    let len = c.uleb()? as usize;
+                    c.pos += len;
+                    row.cfa = Cfa::Other;
+                }
+                0x10 | 0x16 => {
+                    let r = c.uleb()?;
+                    let len = c.uleb()? as usize;
+                    c.pos += len;
+                    if let Some(r) = reg(r) {
+                        row.regs[r] = Rule::Other;
+                    }
+                }
+                0x11 => {
+                    let r = c.uleb()?;
+                    let off = c.sleb()? * cie.data_align;
+                    if let Some(r) = reg(r) {
+                        row.regs[r] = Rule::Offset(off);
+                    }
+                }
+                0x12 => {
+                    let r = c.uleb()?;
+                    let off = c.sleb()? * cie.data_align;
+                    row.cfa = Cfa::RegOffset(r as u16, off);
+                }
+                0x13 => {
+                    let off = c.sleb()? * cie.data_align;
+                    if let Cfa::RegOffset(r, _) = row.cfa {
+                        row.cfa = Cfa::RegOffset(r, off);
+                    }
+                }
+                0x14 | 0x15 => {
+                    let r = c.uleb()?;
+                    let off = if op == 0x14 {
+                        c.uleb()? as i64 * cie.data_align
+                    } else {
+                        c.sleb()? * cie.data_align
+                    };
+                    if let Some(r) = reg(r) {
+                        row.regs[r] = Rule::ValOffset(off);
+                    }
+                }
+                0x2d => {} // (DW_CFA_AARCH64_negate_ra_state: the bits are stripped)
+                0x2e => {
+                    c.uleb()?;
+                }
+                0x2f => {
+                    let r = c.uleb()?;
+                    let off = -(c.uleb()? as i64) * cie.data_align;
+                    if let Some(r) = reg(r) {
+                        row.regs[r] = Rule::Offset(off);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+
+    /// The unwind row of `pc` in `m`: its `.eh_frame_hdr` table searched,
+    /// the FDE and its CIE run.
+    fn row_for(m: &Module, pc: usize) -> Option<Row> {
+        if m.hdr == 0 {
+            return None;
+        }
+        let mut c = Cur { m, pos: m.hdr };
+        if c.u8()? != 1 {
+            return None;
+        }
+        let eh_ptr_enc = c.u8()?;
+        let count_enc = c.u8()?;
+        let table_enc = c.u8()?;
+        c.ptr(eh_ptr_enc, m.hdr)?;
+        let count = c.ptr(count_enc, m.hdr)?;
+        if table_enc != 0x3b || count == 0 {
+            return None; // (only the datarel sdata4 table every linker writes)
+        }
+        let table = c.pos;
+        let entry = |i: usize| -> Option<(usize, usize)> {
+            let b = m.bytes(table + i * 8, 8)?;
+            let loc = i32::from_le_bytes(b[..4].try_into().ok()?);
+            let fde = i32::from_le_bytes(b[4..].try_into().ok()?);
+            Some((
+                (m.hdr as i64 + i64::from(loc)) as usize,
+                (m.hdr as i64 + i64::from(fde)) as usize,
+            ))
+        };
+        let (mut lo, mut hi) = (0usize, count);
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2;
+            if entry(mid)?.0 <= pc {
+                lo = mid
+            } else {
+                hi = mid
+            }
+        }
+        let (start, fde_at) = entry(lo)?;
+        if start > pc {
+            return None;
+        }
+        let (cie, begin, instr) = fde(m, fde_at, pc)?;
+        let mut init = Row {
+            cfa: Cfa::Other,
+            regs: [Rule::Same; NREGS],
+        };
+        let none = init;
+        run(m, &cie, cie.instr, 0, usize::MAX, &mut init, &none)?;
+        let mut row = init;
+        run(m, &cie, instr, begin, pc, &mut row, &init)?;
+        if cie.ra != RA {
+            return None;
+        }
+        Some(row)
+    }
+
+    /// Unwinds a copied stack: `regs` by DWARF number (the pc last), the
+    /// copy of `[base, base + stack.len())`. Every read outside the copy
+    /// ends the walk; nothing of the live thread is read.
+    fn unwind(regs0: &[u64; NREGS + 1], base: usize, stack: &[u8], mods: &[Module]) -> Vec<usize> {
+        let read = |a: u64| -> Option<u64> {
+            let off = (a as usize).checked_sub(base)?;
+            let b = stack.get(off..off.checked_add(8)?)?;
+            Some(u64::from_le_bytes(b.try_into().ok()?))
+        };
+        let mut regs: [Option<u64>; NREGS] = std::array::from_fn(|i| Some(regs0[i]));
+        let mut pc = regs0[NREGS] as usize;
+        let mut out = vec![pc];
+        let mut first = true;
+        while out.len() < MAX_FRAMES {
+            let probe = if first { pc } else { pc.wrapping_sub(1) };
+            let Some(m) = mods.iter().find(|m| m.exec_contains(probe)) else {
+                break;
+            };
+            let Some(row) = row_for(m, probe) else { break };
+            let Cfa::RegOffset(r, off) = row.cfa else {
+                break;
+            };
+            let Some(Some(v)) = regs.get(r as usize) else {
+                break;
+            };
+            let cfa = v.wrapping_add(off as u64);
+            let mut next = regs;
+            for (i, rule) in row.regs.iter().enumerate() {
+                next[i] = match *rule {
+                    Rule::Same => regs[i],
+                    Rule::Undefined | Rule::Other => None,
+                    Rule::Offset(o) => read(cfa.wrapping_add(o as u64)),
+                    Rule::ValOffset(o) => Some(cfa.wrapping_add(o as u64)),
+                    Rule::Register(x) => regs.get(x as usize).copied().flatten(),
+                };
+            }
+            let old_sp = regs[SP].unwrap_or(0);
+            next[SP] = Some(cfa);
+            let Some(ra) = next[RA] else { break };
+            // (aarch64: pointer-authentication bits off; user space is 48 bits)
+            let ra = (ra & 0x0000_ffff_ffff_ffff) as usize;
+            if ra == 0 || (!first && cfa <= old_sp) {
+                break;
+            }
+            next[RA] = Some(ra as u64);
+            out.push(ra);
+            pc = ra;
+            regs = next;
+            first = false;
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ the kernel's view
 
     fn read(tid: u64, what: &str) -> Option<String> {
         std::fs::read_to_string(format!("/proc/self/task/{tid}/{what}")).ok()
@@ -1751,8 +2501,11 @@ mod platform {
             .is_some_and(|mask| mask & (1u64 << (SIG - 1)) != 0)
     }
 
-    /// Every thread of this process, with its stack where it answers.
-    pub fn threads() -> Vec<ThreadDump> {
+    /// Every thread of this process with the kernel's view of it; our own
+    /// threads (heartbeat, register_thread) - only the GUI thread for the
+    /// watchdog's dump - also with their stacks. A thread that is not ours
+    /// is never signalled (docs/diag.md).
+    pub fn threads(scope: Scope, crumbs: &HashMap<u64, Arc<Crumbs>>) -> Vec<ThreadDump> {
         let me = tid();
         let mut tids: Vec<u64> = std::fs::read_dir("/proc/self/task")
             .map(|d| {
@@ -1761,6 +2514,7 @@ mod platform {
             })
             .unwrap_or_default();
         tids.sort_unstable();
+        let mods = modules();
         let mut out = Vec::with_capacity(tids.len());
         let budget = Instant::now();
         for t in tids {
@@ -1768,14 +2522,25 @@ mod platform {
                 continue; // (ended meanwhile)
             };
             let state = kernel_state(t);
-            let frames = if t == me {
-                Err("this thread writes the dump")
-            } else if blocks_sig(t) {
-                Err("it blocks SIGUSR2: no stack")
-            } else if budget.elapsed() > Duration::from_secs(20) {
-                Err("the dump ran out of time")
-            } else {
-                capture(t)
+            let ours = crumbs.get(&t).filter(|c| c.ours.load(Ordering::Relaxed));
+            let asked = match scope {
+                Scope::All => true,
+                Scope::Gui(g) => g == t,
+            };
+            let frames = match ours {
+                _ if t == me => Err("this thread writes the dump"),
+                None => Err("not one of ours: not interrupted, the kernel's view only"),
+                Some(_) if !asked => Err("not interrupted for this dump"),
+                Some(_) if blocks_sig(t) => Err("it blocks SIGUSR2: no stack"),
+                Some(_) if budget.elapsed() > Duration::from_secs(20) => {
+                    Err("the dump ran out of time")
+                }
+                Some(c) => capture(
+                    t,
+                    c.stack_lo.load(Ordering::Relaxed),
+                    c.stack_hi.load(Ordering::Relaxed),
+                    &mods,
+                ),
             };
             out.push(ThreadDump {
                 id: t,
@@ -1871,7 +2636,9 @@ mod platform {
         id
     }
 
-    pub fn unwinding(_tid: u64, _on: bool) {}
+    pub fn stack_bounds() -> (usize, usize) {
+        (0, 0)
+    }
 
     /// Pointer-authentication bits off (arm64e); user addresses are 47 bits.
     fn strip(p: u64) -> u64 {
@@ -1942,7 +2709,10 @@ mod platform {
         }
     }
 
-    pub fn threads() -> Vec<ThreadDump> {
+    pub fn threads(
+        _scope: super::Scope,
+        _crumbs: &super::HashMap<u64, std::sync::Arc<super::Crumbs>>,
+    ) -> Vec<ThreadDump> {
         let mut list: *mut Port = std::ptr::null_mut();
         let mut count = 0u32;
         // SAFETY: the kernel hands over an array of `count` ports.
@@ -2031,10 +2801,15 @@ mod platform {
         unsafe { libc::pthread_self() as u64 }
     }
 
-    pub fn unwinding(_tid: u64, _on: bool) {}
+    pub fn stack_bounds() -> (usize, usize) {
+        (0, 0)
+    }
 
     /// (none: the dump lists the threads that left breadcrumbs)
-    pub fn threads() -> Vec<ThreadDump> {
+    pub fn threads(
+        _scope: super::Scope,
+        _crumbs: &super::HashMap<u64, std::sync::Arc<super::Crumbs>>,
+    ) -> Vec<ThreadDump> {
         Vec::new()
     }
 }
@@ -2103,7 +2878,9 @@ mod platform {
         u64::from(unsafe { GetCurrentThreadId() })
     }
 
-    pub fn unwinding(_tid: u64, _on: bool) {}
+    pub fn stack_bounds() -> (usize, usize) {
+        (0, 0)
+    }
 
     pub fn trigger(tool: &str) -> Option<usize> {
         let name = wide(&event_name(tool, std::process::id()));
@@ -2210,7 +2987,10 @@ mod platform {
     }
 
     /// Every thread of this process with its name; no stacks (docs/diag.md).
-    pub fn threads() -> Vec<ThreadDump> {
+    pub fn threads(
+        _scope: super::Scope,
+        _crumbs: &super::HashMap<u64, std::sync::Arc<super::Crumbs>>,
+    ) -> Vec<ThreadDump> {
         let pid = std::process::id();
         let mut out = Vec::new();
         // SAFETY: a thread snapshot (TH32CS_SNAPTHREAD), walked and closed.
@@ -2244,7 +3024,6 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::AtomicBool;
 
     const CHILD: &str = "AXROSS_DIAG_CHILD";
     const CHILD_DIR: &str = "AXROSS_DIAG_CHILD_DIR";
@@ -2334,6 +3113,124 @@ mod tests {
         say("done");
     }
 
+    /// Where a registered thread waits: a frame of the dump must fall in it.
+    #[inline(never)]
+    fn parked(lock: &Mutex<()>) {
+        let _p = phase("waiting for the lock");
+        drop(std::hint::black_box(lock.lock().unwrap()));
+    }
+
+    /// Foreign threads, as a library's would be: an epoll loop (Linux) and
+    /// a poll loop (a libpulse-like main loop) that both end on EINTR - the
+    /// count of their EINTRs is what a dump must leave at 0. They end when
+    /// `stop` turns true and their pipe is written.
+    #[cfg(unix)]
+    fn foreign_threads(
+        stop: &Arc<AtomicBool>,
+    ) -> (
+        Vec<std::thread::JoinHandle<()>>,
+        Arc<AtomicUsize>,
+        std::ffi::c_int,
+    ) {
+        use std::ffi::c_int;
+        let eintr = Arc::new(AtomicUsize::new(0));
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: a pipe into a two-int array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let rd = fds[0];
+        let mut handles = Vec::new();
+        let (e, st) = (Arc::clone(&eintr), Arc::clone(stop));
+        handles.push(
+            std::thread::Builder::new()
+                .name("diag-poll".into())
+                .spawn(move || {
+                    while !st.load(Ordering::Relaxed) {
+                        let mut p = libc::pollfd {
+                            fd: rd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        // SAFETY: poll on one pollfd, no timeout.
+                        let r = unsafe { libc::poll(&mut p, 1, -1) };
+                        if r < 0 {
+                            // (the libpulse-like loop ends on EINTR)
+                            e.fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                })
+                .unwrap(),
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let (e, st) = (Arc::clone(&eintr), Arc::clone(stop));
+            handles.push(
+                std::thread::Builder::new()
+                    .name("diag-epoll".into())
+                    .spawn(move || {
+                        // SAFETY: an epoll set with the pipe's read end, waited on.
+                        unsafe {
+                            let ep = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+                            let mut ev = libc::epoll_event {
+                                events: libc::EPOLLIN as u32,
+                                u64: 0,
+                            };
+                            libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, rd, &mut ev);
+                            while !st.load(Ordering::Relaxed) {
+                                let mut out = [libc::epoll_event { events: 0, u64: 0 }; 1];
+                                if libc::epoll_wait(ep, out.as_mut_ptr(), 1, -1) < 0 {
+                                    e.fetch_add(1, Ordering::Relaxed);
+                                    return;
+                                }
+                            }
+                            libc::close(ep);
+                        }
+                    })
+                    .unwrap(),
+            );
+        }
+        (handles, eintr, fds[1])
+    }
+
+    #[cfg(unix)]
+    fn end_foreign(
+        stop: &AtomicBool,
+        handles: Vec<std::thread::JoinHandle<()>>,
+        wr: std::ffi::c_int,
+    ) {
+        stop.store(true, Ordering::Relaxed);
+        // SAFETY: one byte into our own pipe.
+        unsafe { libc::write(wr, b"x".as_ptr() as *const std::ffi::c_void, 1) };
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    /// Holds the loader's lock (as a dlopen that never ends would) until
+    /// `release` turns true.
+    #[cfg(target_os = "linux")]
+    fn hold_loader_lock(release: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+        static RELEASE: std::sync::OnceLock<Arc<AtomicBool>> = std::sync::OnceLock::new();
+        let _ = RELEASE.set(release);
+        extern "C" fn held(
+            _i: *mut libc::dl_phdr_info,
+            _s: libc::size_t,
+            _d: *mut std::ffi::c_void,
+        ) -> std::ffi::c_int {
+            while !RELEASE.get().is_some_and(|r| r.load(Ordering::Relaxed)) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            1
+        }
+        std::thread::Builder::new()
+            .name("diag-loader".into())
+            // SAFETY: the callback only waits.
+            .spawn(|| unsafe {
+                libc::dl_iterate_phdr(Some(held), std::ptr::null_mut());
+            })
+            .unwrap()
+    }
+
     fn child_dump(dir: &Path) {
         init(child_config(dir, None)).unwrap();
         let lock = Arc::new(Mutex::new(()));
@@ -2342,8 +3239,8 @@ mod tests {
         let blocked = std::thread::Builder::new()
             .name("diag-blocked".into())
             .spawn(move || {
-                let _p = phase("waiting for the lock");
-                drop(l2.lock().unwrap());
+                register_thread();
+                parked(&l2);
             })
             .unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2356,21 +3253,45 @@ mod tests {
                 }
             })
             .unwrap();
-        std::thread::sleep(Duration::from_millis(200));
-        say(&format!("ready {}", std::process::id()));
+        #[cfg(unix)]
+        let (foreign, eintr, wr) = foreign_threads(&stop);
+        #[cfg(target_os = "linux")]
+        let release = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let loader = hold_loader_lock(Arc::clone(&release));
+        std::thread::sleep(Duration::from_millis(300));
+        say(&format!(
+            "ready {} {:#x}",
+            std::process::id(),
+            parked as fn(&Mutex<()>) as usize
+        ));
         let mut line = String::new();
         let _ = std::io::stdin().read_line(&mut line);
+        #[cfg(target_os = "linux")]
+        {
+            release.store(true, Ordering::Relaxed);
+            loader.join().unwrap();
+        }
         drop(held);
         stop.store(true, Ordering::Relaxed);
         blocked.join().unwrap();
         sleeper.join().unwrap();
+        #[cfg(unix)]
+        {
+            end_foreign(&stop, foreign, wr);
+            say(&format!("eintr {}", eintr.load(Ordering::Relaxed)));
+        }
         say("alive");
     }
 
     /// A stand-in for an eframe app: frames only when asked (the waker) -
-    /// and, with `stall`, one frame after a second that takes 6 s.
+    /// and, with `stall`, one frame after a second that takes 6 s. Foreign
+    /// threads beside it must not see an EINTR from the watchdog's dump.
     fn child_gui(dir: &Path, stall: bool) {
         init(child_config(dir, Some(STALL_AFTER))).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(unix)]
+        let (foreign, eintr, wr) = foreign_threads(&stop);
         let (tx, rx) = mpsc::channel::<()>();
         let tx = Mutex::new(tx);
         set_waker(move || {
@@ -2398,7 +3319,25 @@ mod tests {
                 frames
             })
             .unwrap();
+        // (one of ours that is not the GUI thread: the watchdog leaves it be)
+        let s2 = Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("diag-worker".into())
+            .spawn(move || {
+                register_thread();
+                while !s2.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .unwrap();
         let frames = gui.join().unwrap();
+        #[cfg(unix)]
+        {
+            end_foreign(&stop, foreign, wr);
+            say(&format!("eintr {}", eintr.load(Ordering::Relaxed)));
+        }
+        stop.store(true, Ordering::Relaxed);
+        worker.join().unwrap();
         flush();
         say(&format!("done {frames}"));
     }
@@ -2501,16 +3440,21 @@ mod tests {
         let dir = temp("dump");
         let mut child = spawn_child("dump", &dir);
         let mut out = BufReader::new(child.stdout.take().unwrap());
-        let pid: u32 = read_until(&mut out, "ready").parse().unwrap();
+        let ready = read_until(&mut out, "ready");
+        let (pid, parked_at) = ready.split_once(' ').unwrap();
+        let pid: u32 = pid.parse().unwrap();
+        let parked_at = usize::from_str_radix(parked_at.trim_start_matches("0x"), 16).unwrap();
         #[cfg(target_os = "linux")]
         let tids: Vec<String> = fs::read_dir(format!("/proc/{pid}/task"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         ask_for_dump(pid);
+        // (Linux: another thread holds the loader's lock all along - the
+        // dump still ends, from the module list taken at the start)
         let started = Instant::now();
         let mut crash = String::new();
-        while started.elapsed() < Duration::from_secs(60) {
+        while started.elapsed() < Duration::from_secs(30) {
             crash = crash_text(&dir);
             if crash.contains("=== end of thread dump ===") {
                 break;
@@ -2541,16 +3485,41 @@ mod tests {
             blocked.contains("phases: waiting for the lock"),
             "{blocked}"
         );
-        let _ = section("diag-sleeper");
+        let sleeper = section("diag-sleeper");
         let _ = section("diag");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
-            assert!(blocked.contains("#0 "), "{blocked}");
             assert!(blocked.contains("#2 "), "{blocked}");
+            // (the walk reached the function the thread waits in)
+            let frames: Vec<usize> = blocked
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix('#'))
+                .filter_map(|l| l.split_whitespace().nth(1))
+                .filter_map(|a| usize::from_str_radix(a.trim_start_matches("0x"), 16).ok())
+                .collect();
+            assert!(
+                frames
+                    .iter()
+                    .any(|&f| f > parked_at && f < parked_at + 0x1000),
+                "no frame in parked() at {parked_at:#x}: {blocked}"
+            );
         }
         #[cfg(target_os = "linux")]
         {
             assert!(blocked.contains(" futex"), "{blocked}");
+            assert!(
+                blocked.contains("diag+0x") || blocked.contains("+0x"),
+                "{blocked}"
+            );
+            // (not ours: listed with the kernel's view, never interrupted)
+            assert!(sleeper.contains("not one of ours"), "{sleeper}");
+            assert!(
+                sleeper.contains("clock_nanosleep") || sleeper.contains("nanosleep"),
+                "{sleeper}"
+            );
+            for name in ["diag-epoll", "diag-poll", "diag-loader"] {
+                assert!(section(name).contains("not one of ours"), "{name}: {crash}");
+            }
             assert!(
                 crash.contains(&format!("{} threads", tids.len())),
                 "{crash}"
@@ -2558,10 +3527,17 @@ mod tests {
             for t in &tids {
                 assert!(crash.contains(&format!("--- thread {t} ")), "{t}: {crash}");
             }
-            // (every thread but the dumping one gave its stack)
-            let stacks = crash.matches("    #0 ").count();
-            assert_eq!(stacks, tids.len() - 1, "{crash}");
+            // (only the registered thread gave its stack)
+            assert_eq!(crash.matches("    #0 ").count(), 1, "{crash}");
         }
+        #[cfg(not(target_os = "linux"))]
+        let _ = sleeper;
+        #[cfg(unix)]
+        assert_eq!(
+            read_until(&mut out, "eintr"),
+            "0",
+            "a foreign thread saw EINTR"
+        );
         assert_eq!(read_until(&mut out, "alive"), "");
         assert!(child.wait().unwrap().success());
         let _ = fs::remove_dir_all(&dir);
@@ -2571,6 +3547,12 @@ mod tests {
         let dir = temp(scenario);
         let mut child = spawn_child(scenario, &dir);
         let mut out = BufReader::new(child.stdout.take().unwrap());
+        #[cfg(unix)]
+        assert_eq!(
+            read_until(&mut out, "eintr"),
+            "0",
+            "{scenario}: a foreign thread saw EINTR"
+        );
         let frames: u32 = read_until(&mut out, "done").parse().unwrap();
         assert!(child.wait().unwrap().success());
         let crash = crash_text(&dir);
@@ -2594,6 +3576,13 @@ mod tests {
             "{crash}"
         );
         assert!(crash.contains("[GUI]"), "{crash}");
+        #[cfg(target_os = "linux")]
+        {
+            // (the watchdog interrupts the GUI thread only)
+            assert_eq!(crash.matches("    #0 ").count(), 1, "{crash}");
+            assert!(crash.contains("not interrupted for this dump"), "{crash}");
+            assert!(crash.contains("not one of ours"), "{crash}");
+        }
         assert_eq!(
             log.matches("WARN  diag: the GUI thread is stalled").count(),
             1,

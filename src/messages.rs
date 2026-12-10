@@ -853,6 +853,7 @@ impl Worker {
             // (the cache's sync: one conversation between two commands,
             // once the lists are read)
             if self.threads_job.is_none() && self.contacts_job.is_none() {
+                self.cache_retry();
                 self.cache_step();
             }
             if self.stats_due && self.threads_job.is_none() && self.contacts_job.is_none() {

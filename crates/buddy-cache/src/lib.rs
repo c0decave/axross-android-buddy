@@ -64,6 +64,9 @@ pub enum Off {
     Disabled(String),
     /// The file can't be made or used.
     Failed(String),
+    /// Another process (window) has the phone's file open now: try again
+    /// later.
+    Busy(String),
 }
 
 impl std::fmt::Display for Off {
@@ -72,6 +75,7 @@ impl std::fmt::Display for Off {
             Off::Keyring(e) => write!(f, "{e}"),
             Off::Disabled(s) => f.write_str(s),
             Off::Failed(s) => write!(f, "the cache can't be used: {s}"),
+            Off::Busy(s) => f.write_str(s),
         }
     }
 }
@@ -333,7 +337,7 @@ fn take_lock(root: &Path, id: &str) -> Result<std::fs::File, Off> {
         .map_err(|e| Off::Failed(format!("its lock: {e}")))?;
     match f.try_lock() {
         Ok(()) => Ok(f),
-        Err(std::fs::TryLockError::WouldBlock) => Err(Off::Failed(
+        Err(std::fs::TryLockError::WouldBlock) => Err(Off::Busy(
             "another window of buddy uses this phone's cache".into(),
         )),
         Err(std::fs::TryLockError::Error(e)) => Err(Off::Failed(format!("its lock: {e}"))),

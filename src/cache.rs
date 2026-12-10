@@ -56,13 +56,15 @@ pub enum OpenFailed {
     /// The keyring (missing, locked): asked again only on the user's
     /// Reload.
     Keyring(String),
+    /// Another window has the phone's file open: tried again shortly.
+    Busy(String),
     Other(String),
 }
 
 impl std::fmt::Display for OpenFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OpenFailed::Keyring(s) | OpenFailed::Other(s) => f.write_str(s),
+            OpenFailed::Keyring(s) | OpenFailed::Busy(s) | OpenFailed::Other(s) => f.write_str(s),
         }
     }
 }
@@ -122,6 +124,7 @@ pub fn open_for(
         .open(&id, &Label { model, serialno })
         .map_err(|e| match e {
             buddy_cache::Off::Keyring(k) => OpenFailed::Keyring(k.to_string()),
+            buddy_cache::Off::Busy(s) => OpenFailed::Busy(s),
             e => OpenFailed::Other(e.to_string()),
         })
 }

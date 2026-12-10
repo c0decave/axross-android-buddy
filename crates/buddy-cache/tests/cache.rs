@@ -892,7 +892,7 @@ fn clear_and_forget() {
     let l = c2.list();
     assert_eq!(l.len(), 1);
     assert_eq!(l[0].label, None, "locked by the first window");
-    assert!(matches!(c2.open(&b, &label()), Err(Off::Failed(w)) if w.contains("another window")));
+    assert!(matches!(c2.open(&b, &label()), Err(Off::Busy(w)) if w.contains("another window")));
     // it forgets the phone: the first window's handle notices (its file
     // went; Windows deletes no file another process has open)
     #[cfg(unix)]

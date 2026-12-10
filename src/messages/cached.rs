@@ -74,6 +74,8 @@ pub(super) struct CacheSide {
     /// is allowed again (it connected anew).
     pub fresh: bool,
     pub id: Option<String>,
+    /// When to try the open again (another window held the file).
+    pub retry_at: Option<Instant>,
 }
 
 impl CacheSide {
@@ -97,6 +99,7 @@ impl CacheSide {
             stale: BTreeSet::new(),
             fresh: true,
             id: None,
+            retry_at: None,
         }
     }
 }
@@ -166,6 +169,10 @@ impl Worker {
             Err(e) => {
                 log::info!("messages: no cache for this phone: {e}");
                 self.c.keyring_failed = matches!(e, crate::cache::OpenFailed::Keyring(_));
+                // (another window - a quitting one - still holds the file:
+                // tried again shortly)
+                self.c.retry_at = matches!(e, crate::cache::OpenFailed::Busy(_))
+                    .then(|| Instant::now() + Duration::from_secs(1));
                 self.c.dev = None;
                 self.c.failed = Some(e.to_string());
                 self.cache_view();
@@ -265,6 +272,19 @@ impl Worker {
             && (self.c.dev.as_ref().is_none_or(|d| !d.is_open()) || self.c.reopen)
         {
             self.cache_open();
+        }
+    }
+
+    /// The open tried again when another window held the phone's file;
+    /// once it opens, the lists are read again to fill it.
+    pub(super) fn cache_retry(&mut self) {
+        if self.c.dev.is_some() || self.c.retry_at.is_none_or(|t| Instant::now() < t) {
+            return;
+        }
+        self.c.retry_at = None;
+        self.cache_open();
+        if self.c.dev.is_some() && self.session.is_some() {
+            self.start_threads();
         }
     }
 

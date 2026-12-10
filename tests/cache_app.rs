@@ -1257,3 +1257,55 @@ fn a_forgotten_phone_is_kept_again_after_a_new_connect() {
         synced(a, &key) && k.accounts().len() == 1
     });
 }
+
+/// Another window (a quitting one) still holds the phone's file when this
+/// one starts: the cache is tried again shortly and then filled - not off
+/// for the whole run (CI 48463131543: the second run of a test met the
+/// first one's lock).
+#[test]
+fn a_file_held_by_another_window_is_opened_once_free() {
+    let dir = state_dir().join("busy");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("CC10", phone(true));
+    let ctx = egui::Context::default();
+    let id = {
+        let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+        until(&ctx, &mut app, "filled", |a| synced(a, &key));
+        app.sessions[&key]
+            .messages
+            .cache_view
+            .clone()
+            .unwrap()
+            .id
+            .unwrap()
+    };
+    // (the other window: its own Cache holding the file)
+    let other = Cache::new(dir.clone(), k.clone());
+    let held = {
+        let t = Instant::now();
+        loop {
+            match other.open(&id, &buddy_cache::Label::default()) {
+                Ok(d) => break d,
+                Err(e) => {
+                    assert!(t.elapsed() < Duration::from_secs(30), "{e}");
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    };
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "told busy", |a| {
+        a.sessions[&key]
+            .messages
+            .cache_view
+            .as_ref()
+            .and_then(|v| v.off.clone())
+            .is_some_and(|o| o.contains("another window"))
+    });
+    drop(held);
+    drop(other);
+    until(&ctx, &mut app, "opened once free, synced", |a| {
+        synced(a, &key)
+    });
+}

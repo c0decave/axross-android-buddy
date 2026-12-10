@@ -3489,9 +3489,13 @@ mod platform {
         0
     }
 
-    pub type Mods = ();
+    /// (no list of objects: names come from dladdr per frame)
+    #[derive(Clone, Copy, Default)]
+    pub struct Mods;
 
-    pub fn modules() -> Mods {}
+    pub fn modules() -> Mods {
+        Mods
+    }
 
     pub fn describe(_mods: &Mods, ip: usize, is_return: bool) -> String {
         super::unix::describe_dladdr(ip, is_return)
@@ -3557,7 +3561,6 @@ mod platform {
         fn GetModuleHandleExW(flags: u32, addr: *const u16, out: *mut Handle) -> i32;
         fn GetModuleFileNameW(module: Handle, buf: *mut u16, n: u32) -> u32;
         fn GetLastError() -> u32;
-        fn GetTimeZoneInformation(tz: *mut TimeZoneInformation) -> u32;
     }
 
     // (the kernel's layout: every field is there, not every one is read)
@@ -3573,12 +3576,26 @@ mod platform {
         daylight_bias: i32,
     }
 
-    /// The local time's offset from UTC now, in seconds.
+    type GetTimeZone = unsafe extern "system" fn(*mut TimeZoneInformation) -> u32;
+
+    /// The local time's offset from UTC now, in seconds. (Looked up at run
+    /// time: a tool that declares GetTimeZoneInformation itself, with a
+    /// struct of its own, would otherwise clash with this declaration.)
     pub fn utc_offset() -> i64 {
-        // SAFETY: the struct is filled by the call.
+        let kernel = wide("kernel32.dll");
+        // SAFETY: kernel32's own export, called with a struct of its layout.
         unsafe {
+            let k = GetModuleHandleW(kernel.as_ptr());
+            if k.is_null() {
+                return 0;
+            }
+            let f = GetProcAddress(k, c"GetTimeZoneInformation".as_ptr() as *const u8);
+            if f.is_null() {
+                return 0;
+            }
+            let get = std::mem::transmute::<*mut c_void, GetTimeZone>(f);
             let mut tz: TimeZoneInformation = std::mem::zeroed();
-            let bias = match GetTimeZoneInformation(&mut tz) {
+            let bias = match get(&mut tz) {
                 1 => tz.bias + tz.standard_bias,
                 2 => tz.bias + tz.daylight_bias,
                 0 => tz.bias,
@@ -3588,9 +3605,13 @@ mod platform {
         }
     }
 
-    pub type Mods = ();
+    /// (no list of objects: names come from the loader per frame)
+    #[derive(Clone, Copy, Default)]
+    pub struct Mods;
 
-    pub fn modules() -> Mods {}
+    pub fn modules() -> Mods {
+        Mods
+    }
 
     pub fn block_usr1() {}
 

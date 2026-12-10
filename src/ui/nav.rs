@@ -1101,10 +1101,7 @@ pub fn run(app: &mut App, ctx: &egui::Context, a: Act) {
         }
         Act::Privacy => {
             let on = !app.settings.privacy;
-            app.settings.privacy = on;
-            for s in app.sessions.values_mut() {
-                s.messages.privacy = on;
-            }
+            app.set_privacy(on);
         }
         Act::ConnLog => app.conn_log_open = true,
         Act::Keys => app.nav.keys_open = true,

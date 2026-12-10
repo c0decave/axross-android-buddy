@@ -932,3 +932,328 @@ fn the_call_log_in_privacy_mode_is_not_kept() {
         "the call log kept in privacy mode"
     );
 }
+
+// ---- confirmation review of cache-030: its repros (they fail on
+// b228b6a) and the app-side mutation survivors' tests ----
+
+/// A frame in which privacy mode is switched on during the UI pass (as
+/// the Settings switch, a pane's switch or the palette do).
+fn frame_toggling(ctx: &egui::Context, app: &mut App) {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1300.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.settings.privacy = true;
+        app.ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// C2: privacy mode switched on with Settings → Privacy and messages open:
+/// the list made in that frame asks no keyring, decrypts no label.
+#[test]
+fn confirm_settings_toggle_lists_with_the_keyring() {
+    let dir = state_dir().join("confirm-settings");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("CC1", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    // a second run with another phone: the first one's file closed, its
+    // label comes through the keyring
+    drop(app);
+    let f = FakeServer::start();
+    let mut p2 = phone(true);
+    p2.android_id = "0011223344556677".into();
+    f.add_phone("CC9", p2);
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    app.appearance.settings_open = true;
+    app.appearance.section = axross_android_buddy::ui::appearance::Section::Messages;
+    until(&ctx, &mut app, "listed", |a| {
+        a.cache_panel.list.is_some() && !a.cache_panel.listing
+    });
+    for _ in 0..20 {
+        frame(&ctx, &mut app);
+    }
+    let calls = k.calls().len();
+    frame_toggling(&ctx, &mut app);
+    for _ in 0..50 {
+        frame(&ctx, &mut app);
+    }
+    assert_eq!(
+        k.calls().len(),
+        calls,
+        "the keyring was asked after privacy mode went on: {:?}",
+        &k.calls()[calls..]
+    );
+}
+
+/// C1: nothing is written between the frame that turns privacy mode on
+/// and the next one (a busy machine's slow next frame) - with the phone's
+/// page shown, and with the Settings page shown (no phone drawn).
+#[test]
+fn confirm_worker_writes_between_toggle_and_next_frame() {
+    for settings in [false, true] {
+        worker_writes_between_toggle_and_next_frame(settings);
+    }
+}
+
+fn worker_writes_between_toggle_and_next_frame(settings: bool) {
+    let dir = state_dir().join(format!("confirm-window-{settings}"));
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let id = f.add_phone("CC2", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    app.appearance.settings_open = settings;
+    for _ in 0..30 {
+        frame(&ctx, &mut app);
+    }
+    changed(&f, id, |s| {
+        for t in 1..=6u64 {
+            s.get_mut(&t)
+                .unwrap()
+                .push(msg(90_000 + t, 1_766_000_000_000 + t, t, "x"));
+        }
+    });
+    let before = cache_files(&dir);
+    frame_toggling(&ctx, &mut app);
+    // (the next frame comes later than usual: a busy machine)
+    // (long enough for the worker to read the change: the listing comes
+    // 0.8 s after the phone's event)
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(4) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after = cache_files(&dir);
+    for _ in 0..30 {
+        frame(&ctx, &mut app);
+    }
+    assert_eq!(
+        before, after,
+        "written between the toggle and the next frame"
+    );
+}
+
+/// C1: the palette's (and shortcut's) privacy switch blocks the cache in
+/// the same frame - App::set_privacy.
+#[test]
+fn set_privacy_blocks_the_cache_at_once() {
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("CC5", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, _key) = opened(
+        &f,
+        &ctx,
+        Cache::new(state_dir().join("set-privacy"), k.clone()),
+        false,
+    );
+    assert_eq!(app.cache.blocked(), None);
+    app.set_privacy(true);
+    assert_eq!(app.cache.blocked(), Some(buddy_cache::Block::Privacy));
+    assert!(app.sessions.values().all(|s| s.messages.privacy));
+    app.set_privacy(false);
+    assert_eq!(app.cache.blocked(), None);
+}
+
+/// C6: a conversation whose read failed and that is then deleted on the
+/// phone: its "not synced" mark goes.
+#[test]
+fn confirm_stale_mark_of_a_deleted_conversation() {
+    let dir = state_dir().join("confirm-stale");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let id = f.add_phone("CC3", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        let c = p.companion.as_mut().unwrap();
+        let mut s = store();
+        s.get_mut(&4)
+            .unwrap()
+            .push(msg(7777, 1_765_100_000_000, 4, "new"));
+        set_store(c, &s);
+        c.fail_threads = vec![4];
+    }
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        assert!(s.messages.handle.as_ref().unwrap().send(MsgCmd::Reload));
+    }
+    until(&ctx, &mut app, "marked", |a| {
+        a.sessions[&key]
+            .messages
+            .cache_view
+            .as_ref()
+            .is_some_and(|v| v.progress.is_none() && v.stale == [4])
+    });
+    // conversation 4 deleted on the phone; reads work again
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        let c = p.companion.as_mut().unwrap();
+        let mut s = store();
+        s.remove(&4);
+        set_store(c, &s);
+        c.fail_threads.clear();
+    }
+    for _ in 0..3 {
+        {
+            let s = app.sessions.get_mut(&key).unwrap();
+            assert!(s.messages.handle.as_ref().unwrap().send(MsgCmd::Reload));
+        }
+        for _ in 0..150 {
+            frame(&ctx, &mut app);
+        }
+    }
+    let v = app.sessions[&key].messages.cache_view.clone().unwrap();
+    assert!(v.stale.is_empty(), "still marked: {v:?}");
+}
+
+/// C9 (A5): a conversation whose read failed is read from the phone when
+/// opened (never served from the cache as if it were up to date).
+#[test]
+fn a_marked_conversation_opened_is_read_from_the_phone() {
+    let dir = state_dir().join("open-stale");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let id = f.add_phone("CC6", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        let c = p.companion.as_mut().unwrap();
+        let mut s = store();
+        s.get_mut(&4)
+            .unwrap()
+            .push(msg(7777, 1_765_100_000_000, 4, "new"));
+        set_store(c, &s);
+        c.fail_threads = vec![4];
+    }
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        assert!(s.messages.handle.as_ref().unwrap().send(MsgCmd::Reload));
+    }
+    until(&ctx, &mut app, "marked", |a| {
+        a.sessions[&key]
+            .messages
+            .cache_view
+            .as_ref()
+            .is_some_and(|v| v.progress.is_none() && v.stale == [4])
+    });
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .requests
+        .clear();
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        s.messages.selected = Some(4);
+        assert!(
+            s.messages
+                .handle
+                .as_ref()
+                .unwrap()
+                .send(MsgCmd::Messages(4))
+        );
+    }
+    until(&ctx, &mut app, "asked the phone", |_| {
+        requests(&f, id)
+            .iter()
+            .any(|(m, p)| m == "messages.list" && p["thread_id"] == 4)
+    });
+}
+
+/// C9 (A4): after the keyring failed, a reconnect does not ask it again
+/// (a Keychain dialog at every connect); the user's Reload does.
+#[test]
+fn a_failed_keyring_is_asked_again_only_on_reload() {
+    let dir = state_dir().join("keyring-retry");
+    let k = Memory::new();
+    k.set_mode(buddy_cache::keyring::Mode::Gone);
+    let f = FakeServer::start();
+    let id = f.add_phone("CC7", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "connected, no cache", |a| {
+        let m = &a.sessions[&key].messages;
+        m.connected
+            && m.cache_view
+                .as_ref()
+                .and_then(|v| v.off.clone())
+                .is_some_and(|o| o.contains("keyring"))
+    });
+    let calls = k.calls().len();
+    assert!(calls > 0);
+    // the companion's connection drops: the worker connects again
+    f.close_streams(Some(id));
+    until(&ctx, &mut app, "dropped", |a| {
+        !a.sessions[&key].messages.connected
+    });
+    until(&ctx, &mut app, "connected again", |a| {
+        a.sessions[&key].messages.connected
+    });
+    for _ in 0..50 {
+        frame(&ctx, &mut app);
+    }
+    assert_eq!(k.calls().len(), calls, "asked again at a reconnect");
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        assert!(s.messages.handle.as_ref().unwrap().send(MsgCmd::Reload));
+    }
+    until(&ctx, &mut app, "asked on Reload", |_| {
+        k.calls().len() > calls
+    });
+}
+
+/// C10 (A10): a forgotten phone's cache is made again when its Messages
+/// worker starts anew (the phone or its companion connected anew) - not
+/// before.
+#[test]
+fn a_forgotten_phone_is_kept_again_after_a_new_connect() {
+    let dir = state_dir().join("forget-again");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("CC8", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    let id = app.sessions[&key]
+        .messages
+        .cache_view
+        .clone()
+        .unwrap()
+        .id
+        .unwrap();
+    axross_android_buddy::cache::forget(&app.jobs, &app.cache, id);
+    until(&ctx, &mut app, "forgotten", |a| {
+        a.cache_panel.note.is_some()
+    });
+    assert!(k.accounts().is_empty());
+    // the worker starts anew (its companion connected again)
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        s.messages.stop();
+        let dev = s.device.clone().unwrap();
+        s.messages.start(&app.jobs, &key, &dev);
+    }
+    until(&ctx, &mut app, "kept again", |a| {
+        synced(a, &key) && k.accounts().len() == 1
+    });
+}

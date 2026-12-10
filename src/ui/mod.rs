@@ -1379,6 +1379,14 @@ impl App {
     /// The window's content (DESIGN.md 4.1): the sidebar under the phone
     /// switcher, the status bar, the page with its header and banners.
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.tighten_cache();
+        self.draw(ui);
+        // (a switch made while drawing: given to every pane and the cache
+        // before this frame ends)
+        self.sync_privacy();
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
         let pal = crate::theme::palette(ui.ctx());
         egui::Panel::bottom("status")
             .frame(
@@ -1569,6 +1577,32 @@ impl App {
     /// pane (Messages, the Screen tab's strip) - or in the settings - is
     /// taken, and every phone's panes are given it, the selected one and
     /// the others alike.
+    /// Privacy mode on or off from anywhere (Settings, the palette, a
+    /// shortcut): every pane given it and the cache blocked or freed **at
+    /// once**, before anything else of this frame runs - no worker or job
+    /// reads or writes the cache between the click and the next frame
+    /// (review cache-030, C1).
+    pub fn set_privacy(&mut self, on: bool) {
+        self.settings.privacy = on;
+        self.privacy_given = on;
+        self.cache
+            .block(crate::cache::block_of(self.settings.cache, on));
+        for s in self.sessions.values_mut() {
+            s.messages.privacy = on;
+            s.screen.privacy = on;
+            s.apps.privacy = on;
+        }
+    }
+
+    /// The cache blocked now if the settings say so (never freed here):
+    /// what a switch changed in the settings during this frame's drawing
+    /// holds from the next line on.
+    fn tighten_cache(&self) {
+        if let Some(b) = crate::cache::block_of(self.settings.cache, self.settings.privacy) {
+            self.cache.block(Some(b));
+        }
+    }
+
     pub fn sync_privacy(&mut self) {
         let given = self.privacy_given;
         let mut now = self.settings.privacy;

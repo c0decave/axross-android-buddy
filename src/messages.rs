@@ -808,6 +808,7 @@ impl Worker {
                 MsgCmd::CacheMode(m) => self.cache_mode(m),
                 MsgCmd::FullCheck => {
                     self.c.full = true;
+                    self.c.full_contacts = true;
                     self.reconnect_now = true;
                 }
             }
@@ -1148,6 +1149,7 @@ impl Worker {
             MsgCmd::CacheMode(m) => self.cache_mode(m),
             MsgCmd::FullCheck => {
                 self.c.full = true;
+                self.c.full_contacts = true;
                 self.cache_again(true);
                 self.reloaded_at = Some(Instant::now());
                 self.start_threads();

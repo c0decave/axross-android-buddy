@@ -55,6 +55,9 @@ pub(super) struct CacheSide {
     /// The conversations due are read whole (a full re-check's pass).
     /// The chat copy's next read is whole (a full re-check).
     pub full_chats: bool,
+    /// The contacts' next whole read is the user's re-check (a read of
+    /// none is taken).
+    pub full_contacts: bool,
     pub from_cache: bool,
     pub synced_ms: Option<u64>,
     /// Open it again at the next sync (it was damaged and deleted).
@@ -85,6 +88,7 @@ impl CacheSide {
             counts: HashMap::new(),
             full: false,
             full_chats: false,
+            full_contacts: false,
             from_cache: false,
             synced_ms: None,
             reopen: false,
@@ -298,7 +302,14 @@ impl Worker {
             .map(|t| (t.clone(), self.c.counts.get(&t.id).copied().unwrap_or(0)))
             .collect();
         self.c.counts.clear();
-        match sync::apply_threads(&dev, &live, complete) {
+        // (the user's re-check confirms what a listing lacks at once;
+        // otherwise a later listing must agree - review cache-030, C8)
+        let listing = match (complete, self.c.full) {
+            (false, _) => sync::Listing::Partial,
+            (true, true) => sync::Listing::Confirmed,
+            (true, false) => sync::Listing::Complete,
+        };
+        match sync::apply_threads(&dev, &live, listing) {
             Ok(due) => {
                 let how = if self.c.full { How::Full } else { How::Changed };
                 let due: Vec<(u64, u64, u64)> = if self.c.full {
@@ -309,6 +320,11 @@ impl Worker {
                     due
                 };
                 self.c.due = due.into_iter().map(|(t, d, n)| (t, d, n, how)).collect();
+                // (a mark of a conversation no longer due - gone from the
+                // phone, back to its kept fingerprint - goes: review
+                // cache-030, C6)
+                let due_now = &self.c.due;
+                self.c.stale.retain(|t| due_now.iter().any(|d| d.0 == *t));
                 // (the open conversation first; on a change or a Reload its
                 // newest page is read again even when nothing moved - a
                 // status, read or delivery change: review cache-030, M2)
@@ -356,7 +372,8 @@ impl Worker {
             return;
         }
         if let Some(dev) = self.c.dev.clone() {
-            match dev.replace_contacts(list) {
+            let explicit = std::mem::take(&mut self.c.full_contacts);
+            match dev.replace_contacts(list, explicit) {
                 Ok(true) => {}
                 // (far shorter than kept: the kept ones shown until a second
                 // read agrees)

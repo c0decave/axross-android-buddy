@@ -136,11 +136,14 @@ pub enum CacheEvent {
     Cleared(Result<String, String>),
 }
 
-/// The phones with a cache, listed on a worker.
-pub fn list(jobs: &Jobs, cache: &Cache) {
+/// The phones with a cache, listed on a worker; `labels`: whether their
+/// labels may be read (decided on the GUI thread from the settings it
+/// shows: never in privacy mode or with the cache off - review cache-030,
+/// C2; the cache checks its block per phone too).
+pub fn list(jobs: &Jobs, cache: &Cache, labels: bool) {
     let cache = cache.clone();
     jobs.spawn("cache-list", move |jobs| {
-        let l = cache.list();
+        let l = cache.list_with(labels);
         jobs.send(Event::Cache(CacheEvent::List(l)), None);
     });
 }

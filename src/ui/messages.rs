@@ -1355,6 +1355,9 @@ impl MessagesPane {
             });
             r.on_hover_text("Privacy mode is on (the … menu turns it off)");
         }
+        // (privacy mode switched on here: the cache blocked in this very
+        // frame, not the next - review cache-030, C1)
+        self.block_cache_now();
         out
     }
 
@@ -3923,6 +3926,16 @@ impl MessagesPane {
             } else {
                 ui.label(kit::meta(ui, t));
             }
+        }
+    }
+
+    /// While this pane's privacy switch is on: the cache blocked at once
+    /// (lock-free; the App lifts it when privacy goes off).
+    pub fn block_cache_now(&self) {
+        if self.privacy
+            && let Some(c) = &self.cache
+        {
+            c.block(Some(buddy_cache::Block::Privacy));
         }
     }
 

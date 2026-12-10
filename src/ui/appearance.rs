@@ -607,11 +607,11 @@ fn messages_section(ui: &mut Ui, app: &mut super::App) {
         "Privacy",
         |_| {},
         |ui| {
-            kit::switch(
-                ui,
-                &mut app.settings.privacy,
-                "Privacy mode: hide names, numbers and texts",
-            );
+            let mut on = app.settings.privacy;
+            if kit::switch(ui, &mut on, "Privacy mode: hide names, numbers and texts").changed() {
+                // (the cache blocked here, before the list below is made)
+                app.set_privacy(on);
+            }
             ui.label(kit::meta(
                 ui,
                 "Also above the Screen page's notification mirror and in Modem/AT. Kept between runs.",
@@ -749,6 +749,9 @@ fn cache_panel(ui: &mut Ui, app: &mut super::App) {
                 ),
             ));
             let blocked = crate::cache::block_of(app.settings.cache, app.settings.privacy);
+            if let Some(n) = app.cache.keyring_note() {
+                ui.label(kit::meta(ui, format!("Keyring: {n}.")));
+            }
             if let Some(b) = blocked {
                 ui.label(kit::meta(
                     ui,
@@ -860,7 +863,7 @@ fn cache_panel(ui: &mut Ui, app: &mut super::App) {
                 c.label = None;
             }
         }
-        crate::cache::list(&app.jobs, &app.cache);
+        crate::cache::list(&app.jobs, &app.cache, under == Some(None));
     }
 }
 

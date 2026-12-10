@@ -836,17 +836,41 @@ impl App {
             Event::InstallHeld { key, held } => {
                 for h in held {
                     // (one question per app and phone: the same APK
-                    // installed twice is asked about once - review L-6)
-                    let open = self.ask.as_ref().is_some_and(|a| {
-                        a.key == key
-                            && matches!(&a.action, AskAction::ReplaceInstall(r)
-                                if r.held.package() == h.package())
-                    });
-                    let queued = self
+                    // installed twice is asked about once - review L-6; a
+                    // second, other APK of an app already asked about is
+                    // said, never dropped unsaid - release review L-12)
+                    let same = |q: &crate::install_check::Held| {
+                        q.package() == h.package() && q.new.sha256 == h.new.sha256
+                    };
+                    let asked = |q: &crate::install_check::Held| q.package() == h.package();
+                    let open =
+                        self.ask
+                            .as_ref()
+                            .filter(|a| a.key == key)
+                            .and_then(|a| match &a.action {
+                                AskAction::ReplaceInstall(r) => Some(r.held.as_ref()),
+                                _ => None,
+                            });
+                    let waiting = self
                         .install_questions
                         .iter()
-                        .any(|(k, q)| *k == key && q.package() == h.package());
-                    if open || queued {
+                        .filter(|(k, _)| *k == key)
+                        .map(|(_, q)| q);
+                    let all: Vec<&crate::install_check::Held> =
+                        open.into_iter().chain(waiting).collect();
+                    if all.iter().any(|q| same(q)) {
+                        continue;
+                    }
+                    if all.iter().any(|q| asked(q)) {
+                        if let Some(s) = self.sessions.get_mut(&key) {
+                            s.notice = Some((
+                                format!(
+                                    "{}: another APK of it waits for its question already - this one was not installed; install it again once that question is answered",
+                                    h.package()
+                                ),
+                                true,
+                            ));
+                        }
                         continue;
                     }
                     self.install_questions.push_back((key.clone(), h));
@@ -1697,29 +1721,61 @@ impl App {
             return;
         }
         let mut answer = None;
-        let what = if self.jobs.critical() > 0 {
-            "The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result."
+        // (an app being replaced: its own words - what quitting leaves on
+        // the phone, and where the backup is; review 0.2.2 release, R-2)
+        let replace = crate::install_check::replacing().into_iter().next();
+        let (heading, keep_label, quit_label) = if replace.is_some() {
+            ("An app is being replaced", "Let it finish", "Quit anyway")
+        } else {
+            (
+                "A change is being written",
+                "Keep waiting",
+                "Quit, let it finish",
+            )
+        };
+        let what: String = if let Some(r) = &replace {
+            let backup = match &r.backup {
+                Some(d) => format!(
+                    " Its APKs are backed up in {} - install them from there to get the old version back.",
+                    d.display()
+                ),
+                None if r.uninstalled => " No backup of it was made.".to_owned(),
+                None => String::new(),
+            };
+            if r.uninstalled {
+                format!(
+                    "{} is being replaced: its old version is uninstalled already, and the new one is not installed yet. Quitting now leaves the phone without the app.{backup} Let it finish: it takes a moment.",
+                    r.package
+                )
+            } else {
+                format!(
+                    "{} is being replaced: the new APK is checked and copied to the phone, the old version backed up. Its old version is still installed - quitting now stops the replace before anything is uninstalled.{backup}",
+                    r.package
+                )
+            }
+        } else if self.jobs.critical() > 0 {
+            "The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result.".to_owned()
         } else if self.boot.job.as_ref().is_some_and(|j| {
             j.what.starts_with("put back the data") || j.what.starts_with("back up ")
         }) {
-            "An app's data is being saved or put back. Quitting now stops it: a backup is then incomplete; a restore that had not yet swapped the app's folder leaves the app's data as it was. Wait for its result to be sure."
+            "An app's data is being saved or put back. Quitting now stops it: a backup is then incomplete; a restore that had not yet swapped the app's folder leaves the app's data as it was. Wait for its result to be sure.".to_owned()
         } else if self.restore_running() {
-            "Messages are being restored to the phone. Quitting now stops the restore part way: the phone keeps what was written, and the companion asks the phone's user to make their messaging app the default SMS app again."
+            "Messages are being restored to the phone. Quitting now stops the restore part way: the phone keeps what was written, and the companion asks the phone's user to make their messaging app the default SMS app again.".to_owned()
         } else {
-            "A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended."
+            "A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended.".to_owned()
         };
         egui::Modal::new(egui::Id::unique("quit-busy")).show(ctx, |ui| {
-            ui.heading("A change is being written");
+            ui.heading(heading);
             ui.label(what);
             ui.horizontal(|ui| {
-                let keep = ui.button("Keep waiting");
+                let keep = ui.button(keep_label);
                 if ui.memory(|m| m.focused().is_none()) {
                     keep.request_focus();
                 }
                 if keep.clicked() {
                     answer = Some(false);
                 }
-                if ui.button("Quit, let it finish").clicked() {
+                if ui.button(quit_label).clicked() {
                     answer = Some(true);
                 }
             });
@@ -1977,14 +2033,24 @@ impl App {
                         true,
                     ),
                     // (not only when idle: the click is the yes - the
-                    // section's note)
-                    Some(companion_update::Out::Update) => companion_update::start_install(
-                        &mut self.companion_update,
-                        &jobs,
-                        &key,
-                        &dev,
-                        false,
-                    ),
+                    // section's note; but never beside an install of the
+                    // companion from this tab that still runs: two would
+                    // race - review 0.2.2 release, L-9)
+                    Some(companion_update::Out::Update) if !self.companion_busy.contains(&key) => {
+                        companion_update::start_install(
+                            &mut self.companion_update,
+                            &jobs,
+                            &key,
+                            &dev,
+                            false,
+                        )
+                    }
+                    Some(companion_update::Out::Update) => {
+                        s.notice = Some((
+                            "The companion is being installed from this tab: update when that has ended.".into(),
+                            true,
+                        ));
+                    }
                     _ => {}
                 }
                 ui.separator();
@@ -2590,7 +2656,10 @@ impl App {
                             )
                         })
                     };
-                    (i.time, i.pointer.any_pressed(), key(false), key(true))
+                    // (the main button's press only: a press of another
+                    // button after arming makes no click fresh - review
+                    // 0.2.2 release, L-11)
+                    (i.time, i.pointer.primary_pressed(), key(false), key(true))
                 });
                 if keyed {
                     ask.keyed_at = Some(now);
@@ -2633,13 +2702,25 @@ impl App {
                     } else {
                         kit::primary_button_enabled(ui, on, &ask.confirm)
                     };
+                    // (an assistive technology's click: only its Click
+                    // action aimed at this very button - L-11)
+                    let by_access = ui.input(|i| {
+                        i.events.iter().any(|e| {
+                            matches!(
+                                e,
+                                egui::Event::AccessKitActionRequest(r)
+                                    if r.action == egui::accesskit::Action::Click
+                                        && r.target_node == yes.id.accesskit_id()
+                            )
+                        })
+                    });
                     let fresh = !dwell
                         || if yes.clicked_by(egui::PointerButton::Primary) {
                             pointer_fresh
                         } else if by_key {
                             key_fresh
                         } else {
-                            true
+                            by_access
                         };
                     if yes.clicked() && on && fresh {
                         answer = Some(true);

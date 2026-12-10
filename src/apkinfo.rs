@@ -40,6 +40,11 @@ pub struct Manifest {
     pub split: Option<String>,
     /// `<uses-sdk android:minSdkVersion>` (None: not there, or a codename).
     pub min_sdk: Option<u32>,
+    /// `<uses-sdk android:targetSdkVersion>` (None: not there).
+    pub target_sdk: Option<u32>,
+    /// `<application android:testOnly="true">`: Android installs it only
+    /// with `-t` (an IDE's run build).
+    pub test_only: bool,
 }
 
 /// What [`inspect`] reads out of one APK.
@@ -51,6 +56,9 @@ pub struct ApkMeta {
     pub certs: Option<buddy_cert::apk::BlockCerts>,
     /// The ABIs it has native code for (`lib/<abi>/`); empty: none.
     pub abis: Vec<String>,
+    /// A v1 (JAR) signature's file is in it (`META-INF/*.RSA`, `.DSA`,
+    /// `.EC`) - not verified here.
+    pub v1: bool,
 }
 
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
@@ -86,6 +94,8 @@ const MAX_ATTRS: usize = 256;
 const MAX_ELEMENTS: usize = 4096;
 
 const ATTR_MIN_SDK: u32 = 0x0101_020c;
+const ATTR_TARGET_SDK: u32 = 0x0101_0270;
+const ATTR_TEST_ONLY: u32 = 0x0101_0272;
 
 impl Pool<'_> {
     fn new(chunk: &[u8]) -> Option<Pool<'_>> {
@@ -205,6 +215,11 @@ impl Attr {
         matches!(self.typ, 0x10 | 0x11).then_some(self.data as u64)
     }
 
+    /// A boolean's value (`true` is any non-zero data).
+    fn boolean(&self) -> Option<bool> {
+        (self.typ == 0x12).then_some(self.data != 0)
+    }
+
     /// Whether it is the attribute `id` (by its resource id), or - where
     /// the map has none for it - named `name`.
     fn is(&self, pool: &Pool, id: Option<u32>, name: &str) -> bool {
@@ -291,12 +306,25 @@ pub fn parse_manifest(b: &[u8]) -> Result<Manifest, String> {
                         found = Some(manifest(pool, &attrs).ok_or_else(|| bad("no package"))?);
                     }
                     Some(m) => {
-                        if pool.eq(name, "uses-sdk") {
-                            m.min_sdk = attrs
+                        let sdk = |id: u32, name: &str| {
+                            attrs
                                 .iter()
-                                .find(|a| a.is(pool, Some(ATTR_MIN_SDK), "minSdkVersion"))
+                                .find(|a| a.is(pool, Some(id), name))
                                 .and_then(Attr::int)
-                                .and_then(|v| u32::try_from(v).ok());
+                                .and_then(|v| u32::try_from(v).ok())
+                        };
+                        if pool.eq(name, "uses-sdk") {
+                            m.min_sdk = sdk(ATTR_MIN_SDK, "minSdkVersion");
+                            m.target_sdk = sdk(ATTR_TARGET_SDK, "targetSdkVersion");
+                        }
+                        // (<application> comes after <uses-sdk>: the last
+                        // element looked at)
+                        if pool.eq(name, "application") {
+                            m.test_only = attrs
+                                .iter()
+                                .find(|a| a.is(pool, Some(ATTR_TEST_ONLY), "testOnly"))
+                                .and_then(Attr::boolean)
+                                .unwrap_or(false);
                             break;
                         }
                         elements += 1;
@@ -388,7 +416,7 @@ pub fn block_certs_of<R: Read + Seek>(mut r: R) -> io::Result<Option<buddy_cert:
 
 /// An APK's manifest and signers, from a file read in place.
 pub fn inspect<R: Read + Seek>(mut r: R) -> Result<ApkMeta, String> {
-    let (manifest, abis) = {
+    let (manifest, abis, v1) = {
         let mut zip = buddy_fastboot::zip::Zip::new(&mut r).map_err(|e| e.to_string())?;
         let e = zip
             .find("AndroidManifest.xml")
@@ -401,6 +429,12 @@ pub fn inspect<R: Read + Seek>(mut r: R) -> Result<ApkMeta, String> {
             .read_small(&e, MAX_MANIFEST)
             .map_err(|e| e.to_string())?;
         let mut abis: Vec<String> = Vec::new();
+        let v1 = zip.entries.iter().any(|e| {
+            let n = e.name.to_ascii_uppercase();
+            n.starts_with("META-INF/")
+                && !n["META-INF/".len()..].contains('/')
+                && (n.ends_with(".RSA") || n.ends_with(".DSA") || n.ends_with(".EC"))
+        });
         for e in &zip.entries {
             if let Some(abi) = e.name.strip_prefix("lib/").and_then(|r| r.split_once('/'))
                 && !abi.0.is_empty()
@@ -410,13 +444,14 @@ pub fn inspect<R: Read + Seek>(mut r: R) -> Result<ApkMeta, String> {
                 abis.push(abi.0.to_owned());
             }
         }
-        (parse_manifest(&axml)?, abis)
+        (parse_manifest(&axml)?, abis, v1)
     };
     let certs = block_certs_of(&mut r).map_err(|e| e.to_string())?;
     Ok(ApkMeta {
         manifest,
         certs,
         abis,
+        v1,
     })
 }
 

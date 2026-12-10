@@ -36,6 +36,10 @@ pub struct FakeManifest {
     pub min_sdk: Option<u32>,
     /// Native code for these ABIs (`lib/<abi>/libapp.so`).
     pub abis: Vec<String>,
+    /// `<uses-sdk android:targetSdkVersion>` (None: not there).
+    pub target_sdk: Option<u32>,
+    /// `<application android:testOnly="true">` (an IDE's run build).
+    pub test_only: bool,
 }
 
 const MARK: &[u8] = b"BUDDYFAKEAPK ";
@@ -83,6 +87,8 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
         "versionName",
         "versionCodeMajor",
         "minSdkVersion",
+        "targetSdkVersion",
+        "testOnly",
         "android",
         "http://schemas.android.com/apk/res/android",
         "",
@@ -93,6 +99,7 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
         code.as_str(),
         "split",
         "uses-sdk",
+        "application",
     ];
     if let Some(s) = &m.split {
         strings.push(s.as_str());
@@ -102,8 +109,15 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
     let mut resmap = Vec::new();
     resmap.extend_from_slice(&0x0180u16.to_le_bytes());
     resmap.extend_from_slice(&8u16.to_le_bytes());
-    resmap.extend_from_slice(&(8u32 + 16).to_le_bytes());
-    for id in [0x0101_021bu32, 0x0101_021c, 0x0101_0576, 0x0101_020c] {
+    resmap.extend_from_slice(&(8u32 + 24).to_le_bytes());
+    for id in [
+        0x0101_021bu32,
+        0x0101_021c,
+        0x0101_0576,
+        0x0101_020c,
+        0x0101_0270,
+        0x0101_0272,
+    ] {
         resmap.extend_from_slice(&id.to_le_bytes());
     }
     let ns = idx("http://schemas.android.com/apk/res/android");
@@ -157,29 +171,50 @@ pub fn manifest_axml(m: &FakeManifest) -> Vec<u8> {
     end.extend_from_slice(&u32::MAX.to_le_bytes());
     end.extend_from_slice(&u32::MAX.to_le_bytes());
     end.extend_from_slice(&idx("manifest").to_le_bytes());
-    // (<uses-sdk android:minSdkVersion=..> inside, where set)
+    // an element `name` with `attrs`, and its end
+    let element = |name: u32, line: u32, attrs: &[Vec<u8>]| {
+        let body: Vec<u8> = attrs.concat();
+        let mut e = Vec::new();
+        e.extend_from_slice(&0x0102u16.to_le_bytes());
+        e.extend_from_slice(&16u16.to_le_bytes());
+        e.extend_from_slice(&(16u32 + 20 + body.len() as u32).to_le_bytes());
+        e.extend_from_slice(&line.to_le_bytes());
+        e.extend_from_slice(&u32::MAX.to_le_bytes());
+        e.extend_from_slice(&u32::MAX.to_le_bytes());
+        e.extend_from_slice(&name.to_le_bytes());
+        e.extend_from_slice(&20u16.to_le_bytes());
+        e.extend_from_slice(&20u16.to_le_bytes());
+        e.extend_from_slice(&(attrs.len() as u16).to_le_bytes());
+        e.extend_from_slice(&[0u8; 6]);
+        e.extend_from_slice(&body);
+        e.extend_from_slice(&0x0103u16.to_le_bytes());
+        e.extend_from_slice(&16u16.to_le_bytes());
+        e.extend_from_slice(&24u32.to_le_bytes());
+        e.extend_from_slice(&line.to_le_bytes());
+        e.extend_from_slice(&u32::MAX.to_le_bytes());
+        e.extend_from_slice(&u32::MAX.to_le_bytes());
+        e.extend_from_slice(&name.to_le_bytes());
+        e
+    };
+    // (<uses-sdk android:minSdkVersion=.. android:targetSdkVersion=..>
+    // inside, where set; then <application android:testOnly="true">)
     let mut sdk = Vec::new();
+    let mut sdk_attrs = Vec::new();
     if let Some(v) = m.min_sdk {
-        let a = attr(ns, 3, u32::MAX, 0x10, v);
-        sdk.extend_from_slice(&0x0102u16.to_le_bytes());
-        sdk.extend_from_slice(&16u16.to_le_bytes());
-        sdk.extend_from_slice(&(16u32 + 20 + a.len() as u32).to_le_bytes());
-        sdk.extend_from_slice(&2u32.to_le_bytes());
-        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
-        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
-        sdk.extend_from_slice(&idx("uses-sdk").to_le_bytes());
-        sdk.extend_from_slice(&20u16.to_le_bytes());
-        sdk.extend_from_slice(&20u16.to_le_bytes());
-        sdk.extend_from_slice(&1u16.to_le_bytes());
-        sdk.extend_from_slice(&[0u8; 6]);
-        sdk.extend_from_slice(&a);
-        sdk.extend_from_slice(&0x0103u16.to_le_bytes());
-        sdk.extend_from_slice(&16u16.to_le_bytes());
-        sdk.extend_from_slice(&24u32.to_le_bytes());
-        sdk.extend_from_slice(&2u32.to_le_bytes());
-        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
-        sdk.extend_from_slice(&u32::MAX.to_le_bytes());
-        sdk.extend_from_slice(&idx("uses-sdk").to_le_bytes());
+        sdk_attrs.push(attr(ns, 3, u32::MAX, 0x10, v));
+    }
+    if let Some(v) = m.target_sdk {
+        sdk_attrs.push(attr(ns, 4, u32::MAX, 0x10, v));
+    }
+    if !sdk_attrs.is_empty() {
+        sdk.extend_from_slice(&element(idx("uses-sdk"), 2, &sdk_attrs));
+    }
+    if m.test_only {
+        sdk.extend_from_slice(&element(
+            idx("application"),
+            3,
+            &[attr(ns, 5, u32::MAX, 0x12, u32::MAX)],
+        ));
     }
     let inner = [pool, resmap, start, sdk, end].concat();
     let mut x = Vec::new();
@@ -282,6 +317,7 @@ pub(crate) fn note(apk: &[u8]) -> Option<(FakeManifest, String)> {
                         .collect()
                 })
                 .unwrap_or_default(),
+            ..Default::default()
         },
         f.get("signer")?.to_string(),
     ))

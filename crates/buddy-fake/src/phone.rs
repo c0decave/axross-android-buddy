@@ -112,6 +112,8 @@ pub struct Phone {
     pub stay_on: String,
     /// `am get-current-user` fails (an old or odd phone).
     pub no_current_user: bool,
+    /// What `am get-current-user` answers (the user in front).
+    pub current_user: u32,
     /// Symlinks for `readlink -f` (a path, what it leads to).
     pub links: Vec<(Vec<u8>, Vec<u8>)>,
     /// Bind mounts: a path that is another one's folder, though no link
@@ -419,6 +421,7 @@ impl Phone {
             android_id_glitches: 0,
             stay_on: "0".into(),
             no_current_user: false,
+            current_user: 0,
             links: vec![
                 (b"/sdcard".to_vec(), b"/storage/emulated/0".to_vec()),
                 (

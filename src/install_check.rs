@@ -48,6 +48,10 @@ pub struct NewApp {
     pub min_sdk: Option<u32>,
     /// The ABIs of its native code, all files told (empty: none).
     pub abis: Vec<String>,
+    /// `<uses-sdk android:targetSdkVersion>` of the base.
+    pub target_sdk: Option<u32>,
+    /// The base is a test build (`android:testOnly`).
+    pub test_only: bool,
 }
 
 /// The app on the phone, as read.
@@ -424,6 +428,8 @@ pub fn read_new(dev: &Device, src: &ApkSource, cancel: &Cancel) -> Result<NewApp
         sha256: sums,
         min_sdk: base.manifest.min_sdk,
         abis,
+        target_sdk: base.manifest.target_sdk,
+        test_only: base.manifest.test_only,
     })
 }
 
@@ -605,7 +611,13 @@ fn local(dev: &Device, src: &ApkSource, cancel: &Cancel) -> Result<Local, AdbErr
 /// minimum Android version and native code against the phone's. Why not,
 /// where it could not install (review M-1).
 // gui-worker: carry_out's
-fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<(), String> {
+fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<Vec<String>, String> {
+    let prop = |name: &'static str| {
+        dev.text(&Cmd::new("getprop").lit(name))
+            .map(|t| t.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let sdk = prop("ro.build.version.sdk").parse::<u32>().ok();
     let mut sums = Vec::new();
     for f in &l.files {
         // (read as it is hashed and verified: never whole in memory, however
@@ -618,6 +630,26 @@ fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<()
         let file = std::fs::File::open(f).map_err(|e| format!("{}: {e}", f.display()))?;
         match buddy_cert::apk::verify_file(std::io::BufReader::new(file)) {
             Ok(_) => {}
+            // no v2/v3 signature: a v1 one, or none at all - what Android
+            // refuses only once the old app is gone (review 0.2.2
+            // release, M-1)
+            Err(e) if e.contains("no APK Signing Block") => {
+                let v1 = crate::apkinfo::inspect_local(f).is_ok_and(|m| m.v1);
+                if !v1 {
+                    return Err(
+                        "the new APK is not signed - Android refuses an unsigned APK (INSTALL_PARSE_FAILED_NO_CERTIFICATES)"
+                            .into(),
+                    );
+                }
+                if let (Some(t), Some(s)) = (new.target_sdk, sdk)
+                    && t >= 30
+                    && s >= 30
+                {
+                    return Err(format!(
+                        "the new APK has only a v1 (JAR) signature and targets API level {t} - Android 11 and newer refuse that (a v2 signature is needed)"
+                    ));
+                }
+            }
             Err(e) if unverifiable(&e) => {}
             Err(e) => {
                 return Err(format!(
@@ -626,16 +658,26 @@ fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<()
             }
         }
     }
-    sums.sort();
-    if !asked.sha256.is_empty() && sums != asked.sha256 {
+    let mut sorted = sums.clone();
+    sorted.sort();
+    if !asked.sha256.is_empty() && sorted != asked.sha256 {
         return Err("the APK changed since the question".into());
     }
-    let prop = |name: &'static str| {
-        dev.text(&Cmd::new("getprop").lit(name))
-            .map(|t| t.trim().to_owned())
-            .unwrap_or_default()
-    };
-    if let (Some(need), Ok(has)) = (new.min_sdk, prop("ro.build.version.sdk").parse::<u32>())
+    if new.test_only {
+        return Err(
+            "the new APK is a test build (android:testOnly) - Android installs it only when asked with -t (INSTALL_FAILED_TEST_ONLY); install it with adb install -t"
+                .into(),
+        );
+    }
+    if let (Some(t), Some(s)) = (new.target_sdk, sdk)
+        && t < 23
+        && s >= 34
+    {
+        return Err(format!(
+            "the new APK targets API level {t} - Android 14 and newer refuse an app that targets below 23 (INSTALL_FAILED_DEPRECATED_SDK_VERSION)"
+        ));
+    }
+    if let (Some(need), Some(has)) = (new.min_sdk, sdk)
         && need > has
     {
         return Err(format!(
@@ -660,7 +702,7 @@ fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<()
             ));
         }
     }
-    Ok(())
+    Ok(sums)
 }
 
 /// The answer to a held install, carried out: the phone's identity
@@ -757,8 +799,141 @@ pub fn carry_out(
     }
 }
 
+/// A replace at work ("Uninstall old, then install"), as the quit
+/// question tells it (review 0.2.2 release, R-2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replacing {
+    pub package: String,
+    /// Where its APKs were backed up (once they are).
+    pub backup: Option<PathBuf>,
+    /// The uninstall was sent: the app may be gone from the phone.
+    pub uninstalled: bool,
+}
+
+static REPLACING: Mutex<Vec<(u64, Replacing)>> = Mutex::new(Vec::new());
+
+/// The replaces at work now (the quit question; the lock is held for a
+/// copy only - a worker holds it for a field's update only).
+pub fn replacing() -> Vec<Replacing> {
+    REPLACING
+        .lock() // gui-ok: held for a copy; a worker holds it for one field
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|(_, r)| r.clone())
+        .collect()
+}
+
+/// A replace's entry in [`REPLACING`], gone when it ends.
+struct ReplaceNote(u64);
+
+impl ReplaceNote {
+    // gui-worker: uninstall_first's
+    fn new(package: &str) -> ReplaceNote {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        REPLACING.lock().unwrap_or_else(|e| e.into_inner()).push((
+            id,
+            Replacing {
+                package: package.to_owned(),
+                backup: None,
+                uninstalled: false,
+            },
+        ));
+        ReplaceNote(id)
+    }
+
+    // gui-worker: uninstall_first's
+    fn set(&self, f: impl FnOnce(&mut Replacing)) {
+        if let Some((_, r)) = REPLACING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .find(|(i, _)| *i == self.0)
+        {
+            f(r);
+        }
+    }
+}
+
+impl Drop for ReplaceNote {
+    // gui-worker: uninstall_first's
+    fn drop(&mut self) {
+        REPLACING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(i, _)| *i != self.0);
+    }
+}
+
+/// The checked APKs (`sums`: each one's SHA-256, as checked) copied to a
+/// folder of their own on the phone, under /data/local/tmp, and each
+/// copy's SHA-256 there compared with the checked one: the bytes the
+/// install takes are the bytes checked (review 0.2.2 release, L-7). The
+/// folder, and the copies' paths.
+// gui-worker: uninstall_first's
+fn push_checked(
+    dev: &Device,
+    l: &Local,
+    sums: &[String],
+    cancel: &Cancel,
+) -> Result<(Vec<u8>, Vec<Vec<u8>>), String> {
+    let dir = files::join(
+        packages::STAGE_DIR,
+        format!(".buddy-replace-{}", &buddy_adb::shell::marker()[..12]).as_bytes(),
+    );
+    let r = (|| -> Result<Vec<Vec<u8>>, AdbError> {
+        let mut paths = Vec::with_capacity(l.files.len());
+        for (i, f) in l.files.iter().enumerate() {
+            let sub = files::join(&dir, i.to_string().as_bytes());
+            files::mkdir(dev, &sub)?;
+            files::push(
+                dev,
+                f,
+                &sub,
+                files::Conflict::Overwrite,
+                cancel,
+                &mut |_| {},
+            )?;
+            // (the name it got there, as listed)
+            let listed = files::list(dev, &sub, &Ctl::timeout(Duration::from_secs(30)))?;
+            let [one] = listed.as_slice() else {
+                return Err(AdbError::Fail(
+                    "the copy on the phone is not one file".into(),
+                ));
+            };
+            paths.push(files::join(&sub, &one.name));
+        }
+        Ok(paths)
+    })();
+    let paths = match r {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = files::delete(dev, &[dir.clone()], &Cancel::new());
+            return Err(format!("the new APK could not be sent to the phone ({e})"));
+        }
+    };
+    let phone = buddy_device::between::sums_on(dev, &paths, cancel);
+    let same = phone.as_ref().is_ok_and(|v| {
+        v.len() == sums.len()
+            && v.iter()
+                .zip(sums)
+                .all(|(p, want)| p.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(want)))
+    });
+    if !same {
+        let _ = files::delete(dev, &[dir.clone()], &Cancel::new());
+        return Err(
+            "the APK's copy on the phone is not the APK checked (it changed while it was sent)"
+                .into(),
+        );
+    }
+    Ok((dir, paths))
+}
+
 /// Uninstall, then install - with everything that can fail before the
-/// uninstall done first (review M-1, M-2).
+/// uninstall done first (review M-1, M-2, release M-1): the new APK(s)
+/// checked, copied to the phone and checked there, the old ones backed up
+/// and checked; then the uninstall, then the install from the copies on
+/// the phone - a new install, nothing carried across the uninstall.
 // gui-worker: carry_out's
 fn uninstall_first(
     dev: &Device,
@@ -770,24 +945,25 @@ fn uninstall_first(
 ) -> Result<String, AdbError> {
     let pkg = held.package();
     let nothing = |what: String| AdbError::Fail(format!("{what} - nothing was uninstalled"));
+    let note = ReplaceNote::new(pkg);
     // the new APK(s) here, checked
     let l = local(dev, &held.src, cancel)
         .map_err(|e| nothing(format!("the new APK could not be read ({e})")))?;
-    check_new(dev, &l, new, &held.new).map_err(nothing)?;
-    // ... sent to the phone: an install session, not committed
-    let opts = packages::InstallOptions {
-        replace: true,
-        downgrade: false,
-        grant: false,
+    let sums = check_new(dev, &l, new, &held.new).map_err(nothing)?;
+    // ... on the phone, checked there
+    let (dir, copies) = push_checked(dev, &l, &sums, cancel).map_err(nothing)?;
+    let gone = || {
+        let _ = files::delete(dev, &[dir.clone()], &Cancel::new());
     };
-    let session = packages::stage(dev, &l.files, opts, cancel, &mut |_, _| {})
-        .map_err(|e| nothing(format!("the new APK could not be sent to the phone ({e})")))?;
     // the backup, checked against the phone's SHA-256
     let saved = match backup {
         Some(into) => match packages::backup(dev, pkg, into, cancel, &mut |_| {}) {
-            Ok(d) => Some(d),
+            Ok(d) => {
+                note.set(|r| r.backup = Some(d.clone()));
+                Some(d)
+            }
             Err(e) => {
-                packages::abandon(dev, session);
+                gone();
                 return Err(nothing(format!(
                     "the backup of the installed APK(s) failed ({e})"
                 )));
@@ -795,16 +971,40 @@ fn uninstall_first(
         },
         None => None,
     };
+    let kept = |d: &PathBuf| format!(" Its APKs are backed up in {}.", d.display());
     let user = now.user;
+    log::info!(
+        "install: uninstalling an installed app for its replacement{}",
+        if saved.is_some() {
+            " (its APKs backed up first)"
+        } else {
+            ""
+        }
+    );
+    note.set(|r| r.uninstalled = true);
     if let Err(e) = packages::uninstall(dev, pkg, user) {
-        packages::abandon(dev, session);
+        gone();
+        // (an answer lost may hide a finished uninstall: not known then -
+        // review 0.2.2 release, L-6)
+        let state = if e.is_connection() {
+            "whether the old version is still installed is not known - look at the app list"
+        } else {
+            "the old version is still installed"
+        };
         return Err(AdbError::Fail(format!(
-            "the uninstall failed: {e} - the old version is still installed, nothing was installed"
+            "the uninstall failed: {e} - {state}, nothing was installed.{}",
+            saved.as_ref().map(kept).unwrap_or_default()
         )));
     }
     log::info!("install: an installed app was uninstalled (asked) for its replacement");
-    let kept = |d: &PathBuf| format!(" Its APKs are backed up in {}.", d.display());
-    match packages::commit(dev, session) {
+    let opts = packages::InstallOptions {
+        replace: true,
+        downgrade: false,
+        grant: false,
+    };
+    let r = packages::install_phone(dev, &copies, opts, cancel);
+    gone();
+    match r {
         Ok(()) => Ok(format!(
             "version {} was uninstalled for user {user}, the new APK installed.{}",
             old_version(&held.old),

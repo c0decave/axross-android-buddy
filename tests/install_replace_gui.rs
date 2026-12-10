@@ -497,3 +497,66 @@ fn skip_all_leaves_another_phones_questions() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Review 0.2.2 release, R-2: quitting while an app is being replaced
+/// asks with its own words - its old version uninstalled, the new one not
+/// installed yet, where the backup is - "Let it finish" first; never the
+/// system CA's text.
+#[test]
+fn quitting_during_a_replace_says_what_it_would_leave() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let f = FakeServer::start().with_small_buffers();
+    let mut phone = Phone::new("Pixel_9").with_app(&[base(PKG, 5, &a)], &[0]);
+    phone.uninstall_delay_ms = 2500;
+    let id = f.add_phone("RGUIQUIT", phone);
+    let home = tmpdir("quit");
+    let apk = home.join("notes.apk");
+    std::fs::write(&apk, base(PKG, 6, &b)).unwrap();
+    let mut h = open(&f, home.clone());
+    install(&mut h, vec![apk], true);
+    asked(&mut h);
+    // (the backup on)
+    h.get_by_label("Uninstall old, then install").click();
+    until(&mut h, "the uninstall under way", |_| {
+        axross_android_buddy::install_check::replacing()
+            .iter()
+            .any(|r| r.package == PKG && r.uninstalled)
+    });
+    let backup = axross_android_buddy::install_check::replacing()[0]
+        .backup
+        .clone()
+        .expect("backed up before the uninstall");
+    let ctx = h.ctx.clone();
+    app_mut(&mut h).request_quit(&ctx);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(app(&h).quit_ask, "quitting did not ask");
+    for text in [
+        "An app is being replaced",
+        "its old version is uninstalled already, and the new one is not installed yet",
+        "leaves the phone without the app",
+        &backup.display().to_string(),
+    ] {
+        assert!(
+            h.query_by_label_contains(text).is_some(),
+            "the quit question does not say \"{text}\""
+        );
+    }
+    assert!(h.query_by_label_contains("system CA").is_none());
+    assert!(h.query_by_label("Quit anyway").is_some());
+    h.get_by_label("Let it finish").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!app(&h).quit_ask, "Let it finish kept the question");
+    until(&mut h, "replaced", |_| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .apps
+            .get(PKG)
+            .is_some_and(|x| x.signer == b.cert_sha256())
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}

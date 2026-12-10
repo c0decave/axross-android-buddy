@@ -53,6 +53,8 @@ fn manifest() -> FakeManifest {
         split: Some("config.de".into()),
         min_sdk: Some(24),
         abis: vec!["arm64-v8a".into()],
+        target_sdk: Some(34),
+        test_only: true,
     }
 }
 
@@ -85,6 +87,8 @@ fn mutated_manifests_apks_and_signing_blocks() {
     // (the seeds read whole)
     let read = apkinfo::parse_manifest(&axml).unwrap();
     assert_eq!(read.min_sdk, Some(24));
+    assert_eq!(read.target_sdk, Some(34));
+    assert!(read.test_only, "android:testOnly read");
     assert_eq!(
         apkinfo::inspect(Cursor::new(&a)).unwrap().abis,
         vec!["arm64-v8a".to_owned()]

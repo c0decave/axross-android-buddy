@@ -806,6 +806,9 @@ fn the_new_apk_is_checked_before_the_uninstall() {
         "ro.product.cpu.abilist".into(),
         "arm64-v8a,armeabi-v7a".into(),
     );
+    phone
+        .props
+        .insert("ro.build.version.sdk".into(), "34".into());
     let t = setup("CHECKED", phone);
     // changed after signing: a byte of its code
     let mut changed = base(PKG, 6, &b);
@@ -826,10 +829,31 @@ fn the_new_apk_is_checked_before_the_uninstall() {
             custom(6, &b, |m| m.abis = vec!["x86_64".into()]),
             "native code for x86_64 only",
         ),
+        // what Android refuses only once the old app is gone (review
+        // 0.2.2 release, M-1): an IDE's test build, an app that targets
+        // below 23 on Android 14, no signature at all, a v1 signature
+        // only for an app that targets 30+ on Android 11+
+        (
+            "testonly.apk",
+            custom(6, &b, |m| m.test_only = true),
+            "a test build (android:testOnly)",
+        ),
+        (
+            "old-target.apk",
+            custom(6, &b, |m| m.target_sdk = Some(22)),
+            "targets API level 22",
+        ),
+        ("unsigned.apk", unsigned(6, false, None), "not signed"),
+        (
+            "v1only.apk",
+            unsigned(6, true, Some(30)),
+            "only a v1 (JAR) signature",
+        ),
     ];
     for (name, bytes, says) in cases {
         let p = t.file(name, &bytes);
-        let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+        // (no "replace": an APK of no known signer is asked about too)
+        let (held, _) = t.install(ApkSource::Pc(vec![p]), false);
         let h = one(held);
         let (_, r) = t.answer(h, Choice::UninstallFirst, None);
         let e = r.unwrap_err();
@@ -848,21 +872,70 @@ fn the_new_apk_is_checked_before_the_uninstall() {
     let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
     let (_, r) = t.answer(one(held), Choice::UninstallFirst, None);
     assert!(r.is_ok(), "{r:?}");
-    // (the new APK was sent before the uninstall: an install session)
-    let cmds = t.f.phone(t.id).lock().unwrap().commands.clone();
-    let write = cmds
+    // the new APK was copied to the phone and its copy checked there
+    // before the uninstall, then installed from that copy - a new install,
+    // nothing carried across the uninstall (review 0.2.2 release) - and the
+    // copy removed
+    let p = t.f.phone(t.id);
+    let p = p.lock().unwrap();
+    let cmds = p.commands.clone();
+    let summed = cmds
         .iter()
-        .rposition(|c| c.contains("install-write"))
-        .unwrap();
+        .rposition(|c| c.contains(".buddy-replace-") && c.contains("sha256sum"))
+        .unwrap_or_else(|| panic!("the copy not checked: {cmds:?}"));
     let un = cmds
         .iter()
         .rposition(|c| c.contains("pm uninstall"))
         .unwrap();
-    let commit = cmds
+    let install = cmds
         .iter()
-        .rposition(|c| c.contains("install-commit"))
-        .unwrap();
-    assert!(write < un && un < commit, "{:?}", &cmds[write.min(un)..]);
+        .rposition(|c| c.contains("pm install") && c.contains(".buddy-replace-"))
+        .unwrap_or_else(|| panic!("not installed from the copy: {cmds:?}"));
+    assert!(summed < un && un < install, "{:?}", &cmds[summed..]);
+    assert!(
+        !cmds[..un].iter().any(|c| c.contains("install-create")),
+        "a session made before the uninstall"
+    );
+    assert!(
+        !p.files
+            .keys()
+            .any(|k| k.windows(15).any(|w| w == b".buddy-replace-")),
+        "the copy left on the phone"
+    );
+}
+
+/// An APK without a v2/v3 signing block: no signature at all, or a v1
+/// (JAR) one only (`META-INF/CERT.RSA`) - what Android checks, not
+/// verified here.
+fn unsigned(code: u64, v1: bool, target: Option<u32>) -> Vec<u8> {
+    use buddy_fake::zipw::{File, zip};
+    let axml = buddy_fake::apk::manifest_axml(&FakeManifest {
+        package: PKG.into(),
+        version_code: code,
+        version_name: format!("1.{code}"),
+        target_sdk: target,
+        ..Default::default()
+    });
+    let mut files = vec![
+        File {
+            name: "AndroidManifest.xml",
+            data: &axml,
+            deflate: true,
+        },
+        File {
+            name: "classes.dex",
+            data: b"dex\n035\0 code",
+            deflate: false,
+        },
+    ];
+    if v1 {
+        files.push(File {
+            name: "META-INF/CERT.RSA",
+            data: b"a v1 signature block",
+            deflate: false,
+        });
+    }
+    zip(&files)
 }
 
 /// Review M-2: the backup checked against the phone's SHA-256 before the
@@ -985,4 +1058,31 @@ fn the_hang_diagnosis_reads() {
         "{fake}"
     );
     eprintln!("probe: {probe}\nfake: {fake}");
+}
+
+/// Review 0.2.2 release, M14: another user in front of the phone since
+/// the question (one that has the app, while the one asked about has it
+/// no more) - nothing is uninstalled: never the wrong user.
+#[test]
+fn another_user_in_front_since_the_question_does_nothing() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let t = setup(
+        "USERNOW",
+        Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
+    );
+    let p = t.file("other.apk", &base(PKG, 6, &b));
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let h = one(held);
+    assert_eq!(h.old.user, 0);
+    assert_eq!(h.choices, vec![Choice::UninstallFirst]);
+    {
+        let ph = t.f.phone(t.id);
+        let mut ph = ph.lock().unwrap();
+        ph.current_user = 10;
+        ph.apps.get_mut(PKG).unwrap().users = vec![10];
+    }
+    let (_, r) = t.answer(h, Choice::UninstallFirst, None);
+    let e = r.unwrap_err();
+    assert!(e.contains("changed since the question"), "{e}");
+    assert!(t.uninstalls().is_empty(), "uninstalled for another user");
 }

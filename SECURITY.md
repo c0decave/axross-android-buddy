@@ -271,7 +271,9 @@ privacy mode on, the tab masks them on screen too.
 
 The live view's "Phone screen off" (off by default, docs/README-full.md)
 runs `axross-adb-display`, a small helper from the companion's release,
-with `app_process` as the shell. It is checked against the SHA-256 pinned
+with `app_process` as the shell - from the installed companion's APK
+where that is a trusted release, else as its jar (see "Helpers run from
+the companion's APK" below). A jar is checked against the SHA-256 pinned
 in the program before it is pushed and again on the phone (`sha256sum`)
 before it runs, deletes its jar as it starts (the program deletes it again
 at the end), opens no socket and no file, and takes commands only on the
@@ -279,6 +281,38 @@ stdin of the ADB connection that started it. It changes the display's
 power, nothing else - which the shell can do anyway. It turns the display
 back on when that connection ends (a quit, a crash, the cable), and a
 guard process does if the helper itself dies.
+
+## Helpers run from the companion's APK
+
+Since 0.2.2 the three ADB helpers (the phone audio's, the fast mode's
+and its views', the screen-off one) are run, where they can be, from the
+installed companion's APK instead of a pushed jar
+(`CLASSPATH=<its base.apk> app_process / ...Main`, as the shell - the
+companion app itself never runs them and declares nothing for them).
+That runs the APK's code with the shell's rights, so it is taken only
+when all of these hold (src/helper_source.rs):
+
+- `pm path` names one plain `base.apk` of PackageManager's own shape (a
+  path the start command single-quotes);
+- that file's SHA-256 (on the phone) is a known companion release's - a
+  digest pinned in the program, or listed in a release's `SHA256SUMS`
+  whose signature verifies with the pinned companion release key - of
+  0.4.0 or newer, and not older than the helper's jar this build pins
+  (per helper: an older companion's helper is never run once a pin moved
+  on for a fix);
+- the APK's signing certificate, read back from the phone once per
+  digest, is the pinned one (`setup::CERT_SHA256`);
+- the digest is not on the deny-list (`helper_source::DENIED_APKS`) - a
+  denied release's helpers are run neither from its APK nor as its jar;
+- the start command checks the digest again in the same shell command,
+  right before `exec app_process`: an APK replaced or moved since the
+  check runs nothing (the screen-off helper checks it once more itself
+  before its guard starts).
+
+Otherwise - no companion, an older one, any check failing, a helper that
+refuses its arguments or speaks another protocol - the helper's pinned
+jar is pushed, as before. The window says which way: "helper: from
+companion X.Y.Z" or "helper: pushed".
 
 ## Quick switches
 

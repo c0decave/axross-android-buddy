@@ -8,8 +8,8 @@ adds the screen, remote control, screen reading, the clipboard, messages and
 more. It takes over the Android part of [axross](https://github.com/c0decave/axross),
 written fresh, and goes further.
 
-> **Status: 0.2.1**
-> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.1),
+> **Status: 0.2.2**
+> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.2),
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). The ADB layer
 > (USB and Wi-Fi), the device list (several phones at once), the screen
 > and remote control (H.264 with Cisco's OpenH264, the ADB fast mode, the
@@ -208,6 +208,21 @@ written fresh, and goes further.
     run; there is no field check then. Password fields are only ever set by the companion, never typed
     as keys or pasted; Backspace there takes the last character off and
     sets the field again.
+  - **On a slow phone (0.2.2):** no key is lost. Input waits in order
+    behind the call before it (shown as "N key(s) wait here"; typed text
+    that waits goes as one piece), and the view says "Typing is N s
+    behind" while it is. A piece of a typing run that is bound to its
+    field (the companion checks each piece against it) may wait up to
+    5 s; everything else - the first piece after a tap, taps, keys, a
+    swipe - is dropped after 1 s and said, never done late on whatever the
+    screen shows by then; a dropped tap or piece holds the typing after it
+    until you click into the view again, in the fast mode too. A touch as
+    it happens (the fast mode) is checked against the window in front
+    like a tap: on the companion's own screen nothing of the stroke is
+    done; a stroke whose look is not fresh waits for one (on a worker),
+    and a look that does not come is "not known" - nothing goes. The
+    view's "input to picture" is told by stage: the wait, the look at the
+    window in front, the call, the phone, decoding, showing.
   - Enter is a new line and Shift+Enter sends, as the apps ship
     (WhatsApp's "Enter is send" and Telegram's "Send by Enter" are off by
     default); a checkbox per app turns it round, kept in the settings -
@@ -566,10 +581,13 @@ written fresh, and goes further.
     asks the same question. A system app is never uninstalled, nor an app
     another user or a work profile also has (it says why). Several
     installs: one question per app, one after another, or **Skip all**.
-    Before an uninstall the new APK is checked (its signature, minimum
-    Android version and ABIs) and sent to the phone first, the backup
-    checked against the phone's SHA-256 - nothing is uninstalled if
-    either fails. The confirm takes a click only 0.7 s after the
+    Before an uninstall the new APK is checked (its signature - unsigned,
+    or v1-only for an app that targets API 30+ on Android 11+, is
+    refused - an IDE's test build, an app that targets below API 23 on
+    Android 14+, its minimum Android version and ABIs) and copied to the
+    phone, each copy checked against the file checked; the backup is
+    checked against the phone's SHA-256 - nothing is uninstalled if any of
+    it fails. The install after the uninstall is made from those copies. The confirm takes a click only 0.7 s after the
     question shows (a double click never answers the next question).
     If the uninstall went through but the install then fails, it says so
     and where the backup is.

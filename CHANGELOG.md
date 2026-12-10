@@ -5,7 +5,7 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.2.2 - unreleased
+## 0.2.2 - 2026-12-10
 
 An APK whose app is installed already is no longer simply sent: the
 buddy compares first, and asks. Several apps are installed and
@@ -43,12 +43,18 @@ this program carries.
   up to this computer first - on by default, its size shown - into a
   folder of its own (never mixed with an older backup), each file
   checked against the phone's SHA-256 before anything is uninstalled.
-- **Before an uninstall** everything that could make the install fail
-  is checked first, and nothing is uninstalled if it would: the new
-  APK's signature (where it can be checked here; a changed APK is
-  refused), its minimum Android version and its native code's ABIs
-  against the phone's - and the APK(s) are sent to the phone first (an
-  install session), committed only after the uninstall. `pm uninstall -k` is not offered: where it could keep
+- **Before an uninstall** the new APK is checked, and nothing is
+  uninstalled if a check fails: its v2/v3 signature (a changed APK is
+  refused); that it is signed at all; a v1-only signature for an app
+  that targets API 30+ on Android 11+; an IDE's test build
+  (`android:testOnly`); an app that targets below API 23 on Android 14+;
+  its minimum Android version and its native code's ABIs against the
+  phone's. Then the APK(s) are copied to a folder of the buddy's own on
+  the phone and each copy's SHA-256 compared with the checked file -
+  only after that, and the backup, comes the uninstall; the install that
+  follows is a new one, from those very copies (nothing waits across the
+  uninstall). What Android can still refuse after that (a full phone, a
+  policy) is said with the backup's folder. `pm uninstall -k` is not offered: where it could keep
   the data an update in place does that, and over another signer or an
   older version Android refuses the install anyway.
 - **Android's refusal** (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`,
@@ -194,7 +200,9 @@ order:
 - **With 0.2.1** (before this release): type into the side panel's "Text:"
   field and press "Type", or paste with Ctrl+V - each goes as one piece; or
   use the fast mode with "Keyboard as a real keyboard (HID)", whose keys go
-  to the phone as a keyboard's and never wait in the link's queue.
+  to the phone as a keyboard's. In 0.2.2 its reports keep their order
+  behind other input; a report that waited over a second with keys down
+  is sent as "all keys let go" instead (said) - never pressed late.
 
 ### Input to picture, by stage
 
@@ -206,6 +214,11 @@ capture, encoding and the way here), decoding and showing. On the fake
 phone everything on this computer's side - wait, decode, show - takes
 under 25 ms; the rest is the phone's. The companion's encoder had no
 latency settings (companion branch `low-latency-mirror`).
+
+- **A lost picture recovers within about a second:** while a key frame
+  is awaited, the buddy asks the phone for it again every second, so the
+  live view comes back within about 1 s instead of up to 10 s; a request
+  that fails is said.
 
 ### The ADB helpers from the companion's APK
 
@@ -237,6 +250,10 @@ latency settings (companion branch `low-latency-mirror`).
 
 ### Companion 0.4.0
 
+- The daily check of the companion's releases knows a newer release as
+  soon as its signed `SHA256SUMS` verifies, before anything of it is
+  downloaded: a companion installed another way (an APK fetched from
+  GitHub by hand) is recognised as a released build.
 - The companion the release ships and the live view needs is 0.4.0
   (`setup::NEEDED_RELEASE`), pinned by its APK's SHA-256; the three
   helpers' jars are pinned at 0.4.0 too (audio, fast mode, screen-off).
@@ -264,8 +281,40 @@ latency settings (companion branch `low-latency-mirror`).
   block (at most 16 MiB) and one 1 MiB chunk at a time are held, however
   large the APK - before, an APK up to 1 GiB was read whole into memory,
   and a larger one was not checked at all. Tested with a 1.1 GiB APK.
+- **serde_json 1.0.157:** RUSTSEC-2026-0649 and RUSTSEC-2026-0650 fixed
+  (0.2.1 shipped 1.0.154): a `RawValue` that could hold text that is not
+  one JSON value, and a crafted `$serde_json::private::RawValue` that
+  overflowed the stack - the companion's frames are read with
+  `raw_value` on, so a hostile app on the phone could crash the program.
+  The crates' requirement is 1.0.157: a `cargo install` gets it too.
 - **serde 1.0.228:** 1.0.229 was yanked on crates.io; back to 1.0.228
   after a review of the difference (the supply-chain gate's baseline).
+- **Quitting while an app is replaced** asks with its own words: before
+  the uninstall, that quitting stops the replace with the old app still
+  there; after it, that the phone is without the app until the new one
+  is in, and where the old one's APKs are backed up - "Let it finish"
+  first, "Quit anyway" beside it. An uninstall whose answer was lost
+  says the old version's state is not known (never "still installed"),
+  and names the backup.
+- **Typing never lands in another app:** the first piece after a tap
+  waits at most 1 s, as any input; only a run already bound to its field
+  (the companion checks each piece against it) may wait up to 5 s. A tap,
+  a touch or a key that was not done (no look at the window in front in
+  time, refused there, an error) holds the typing after it, in the fast
+  mode too, until the user clicks into the view again; "Show the switch"
+  and the accessibility settings begin a new run. A look at the window
+  in front that does not come is "not known" - input is not done - never
+  "not the companion's own screen". A key of the HID keyboard that waited
+  over a second is let go instead of pressed late.
+- **The helpers' deny-list** covers the jar too: a companion release
+  whose APK is denied has its helpers run neither from the APK nor as
+  its jar. A release build with debug assertions on is refused (the
+  tests' trust overrides are read only in a debug build). An APK's
+  signature is read once per hash, an algorithm listed twice refused.
+- A second, other APK of an app whose question waits is said, not
+  dropped unsaid; an Update of the companion waits for an install of it
+  from the Companion tab; the mouse's Back/Forward wait while a new
+  folder's or a rename's name is typed.
 
 ### Tests and CI
 

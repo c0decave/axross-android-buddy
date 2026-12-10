@@ -247,6 +247,18 @@ companion (section 5).
 | Recording | `screenrecord` (≤ 180 s, to /sdcard, then pull and delete) | the stream written to MP4 by our own muxer (no re-encode) |
 | Read the screen | `exec:uiautomator dump /dev/tty` (XML, slow, fails on animations) | `ui.tree`: windows → nodes (class, text, description, hint, view id, bounds, flags); **password fields never give text** |
 
+**Input on a slow phone (0.2.2).** Input keeps its order and is never lost on the way: what
+the link's queue has no room for waits in the window (and is counted there); text that waits
+is joined into one piece. Each piece is checked against the window in front (never the
+companion's own screen; a look that does not come within its time is "not known" and nothing
+goes) and against its age when it is about to be done: a piece of a typing run already bound to
+its field (the companion checks it against that field) may be up to 5 s old, everything else -
+the first piece after a tap, taps, keys, swipes, a HID key report with keys down - 1 s; older
+is dropped and said, never done late. A dropped or refused piece, tap or key holds the typing
+after it (its Enter too), with or without the companion and in the fast mode, until the user
+acts on the view again. A touch as it happens (the fast mode, `input.touch`) is held until a
+fresh look at the window in front says it may go. The view reports input to picture by stage.
+
 Coordinates: the client keeps the stream's `(width, height, rotation)` from `screen.format`. It
 maps a click on the scaled texture to display pixels. Input is sent in display pixels of the
 current rotation.
@@ -310,8 +322,12 @@ current rotation.
     same file, update in place, allow older, or uninstall (`--user <current user>`, the APKs
     backed up first unless unticked, the backup checked against the phone's SHA-256) and
     install. Before an uninstall the new APK's signature (read as the file is read: its end record,
-    signing block and one 1 MiB chunk at a time), minSdk and ABIs are checked and the
-    APKs written into an install session, committed after the uninstall. Never a system app's
+    signing block and one 1 MiB chunk at a time; no v2/v3 block: a v1 signature, and then a
+    targetSdk under 30 on Android 11+, or refused unsigned), testOnly (refused), a targetSdk
+    under 23 on Android 14+ (refused), minSdk and ABIs are checked; the APKs are copied to a
+    folder of their own under /data/local/tmp and each copy's SHA-256 there compared with the
+    checked file; after the backup and the uninstall a new install is made from those copies
+    (no session is kept across the uninstall) and they are removed. Never a system app's
     uninstall, never one another user has (users from `pm list users`), nor where the users
     don't read; the answer is carried out only once the installed app and the APK (where it
     read) are the same as when asked. Its confirm arms 0.7 s after the question shows, for a

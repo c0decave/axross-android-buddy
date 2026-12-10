@@ -1333,3 +1333,68 @@ fn a_touch_right_after_a_look_at_the_own_screen_never_goes() {
         "a touch on the companion's own screen"
     );
 }
+
+/// A phone whose look at the window in front takes longer than the link's
+/// own 700 ms limit (a slow phone, a slow CI runner): the front watch's
+/// look - on its own worker, with its longer limit - says it, and nothing
+/// typed is lost.
+#[test]
+fn typing_in_the_fast_mode_with_a_look_slower_than_its_limit_loses_nothing() {
+    let _s = serial();
+    let (o, got, notices, keys) = run_fast(900);
+    report("fast mode, dumpsys 900 ms", &o, &notices);
+    assert_all_once_in_order("fast mode, dumpsys 900 ms", &keys, &got, &notices);
+}
+
+/// Review 0.2.2 release, L-2: a phone whose look at the window in front
+/// never comes in time - nothing typed goes (it could be the companion's
+/// own screen), and that is said; never taken as "not the companion".
+#[test]
+fn typing_goes_nowhere_while_the_window_in_front_is_not_known() {
+    let _s = serial();
+    fixture_decoder();
+    helper_jar();
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    p.bench = Some(BenchScreen::new(270, 600, 8));
+    p.dumpsys
+        .insert("window windows".into(), TERMUX_FRONT.into());
+    let id = f.add_phone("FRONTUNK", p);
+    let mut g = Gui::new(&f);
+    let key = g.start(true);
+    g.until(Duration::from_secs(20), "the fast mode streams", |a| {
+        let s = &a.sessions[&key].screen;
+        s.state == LinkState::Streaming && s.has_picture()
+    });
+    g.for_time(Duration::from_millis(300));
+    focus_view(&mut g, &key);
+    // the look stops answering in time, long enough for every recent one to
+    // age out
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .cmd_delay_ms
+        .insert("dumpsys".into(), 4000);
+    g.for_time(Duration::from_millis(4500));
+    g.events = vec![egui::Event::Text("secret".into())];
+    g.frame();
+    let mut notices = Vec::new();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(4) {
+        g.frame();
+        if let Some((n, _)) = &g.app.sessions[&key].screen.notice
+            && !notices.contains(n)
+        {
+            notices.push(n.clone());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        !joined(&fast_arrivals(&f, id)).contains("secret"),
+        "typed with the window in front not known"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("could not be read")),
+        "{notices:?}"
+    );
+}

@@ -822,6 +822,14 @@ const TOUCH_LOOK_WAIT: Duration = Duration::from_secs(1);
 const FRONT_WATCH_FOR: Duration = Duration::from_secs(5);
 /// `dumpsys window windows`'s time limit.
 const ADB_FRONT_TIMEOUT: Duration = Duration::from_millis(700);
+/// ... and the front watch's look, ahead of input on its own worker (it
+/// holds nothing up): a slow phone's `dumpsys` gets its answer there.
+const ADB_FRONT_WATCH_TIMEOUT: Duration = Duration::from_millis(1500);
+/// A look that came stands in for one that did not (a slow phone) for a
+/// typing run's window plus the watch's limit at most; older, the window
+/// in front is not known and nothing goes (L-2). Other input: the watch's
+/// limit only.
+const LOOK_KEPT: Duration = OWN_LOOK_TYPING.saturating_add(ADB_FRONT_WATCH_TIMEOUT);
 
 impl OwnLook {
     fn fresh(&self, typing: bool) -> bool {
@@ -871,13 +879,23 @@ impl FrontWatch {
                 let via = companion.lock().unwrap().clone().filter(|c| c.is_open());
                 let seen = via
                     .and_then(|c| remote::foreground_via(&c).ok())
-                    .or_else(|| adb_foreground(&dev));
-                *latest.lock().unwrap() = Some(OwnLook {
+                    .or_else(|| adb_foreground(&dev, ADB_FRONT_WATCH_TIMEOUT));
+                // (a look that did not come keeps a recent one that did: one
+                // timeout never hides a good answer - L-2)
+                let look = OwnLook {
                     started,
                     ended: Instant::now(),
                     own: false,
                     seen,
-                });
+                };
+                let mut l = latest.lock().unwrap();
+                let keep = look.seen.is_none()
+                    && l.as_ref()
+                        .is_some_and(|p| p.seen.is_some() && p.started.elapsed() < LOOK_KEPT);
+                if !keep {
+                    *l = Some(look);
+                }
+                drop(l);
                 // (a look every 250 ms at most - back to back on a phone
                 // slower than that)
                 let next = started + Duration::from_millis(250);
@@ -909,7 +927,12 @@ impl FrontWatch {
     // gui-worker: the link's thread (own_screen)
     fn put(&self, l: OwnLook) {
         let mut g = self.latest.lock().unwrap();
-        if g.as_ref().is_none_or(|o| o.started < l.started) {
+        // (a look that did not come never replaces a recent one that did -
+        // L-2)
+        let keep = l.seen.is_none()
+            && g.as_ref()
+                .is_some_and(|o| o.seen.is_some() && o.started.elapsed() < LOOK_KEPT);
+        if !keep && g.as_ref().is_none_or(|o| o.started < l.started) {
             *g = Some(l);
         }
     }
@@ -2066,13 +2089,21 @@ impl Supervisor {
             Some(p) => (Some(p), started, Instant::now()),
             None => self.adb_front(typing),
         };
-        // (a look that did not come: the last one that did, while it is
-        // recent - else not known, and nothing goes: L-2)
-        let before = self
-            .own_checked
-            .as_ref()
-            .filter(|l| l.seen.is_some() && l.started.elapsed() < OWN_LOOK_TYPING)
-            .and_then(|l| l.seen.clone());
+        // (a look that did not come: the last one that did - the link's or
+        // the front watch's - begun within a typing run's window, else not
+        // known, and nothing goes: L-2)
+        let recent = if typing {
+            LOOK_KEPT
+        } else {
+            ADB_FRONT_WATCH_TIMEOUT
+        };
+        let watched = self.front_watch.as_ref().and_then(FrontWatch::latest);
+        let before = [self.own_checked.clone(), watched]
+            .into_iter()
+            .flatten()
+            .filter(|l| l.seen.is_some() && l.started.elapsed() < recent)
+            .max_by_key(|l| l.ended)
+            .and_then(|l| l.seen);
         let known = seen
             .clone()
             .or(before)
@@ -2105,7 +2136,7 @@ impl Supervisor {
             return (l.seen, l.started, l.ended);
         }
         let started = Instant::now();
-        let seen = adb_foreground(&self.dev);
+        let seen = adb_foreground(&self.dev, ADB_FRONT_TIMEOUT);
         let ended = Instant::now();
         w.put(OwnLook {
             started,
@@ -3843,11 +3874,11 @@ fn wm_size(dev: &Device) -> Option<(u32, u32)> {
 /// the own-screen guard where no companion session says it
 /// (012-confirmation N3). None where the phone does not say.
 // gui-worker: the link's thread (own_screen, at most every 300 ms)
-fn adb_foreground(dev: &Device) -> Option<String> {
+fn adb_foreground(dev: &Device, within: Duration) -> Option<String> {
     // (input is never done late - INPUT_QUEUE_EXPIRY counts this look
     // too: a phone slower than this keeps the last app seen)
     let c = Cmd::new("dumpsys").lit("window").lit("windows");
-    let o = dev.run_ok(&c, &Ctl::timeout(ADB_FRONT_TIMEOUT)).ok()?;
+    let o = dev.run_ok(&c, &Ctl::timeout(within)).ok()?;
     // (an answer that names no window in front: "" - known, and not the
     // companion; None is a look that did not come: not known - L-2)
     Some(window_focus(&o.stdout_text()).unwrap_or_default())

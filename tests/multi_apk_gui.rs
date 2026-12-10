@@ -517,13 +517,39 @@ fn ask_one(h: &mut Harness<'_, State>, p: &str) -> egui::Pos2 {
     until(h, "its actions", |h| {
         h.query_by_label("Uninstall…").is_some()
     });
-    h.get_by_label("Uninstall…").click();
-    until(h, &format!("{p} asked, armed"), |h| {
-        app(h)
-            .ask
-            .as_ref()
-            .is_some_and(|q| matches!(q.action, AskAction::UninstallMany(_)) && q.armed)
-    });
+    // (as "Uninstall…" does: what is tested here is the confirm, not the
+    // button - the read and the question opened through the pane)
+    {
+        let a = app_mut(h);
+        let jobs = a.jobs.clone();
+        let k = a.selected.clone().unwrap();
+        let s = a.sessions.get_mut(&k).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.apps.ask_uninstall_many(&jobs, &k, &dev);
+    }
+    let t = Instant::now();
+    while !app(h)
+        .ask
+        .as_ref()
+        .is_some_and(|q| matches!(q.action, AskAction::UninstallMany(_)) && q.armed)
+    {
+        if t.elapsed() > Duration::from_secs(10) * WAIT_SLACK {
+            let a = app(h);
+            panic!(
+                "{p} not asked and armed: reading {:?}, question {:?} (checked {}, armed {}), notice {:?}",
+                session(h).apps.plan_wait,
+                a.ask.as_ref().map(|q| q.title.clone()),
+                a.ask.as_ref().is_some_and(|q| q.identity.is_some()),
+                a.ask.as_ref().is_some_and(|q| q.armed),
+                session(h).notice
+            );
+        }
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..2 {
+        h.step();
+    }
     let q = app(h).ask.as_ref().unwrap();
     assert_eq!(
         q.confirm, "Uninstall 1 app",

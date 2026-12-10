@@ -129,7 +129,8 @@ fn a_refusal_is_proof_but_a_lost_answer_is_not() {
     // sending it again (same ref) is refused before anything goes: it is
     // sent (on disk) - never a second SMS, even once the phone has dropped
     // its record (review 1, H2)
-    assert!(matches!(send(&s2, &ob, &mut e), SendResult::Refused(_)));
+    let r = send(&s2, &ob, &mut e);
+    assert!(matches!(r, SendResult::Refused(_)), "{r:?}");
     f.phone(id)
         .lock()
         .unwrap()
@@ -137,7 +138,8 @@ fn a_refusal_is_proof_but_a_lost_answer_is_not() {
         .as_mut()
         .unwrap()
         .drop_all_sends();
-    assert!(matches!(send(&s2, &ob, &mut e), SendResult::Refused(_)));
+    let r = send(&s2, &ob, &mut e);
+    assert!(matches!(r, SendResult::Refused(_)), "{r:?}");
     assert_eq!(transmitted(&f, id, &e.client_ref), 1);
 }
 
@@ -232,8 +234,11 @@ fn a_dropped_send_is_uncertain_not_unsent() {
 #[test]
 fn another_process_never_proves_a_send_it_does_not_hold() {
     let f = FakeServer::start();
+    // (A holds its lease for 4 s: B's three tries - each looks at a lease
+    // that seems held for outbox::LOCK_SETTLE before it gives up - all fall
+    // while A holds it)
     let c = FakeCompanion {
-        send_delay_ms: 1500,
+        send_delay_ms: 4000,
         no_pending: true,
         ..FakeCompanion::new()
     };
@@ -393,5 +398,71 @@ fn a_not_sent_send_is_asked_about_again_and_corrected() {
     assert!(disk.text.is_empty() && disk.recipients.iter().all(|r| r == "•••"));
     // asked again: nothing more to correct
     assert!(!buddy_messages::recheck_not_sent(&s, &ob, &mut e));
+    assert_eq!(transmitted(&f, id, &e.client_ref), 1);
+}
+
+/// Review 1, H2 under stress (CI run 48631013349): a send resolved as sent
+/// is refused again and again - 1000 times, from two connections in turn,
+/// resolved again now and then - while this process starts child processes
+/// all the time (each holds a copy of the open lease files until its exec:
+/// a lease let go looked held, and a resend answered "busy"). Every time:
+/// refused, never sent again, never "busy".
+#[cfg(unix)]
+#[test]
+fn a_sent_send_is_refused_a_thousand_times_while_processes_start() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let f = FakeServer::start();
+    let c = FakeCompanion {
+        drop_send_answer: true,
+        ..FakeCompanion::new()
+    };
+    let id = f.add_phone("M12", Phone::default().with_companion(c));
+    let s = connect(f.addr, "M12", id);
+    let ob = Outbox::open(&tmp("hammer"), "phone:M12").unwrap();
+    let mut e = entry(&s);
+    assert!(matches!(send(&s, &ob, &mut e), SendResult::Uncertain(_)));
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .drop_send_answer = false;
+    let s2 = connect(f.addr, "M12", id);
+    assert!(resolve(&s2, &ob, &mut e));
+    assert_eq!(e.summary(), Summary::Sent);
+    // child processes started all the time, beside it
+    let stop = Arc::new(AtomicBool::new(false));
+    let started = Arc::new(AtomicUsize::new(0));
+    let spawner = {
+        let (stop, started) = (stop.clone(), started.clone());
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                let _ = std::process::Command::new("true").status();
+                started.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+    };
+    let mut other = Vec::new();
+    for i in 0..1000 {
+        let on = if i % 2 == 0 { &s } else { &s2 };
+        if i % 100 == 50 {
+            resolve(on, &ob, &mut e);
+            assert_eq!(e.summary(), Summary::Sent, "resolved again, try {i}");
+        }
+        match send(on, &ob, &mut e) {
+            SendResult::Refused(_) => {}
+            r => other.push((i, r)),
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    spawner.join().unwrap();
+    eprintln!(
+        "1000 resends, {} child processes started meanwhile",
+        started.load(Ordering::SeqCst)
+    );
+    assert!(started.load(Ordering::SeqCst) > 0);
+    assert!(other.is_empty(), "not refused: {other:?}");
     assert_eq!(transmitted(&f, id, &e.client_ref), 1);
 }

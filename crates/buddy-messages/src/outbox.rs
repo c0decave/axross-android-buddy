@@ -287,6 +287,12 @@ enum Locked {
     Stale,
 }
 
+/// How long a lock that looks held is looked at again before it is taken as
+/// held by another process: longer than a starting child process keeps the
+/// copy of this process's open files it gets (until its exec: 40 ms at most
+/// measured on a loaded machine), far shorter than a send holds its lease.
+pub const LOCK_SETTLE: Duration = Duration::from_millis(500);
+
 /// Takes `f`'s lock, and checks that `f` is still the file at `p`: a lease
 /// file removed by a tidy-up and made again would otherwise be two locks
 /// on two files.
@@ -409,7 +415,15 @@ impl Outbox {
     }
 
     fn open_lock(&self, p: &Path) -> io::Result<Option<fs::File>> {
-        for _ in 0..3 {
+        // (a lock that looks held is looked at again for LOCK_SETTLE: a
+        // child process this one is starting holds a copy of every open
+        // file - the lock with it - until its exec, though nobody holds the
+        // lock (CI run 48631013349: a resend after resolve answered "busy"
+        // while another test started a process). A lock another process
+        // really holds is held longer: then None, as before)
+        let until = std::time::Instant::now() + LOCK_SETTLE;
+        let mut stale = 0;
+        loop {
             let f = fs::OpenOptions::new()
                 .create(true)
                 .truncate(false)
@@ -417,11 +431,14 @@ impl Outbox {
                 .open(p)?;
             match lock_at(p, f)? {
                 Locked::Got(f) => return Ok(Some(f)),
+                Locked::Held if std::time::Instant::now() < until => {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
                 Locked::Held => return Ok(None),
-                Locked::Stale => continue,
+                Locked::Stale if stale < 2 => stale += 1,
+                Locked::Stale => return Ok(None),
             }
         }
-        Ok(None)
     }
 
     /// This process's lease on a send; None when another one holds it.
@@ -652,6 +669,43 @@ mod tests {
         assert!(ob.load().unwrap().0.is_empty());
         assert!(ob.put(&e).is_err());
         assert!(ob.lease("../x").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A lease this process let go of while a child process was being
+    /// started - the child holding a copy of the open lease file, so of its
+    /// lock, until its exec (simulated by a duplicate of the file, which is
+    /// what the child's copy is) - is taken once the copy is gone, not
+    /// reported held by another process (CI run 48631013349). One that is
+    /// really held on is still None.
+    #[test]
+    fn a_lease_held_only_by_a_starting_childs_copy_is_taken() {
+        let root = std::env::temp_dir().join(format!("buddy-ob-copy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ob = Outbox::open(&root, "phone:copy").unwrap();
+        let r = "c0ffee00";
+        let a = ob.lease(r).unwrap().unwrap();
+        let copy = a._file.try_clone().unwrap();
+        drop(a);
+        let t = std::time::Instant::now();
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(copy);
+        });
+        let b = ob.lease(r).unwrap();
+        assert!(b.is_some(), "a copy that went after 100 ms: taken");
+        assert!(
+            t.elapsed() >= Duration::from_millis(90),
+            "{:?}",
+            t.elapsed()
+        );
+        gone.join().unwrap();
+        // held longer than LOCK_SETTLE: held
+        let copy = b.unwrap()._file.try_clone().unwrap();
+        let t = std::time::Instant::now();
+        assert!(ob.lease(r).unwrap().is_none());
+        assert!(t.elapsed() >= LOCK_SETTLE, "{:?}", t.elapsed());
+        drop(copy);
         let _ = fs::remove_dir_all(&root);
     }
 

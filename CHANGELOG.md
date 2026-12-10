@@ -313,6 +313,16 @@ latency settings (companion branch `low-latency-mirror`).
 
 ### Security and robustness
 
+- **Messages: a send or the outbox no longer reads as "busy" because a
+  process is being started.** A child process this program starts holds a
+  copy of its open files until it runs its own program, and with it the
+  lock of a send's lease or of the outbox: a lease just let go looked held
+  by another process - a resend answered "busy" instead of "sent
+  already", a check was skipped, the outbox could be opened as a view
+  only. A lock that looks held is now looked at again for half a second
+  (a starting process lets go within milliseconds; a real holder holds it
+  for the length of a send). Never a second SMS either way: "busy" sends
+  nothing.
 - **An APK's signature is checked as the file is read** (before an
   uninstall that makes room for it): only its end record, its signing
   block (at most 16 MiB) and one 1 MiB chunk at a time are held, however

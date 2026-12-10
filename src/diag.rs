@@ -733,10 +733,14 @@ struct Crumbs {
     ptr: [AtomicUsize; CRUMBS],
     len: [AtomicUsize; CRUMBS],
     since: [AtomicU64; CRUMBS],
-    /// One of ours: a dump may interrupt it for its stack (Linux).
+    /// One of ours: a dump may interrupt it for its stack (Linux; the
+    /// other platforms do not read these three).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ours: AtomicBool,
     /// Its stack (Linux): the most a dump copies.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     stack_lo: AtomicUsize,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     stack_hi: AtomicUsize,
 }
 
@@ -1113,6 +1117,7 @@ fn diag_thread(stall: Option<Duration>) {
 
 /// Which threads a dump may interrupt for their stacks (Linux).
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum Scope {
     /// Every thread of ours.
     All,
@@ -3532,6 +3537,8 @@ mod tests {
         }
         #[cfg(not(target_os = "linux"))]
         let _ = sleeper;
+        #[cfg(windows)]
+        let _ = parked_at;
         #[cfg(unix)]
         assert_eq!(
             read_until(&mut out, "eintr"),

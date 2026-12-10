@@ -57,6 +57,14 @@ pub struct FakeCompanion {
     pub frames: Arc<Vec<Vec<u8>>>,
     pub frame_size: (u32, u32),
     pub inputs: Vec<(String, Value)>,
+    /// The H.264 stream sends one broken delta (the buddy's decoder fails on
+    /// it: a gap, a key frame asked for) after this many frames.
+    pub broken_delta_at: Option<u64>,
+    /// The first this many `screen.keyframe` requests are answered but not
+    /// done (a request lost by the encoder).
+    pub ignore_keyframes: u32,
+    /// When `screen.keyframe` was asked for.
+    pub keyframe_requests: Vec<std::time::Instant>,
     /// Each call of a method named here takes this long on the phone (its
     /// answer comes that much later; the method's own check of
     /// `not_after_ms` is made as it arrives, as the companion does): a
@@ -315,6 +323,9 @@ impl FakeCompanion {
             frames: Arc::new(frames),
             frame_size: (w, h),
             inputs: Vec::new(),
+            broken_delta_at: None,
+            ignore_keyframes: 0,
+            keyframe_requests: Vec::new(),
             call_delay_ms: std::collections::BTreeMap::new(),
             input_log: Vec::new(),
             clipboard: None,
@@ -1255,6 +1266,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         let _ = ctrl_tx.send(json_frame(&json!({"event": "screen.format", "data": {
                             "stream": sid, "codec": codec, "width": size.0, "height": size.1, "rotation": 0,
                             "lowlatency": true}})));
+                        let broken_at = c.broken_delta_at;
                         let (mtx, close_after, dropped, sent) = (
                             media_tx.clone(),
                             c.close_after_frames,
@@ -1290,6 +1302,16 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                                         out.push(media_frame_of(sid, 1, true, pts, &cfg));
                                         out.push(media_frame_of(sid, 2, true, pts, &keys[i]));
                                         frame_num = 0;
+                                    } else if broken_at == Some(n) {
+                                        // (a slice that is not the picture's first: the
+                                        // test decoder refuses it)
+                                        out.push(media_frame_of(
+                                            sid,
+                                            2,
+                                            false,
+                                            pts,
+                                            &[0, 0, 0, 1, 0x41, 0x40],
+                                        ));
                                     } else {
                                         frame_num += 1;
                                         let d = crate::h264::with_frame_num(&deltas[i], frame_num);
@@ -1359,7 +1381,17 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                     ok(&id, json!({}))
                 }
                 "screen.keyframe" => {
-                    if let Some(s) = &stream {
+                    let ignore = {
+                        let mut p = slot.phone.lock().unwrap();
+                        let cc = p.companion.as_mut().unwrap();
+                        cc.keyframe_requests.push(std::time::Instant::now());
+                        let ignore = cc.ignore_keyframes > 0;
+                        cc.ignore_keyframes = cc.ignore_keyframes.saturating_sub(1);
+                        ignore
+                    };
+                    if let Some(s) = &stream
+                        && !ignore
+                    {
                         s.key.store(true, Ordering::SeqCst);
                     }
                     ok(&id, json!({}))

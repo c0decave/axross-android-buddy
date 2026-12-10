@@ -158,8 +158,16 @@ pub struct TermTab {
     /// What the user typed on the current line (keys and text, not the
     /// phone's output): the root marker's and the history's.
     pub typed: String,
-    /// `su` was typed and entered: a root prompt next makes the tab root.
+    /// A `su` (to root) was entered: the next prompt decides - `#` or one
+    /// of no known kind makes the tab root, `$` does not.
     su_pending: bool,
+    /// A `su <user>` was entered: a `$` prompt next ends root.
+    su_user_pending: bool,
+    /// A key or text went into the current line (the history takes only
+    /// such lines; recalled ones count).
+    pub line_touched: bool,
+    /// Inside an escape sequence the user's keys sent (not text).
+    typed_esc: bool,
     /// `exit` was typed in a root shell: a `$` prompt next ends it.
     exit_pending: bool,
     /// Root by `su` typed here (sticky: a prompt alone neither sets nor
@@ -168,11 +176,10 @@ pub struct TermTab {
     /// A root tab whose session ended with its phone: it starts again only
     /// on a click (review H4).
     pub root_wait: bool,
-    /// Ctrl+Alt+key on Windows (AltGr there): sent as Meta+Ctrl when no
-    /// text follows within a frame. (key, frame)
-    pub ctrl_alt: Option<(TKey, u64)>,
-    /// A copy being made of a large selection.
+    /// A copy being made of a large selection, and the most it takes
+    /// (view::MAX_COPY; a test sets less).
     pub copy_job: Option<CopyJob>,
+    pub copy_cap: usize,
     /// The tab was live when its phone went: it starts again when the
     /// same phone is back.
     pub reconnect: bool,
@@ -186,7 +193,15 @@ pub struct TermTab {
     pub mouse_held: Option<input::MouseButton>,
     /// The text of a key sent as Alt+key (Meta): its Text event, which
     /// may come a frame later, is not typed again. (text, frame)
-    pub skip_text: Option<(String, u64)>,
+    /// (None: the next text whatever it is - macOS's Option layer gives
+    /// another character than the key's, review N3)
+    pub skip_text: Option<(Option<String>, u64)>,
+    /// When a paste was asked of egui (the frame): an ask that brought no
+    /// Paste (an empty clipboard) is let go after a few frames (review N4).
+    pub paste_asked_at: u64,
+    /// A Ctrl+V that became a Paste was answered with ^V already (the
+    /// setting): its key's release sends nothing more.
+    pub ctrl_v_done: bool,
     /// The last reported cell (motion is reported per cell).
     pub mouse_cell: Option<(u16, u16)>,
     /// Clicks for word and line selection: (when, cell, count).
@@ -229,11 +244,14 @@ impl TermTab {
             pending_at: 0,
             typed: String::new(),
             su_pending: false,
+            su_user_pending: false,
+            line_touched: false,
+            typed_esc: false,
             exit_pending: false,
             root_typed: false,
             root_wait: false,
-            ctrl_alt: None,
             copy_job: None,
+            copy_cap: super::view::MAX_COPY,
             reconnect: false,
             force_legacy: false,
             sent_size: (rows, cols),
@@ -241,6 +259,8 @@ impl TermTab {
             mouse_held: None,
             mouse_cell: None,
             skip_text: None,
+            paste_asked_at: 0,
+            ctrl_v_done: false,
             clicks: None,
             selecting: false,
             had_focus: false,
@@ -329,21 +349,86 @@ impl TermTab {
         if self.term.take_bell() {
             self.bell_at = Some(f64::NAN);
         }
-        if (self.su_pending || self.exit_pending) && !self.term.modes().alt_screen {
+        // (a bare prompt at the cursor settles what was entered at once;
+        // one of no known kind waits for the next Enter)
+        if (self.su_pending || self.su_user_pending || self.exit_pending)
+            && !self.term.modes().alt_screen
+        {
             let line = self.term.cursor_line_text();
-            let t = line.trim_end();
-            let root = t.ends_with('#');
-            let user = t.ends_with('$') || t.ends_with('>');
-            if self.su_pending && (root || user) {
-                self.root_typed |= root;
-                self.su_pending = false;
-            } else if self.exit_pending && (root || user) {
-                if user {
-                    self.root_typed = false;
-                }
-                self.exit_pending = false;
+            match prompt_kind(line.trim_end()) {
+                Prompt::Root => self.settle(true),
+                Prompt::User => self.settle(false),
+                Prompt::Unknown => {}
             }
         }
+    }
+
+    /// A prompt after an entered su, su <user> or exit: root or not.
+    fn settle(&mut self, root: bool) {
+        if self.su_pending || self.su_user_pending {
+            self.root_typed = root;
+        } else if self.exit_pending && !root {
+            self.root_typed = false;
+        }
+        self.su_pending = false;
+        self.su_user_pending = false;
+        self.exit_pending = false;
+    }
+
+    /// Enter on the current line (review M2): its prompt settles what was
+    /// entered before (a prompt of no known kind after su counts as root:
+    /// a missing warning is worse than an extra one), then its command -
+    /// taken from the screen, so a recalled or edited line counts - is
+    /// looked at.
+    pub fn enter_line(&mut self) {
+        if self.term.modes().alt_screen {
+            return;
+        }
+        let line = self.term.cursor_line_text();
+        let cmd = command_guess(&line, &self.typed);
+        let prompt = line
+            .trim_end()
+            .strip_suffix(cmd.as_str())
+            .unwrap_or(&line)
+            .trim_end()
+            .to_owned();
+        if self.su_pending || self.su_user_pending || self.exit_pending {
+            match prompt_kind(&prompt) {
+                Prompt::Root => self.settle(true),
+                Prompt::User => self.settle(false),
+                Prompt::Unknown if self.su_pending => self.settle(true),
+                Prompt::Unknown => {}
+            }
+        }
+        self.entered(&cmd);
+    }
+
+    /// A command line that runs (Enter, or a pasted line).
+    fn entered(&mut self, cmd: &str) {
+        match su_kind(cmd) {
+            Su::Root => {
+                self.su_pending = true;
+                self.su_user_pending = false;
+            }
+            Su::User => {
+                self.su_user_pending = true;
+                self.su_pending = false;
+            }
+            Su::No if self.root_typed && matches!(cmd.trim(), "exit" | "logout") => {
+                self.exit_pending = true;
+            }
+            Su::No => {}
+        }
+    }
+
+    /// The root state starts over (a session's start or end - review N5).
+    pub fn reset_root(&mut self) {
+        self.root_typed = false;
+        self.su_pending = false;
+        self.su_user_pending = false;
+        self.exit_pending = false;
+        self.typed.clear();
+        self.line_touched = false;
     }
 
     /// Typed bytes, as the line the user types (not the phone's echo):
@@ -352,16 +437,20 @@ impl TermTab {
     /// follows.
     pub fn typed_bytes(&mut self, b: &[u8]) {
         let text = String::from_utf8_lossy(b);
+        self.line_touched = true;
         for c in text.chars() {
+            // (a key's escape sequence - an arrow, Home - is no text)
+            if self.typed_esc {
+                if c != '[' && c != 'O' && (c.is_ascii_alphabetic() || c == '~') {
+                    self.typed_esc = false;
+                }
+                continue;
+            }
             match c {
+                '\u{1b}' => self.typed_esc = true,
                 '\r' | '\n' => {
-                    let line = std::mem::take(&mut self.typed);
-                    let cmd = line.trim();
-                    if is_su(cmd) {
-                        self.su_pending = true;
-                    } else if self.root_typed && matches!(cmd, "exit" | "logout") {
-                        self.exit_pending = true;
-                    }
+                    self.typed.clear();
+                    self.line_touched = false;
                 }
                 '\u{7f}' | '\u{8}' => {
                     self.typed.pop();
@@ -378,6 +467,7 @@ impl TermTab {
 
     /// The session ended (its handle let go).
     pub fn ended(&mut self, why: EndReason) {
+        self.reset_root();
         self.handle = None;
         self.state = TabState::Ended(why);
         self.mouse_held = None;
@@ -441,11 +531,20 @@ impl TermTab {
     /// Sends a paste without asking.
     pub fn paste_now(&mut self, text: &str) {
         let b = input::encode_paste(text, self.term.modes().bracketed_paste);
-        if !needs_ask(text) {
-            self.typed_bytes(text.as_bytes());
-        } else {
+        // (each pasted line that ends in a line break runs: looked at as an
+        // entered command - a pasted `su` marks root as a typed one does)
+        let mut parts: Vec<&str> = text.split(['\r', '\n']).collect();
+        let last = parts.pop().unwrap_or("");
+        if !parts.is_empty() && !self.term.modes().alt_screen {
+            let first = format!("{}{}", self.typed, parts[0]);
+            self.entered(&first);
+            for p in &parts[1..] {
+                self.entered(p);
+            }
             self.typed.clear();
         }
+        let clean: String = last.chars().filter(|c| !c.is_control()).collect();
+        self.typed_bytes(clean.as_bytes());
         self.send(b);
     }
 
@@ -474,17 +573,114 @@ impl TermTab {
     }
 }
 
-/// `su` as an interactive command (not `su -c <cmd>`, which runs one
-/// command and returns).
-pub fn is_su(cmd: &str) -> bool {
-    let w: Vec<&str> = cmd.split_whitespace().collect();
-    match w.as_slice() {
-        ["su", rest @ ..] | ["exec", "su", rest @ ..] => !rest
-            .iter()
-            .any(|a| *a == "-c" || a.starts_with("--command")),
-        ["sudo", "su", ..] | ["sudo", "-i", ..] | ["sudo", "-s", ..] => true,
-        _ => false,
+/// What a prompt says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prompt {
+    /// Ends in `#`.
+    Root,
+    /// Ends in `$`, `%` or `>`.
+    User,
+    Unknown,
+}
+
+pub fn prompt_kind(p: &str) -> Prompt {
+    match p.trim_end().chars().last() {
+        Some('#') => Prompt::Root,
+        Some('$' | '%' | '>') => Prompt::User,
+        _ => Prompt::Unknown,
     }
+}
+
+/// What a command line does as to root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Su {
+    No,
+    /// An interactive shell as root.
+    Root,
+    /// `su <user>`: a shell as another user.
+    User,
+}
+
+const SHELLS: [&str; 8] = ["sh", "bash", "mksh", "zsh", "ash", "dash", "ksh", "fish"];
+
+fn base(w: &str) -> &str {
+    w.rsplit('/').next().unwrap_or(w)
+}
+
+/// `su` as an interactive command (review M2): matched by its basename
+/// (`/system/xbin/su`, `./su`), after `exec`, `command`, `env`, `nohup`,
+/// `busybox`; `su -c <a shell>` is interactive, `su -c <cmd>` is not; `su
+/// <user>` (not root) is a user's shell; `sudo su`, `sudo -i`, `sudo -s`
+/// and `sudo <a shell>` are root.
+pub fn su_kind(cmd: &str) -> Su {
+    let mut w: Vec<&str> = cmd.split_whitespace().collect();
+    while let Some(f) = w.first() {
+        let b = base(f);
+        if matches!(b, "exec" | "command" | "nohup" | "busybox" | "toybox") {
+            w.remove(0);
+        } else if b == "env" {
+            w.remove(0);
+            while w
+                .first()
+                .is_some_and(|a| a.contains('=') || a.starts_with('-'))
+            {
+                w.remove(0);
+            }
+        } else {
+            break;
+        }
+    }
+    let Some(first) = w.first() else {
+        return Su::No;
+    };
+    match base(first) {
+        "sudo" => {
+            let rest: Vec<&str> = w[1..]
+                .iter()
+                .copied()
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            let opts = w[1..]
+                .iter()
+                .any(|a| matches!(*a, "-i" | "-s" | "--login" | "--shell"));
+            match rest.first() {
+                None if opts => Su::Root,
+                Some(c) if base(c) == "su" || SHELLS.contains(&base(c)) => Su::Root,
+                _ => Su::No,
+            }
+        }
+        "su" => {
+            let args = &w[1..];
+            if let Some(i) = args
+                .iter()
+                .position(|a| *a == "-c" || a.starts_with("--command"))
+            {
+                // (su -c <cmd>: one command - interactive only when it is a shell)
+                let cmd = if let Some(v) = args[i].strip_prefix("--command=") {
+                    Some(v)
+                } else {
+                    args.get(i + 1).copied()
+                };
+                if !cmd.is_some_and(|c| SHELLS.contains(&base(c.trim_matches(['\'', '"'])))) {
+                    return Su::No;
+                }
+            }
+            let user = args
+                .iter()
+                .take_while(|a| **a != "-c")
+                .find(|a| !a.starts_with('-'));
+            match user {
+                Some(u) if !matches!(*u, "root" | "0") => Su::User,
+                _ => Su::Root,
+            }
+        }
+        _ => Su::No,
+    }
+}
+
+/// `su` (or the like) that gives a root shell.
+pub fn is_su(cmd: &str) -> bool {
+    su_kind(cmd) == Su::Root
 }
 
 /// Whether a paste is asked about: a line break, or any control character
@@ -587,6 +783,24 @@ pub fn command_of(line: &str) -> Option<String> {
     (!c.is_empty() && c.len() <= crate::term_session::MAX_COMMAND).then(|| c.to_owned())
 }
 
+/// The command on a line at Enter: after the prompt's `$ ` or `# `, else
+/// after another prompt's mark (`% `, `> `, `❯ `, `➜ `, `» `), else what
+/// was typed, else the line.
+pub fn command_guess(line: &str, typed: &str) -> String {
+    if line.contains("$ ") || line.contains("# ") {
+        return command_of(line).unwrap_or_default();
+    }
+    let mark = ["% ", "> ", "❯ ", "➜ ", "» ", "λ "]
+        .iter()
+        .filter_map(|m| line.find(m).map(|i| i + m.len()))
+        .min();
+    match mark {
+        Some(i) => line[i..].trim().to_owned(),
+        None if !typed.trim().is_empty() => typed.trim().to_owned(),
+        None => line.trim().to_owned(),
+    }
+}
+
 /// A path typed into the shell: POSIX single quoting; None for a name
 /// with a control character (a line break would run what follows).
 pub fn quoted_path(p: &[u8]) -> Option<String> {
@@ -667,10 +881,104 @@ pub fn is_named(k: &TKey) -> bool {
 mod tests {
     use super::*;
 
+    fn plain() -> TermTab {
+        TermTab::new(1, ShellKind::Plain, 10, 60, 100)
+    }
+
+    fn shows(t: &mut TermTab, s: &str) {
+        t.term.advance(s.as_bytes());
+        t.after_feed();
+    }
+
+    /// Review M2: the command is the screen's line at Enter (a recalled
+    /// line: the keys were an arrow), and a prompt alone sets nothing.
+    #[test]
+    fn root_from_the_line_at_enter() {
+        let mut t = plain();
+        shows(&mut t, "fake:/ $ ");
+        t.typed_bytes(b"\x1b[A");
+        assert!(t.typed.is_empty(), "an arrow is no text: {:?}", t.typed);
+        shows(&mut t, "su");
+        t.enter_line();
+        t.typed_bytes(b"\r");
+        shows(&mut t, "\r\nfake:/ # ");
+        assert!(t.is_root());
+        // a command typed after it keeps it
+        shows(&mut t, "ls /data");
+        assert!(t.is_root());
+        t.enter_line();
+        shows(&mut t, "\r\nfake:/ # ");
+        // su to a user from root: a $ prompt ends it
+        shows(&mut t, "su 2000");
+        t.enter_line();
+        shows(&mut t, "\r\nfake:/ $ ");
+        assert!(!t.is_root());
+        // a # the phone draws sets nothing
+        shows(&mut t, "\r\nfake:/ # ");
+        assert!(!t.is_root());
+    }
+
+    /// Review M2: after su, a prompt of no known kind counts as root once
+    /// the next line is entered; `su -c id` is not a shell.
+    #[test]
+    fn unknown_prompts_and_one_commands() {
+        let mut t = plain();
+        shows(&mut t, "❯ su");
+        t.enter_line();
+        shows(&mut t, "\r\n➜ ");
+        assert!(!t.is_root(), "not yet: no Enter on the new prompt");
+        shows(&mut t, "ls");
+        t.enter_line();
+        assert!(t.is_root());
+        let mut t = plain();
+        shows(&mut t, "fake:/ $ su -c id");
+        t.enter_line();
+        shows(&mut t, "\r\n0\r\nfake:/ # ");
+        assert!(!t.is_root());
+    }
+
+    /// Review N5: the root state does not outlive its session.
+    #[test]
+    fn a_session_end_resets_root() {
+        let mut t = plain();
+        shows(&mut t, "fake:/ $ su");
+        t.enter_line();
+        shows(&mut t, "\r\nfake:/ # ");
+        assert!(t.is_root());
+        t.ended(EndReason::Lost("gone".into()));
+        assert!(!t.is_root());
+    }
+
+    /// Review M2: a pasted su line marks root as a typed one does.
+    #[test]
+    fn a_pasted_su() {
+        let mut t = plain();
+        shows(&mut t, "fake:/ $ ");
+        t.paste_now("su\n");
+        shows(&mut t, "su\r\nfake:/ # ");
+        assert!(t.is_root());
+    }
+
     #[test]
     fn su_commands() {
         for su in [
-            "su", "su -", "su root", "su 0", "exec su", "sudo su", "sudo -i",
+            "su",
+            "su -",
+            "su root",
+            "su 0",
+            "exec su",
+            "sudo su",
+            "sudo -i",
+            "/system/xbin/su",
+            "./su",
+            "busybox su",
+            "env su",
+            "env A=b su",
+            "command su",
+            "su -c sh",
+            "su 0 -c bash",
+            "su -c '/system/bin/sh'",
+            "sudo bash",
         ] {
             assert!(is_su(su), "{su}");
         }
@@ -681,9 +989,15 @@ mod tests {
             "echo su",
             "",
             "su --command=id",
+            "su -c 'ls /data'",
         ] {
             assert!(!is_su(not), "{not}");
         }
+        assert_eq!(su_kind("su shell"), Su::User);
+        assert_eq!(su_kind("su 2000"), Su::User);
+        assert_eq!(prompt_kind("fake:/ #"), Prompt::Root);
+        assert_eq!(prompt_kind("user@host ~ %"), Prompt::User);
+        assert_eq!(prompt_kind("❯"), Prompt::Unknown);
     }
 
     /// Review H3, M1: every control character but Tab asks; the question

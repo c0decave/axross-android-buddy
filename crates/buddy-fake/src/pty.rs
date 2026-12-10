@@ -36,6 +36,8 @@ pub struct FakePty {
     pub debuggable: Vec<String>,
     /// The v2 open with `pty` is refused (a phone whose v2 PTY is broken).
     pub refuse_v2_pty: bool,
+    /// adbd runs as root: `id -u` says 0, the prompt is `#`.
+    pub adbd_root: bool,
     /// What the TUI and the paste reader saw (keys, mouse reports, pastes),
     /// one entry each.
     pub seen: Vec<String>,
@@ -227,8 +229,10 @@ pub(crate) fn serve(
 
 impl Session<'_> {
     fn prompt(&mut self) -> io::Result<()> {
+        let adbd_root = self.slot.phone.lock().unwrap().pty.adbd_root;
         let p = match self.levels.last() {
             Some(Level::Root) => "fake:/ # ".to_owned(),
+            Some(Level::Shell) if adbd_root => "fake:/ # ".to_owned(),
             Some(Level::App(pkg)) => format!("fake:/data/user/0/{pkg} $ "),
             _ => "fake:/ $ ".to_owned(),
         };
@@ -496,6 +500,9 @@ impl Session<'_> {
                     "ed" => b"\x1b[2J",
                     "ich" => b"\x1b[999@",
                     "alt" => b"\x1b[?1049h\x1b[?1049l",
+                    "ris" => b"\x1bc",
+                    "cht" => b"\x1b[65535I",
+                    "cbt" => b"\x1b[65535Z",
                     _ => b"x",
                 };
                 let n: usize = words.get(2).and_then(|w| w.parse().ok()).unwrap_or(10_000);

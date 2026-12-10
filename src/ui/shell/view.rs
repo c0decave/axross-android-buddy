@@ -8,7 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use buddy_term::input::{self, Key as TKey, Mods, MouseAction, MouseButton};
-use buddy_term::{CursorStyle, MouseMode, Point, Row, SelKind, Term};
+use buddy_term::{CursorStyle, Match, MouseMode, Point, Row, SelKind, Term};
 use egui::{Event, FontId, Galley, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 use crate::theme::Colour;
@@ -302,11 +302,22 @@ pub fn copy_selection(ui: &Ui, tab: &mut TermTab) {
 
 /// A large copy's next part, until `deadline`: true when done (copied).
 pub fn step_copy(ui: &Ui, tab: &mut TermTab, deadline: std::time::Instant) -> Option<String> {
+    let cap = tab.copy_cap;
     let job = tab.copy_job.as_mut()?;
     loop {
+        // (the selection went while it was copied - its first lines left
+        // the scrollback: what was read is copied, and said - review N6)
+        if tab.term.selection().is_none() {
+            let job = tab.copy_job.take()?;
+            ui.ctx().copy_text(job.text);
+            return Some(
+                "The selection went while it was copied (its first lines left the scrollback): what was read so far is copied."
+                    .into(),
+            );
+        }
         let next = tab.term.selection_text_part(job.next, 200, &mut job.text);
         match next {
-            Some(n) if job.text.len() < MAX_COPY => {
+            Some(n) if job.text.len() < cap => {
                 job.next = n;
                 if std::time::Instant::now() >= deadline {
                     ui.ctx().request_repaint();
@@ -315,10 +326,20 @@ pub fn step_copy(ui: &Ui, tab: &mut TermTab, deadline: std::time::Instant) -> Op
             }
             _ => {
                 let cut = next.is_some();
-                let job = tab.copy_job.take()?;
+                let mut job = tab.copy_job.take()?;
+                if cut {
+                    let mut at = cap.min(job.text.len());
+                    while !job.text.is_char_boundary(at) {
+                        at -= 1;
+                    }
+                    job.text.truncate(at);
+                }
                 ui.ctx().copy_text(job.text);
                 return Some(if cut {
-                    format!("Copied the first {} MiB of the selection.", MAX_COPY >> 20)
+                    format!(
+                        "Copied the first {} KiB of the selection (the most a copy takes).",
+                        cap >> 10
+                    )
                 } else {
                     String::new()
                 });
@@ -444,6 +465,7 @@ fn menu(ui: &mut Ui, tab: &mut TermTab) {
     }
     if ui.button("Paste").clicked() {
         tab.paste_requested = true;
+        tab.paste_asked_at = ui.ctx().cumulative_pass_nr();
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         ui.close();
@@ -498,7 +520,6 @@ fn events(
     opts: KeyOpts,
 ) {
     let mac = cfg!(target_os = "macos");
-    let windows = cfg!(windows);
     // Alt is Meta off macOS, and on macOS with "Option as Meta"
     let meta = !mac || opts.option_meta;
     let events = ui.input(|i| i.events.clone());
@@ -509,19 +530,11 @@ fn events(
     if tab.skip_text.as_ref().is_some_and(|(_, f)| frame > f + 2) {
         tab.skip_text = None;
     }
-    // (Windows: Ctrl+Alt+key with no text after it is Meta+Ctrl, not AltGr)
-    if let Some((k, f)) = tab.ctrl_alt
-        && frame > f + 1
-    {
-        tab.ctrl_alt = None;
-        tab.key(
-            k,
-            Mods {
-                ctrl: true,
-                alt: true,
-                shift: false,
-            },
-        );
+    // (a paste asked of egui that brought nothing - an empty clipboard -
+    // leaves no flag behind: review N4)
+    if (tab.paste_requested || tab.force_ask) && frame > tab.paste_asked_at + 6 {
+        tab.paste_requested = false;
+        tab.force_ask = false;
     }
     for ev in events {
         match ev {
@@ -541,6 +554,7 @@ fn events(
                         }
                         egui::Key::V => {
                             tab.paste_requested = true;
+                            tab.paste_asked_at = ui.ctx().cumulative_pass_nr();
                             ui.ctx()
                                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                             continue;
@@ -584,6 +598,7 @@ fn events(
                 // Paste on Windows only)
                 if shift && !ctrl && !alt && key == egui::Key::Insert {
                     tab.paste_requested = true;
+                    tab.paste_asked_at = ui.ctx().cumulative_pass_nr();
                     ui.ctx()
                         .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     continue;
@@ -591,33 +606,32 @@ fn events(
                 let Some(tk) = term_key(key, shift) else {
                     continue;
                 };
-                // Ctrl+Alt: Meta+Ctrl. On Windows it is AltGr too: sent only
-                // when no text follows within a frame (review L2)
+                // Ctrl+Alt: Meta+Ctrl, at once on every platform (a real
+                // AltGr comes from winit without Ctrl and Alt, as text -
+                // review N4)
                 if ctrl && alt && meta && !is_named(&tk) {
-                    if windows {
-                        tab.ctrl_alt = Some((tk, frame));
-                    } else {
-                        tab.key(
-                            tk,
-                            Mods {
-                                ctrl: true,
-                                alt: true,
-                                shift: false,
-                            },
-                        );
-                    }
+                    tab.key(
+                        tk,
+                        Mods {
+                            ctrl: true,
+                            alt: true,
+                            shift: false,
+                        },
+                    );
                     continue;
                 }
                 if is_named(&tk) {
-                    // (the history: only a line the user typed something on
-                    // - review L4: never a line the phone drew alone)
-                    if tk == TKey::Enter
-                        && !ctrl
-                        && !alt
-                        && !tab.typed.trim().is_empty()
-                        && let Some(c) = tab.command_line()
-                    {
-                        out.entered = Some(c);
+                    if tk == TKey::Enter && !ctrl && !alt {
+                        // (the history: only a line the user typed or recalled
+                        // something on - review L4: never one the phone drew
+                        // alone)
+                        if tab.line_touched
+                            && let Some(c) = tab.command_line()
+                        {
+                            out.entered = Some(c);
+                        }
+                        // (the root state: the line as the screen shows it)
+                        tab.enter_line();
                     }
                     let mods = Mods {
                         alt: modifiers.alt && meta,
@@ -635,9 +649,11 @@ fn events(
                     );
                 } else if alt && meta {
                     // Alt as Meta: ESC and the character; its Text event
-                    // is not typed again
+                    // is not typed again - on macOS whatever it is (the
+                    // Option layer's character: review N3)
                     if let TKey::Char(c) = tk {
-                        tab.skip_text = Some((c.to_string(), frame));
+                        let what = if mac { None } else { Some(c.to_string()) };
+                        tab.skip_text = Some((what, frame));
                     }
                     tab.key(
                         tk,
@@ -649,12 +665,14 @@ fn events(
                 }
             }
             Event::Text(t) if focused => {
-                if tab.skip_text.as_ref().is_some_and(|(s, _)| *s == t) {
+                if tab
+                    .skip_text
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.as_ref().is_none_or(|s| *s == t))
+                {
                     tab.skip_text = None;
                     continue;
                 }
-                // (AltGr's text on Windows: the Ctrl+Alt before it was not Meta)
-                tab.ctrl_alt = None;
                 let clean: String = t.chars().filter(|c| !c.is_control()).collect();
                 tab.type_text(&clean);
             }
@@ -668,16 +686,37 @@ fn events(
                 if opts.ctrl_v_literal && !requested && ctrl_v && !mac {
                     // (the setting: Ctrl+V is ^V, quoted insert)
                     tab.send(vec![0x16]);
+                    tab.ctrl_v_done = true;
                 } else if let Err(e) = tab.paste(&t) {
                     out.notice = Some(e);
                 }
             }
+            // (an empty or picture clipboard: egui-winit gives no Paste for
+            // Ctrl+V, only the V key's release - the setting's ^V is sent
+            // then; review N4)
+            Event::PasteImage(_) if focused && opts.ctrl_v_literal && !mac => {
+                tab.send(vec![0x16]);
+                tab.ctrl_v_done = true;
+            }
+            Event::Key {
+                key: egui::Key::V,
+                pressed: false,
+                modifiers,
+                ..
+            } if focused && opts.ctrl_v_literal && !mac => {
+                if modifiers.ctrl && !modifiers.shift && !std::mem::take(&mut tab.ctrl_v_done) {
+                    tab.send(vec![0x16]);
+                }
+                tab.ctrl_v_done = false;
+            }
             Event::Copy if focused => {
                 if mac {
                     copy_selection(ui, tab);
-                } else if windows && tab.term.selection().is_some() {
-                    // (Windows: Ctrl+Insert is a Copy too - with a selection
-                    // it copies, as Windows Terminal does; else ^C)
+                } else if tab.term.selection().is_some() {
+                    // (Linux and Windows, one rule as Windows Terminal's:
+                    // with a selection Ctrl+C - and Ctrl+Insert, which egui
+                    // makes the same Copy - copies it; without one it is
+                    // the interrupt. docs/SHELL.md 3.3, review N4)
                     copy_selection(ui, tab);
                     tab.term.select_clear();
                 } else {
@@ -768,6 +807,7 @@ fn events(
                         // is Back elsewhere in the window - review L5)
                         tab.force_ask = true;
                         tab.paste_requested = true;
+                        tab.paste_asked_at = ui.ctx().cumulative_pass_nr();
                         ui.ctx()
                             .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                     }
@@ -891,7 +931,8 @@ fn paint(
     // the search's matches on the rows shown
     // the search's matches on the rows shown: worked out once per query,
     // view and change of the screen (review H2)
-    let found = if tab.search.open && !tab.search.query.is_empty() {
+    // (borrowed, never copied a frame - review N6)
+    if tab.search.open && !tab.search.query.is_empty() {
         let k = (
             tab.search.query.clone(),
             tab.search.case,
@@ -905,14 +946,11 @@ fn paint(
                     .matches_in(&tab.search.query, tab.search.case, top..top + rows as u64);
             tab.search.shown = Some((k, ms));
         }
-        tab.search
-            .shown
-            .as_ref()
-            .map(|(_, v)| v.clone())
-            .unwrap_or_default()
     } else {
-        Vec::new()
-    };
+        tab.search.shown = None;
+    }
+    let shown = tab.search.shown.take();
+    let found: &[Match] = shown.as_ref().map_or(&[], |(_, v)| v.as_slice());
     let sel = tab.term.selection();
     for r in 0..rows {
         let line = top + r as u64;
@@ -948,7 +986,7 @@ fn paint(
         for &(a, b, c) in &laid.grounds {
             painter.rect_filled(span(a, b), 0.0, c);
         }
-        for f in &found {
+        for f in found {
             if f.start.line <= line && line <= f.end.line {
                 let a = if f.start.line == line { f.start.col } else { 0 };
                 let b = if f.end.line == line {
@@ -978,6 +1016,7 @@ fn paint(
     }
     // (rows no longer shown are let go)
     cache.rows.retain(|_, l| l.seen == frame);
+    tab.search.shown = shown;
     // the cursor
     let modes = tab.term.modes();
     let (crow, ccol) = tab.term.cursor();

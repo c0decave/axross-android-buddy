@@ -392,6 +392,9 @@ pub enum ShellEv {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RootInfo {
+    /// The shell itself runs as root (`id -u` is 0: adbd as root - a
+    /// userdebug build, an emulator, `adb root`).
+    pub shell_root: bool,
     /// The `su` paths found.
     pub su: Vec<String>,
     /// The root apps installed (their names).
@@ -400,11 +403,15 @@ pub struct RootInfo {
 
 impl RootInfo {
     pub fn rooted(&self) -> bool {
-        !self.su.is_empty() || !self.apps.is_empty()
+        self.shell_root || !self.su.is_empty() || !self.apps.is_empty()
     }
 
     pub fn how(&self) -> String {
-        let mut v: Vec<String> = self.apps.clone();
+        let mut v: Vec<String> = Vec::new();
+        if self.shell_root {
+            v.push("the ADB shell runs as root".into());
+        }
+        v.extend(self.apps.iter().cloned());
         v.extend(self.su.iter().cloned());
         v.join(", ")
     }
@@ -429,6 +436,13 @@ pub fn probe_root(jobs: &Jobs, key: DeviceKey, dev: Device) {
 // gui-worker: the root check's job
 fn read_root(dev: &Device) -> buddy_adb::Result<RootInfo> {
     let mut info = RootInfo::default();
+    // the shell's own uid (review M2): adbd as root makes every plain shell
+    // a root one
+    if let Ok(o) = dev.run(&Cmd::new("id").lit("-u"), &Ctl::timeout(SHORT))
+        && o.status == 0
+    {
+        info.shell_root = o.stdout_text().trim() == "0";
+    }
     let mut s = buddy_adb::Sync::open(&dev.adb, &dev.t, &dev.features, &Ctl::timeout(SHORT))?;
     for p in buddy_device::bootroot::SU_PATHS {
         if s.lstat(p.as_bytes())?.is_some() {
@@ -523,6 +537,18 @@ pub fn history_key(
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+/// A new random salt for the history's keys: 16 bytes of the system's
+/// randomness, as hex (review N6).
+pub fn new_salt() -> String {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    if ring::rand::SystemRandom::new().fill(&mut b).is_err() {
+        // (no system randomness: std's keyed hasher and the clock)
+        return buddy_adb::shell::marker(); // gui-ok: random hex from std, no I/O
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The history file beside the settings: `{ "<phone hash>": [commands] }`.
@@ -637,10 +663,35 @@ impl LogWriter {
 
 /// Opens a new file at `path` (never one that is there: create-new) and
 /// writes what comes until the writer is dropped.
-pub fn open_log(jobs: &Jobs, key: DeviceKey, tab: u64, path: PathBuf, header: String) -> LogWriter {
+/// Privacy mode as the recorders see it: one flag for the window, set by
+/// App::sync_privacy whatever is on screen (review N1).
+pub type PrivacyFlag = Arc<std::sync::atomic::AtomicBool>;
+
+pub fn open_log(
+    jobs: &Jobs,
+    key: DeviceKey,
+    tab: u64,
+    path: PathBuf,
+    header: String,
+    privacy: PrivacyFlag,
+) -> LogWriter {
     let (tx, rx) = unbounded::<Vec<u8>>();
     jobs.spawn("shell-log", move |jobs| {
         use std::io::Write;
+        // (privacy mode: no recording starts)
+        if privacy.load(Ordering::Acquire) {
+            jobs.send(
+                Event::Shell {
+                    key,
+                    ev: ShellEv::LogOpened {
+                        tab,
+                        result: Err("privacy mode is on: nothing is recorded".into()),
+                    },
+                },
+                None,
+            );
+            return;
+        }
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create_new(true);
         // (only this user may read it: a root shell's output - review M5)
@@ -684,6 +735,10 @@ pub fn open_log(jobs: &Jobs, key: DeviceKey, tab: u64, path: PathBuf, header: St
         let mut failed = f.write_all(header.as_bytes()).err();
         while failed.is_none() {
             match rx.recv_timeout(Duration::from_millis(500)) {
+                // (privacy mode turned on: not one byte more - review N1)
+                Ok(_) | Err(RecvTimeoutError::Timeout) if privacy.load(Ordering::Acquire) => {
+                    failed = Some(std::io::Error::other("privacy mode is on"));
+                }
                 Ok(b) => failed = f.write_all(&b).err(),
                 Err(RecvTimeoutError::Timeout) => failed = f.flush().err(),
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -748,6 +803,18 @@ mod tests {
         for bad in ["org.x; reboot", "x", "org.x $(id)", "org.x\nreboot", ""] {
             assert_eq!(ShellKind::App(bad.into()).command(), None, "{bad:?}");
         }
+    }
+
+    /// Review L1 (mutation j): the salt is part of the key.
+    #[test]
+    fn the_history_key_depends_on_the_salt() {
+        let a = history_key("salt-a", "SER", "fp", Some("id"));
+        let b = history_key("salt-b", "SER", "fp", Some("id"));
+        assert_ne!(a, b);
+        assert_eq!(a, history_key("salt-a", "SER", "fp", Some("id")));
+        assert_ne!(a, history_key("salt-a", "SER", "fp", Some("other")));
+        assert_ne!(new_salt(), new_salt());
+        assert_eq!(new_salt().len(), 32);
     }
 
     #[test]

@@ -61,6 +61,8 @@ pub struct Cx<'a> {
     /// The phone's saved history's key: its identity hashed with this
     /// installation's salt (term_session::history_key; review L1).
     pub history_key: String,
+    /// Privacy mode as the recorders check it (review N1).
+    pub privacy: term_session::PrivacyFlag,
 }
 
 #[derive(Default)]
@@ -112,6 +114,18 @@ pub const FEED_BUDGET: std::time::Duration = std::time::Duration::from_millis(3)
 impl ShellPane {
     /// Takes in every tab's output until `deadline`; true when more waits.
     pub fn pump(&mut self, deadline: Instant) -> bool {
+        // privacy mode stops every recording of the phone's terminals, shown
+        // or not (App::sync_privacy sets it on every phone - review N1)
+        if self.privacy {
+            for t in &mut self.tabs {
+                if t.recording.take().is_some() {
+                    self.notice = Some((
+                        "Privacy mode is on: the terminal's recording stopped.".into(),
+                        false,
+                    ));
+                }
+            }
+        }
         let mut more = false;
         for t in &mut self.tabs {
             more |= t.pump(deadline);
@@ -688,13 +702,18 @@ impl ShellPane {
                     t.kind.label()
                 ));
                 let _ = r;
-                if t.is_root() {
+                // (the ADB shell itself as root: every plain tab is - review M2)
+                let adbd_root = t.kind == ShellKind::Plain
+                    && matches!(&self.root, RootState::Known(i) if i.shell_root);
+                if t.is_root() || adbd_root {
                     kit::tip(
                         kit::chip(ui, kit::Chip::Bad, "ROOT"),
                         if t.kind == ShellKind::Root {
                             "A root shell (su): every command runs as root."
+                        } else if adbd_root {
+                            "The phone's ADB shell runs as root (id -u is 0: adb root, a userdebug build or an emulator): every command here runs as root."
                         } else {
-                            "Probably root: su was typed here and a root prompt (#) followed. It stays marked until exit is typed and a user prompt ($) follows - a prompt alone never sets or clears it."
+                            "Probably root: su was entered here and a root prompt (#) - or one of no known kind - followed. It stays marked until exit is entered and a user prompt ($) follows; a prompt alone never sets or clears it."
                         },
                     );
                 }
@@ -1134,7 +1153,14 @@ impl ShellPane {
                         phone,
                         t.kind.label()
                     );
-                    let w = term_session::open_log(jobs, key.clone(), id, p.clone(), header);
+                    let w = term_session::open_log(
+                        jobs,
+                        key.clone(),
+                        id,
+                        p.clone(),
+                        header,
+                        cx.privacy.clone(),
+                    );
                     t.recording = Some(Recording::Opening(p, w));
                 }
                 self.focus_term = true;
@@ -1436,6 +1462,8 @@ fn start_tab(t: &mut TermTab, jobs: &Jobs, dev: &Device) {
         },
     ));
     t.sent_size = (t.term.rows(), t.term.cols());
+    // (a new session starts with no root state of the last one - review N5)
+    t.reset_root();
     t.state = TabState::Starting;
     t.proto = None;
     t.fallback = None;

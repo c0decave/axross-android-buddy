@@ -438,6 +438,8 @@ pub struct App {
     /// The sidebar's picker, the "go to" box, the keyboard sheet, the
     /// start page (src/ui/nav.rs).
     pub nav: nav::Nav,
+    /// Privacy mode for the terminals' recorders (term_session::open_log).
+    pub shell_privacy: crate::term_session::PrivacyFlag,
 }
 
 impl App {
@@ -536,6 +538,7 @@ impl App {
             boot: bootroot::BootUi::default(),
             companion_update: Default::default(),
             nav: nav::Nav::default(),
+            shell_privacy: Default::default(),
         }
     }
 
@@ -1600,6 +1603,9 @@ impl App {
         }
         self.settings.privacy = now;
         self.privacy_given = now;
+        // (the terminals' recorders see it at once, whatever is shown)
+        self.shell_privacy
+            .store(now, std::sync::atomic::Ordering::Release);
         for s in self.sessions.values_mut() {
             s.messages.privacy = now;
             s.screen.privacy = now;
@@ -2033,7 +2039,7 @@ impl App {
                 // the saved history's key: the phone's identity (as the
                 // reconnect check has it) with this installation's salt
                 if self.settings.shell_history_salt.is_empty() {
-                    self.settings.shell_history_salt = buddy_adb::shell::marker(); // gui-ok: random hex from std, no I/O
+                    self.settings.shell_history_salt = crate::term_session::new_salt();
                 }
                 let history_key = crate::term_session::history_key(
                     &self.settings.shell_history_salt,
@@ -2050,6 +2056,7 @@ impl App {
                     colour,
                     pc_folder: &s.files.local_path,
                     history_key,
+                    privacy: self.shell_privacy.clone(),
                 };
                 s.shell.ui(ui, &jobs, &key, &dev, &mut cx)
             }

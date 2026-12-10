@@ -476,7 +476,13 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
         }
         "id" => {
-            sink.out(b"2000\n")?;
+            // (adbd as root - `adb root`, a userdebug build: the PTY fake's
+            // adbd_root)
+            if ph.lock().unwrap().pty.adbd_root {
+                sink.out(b"0\n")?;
+            } else {
+                sink.out(b"2000\n")?;
+            }
             Ok(0)
         }
         // the Wi-Fi address: `ip -f inet addr show wlan0`, `ip route`

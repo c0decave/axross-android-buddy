@@ -454,6 +454,7 @@ dependencies = [
  "axross-buddy-messages",
  "axross-buddy-modem",
  "axross-buddy-rt",
+ "axross-buddy-term",
  "buddy-fake",
  "bytemuck",
  "cpal",

@@ -1803,6 +1803,8 @@ mod platform {
     type Port = u32;
     type Kern = c_int;
 
+    // (the kernel's layout: every field is there, not every one is read)
+    #[allow(dead_code)]
     #[repr(C)]
     struct IdentifierInfo {
         thread_id: u64,
@@ -1810,6 +1812,8 @@ mod platform {
         dispatch_qaddr: u64,
     }
 
+    // (the kernel's layout: every field is there, not every one is read)
+    #[allow(dead_code)]
     #[repr(C)]
     struct ExtendedInfo {
         user_time: u64,
@@ -2048,6 +2052,8 @@ mod platform {
 
     pub const TRIGGER_NAME: &str = "dump event";
 
+    // (the kernel's layout: every field is there, not every one is read)
+    #[allow(dead_code)]
     #[repr(C)]
     struct ThreadEntry32 {
         size: u32,
@@ -2603,32 +2609,43 @@ mod tests {
 
     #[test]
     fn folders() {
-        let env = |vars: &'static [(&'static str, &'static str)]| {
-            move |k: &str| {
-                vars.iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| PathBuf::from(v))
-            }
+        // (built from the host's own absolute paths: "/home/u" is not
+        // absolute on Windows)
+        let base = std::env::temp_dir();
+        let home = base.join("home");
+        let state = base.join("st");
+        let env = |vars: Vec<(&'static str, PathBuf)>| {
+            move |k: &str| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone())
         };
-        let linux = env(&[("HOME", "/home/u"), ("XDG_STATE_HOME", "/home/u/st")]);
+        let linux = env(vec![
+            ("HOME", home.clone()),
+            ("XDG_STATE_HOME", state.clone()),
+        ]);
         assert_eq!(
             dir_for("t", "linux", linux),
-            Some(PathBuf::from("/home/u/st/t/logs"))
+            Some(state.join("t").join("logs"))
         );
-        let relative = env(&[("HOME", "/home/u"), ("XDG_STATE_HOME", "st")]);
+        let relative = env(vec![
+            ("HOME", home.clone()),
+            ("XDG_STATE_HOME", "st".into()),
+        ]);
         assert_eq!(
             dir_for("t", "linux", relative),
-            Some(PathBuf::from("/home/u/.local/state/t/logs"))
+            Some(home.join(".local").join("state").join("t").join("logs"))
         );
         assert_eq!(
-            dir_for("t", "macos", env(&[("HOME", "/Users/u")])),
-            Some(PathBuf::from("/Users/u/Library/Logs/t"))
+            dir_for("t", "macos", env(vec![("HOME", home.clone())])),
+            Some(home.join("Library").join("Logs").join("t"))
         );
         assert_eq!(
-            dir_for("t", "windows", env(&[("LOCALAPPDATA", "C:/L")])),
-            Some(PathBuf::from("C:/L").join("t").join("logs"))
+            dir_for("t", "windows", env(vec![("LOCALAPPDATA", base.clone())])),
+            Some(base.join("t").join("logs"))
         );
-        assert_eq!(dir_for("t", "linux", env(&[])), None);
+        assert_eq!(
+            dir_for("t", "windows", env(vec![("USERPROFILE", home.clone())])),
+            Some(home.join("AppData").join("Local").join("t").join("logs"))
+        );
+        assert_eq!(dir_for("t", "linux", env(Vec::new())), None);
     }
 
     #[test]

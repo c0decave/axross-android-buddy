@@ -1,5 +1,5 @@
 //! Which phones the AT channel is for, and why (crate::pixel has the
-//! Pixel table and its reasons; docs/README-full.md, "Modem", shows it).
+//! Pixel table and its reasons; docs/MODEM.md shows it).
 //!
 //! | phone | AT channel | verdict |
 //! |---|---|---|

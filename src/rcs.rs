@@ -1,5 +1,5 @@
 //! RCS chats from Google Messages' own database, on a rooted phone only,
-//! read-only and only on the user's click (docs/README-full.md, "RCS").
+//! read-only and only on the user's click (docs/MESSAGES.md, "RCS chats").
 //!
 //! Google Messages keeps RCS chats in `bugle_db`, in its private folder;
 //! Android's SMS store (what the companion reads) never has them. With

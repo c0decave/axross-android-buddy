@@ -1,9 +1,28 @@
 //! The documents say what the program does (review 4, N4-L7): claims that
 //! were once true, or never were, are kept out.
 
-/// The long README: every feature and its limits (README.md is the short
-/// one: what it is, pictures, a quickstart).
+/// The long README: an overview of every feature, linking its topic file
+/// (README.md is the short one: what it is, pictures, a quickstart).
 const FULL: &str = "docs/README-full.md";
+
+/// The topic files the long README links: every feature's details.
+const TOPICS: [&str; 15] = [
+    "docs/INSTALL.md",
+    "docs/COMPANION.md",
+    "docs/PHONES.md",
+    "docs/SCREEN.md",
+    "docs/MESSENGERS.md",
+    "docs/MESSAGES.md",
+    "docs/FILES.md",
+    "docs/APPS.md",
+    "docs/TOOLS.md",
+    "docs/MODEM.md",
+    "docs/BOOT-AND-ROOT.md",
+    "docs/KEYS.md",
+    "docs/SETTINGS.md",
+    "docs/TROUBLESHOOTING.md",
+    "docs/BUILDING.md",
+];
 
 fn file(rel: &str) -> String {
     std::fs::read_to_string(format!("{}/{rel}", env!("CARGO_MANIFEST_DIR")))
@@ -15,9 +34,34 @@ fn flat(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The long README and all its topic files, each flattened.
+fn all_docs() -> Vec<(&'static str, String)> {
+    std::iter::once(FULL)
+        .chain(TOPICS)
+        .map(|f| (f, flat(&file(f))))
+        .collect()
+}
+
+/// The long README links every topic file, and every topic file links back.
+#[test]
+fn the_full_readme_links_every_topic_file() {
+    let full = file(FULL);
+    for t in TOPICS {
+        let name = t.strip_prefix("docs/").unwrap();
+        assert!(
+            full.contains(&format!("]({name}")),
+            "README-full lacks {name}"
+        );
+        assert!(
+            file(t).contains("](README-full.md#"),
+            "{t} lacks its way back"
+        );
+    }
+}
+
 #[test]
 fn the_readme_makes_no_stale_or_false_claims() {
-    let readme = flat(&file(FULL));
+    let docs = all_docs();
     let short = flat(&file("README.md"));
     for wrong in [
         // since review 2 (N-M1) input never falls back to ADB by itself
@@ -32,22 +76,27 @@ fn the_readme_makes_no_stale_or_false_claims() {
         "never lands in another chat",
         "it never goes into another chat",
     ] {
-        assert!(!readme.contains(wrong), "README-full: {wrong:?}");
+        for (f, d) in &docs {
+            assert!(!d.contains(wrong), "{f}: {wrong:?}");
+        }
         assert!(!short.contains(wrong), "README: {wrong:?}");
     }
-    assert!(readme.contains("never fall back to `adb shell input` by themselves"));
+    assert!(
+        flat(&file("docs/SCREEN.md"))
+            .contains("never fall back to `adb shell input` by themselves")
+    );
 }
 
-/// Every crate of the workspace is in the README's table and the SPEC's.
+/// Every crate of the workspace is in BUILDING's table and the SPEC's.
 #[test]
 fn every_crate_is_in_the_workspace_tables() {
-    let readme = file(FULL);
+    let readme = file("docs/BUILDING.md");
     let spec = file("docs/SPEC.md");
     for c in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/crates")).unwrap() {
         let name = c.unwrap().file_name().into_string().unwrap();
         assert!(
             readme.contains(&format!("| `crates/{name}` |")),
-            "README lacks {name}"
+            "BUILDING lacks {name}"
         );
         assert!(spec.contains(&format!("| `{name}`")), "SPEC lacks {name}");
     }
@@ -72,17 +121,26 @@ fn the_spec_describes_the_clipboard_as_built() {
 /// claim says "marked sensitive", and an unsigned macOS app is explained.
 #[test]
 fn the_claims_say_their_limits() {
-    let readme = flat(&file(FULL));
+    let messengers = flat(&file("docs/MESSENGERS.md"));
     let security = flat(&file("SECURITY.md"));
-    for d in [&readme, &security] {
+    for d in [&messengers, &security] {
         assert!(d.contains("same title"), "the same-title limit");
-        assert!(!d.contains("password-manager clips are never"));
-        assert!(!d.contains("(a password manager's copy) is never sent"));
     }
-    assert!(readme.contains("never lets a held Enter go"));
+    for (f, d) in all_docs()
+        .iter()
+        .chain([&("SECURITY.md", security.clone())])
+    {
+        assert!(!d.contains("password-manager clips are never"), "{f}");
+        assert!(
+            !d.contains("(a password manager's copy) is never sent"),
+            "{f}"
+        );
+    }
+    assert!(messengers.contains("never lets a held Enter go"));
     assert!(security.contains("no key lets it go"));
-    assert!(readme.contains("not signed or notarised"));
-    assert!(readme.contains("Privacy & Security"));
+    let install = flat(&file("docs/INSTALL.md"));
+    assert!(install.contains("not signed or notarised"));
+    assert!(install.contains("Privacy & Security"));
     let changelog = flat(&file("CHANGELOG.md"));
     assert!(!changelog.contains("password-manager clips are never read"));
 }
@@ -91,15 +149,18 @@ fn the_claims_say_their_limits() {
 /// the gap is said per path; a failed piece holds the run.
 #[test]
 fn the_typing_claims_hold_for_failures_too() {
-    let readme = flat(&file(FULL));
+    let messengers = flat(&file("docs/MESSENGERS.md"));
     let security = flat(&file("SECURITY.md"));
-    for d in [&readme, &security] {
-        assert!(!d.contains("never mangled"));
-        assert!(!d.contains("hole in"));
-        assert!(!d.contains("a few milliseconds"));
+    for (f, d) in all_docs()
+        .iter()
+        .chain([&("SECURITY.md", security.clone())])
+    {
+        assert!(!d.contains("never mangled"), "{f}");
+        assert!(!d.contains("hole in"), "{f}");
+        assert!(!d.contains("a few milliseconds"), "{f}");
     }
-    assert!(readme.contains("refused whole"));
-    assert!(readme.contains("at the cursor"));
+    assert!(messengers.contains("refused whole"));
+    assert!(messengers.contains("at the cursor"));
     assert!(security.contains("Companion with `input.key`"));
     assert!(security.contains("one `adb shell input` call"));
 }
@@ -137,19 +198,23 @@ fn the_short_readme_links_the_full_one_and_its_pictures() {
 }
 
 /// A phone that keeps disconnecting: the full README's Troubleshooting,
-/// linked from the short one - the cable or port first, the causes, the
-/// commands to check, how to send a log; and the network access and the
-/// log in SECURITY.md.
+/// linked from the short one, and docs/TROUBLESHOOTING.md it links - the
+/// cable or port first, the causes, the commands to check, how to send a
+/// log; and the network access and the log in SECURITY.md.
 #[test]
 fn troubleshooting_the_log_and_the_network_are_documented() {
     let short = file("README.md");
     assert!(short.contains("](docs/README-full.md#troubleshooting)"));
     let full = file(FULL);
-    let t = full
+    let section = full
         .split("## Troubleshooting")
         .nth(1)
         .and_then(|r| r.split("\n## ").next())
         .expect("a Troubleshooting section");
+    assert!(section.contains("](TROUBLESHOOTING.md)"));
+    assert!(section.contains("another USB cable or port first"));
+    let t = file("docs/TROUBLESHOOTING.md");
+    let t = t.as_str();
     let first = t
         .find("another USB cable or port")
         .expect("the cable or port");
@@ -181,11 +246,11 @@ fn troubleshooting_the_log_and_the_network_are_documented() {
 }
 
 /// Review 8, N8-L2: the download uses a proxy from the environment, and
-/// SECURITY.md and the full README say so exactly: which variables, what
+/// SECURITY.md and docs/COMPANION.md say so exactly: which variables, what
 /// the proxy sees, how to turn it off - not "GitHub only" alone.
 #[test]
 fn the_proxy_is_documented() {
-    for f in ["SECURITY.md", FULL] {
+    for f in ["SECURITY.md", "docs/COMPANION.md"] {
         let t = flat(&file(f));
         for must in [
             "`ALL_PROXY`",
@@ -202,33 +267,33 @@ fn the_proxy_is_documented() {
 }
 
 /// Leaving the terminal (src/detach.rs) is documented where it is used:
-/// the quickstart, the full README, `--help` and the CHANGELOG.
+/// the quickstart, docs/INSTALL.md, `--help` and the CHANGELOG.
 #[test]
 fn leaving_the_terminal_is_documented() {
-    let full = flat(&file(FULL));
-    assert!(full.contains("### Starting from a terminal"));
+    let full = flat(&file("docs/INSTALL.md"));
+    assert!(full.contains("## Starting from a terminal"));
     for w in [
         "`--foreground`",
         "`BUDDY_FOREGROUND=1`",
         "`--log-stderr`",
         "GUI program",
     ] {
-        assert!(full.contains(w), "README-full: {w}");
+        assert!(full.contains(w), "INSTALL: {w}");
     }
     assert!(flat(&file("README.md")).contains("`--foreground` keeps it there"));
     assert!(file("src/main.rs").contains("-f, --foreground"));
     assert!(flat(&file("CHANGELOG.md")).contains("Started from a terminal, the program leaves it"));
 }
 
-/// The Modem section's Pixel table is the code's (buddy_modem::pixel),
-/// row for row; the hard limits are in SECURITY.md and the long README.
+/// docs/MODEM.md's Pixel table is the code's (buddy_modem::pixel), row for
+/// row; the hard limits are in SECURITY.md and docs/MODEM.md.
 #[test]
 fn the_modem_docs_match_the_code() {
-    let readme = file(FULL);
+    let readme = file("docs/MODEM.md");
     let table = buddy_modem::pixel::markdown_table();
     assert!(
         readme.contains(&table),
-        "README-full's Pixel table differs from pixel::markdown_table():\n{table}"
+        "docs/MODEM.md's Pixel table differs from pixel::markdown_table():\n{table}"
     );
     let security = flat(&file("SECURITY.md"));
     for claim in [
@@ -242,8 +307,9 @@ fn the_modem_docs_match_the_code() {
     assert!(flat(&readme).contains("The AT terminal needs root"));
 }
 
-/// Boot and root: the full README warns and lists every wizard, SECURITY.md
-/// names the hard limits, the relock rule and every pin the code holds.
+/// Boot and root: the full README warns, docs/BOOT-AND-ROOT.md lists every
+/// wizard, SECURITY.md names the hard limits, the relock rule and every pin
+/// the code holds.
 #[test]
 fn boot_and_root_is_documented_with_its_pins() {
     let full = flat(&file(FULL));
@@ -252,11 +318,16 @@ fn boot_and_root_is_documented_with_its_pins() {
         "erase everything on the phone",
         "unable to start",
         "can brick the phone for good",
+    ] {
+        assert!(full.contains(w), "README-full: {w}");
+    }
+    let wizards = flat(&file("docs/BOOT-AND-ROOT.md"));
+    for w in [
         "I accept the brick risk",
         "never flashed",
         "The wipe is off",
     ] {
-        assert!(full.contains(w), "README-full: {w}");
+        assert!(wizards.contains(w), "BOOT-AND-ROOT: {w}");
     }
     let security = flat(&file("SECURITY.md"));
     assert!(security.contains("## Boot and root"));

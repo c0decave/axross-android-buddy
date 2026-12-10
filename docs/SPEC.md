@@ -581,7 +581,7 @@ Shannon modems):
   final result codes, total and idle deadlines, one command at a time and unsolicited codes are
   `buddy_modem::frame` on the PC, by the research tool's rules. Never `/dev/umts_ipc*`,
   `/dev/umts_dm0`, `/dev/oem_ipc*`. The transport per model (`buddy_modem::pixel`, the table in
-  README-full "The Modem tab"): the codename (`ro.product.device`) picks the row, `ro.soc.model` /
+  docs/MODEM.md): the codename (`ro.product.device`) picks the row, `ro.soc.model` /
   `ro.board.platform` give the Tensor generation, and the baseband version
   (`gsm.version.baseband`: `g5123b-`, `g5300q-`, `g5400`, `g7250-`, ...) names the modem chip and
   wins over the row. Tensor G1-G3 with Exynos 5123/5300: supported (confirmed). Tensor G4
@@ -619,7 +619,7 @@ Shannon modems):
 ### 4.8 Phone audio (0.2.0)
 
 The phone's sound on the PC during the live view, as scrcpy does it
-(README-full "Phone audio"; the companion's docs/ADB-AUDIO.md).
+(docs/SCREEN.md, "Phone audio"; the companion's docs/ADB-AUDIO.md).
 
 - **The way (decided 2026-12-04).** A helper started over ADB with
   `app_process` as the shell (`axross-adb-audio`, built in the companion

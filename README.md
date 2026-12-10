@@ -83,7 +83,7 @@ phone, then **▶ Show the screen**. Without it: screenshots, or **Fast mode ove
 
 ## More
 
-- **[The full README](docs/README-full.md)** (every feature, keys, themes, building) ·
+- **[The full README](docs/README-full.md)** (every feature in short, each with its details file) ·
   [Troubleshooting](docs/README-full.md#troubleshooting) · [SECURITY](SECURITY.md) · [SPEC](docs/SPEC.md) ·
   [CHANGELOG](CHANGELOG.md)
 - Support: [GitHub issues](https://github.com/c0decave/axross-android-buddy/issues). Licence: Apache-2.0

@@ -236,7 +236,7 @@ setting is changed.
 
 ## The modem's hard limits
 
-The Modem tab (docs/README-full.md, "The Modem tab") talks AT to a
+The Modem tab (docs/MODEM.md) talks AT to a
 Pixel's modem as root. Some commands are **never sent, in any mode** -
 Research Mode included, a user's catalog file cannot lift it, and no
 setting turns it off:
@@ -269,7 +269,7 @@ privacy mode on, the tab masks them on screen too.
 
 ## The phone's screen off
 
-The live view's "Phone screen off" (off by default, docs/README-full.md)
+The live view's "Phone screen off" (off by default, docs/SCREEN.md)
 runs `axross-adb-display`, a small helper from the companion's release,
 with `app_process` as the shell - from the installed companion's APK
 where that is a trusted release, else as its jar (see "Helpers run from

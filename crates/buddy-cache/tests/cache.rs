@@ -134,7 +134,7 @@ fn sync_all(s: &Session, dev: &Device, full: bool) -> Vec<(u64, Outcome)> {
             None => break,
         }
     }
-    let due = sync::apply_threads(dev, &live, true).unwrap();
+    let due = sync::apply_threads(dev, &live, sync::Listing::Complete).unwrap();
     let due: Vec<(u64, u64, u64)> = if full {
         live.iter().map(|(t, c)| (t.id, t.date, *c)).collect()
     } else {
@@ -191,8 +191,12 @@ fn label() -> Label {
     }
 }
 
+/// A cache whose confirming reads need no wait (the 30-s rule has tests
+/// of its own: `a_confirming_read_must_come_later`).
 fn cache(dir: &std::path::Path, k: &Arc<Memory>) -> Cache {
-    Cache::new(dir.to_path_buf(), k.clone())
+    let c = Cache::new(dir.to_path_buf(), k.clone());
+    c.set_confirm_after_ms(0);
+    c
 }
 
 fn file_bytes(dev: &Device) -> Vec<u8> {
@@ -543,10 +547,10 @@ fn contacts_and_the_call_log() {
         .iter()
         .filter_map(Contact::parse)
         .collect();
-    dev.replace_contacts(&list).unwrap();
+    dev.replace_contacts(&list, false).unwrap();
     assert_eq!(dev.contacts().unwrap(), list, "the phone's order kept");
     assert!(dev.state(source::CONTACTS).unwrap().complete);
-    dev.replace_contacts(&list[1..]).unwrap();
+    dev.replace_contacts(&list[1..], false).unwrap();
     assert_eq!(
         dev.contacts().unwrap().len(),
         1,
@@ -621,12 +625,15 @@ fn no_plaintext_in_the_file() {
     let c = cache(&tmp("plain"), &k);
     let dev = c.open(&device_id("SER123", "plain"), &label()).unwrap();
     sync_all(&s, &dev, false);
-    dev.replace_contacts(&[Contact {
-        id: 1,
-        name: NAME.into(),
-        starred: false,
-        numbers: vec![(NUMBER.into(), NUMBER.into(), "mobile".into())],
-    }])
+    dev.replace_contacts(
+        &[Contact {
+            id: 1,
+            name: NAME.into(),
+            starred: false,
+            numbers: vec![(NUMBER.into(), NUMBER.into(), "mobile".into())],
+        }],
+        false,
+    )
     .unwrap();
     let bytes = file_bytes(&dev);
     assert!(bytes.len() > 4096);
@@ -1192,14 +1199,14 @@ fn r2_a_rolled_back_row_is_told() {
         starred: false,
         numbers: vec![],
     };
-    dev.replace_contacts(&[ct("OLD")]).unwrap();
+    dev.replace_contacts(&[ct("OLD")], false).unwrap();
     let old: Vec<u8> = dev
         .with_raw(|c| {
             c.query_row("SELECT blob FROM items WHERE tbl = 3", [], |r| r.get(0))
                 .unwrap()
         })
         .unwrap();
-    dev.replace_contacts(&[ct("NEW")]).unwrap();
+    dev.replace_contacts(&[ct("NEW")], false).unwrap();
     assert_eq!(dev.contacts().unwrap()[0].name, "NEW");
     dev.with_raw(|c| {
         c.execute("UPDATE items SET blob = ?1 WHERE tbl = 3", [&old])
@@ -1300,6 +1307,7 @@ fn of_two_keys_the_one_that_opens_the_file_is_used() {
 /// keeps it; a second complete listing that still lacks it deletes it.
 #[test]
 fn r4_a_conversation_goes_only_when_two_listings_lack_it() {
+    use sync::Listing::*;
     let k = Memory::new();
     let c = cache(&tmp("r4"), &k);
     let dev = c.open(&device_id("S", "empty"), &label()).unwrap();
@@ -1308,30 +1316,88 @@ fn r4_a_conversation_goes_only_when_two_listings_lack_it() {
         Ok((vec![tm(2, 5), tm(1, 5)], None))
     })
     .unwrap();
-    sync::apply_threads(&dev, &[], true).unwrap();
+    let t9 = CachedThreadRow::make(9).thread;
+    sync::apply_threads(&dev, &[(t9.clone(), 1)], Complete).unwrap();
     assert_eq!(
         dev.threads().unwrap().len(),
-        1,
-        "one empty listing empties nothing"
+        2,
+        "one listing that lacks it deletes nothing"
     );
     assert_eq!(dev.messages(5).unwrap().len(), 2);
     // (listed again: the mark goes)
     let t5 = dev.thread(5).unwrap().unwrap().thread;
-    sync::apply_threads(&dev, &[(t5, 2)], true).unwrap();
+    sync::apply_threads(&dev, &[(t5, 2), (t9.clone(), 1)], Complete).unwrap();
     assert_eq!(dev.thread(5).unwrap().unwrap().missing_since, None);
-    sync::apply_threads(&dev, &[], true).unwrap();
-    assert_eq!(dev.threads().unwrap().len(), 1);
-    sync::apply_threads(&dev, &[], true).unwrap();
+    sync::apply_threads(&dev, &[(t9.clone(), 1)], Complete).unwrap();
+    assert!(dev.thread(5).unwrap().is_some());
+    sync::apply_threads(&dev, &[(t9.clone(), 1)], Complete).unwrap();
     assert!(
-        dev.threads().unwrap().is_empty(),
+        dev.thread(5).unwrap().is_none(),
         "two listings lack it: gone"
     );
     assert!(dev.messages(5).unwrap().is_empty());
     // an incomplete listing never marks
     dev.put_threads(&[CachedThreadRow::make(7)]).unwrap();
-    sync::apply_threads(&dev, &[], false).unwrap();
-    sync::apply_threads(&dev, &[], false).unwrap();
-    assert_eq!(dev.threads().unwrap().len(), 1);
+    sync::apply_threads(&dev, &[(t9.clone(), 1)], Partial).unwrap();
+    sync::apply_threads(&dev, &[(t9.clone(), 1)], Partial).unwrap();
+    assert!(dev.thread(7).unwrap().is_some());
+}
+
+/// C8: a listing of none while conversations are kept never deletes - not
+/// on one read, not on many; only the user's explicit re-check does.
+#[test]
+fn listings_of_none_never_empty_the_cache() {
+    use sync::Listing::*;
+    let k = Memory::new();
+    let c = cache(&tmp("none"), &k);
+    let dev = c.open(&device_id("S", "none"), &label()).unwrap();
+    dev.put_threads(&[CachedThreadRow::make(5), CachedThreadRow::make(6)])
+        .unwrap();
+    for _ in 0..5 {
+        sync::apply_threads(&dev, &[], Complete).unwrap();
+    }
+    assert_eq!(dev.threads().unwrap().len(), 2, "emptied by reads of none");
+    sync::apply_threads(&dev, &[], Confirmed).unwrap();
+    assert!(dev.threads().unwrap().is_empty(), "the re-check takes it");
+}
+
+/// C8: a second read confirms a deletion or a far shorter list only from
+/// 30 s after the first (two reads seconds apart - a glitch that lasts -
+/// never do).
+#[test]
+fn a_confirming_read_must_come_later() {
+    use sync::Listing::*;
+    let k = Memory::new();
+    let c = Cache::new(tmp("later"), k.clone());
+    let dev = c.open(&device_id("S", "later"), &label()).unwrap();
+    assert_eq!(dev.confirm_after_ms(), buddy_cache::CONFIRM_AFTER_MS);
+    dev.put_threads(&[CachedThreadRow::make(5)]).unwrap();
+    let t9 = CachedThreadRow::make(9).thread;
+    for _ in 0..4 {
+        sync::apply_threads(&dev, &[(t9.clone(), 1)], Complete).unwrap();
+    }
+    assert!(dev.thread(5).unwrap().is_some(), "deleted within seconds");
+    let list: Vec<Contact> = (1..=10)
+        .map(|i| Contact {
+            id: i,
+            ..Default::default()
+        })
+        .collect();
+    assert!(dev.replace_contacts(&list, false).unwrap());
+    for _ in 0..3 {
+        assert!(!dev.replace_contacts(&list[..2], false).unwrap());
+    }
+    assert_eq!(dev.contacts().unwrap().len(), 10);
+    // (the same, 30 s later: the clock moved back in the state)
+    let mut st = dev.state(source::CONTACTS).unwrap();
+    st.pending_ms -= buddy_cache::CONFIRM_AFTER_MS;
+    dev.set_state(source::CONTACTS, &st).unwrap();
+    assert!(dev.replace_contacts(&list[..2], false).unwrap());
+    let mut row = dev.thread(5).unwrap().unwrap();
+    row.missing_ms -= buddy_cache::CONFIRM_AFTER_MS;
+    dev.put_threads(&[row]).unwrap();
+    sync::apply_threads(&dev, &[(t9, 1)], Complete).unwrap();
+    assert!(dev.thread(5).unwrap().is_none());
 }
 
 /// INFO: a listing that changed nothing writes nothing (no row sealed
@@ -1344,7 +1410,7 @@ fn an_unchanged_listing_writes_no_row() {
     let live: Vec<(Thread, u64)> = (1..=20)
         .map(|i| (CachedThreadRow::make(i).thread, 3))
         .collect();
-    sync::apply_threads(&dev, &live, false).unwrap();
+    sync::apply_threads(&dev, &live, sync::Listing::Partial).unwrap();
     let blobs = |d: &Device| -> Vec<Vec<u8>> {
         d.with_raw(|c| {
             let mut st = c
@@ -1358,7 +1424,7 @@ fn an_unchanged_listing_writes_no_row() {
         .unwrap()
     };
     let before = blobs(&dev);
-    sync::apply_threads(&dev, &live, false).unwrap();
+    sync::apply_threads(&dev, &live, sync::Listing::Partial).unwrap();
     assert_eq!(blobs(&dev), before, "rows sealed again");
 }
 
@@ -1375,10 +1441,11 @@ fn a_blocked_cache_reads_writes_and_asks_nothing() {
     let dev = c.open(&id, &label()).unwrap();
     dev.put_threads(&[CachedThreadRow::make(1)]).unwrap();
     let calls = k.calls().len();
+    // (what is on disk before privacy mode: it stays as it is - the file
+    // is closed without its closing checkpoint, C7)
+    let size = file_bytes(&dev);
     c.block(Some(buddy_cache::Block::Privacy));
     assert!(matches!(dev.threads(), Err(Error::Off(_))));
-    // (the file closed: what is on disk now stays as it is)
-    let size = file_bytes(&dev).len();
     assert!(matches!(
         dev.put_threads(&[CachedThreadRow::make(2)]),
         Err(Error::Off(_))
@@ -1394,7 +1461,7 @@ fn a_blocked_cache_reads_writes_and_asks_nothing() {
         "the keyring was asked: {:?}",
         &k.calls()[calls..]
     );
-    assert_eq!(file_bytes(&dev).len(), size);
+    assert!(file_bytes(&dev) == size, "the files changed once blocked");
     // Clear in privacy mode: the key and the files go; nothing made again
     c.clear(&id).unwrap();
     assert!(k.accounts().is_empty());
@@ -1512,15 +1579,35 @@ fn a_far_shorter_whole_read_waits_for_a_second() {
             ..Default::default()
         })
         .collect();
-    assert!(dev.replace_contacts(&list).unwrap());
-    assert!(!dev.replace_contacts(&[]).unwrap(), "one empty read: kept");
+    assert!(dev.replace_contacts(&list, false).unwrap());
+    // reads of none: never taken on their own (C8)
+    for _ in 0..3 {
+        assert!(
+            !dev.replace_contacts(&[], false).unwrap(),
+            "an empty read taken"
+        );
+    }
     assert_eq!(dev.contacts().unwrap().len(), 10);
-    assert!(dev.replace_contacts(&[]).unwrap(), "two agree: taken");
-    assert!(dev.contacts().unwrap().is_empty());
+    // a short read: taken only when a second of the same length agrees
+    // (another length does not)
+    assert!(!dev.replace_contacts(&list[..3], false).unwrap());
     assert!(
-        dev.replace_contacts(&list[..6]).unwrap(),
+        !dev.replace_contacts(&list[..2], false).unwrap(),
+        "two lengths taken as agreeing"
+    );
+    assert_eq!(dev.contacts().unwrap().len(), 10);
+    assert!(
+        dev.replace_contacts(&list[..2], false).unwrap(),
+        "two agree: taken"
+    );
+    assert_eq!(dev.contacts().unwrap().len(), 2);
+    assert!(
+        dev.replace_contacts(&list[..6], false).unwrap(),
         "more than half: taken at once"
     );
+    // the user's re-check takes even none
+    assert!(dev.replace_contacts(&[], true).unwrap());
+    assert!(dev.contacts().unwrap().is_empty());
 }
 
 /// The call log's and Google Messages' rows are sealed too: no name,
@@ -1575,4 +1662,226 @@ fn no_plaintext_of_calls_and_google_messages() {
     for needle in [NAME, NUMBER, SECRET, "5559871234", "Zebedee", "pineapple"] {
         assert!(!contains(&bytes, needle), "{needle:?} in the file");
     }
+}
+
+// ---- confirmation review of cache-030: its repros (they fail on
+// b228b6a) and the mutation survivors' tests ----
+
+/// A keyring whose lookup waits (a Keychain dialog, a slow D-Bus) until
+/// told to go on.
+struct Slow {
+    inner: Arc<Memory>,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl buddy_cache::keyring::Keyring for Slow {
+    fn name(&self) -> &'static str {
+        "slow"
+    }
+    fn get_key(&self, a: &str) -> Result<Option<Vec<u8>>, KeyError> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            tx.send(()).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+        }
+        self.inner.get_key(a)
+    }
+    fn set_key(&self, a: &str, l: &str, s: &[u8]) -> Result<(), KeyError> {
+        self.inner.set_key(a, l, s)
+    }
+    fn delete_key(&self, a: &str) -> Result<(), KeyError> {
+        self.inner.delete_key(a)
+    }
+}
+
+/// C3: privacy mode turned on (or the switch turned off) while the open
+/// waits for the keyring: nothing is made afterwards - no key, no file.
+/// (A forget waits for the phone's mutex the open holds; one that came
+/// before it is seen under the mutex.)
+#[test]
+fn privacy_on_while_open_waits_for_the_keyring() {
+    for how in ["privacy", "off"] {
+        let dir = tmp(&format!("toctou-{how}"));
+        let mem = Memory::new();
+        let (etx, erx) = std::sync::mpsc::channel();
+        let (gtx, grx) = std::sync::mpsc::channel();
+        let k = Arc::new(Slow {
+            inner: mem.clone(),
+            entered: std::sync::Mutex::new(Some(etx)),
+            go: std::sync::Mutex::new(grx),
+        });
+        let c = Cache::new(dir.clone(), k);
+        let id = device_id("S", "toctou");
+        let (c2, id2) = (c.clone(), id.clone());
+        let h = std::thread::spawn(move || c2.open(&id2, &label()).map(|_| ()));
+        if erx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .is_err()
+        {
+            panic!("{how}: the open never asked the keyring: {:?}", h.join());
+        }
+        c.block(Some(if how == "privacy" {
+            buddy_cache::Block::Privacy
+        } else {
+            buddy_cache::Block::Off
+        }));
+        gtx.send(()).unwrap();
+        let r = h.join().unwrap();
+        assert!(matches!(r, Err(Off::Disabled(_))), "{how}: {r:?}");
+        assert!(mem.accounts().is_empty(), "{how}: a key made");
+        let files: Vec<_> = std::fs::read_dir(&dir)
+            .map(|d| d.flatten().map(|e| e.file_name()).collect())
+            .unwrap_or_default();
+        assert!(files.is_empty(), "{how}: files made: {files:?}");
+    }
+}
+
+/// C9 (f): the file replaced under an open handle (another process: same
+/// path, another file) is told - the handle goes stale.
+#[cfg(unix)]
+#[test]
+fn a_file_replaced_under_an_open_handle_is_told() {
+    let k = Memory::new();
+    let c = cache(&tmp("replaced"), &k);
+    let dev = c.open(&device_id("S", "replaced"), &label()).unwrap();
+    dev.put_threads(&[CachedThreadRow::make(1)]).unwrap();
+    let p = dev.path();
+    let copy = p.with_extension("copy");
+    std::fs::copy(&p, &copy).unwrap();
+    std::fs::rename(&copy, &p).unwrap();
+    assert_eq!(dev.threads(), Err(Error::Gone));
+}
+
+/// C9 (y, dd): a whole read that is not the phone's whole list (it
+/// changed while read) changes nothing - the call log and the chat copy.
+#[test]
+fn a_whole_read_short_of_the_phones_count_changes_nothing() {
+    let k = Memory::new();
+    let c = cache(&tmp("total"), &k);
+    let dev = c.open(&device_id("S", "total"), &label()).unwrap();
+    let key = |v: &Value| (v["id"].as_u64().unwrap(), v["date"].as_u64().unwrap());
+    let how = sync::Keyed {
+        tbl: Tbl::Call,
+        name: source::CALLS,
+        page: 500,
+        cap: 1000,
+        key: &key,
+    };
+    let call = |i: u64| json!({"id": i, "date": i});
+    sync::sync_keyed(&dev, &how, false, &mut |_, _| {
+        Ok(((1..=5).rev().map(call).collect(), Some(5), None))
+    })
+    .unwrap();
+    let r = sync::sync_keyed(&dev, &how, true, &mut |_, _| {
+        Ok(((1..=3).rev().map(call).collect(), Some(6), None))
+    });
+    assert!(matches!(r, Err(SyncError::Phone(_))), "{r:?}");
+    assert_eq!(dev.rows::<Value>(Tbl::Call).unwrap().len(), 5);
+    let chat = |i: u64| {
+        buddy_messages::chats::ChatMessage::parse(&json!({"id": i, "app": "a",
+            "conversation": "0123456789abcdef0123456789abcdef", "title": "t",
+            "sender": null, "text": "x", "when": i, "group": false}))
+        .unwrap()
+    };
+    sync::sync_chats(&dev, false, 100, 5000, &mut |_, _| {
+        Ok(((1..=5).rev().map(chat).collect(), None, Some(5)))
+    })
+    .unwrap();
+    let r = sync::sync_chats(&dev, true, 100, 5000, &mut |_, _| {
+        Ok(((1..=3).rev().map(chat).collect(), None, Some(6)))
+    });
+    assert!(matches!(r, Err(SyncError::Phone(_))), "{r:?}");
+    assert_eq!(dev.chats().unwrap().len(), 5);
+}
+
+/// C9 (bb): a conversation whose listing's count is not its kept count is
+/// stale (not "synced").
+#[test]
+fn a_moved_count_is_stale() {
+    let mut t = CachedThreadRow::make(1);
+    t.complete = true;
+    t.date = t.thread.date;
+    t.count = 4;
+    t.listed_count = 4;
+    assert!(!t.stale());
+    t.listed_count = 5;
+    assert!(t.stale());
+    t.listed_count = 4;
+    t.thread.date += 1;
+    assert!(t.stale());
+}
+
+/// C11: the conversation rows are spread over manifest groups (a read or
+/// write of one checks its bucket, not the whole table).
+#[test]
+fn conversation_rows_are_bucketed() {
+    let k = Memory::new();
+    let c = cache(&tmp("buckets"), &k);
+    let dev = c.open(&device_id("S", "buckets"), &label()).unwrap();
+    let rows: Vec<_> = (1..=200).map(CachedThreadRow::make).collect();
+    dev.put_threads(&rows).unwrap();
+    let groups: i64 = dev
+        .with_raw(|c| {
+            c.query_row(
+                "SELECT count(DISTINCT grp) FROM items WHERE tbl = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(groups, buddy_cache::THREAD_BUCKETS as i64);
+    assert_eq!(dev.threads().unwrap().len(), 200);
+    assert!(dev.thread(77).unwrap().is_some());
+}
+
+/// The confirmation review's planted links: a link as the database, as
+/// its log, as its lock - nothing written through them.
+#[cfg(unix)]
+#[test]
+fn planted_links_do_not_redirect() {
+    let base = tmp("links");
+    let victim = base.join("victim");
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::write(victim.join("target"), b"keep").unwrap();
+    let k = Memory::new();
+    let id = device_id("S", "links");
+    let root = base.join("cache");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(victim.join("target"), root.join(format!("{id}.db"))).unwrap();
+    let _ = cache(&root, &k).open(&id, &label()).map(|_| ());
+    assert_eq!(std::fs::read(victim.join("target")).unwrap(), b"keep");
+    let root = base.join("cache3");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(victim.join("target"), root.join(format!("{id}.db-wal"))).unwrap();
+    let _ = cache(&root, &k)
+        .open(&id, &label())
+        .map(|d| d.put_threads(&[]).map(|_| ()));
+    assert_eq!(std::fs::read(victim.join("target")).unwrap(), b"keep");
+    let root = base.join("cache2");
+    std::fs::create_dir_all(&root).unwrap();
+    std::os::unix::fs::symlink(victim.join("target"), root.join(format!("{id}.lock"))).unwrap();
+    assert!(cache(&root, &k).open(&id, &label()).is_err());
+    assert_eq!(std::fs::read(victim.join("target")).unwrap(), b"keep");
+}
+
+/// C5: a junction as the cache folder is refused on Windows (its owner and
+/// DACL are never set through it).
+#[cfg(windows)]
+#[test]
+fn a_junction_as_the_cache_folder_is_refused() {
+    let base = tmp("junction");
+    let target = base.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let link = base.join("cache");
+    let ok = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&link)
+        .arg(&target)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "mklink /J");
+    let r = buddy_cache::fsperm::private_dir(&link);
+    assert!(r.is_err(), "a junction taken: {r:?}");
 }

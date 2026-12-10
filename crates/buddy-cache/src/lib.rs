@@ -13,7 +13,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use buddy_messages::bugle::{Bugle, BugleThread, Counts};
@@ -135,8 +135,11 @@ pub struct CachedThread {
     /// The `message_count` of the phone's last listing.
     pub listed_count: u64,
     /// Missing from a complete listing (its number): deleted only when a
-    /// later complete listing lacks it too (review cache-030, Q4).
+    /// later complete listing lacks it too (review cache-030, Q4) at least
+    /// [`CONFIRM_AFTER_MS`] later (C8).
     pub missing_since: Option<u64>,
+    /// When it was first missed (ms since 1970).
+    pub missing_ms: u64,
 }
 
 impl CachedThread {
@@ -163,6 +166,9 @@ pub struct SourceState {
     pub listings: u64,
     /// A whole read far shorter than kept, not taken yet: its length.
     pub pending_short: Option<u64>,
+    /// When it was read (ms since 1970): a second read agrees only from
+    /// [`CONFIRM_AFTER_MS`] later.
+    pub pending_ms: u64,
 }
 
 /// The sources [`SourceState`] is kept for.
@@ -207,6 +213,17 @@ impl MsgKey {
         format!("{}:{}", self.kind, self.id)
     }
 }
+
+/// How many manifest groups the conversation rows are spread over.
+pub const THREAD_BUCKETS: u64 = 64;
+
+fn thread_bucket(id: u64) -> String {
+    format!("tb:{}", id % THREAD_BUCKETS)
+}
+
+/// How long a second read must come after a first one before it confirms
+/// a deletion or a far shorter list.
+pub const CONFIRM_AFTER_MS: u64 = 30_000;
 
 fn group(thread: u64) -> String {
     format!("t:{thread}")
@@ -274,6 +291,8 @@ struct Inner {
     /// Phones forgotten this run: not opened again until a new connect or
     /// the switch turned on again.
     forgotten: Mutex<HashSet<String>>,
+    /// [`CONFIRM_AFTER_MS`] (the tests shorten it).
+    confirm_after: AtomicU64,
 }
 
 /// The process's cache: its folder, its keyring, the open files.
@@ -343,12 +362,19 @@ impl Cache {
                 slots: Mutex::new(HashMap::new()),
                 block: AtomicU8::new(0),
                 forgotten: Mutex::new(HashSet::new()),
+                confirm_after: AtomicU64::new(CONFIRM_AFTER_MS),
             }),
         }
     }
 
     pub fn root(&self) -> &Path {
         &self.inner.root
+    }
+
+    /// The tests: how long a confirming read must come after the first.
+    #[doc(hidden)]
+    pub fn set_confirm_after_ms(&self, ms: u64) {
+        self.inner.confirm_after.store(ms, Ordering::Relaxed);
     }
 
     /// Why this cache is off for good (made by [`Cache::disabled`]).
@@ -379,6 +405,12 @@ impl Cache {
     /// The keyring's name, None when there is none.
     pub fn keyring_name(&self) -> Option<&'static str> {
         self.inner.keyring.as_ref().map(|k| k.name())
+    }
+
+    /// What the keyring says of how it keeps the keys (Settings), if
+    /// anything.
+    pub fn keyring_note(&self) -> Option<String> {
+        self.inner.keyring.as_ref().and_then(|k| k.note())
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -437,28 +469,36 @@ impl Cache {
         if !valid_id(id) {
             return Err(Off::Failed("not a phone id".into()));
         }
-        if let Some(b) = self.blocked() {
-            return Err(Off::Disabled(b.text().into()));
-        }
+        self.stop(id)?;
         let Some(keyring) = self.inner.keyring.clone() else {
             return Err(Off::Disabled(
                 self.inner.off.clone().unwrap_or_else(|| "off".into()),
             ));
         };
-        if self.inner.forgotten.lock().unwrap().contains(id) {
-            return Err(Off::Disabled(
-                "this phone's cache was forgotten: it is kept again after the next connect".into(),
-            ));
-        }
         let slot = self.slot(id);
         let mut g = slot.store.lock().unwrap();
+        // (again under the phone's mutex: a forget or a block that came
+        // while this open waited for it - review cache-030, C3)
+        self.stop(id)?;
         if g.as_ref().is_some_and(|o| !o.same_file()) {
             *g = None;
         }
         if g.is_none() {
             fsperm::private_dir(&self.inner.root).map_err(|e| Off::Failed(e.to_string()))?;
+            let made_lock = !lock_path(&self.inner.root, id).exists();
             let lock = take_lock(&self.inner.root, id)?;
-            let store = self.open_store(id, &*keyring)?;
+            let store = match self.open_store(id, &*keyring) {
+                Ok(s) => s,
+                Err(e) => {
+                    // (stopped before any file was made: the lock file
+                    // this open made goes too)
+                    if made_lock && !self.path(id).exists() {
+                        drop(lock);
+                        let _ = std::fs::remove_file(lock_path(&self.inner.root, id));
+                    }
+                    return Err(e);
+                }
+            };
             #[cfg(unix)]
             let ino = {
                 use std::os::unix::fs::MetadataExt;
@@ -473,6 +513,13 @@ impl Cache {
                 ino,
             });
         }
+        // (blocked meanwhile: nothing written, the file closed again)
+        if let Err(e) = self.stop(id) {
+            if let Some(o) = g.take() {
+                o.store.close_quietly();
+            }
+            return Err(e);
+        }
         if let Some(o) = g.as_mut() {
             let _ = o.store.set_meta("label", label);
         }
@@ -484,16 +531,37 @@ impl Cache {
         })
     }
 
+    /// Why this phone's cache must not be opened now: blocked (privacy
+    /// mode, off), or forgotten this run. Checked before the keyring is
+    /// asked, again under the phone's mutex, after the keyring answered,
+    /// before a key is stored, before a file is made or migrated, and
+    /// before the label is written - a block that comes while the keyring
+    /// is waited for (a Keychain dialog, a slow D-Bus) makes nothing
+    /// (review cache-030, C3).
+    fn stop(&self, id: &str) -> Result<(), Off> {
+        if let Some(b) = self.blocked() {
+            return Err(Off::Disabled(b.text().into()));
+        }
+        if self.inner.forgotten.lock().unwrap().contains(id) {
+            return Err(Off::Disabled(
+                "this phone's cache was forgotten: it is kept again when the phone or its companion connects anew".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn open_store(&self, id: &str, keyring: &dyn Keyring) -> Result<Store, Off> {
         let path = self.path(id);
         let acct = account(id);
         let keys = keyring.get_keys(&acct).map_err(Off::Keyring)?;
+        self.stop(id)?;
         let mut wrong = false;
         for k in &keys {
             let Some(m) = Master::from_hex(k) else {
                 log::warn!("cache: a keyring entry is not a key: skipped");
                 continue;
             };
+            self.stop(id)?;
             match Store::open(&path, id, &m) {
                 Ok(s) => return Ok(s),
                 Err(OpenError::WrongKey) => wrong = true,
@@ -506,6 +574,7 @@ impl Cache {
                 Err(OpenError::Corrupt(w)) => {
                     log::warn!("cache: a phone's cache is damaged ({w}): deleted, read again");
                     self.delete_files(id).map_err(Off::Failed)?;
+                    self.stop(id)?;
                     return Store::open(&path, id, &m).map_err(|e| Off::Failed(format!("{e:?}")));
                 }
             }
@@ -513,6 +582,7 @@ impl Cache {
         // (no key opens it, or there is none: a new one - stored before the
         // old file goes)
         let m = Master::random().map_err(Off::Failed)?;
+        self.stop(id)?;
         keyring
             .set_key(
                 &acct,
@@ -520,6 +590,15 @@ impl Cache {
                 m.to_hex().as_bytes(),
             )
             .map_err(Off::Keyring)?;
+        // (blocked while the keyring stored it: taken out again - no key
+        // made in privacy mode; the old file is left as it was)
+        if let Err(e) = self.stop(id) {
+            let _ = keyring.delete_key(&acct);
+            if let Some(k) = keys.first() {
+                let _ = keyring.set_key(&acct, "axross-android-buddy: a phone's local cache", k);
+            }
+            return Err(e);
+        }
         if wrong || path.exists() {
             log::warn!(
                 "cache: no key the keyring gives opens a phone's cache: deleted, read again"
@@ -607,7 +686,15 @@ impl Cache {
     /// blocked) - in privacy mode or with the cache off, no keyring is asked
     /// and no file opened (review cache-030, M1).
     pub fn list(&self) -> Vec<Cached> {
-        let read_labels = self.blocked().is_none() && self.inner.keyring.is_some();
+        self.list_with(true)
+    }
+
+    /// As [`Cache::list`]; `labels`: the caller's own word on whether
+    /// labels may be read (the program decides it on the GUI thread from
+    /// the settings it shows - review cache-030, C2). Every phone's label
+    /// is read only while the cache is not blocked, checked per phone.
+    pub fn list_with(&self, labels: bool) -> Vec<Cached> {
+        let read_labels = labels && self.blocked().is_none() && self.inner.keyring.is_some();
         let mut out = Vec::new();
         for id in self.ids() {
             let path = self.path(&id);
@@ -620,7 +707,7 @@ impl Cache {
                 continue;
             }
             out.push(Cached {
-                label: if read_labels {
+                label: if read_labels && self.blocked().is_none() {
                     self.label_of(&id)
                 } else {
                     None
@@ -641,13 +728,23 @@ impl Cache {
             return o.store.meta("label").ok().flatten();
         }
         let k = self.inner.keyring.as_ref()?;
+        if self.blocked().is_some() || !self.path(id).exists() {
+            return None;
+        }
         let _lock = take_lock(&self.inner.root, id).ok()?;
-        for key in k.get_keys(&account(id)).ok()? {
+        let keys = k.get_keys(&account(id)).ok()?;
+        for key in keys {
+            // (blocked while the keyring was asked: nothing opened)
+            if self.blocked().is_some() {
+                return None;
+            }
             let Some(m) = Master::from_hex(&key) else {
                 continue;
             };
             if let Ok(s) = Store::open(&self.path(id), id, &m) {
-                return s.meta("label").ok().flatten();
+                let l = s.meta("label").ok().flatten();
+                s.close_quietly();
+                return l;
             }
         }
         None
@@ -675,7 +772,11 @@ impl Device {
     fn with<R>(&self, f: impl FnOnce(&mut Store) -> Result<R, StoreError>) -> Result<R, Error> {
         let mut g = self.slot.store.lock().unwrap();
         if let Some(b) = self.cache.blocked() {
-            *g = None;
+            // (closed without the closing checkpoint: no I/O at all once
+            // blocked - review cache-030, C7)
+            if let Some(o) = g.take() {
+                o.store.close_quietly();
+            }
             return Err(Error::Off(b.text().into()));
         }
         let Some(o) = g.as_mut() else {
@@ -706,8 +807,10 @@ impl Device {
     /// Closes the file at once when the cache is blocked (the worker told
     /// of privacy mode): nothing open meanwhile.
     pub fn release_if_blocked(&self) {
-        if self.cache.blocked().is_some() {
-            *self.slot.store.lock().unwrap() = None;
+        if self.cache.blocked().is_some()
+            && let Some(o) = self.slot.store.lock().unwrap().take()
+        {
+            o.store.close_quietly();
         }
     }
 
@@ -717,27 +820,54 @@ impl Device {
         self.cache.blocked()
     }
 
+    /// How long a confirming read must come after the first (ms).
+    pub fn confirm_after_ms(&self) -> u64 {
+        self.cache.inner.confirm_after.load(Ordering::Relaxed)
+    }
+
     /// A list replaced by a whole read only when the read is not far
     /// shorter than what is kept: a read of none or of less than half is
     /// taken only when the next read says the same (a glitch, a list read
     /// while it changed - review cache-030, Q4). True: replace.
-    pub fn accept_whole(&self, name: &str, kept: usize, read: usize) -> Result<bool, Error> {
+    ///
+    /// - A read of **none** while something is kept is never taken on its
+    ///   own: only on the user's explicit re-check (`explicit`) - a phone
+    ///   that keeps answering none (a permission taken away, another
+    ///   profile, a companion fault) never empties the cache (review
+    ///   cache-030, C8).
+    /// - A read of less than half is taken when a second read of the same
+    ///   length comes at least [`CONFIRM_AFTER_MS`] later, or on an
+    ///   explicit re-check.
+    pub fn accept_whole(
+        &self,
+        name: &str,
+        kept: usize,
+        read: usize,
+        explicit: bool,
+    ) -> Result<bool, Error> {
         let mut st = self.state(name)?;
-        if read * 2 >= kept {
+        if read * 2 >= kept || explicit {
             if st.pending_short.is_some() {
                 st.pending_short = None;
                 self.set_state(name, &st)?;
             }
             return Ok(true);
         }
-        if st.pending_short == Some(read as u64) {
+        let now = now_ms();
+        if read > 0
+            && st.pending_short == Some(read as u64)
+            && now.saturating_sub(st.pending_ms) >= self.confirm_after_ms()
+        {
             st.pending_short = None;
             self.set_state(name, &st)?;
             return Ok(true);
         }
-        log::info!("cache: a list read far shorter than kept: kept until a second read agrees");
-        st.pending_short = Some(read as u64);
-        self.set_state(name, &st)?;
+        if st.pending_short != Some(read as u64) {
+            log::info!("cache: a list read far shorter than kept: kept until a later read agrees");
+            st.pending_short = Some(read as u64);
+            st.pending_ms = now;
+            self.set_state(name, &st)?;
+        }
         Ok(false)
     }
 
@@ -766,11 +896,16 @@ impl Device {
         self.with(|s| s.get(Tbl::Thread, &id.to_string()))
     }
 
+    /// Conversation rows, each in one of [`THREAD_BUCKETS`] manifest
+    /// groups (by id): reading or writing one checks its bucket, not the
+    /// whole table - a first sync of thousands of conversations stays
+    /// linear (review cache-030, C11).
     pub fn put_threads(&self, list: &[CachedThread]) -> Result<(), Error> {
         self.with(|s| {
             s.put_all(
                 Tbl::Thread,
-                list.iter().map(|t| (t.thread.id.to_string(), None, t)),
+                list.iter()
+                    .map(|t| (t.thread.id.to_string(), Some(thread_bucket(t.thread.id)), t)),
             )
             .map(|_| ())
         })
@@ -834,9 +969,9 @@ impl Device {
     /// The contacts replaced by a whole read (their order kept) - unless
     /// the read is far shorter than what is kept and not confirmed yet
     /// ([`Device::accept_whole`]). True: replaced.
-    pub fn replace_contacts(&self, list: &[Contact]) -> Result<bool, Error> {
+    pub fn replace_contacts(&self, list: &[Contact], explicit: bool) -> Result<bool, Error> {
         let kept = self.with(|s| s.count(Tbl::Contact))? as usize;
-        if !self.accept_whole(source::CONTACTS, kept, list.len())? {
+        if !self.accept_whole(source::CONTACTS, kept, list.len(), explicit)? {
             return Ok(false);
         }
         let rows: Vec<(u64, &Contact)> = list
@@ -936,7 +1071,7 @@ impl Device {
     /// unless far shorter than the last and not confirmed. True: kept.
     pub fn put_bugle(&self, b: &Bugle) -> Result<bool, Error> {
         let kept = self.with(|s| s.count(Tbl::BugleThread))? as usize;
-        if !self.accept_whole(source::BUGLE, kept, b.threads.len())? {
+        if !self.accept_whole(source::BUGLE, kept, b.threads.len(), false)? {
             return Ok(false);
         }
         self.with(|s| {

@@ -40,6 +40,11 @@ const ERR_SEC_ITEM_NOT_FOUND: OSStatus = -25300;
 
 pub struct Keychain;
 
+/// The last key was stored without kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+/// (the keychain refused it): said in Settings and logged (review
+/// cache-030, C4).
+static FALLBACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn key(s: CFStringRef) -> CFType {
     // SAFETY: the Security framework's constant CFStrings live for the
     // program; get rule: retained here, released with the CFType
@@ -140,7 +145,17 @@ fn set(account: String, label: String, secret: Vec<u8>) -> Result<(), KeyError> 
         // SAFETY: a valid dictionary; no result asked for
         let s = unsafe { SecItemAdd(q.as_concrete_TypeRef(), std::ptr::null_mut()) };
         match s {
-            ERR_SEC_SUCCESS => return Ok(()),
+            ERR_SEC_SUCCESS => {
+                FALLBACK.store(!device_only, std::sync::atomic::Ordering::Relaxed);
+                if !device_only {
+                    log::warn!(
+                        "cache: the Keychain refused the device-only attribute; the key is an item of the login keychain without it"
+                    );
+                } else {
+                    log::info!("cache: the key is a device-only Keychain item");
+                }
+                return Ok(());
+            }
             -50 if device_only => continue,
             s => return Err(status("storing the key", s)),
         }
@@ -151,6 +166,11 @@ fn set(account: String, label: String, secret: Vec<u8>) -> Result<(), KeyError> 
 impl Keyring for Keychain {
     fn name(&self) -> &'static str {
         "Keychain"
+    }
+    fn note(&self) -> Option<String> {
+        FALLBACK
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then(|| "the login keychain did not take the \"this device only\" attribute: the key is an ordinary item of this Mac's login keychain (not synced; readable by this program)".to_owned())
     }
     // (the Keychain's own dialog may wait for the user: a longer limit)
     fn get_key(&self, account: &str) -> Result<Option<Vec<u8>>, KeyError> {

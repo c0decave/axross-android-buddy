@@ -57,6 +57,11 @@ pub trait Keyring: Send + Sync {
     fn get_keys(&self, account: &str) -> Result<Vec<Vec<u8>>, KeyError> {
         Ok(self.get_key(account)?.into_iter().collect())
     }
+    /// What the user should know of how it keeps the key (macOS: the
+    /// device-only attribute was refused), None: nothing.
+    fn note(&self) -> Option<String> {
+        None
+    }
 }
 
 /// This system's keyring.

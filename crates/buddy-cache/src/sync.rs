@@ -82,10 +82,22 @@ pub enum How {
 /// is marked, and deleted with its messages only when a **later** complete
 /// listing lacks it too (one listing read while conversations moved, one
 /// glitch that lists none, never empties the cache - review cache-030, Q4).
+/// What a conversation listing is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// Not the phone's whole list (capped, failed midway): nothing goes.
+    Partial,
+    /// The phone's whole list.
+    Complete,
+    /// The whole list, read on the user's explicit re-check: what it
+    /// lacks goes at once, even when it lists none.
+    Confirmed,
+}
+
 pub fn apply_threads(
     dev: &Device,
     live: &[(Thread, u64)],
-    complete: bool,
+    listing: Listing,
 ) -> Result<Vec<(u64, u64, u64)>, Error> {
     let kept: HashMap<u64, CachedThread> = dev
         .threads()?
@@ -93,9 +105,17 @@ pub fn apply_threads(
         .map(|t| (t.thread.id, t))
         .collect();
     let mut st = dev.state(source::THREADS)?;
+    // (a listing of none while conversations are kept is no proof: only
+    // the user's re-check takes it - review cache-030, C8)
+    let complete = match listing {
+        Listing::Partial => false,
+        Listing::Complete => !(live.is_empty() && !kept.is_empty()),
+        Listing::Confirmed => true,
+    };
     if complete {
         st.listings += 1;
     }
+    let now = now_ms();
     let mut rows = Vec::new();
     let mut due = Vec::new();
     for (t, count) in live {
@@ -107,6 +127,7 @@ pub fn apply_threads(
             complete: old.is_some_and(|o| o.complete),
             listed_count: *count,
             missing_since: None,
+            missing_ms: 0,
         };
         if row.stale() {
             due.push((t.id, t.date, *count));
@@ -123,10 +144,17 @@ pub fn apply_threads(
                 continue;
             }
             match k.missing_since {
-                Some(n) if n < st.listings => gone.push(*id),
+                _ if listing == Listing::Confirmed => gone.push(*id),
+                Some(n)
+                    if n < st.listings
+                        && now.saturating_sub(k.missing_ms) >= dev.confirm_after_ms() =>
+                {
+                    gone.push(*id)
+                }
                 Some(_) => {}
                 None => rows.push(CachedThread {
                     missing_since: Some(st.listings),
+                    missing_ms: now,
                     ..k.clone()
                 }),
             }
@@ -243,14 +271,28 @@ pub fn sync_thread(
         // the count tells - read whole)
         let expected = row.count as i64 + new as i64 - gone.len() as i64;
         if expected == count as i64 {
-            dev.put_messages(thread, &fetched)?;
+            // (only what differs written: a window re-read of nothing new
+            // writes nothing - review cache-030, C11)
+            let kept_by: HashMap<(u64, u8, u64), &Message> =
+                kept.iter().map(|m| (MsgKey::of(m).order(), m)).collect();
+            let changed: Vec<Message> = fetched
+                .iter()
+                .filter(|m| kept_by.get(&MsgKey::of(m).order()) != Some(m))
+                .cloned()
+                .collect();
+            if !changed.is_empty() {
+                dev.put_messages(thread, &changed)?;
+            }
             if !gone.is_empty() {
                 dev.delete_messages(&gone)?;
             }
+            let before = row.clone();
             row.date = date;
             row.count = count;
             row.listed_count = count;
-            dev.put_threads(&[row])?;
+            if row != before {
+                dev.put_threads(&[row])?;
+            }
             return Ok(Outcome::Incremental {
                 new,
                 deleted: gone.len(),
@@ -442,7 +484,7 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
             "the list changed while it was read: read it again".into(),
         ));
     }
-    if !dev.accept_whole(name, kept.len(), all.len())? {
+    if !dev.accept_whole(name, kept.len(), all.len(), full)? {
         return Ok((sorted(kept), Outcome::Unchanged));
     }
     let rows: Vec<(String, T)> = all.iter().map(|r| (natural(r), r.clone())).collect();
@@ -544,7 +586,7 @@ pub fn sync_chats(
             "the chat copy changed while it was read: read it again".into(),
         ));
     }
-    if !dev.accept_whole(source::CHATS, kept.len(), all.len())? {
+    if !dev.accept_whole(source::CHATS, kept.len(), all.len(), full)? {
         return Ok((kept, Outcome::Unchanged));
     }
     let rows: Vec<(String, ChatMessage)> =

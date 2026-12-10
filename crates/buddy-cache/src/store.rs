@@ -119,6 +119,8 @@ pub struct Store {
     conn: Connection,
     keys: Keys,
     pub path: PathBuf,
+    /// Closed without a checkpoint (blocked: no I/O at all).
+    quiet: bool,
 }
 
 /// The files of a database (itself, its log, its shared memory, a rollback
@@ -234,6 +236,7 @@ impl Store {
             conn,
             keys,
             path: path.to_path_buf(),
+            quiet: false,
         };
         s.setup()?;
         Ok(s)
@@ -731,10 +734,24 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Closed without the checkpoint a close does (SQLite's own on the
+    /// last connection, and buddy's truncation): what is on disk stays as
+    /// it is - privacy mode came, or a list read a label.
+    pub fn close_quietly(mut self) {
+        self.quiet = true;
+        let _ = self
+            .conn
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true);
+    }
+}
+
 impl Drop for Store {
     fn drop(&mut self) {
         // (closing: nothing left in the log)
-        self.shred();
+        if !self.quiet {
+            self.shred();
+        }
     }
 }
 
@@ -1110,6 +1127,31 @@ mod tests {
                 .is_err(),
             "the schema is writable"
         );
+    }
+
+    /// C9 (l): a group whose rows were all deleted behind the cache's back
+    /// is told by `all()` too (its manifest stays).
+    #[test]
+    fn all_tells_a_group_deleted_whole() {
+        let p = tmp("allgroup");
+        let mut s = Store::open(&p, "dev", &master()).unwrap();
+        s.put(Tbl::Message, "sms:1", Some("t:5"), &"a").unwrap();
+        s.put(Tbl::Message, "sms:2", Some("t:6"), &"b").unwrap();
+        let g6: Vec<u8> = s
+            .raw()
+            .query_row(
+                "SELECT grp FROM items WHERE tbl = 2 ORDER BY grp LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        s.raw()
+            .execute("DELETE FROM items WHERE tbl = 2 AND grp = ?1", params![g6])
+            .unwrap();
+        assert!(matches!(
+            s.all::<String>(Tbl::Message),
+            Err(StoreError::Damaged(_))
+        ));
     }
 
     /// A trigger planted in a file with a valid check row: not opened.

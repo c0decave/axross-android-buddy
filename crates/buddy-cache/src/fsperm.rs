@@ -14,8 +14,24 @@ use std::path::Path;
 
 /// The folder made (with its parents) and made private.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
+    {
+        // SAFETY: no arguments, no failure
+        private_dir_of(dir, unsafe { libc::geteuid() })
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(windows)]
+        windows::protect(dir)?;
+        Ok(())
+    }
+}
+
+/// [`private_dir`] for the user `me` (the tests: another user's folder).
+#[cfg(unix)]
+fn private_dir_of(dir: &Path, me: u32) -> io::Result<()> {
+    std::fs::create_dir_all(dir)?;
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let m = std::fs::symlink_metadata(dir)?;
@@ -25,8 +41,6 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
                 dir.display()
             )));
         }
-        // SAFETY: no arguments, no failure
-        let me = unsafe { libc::geteuid() };
         if m.uid() != me {
             return Err(io::Error::other(format!(
                 "the cache folder {} belongs to another user: refused",
@@ -37,8 +51,6 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
         }
     }
-    #[cfg(windows)]
-    windows::protect(dir)?;
     Ok(())
 }
 
@@ -83,15 +95,21 @@ mod windows {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-        SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+        SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
+        WRITE_DAC, WRITE_OWNER,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -143,8 +161,53 @@ mod windows {
         r
     }
 
+    /// The folder opened as itself - never through a junction or another
+    /// reparse point (one planted there would hand this program's owner
+    /// and DACL change to its target: review cache-030, C5).
+    fn open_dir(dir: &Path) -> io::Result<HANDLE> {
+        let path: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: a NUL-terminated path; the handle is closed by the caller
+        let h = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: zeroed is a valid BY_HANDLE_FILE_INFORMATION
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle just opened; `info` is ours
+        let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+        if ok == 0 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            let e = if ok == 0 {
+                io::Error::last_os_error()
+            } else {
+                io::Error::other(format!(
+                    "the cache folder {} is a junction or link: refused",
+                    dir.display()
+                ))
+            };
+            // SAFETY: the handle opened above
+            unsafe { CloseHandle(h) };
+            return Err(e);
+        }
+        Ok(h)
+    }
+
     /// The owner set to this user and the DACL to this user and SYSTEM,
     /// for the folder and what is made in it; protected: nothing inherited.
+    /// Set through a handle of the folder itself (no reparse point).
     pub fn protect(dir: &Path) -> io::Result<()> {
         let sid = user_sid()?;
         if !sid.starts_with("S-1-") || !sid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -153,11 +216,7 @@ mod windows {
         }
         let sddl = format!("O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)");
         let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
-        let path: Vec<u16> = dir
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
+        let handle = open_dir(dir)?;
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: a NUL-terminated SDDL string; `sd` receives a LocalAlloc'd
         // descriptor, freed below
@@ -170,7 +229,10 @@ mod windows {
             )
         };
         if ok == 0 {
-            return Err(io::Error::last_os_error());
+            let e = io::Error::last_os_error();
+            // SAFETY: the folder's handle opened above
+            unsafe { CloseHandle(handle) };
+            return Err(e);
         }
         let mut present = 0;
         let mut defaulted = 0;
@@ -188,8 +250,8 @@ mod windows {
             {
                 Err(io::Error::last_os_error())
             } else {
-                match SetNamedSecurityInfoW(
-                    path.as_ptr(),
+                match SetSecurityInfo(
+                    handle,
                     SE_FILE_OBJECT,
                     OWNER_SECURITY_INFORMATION
                         | DACL_SECURITY_INFORMATION
@@ -209,8 +271,12 @@ mod windows {
                 }
             }
         };
-        // SAFETY: the descriptor ConvertStringSecurityDescriptor… allocated
-        unsafe { LocalFree(sd) };
+        // SAFETY: the descriptor ConvertStringSecurityDescriptor… allocated,
+        // and the folder's handle
+        unsafe {
+            LocalFree(sd);
+            CloseHandle(handle);
+        }
         r
     }
 }
@@ -223,6 +289,19 @@ mod tests {
         let d = std::env::temp_dir().join(format!("buddy-fsperm-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    /// C9 (u): a folder owned by another user is refused.
+    #[test]
+    fn a_folder_of_another_user_is_refused() {
+        let d = tmp("owner");
+        // SAFETY: no arguments
+        let me = unsafe { libc::geteuid() };
+        assert!(
+            private_dir_of(&d, me.wrapping_add(1)).is_err(),
+            "another user's folder taken"
+        );
+        assert!(private_dir_of(&d, me).is_ok());
     }
 
     /// A planted link instead of the folder, a link instead of the file,

@@ -1,193 +1,90 @@
 # axross-android-buddy
 
-Full control of an Android phone from the desktop: its live screen with
-mouse and keyboard (and its sound, if you like; the phone's own screen
-can stay dark while mirrored), files both ways and from phone to phone,
-actions on several phones at once, a verified incremental backup of its
-photos and videos, an export of its messages, contacts and call log,
-apps, messages, a modem view, Logcat, a shell, the network, certificates
-and device info, quick switches and a one-click bug report, the
-bootloader and root - over USB or Wi-Fi debugging, for Linux, macOS and
-Windows. Written in Rust (egui); the window never hangs.
+Full control of Android phones from the desktop: the live screen with mouse, keyboard and sound,
+files both ways and phone to phone, messages, apps, backups, the bootloader and root - over USB or
+Wi-Fi debugging, for Linux, macOS and Windows. Written in Rust (egui); the window never hangs.
 
 ![The live screen with remote control](docs/screenshots/screen.png)
 
 <table>
-  <tr>
-    <td><img src="docs/screenshots/files.png" alt="Files: this computer and the phone side by side - sortable columns, two photos selected, a preview and a finished copy"></td>
-    <td><img src="docs/screenshots/apps.png" alt="Apps: the installed apps, their versions and actions (Neon Dusk, a theme of 0.1 in the new design)"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/messages.png" alt="Messages: conversations with initials avatars, the thread as bubbles with delivery states, the compose bar (Graphite)"></td>
-    <td><img src="docs/screenshots/network.png" alt="Network: every socket with its app (Daylight)"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/certificates.png" alt="Certificates: the phone's CA store (High contrast)"></td>
-    <td><img src="docs/screenshots/settings.png" alt="Settings: the themes with a preview each - Graphite, Daylight, High contrast and the themes of 0.1"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/companion.png" alt="Companion: the companion app's status, switches, permissions and services on the phone (Daylight)"></td>
-    <td><img src="docs/screenshots/modem.png" alt="Modem: the phone's radio without root - operator, LTE, signal with its history, the serving and neighbour cells"></td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/phones.png" alt="All phones: two phones checked, two photos picked to push to each one (Daylight)"></td>
-    <td></td>
-  </tr>
+<tr><td><img src="docs/screenshots/files.png" alt="Files: this computer and the phone side by side"></td><td><img src="docs/screenshots/messages.png" alt="Messages: conversations and a thread as bubbles"></td></tr>
+<tr><td><img src="docs/screenshots/apps.png" alt="Apps: the installed apps and their actions"></td><td><img src="docs/screenshots/phones.png" alt="All phones: actions on several phones at once"></td></tr>
+<tr><td><img src="docs/screenshots/modem.png" alt="Modem: the phone's radio without root"></td><td><img src="docs/screenshots/companion.png" alt="Companion: status, switches, permissions and services"></td></tr>
+<tr><td><img src="docs/screenshots/network.png" alt="Network: every socket with its app"></td><td><img src="docs/screenshots/certificates.png" alt="Certificates: the phone's CA store"></td></tr>
 </table>
 
-<sub>The phone in the pictures is invented: a demo phone of the test suite's
-fake ADB server, rendered by the program's real window
-(`cargo run --example screenshots`, see
-[the full README](docs/README-full.md#the-readmes-pictures)).</sub>
+<sub>An invented demo phone, drawn by the real window ([how](docs/README-full.md#the-readmes-pictures)).</sub>
 
-**Everything in detail - every feature, the themes, security and privacy,
-building, the architecture: [the full README](docs/README-full.md).**
+## Why axross-android-buddy
+
+- **Live screen and remote control:** up to 60 H.264 pictures a second, click, drag and type, the phone's sound here.
+- **Files both ways and phone to phone:** two panes, drag and drop, moves only after a verified copy.
+- **Messenger apps from the desktop:** typing stays in the field and chat it began in, files and clipboard into chats.
+- **Messages, contacts and call log:** read, send ("not sent" only with proof), export to XML, HTML, vCard and CSV.
+- **Several phones at once:** install, push, screenshot or restart on every checked phone.
+- **Verified incremental backup** of photos and videos (camera, WhatsApp, Signal, Telegram).
+- **Everything else in one window:** apps, Logcat, a shell, sockets, CA certificates, battery and storage health.
+- **Bootloader and root wizards:** unlock, stock-checked relock, Magisk, factory images, sideload - behind typed-serial gates.
+- **Modem tab:** the radio without root; an AT terminal on rooted Pixel 6-8.
+- **Private by design:** no network unless you click or allow it; every switch on the phone is yours.
 
 ## Quickstart
 
-### 1. Download
+**1. Download** from the [0.2.2 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.2)
+(plus `SHA256SUMS` and `SHA256SUMS.sig`), and install Android's
+[platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`).
 
-From the [0.2.2 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.2.2),
-the file for your system and `SHA256SUMS` with `SHA256SUMS.sig`:
+| System | File | Install |
+|---|---|---|
+| Linux x86_64 (glibc 2.34+) | `axross-android-buddy-0.2.2-linux-x86_64.tar.gz` | unpack, run `axross-android-buddy` |
+| macOS 11+ (Apple silicon, Intel) | `axross-android-buddy-0.2.2-macos-universal.dmg` | drag to Applications; first start: Privacy & Security → Open Anyway |
+| Windows 10/11 x64 | `axross-android-buddy-0.2.2-windows-x64.zip` | unpack, run `axross-android-buddy.exe` |
+| crates.io (Rust 1.99+) | - | `cargo install --locked axross-android-buddy` |
 
-| System | File |
-|---|---|
-| Linux x86_64 (glibc 2.34 or later: Ubuntu 22.04, Debian 12, RHEL 9 and newer) | `axross-android-buddy-0.2.2-linux-x86_64.tar.gz` |
-| macOS 11 or later (Apple silicon and Intel) | `axross-android-buddy-0.2.2-macos-universal.dmg` (or the `.tar.gz`) |
-| Windows 10/11 x64 | `axross-android-buddy-0.2.2-windows-x64.zip` |
-
-You also need Android's [platform-tools](https://developer.android.com/tools/releases/platform-tools)
-(`adb`) on this computer.
-
-### 2. Check it
-
-The signature on `SHA256SUMS` is checked against the release key pinned in
-this repository; then the file against `SHA256SUMS`:
+**2. Check it** against the release key pinned in this repository:
 
 ```sh
-git clone https://github.com/c0decave/axross-android-buddy   # the script and the pinned key
-pip install cryptography                                      # what the script needs
-python3 axross-android-buddy/scripts/sign_release.py verify SHA256SUMS   # SHA256SUMS.sig beside it
-sha256sum -c --ignore-missing SHA256SUMS                      # macOS: shasum -a 256 -c --ignore-missing SHA256SUMS
+git clone https://github.com/c0decave/axross-android-buddy                 # the script and the pinned key
+pip install cryptography                                                    # what the script needs
+python3 axross-android-buddy/scripts/sign_release.py verify SHA256SUMS      # must say "signed by the pinned key"
+sha256sum -c --ignore-missing SHA256SUMS                                    # macOS: shasum -a 256 -c ...
 ```
 
-On Windows: `python axross-android-buddy\scripts\sign_release.py verify SHA256SUMS`,
-then compare `(Get-FileHash axross-android-buddy-0.2.2-windows-x64.zip).Hash`
-with its line in `SHA256SUMS`. The script must say *signed by the pinned
-key*; anything else, don't run the file.
+Windows: `python axross-android-buddy\scripts\sign_release.py verify SHA256SUMS`, then compare
+`(Get-FileHash axross-android-buddy-0.2.2-windows-x64.zip).Hash` with its line. Anything but *signed by
+the pinned key*: don't run the file.
 
-### 3. Install
-
-- **Linux:** unpack the archive and start `axross-android-buddy`. A desktop
-  entry is beside it: copy it to `~/.local/share/applications/` and set its
-  `Exec=` to the program's full path (it is not on your `PATH`).
-- **macOS:** open the DMG and drag `axross-android-buddy.app` to
-  Applications. It is not notarised: the first time, System Settings →
-  Privacy & Security → Open Anyway.
-- **Windows:** unpack the zip and start `axross-android-buddy.exe`.
-  SmartScreen may ask once (More info → Run anyway).
-- **Or from crates.io**, built here (Rust 1.99+):
-  `cargo install --locked axross-android-buddy` - updated the same way
-  ([more](docs/README-full.md#install)).
-
-### 4. The phone: USB debugging
-
-1. Settings → About phone → tap **Build number** seven times (developer
-   options are on).
-2. Settings → System → Developer options → **USB debugging** on.
-3. Connect the phone by USB and run `adb devices`; allow this computer on
-   the phone ("Always allow from this computer").
-   On Linux, a phone shown as "no permissions" needs udev rules for
-   Android: `sudo apt install android-sdk-platform-tools-common` (Debian,
-   Ubuntu), `sudo dnf install android-tools` (Fedora), `sudo pacman -S
-   android-udev` (Arch); then plug the phone in again.
-
-Files, apps, Logcat, the shell, the network, certificates and device info
-work from here on. No cable? **Connect over Wi-Fi…** (at the foot of the phone
-picker, and on **All phones**) pairs
-by QR code or pairing code (Android 11+) or switches an older phone with `adb
-tcpip` ([Wireless](docs/README-full.md#wireless)).
-
-### 5. The companion app (for the screen, remote control and messages)
-
-The live screen, taps and typing, the clipboard and SMS go through the
-[axross companion 0.4.1](https://github.com/c0decave/axross-android-companion/releases/tag/v0.4.1)
-(released and pinned: the program checks the APK against the companion's
-signed `SHA256SUMS`).
-Its APK is in the release archive beside the program: when a phone has no
-companion (or an older one), the **Screen** and **Messages** tabs offer
-**Install from this download** - and the **Companion** tab has it always,
-with the companion's status, switches, permissions and services. The program trusts only the released APK
-(its SHA-256 is pinned) and checks it before it installs it. Without the
-bundled APK it offers **Download from GitHub and install** - on that click
-only, from the companion's release by its tag (besides the update check
-you allow, the program's only network access; see
-[SECURITY](SECURITY.md#network-access)). By hand:
+**3. Prepare the phone:** Settings → About phone → tap **Build number** seven times; Developer
+options → **USB debugging** on; plug it in and allow this computer.
 
 ```sh
-# the companion release's SHA256SUMS and SHA256SUMS.sig (signed with the
-# companion release key, checked by its repository's script), then the APK:
-python3 axross-android-companion/scripts/sign_release.py verify SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-adb install -r axross-android-companion-0.4.1.apk
+adb devices                          # the phone is listed as "device" (Linux "no permissions": install the udev rules)
+axross-android-buddy                 # start; it leaves the terminal - `--foreground` keeps it there
+axross-android-buddy --debug         # start with a debug log, for a bug report
+axross-android-buddy --help          # the options and where the log is
 ```
 
-Then open **axross companion** on the phone and turn on what you want,
-under *Computer control*: *Share the screen with the computer*, *Let the
-computer tap, swipe and type* (it also needs "axross companion" turned on
-in Settings → Accessibility; the app has a button for it), and the
-clipboard, sharing, notification and keep-awake switches. Every switch is
-off until you turn it on. You need not hunt for them: when something is
-refused because its switch is off ("Remote control is off on the phone"),
-the Screen tab offers **Open the switch on the phone** - the companion app
-opens on the phone at that switch, and you turn it on there with one tap
-(the program never switches it). Input works at once, without
-reconnecting; what was refused is not done later, so do it again. (A
-companion older than this feature: the card says which switch to turn on
-in the app.)
+**4. First run:** pick the phone at the top of the sidebar; **Ctrl+K** finds any page. No cable?
+**Connect over Wi-Fi…** pairs by QR code ([Wireless](docs/README-full.md#wireless)). Updates: it asks
+once whether to check GitHub daily, and installs only signed releases ([details](docs/README-full.md#updates)).
 
-### 6. First run
+**5. Screen and messages** need the [axross companion 0.4.1](https://github.com/c0decave/axross-android-companion/releases/tag/v0.4.1):
+the **Companion** tab installs it from the release archive's pinned APK. Turn on its switches on the
+phone, then **▶ Show the screen**. Without it: screenshots, or **Fast mode over ADB…**.
 
-Start axross-android-buddy. Started from a terminal, it leaves it and the
-prompt comes back at once (`--foreground` keeps it there; an error at the
-start, such as no display, is still printed). The phone appears in the switcher at the top of
-the sidebar, and its pages are listed under it: **Screen**, **Messages**,
-**Files**, **Apps**, **Device info**, **Network**, **Certificates**,
-**Logcat**, **Shell** and more (**Ctrl+K** finds any of them). On
-**Screen**, click **▶ Show the screen** and allow the screen sharing on the
-phone: click to tap, drag to swipe, type to type. **Settings** (Ctrl+,)
-picks the theme.
+## Safety notes
 
-Without the companion the screen is mirrored with screenshots over ADB,
-and taps go through `adb shell input`; **Fast mode over ADB…** (your
-explicit choice: a helper with shell rights, the companion's switches do
-not apply) streams it at up to 60 pictures a second. **H.264 with Cisco's
-OpenH264…** makes the view smoother (a download from Cisco on that click).
-
-### 7. Updates
-
-At the first start a line at the top asks whether to check GitHub for new
-versions once a day (nothing is checked until you say yes; **Check for
-updates…** in the `…` menu beside the name asks by hand). A new version is offered with its release
-notes - **Update**, **Later** or **Skip this version** - and only when its
-`SHA256SUMS` carries the maintainer's signature; the program then replaces
-itself and offers **Restart now**. **Also offer pre-releases** (off by
-default) offers previews and release candidates too, checked the same way. A program installed by a package, or in
-a folder you cannot write (`/usr/bin`), is updated by the package manager
-or by hand from the release page instead, one from `cargo install` with
-cargo ([details](docs/README-full.md#updates)).
+- **Privacy:** messages, typed text and clipboard never reach the log; the only network access is the
+  update check you allowed and downloads you click. [SECURITY](SECURITY.md).
+- **Your phone decides:** every companion feature is a switch on the phone, off until you turn it on.
+  The ADB fast mode, your explicit choice, runs outside those switches and says so.
+- **Boot and root** can erase or brick the phone; every write asks, dangerous ones want the serial
+  typed. Read [Boot and root](docs/README-full.md#boot-and-root) first.
 
 ## More
 
-- [The full README](docs/README-full.md): every feature and its limits,
-  themes and custom themes, requirements, building, the workspace.
-- [Troubleshooting](docs/README-full.md#troubleshooting): a phone that
-  keeps disconnecting (try another USB cable or port first), the
-  connection log, and how to send a log.
-- [SECURITY](SECURITY.md): what goes where - messenger apps, the
-  clipboard, notifications, protected screens, the log, network access.
-- [SPEC](docs/SPEC.md): the architecture, the ADB layer, the companion
-  protocol, freeze safety. [CHANGELOG](CHANGELOG.md).
-- Licence: Apache-2.0 ([LICENSE](LICENSE)); third-party licences per
-  platform in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and its
-  Windows and macOS siblings.
+- **[The full README](docs/README-full.md)** (every feature, keys, themes, building) ·
+  [Troubleshooting](docs/README-full.md#troubleshooting) · [SECURITY](SECURITY.md) · [SPEC](docs/SPEC.md) ·
+  [CHANGELOG](CHANGELOG.md)
+- Support: [GitHub issues](https://github.com/c0decave/axross-android-buddy/issues). Licence: Apache-2.0
+  ([LICENSE](LICENSE)); third-party licences in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and its siblings.

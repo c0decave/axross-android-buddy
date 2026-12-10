@@ -18,9 +18,12 @@ another user of the computer. It does not protect against malware running
 as the same user: any process of the user can ask the Secret Service or
 Credential Manager for the key (the macOS Keychain's per-app access list
 is the strongest of the three), and with GNOME auto-login and an empty
-keyring password the key is effectively on disk. Rolling the whole file
-back to an older, consistent state is not told (the phone is the truth;
-the next sync repairs it).
+keyring password the key is effectively on disk. Rolling the whole file,
+or a whole conversation together with its manifest, back to an older,
+consistent copy of the same file is not told (the phone is the truth; the
+next sync repairs it - for a conversation its count check reads it whole).
+The migration from 0.3.0's first files (format 1) trusts their grouping
+once: it was not authenticated before.
 
 Code: `crates/buddy-cache` (published as `axross-buddy-cache`), used by
 `src/messages.rs` (the Messages worker), `src/calllog.rs` (the call log)
@@ -72,7 +75,10 @@ PRAGMA application_id = 0x42444331 ('BDC1'); PRAGMA user_version = 3
   SHA-256 of its row keys and of each row's blob, written in the same
   transaction. A row rolled back to an older blob of itself, a row
   deleted or copied in is told at the next read of its group: the file is
-  reported damaged and deleted.
+  reported damaged and deleted. The conversation rows are spread over 64
+  such groups (by id), so reading or writing one checks its bucket, not
+  the whole table: a first sync of thousands of conversations stays
+  linear. A window re-read writes only the messages that changed.
 - The plaintext is the row as JSON (buddy's own model types: serde),
   padded with spaces to a multiple of 64 bytes (a body's length is not
   told to the byte).
@@ -128,7 +134,7 @@ keyring under service `axross-android-buddy`, account `cache-<device id>`:
 |---|---|---|
 | Linux | Secret Service (GNOME Keyring, KWallet ≥ 5.97, KeePassXC) | D-Bus through zbus (in the lock already: accesskit); session `plain` (the bus is the user's own), item in the `default` collection with attributes `application=axross-android-buddy`, `kind=cache-key`, `device=<id>` |
 | Windows | Credential Manager | `CredReadW` / `CredWriteW` / `CredDeleteW` (windows-sys, in the lock), generic credential `axross-android-buddy/cache-<id>`, persisted per user |
-| macOS | Keychain | `SecItemCopyMatching` / `SecItemAdd` / `SecItemDelete` (own FFI over core-foundation, in the lock), generic password, accessible when unlocked, this device only |
+| macOS | Keychain | `SecItemCopyMatching` / `SecItemAdd` / `SecItemDelete` (own FFI over core-foundation, in the lock), generic password, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` where the keychain takes it |
 
 From the key, HKDF-SHA256 (salt `axross-buddy-cache v1`) derives the
 ChaCha20-Poly1305 key (`enc`) and the HMAC key for row keys (`idx`).
@@ -144,10 +150,16 @@ ChaCha20-Poly1305 key (`enc`) and the HMAC key for row keys (`idx`).
   (KeePassXC and KWallet hide a locked database's items). Several items
   for one phone (one left in another collection): each is tried against
   the file's check row; the one that opens it is used.
-- **macOS:** the item is `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`
-  (readable only while the Mac is unlocked, never synced to another Mac);
-  a keychain that refuses the attribute gets it without (the login
-  keychain is this Mac's anyway).
+- **macOS:** the item is stored with
+  `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. Without the
+  data-protection keychain (it needs an entitlement this program lacks)
+  the item lives in the file-based login keychain, where that attribute
+  is not guaranteed to be enforced; what holds is the login keychain's own
+  protection - this Mac's, locked with the login, never synced to iCloud,
+  with a per-app access list. A keychain that refuses the attribute
+  (`errSecParam`) gets the item without it: that is logged as a warning
+  and said in Settings → Local cache ("the login keychain did not take the
+  this-device-only attribute").
 - **Key lost** (the keyring was reset, the entry deleted) or **another
   key**: no key opens the file → a new key is made and **stored first**;
   only once the keyring took it is the old file deleted and the phone read
@@ -162,12 +174,12 @@ kept up to date:
 
 | List | Phone side | Incremental rule | Deletes and edits |
 |---|---|---|---|
-| Conversations | `threads.list` (paged, newest first; `date`, `message_count`) | read whole every time (one call per 250); each conversation's fingerprint `(date, message_count)` compared with the cached one; only rows that changed are written | a conversation missing from a complete listing is marked, and deleted with its messages only when a **later** complete listing lacks it too (a glitch that lists none, a conversation skipped while the pages moved) |
+| Conversations | `threads.list` (paged, newest first; `date`, `message_count`) | read whole every time (one call per 250); each conversation's fingerprint `(date, message_count)` compared with the cached one; only rows that changed are written | a conversation missing from a complete listing is marked, and deleted with its messages only when a **later** complete listing at least 30 s after lacks it too (a conversation skipped while the pages moved); a listing of **none** while conversations are kept is never taken as a delete (a permission taken away, another profile, a companion fault) - only the user's Full re-check does |
 | Messages | `messages.list` (cursor, newest first: date, kind, id) | only conversations whose fingerprint changed; pages read newest first **until one reaches a message already cached** | count check: phone's count change ≠ new messages read → the conversation is read again whole and replaced; in the pages read, cached messages missing are deleted and the others overwritten (status edits of recent messages) |
-| Contacts | `contacts.list` (offset, by name; no change marker) | shown from the cache at once; read again whole (one call per 500) and replaced | replace - a read of none or of less than half of what is kept only when the next read agrees |
+| Contacts | `contacts.list` (offset, by name; no change marker) | shown from the cache at once; read again whole (one call per 500) and replaced | replace - a read of less than half of what is kept only when a read of the same length 30 s or more later agrees; a read of **none** only on the user's Full re-check |
 | Call log | `calls.list` (offset, newest first; `total`) | pages until one reaches a cached call (same id and date); above the cap (100 000) the newest are kept and it stays incremental | `total` ≠ last total + new → read whole; a whole read that is not `total` long changes nothing |
 | RCS: chat copy | `chats.list` (ids rising, newest first, `before`) | pages until an id at or below the newest cached (cap 5000, as the tab) | `kept` ≠ last kept + new → read whole and replace (same guards) |
-| RCS: Google Messages (root) | the user's "Read Google Messages" click: a copy of `bugle_db` | the copy is whole by nature; its conversations and messages replace the cached ones | replace - a read of less than half only when the next agrees |
+| RCS: Google Messages (root) | the user's "Read Google Messages" click: a copy of `bugle_db` | the copy is whole by nature; its conversations and messages replace the cached ones | replace - the same guards as the contacts |
 
 The Messages tab shows the cached lists at once ("From cache · last
 synced …"), connects, then syncs: the conversation list, then the open
@@ -190,11 +202,19 @@ re-check.
 
 ## 4. Lifecycle
 
-- **Privacy mode on, or the switch off:** the program sets a block on the
-  cache on every frame (`Cache::block`, lock-free); the cache itself then
-  refuses every read, write and keyring call, closes the open files at
-  their next use, and opens nothing - whatever tab is shown, for every
-  phone's worker and for the call-log and RCS jobs already running.
+- **Privacy mode on, or the switch off:** every privacy switch (Settings,
+  the palette and its shortcut, the Messages tab's) blocks the cache **at
+  the instant it is switched** (`App::set_privacy`, `Cache::block`,
+  lock-free); the frame's drawing begins and ends with the same check, and
+  every frame sets it again. The cache itself then refuses every read,
+  write and keyring call, closes the open files at their next use -
+  without the closing checkpoint, so nothing on disk changes - and opens
+  nothing - whatever tab is shown, for every phone's worker and for the
+  call-log and RCS jobs already running. An open that waits for the
+  keyring (a Keychain dialog, a slow D-Bus) checks the block again when
+  the keyring answers, before a key is stored, before a file is made or
+  migrated and before the label is written: nothing is created once
+  privacy mode is on.
   Settings lists the phones by their file names only (hashes, sizes): no
   label is decrypted, no keyring asked. Clear and Forget, explicit acts,
   still delete (keys and files) - and nothing is made again meanwhile.
@@ -206,8 +226,9 @@ re-check.
   and its `-wal`, `-shm`, `-journal` and lock.
 - **Forget a phone:** Settings → Local cache lists the cached phones;
   Forget deletes its cache and its key, and the phone's cache is not made
-  again this run - even while it stays connected - until it connects anew
-  or the switch is turned on again. Forgetting a Wi-Fi phone (Connect
+  again this run - even while it stays connected - until the phone or its
+  companion connects anew (a new Messages worker: "Connect to the
+  companion", a reinstall) or the switch is turned on again. Forgetting a Wi-Fi phone (Connect
   over Wi-Fi → Forget) forgets its cache by its cache id (noted when its
   cache was opened) - never by a serial, which twins may share.
 - **Schema:** `user_version`; migrations run in a transaction, one step

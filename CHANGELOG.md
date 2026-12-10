@@ -24,17 +24,18 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   no triggers, views or extensions), deletes truncated from the log, one
   process per phone (a lock file). No keyring, no cache.
 - **Privacy mode means no cache at all:** the cache itself refuses every
-  read, write and keyring call from the moment privacy mode is on (or the
-  cache is turned off) - for every phone and every running job, whatever
-  tab is shown; Settings then lists the cached phones by their file names
-  only.
+  read, write and keyring call from the instant privacy mode is switched
+  on (or the cache is turned off) - for every phone and every running job,
+  whatever tab is shown, even an open waiting for the keyring; Settings
+  then lists the cached phones by their file names only.
 - **The open conversation's newest messages are read again on every
   change** (a status, read or delivery change shows at once); a
   conversation whose read failed is marked "not synced", never "synced
   now".
 - **Safe against glitches:** a conversation missing from one listing is
-  deleted only when a second listing lacks it too; a list read far
-  shorter than the kept one is taken only when the next read agrees; a
+  deleted only when a listing 30 s or more later lacks it too; a list read
+  far shorter than the kept one is taken only when a read 30 s or more
+  later agrees, and a read of none only on the user's Full re-check; a
   keyring that is locked never makes the cache be wiped (a new key is
   stored before an old file goes).
 - **Settings → Privacy and messages → Local cache:** on or off, the

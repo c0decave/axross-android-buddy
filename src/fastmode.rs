@@ -997,7 +997,6 @@ pub fn start(
     use crate::helper_source::{self as hs, PlaceError};
     // what it is asked to show, checked before anything touches the phone
     let extra = source_args(&params).map_err(|e| StartError::fatal(format!("fast mode: {e}")))?;
-    let socket = format!("axross-mirror-{}", random_hex16());
     let place_err = |e: PlaceError| match e {
         PlaceError::NoJar => StartError::fatal(no_jar_text()),
         PlaceError::Again(m) => StartError::again(format!("fast mode: {m}")),
@@ -1006,6 +1005,9 @@ pub fn start(
     let mut placed = hs::place(dev, &HELPER, jar, cancel).map_err(place_err)?;
     loop {
         let from_apk = placed.from_apk();
+        // (a name of its own for each try: the APK's helper, told to end,
+        // may still hold its socket)
+        let socket = format!("axross-mirror-{}", random_hex16());
         match start_from(dev, placed, &socket, &extra, cancel) {
             // (the APK changed between its check and the start, or its
             // helper is one this build does not speak with: the jar instead

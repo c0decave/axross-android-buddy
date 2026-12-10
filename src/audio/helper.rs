@@ -573,7 +573,6 @@ pub fn start(
     cancel: &Cancel,
 ) -> Result<AudioSession, StartError> {
     use crate::helper_source::{self as hs, PlaceError};
-    let socket = format!("axross-audio-{}", random_hex16());
     let place_err = |e: PlaceError| match e {
         PlaceError::NoJar => StartError {
             text: format!(
@@ -590,6 +589,10 @@ pub fn start(
     let mut placed = hs::place(dev, &HELPER, jar, cancel).map_err(place_err)?;
     loop {
         let from_apk = placed.from_apk();
+        // (a name of its own for each try: the APK's helper, told to end,
+        // may still hold its socket - or, ending, let go of the name the
+        // jar's helper took over)
+        let socket = format!("axross-audio-{}", random_hex16());
         match start_from(dev, placed, params, jitter.clone(), &socket, cancel) {
             // (the APK changed between its check and the start, or its
             // helper is one this build does not speak with: the jar instead

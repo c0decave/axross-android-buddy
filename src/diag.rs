@@ -2269,21 +2269,25 @@ mod tests {
     }
 
     fn spawn_child(scenario: &str, dir: &Path) -> std::process::Child {
-        Command::new(std::env::current_exe().unwrap())
-            .args([
-                test_name("child").as_str(),
-                "--exact",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env(CHILD, scenario)
-            .env(CHILD_DIR, dir)
-            .env_remove(STALL_ENV)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap()
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        // (Windows: no console window of its own - as every start of a
+        // window-subsystem program; buddy's tests/no_console_window.rs)
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000);
+        cmd.args([
+            test_name("child").as_str(),
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD, scenario)
+        .env(CHILD_DIR, dir)
+        .env_remove(STALL_ENV)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
     }
 
     fn child_config(dir: &Path, stall: Option<Duration>) -> Config {

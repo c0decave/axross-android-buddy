@@ -172,6 +172,13 @@ impl TestSigner {
 
     /// An APK of `files`, signed with a v2 block.
     pub fn sign(&self, files: &[File]) -> Vec<u8> {
+        self.sign_n(files, 1)
+    }
+
+    /// [`TestSigner::sign`] with its signature listed `n` times in the
+    /// signer (a hostile block: each listing would read the APK again).
+    pub fn sign_n(&self, files: &[File], n: usize) -> Vec<u8> {
+        let copies = n;
         let (body, cd, eocd) = parts(files);
         // the content digest (chunked SHA-256; the end record names the
         // central directory where the signing block will start)
@@ -190,7 +197,7 @@ impl TestSigner {
         top.extend_from_slice(&n.to_le_bytes());
         top.extend_from_slice(&chunks);
         let digest = ring::digest::digest(&ring::digest::SHA256, &top);
-        let block = self.sign_digest(digest.as_ref());
+        let block = self.sign_digest_n(digest.as_ref(), copies);
         let mut out = body.clone();
         out.extend_from_slice(&block);
         out.extend_from_slice(&cd);
@@ -204,6 +211,11 @@ impl TestSigner {
     /// content digest (the chunked SHA-256) is `digest` - for an APK too
     /// large to hold, its digest computed by the test.
     pub fn sign_digest(&self, digest: &[u8]) -> Vec<u8> {
+        self.sign_digest_n(digest, 1)
+    }
+
+    /// [`TestSigner::sign_digest`] with the signature listed `n` times.
+    pub fn sign_digest_n(&self, digest: &[u8], n: usize) -> Vec<u8> {
         let alg = 0x0201u32.to_le_bytes();
         let digests = lp(&lp(&[&alg[..], &lp(digest)].concat()));
         let certs = lp(&lp(&self.cert));
@@ -212,7 +224,8 @@ impl TestSigner {
         let kp =
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.pkcs8, &rng).unwrap();
         let sig = kp.sign(&rng, &signed).unwrap();
-        let sigs = lp(&lp(&[&alg[..], &lp(sig.as_ref())].concat()));
+        let one = lp(&[&alg[..], &lp(sig.as_ref())].concat());
+        let sigs = lp(&one.repeat(n.max(1)));
         let signer = [lp(&signed), sigs, lp(&self.spki)].concat();
         let v2 = lp(&lp(&signer));
         let mut pair = ((v2.len() + 4) as u64).to_le_bytes().to_vec();

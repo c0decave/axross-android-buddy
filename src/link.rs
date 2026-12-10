@@ -636,6 +636,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             run_field: None,
             run_broken: false,
             front_unknown: false,
+            adb_looks: std::collections::VecDeque::new(),
             run_password: String::new(),
             run_app: None,
             typing_last: None,
@@ -755,6 +756,9 @@ struct Supervisor {
     run_broken: bool,
     /// The last look at the window in front did not read (and none recent).
     front_unknown: bool,
+    /// The link's own looks by `dumpsys` (each began, ended), the last
+    /// few: the time input waited behind them is the phone's (C-1).
+    adb_looks: std::collections::VecDeque<(Instant, Instant)>,
     run_password: String,
     /// The app in front when this typing run's first piece went (as looked
     /// at then): a later piece may wait longer only into the same app
@@ -817,14 +821,16 @@ pub const OWN_LOOK_FRESH: Duration = Duration::from_millis(300);
 pub const OWN_LOOK_TYPING: Duration = Duration::from_millis(1200);
 /// A touch held for a look at the window in front ([`Supervisor::touch_look`])
 /// waits at most this long for one; then it is not done.
-const TOUCH_LOOK_WAIT: Duration = Duration::from_secs(1);
+const TOUCH_LOOK_WAIT: Duration = Duration::from_millis(2000);
 /// The front watch keeps looking this long after the last input.
 const FRONT_WATCH_FOR: Duration = Duration::from_secs(5);
-/// `dumpsys window windows`'s time limit.
-const ADB_FRONT_TIMEOUT: Duration = Duration::from_millis(700);
-/// ... and the front watch's look, ahead of input on its own worker (it
-/// holds nothing up): a slow phone's `dumpsys` gets its answer there.
-const ADB_FRONT_WATCH_TIMEOUT: Duration = Duration::from_millis(1500);
+/// `dumpsys window windows`'s time limit - the link's own look's and the
+/// front watch's (ahead of input on its own worker): a slow phone's - an
+/// older one, ADB over Wi-Fi - answers in up to about 1.5 s. The time a
+/// look takes is not counted against input's own limit (the look is the
+/// phone's slowness, not the input's wait: review 0.2.2 confirmation, C-1).
+const ADB_FRONT_TIMEOUT: Duration = Duration::from_millis(1500);
+const ADB_FRONT_WATCH_TIMEOUT: Duration = ADB_FRONT_TIMEOUT;
 /// A look that came stands in for one that did not (a slow phone) for a
 /// typing run's window plus the watch's limit at most; older, the window
 /// in front is not known and nothing goes (L-2). Other input: the watch's
@@ -2020,11 +2026,14 @@ impl Supervisor {
         self.held_since = None;
         let mut held = std::mem::take(&mut self.held).into_iter();
         // (the touch's down first)
+        // (the time held for the look is the phone's, not the touch's wait,
+        // nor that of what came behind it - C-1)
+        let credit = since.elapsed();
         let Some((at, down)) = held.next() else {
             return;
         };
         match verdict {
-            Some(false) => self.cmd_after_look(at, down),
+            Some(false) => self.cmd_after_look(at, down, credit),
             Some(true) => {
                 self.hold_run();
                 self.emit(LinkEvent::Done(
@@ -2045,7 +2054,7 @@ impl Supervisor {
         // (the rest as it came: a refused down's moves and up go nowhere -
         // their down was never done)
         for (at, c) in held {
-            self.cmd_at(at, c);
+            self.cmd_at_after(at, c, credit);
         }
     }
 
@@ -2102,12 +2111,20 @@ impl Supervisor {
             .into_iter()
             .flatten()
             .filter(|l| l.seen.is_some() && l.started.elapsed() < recent)
-            .max_by_key(|l| l.ended)
-            .and_then(|l| l.seen);
-        let known = seen
-            .clone()
-            .or(before)
-            .or_else(|| (!self.foreground.is_empty()).then(|| self.foreground.clone()));
+            .max_by_key(|l| l.ended);
+        // (what was decided is kept with the times of the look it was
+        // decided by: a stand-in's verdict is never reused for longer than
+        // that look's own age allows - its bound is LOOK_KEPT, not more:
+        // review 0.2.2 confirmation, L-d)
+        let (known, started, ended) = match (&seen, &before) {
+            (Some(p), _) => (Some(p.clone()), started, ended),
+            (None, Some(b)) => (b.seen.clone(), b.started, b.ended),
+            (None, None) => (
+                (!self.foreground.is_empty()).then(|| self.foreground.clone()),
+                started,
+                ended,
+            ),
+        };
         let own = match &known {
             Some(p) => p == setup::PACKAGE || p == setup::DEBUG_PACKAGE,
             None => true,
@@ -2117,7 +2134,11 @@ impl Supervisor {
             started,
             ended,
             own,
-            seen,
+            seen: if before.is_some() && seen.is_none() {
+                known
+            } else {
+                seen
+            },
         });
         own
     }
@@ -2144,6 +2165,10 @@ impl Supervisor {
             own: false,
             seen: seen.clone(),
         });
+        if self.adb_looks.len() >= 8 {
+            self.adb_looks.pop_front();
+        }
+        self.adb_looks.push_back((started, ended));
         (seen, started, ended)
     }
 
@@ -2165,6 +2190,12 @@ impl Supervisor {
     /// or comes while the picture is stale is dropped and said - never
     /// done later on whatever the screen shows by then (chaos BUG-15).
     fn cmd_at(&mut self, at: Instant, c: Cmd2) {
+        self.cmd_at_after(at, c, Duration::ZERO);
+    }
+
+    /// [`Supervisor::cmd_at`] for input that was held *credit* for a look
+    /// (the phone's time, not counted as its wait - C-1).
+    fn cmd_at_after(&mut self, at: Instant, c: Cmd2, credit: Duration) {
         // a keyboard report (the HID keyboard) that waited past the limit
         // with keys down: its keys are let go instead - never pressed late
         // on whatever the screen shows by then; a release always goes
@@ -2214,15 +2245,15 @@ impl Supervisor {
                 }
             }
         }
-        self.cmd_after_look(at, c);
+        self.cmd_after_look(at, c, credit);
     }
 
     /// [`Supervisor::cmd_at`] once a touch's look said yes.
-    fn cmd_after_look(&mut self, at: Instant, c: Cmd2) {
+    fn cmd_after_look(&mut self, at: Instant, c: Cmd2, credit: Duration) {
         let began = Instant::now();
         // (nothing the computer types, taps or presses reaches the
         // companion's own switches: 012-security L4)
-        if matches!(
+        let checked = matches!(
             c,
             Cmd2::Tap(..)
                 | Cmd2::LongPress(..)
@@ -2232,8 +2263,10 @@ impl Supervisor {
                 | Cmd2::Text(_)
                 | Cmd2::Paste(_)
                 | Cmd2::Enter { .. }
-        ) && self.own_screen(c.is_typing() && self.run_app.is_some() && !self.run_broken)
-        {
+        );
+        let own =
+            checked && self.own_screen(c.is_typing() && self.run_app.is_some() && !self.run_broken);
+        if own {
             let what = c.input_name().unwrap_or("Input");
             if c.is_typing() || c.ends_run() {
                 self.hold_run();
@@ -2244,9 +2277,18 @@ impl Supervisor {
         let typing = c.is_typing();
         let mut waited = Duration::ZERO;
         if let Some(what) = c.input_name() {
-            // (measured after the look at the screen in front: that look
-            // may wait on the phone too - input is never done late)
-            waited = at.elapsed();
+            // (its wait here, less the time the link spent on its own
+            // looks by `dumpsys` meanwhile - this input's and those of the
+            // input before it: a slow phone's look takes up to
+            // ADB_FRONT_TIMEOUT, the input is done right after the look
+            // that let it go; that much at most is the phone's, never more
+            // - input is never done late: review 0.2.2 confirmation, C-1.
+            // The companion's look is not taken off: its answer can wait
+            // behind anything on the phone - R-3)
+            waited = at
+                .elapsed()
+                .saturating_sub(self.adb_look_time(at).min(ADB_FRONT_TIMEOUT))
+                .saturating_sub(credit);
             // (typing may wait longer where it can only land where it
             // began - TYPING_QUEUE_EXPIRY; everything else: BUG-15's limit)
             let limit = if typing && !self.run_broken && self.typing_may_wait() {
@@ -2308,6 +2350,14 @@ impl Supervisor {
                     .filter(|a| !a.is_empty());
             }
         }
+    }
+
+    /// How long the link's own looks by `dumpsys` took since *at*.
+    fn adb_look_time(&self, at: Instant) -> Duration {
+        self.adb_looks
+            .iter()
+            .map(|(a, b)| b.saturating_duration_since((*a).max(at)))
+            .sum()
     }
 
     fn cmd(&mut self, c: Cmd2) {

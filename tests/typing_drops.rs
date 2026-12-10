@@ -1262,14 +1262,14 @@ fn typing_after_a_dropped_tap_is_held_in_the_fast_mode() {
     g.until(Duration::from_secs(5), "one", |_| {
         joined(&fast_arrivals(&f, id)) == "one "
     });
-    // the look at the window in front takes 1.5 s: a tap after a quiet
-    // while waits for it past its 1 s limit, and is dropped
+    // the look at the window in front takes 4 s (past every limit of a
+    // look: C-1): a tap after a quiet while is dropped
     f.phone(id)
         .lock()
         .unwrap()
         .cmd_delay_ms
-        .insert("dumpsys".into(), 1500);
-    g.for_time(Duration::from_millis(1200));
+        .insert("dumpsys".into(), 4000);
+    g.for_time(Duration::from_millis(3000));
     g.app.sessions[&key].screen.send(Cmd2::Tap(0.5, 0.4));
     g.until(
         Duration::from_secs(8),
@@ -1396,5 +1396,371 @@ fn typing_goes_nowhere_while_the_window_in_front_is_not_known() {
     assert!(
         notices.iter().any(|n| n.contains("could not be read")),
         "{notices:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// review 0.2.2 confirmation, C-1: a slow look after a pause
+// ---------------------------------------------------------------------------
+
+/// The taps done: `input tap` (ADB input), or the fast mode's touches.
+fn taps_done(f: &FakeServer, id: u64, fast: bool) -> usize {
+    if fast {
+        touches(f, id)
+    } else {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .input_log
+            .iter()
+            .filter(|(_, w)| w.starts_with("tap "))
+            .count()
+    }
+}
+
+/// A phone whose look at the window in front (`dumpsys window windows`)
+/// takes *look_ms* (an older phone, ADB over Wi-Fi): a click into the view
+/// after a pause of 3 s, then typing - three times. Every click and every
+/// key goes, and typing is never held. Then the companion's own screen in
+/// front: a click and typing after a pause - nothing goes.
+fn click_after_a_pause(fast: bool, look_ms: u64, serial_no: &str) {
+    let what = format!(
+        "{}, look {look_ms} ms",
+        if fast { "fast mode" } else { "ADB input" }
+    );
+    if fast {
+        fixture_decoder();
+        helper_jar();
+    }
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    if fast {
+        p.bench = Some(BenchScreen::new(270, 600, 8));
+    }
+    p.cmd_delay_ms.insert("dumpsys".into(), look_ms);
+    p.dumpsys
+        .insert("window windows".into(), TERMUX_FRONT.into());
+    let id = f.add_phone(serial_no, p);
+    let mut g = Gui::new(&f);
+    let key = g.start(fast);
+    g.until(Duration::from_secs(30), "a picture", |a| {
+        let s = &a.sessions[&key].screen;
+        s.has_picture() && (!fast || s.state == LinkState::Streaming)
+    });
+    let arrived = |f: &FakeServer| {
+        joined(&if fast {
+            fast_arrivals(f, id)
+        } else {
+            adb_arrivals(f, id)
+        })
+    };
+    let mut want = String::new();
+    let mut notices: Vec<String> = Vec::new();
+    let mut held = false;
+    let watch = |g: &mut Gui, notices: &mut Vec<String>, held: &mut bool| {
+        let s = &g.app.sessions[&key].screen;
+        *held |= s.typing_held;
+        if let Some((n, _)) = &s.notice
+            && !notices.contains(n)
+        {
+            notices.push(n.clone());
+        }
+    };
+    for round in 0..3 {
+        // (the pause: the front watch has no recent look any more)
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(3000) {
+            g.frame();
+            watch(&mut g, &mut notices, &mut held);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let taps = taps_done(&f, id, fast);
+        focus_view(&mut g, &key);
+        let word = format!("hello{round} ");
+        g.events = vec![egui::Event::Text(word.clone())];
+        g.frame();
+        want.push_str(&word);
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(8)
+            && (arrived(&f) != want || taps_done(&f, id, fast) == taps)
+        {
+            g.frame();
+            watch(&mut g, &mut notices, &mut held);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            taps_done(&f, id, fast) > taps,
+            "{what}: the click after a pause was not done ({notices:?})"
+        );
+        assert_eq!(
+            arrived(&f),
+            want,
+            "{what}: typing after the click ({notices:?})"
+        );
+    }
+    assert!(!held, "{what}: typing was held ({notices:?})");
+    assert!(
+        !notices
+            .iter()
+            .any(|n| n.contains("could not") || n.contains("not typed")),
+        "{what}: {notices:?}"
+    );
+    // the companion's own screen in front, its look as slow: after a
+    // pause, nothing clicked or typed goes there
+    let own = format!(
+        "  mCurrentFocus=Window{{9 u0 {}/{}.MainActivity}}\n",
+        buddy_companion::setup::PACKAGE,
+        buddy_companion::setup::PACKAGE
+    );
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .dumpsys
+        .insert("window windows".into(), own);
+    g.for_time(Duration::from_millis(3000));
+    let taps = taps_done(&f, id, fast);
+    focus_view(&mut g, &key);
+    g.events = vec![egui::Event::Text("secret".into())];
+    g.frame();
+    g.for_time(Duration::from_millis(4000));
+    assert_eq!(
+        taps_done(&f, id, fast),
+        taps,
+        "{what}: a click landed on the companion's own screen"
+    );
+    assert!(
+        !arrived(&f).contains("secret"),
+        "{what}: typed into the companion's own screen"
+    );
+}
+
+#[test]
+fn a_click_after_a_pause_on_a_phone_with_a_900_ms_look_loses_nothing_by_adb_input() {
+    let _s = serial();
+    click_after_a_pause(false, 900, "SLOWLOOKA9");
+}
+
+#[test]
+fn a_click_after_a_pause_on_a_phone_with_a_1200_ms_look_loses_nothing_by_adb_input() {
+    let _s = serial();
+    click_after_a_pause(false, 1200, "SLOWLOOKA12");
+}
+
+#[test]
+fn a_click_after_a_pause_on_a_phone_with_a_900_ms_look_loses_nothing_in_the_fast_mode() {
+    let _s = serial();
+    click_after_a_pause(true, 900, "SLOWLOOKF9");
+}
+
+#[test]
+fn a_click_after_a_pause_on_a_phone_with_a_1200_ms_look_loses_nothing_in_the_fast_mode() {
+    let _s = serial();
+    click_after_a_pause(true, 1200, "SLOWLOOKF12");
+}
+
+// ---------------------------------------------------------------------------
+// review 0.2.2 confirmation: the mutation survivors' tests
+// ---------------------------------------------------------------------------
+
+/// The fast mode streaming on a phone with *front* in front; its key.
+fn fast_phone(serial_no: &str, front: &str) -> (FakeServer, u64, Gui, DeviceKey) {
+    fixture_decoder();
+    helper_jar();
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    p.bench = Some(BenchScreen::new(270, 600, 8));
+    p.dumpsys.insert("window windows".into(), front.into());
+    let id = f.add_phone(serial_no, p);
+    let mut g = Gui::new(&f);
+    let key = g.start(true);
+    g.until(Duration::from_secs(20), "the fast mode streams", |a| {
+        let s = &a.sessions[&key].screen;
+        s.state == LinkState::Streaming && s.has_picture()
+    });
+    g.for_time(Duration::from_millis(300));
+    (f, id, g, key)
+}
+
+/// Frames for *d*, every notice the view shows gathered.
+fn frames_noting(g: &mut Gui, key: &DeviceKey, d: Duration, notices: &mut Vec<String>) {
+    let t = Instant::now();
+    while t.elapsed() < d {
+        g.frame();
+        if let Some((n, _)) = &g.app.sessions[key].screen.notice
+            && !notices.contains(n)
+        {
+            notices.push(n.clone());
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+/// M19 (release L-2, touches): a touch while the look at the window in
+/// front fails - and no look read recently - is not done: it could be the
+/// companion's own screen.
+#[test]
+fn a_touch_while_the_window_in_front_is_not_known_is_not_done() {
+    use axross_android_buddy::link::{Cmd2, TouchPhase};
+    let _s = serial();
+    let (f, id, mut g, key) = fast_phone("TOUCHUNK", TERMUX_FRONT);
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .cmd_delay_ms
+        .insert("dumpsys".into(), 4000);
+    // (long enough for any look read before to age out)
+    g.for_time(Duration::from_millis(4500));
+    let before = touches(&f, id);
+    let s = &g.app.sessions[&key].screen;
+    s.send(Cmd2::Touch(TouchPhase::Down, 0.5, 0.5));
+    s.send(Cmd2::Touch(TouchPhase::Up, 0.5, 0.5));
+    let mut notices = Vec::new();
+    frames_noting(&mut g, &key, Duration::from_secs(5), &mut notices);
+    assert_eq!(
+        touches(&f, id),
+        before,
+        "a touch with the window in front not known: {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("could not be read") || n.contains("could not be looked at")),
+        "{notices:?}"
+    );
+}
+
+/// M15 (2b5922a's bound): inside a running typing run, a look that stops
+/// coming stands in for the next ones only as long as LOOK_KEPT (2.7 s
+/// from its start) - after that a piece is not typed, and that is said.
+#[test]
+fn a_running_run_stops_typing_when_its_last_look_is_too_old() {
+    let _s = serial();
+    let (f, id, mut g, key) = fast_phone("KEPTBOUND", TERMUX_FRONT);
+    focus_view(&mut g, &key);
+    g.for_time(Duration::from_millis(500));
+    g.events = vec![egui::Event::Text("go ".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "the run's first piece", |_| {
+        joined(&fast_arrivals(&f, id)) == "go "
+    });
+    // the look stops coming (4 s: past every limit); the run goes on, a
+    // letter every 2 s (each after the link's own look for the one before
+    // has timed out: none waits behind another)
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .cmd_delay_ms
+        .insert("dumpsys".into(), 4000);
+    let switched = Instant::now();
+    // (letters not in "go ")
+    let letters: Vec<char> = ('A'..='D').collect();
+    let mut notices = Vec::new();
+    let mut late = Vec::new();
+    for c in &letters {
+        if switched.elapsed() > Duration::from_millis(3500) {
+            late.push(*c);
+        }
+        g.events = vec![egui::Event::Text(c.to_string())];
+        frames_noting(&mut g, &key, Duration::from_millis(2000), &mut notices);
+    }
+    frames_noting(&mut g, &key, Duration::from_secs(6), &mut notices);
+    let got = joined(&fast_arrivals(&f, id));
+    eprintln!("arrived {got:?}; typed late {late:?}; notices {notices:?}");
+    assert!(!late.is_empty());
+    assert!(
+        !got.chars().any(|c| late.contains(&c)),
+        "typed {got:?} with the last look older than its bound (late: {late:?})"
+    );
+    assert!(
+        notices.iter().any(|n| n.contains("could not be read")),
+        "{notices:?}"
+    );
+}
+
+/// M17 (release L-5): a tap that was not done (ADB's `input` failed)
+/// chose nothing - typing after it would go to the field before: held.
+#[test]
+fn typing_after_a_tap_that_failed_is_held() {
+    use axross_android_buddy::link::Cmd2;
+    let _s = serial();
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    p.dumpsys
+        .insert("window windows".into(), TERMUX_FRONT.into());
+    let id = f.add_phone("TAPFAILS", p);
+    let mut g = Gui::new(&f);
+    let key = g.start(false);
+    g.until(Duration::from_secs(30), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    focus_view(&mut g, &key);
+    g.for_time(Duration::from_millis(500));
+    g.events = vec![egui::Event::Text("one ".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "one", |_| {
+        joined(&adb_arrivals(&f, id)) == "one "
+    });
+    f.phone(id).lock().unwrap().input_fails = true;
+    g.app.sessions[&key].screen.send(Cmd2::Tap(0.5, 0.4));
+    g.until(
+        Duration::from_secs(5),
+        "the tap not done, typing held",
+        |a| a.sessions[&key].screen.typing_held,
+    );
+    f.phone(id).lock().unwrap().input_fails = false;
+    g.events = vec![egui::Event::Text("two".into())];
+    g.frame();
+    g.for_time(Duration::from_millis(1500));
+    assert_eq!(
+        joined(&adb_arrivals(&f, id)),
+        "one ",
+        "typed after a failed tap"
+    );
+    assert!(g.app.sessions[&key].screen.typing_held);
+}
+
+/// M11 (release L-3): a keyboard report (the HID keyboard) with a key down
+/// that waited past the 1 s limit - behind a tap whose look took 1.3 s -
+/// is let go instead: the key is never pressed late.
+#[test]
+fn a_late_hid_key_report_is_sent_as_let_go() {
+    use axross_android_buddy::link::{Cmd2, HidCmd};
+    let _s = serial();
+    let (f, id, mut g, key) = fast_phone("HIDLATE", TERMUX_FRONT);
+    let reports = |f: &FakeServer| -> Vec<Vec<u8>> {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .mirror
+            .controls_at
+            .iter()
+            .filter(|(_, t, b)| *t == 12 && b.len() > 2)
+            .map(|(_, _, b)| b[2..].to_vec())
+            .collect()
+    };
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::Hid(HidCmd::Keyboard(true)));
+    g.for_time(Duration::from_millis(500));
+    // (the look slow, and none recent: the tap's own look holds the link)
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .cmd_delay_ms
+        .insert("dumpsys".into(), 1300);
+    g.for_time(Duration::from_millis(6000));
+    let mut down = [0u8; 8];
+    down[2] = 4; // 'a'
+    let s = &g.app.sessions[&key].screen;
+    s.send(Cmd2::Tap(0.5, 0.4));
+    s.send(Cmd2::Hid(HidCmd::Report(down)));
+    g.until(Duration::from_secs(6), "the report", |_| {
+        !reports(&f).is_empty()
+    });
+    g.for_time(Duration::from_millis(500));
+    let got = reports(&f);
+    assert!(
+        got.iter().all(|r| r.iter().all(|b| *b == 0)),
+        "a key pressed late: {got:?}"
     );
 }

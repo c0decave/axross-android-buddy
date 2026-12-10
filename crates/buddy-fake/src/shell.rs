@@ -649,6 +649,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         }
         // (the phone's input: recorded in `commands`; a lock screen, when
         // the phone has one, takes it)
+        "input" if ph.lock().unwrap().input_fails => {
+            sink.err(b"java.lang.SecurityException: Injecting input events requires the caller to have INJECT_EVENTS\n")?;
+            Ok(1)
+        }
         "input" => {
             // (a bench screen shows the touch: tap-to-photon)
             if let Some(b) = ph.lock().unwrap().bench.clone() {
@@ -1553,7 +1557,12 @@ fn sha256sum(
                 match p.resolve(&a) {
                     // (a path whose digest lies: a copy a verification must
                     // refuse)
-                    Some((_, Node::File { data, .. })) if p.sha_lies.contains(&a) => {
+                    Some((_, Node::File { data, .. }))
+                        if p.sha_lies.contains(&a)
+                            || p.sha_lies_containing
+                                .iter()
+                                .any(|c| a.windows(c.len()).any(|w| w == c.as_slice())) =>
+                    {
                         let mut d = data.clone();
                         d.push(b'!');
                         Some(d)
@@ -1817,12 +1826,23 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
         "uninstall" | "clear" => {
             let name = args.last().map(|a| s(a)).unwrap_or_default();
             if sub == "uninstall" {
-                let (delay, fails) = {
+                let (delay, fails, lost) = {
                     let p = ph.lock().unwrap();
-                    (p.uninstall_delay_ms, p.uninstall_fails.contains(&name))
+                    (
+                        p.uninstall_delay_ms,
+                        p.uninstall_fails.contains(&name),
+                        p.uninstall_lost,
+                    )
                 };
                 if delay > 0 {
                     std::thread::sleep(std::time::Duration::from_millis(delay));
+                }
+                // (the answer lost on the way: the connection ends with none)
+                if lost {
+                    return Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        "answer lost",
+                    ));
                 }
                 if fails {
                     sink.out(b"Failure [DELETE_FAILED_DEVICE_POLICY_MANAGER]\n")?;

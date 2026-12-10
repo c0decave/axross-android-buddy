@@ -1071,7 +1071,10 @@ fn the_next_release_is_installed_and_trusted_without_a_new_pin() {
 
 /// A newer release whose signed sums the check verified is known at once,
 /// before anything of it is downloaded: a companion installed another way
-/// (an APK fetched from GitHub by hand) is a released build.
+/// (an APK fetched from GitHub by hand) is a released build - once its
+/// certificate is checked too. Until then it is known by its sums only
+/// (review 0.2.2 confirmation, C-3: both keys); the download's check of
+/// the APK makes it a fully known release.
 #[test]
 fn a_checked_release_is_known_before_its_download() {
     use buddy_companion::setup::{self, NEEDED_RELEASE as CARRIED};
@@ -1084,12 +1087,116 @@ fn a_checked_release_is_known_before_its_download() {
     let apk = w.publish(Publish::good(&v));
     let digest = hex(&sha256(&apk));
     assert_eq!(setup::release_of(&digest), None, "known before the check");
+    assert_eq!(
+        setup::release_by_sums(&digest),
+        None,
+        "known before the check"
+    );
     let offer = w.check().unwrap().expect("offered");
     assert_eq!(offer.version.to_string(), v);
-    // (nothing downloaded: only the check)
+    // (nothing downloaded: only the check - its sums, not its certificate)
     assert_eq!(
-        setup::release_of(&digest),
+        setup::release_by_sums(&digest),
         Some(v.as_str()),
         "the checked release's APK is not known"
     );
+    assert_eq!(
+        setup::release_of(&digest),
+        None,
+        "trusted by its sums alone, its certificate unchecked"
+    );
+    // the download checks the APK's certificate: both keys
+    w.download(&offer).expect("the download");
+    assert_eq!(setup::release_of(&digest), Some(v.as_str()));
+    assert_eq!(setup::release_by_sums(&digest), None);
+}
+
+/// Review 0.2.2 confirmation, L-f: a release on this program's deny-list
+/// (withdrawn) is never offered, though its signed sums check out.
+#[test]
+fn a_withdrawn_release_is_not_offered() {
+    use buddy_companion::setup::NEEDED_RELEASE as CARRIED;
+    let Some(Version(a, b, c)) = Version::parse(CARRIED) else {
+        panic!("NEEDED_RELEASE {CARRIED}")
+    };
+    let v = Version(a, b, c + 4).to_string();
+    let w = World::new("withdrawn");
+    let apk = w.publish(Publish::good(&v));
+    // SAFETY: this digest is this test's alone (no other reads it)
+    unsafe { std::env::set_var("BUDDY_HELPER_APK_TEST_DENY", hex(&sha256(&apk))) };
+    let got = w.check();
+    unsafe { std::env::remove_var("BUDDY_HELPER_APK_TEST_DENY") };
+    let why = got.expect_err("a withdrawn release was offered");
+    assert!(why.contains("withdrawn"), "{why}");
+}
+
+/// Review 0.2.2 confirmation, M18 (release L-9): Update clicked while an
+/// install of the companion from the Companion tab still runs on that
+/// phone - nothing is started beside it (two would race), and that is
+/// said; once it has ended, Update goes.
+#[test]
+fn update_beside_a_running_install_from_the_tab_waits() {
+    let w = World::new("busy");
+    let new = w.publish(Publish::good("0.3.1"));
+    let f = FakeServer::start();
+    let id = f.add_phone(
+        "BUSY1",
+        phone_with(&signed_apk(&w.signer, "0.2.0"), "0.2.0"),
+    );
+    let mut h = harness(f.addr, w.testing(), Default::default());
+    open_tab(&mut h);
+    steps(&mut h, 3);
+    h.get_by_label("Check now").click();
+    until(&mut h, "the update offered", |a| {
+        let key = a.selected.clone().unwrap();
+        matches!(
+            a.companion_update.decision(&key),
+            Some(Decision::Update { .. })
+        )
+    });
+    steps(&mut h, 3);
+    // (an install from the tab at work on this phone)
+    let key = {
+        let a = h.state_mut().as_mut().unwrap();
+        let key = a.selected.clone().unwrap();
+        a.companion_busy.insert(key.clone());
+        key
+    };
+    steps(&mut h, 2);
+    h.get_by_label("Update").click();
+    steps(&mut h, 3);
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(2) {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let a = h.state().as_ref().unwrap();
+    assert!(!installed(&f, id, &new), "updated beside the tab's install");
+    assert!(
+        a.companion_update
+            .phones
+            .values()
+            .all(|p| p.result.is_none()),
+        "an update was started"
+    );
+    let notice = a.sessions[&key].notice.clone();
+    assert!(
+        notice
+            .as_ref()
+            .is_some_and(|(n, _)| n.contains("being installed from this tab")),
+        "{notice:?}"
+    );
+    // the tab's install ended: Update goes
+    h.state_mut().as_mut().unwrap().companion_busy.remove(&key);
+    steps(&mut h, 2);
+    h.get_by_label("Update").click();
+    until(&mut h, "updated", |a| {
+        a.companion_update
+            .phones
+            .values()
+            .any(|p| p.result.as_ref().is_some_and(|r| r.is_ok()))
+    });
+    assert!(installed(&f, id, &new));
+    drop(h);
+    f.close_streams(None);
 }

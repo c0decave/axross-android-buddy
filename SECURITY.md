@@ -514,7 +514,14 @@ uninstalled on the phone first, and nothing is done. A verified release is
 kept in the cache folder (0700, files 0600) and its signature and files
 are checked again before every use. The helpers' jars listed in the
 signed `SHA256SUMS` of the companion release on a phone are trusted for
-that phone. The automatic update is off until it is turned on; it takes a
+that phone. A release whose signed `SHA256SUMS` the check verified is
+known from then on - before anything of it is downloaded - but by its sums
+only: a phone with its APK is trusted (the live view, Messages, its
+helpers) only once that APK's signing certificate, read back from the
+phone, is the pinned one too. Both keys, always: the release key alone
+never makes an APK of another certificate a release (0.2.2 confirmation
+review, C-3). A release on the program's deny-list is never offered, nor
+trusted on a phone. The automatic update is off until it is turned on; it takes a
 kept, verified release only, and never while the live view or Messages
 uses the companion (it waits until they stop).
 

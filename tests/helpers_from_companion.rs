@@ -67,6 +67,12 @@ struct Apks {
     /// Pinned as 0.4.6, the pinned certificate - and on the deny-list
     /// (BUDDY_HELPER_APK_TEST_DENY).
     denied: Vec<u8>,
+    /// 0.4.7, the pinned certificate, not pinned: known by its signed
+    /// sums only (setup::add_verified_sums) in one test.
+    sums_ok: Vec<u8>,
+    /// 0.4.8, another certificate, not pinned: its digest in signed sums
+    /// (setup::add_verified_sums) in one test - C-3.
+    sums_foreign: Vec<u8>,
 }
 
 fn apk(s: &TestSigner, version: &str, helpers: bool) -> Vec<u8> {
@@ -115,6 +121,8 @@ fn apks() -> &'static Apks {
             sums: apk_with(&signer, "0.4.1-sums", Some("0.4.1")),
             readback: apk_with(&signer, "0.4.5", Some("0.4.5")),
             denied: apk_with(&signer, "0.4.6", Some("0.4.6")),
+            sums_ok: apk_with(&signer, "0.4.7", Some("0.4.7")),
+            sums_foreign: apk_with(&stranger, "0.4.8", Some("0.4.8")),
         };
         let cert = ring::digest::digest(&ring::digest::SHA256, &signer.cert);
         let cert: String = cert.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -444,6 +452,57 @@ fn a_helper_older_than_the_pinned_jar_is_not_run_from_the_apk() {
             .starts_with("/data/local/tmp/axross-adb-mirror-")
     );
     placed.remove(&dev, Duration::from_secs(3));
+}
+
+/// Review 0.2.2 confirmation, C-3: a release known by its signed
+/// SHA256SUMS only (registered at the update check, before any download)
+/// is trusted on a phone only once that APK's certificate is checked there:
+/// both keys, always. An APK of another certificate whose digest is in
+/// signed sums is no release, and the companion's setup refuses it.
+#[test]
+fn a_release_known_by_its_sums_alone_needs_its_certificate() {
+    use buddy_companion::setup::{self, SetupError, Trust};
+    let _s = serial();
+    let a = apks();
+    let digest = |apk: &[u8]| -> [u8; 32] {
+        ring::digest::digest(&ring::digest::SHA256, apk)
+            .as_ref()
+            .try_into()
+            .unwrap()
+    };
+    setup::add_verified_sums("0.4.7", digest(&a.sums_ok), Vec::new());
+    setup::add_verified_sums("0.4.8", digest(&a.sums_foreign), Vec::new());
+    // (known by the sums - not as a release yet)
+    for (apk, v) in [(&a.sums_ok, "0.4.7"), (&a.sums_foreign, "0.4.8")] {
+        assert_eq!(setup::release_of(&sha256_hex(apk)), None, "{v}");
+        assert_eq!(setup::release_by_sums(&sha256_hex(apk)), Some(v));
+    }
+    helper_source::install_cert_check();
+    let f = FakeServer::start();
+    let find = |serial: &str, apk: &[u8]| {
+        let id = f.add_phone(serial, phone(Some(apk)));
+        setup::find(&device(&f, serial, id), Trust::default())
+    };
+    // the pinned certificate: a release
+    let ok = find("HSUM1", &a.sums_ok).expect("the checked APK");
+    assert_eq!(ok.release, Some("0.4.7"));
+    // another certificate: refused, though its digest is in signed sums
+    match find("HSUM2", &a.sums_foreign) {
+        Err(SetupError::NotTrusted { sha256 }) => {
+            assert_eq!(sha256, sha256_hex(&a.sums_foreign))
+        }
+        other => panic!("a foreign certificate was taken: {other:?}"),
+    }
+    assert_eq!(setup::release_of(&sha256_hex(&a.sums_foreign)), None);
+    // (nor is its helper run)
+    let id = f.add_phone("HSUM3", phone(Some(&a.sums_foreign)));
+    let why = helper_source::from_companion(
+        &device(&f, "HSUM3", id),
+        &axross_android_buddy::fastmode::HELPER,
+        &Cancel::new(),
+    )
+    .unwrap_err();
+    assert!(why.contains("another certificate"), "{why}");
 }
 
 /// Review L4: a helper from the APK that refuses what this build asks (a

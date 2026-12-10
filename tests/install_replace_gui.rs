@@ -24,6 +24,15 @@ type State = Option<App>;
 
 const PKG: &str = "org.example.notes";
 
+/// The tests that replace PKG, one at a time: the replaces at work are one
+/// list for the process (install_check::replacing), which the quit
+/// question's test reads (review 0.2.2 confirmation, C-2).
+static REPLACES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn replaces_turn() -> std::sync::MutexGuard<'static, ()> {
+    REPLACES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// How many times the expected time a wait may take (a busy runner, as
 /// tests/gui.rs's).
 const WAIT_SLACK: u32 = 4;
@@ -165,6 +174,7 @@ fn notice(h: &Harness<'_, State>) -> String {
 
 #[test]
 fn another_signer_is_asked_cancel_changes_nothing_and_the_confirm_replaces() {
+    let _turn = replaces_turn();
     let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
     let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone(
@@ -352,6 +362,7 @@ fn several_held_installs_are_asked_one_after_another_and_skipped_at_once() {
 /// click only after its dwell, and only one whose press began after.
 #[test]
 fn a_double_click_answers_one_question_only() {
+    let _turn = replaces_turn();
     let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
     let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone(
@@ -504,6 +515,7 @@ fn skip_all_leaves_another_phones_questions() {
 /// system CA's text.
 #[test]
 fn quitting_during_a_replace_says_what_it_would_leave() {
+    let _turn = replaces_turn();
     let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
     let f = FakeServer::start().with_small_buffers();
     let mut phone = Phone::new("Pixel_9").with_app(&[base(PKG, 5, &a)], &[0]);
@@ -517,14 +529,15 @@ fn quitting_during_a_replace_says_what_it_would_leave() {
     asked(&mut h);
     // (the backup on)
     h.get_by_label("Uninstall old, then install").click();
-    until(&mut h, "the uninstall under way", |_| {
+    // (this replace's own entry: PKG, its backup made, its uninstall sent)
+    let mine = || {
         axross_android_buddy::install_check::replacing()
-            .iter()
-            .any(|r| r.package == PKG && r.uninstalled)
-    });
-    let backup = axross_android_buddy::install_check::replacing()[0]
-        .backup
-        .clone()
+            .into_iter()
+            .find(|r| r.package == PKG && r.uninstalled && r.backup.is_some())
+    };
+    until(&mut h, "the uninstall under way", |_| mine().is_some());
+    let backup = mine()
+        .and_then(|r| r.backup)
         .expect("backed up before the uninstall");
     let ctx = h.ctx.clone();
     app_mut(&mut h).request_quit(&ctx);

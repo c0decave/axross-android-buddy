@@ -53,7 +53,12 @@ this program carries.
   the phone and each copy's SHA-256 compared with the checked file -
   only after that, and the backup, comes the uninstall; the install that
   follows is a new one, from those very copies (nothing waits across the
-  uninstall). What Android can still refuse after that (a full phone, a
+  uninstall). A v1 (JAR) signature is checked as present, not verified -
+  Android verifies it, and refuses an invalid one only at the install;
+  an APK with no targetSdk is judged by its minSdk (Android's own
+  default), and a signing block with no v2 or v3 signer as one without a
+  block. Copies a quit left behind are removed by the buddy's sweep of its
+  files on the phone once they are an hour old. What Android can still refuse after that (a full phone, a
   policy) is said with the backup's folder. `pm uninstall -k` is not offered: where it could keep
   the data an update in place does that, and over another signer or an
   older version Android refuses the install anyway.
@@ -194,9 +199,19 @@ order:
   companion's own screen that taps and keys have (012-security L4): now
   checked too, from the front watch's look (ended within 300 ms, as for
   taps) - never waited for on the link's thread. A stroke without a fresh
-  look waits for the next one (at most 1 s; everything after it waits
+  look waits for the next one (at most 2 s; everything after it waits
   behind it, nothing overtakes it); on the companion's own screen nothing
   of it is done, said.
+- **A look that does not come** is never taken as "not the companion's
+  screen": nothing is typed or tapped, said ("the window in front could
+  not be read"). A phone whose look takes 0.7-1.5 s (an older phone, ADB
+  over Wi-Fi) still works: the link's own look by `dumpsys` waits up to
+  1.5 s, as the front watch's, and the time input waited behind such
+  looks counts as the phone's (up to 1.5 s), not as the input's own wait
+  (still at most 1 s); a touch waits up to 2 s for its look. Inside a typing run a look
+  that did not come in time is stood in for by the last one that did,
+  begun at most 2.7 s before - a verdict kept from such a look is never
+  reused past that bound.
 - **With 0.2.1** (before this release): type into the side panel's "Text:"
   field and press "Type", or paste with Ctrl+V - each goes as one piece; or
   use the fast mode with "Keyboard as a real keyboard (HID)", whose keys go
@@ -253,7 +268,11 @@ latency settings (companion branch `low-latency-mirror`).
 - The daily check of the companion's releases knows a newer release as
   soon as its signed `SHA256SUMS` verifies, before anything of it is
   downloaded: a companion installed another way (an APK fetched from
-  GitHub by hand) is recognised as a released build.
+  GitHub by hand) is recognised as a released build - once that APK's
+  signing certificate, read back from the phone, is the pinned one too:
+  the release key alone never makes an APK of another certificate a
+  release. A release on the program's deny-list is never offered or
+  trusted on a phone.
 - The companion the release ships and the live view needs is **0.4.1**
   (`setup::NEEDED_RELEASE`) - its low-latency screen encoder and faster
   key-frame recovery - pinned by its APK's SHA-256; the three helpers'

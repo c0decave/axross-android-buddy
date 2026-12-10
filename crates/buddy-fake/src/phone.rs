@@ -198,6 +198,13 @@ pub struct Phone {
     /// Each `pm uninstall` takes this long (ms): a batch cancelled while
     /// it runs.
     pub uninstall_delay_ms: u64,
+    /// `pm uninstall`'s answer lost: the connection ends with none (here
+    /// before the uninstall - the buddy cannot tell either way).
+    pub uninstall_lost: bool,
+    /// `input` (taps, keys, text over ADB) fails with an error.
+    pub input_fails: bool,
+    /// `sha256sum` lies for every path that contains one of these.
+    pub sha_lies_containing: Vec<Vec<u8>>,
     /// An install session's `-r` and `-d`.
     pub session_flags: BTreeMap<u64, (bool, bool)>,
     /// `dd` reads (the install's check reads an APK in place).
@@ -526,6 +533,9 @@ impl Phone {
             uninstalls: Vec::new(),
             uninstall_fails: BTreeSet::new(),
             uninstall_delay_ms: 0,
+            uninstall_lost: false,
+            input_fails: false,
+            sha_lies_containing: Vec::new(),
             session_flags: BTreeMap::new(),
             dd_reads: 0,
             tools: Default::default(),

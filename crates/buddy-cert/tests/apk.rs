@@ -99,3 +99,20 @@ fn another_signers_certificate_is_not_taken() {
             .contains("no APK Signing Block")
     );
 }
+
+/// Review 0.2.2 release, L-8 (mutation M7): a signer that lists its
+/// signature algorithm twice is refused - each listing would have the
+/// whole APK read once more.
+#[test]
+fn a_signature_listed_twice_is_refused() {
+    use buddy_fake::zipw::{File, TestSigner};
+    let s = TestSigner::new("twice");
+    let files = [File {
+        name: "AndroidManifest.xml",
+        data: b"a manifest",
+        deflate: false,
+    }];
+    assert!(buddy_cert::apk::verify(&s.sign(&files)).is_ok());
+    let e = buddy_cert::apk::verify(&s.sign_n(&files, 2)).unwrap_err();
+    assert!(e.contains("listed twice"), "{e}");
+}

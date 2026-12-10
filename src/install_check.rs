@@ -618,6 +618,9 @@ fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<Ve
             .unwrap_or_default()
     };
     let sdk = prop("ro.build.version.sdk").parse::<u32>().ok();
+    // (no targetSdkVersion: Android takes minSdkVersion - review 0.2.2
+    // confirmation, L-a; neither read: not judged here, Android says)
+    let target = new.target_sdk.or(new.min_sdk);
     let mut sums = Vec::new();
     for f in &l.files {
         // (read as it is hashed and verified: never whole in memory, however
@@ -633,7 +636,12 @@ fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<Ve
             // no v2/v3 signature: a v1 one, or none at all - what Android
             // refuses only once the old app is gone (review 0.2.2
             // release, M-1)
-            Err(e) if e.contains("no APK Signing Block") => {
+            // (a signing block without a v2/v3 signer - padding, a source
+            // stamp, a v3.1 one only - is the same: L-b)
+            Err(e)
+                if e.contains("no APK Signing Block")
+                    || e.contains("no v2 or v3 signature in the signing block") =>
+            {
                 let v1 = crate::apkinfo::inspect_local(f).is_ok_and(|m| m.v1);
                 if !v1 {
                     return Err(
@@ -641,7 +649,7 @@ fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<Ve
                             .into(),
                     );
                 }
-                if let (Some(t), Some(s)) = (new.target_sdk, sdk)
+                if let (Some(t), Some(s)) = (target, sdk)
                     && t >= 30
                     && s >= 30
                 {
@@ -669,7 +677,7 @@ fn check_new(dev: &Device, l: &Local, new: &NewApp, asked: &NewApp) -> Result<Ve
                 .into(),
         );
     }
-    if let (Some(t), Some(s)) = (new.target_sdk, sdk)
+    if let (Some(t), Some(s)) = (target, sdk)
         && t < 23
         && s >= 34
     {
@@ -804,6 +812,8 @@ pub fn carry_out(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replacing {
     pub package: String,
+    /// Its APKs are to be backed up before the uninstall (asked).
+    pub backup_wanted: bool,
     /// Where its APKs were backed up (once they are).
     pub backup: Option<PathBuf>,
     /// The uninstall was sent: the app may be gone from the phone.
@@ -823,18 +833,51 @@ pub fn replacing() -> Vec<Replacing> {
         .collect()
 }
 
+impl Replacing {
+    /// What quitting now would leave, by the step it is at - never "backed
+    /// up" before it is, nor a backup that was not asked for (review 0.2.2
+    /// confirmation, L-e).
+    pub fn quit_words(&self) -> String {
+        let backup = match &self.backup {
+            Some(d) => format!(
+                " Its APKs are backed up in {} - install them from there to get the old version back.",
+                d.display()
+            ),
+            None if self.uninstalled => " No backup of it was made.".to_owned(),
+            None => String::new(),
+        };
+        if self.uninstalled {
+            format!(
+                "{} is being replaced: its old version is uninstalled already, and the new one is not installed yet. Quitting now leaves the phone without the app.{backup} Let it finish: it takes a moment.",
+                self.package
+            )
+        } else {
+            format!(
+                "{} is being replaced: the new APK is being checked and copied to the phone{}. Its old version is still installed - quitting now stops the replace before anything is uninstalled.{backup}",
+                self.package,
+                if self.backup_wanted && self.backup.is_none() {
+                    ", then the old version is backed up"
+                } else {
+                    ""
+                }
+            )
+        }
+    }
+}
+
 /// A replace's entry in [`REPLACING`], gone when it ends.
 struct ReplaceNote(u64);
 
 impl ReplaceNote {
     // gui-worker: uninstall_first's
-    fn new(package: &str) -> ReplaceNote {
+    fn new(package: &str, backup_wanted: bool) -> ReplaceNote {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         REPLACING.lock().unwrap_or_else(|e| e.into_inner()).push((
             id,
             Replacing {
                 package: package.to_owned(),
+                backup_wanted,
                 backup: None,
                 uninstalled: false,
             },
@@ -945,7 +988,7 @@ fn uninstall_first(
 ) -> Result<String, AdbError> {
     let pkg = held.package();
     let nothing = |what: String| AdbError::Fail(format!("{what} - nothing was uninstalled"));
-    let note = ReplaceNote::new(pkg);
+    let note = ReplaceNote::new(pkg, backup.is_some());
     // the new APK(s) here, checked
     let l = local(dev, &held.src, cancel)
         .map_err(|e| nothing(format!("the new APK could not be read ({e})")))?;
@@ -1306,5 +1349,39 @@ mod tests {
             panic!("another user's copy: an uninstall offered");
         };
         assert!(why.contains("user 10"), "{why}");
+    }
+
+    /// Review 0.2.2 confirmation, L-e: the quit question says "backed up"
+    /// only once the backup is made, and a backup only where one was asked.
+    #[test]
+    fn the_quit_words_follow_the_replaces_step() {
+        let mut r = Replacing {
+            package: "org.example.notes".into(),
+            backup_wanted: true,
+            backup: None,
+            uninstalled: false,
+        };
+        let w = r.quit_words();
+        assert!(w.contains("then the old version is backed up"), "{w}");
+        assert!(!w.contains("backed up in"), "{w}");
+        assert!(w.contains("still installed"), "{w}");
+        r.backup_wanted = false;
+        assert!(!r.quit_words().contains("backed up"), "{}", r.quit_words());
+        r.backup_wanted = true;
+        r.backup = Some(PathBuf::from("/backups/org.example.notes-5"));
+        let w = r.quit_words();
+        assert!(
+            w.contains("backed up in /backups/org.example.notes-5"),
+            "{w}"
+        );
+        assert!(!w.contains("then the old version"), "{w}");
+        r.uninstalled = true;
+        let w = r.quit_words();
+        assert!(
+            w.contains("uninstalled already") && w.contains("backed up in"),
+            "{w}"
+        );
+        r.backup = None;
+        assert!(r.quit_words().contains("No backup of it was made"));
     }
 }

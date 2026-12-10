@@ -467,6 +467,7 @@ impl App {
         // (verified newer companion releases kept on this computer: read,
         // their signatures checked again, on the first lookup - a worker's)
         buddy_companion::setup::set_loader(crate::companion_update::load_cache);
+        crate::helper_source::install_cert_check();
         // (the companion's APK beside the program, for the install card)
         ops::companion_bundle(&jobs);
         // (another phone's APKs a quit left in the staging folder)
@@ -1723,36 +1724,27 @@ impl App {
         let mut answer = None;
         // (an app being replaced: its own words - what quitting leaves on
         // the phone, and where the backup is; review 0.2.2 release, R-2)
-        let replace = crate::install_check::replacing().into_iter().next();
-        let (heading, keep_label, quit_label) = if replace.is_some() {
-            ("An app is being replaced", "Let it finish", "Quit anyway")
-        } else {
-            (
+        let replaces = crate::install_check::replacing();
+        let heading_n;
+        let (heading, keep_label, quit_label) = match replaces.len() {
+            0 => (
                 "A change is being written",
                 "Keep waiting",
                 "Quit, let it finish",
-            )
-        };
-        let what: String = if let Some(r) = &replace {
-            let backup = match &r.backup {
-                Some(d) => format!(
-                    " Its APKs are backed up in {} - install them from there to get the old version back.",
-                    d.display()
-                ),
-                None if r.uninstalled => " No backup of it was made.".to_owned(),
-                None => String::new(),
-            };
-            if r.uninstalled {
-                format!(
-                    "{} is being replaced: its old version is uninstalled already, and the new one is not installed yet. Quitting now leaves the phone without the app.{backup} Let it finish: it takes a moment.",
-                    r.package
-                )
-            } else {
-                format!(
-                    "{} is being replaced: the new APK is checked and copied to the phone, the old version backed up. Its old version is still installed - quitting now stops the replace before anything is uninstalled.{backup}",
-                    r.package
-                )
+            ),
+            1 => ("An app is being replaced", "Let it finish", "Quit anyway"),
+            n => {
+                heading_n = format!("{n} apps are being replaced");
+                (heading_n.as_str(), "Let it finish", "Quit anyway")
             }
+        };
+        let what: String = if !replaces.is_empty() {
+            // (each by the step it is at, every one of them: L-e, C-2)
+            replaces
+                .iter()
+                .map(crate::install_check::Replacing::quit_words)
+                .collect::<Vec<_>>()
+                .join("\n\n")
         } else if self.jobs.critical() > 0 {
             "The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result.".to_owned()
         } else if self.boot.job.as_ref().is_some_and(|j| {

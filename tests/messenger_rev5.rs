@@ -691,3 +691,42 @@ fn a_chat_without_a_readable_title_is_said() {
         );
     }
 }
+
+/// Review 0.2.2 confirmation, M16 (release L-4): a companion switch shown
+/// or the accessibility settings opened bring another screen up - the
+/// typing run ends, and what is typed after them binds where it lands
+/// (another field than the run's), not refused as the run's.
+#[test]
+fn a_switch_shown_or_the_accessibility_settings_opened_end_the_run() {
+    let f = FakeServer::start();
+    let (mut g, key, id) = live_focused(&f, FakeCompanion::new());
+    let (anna, ben, carl) = (
+        FakeField::chat("com.whatsapp", 1),
+        FakeField::chat("com.whatsapp", 2),
+        FakeField::chat("com.whatsapp", 3),
+    );
+    g.events = vec![egui::Event::Text("eins".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "eins in Anna's chat", |_| {
+        typed(&f, id, &anna.name) == "eins"
+    });
+    for (to, cmd, word) in [
+        (&ben, Cmd2::ShowSwitch("control"), "zwei"),
+        (&carl, Cmd2::OpenAccessibility, "drei"),
+    ] {
+        set_focus(&f, id, to.clone());
+        g.app.sessions[&key].screen.send(cmd);
+        g.for_time(Duration::from_millis(500));
+        g.events = vec![egui::Event::Text(word.into())];
+        g.frame();
+        g.until(Duration::from_secs(5), word, |_| {
+            typed(&f, id, &to.name) == word
+        });
+    }
+    assert_eq!(typed(&f, id, &anna.name), "eins");
+    assert!(
+        !g.app.sessions[&key].screen.typing_held,
+        "{:?}",
+        notice(&g, &key)
+    );
+}

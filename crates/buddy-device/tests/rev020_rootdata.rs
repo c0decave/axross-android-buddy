@@ -342,3 +342,46 @@ fn leftovers_are_swept() {
     assert!(br::backup_full(&dev, "org.example.notes", &dir, &cancel, &mut |_| {}).is_err());
     assert!(left_in_tmp(&f, id).is_empty(), "{:?}", left_in_tmp(&f, id));
 }
+
+/// (review 0.2.2 confirmation, L-c) a replace's checked copies left by a
+/// quit or a cut cable (`.buddy-replace-*`) are swept once an hour old; a
+/// newer one (a replace at work) is left alone.
+#[test]
+fn a_replaces_old_copies_are_swept() {
+    let f = FakeServer::start();
+    let (dev, id) = open(&f, "RST7", Phone::new("Pixel_7"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as u32;
+    {
+        let ph = f.phone(id);
+        let mut p = ph.lock().unwrap();
+        for (name, mtime) in [("old0123456789", now - 7200), ("new0123456789", now - 60)] {
+            let dir = format!("/data/local/tmp/.buddy-replace-{name}");
+            let mut d = Node::dir();
+            if let Node::Dir { mtime: m, .. } = &mut d {
+                *m = mtime;
+            }
+            p.files.insert(dir.clone().into_bytes(), d);
+            p.files.insert(
+                format!("{dir}/0/app.apk").into_bytes(),
+                Node::file(b"a checked copy"),
+            );
+        }
+    }
+    buddy_device::files::sweep_tmp(&dev, &Cancel::new()).unwrap();
+    let left: Vec<String> = f
+        .phone(id)
+        .lock()
+        .unwrap()
+        .files
+        .keys()
+        .map(|k| String::from_utf8_lossy(k).into_owned())
+        .filter(|k| k.contains("/.buddy-replace-"))
+        .collect();
+    assert!(
+        left.iter().all(|k| k.contains("new0123456789")) && !left.is_empty(),
+        "{left:?}"
+    );
+}

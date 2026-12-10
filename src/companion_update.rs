@@ -385,9 +385,10 @@ pub fn check(fetch: &dyn Fetch, source: &Source) -> Result<Option<Offer>, String
     )?;
     let parsed = verify_sums(&sums, &sig, &source.keys, v)?;
     // (its signed sums verified: the release is known from now on, before
-    // anything of it is downloaded - a companion installed another way,
-    // an APK fetched from GitHub by hand, is then a released build too)
-    register(&parsed);
+    // anything of it is downloaded - a companion installed another way, an
+    // APK fetched from GitHub by hand, is then a released build too, once
+    // its certificate checks out on the phone: both keys - C-3)
+    register_sums(&parsed);
     let name = get::apk_name(&v.to_string());
     let apk_sha256 = parsed
         .digest(&name)
@@ -398,6 +399,13 @@ pub fn check(fetch: &dyn Fetch, source: &Source) -> Result<Option<Offer>, String
         .clone();
     if apk.digest.is_some_and(|d| d != apk_sha256) {
         return Err(format!("GitHub's digest of {name} is not the signed one"));
+    }
+    // (a withdrawn release - the deny-list - is never offered: L-f)
+    let hex: String = apk_sha256.iter().map(|b| format!("{b:02x}")).collect();
+    if crate::helper_source::denied(&hex) {
+        return Err(format!(
+            "the companion {v} is withdrawn (on this program's deny-list): not offered"
+        ));
     }
     if apk.size == 0 || apk.size > get::MAX_APK_BYTES {
         return Err(format!("{name} is {} bytes: not taken", apk.size));
@@ -535,6 +543,15 @@ pub fn download(
 pub fn register(sums: &Sums) {
     if let Some(apk) = sums.apk() {
         setup::add_verified(&sums.version.to_string(), apk, sums.files.clone());
+    }
+}
+
+/// A release whose signed sums alone were verified, made known to `setup`:
+/// its APK trusted on a phone only once its certificate is checked there
+/// (setup::find), its jars by the sums.
+pub fn register_sums(sums: &Sums) {
+    if let Some(apk) = sums.apk() {
+        setup::add_verified_sums(&sums.version.to_string(), apk, sums.files.clone());
     }
 }
 
@@ -695,7 +712,9 @@ pub fn read_cache(root: &Path, keys: &[[u8; 32]]) -> Vec<Cached> {
 }
 
 // gui-worker: on setup's first lookup, a worker's (setup::set_loader)
-/// The kept releases, checked again, registered with `setup`.
+/// The kept releases, checked again, registered with `setup`: by their
+/// signed sums (their APKs are not read here - the certificate is checked
+/// where one is installed: both keys, C-3).
 pub fn load_cache() {
     let keys = trusted_keys();
     if keys.is_empty() {
@@ -703,7 +722,7 @@ pub fn load_cache() {
     }
     if let Some(root) = releases_dir() {
         for c in read_cache(&root, &keys) {
-            register(&c.sums);
+            register_sums(&c.sums);
         }
     }
 }
@@ -825,18 +844,23 @@ pub fn release_denied(version: &str) -> bool {
 /// is then looked for).
 pub fn phone_jar(dev: &Device, kind: &str, cancel: &Cancel) -> Option<Vec<u8>> {
     let p = read_phone(dev, false, cancel).ok()??;
-    // (a denied APK's release: never its jar either - review 0.2.2
-    // release, L-1)
     let digest: String = p.sha256.iter().map(|b| format!("{b:02x}")).collect();
-    if crate::helper_source::denied(&digest) {
-        return None;
-    }
     let v = p.version.filter(|_| p.known)?.to_string();
-    let jar = cached_jar(&v, kind).map(|(_, b)| b);
+    let jar = jar_for(&digest, || cached_jar(&v, kind).map(|(_, b)| b));
     if jar.is_some() {
         log::info!("{kind} helper: the one of the companion {v} on the phone (signed SHA256SUMS)");
     }
     jar
+}
+
+/// The helper jar for a phone whose companion APK has digest *digest*
+/// (hex): never for a denied APK (review 0.2.2 release, L-1), else what
+/// *kept* gives (its release's kept jar).
+pub fn jar_for(digest: &str, kept: impl FnOnce() -> Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if crate::helper_source::denied(digest) {
+        return None;
+    }
+    kept()
 }
 
 // gui-worker: the helpers' workers only
@@ -1149,12 +1173,31 @@ mod tests {
         assert!(jar_trusted("audio", jar), "the release's own jar");
         assert!(!release_denied("0.4.96"));
         let hex: String = apk.iter().map(|b| format!("{b:02x}")).collect();
+        let _deny = DENY_ENV.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: this digest is this test's alone (no other reads it)
         unsafe { std::env::set_var("BUDDY_HELPER_APK_TEST_DENY", &hex) };
         assert!(release_denied("0.4.96"));
         assert!(!jar_trusted("audio", jar), "a denied release's jar");
         assert!(cached_jar("0.4.96", "audio").is_none());
         unsafe { std::env::remove_var("BUDDY_HELPER_APK_TEST_DENY") };
+    }
+
+    /// One test at a time sets `BUDDY_HELPER_APK_TEST_DENY`.
+    static DENY_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// (review 0.2.2 confirmation, M10) the phone's own APK digest is
+    /// checked against the deny-list before any kept jar is taken for it.
+    #[test]
+    fn a_denied_phone_apk_gets_no_jar() {
+        let jar = || Some(b"PK\x03\x04 kept".to_vec());
+        let hex: String = [0x6e_u8; 32].iter().map(|b| format!("{b:02x}")).collect();
+        let _deny = DENY_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(jar_for(&hex, jar).is_some(), "not denied: the kept jar");
+        // SAFETY: this digest is this test's alone (no other reads it)
+        unsafe { std::env::set_var("BUDDY_HELPER_APK_TEST_DENY", &hex) };
+        let got = jar_for(&hex, jar);
+        unsafe { std::env::remove_var("BUDDY_HELPER_APK_TEST_DENY") };
+        assert!(got.is_none(), "a denied APK's phone gets no jar");
     }
 
     /// (review 020-robustness I3) a quit mid-write leaves a part file: the

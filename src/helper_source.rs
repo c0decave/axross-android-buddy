@@ -239,7 +239,13 @@ fn test_release_of(sha256: &str) -> Option<String> {
 /// The companion release an APK digest (hex) is: pinned, or verified by
 /// its signed `SHA256SUMS`.
 pub fn release_of(sha256: &str) -> Option<String> {
-    test_release_of(sha256).or_else(|| setup::release_of(sha256).map(str::to_owned))
+    // (a release known by its signed sums only too: the APK's certificate
+    // is checked before its helper runs - check_apk_cert)
+    test_release_of(sha256).or_else(|| {
+        setup::release_of(sha256)
+            .or_else(|| setup::release_by_sums(sha256))
+            .map(str::to_owned)
+    })
 }
 
 /// The certificate the companion's APK must be signed with
@@ -277,6 +283,60 @@ fn remember_cert(d: [u8; 32]) {
         }
         l.push(d);
     }
+}
+
+/// The installed companion's APK (at *path* on the phone, digest
+/// *digest*) read back and its signature verified: signed with the pinned
+/// certificate, or why not. Once per digest in a run (its bytes are the
+/// same bytes).
+// gui-worker: from_companion's, setup::find's (set_cert_check)
+pub fn check_apk_cert(
+    dev: &Device,
+    path: &[u8],
+    digest: &[u8; 32],
+    cancel: &Cancel,
+) -> Result<(), String> {
+    if cert_checked(digest) {
+        return Ok(());
+    }
+    let bytes = crate::companion_update::pull(
+        dev,
+        path,
+        crate::companion_get::MAX_APK_BYTES as usize,
+        cancel,
+    )
+    .map_err(|e| format!("the companion's APK could not be read: {e}"))?;
+    if crate::companion_get::sha256(&bytes) != *digest {
+        return Err("the companion's APK changed while it was read".into());
+    }
+    let signer = buddy_cert::apk::verify(&bytes)
+        .map_err(|e| format!("the companion's APK signature does not verify: {e}"))?;
+    if signer.cert_sha256 != cert_pin() {
+        return Err(format!(
+            "the companion on the phone is signed with another certificate (SHA-256 {})",
+            hex(&signer.cert_sha256)
+        ));
+    }
+    remember_cert(*digest);
+    Ok(())
+}
+
+/// [`check_apk_cert`] as `setup::find`'s check of a release known by its
+/// signed sums only, and [`denied`] as its deny-list (set once at the
+/// start - and by the tests).
+pub fn install_cert_check() {
+    // gui-worker: setup::find's
+    fn check(dev: &Device, path: &[u8], digest: &[u8; 32]) -> bool {
+        match check_apk_cert(dev, path, digest, &Cancel::new()) {
+            Ok(()) => true,
+            Err(e) => {
+                log::warn!("companion: a release known by its signed sums only: {e}");
+                false
+            }
+        }
+    }
+    setup::set_cert_check(check);
+    setup::set_denied(denied);
 }
 
 /// The oldest companion release whose helper *h* is run from its APK: the
@@ -356,27 +416,7 @@ pub fn from_companion(dev: &Device, h: &Helper, cancel: &Cancel) -> Result<Place
             h.kind
         ));
     }
-    if !cert_checked(&digest) {
-        let bytes = crate::companion_update::pull(
-            dev,
-            path.as_bytes(),
-            crate::companion_get::MAX_APK_BYTES as usize,
-            cancel,
-        )
-        .map_err(|e| format!("the companion's APK could not be read: {e}"))?;
-        if crate::companion_get::sha256(&bytes) != digest {
-            return Err("the companion's APK changed while it was read".into());
-        }
-        let signer = buddy_cert::apk::verify(&bytes)
-            .map_err(|e| format!("the companion's APK signature does not verify: {e}"))?;
-        if signer.cert_sha256 != cert_pin() {
-            return Err(format!(
-                "the companion on the phone is signed with another certificate (SHA-256 {})",
-                hex(&signer.cert_sha256)
-            ));
-        }
-        remember_cert(digest);
-    }
+    check_apk_cert(dev, path.as_bytes(), &digest, cancel)?;
     Ok(Placed {
         way: HelperWay::Companion(version.clone()),
         classpath: path,

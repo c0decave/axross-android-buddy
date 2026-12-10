@@ -849,6 +849,32 @@ fn the_new_apk_is_checked_before_the_uninstall() {
             unsigned(6, true, Some(30)),
             "only a v1 (JAR) signature",
         ),
+        // (review 0.2.2 confirmation, L-a: no targetSdk - Android takes
+        // the minSdk)
+        (
+            "v1only-min30.apk",
+            unsigned_with(6, true, false, |m| m.min_sdk = Some(30)),
+            "only a v1 (JAR) signature",
+        ),
+        (
+            "old-min.apk",
+            custom(6, &b, |m| {
+                m.target_sdk = None;
+                m.min_sdk = Some(22)
+            }),
+            "targets API level 22",
+        ),
+        // (L-b: a signing block without a v2 or v3 signer is no signature)
+        (
+            "block-unsigned.apk",
+            unsigned_with(6, false, true, |_| {}),
+            "not signed",
+        ),
+        (
+            "block-v1only.apk",
+            unsigned_with(6, true, true, |m| m.target_sdk = Some(33)),
+            "only a v1 (JAR) signature",
+        ),
     ];
     for (name, bytes, says) in cases {
         let p = t.file(name, &bytes);
@@ -908,14 +934,21 @@ fn the_new_apk_is_checked_before_the_uninstall() {
 /// (JAR) one only (`META-INF/CERT.RSA`) - what Android checks, not
 /// verified here.
 fn unsigned(code: u64, v1: bool, target: Option<u32>) -> Vec<u8> {
+    unsigned_with(code, v1, false, |m| m.target_sdk = target)
+}
+
+/// [`unsigned`] with its manifest as *f* makes it; `block`: with an APK
+/// Signing Block that holds no v2 or v3 signer (padding only).
+fn unsigned_with(code: u64, v1: bool, block: bool, f: impl FnOnce(&mut FakeManifest)) -> Vec<u8> {
     use buddy_fake::zipw::{File, zip};
-    let axml = buddy_fake::apk::manifest_axml(&FakeManifest {
+    let mut m = FakeManifest {
         package: PKG.into(),
         version_code: code,
         version_name: format!("1.{code}"),
-        target_sdk: target,
         ..Default::default()
-    });
+    };
+    f(&mut m);
+    let axml = buddy_fake::apk::manifest_axml(&m);
     let mut files = vec![
         File {
             name: "AndroidManifest.xml",
@@ -935,7 +968,29 @@ fn unsigned(code: u64, v1: bool, target: Option<u32>) -> Vec<u8> {
             deflate: false,
         });
     }
-    zip(&files)
+    let z = zip(&files);
+    if !block {
+        return z;
+    }
+    // (the signing block goes before the central directory, whose offset
+    // in the end record moves behind it)
+    let end = z.len() - 22;
+    let cd = u32::from_le_bytes(z[end + 16..end + 20].try_into().unwrap()) as usize;
+    let mut pair = 12u64.to_le_bytes().to_vec();
+    pair.extend_from_slice(&0x4272_6577u32.to_le_bytes());
+    pair.extend_from_slice(&[0; 8]);
+    let size = (pair.len() + 8 + 16) as u64;
+    let mut sb = size.to_le_bytes().to_vec();
+    sb.extend_from_slice(&pair);
+    sb.extend_from_slice(&size.to_le_bytes());
+    sb.extend_from_slice(b"APK Sig Block 42");
+    let mut out = z[..cd].to_vec();
+    out.extend_from_slice(&sb);
+    out.extend_from_slice(&z[cd..end]);
+    let mut e = z[end..].to_vec();
+    e[16..20].copy_from_slice(&((cd + sb.len()) as u32).to_le_bytes());
+    out.extend_from_slice(&e);
+    out
 }
 
 /// Review M-2: the backup checked against the phone's SHA-256 before the
@@ -1085,4 +1140,61 @@ fn another_user_in_front_since_the_question_does_nothing() {
     let e = r.unwrap_err();
     assert!(e.contains("changed since the question"), "{e}");
     assert!(t.uninstalls().is_empty(), "uninstalled for another user");
+}
+
+/// Review 0.2.2 confirmation, M5: the new APK's copy on the phone whose
+/// SHA-256 there is not the one checked (it changed on the way) is never
+/// installed - and nothing is uninstalled for it.
+#[test]
+fn a_copy_on_the_phone_that_is_not_the_apk_checked_uninstalls_nothing() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let t = setup(
+        "COPYLIES",
+        Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
+    );
+    let p = t.file("other.apk", &base(PKG, 6, &b));
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let h = one(held);
+    t.f.phone(t.id)
+        .lock()
+        .unwrap()
+        .sha_lies_containing
+        .push(b"/.buddy-replace-".to_vec());
+    let (_, r) = t.answer(h, Choice::UninstallFirst, None);
+    let e = r.unwrap_err();
+    assert!(e.contains("not the APK checked"), "{e}");
+    assert!(e.contains("nothing was uninstalled"), "{e}");
+    assert!(t.uninstalls().is_empty());
+    assert_eq!(t.version(), Some(5));
+    // (its copy is not left behind)
+    let p = t.f.phone(t.id);
+    let p = p.lock().unwrap();
+    let left: Vec<String> = p
+        .files
+        .keys()
+        .map(|k| String::from_utf8_lossy(k).into_owned())
+        .filter(|k| k.contains(".buddy-replace-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Review 0.2.2 confirmation, M12 (release L-6): the uninstall's answer
+/// lost on the way - whether the old version is still installed is not
+/// known, and the message says so (never "still installed").
+#[test]
+fn an_uninstall_whose_answer_is_lost_says_it_is_not_known() {
+    let (a, b) = (TestSigner::new("a"), TestSigner::new("b"));
+    let t = setup(
+        "UNLOST",
+        Phone::default().with_app(&[base(PKG, 5, &a)], &[0]),
+    );
+    let p = t.file("other.apk", &base(PKG, 6, &b));
+    let (held, _) = t.install(ApkSource::Pc(vec![p]), true);
+    let h = one(held);
+    t.f.phone(t.id).lock().unwrap().uninstall_lost = true;
+    let (_, r) = t.answer(h, Choice::UninstallFirst, None);
+    let e = r.unwrap_err();
+    assert!(e.contains("is not known"), "{e}");
+    assert!(!e.contains("still installed,"), "{e}");
+    assert!(e.contains("nothing was installed"), "{e}");
 }

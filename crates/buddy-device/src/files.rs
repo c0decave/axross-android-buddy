@@ -313,7 +313,11 @@ pub fn sweep_tmp(dev: &Device, cancel: &Cancel) -> Result<usize> {
         let n = &e.name;
         if n.starts_with(b"buddy-rec-") && n.ends_with(b".mp4") && e.stat.is_file() && age > 600 {
             files.push(join(b"/data/local/tmp", n));
-        } else if n.starts_with(b".buddy-install-") && age > 3600 {
+        // (a replace's checked copies, left by a quit or a cut cable:
+        // review 0.2.2 confirmation, L-c)
+        } else if (n.starts_with(b".buddy-install-") || n.starts_with(b".buddy-replace-"))
+            && age > 3600
+        {
             dirs.push(join(b"/data/local/tmp", n));
         } else if is_private_copy(n) && !held(n) {
             private.push(join(b"/data/local/tmp", n));

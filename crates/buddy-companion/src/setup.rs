@@ -88,11 +88,38 @@ pub struct VerifiedRelease {
     pub apk: [u8; 32],
     /// Every file the signed `SHA256SUMS` lists (the helpers' jars too).
     pub files: Vec<(String, [u8; 32])>,
+    /// Its APK's certificate checked against the pin (downloaded and
+    /// verified). False: only its signed `SHA256SUMS` was verified (the
+    /// daily check) - its APK on a phone is trusted only once that APK's
+    /// certificate is checked there ([`set_cert_check`]): the release key
+    /// and the APK's signing key, both (review 0.2.2 confirmation, C-3).
+    pub cert_checked: bool,
 }
 
 static VERIFIED: std::sync::RwLock<Vec<VerifiedRelease>> = std::sync::RwLock::new(Vec::new());
 static LOADER: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 static LOADED: std::sync::Once = std::sync::Once::new();
+/// Checks the certificate of the APK at `path` on a phone (digest
+/// `sha256`) against the pin: set once at the start by the program (it
+/// reads the APK back); without it a release known by its sums only is
+/// never trusted.
+type CertCheck = fn(&Device, &[u8], &[u8; 32]) -> bool;
+static CERT_CHECK: std::sync::OnceLock<CertCheck> = std::sync::OnceLock::new();
+
+/// Sets the check of an installed APK's certificate ([`CertCheck`]).
+pub fn set_cert_check(check: CertCheck) {
+    let _ = CERT_CHECK.set(check);
+}
+
+/// Whether an APK digest (hex) is denied (the program's deny-list): such a
+/// companion is never trusted, pinned or not (review 0.2.2 confirmation,
+/// L-f). Set once at the start.
+static DENIED: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLock::new();
+
+/// Sets the deny-list's check ([`DENIED`]).
+pub fn set_denied(denied: fn(&str) -> bool) {
+    let _ = DENIED.set(denied);
+}
 /// At most this many releases are kept (each one's version string lives
 /// as long as the program).
 const MAX_VERIFIED: usize = 64;
@@ -110,12 +137,27 @@ fn ensure_loaded() {
     }
 }
 
-/// Adds (or replaces) a verified release.
+/// Adds (or replaces) a verified release: its sums signed, its APK's
+/// certificate the pinned one.
 pub fn add_verified(version: &str, apk: [u8; 32], files: Vec<(String, [u8; 32])>) {
+    add(version, apk, files, true);
+}
+
+/// Adds a release whose signed `SHA256SUMS` alone were verified (its APK's
+/// certificate not yet): its APK is trusted on a phone only once its
+/// certificate is checked there. Never takes a checked one back.
+pub fn add_verified_sums(version: &str, apk: [u8; 32], files: Vec<(String, [u8; 32])>) {
+    add(version, apk, files, false);
+}
+
+fn add(version: &str, apk: [u8; 32], files: Vec<(String, [u8; 32])>, cert_checked: bool) {
     let mut list = VERIFIED.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = list.iter_mut().find(|r| r.version == version) {
+        // (a version is one APK: one checked stays checked only as itself)
+        let same = r.apk == apk;
         r.apk = apk;
         r.files = files;
+        r.cert_checked = cert_checked || (same && r.cert_checked);
         return;
     }
     if list.len() >= MAX_VERIFIED {
@@ -127,6 +169,7 @@ pub fn add_verified(version: &str, apk: [u8; 32], files: Vec<(String, [u8; 32])>
         version,
         apk,
         files,
+        cert_checked,
     });
 }
 
@@ -136,7 +179,8 @@ pub fn verified() -> Vec<VerifiedRelease> {
     VERIFIED.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-/// The release an APK digest (hex) is: pinned, else verified.
+/// The release an APK digest (hex) is: pinned, else verified - its
+/// certificate checked too (C-3).
 pub fn release_of(sha256: &str) -> Option<&'static str> {
     if let Some((v, _)) = PINNED.iter().find(|(_, d)| *d == sha256) {
         return Some(v);
@@ -144,7 +188,17 @@ pub fn release_of(sha256: &str) -> Option<&'static str> {
     let digest = digest_bytes(sha256)?;
     verified()
         .iter()
-        .find(|r| r.apk == digest)
+        .find(|r| r.apk == digest && r.cert_checked)
+        .map(|r| r.version)
+}
+
+/// The release an APK digest (hex) is by its signed `SHA256SUMS` only (its
+/// APK's certificate still to be checked where it is installed).
+pub fn release_by_sums(sha256: &str) -> Option<&'static str> {
+    let digest = digest_bytes(sha256)?;
+    verified()
+        .iter()
+        .find(|r| r.apk == digest && !r.cert_checked)
         .map(|r| r.version)
 }
 
@@ -312,8 +366,21 @@ pub fn find(dev: &Device, trust: Trust) -> Result<Installed, SetupError> {
                 "sha256sum gave no digest".into(),
             )));
         }
-        // (a pinned release, or one verified by its signed SHA256SUMS)
-        let release = release_of(&sha256);
+        // (a denied release: never - L-f)
+        if DENIED.get().is_some_and(|d| d(&sha256)) {
+            return Err(SetupError::NotTrusted { sha256 });
+        }
+        // (a pinned release, or one verified by its signed SHA256SUMS and
+        // its certificate; one known by its sums only: its certificate
+        // checked here first - both keys, always: C-3)
+        let release = release_of(&sha256).or_else(|| {
+            let v = release_by_sums(&sha256)?;
+            let digest = digest_bytes(&sha256)?;
+            CERT_CHECK
+                .get()
+                .is_some_and(|check| check(dev, apk, &digest))
+                .then_some(v)
+        });
         if release.is_none() && !trust.takes_unpinned(&sha256) {
             return Err(SetupError::NotTrusted { sha256 });
         }

@@ -1277,7 +1277,8 @@ impl Perform for Term {
     }
 
     fn csi(&mut self, p: &Params, private: u8, inter: &[u8], fin: u8) {
-        self.work += 1;
+        // (per parameter: SGR and the modes loop over them - review L-4)
+        self.work += 1 + p.len() as u64;
         let n = |i: usize| p.or(i, 1) as usize;
         match (private, inter, fin) {
             (0, [], b'@') => {

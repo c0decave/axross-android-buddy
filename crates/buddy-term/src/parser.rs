@@ -32,7 +32,7 @@ pub(crate) trait Perform {
     /// An OSC string, without its terminator.
     fn osc(&mut self, data: &[u8]);
     /// Work no action charges (a string's bytes, an ignored sequence, a
-    /// cancelled one): one unit per 64 bytes taken one by one (review H5).
+    /// cancelled one): one unit per 8 bytes taken one by one (review H5, L-4).
     fn charge(&mut self, _n: u64) {}
 }
 
@@ -182,7 +182,7 @@ impl Parser {
             // (every byte taken one by one costs a little: those of a
             // string or an ignored sequence have no action to charge them)
             self.quiet += 1;
-            if self.quiet >= 64 {
+            if self.quiet >= 8 {
                 self.quiet = 0;
                 p.charge(1);
             }

@@ -1083,12 +1083,12 @@ fn every_sequence() -> Vec<Vec<u8>> {
     v
 }
 
-/// Review H5: nothing goes uncharged. Every sequence (every final, private
-/// marker and intermediate, huge parameters, strings) fed as the GUI feeds
-/// it - in quanta of work - at the largest grid: the time each quantum
-/// takes is bounded, and the time per charged unit of work is too. An
-/// operation that does a lot and charges little (ESC c, ESC[65535I were
-/// seconds a quantum) fails here by construction.
+/// Review H5, L-4: nothing goes uncharged. Every sequence (every final,
+/// private marker and intermediate, huge parameters, strings) is fed as
+/// the GUI feeds it - in quanta of work - at the largest grid, until at
+/// least three quanta are full (a cheap class must fill one: a 64 KiB
+/// piece never did): the time per charged unit and the dearest full
+/// quantum are bounded (best of three).
 #[test]
 fn every_sequence_is_charged_for_its_time() {
     const QUANTUM: u64 = 32 * 1024;
@@ -1097,57 +1097,6 @@ fn every_sequence_is_charged_for_its_time() {
     let mut worst: (f64, String) = (0.0, String::new());
     let mut slowest = (std::time::Duration::ZERO, String::new());
     for seq in every_sequence() {
-        let buf: Vec<u8> = seq
-            .iter()
-            .copied()
-            .cycle()
-            .take((64 * 1024).max(seq.len() * 3))
-            .collect();
-        // (the best of three: a busy machine only ever adds time)
-        let mut best: Option<(f64, std::time::Duration, u64)> = None;
-        // (and the best of three of the dearest quantum)
-        let mut best_quantum = std::time::Duration::MAX;
-        for _ in 0..3 {
-            // (a fresh state for each: no scroll region, no insert mode)
-            t.advance(b"\x1b[!p\x1b[?1049l\x1b[4l\x1b[r\x1b[H");
-            let _ = t.take_responses();
-            let mut at = 0;
-            let (mut time, mut work) = (std::time::Duration::ZERO, 0u64);
-            let mut dearest = std::time::Duration::ZERO;
-            for _ in 0..4 {
-                if at >= buf.len() {
-                    break;
-                }
-                let w = t.work();
-                let s = std::time::Instant::now();
-                at += t.advance_budget(&buf[at..], QUANTUM).max(1);
-                let took = s.elapsed();
-                time += took;
-                dearest = dearest.max(took);
-                work += t.work() - w;
-                if took > slowest.0 {
-                    slowest = (
-                        took,
-                        String::from_utf8_lossy(&seq[..seq.len().min(40)]).into(),
-                    );
-                }
-            }
-            best_quantum = best_quantum.min(dearest);
-            let per = time.as_nanos() as f64 / (work.max(1)) as f64;
-            if best.is_none_or(|b| per < b.0) {
-                best = Some((per, time, work));
-            }
-        }
-        let (per, time, work) = best.unwrap();
-        let _ = t.take_responses();
-        // (nanoseconds per unit charged: ~1-500 for an honest operation;
-        // an uncharged one is tens of thousands)
-        if per > worst.0 {
-            worst = (
-                per,
-                String::from_utf8_lossy(&seq[..seq.len().min(40)]).into(),
-            );
-        }
         let name = if seq.len() > 48 {
             format!(
                 "{}…{}",
@@ -1157,21 +1106,166 @@ fn every_sequence_is_charged_for_its_time() {
         } else {
             String::from_utf8_lossy(&seq).into_owned()
         };
+        let buf: Vec<u8> = seq
+            .iter()
+            .copied()
+            .cycle()
+            .take((1 << 20).max(seq.len() * 3))
+            .collect();
+        let mut best: Option<(f64, std::time::Duration)> = None;
+        for _ in 0..3 {
+            // (a fresh state for each: no scroll region, no insert mode)
+            t.advance(b"\x1b\\\x1b[!p\x1b[?1049l\x1b[4l\x1b[r\x1b[H");
+            let _ = t.take_responses();
+            let mut at = 0;
+            let (mut time, mut work) = (std::time::Duration::ZERO, 0u64);
+            let mut dearest = std::time::Duration::ZERO;
+            let mut full = 0;
+            let mut calls = 0;
+            while full < 3 && calls < 64 {
+                if at >= buf.len() {
+                    at = 0;
+                }
+                let w = t.work();
+                let s = std::time::Instant::now();
+                at += t.advance_budget(&buf[at..], QUANTUM).max(1);
+                let took = s.elapsed();
+                let done = t.work() - w;
+                time += took;
+                work += done;
+                calls += 1;
+                if done >= QUANTUM {
+                    full += 1;
+                    dearest = dearest.max(took);
+                }
+                let _ = t.take_responses();
+            }
+            if took_max(&mut slowest, dearest) {
+                slowest.1 = name.clone();
+            }
+            let per = time.as_nanos() as f64 / (work.max(1)) as f64;
+            if best.is_none_or(|b| per < b.0) {
+                best = Some((per, dearest));
+            }
+            if let Some(b) = &mut best {
+                b.1 = b.1.min(dearest);
+            }
+        }
+        let (per, dearest) = best.unwrap();
+        if per > worst.0 {
+            worst = (per, name.clone());
+        }
+        // (nanoseconds per unit charged: ~1-50 for an honest operation; an
+        // uncharged one is hundreds to millions)
         assert!(
-            per < 5_000.0,
-            "{name:?}: {per:.0} ns per unit of work charged ({work} units in {time:?})"
+            per < 600.0,
+            "{name:?}: {per:.0} ns per unit of work charged"
         );
-        // (a quantum is 32 Ki units: an honest one takes a few ms even
-        // here; one whose operations charge less than they do takes more)
+        // (a full quantum is 32 Ki units: an honest one takes a few ms even
+        // here - RIS's two screens are the dearest)
         assert!(
-            best_quantum < std::time::Duration::from_millis(15),
-            "{name:?}: a quantum took {best_quantum:?} ({work} units in {time:?})"
+            dearest < std::time::Duration::from_millis(15),
+            "{name:?}: a full quantum took {dearest:?}"
         );
     }
     eprintln!(
-        "worst ns per unit: {:.0} ({:?}); slowest quantum: {:?} ({:?})",
+        "worst ns per unit: {:.0} ({:?}); slowest full quantum: {:?} ({:?})",
         worst.0, worst.1, slowest.0, slowest.1
     );
+}
+
+fn took_max(m: &mut (std::time::Duration, String), d: std::time::Duration) -> bool {
+    if d > m.0 {
+        m.0 = d;
+        true
+    } else {
+        false
+    }
+}
+
+/// Review L-4 (charge mutants): each costly part of an operation is
+/// charged at least what it does - the tab moves per column, insert mode
+/// per row, a row's marks where they are looked through, TBC per column.
+#[test]
+fn the_charges_are_what_operations_do() {
+    let cols = 1000u64;
+    let charged = |t: &mut Term, b: &[u8]| {
+        let w = t.work();
+        t.advance(b);
+        t.work() - w
+    };
+    let mut t = Term::new(10, cols as u16, 0);
+    assert!(
+        charged(&mut t, b"\x1b[H\x1b[65535I") >= cols - 1,
+        "CHT per column"
+    );
+    assert!(
+        charged(&mut t, b"\x1b[65535Z") >= cols - 1,
+        "CBT per column"
+    );
+    assert!(charged(&mut t, b"\x1b[3g") >= cols, "TBC per column");
+    assert!(
+        charged(&mut t, b"\x1b[H\x1b[4hx") >= cols,
+        "insert mode per row"
+    );
+    t.advance(b"\x1b[4l\x1b[2;1H");
+    // a row of 500 marked cells: what looks through its marks pays them
+    t.advance("a\u{301}".repeat(500).as_bytes());
+    t.advance(b"\x1b[2;600H");
+    assert!(
+        charged(&mut t, "\u{302}".as_bytes()) >= 500,
+        "a mark's scan"
+    );
+    assert!(
+        charged(&mut t, "é".as_bytes()) >= 500,
+        "print looks at the marks"
+    );
+    assert!(
+        charged(&mut t, b"q") >= 500,
+        "print_ascii looks at the marks"
+    );
+}
+
+/// Review H5 (RIS in place): `P, ESC c, S` gives what a fresh terminal
+/// fed `S` gives - cells, wraps, marks, cursor, modes, title - for random
+/// P and S at random sizes (a differential of 400 rounds).
+#[test]
+fn ris_is_a_fresh_terminal() {
+    let mut rng = Rng(0x0bad_cafe_dead_beef);
+    const A: &[u8] = b"ab \r\n\x1b[0123456789;?hlmHJKrS@PL#8bc\x07\t";
+    let bytes = |rng: &mut Rng, n: usize| -> Vec<u8> {
+        let mut v: Vec<u8> = (0..n).map(|_| A[(rng.next() as usize) % A.len()]).collect();
+        // (marks and wide characters too)
+        v.extend_from_slice("é\u{301}日".as_bytes());
+        v
+    };
+    for round in 0..400 {
+        let rows = (rng.next() % 30 + 1) as u16;
+        let cols = (rng.next() % 100 + 1) as u16;
+        let (np, ns) = ((rng.next() % 300) as usize, (rng.next() % 200) as usize);
+        let p = bytes(&mut rng, np);
+        let s = bytes(&mut rng, ns);
+        let mut a = Term::new(rows, cols, 50);
+        a.advance(&p);
+        a.advance(b"\x1b\\\x1bc");
+        a.advance(&s);
+        let mut b = Term::new(rows, cols, 50);
+        b.advance(&s);
+        let row = |t: &Term, i: u64| {
+            let r = t.line(t.screen_top() + i).unwrap();
+            let mut text = String::new();
+            for c in 0..r.cells().len() {
+                r.push_cell_text(c, &mut text);
+            }
+            (r.cells().to_vec(), r.wrapped(), text)
+        };
+        for i in 0..rows as u64 {
+            assert_eq!(row(&a, i), row(&b, i), "round {round}, row {i}");
+        }
+        assert_eq!(a.cursor(), b.cursor(), "round {round}");
+        assert_eq!(a.modes(), b.modes(), "round {round}");
+        assert_eq!(a.title(), b.title(), "round {round}");
+    }
 }
 
 /// Review N2: combining marks count against the scrollback's cells.

@@ -2301,15 +2301,19 @@ impl Supervisor {
             // input before it: a slow phone's look takes up to
             // ADB_FRONT_TIMEOUT, the input is done right after the look
             // that let it go - and its wait behind a held touch's look
-            // (hold_credit); together at most ADB_FRONT_TIMEOUT: input is
-            // never done more than 2.5 s after it was made - review 0.2.2
-            // confirmation, C-1, C2-2. The companion's own look is never
-            // taken off: its answer can wait behind anything on the phone
-            // - R-3, C2-1. Where the companion's look failed (or it has
+            // (hold_credit); together at most ADB_FRONT_TIMEOUT (input_age:
+            // 2.5 s, a piece bound to its field 5 s + 1.5 s) - review 0.2.2
+            // confirmation, C-1, C2-2, C3-2. `dumpsys` is credited because
+            // without it a slow phone loses the typing after every click
+            // (C-1), not because it is fresher: it samples at some unknown
+            // point too, so on such a phone the first typing after a click
+            // can go up to 2.5 s late, possibly into an app that came to
+            // the front in between (C3-1). The companion's own look is never
+            // taken off - C2-1. Where the companion's look failed (or it has
             // none) and `dumpsys` was asked instead, that `dumpsys` look is
             // taken off as for ADB input: typing through the companion then
-            // goes up to 2.5 s late into the field in front, as ADB input's
-            // does - C2-3)
+            // can go up to 2.5 s late into the field in front, as ADB
+            // input's does - C2-3)
             waited = input_age(at.elapsed(), self.adb_look_time(at), credit);
             // (typing may wait longer where it can only land where it
             // began - TYPING_QUEUE_EXPIRY; everything else: BUG-15's limit)
@@ -3998,18 +4002,25 @@ fn global_key(action: &str) -> Option<u32> {
     })
 }
 
-/// What is said when a typing run is held (a refusal, a dropped piece).
 /// The time an input held behind a touch (held since *since*, let go
 /// *now*, its stroke's down made at *down_at*) waited for that touch's
 /// look that is the phone's, not its own age (review 0.2.2 confirmation 2,
 /// C2-1/C2-2): only what it waited behind the hold itself, and only
 /// - for the touch's own stroke, where the look that let it go began after
-///   the touch was made (it says the window as of then);
+///   the touch was made;
 /// - for anything else behind it (typing, keys, taps), where that look was
-///   by `dumpsys` - as ADB input's own look - never the companion's
-///   `window.foreground`, whose answer tells the window when the call
-///   began and can wait behind anything (R-3: the first piece of typing is
-///   bound to no field and keeps its own 1 s).
+///   by `dumpsys`, as for ADB input's own look - never the companion's
+///   `window.foreground` (C2-1: there the first piece of typing, bound to
+///   no field, keeps its own 1 s - R-3).
+///
+/// Why `dumpsys` is credited at all (confirmation 3, C3-1): without it a
+/// slow phone (a look over about 1 s) loses the typing after every click
+/// (C-1) - not because its look is fresher: `dumpsys` too samples the
+/// window at some unknown point while it runs. The exposure, plainly: on
+/// such a phone the first typing after a click (and the click) can be done
+/// up to 2.5 s after it was made, possibly into an app that came to the
+/// front in between (as up to 1 s before). The guard against the
+/// companion's own screen still holds for what the look saw.
 fn hold_credit(
     now: Instant,
     since: Instant,
@@ -4035,12 +4046,17 @@ fn hold_credit(
 /// An input's age when it is about to be done: the time since it was
 /// made, less the phone's time - the link's own `dumpsys` looks meanwhile
 /// (*looks*) and its wait for a touch's look (*held*) - together at most
-/// [`ADB_FRONT_TIMEOUT`]: no input is done more than 1 s + 1.5 s after it
-/// was made (C2-2).
+/// [`ADB_FRONT_TIMEOUT`] (C2-2). So an input is sent at most 1 s + 1.5 s
+/// = 2.5 s after it was made - except a piece of a typing run already
+/// bound to its field through the companion, whose limit is
+/// [`TYPING_QUEUE_EXPIRY`] (5 s, + 1.5 s): the companion checks that
+/// piece against its field (confirmation 3, C3-2). The injection's own
+/// time on the phone comes on top.
 fn input_age(since_made: Duration, looks: Duration, held: Duration) -> Duration {
     since_made.saturating_sub(looks.saturating_add(held).min(ADB_FRONT_TIMEOUT))
 }
 
+/// What is said when a typing run is held (a refusal, a dropped piece).
 const HELD: &str =
     "the rest of this typing was not typed and Enter is held - click into the view to type again";
 

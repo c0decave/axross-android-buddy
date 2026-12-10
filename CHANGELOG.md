@@ -210,10 +210,17 @@ order:
   time input waited behind such `dumpsys` looks, or behind a touch held
   for its look, counts as the phone's, not as the input's own wait (still
   at most 1 s) - each input only its own wait, and at most 1.5 s in all:
-  nothing is done more than 2.5 s after it was made. The companion's
-  look at the window in front never counts so (its answer tells the
-  window as of when it was asked): typing right after a click keeps its
-  own 1 s there, and never lands in an app that came up meanwhile. Inside a typing run a look
+  an input is sent at most 2.5 s after it was made (a piece of a typing
+  run already bound to its field through the companion, which checks it
+  against that field, at most 5 s + 1.5 s). `dumpsys` is credited because
+  without it such a phone loses the typing after every click - not
+  because its look is fresher (it samples the window at some unknown
+  point). The exposure, plainly: on a slow phone the first typing after a
+  click, and the click, can be done up to 2.5 s late (before: 1 s),
+  possibly into an app that came to the front in between; the
+  companion's own screen is refused whenever the look saw it. The
+  companion's look at the window in front never counts as the phone's
+  time: there typing right after a click keeps its own 1 s. Inside a typing run a look
   that did not come in time is stood in for by the last one that did,
   begun at most 2.7 s before - a verdict kept from such a look is never
   reused past that bound.

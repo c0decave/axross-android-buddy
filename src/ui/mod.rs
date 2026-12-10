@@ -630,6 +630,9 @@ impl App {
         }
         // the terminals are fed whichever tab shows (docs/SHELL.md 1: the
         // phone's programs never wait on a hidden tab), within a budget
+        // (privacy mode as the user set it in the last frame, before any
+        // output goes to a recorder - review L-5)
+        self.sync_privacy();
         let shell_end = Instant::now() + shell::FEED_BUDGET;
         for s in self.sessions.values_mut() {
             if s.shell.pump(shell_end) {

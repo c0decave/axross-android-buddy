@@ -694,9 +694,18 @@ fn events(
             // (an empty or picture clipboard: egui-winit gives no Paste for
             // Ctrl+V, only the V key's release - the setting's ^V is sent
             // then; review N4)
-            Event::PasteImage(_) if focused && opts.ctrl_v_literal && !mac => {
-                tab.send(vec![0x16]);
-                tab.ctrl_v_done = true;
+            // (only the plain Ctrl+V key: eframe answers every paste it was
+            // asked for - Shift+Insert, Ctrl+Shift+V, the menu, the middle
+            // click - with PasteImage when the clipboard holds a picture
+            // only; those never send ^V - review L-3)
+            Event::PasteImage(_) if focused => {
+                let requested = std::mem::take(&mut tab.paste_requested);
+                tab.force_ask = false;
+                let ctrl_v = ui.input(|i| i.modifiers.ctrl && !i.modifiers.shift);
+                if opts.ctrl_v_literal && !mac && !requested && ctrl_v {
+                    tab.send(vec![0x16]);
+                    tab.ctrl_v_done = true;
+                }
             }
             Event::Key {
                 key: egui::Key::V,
@@ -710,13 +719,15 @@ fn events(
                 tab.ctrl_v_done = false;
             }
             Event::Copy if focused => {
+                // (the platforms' own conventions - review L-6, SHELL.md
+                // 3.3: macOS's Copy is Cmd+C; Windows follows Windows
+                // Terminal - with a selection Ctrl+C, and Ctrl+Insert which
+                // egui makes the same Copy, copies it; Linux follows its
+                // terminals - Ctrl+C is always the interrupt, Ctrl+Shift+C
+                // copies)
                 if mac {
                     copy_selection(ui, tab);
-                } else if tab.term.selection().is_some() {
-                    // (Linux and Windows, one rule as Windows Terminal's:
-                    // with a selection Ctrl+C - and Ctrl+Insert, which egui
-                    // makes the same Copy - copies it; without one it is
-                    // the interrupt. docs/SHELL.md 3.3, review N4)
+                } else if cfg!(windows) && tab.term.selection().is_some() {
                     copy_selection(ui, tab);
                     tab.term.select_clear();
                 } else {

@@ -1394,17 +1394,42 @@ fn a_copy_takes_at_most_its_cap() {
         repeat: false,
         modifiers: Modifiers::CTRL | Modifiers::SHIFT,
     });
+    // the copied text itself: at most the cap, and nearly all of it
+    // (review T-1 AA)
+    let mut copied: Option<String> = None;
+    let t = Instant::now();
+    loop {
+        step(&mut h);
+        if let Some(c) = copied_text(&h) {
+            copied = Some(c);
+        }
+        if app(&h).sessions[&key].shell.tabs[0].copy_job.is_none() && copied.is_some() {
+            break;
+        }
+        assert!(t.elapsed() < WAIT, "the copy did not end");
+    }
     step(&mut h);
-    let k = key.clone();
-    until(&mut h, "the copy's end", move |a| {
-        a.sessions[&k].shell.tabs[0].copy_job.is_none()
-    });
-    step(&mut h);
+    let c = copied.unwrap();
+    assert!(c.len() <= 64 * 1024, "{} bytes copied", c.len());
+    assert!(c.len() > 60 * 1024, "{} bytes copied", c.len());
+    assert!(c.contains("000000 zzz"), "{:?}", &c[..40]);
     assert!(
         h.query_by_label_contains("Copied the first 64 KiB")
             .is_some(),
         "the cap was not said"
     );
+}
+
+/// The text the last frame put on the clipboard.
+fn copied_text(h: &Harness<'_, State>) -> Option<String> {
+    h.output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        })
 }
 
 /// Review M2: adbd as root - every plain tab is root, said at once.
@@ -1444,4 +1469,124 @@ fn open_terminal_root_prompt(
             t.state == TabState::Live && t.term.cursor_line_text().contains("fake:/ #")
         })
     });
+}
+
+/// Review L-3, T-1 Y: with "Ctrl+V sends ^V", a paste asked for by
+/// Shift+Insert that finds only a picture sends no ^V; a plain Ctrl+V with
+/// text on the clipboard sends exactly one (not the Paste's and the key's
+/// release both).
+#[test]
+// (a picture for the clipboard: a colour as data, not a look)
+#[allow(clippy::disallowed_types)]
+fn ctrl_v_setting_sends_one_v_and_only_for_ctrl_v() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let f = FakeServer::start();
+    let id = f.add_phone("CTRLV2", Phone::default());
+    let settings = axross_android_buddy::settings::Settings {
+        shell_ctrl_v_literal: true,
+        ..Default::default()
+    };
+    let mut h = harness(f.addr, tmpdir("ctrlv2"), settings);
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    let before = input_of(&f, id).len();
+    let picture = || {
+        Event::PasteImage(Arc::new(egui::ColorImage::new(
+            [1, 1],
+            vec![egui::Color32::BLACK],
+        )))
+    };
+    // Shift+Insert, then the clipboard's picture
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Insert);
+    h.event(picture());
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    assert!(
+        !contains(&input_of(&f, id)[before..], b"\x16"),
+        "a requested paste of a picture sent ^V"
+    );
+    // a plain Ctrl+V with text: its Paste, then the key's release
+    h.event(Event::ModifiersChanged(Modifiers::CTRL));
+    h.event(Event::Paste("text".into()));
+    h.event(Event::Key {
+        key: Key::V,
+        physical_key: None,
+        pressed: false,
+        repeat: false,
+        modifiers: Modifiers::CTRL,
+    });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    let sent = &input_of(&f, id)[before..];
+    assert_eq!(sent.iter().filter(|&&b| b == 0x16).count(), 1, "{sent:?}");
+}
+
+/// Review L-6, T-1 Z: Ctrl+C with a selection - Linux: the interrupt (its
+/// terminals' rule; Ctrl+Shift+C copies); Windows: a copy (Windows
+/// Terminal's); macOS: Copy is Cmd+C, a copy.
+#[test]
+fn the_copy_rule_of_each_platform() {
+    let f = FakeServer::start();
+    let id = f.add_phone("COPYRULE", Phone::default());
+    let mut h = harness(f.addr, tmpdir("copyrule"), Default::default());
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().shell.tabs[0]
+        .term
+        .select_all();
+    let before = input_of(&f, id).len();
+    h.event(Event::Copy);
+    step(&mut h);
+    let copied = copied_text(&h).is_some();
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    let interrupted = contains(&input_of(&f, id)[before..], b"\x03");
+    if cfg!(target_os = "linux") {
+        assert!(interrupted && !copied, "Linux: Ctrl+C is ^C");
+        assert!(term(&h, &key).term.selection().is_some(), "selection kept");
+    } else {
+        assert!(copied && !interrupted, "a copy, not ^C");
+    }
+}
+
+/// Review T-1 AE (the L4 rule): Enter on a line the phone drew - nothing
+/// typed on it - takes nothing into the history.
+#[test]
+fn a_line_the_phone_drew_is_not_history() {
+    let f = FakeServer::start();
+    f.add_phone("DRAWN", Phone::default());
+    let mut h = harness(f.addr, tmpdir("drawn"), Default::default());
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    type_line(&mut h, "echo typed-one");
+    let k = key.clone();
+    until(&mut h, "its output", move |a| {
+        a.sessions[&k].shell.tabs[0]
+            .term
+            .screen_text()
+            .matches("typed-one")
+            .count()
+            >= 2
+    });
+    // the phone draws a prompt and a command; the user only presses Enter
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().shell.tabs[0]
+        .term
+        .advance(b"\r\nfake:/ $ drawn-by-the-phone");
+    step(&mut h);
+    h.key_press(Key::Enter);
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    let hist = &app(&h).sessions[&key].shell.history;
+    assert!(hist.iter().any(|c| c == "echo typed-one"), "{hist:?}");
+    assert!(
+        !hist.iter().any(|c| c.contains("drawn-by-the-phone")),
+        "{hist:?}"
+    );
 }

@@ -166,8 +166,9 @@ pub struct TermTab {
     /// A key or text went into the current line (the history takes only
     /// such lines; recalled ones count).
     pub line_touched: bool,
-    /// Inside an escape sequence the user's keys sent (not text).
-    typed_esc: bool,
+    /// Inside an escape sequence the user's keys sent (not text): 0 none,
+    /// 1 after ESC, 2 in a CSI (`ESC [`), 3 after `ESC O`.
+    typed_esc: u8,
     /// `exit` was typed in a root shell: a `$` prompt next ends it.
     exit_pending: bool,
     /// Root by `su` typed here (sticky: a prompt alone neither sets nor
@@ -246,7 +247,7 @@ impl TermTab {
             su_pending: false,
             su_user_pending: false,
             line_touched: false,
-            typed_esc: false,
+            typed_esc: 0,
             exit_pending: false,
             root_typed: false,
             root_wait: false,
@@ -400,24 +401,30 @@ impl TermTab {
                 Prompt::Unknown => {}
             }
         }
-        self.entered(&cmd);
+        // (what clears ROOT - exit, su <user> - counts only when the user
+        // typed it: the screen's line may be a program's output, e.g. tail
+        // -f of a log - review L-2; what sets it may come from the screen)
+        let typed = self.typed.trim().to_owned();
+        let user_typed = !typed.is_empty() && typed == cmd.trim();
+        self.entered(&cmd, user_typed);
     }
 
-    /// A command line that runs (Enter, or a pasted line).
-    fn entered(&mut self, cmd: &str) {
+    /// A command line that runs (Enter, or a pasted line); `user` when the
+    /// user typed or pasted it (it may then clear ROOT).
+    fn entered(&mut self, cmd: &str, user: bool) {
         match su_kind(cmd) {
             Su::Root => {
                 self.su_pending = true;
                 self.su_user_pending = false;
             }
-            Su::User => {
+            Su::User if user => {
                 self.su_user_pending = true;
                 self.su_pending = false;
             }
-            Su::No if self.root_typed && matches!(cmd.trim(), "exit" | "logout") => {
+            Su::No if user && self.root_typed && matches!(cmd.trim(), "exit" | "logout") => {
                 self.exit_pending = true;
             }
-            Su::No => {}
+            _ => {}
         }
     }
 
@@ -429,6 +436,7 @@ impl TermTab {
         self.exit_pending = false;
         self.typed.clear();
         self.line_touched = false;
+        self.typed_esc = 0;
     }
 
     /// Typed bytes, as the line the user types (not the phone's echo):
@@ -439,15 +447,28 @@ impl TermTab {
         let text = String::from_utf8_lossy(b);
         self.line_touched = true;
         for c in text.chars() {
-            // (a key's escape sequence - an arrow, Home - is no text)
-            if self.typed_esc {
-                if c != '[' && c != 'O' && (c.is_ascii_alphabetic() || c == '~') {
-                    self.typed_esc = false;
-                }
+            // (a key's escape sequence - an arrow, Home, Alt+. - is no
+            // text; a control inside one is still the key it is: review
+            // L-1)
+            if self.typed_esc != 0 && !c.is_control() {
+                self.typed_esc = match (self.typed_esc, c) {
+                    (1, '[') => 2,
+                    (1, 'O') => 3,
+                    // (a CSI ends at its final byte)
+                    (2, c) if !('\u{40}'..='\u{7e}').contains(&c) => 2,
+                    _ => 0,
+                };
                 continue;
             }
+            if c != '\u{1b}' && c.is_control() {
+                // (Alt+Backspace is ESC DEL: the DEL ends the sequence)
+                let was = std::mem::take(&mut self.typed_esc);
+                if was != 0 && c == '\u{7f}' {
+                    continue;
+                }
+            }
             match c {
-                '\u{1b}' => self.typed_esc = true,
+                '\u{1b}' => self.typed_esc = 1,
                 '\r' | '\n' => {
                     self.typed.clear();
                     self.line_touched = false;
@@ -537,9 +558,9 @@ impl TermTab {
         let last = parts.pop().unwrap_or("");
         if !parts.is_empty() && !self.term.modes().alt_screen {
             let first = format!("{}{}", self.typed, parts[0]);
-            self.entered(&first);
+            self.entered(&first, true);
             for p in &parts[1..] {
-                self.entered(p);
+                self.entered(p, true);
             }
             self.typed.clear();
         }
@@ -909,6 +930,7 @@ mod tests {
         t.enter_line();
         shows(&mut t, "\r\nfake:/ # ");
         // su to a user from root: a $ prompt ends it
+        t.typed_bytes(b"su 2000");
         shows(&mut t, "su 2000");
         t.enter_line();
         shows(&mut t, "\r\nfake:/ $ ");
@@ -934,6 +956,52 @@ mod tests {
         shows(&mut t, "fake:/ $ su -c id");
         t.enter_line();
         shows(&mut t, "\r\n0\r\nfake:/ # ");
+        assert!(!t.is_root());
+    }
+
+    /// Review L-1: a Meta key's escape (Alt+., Alt+Backspace, Alt+digit)
+    /// never swallows the Enter or ^C after it.
+    #[test]
+    fn meta_keys_do_not_swallow_enter() {
+        let mut t = plain();
+        t.typed_bytes(b"ls ");
+        t.typed_bytes(b"\x1b.");
+        t.typed_bytes(b"\r");
+        assert_eq!(t.typed, "");
+        assert!(!t.line_touched);
+        t.typed_bytes(b"rm foo");
+        t.typed_bytes(b"\x1b\x7f");
+        t.typed_bytes(b"\x03");
+        assert_eq!(t.typed, "");
+        t.typed_bytes(b"\x1b1x\x1b[1;5Dy\x1bOAz");
+        assert_eq!(t.typed, "xyz");
+    }
+
+    /// Review L-2: output on the cursor line at Enter (tail -f of a log)
+    /// never clears ROOT; only what the user typed does.
+    #[test]
+    fn output_at_enter_does_not_clear_root() {
+        let mut t = plain();
+        shows(&mut t, "fake:/ $ su");
+        t.enter_line();
+        shows(&mut t, "\r\nfake:/ # ");
+        assert!(t.is_root());
+        // a program draws `> su shell` and `x $ exit`; the user presses Enter
+        shows(&mut t, "tail -f log\r\n> su shell");
+        t.enter_line();
+        shows(&mut t, "\r\nx $ exit");
+        t.enter_line();
+        shows(&mut t, "\r\nnext line $ ");
+        assert!(t.is_root(), "phone output cleared ROOT");
+        // typed by the user: it does
+        let mut t = plain();
+        shows(&mut t, "fake:/ $ su");
+        t.enter_line();
+        shows(&mut t, "\r\nfake:/ # ");
+        t.typed_bytes(b"exit");
+        shows(&mut t, "exit");
+        t.enter_line();
+        shows(&mut t, "\r\nfake:/ $ ");
         assert!(!t.is_root());
     }
 

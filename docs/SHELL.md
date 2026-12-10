@@ -140,13 +140,16 @@ The emulator implements:
   a line's worth of tab stops in one pass and are charged the columns
   passed; insert mode charges the row it moves; a row's combining marks
   are charged when they are looked through; bytes taken one by one (a
-  string, an ignored or cancelled sequence) cost a unit per 64 (review H5).
+  string, an ignored or cancelled sequence) cost a unit per 8, and a CSI
+  a unit per parameter (reviews H5, L-4).
   **Nothing goes uncharged by construction:** buddy-term's
   `every_sequence_is_charged_for_its_time` feeds every C0 control, every
   ESC final (with the intermediates the emulator knows), every CSI final
   with each private marker, intermediate and huge parameters, every mode
-  and the strings, at 1000x1000, in quanta as the GUI feeds them, and
-  bounds both the time per charged unit and the time of a quantum.
+  and the strings, at 1000x1000, in quanta as the GUI feeds them - until
+  at least three quanta are full, so a cheap class must fill one - and
+  bounds both the time per charged unit and the time of a full quantum;
+  `the_charges_are_what_operations_do` pins each costly part's charge.
 - **Scrollback:** a configurable limit (default 10 000 lines, at most
   200 000), and at most 4 Mi cells (64 MiB) whichever comes first:
   a scrollback of full coloured rows is cut by its cells (review L3); a
@@ -205,16 +208,20 @@ The emulator implements:
      ^V (vim's block selection, the shell's quoted insert) - Ctrl+Shift+V
      and Shift+Insert paste then. The context menu's "Send key" sends
      ^V, ^C, ^Z, ^\\, ^Q, ^S and Esc whatever the platform keeps.
-   - **Ctrl+C on Linux and Windows** (one rule, as Windows Terminal's):
-     with a selection it copies the selection (and clears it), without
-     one it is ^C. egui gives Ctrl+C - and on Windows Ctrl+Insert - as
-     the same Copy, so they cannot be told apart. On macOS Cmd+C copies
-     and Ctrl+C is always ^C. On Windows a Cut with Shift held is
-     Shift+Delete.
+   - **Ctrl+C, each platform's own rule** (review L-6):
+     - **Linux**, as its terminals: Ctrl+C is always ^C; Ctrl+Shift+C
+       copies.
+     - **Windows**, as Windows Terminal: with a selection Ctrl+C copies it
+       (and clears it), without one it is ^C - egui gives Ctrl+C and
+       Ctrl+Insert as the same Copy, so they cannot be told apart. A Cut
+       with Shift held is Shift+Delete.
+     - **macOS:** Cmd+C copies, Ctrl+C is always ^C.
    - "Ctrl+V sends ^V" works with an empty or picture clipboard too: egui
      then gives no Paste, and ^V is sent on the V key's release (with Ctrl
      still held). A paste asked of egui that brings nothing is let go
-     after a few frames.
+     after a few frames. Only the plain Ctrl+V sends ^V: Shift+Insert,
+     Ctrl+Shift+V, the menu's Paste and the middle click never do, also
+     when eframe answers them with a picture (review L-3).
    - Ctrl+Shift+C copies the selection. On macOS, Cmd+C and Cmd+V copy
      and paste, and Ctrl+C is ^C. "Option as Meta" (a setting, off by
      default) makes Option send ESC and the key there.
@@ -279,6 +286,13 @@ The emulator implements:
        `exit` (or ^D on an empty line) and a user prompt.
      - A prompt alone, which a program can draw, neither sets nor clears
        it; it stays while a command is typed and in full-screen programs.
+     - What clears it (`exit`, `logout`, `su <user>`) counts only when the
+       user typed or pasted it: the screen's line at Enter may be a
+       program's output, e.g. `tail -f` of a log (review L-2). What sets
+       it may come from the screen line (a recalled line).
+     - The typed-line tracker skips a key's escape sequence (an arrow,
+       Alt+., Alt+Backspace, Alt+digit) and still takes the Enter, ^C or
+       ^U after it (review L-1).
      - A session's start and end reset it (review N5).
      - Not caught: aliases (`alias r=su`) and a su typed ahead while
        another command runs.
@@ -334,8 +348,9 @@ The emulator implements:
       holds the raw output, as `script(1)` writes it.
     - The file is created 0600 on Unix (review M5; on Windows it gets the
       folder's permissions - the user's profile is private by default).
-    - Privacy mode is one flag for the window (review N1): every phone's
-      terminals - shown or not - drop their recordings on the next frame,
+    - Privacy mode is one flag for the window (review N1), taken in each
+      frame before any output goes to a recorder (review L-5): every
+      phone's terminals - shown or not - drop their recordings at once,
       the recorder itself writes nothing more once the flag is set, and no
       recording starts while it is.
     - A red "● REC" marker shows on the tab and on the terminal while it
@@ -496,3 +511,26 @@ NO-SHIP, 8/10; each finding fixed and tested:
 - Third mutation round (17 guards, scratchpad `mutate3.py`): all caught
   but one equivalent mutant - removing CHT's `n.min(cols)` changes
   nothing, as its single pass stops at the last column anyway.
+
+## 8. The second confirmation review of 2026-12-10
+
+SHIP, 8.5/10; its six Lows folded in, each with a test:
+
+- **L-1** a Meta key's escape swallowed the next Enter or ^C:
+  `meta_keys_do_not_swallow_enter`.
+- **L-2** phone output at Enter could clear ROOT: clearing takes typed
+  commands only - `output_at_enter_does_not_clear_root`.
+- **L-3** a requested paste of a picture sent ^V:
+  `ctrl_v_setting_sends_one_v_and_only_for_ctrl_v` (also: one ^V, not
+  two, for a plain Ctrl+V).
+- **L-4** byte-wise input and long CSI cost ~10 ms a quantum: a unit per
+  8 bytes, CSI per parameter; the timing test fills three quanta of every
+  sequence; `the_charges_are_what_operations_do` kills the six charge
+  mutants (CHT, CBT, insert mode and print's marks, the mark scan, TBC,
+  print_ascii's marks).
+- **L-5** privacy is synced before the shell's feed.
+- **L-6** Linux Ctrl+C is always ^C: `the_copy_rule_of_each_platform`.
+- Survivors: RIS's marks and wraps (`ris_is_a_fresh_terminal`, a
+  differential of 400 rounds), the copy cap's content
+  (`a_copy_takes_at_most_its_cap` checks the copied text), the history's
+  touched-line guard (`a_line_the_phone_drew_is_not_history`).

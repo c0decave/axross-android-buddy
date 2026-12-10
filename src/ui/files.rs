@@ -1873,8 +1873,17 @@ impl FilesPane {
             panes = (cols[0].min_rect(), cols[1].min_rect());
         });
         // the mouse's Back (the middle button, the side "back" one) and
-        // Forward, in the pane under the pointer - as Alt+Left/Right there
+        // Forward, in the pane under the pointer - as Alt+Left/Right there,
+        // and not while a name is typed for a new folder or a rename, or a
+        // question waits (as the keys: review 0.2.2 release, L-10)
+        let busy = self.new_folder.is_some()
+            || self.rename.is_some()
+            || self.ask_local_delete.is_some()
+            || self.drop_choice.is_some();
         for (rect, side) in [(panes.0, self.left()), (panes.1, Side::Phone)] {
+            if busy {
+                break;
+            }
             let (back, fwd) = mouse_history(ui.ctx(), ui.layer_id(), rect);
             if back || fwd {
                 self.focus = side;

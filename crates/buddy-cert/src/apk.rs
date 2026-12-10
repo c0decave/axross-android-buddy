@@ -360,6 +360,11 @@ fn verify_block(
         if hash_of(alg).is_none() {
             continue;
         }
+        // (an algorithm once: a block that lists one again would have the
+        // whole file read once more for each - review 0.2.2 release, L-8)
+        if verified.contains(&alg) {
+            return Err("a signature algorithm listed twice".into());
+        }
         verify_sig(alg, pubkey, signed, sig)?;
         verified.push(alg);
     }
@@ -367,15 +372,25 @@ fn verify_block(
         return Err("no signature with an algorithm verified here".into());
     }
     let mut checked = [false, false];
+    let mut seen = Vec::new();
+    // (each hash's content digest computed once: one pass over the file)
+    let mut computed: [Option<Vec<u8>>; 2] = [None, None];
     for d in seq(digests)? {
         let alg = u32le(d, 0)?;
         let (want, _) = lp(d.get(4..).ok_or("cut short")?)?;
+        if seen.contains(&alg) {
+            return Err("a content digest listed twice".into());
+        }
+        seen.push(alg);
         if !verified.contains(&alg) {
             continue;
         }
         let Some(h) = hash_of(alg) else { continue };
         let idx = usize::from(h == Hash::Sha512);
-        if digest(h)? != want {
+        if computed[idx].is_none() {
+            computed[idx] = Some(digest(h)?);
+        }
+        if computed[idx].as_deref() != Some(want) {
             return Err(
                 "the APK's content does not match its signature (changed after signing)".into(),
             );

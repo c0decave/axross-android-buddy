@@ -55,6 +55,15 @@ pub mod update;
 pub mod views;
 pub mod wifi;
 
+// A release build never honours the tests' overrides (BUDDY_COMPANION_UNPINNED,
+// BUDDY_HELPER_APK_TEST_PIN/_DENY, BUDDY_COMPANION_CERT_TEST_PIN, ...), which
+// only a debug build reads: a release build with debug assertions on (a
+// packager's profile) is refused (review 0.2.2 release, L-13).
+#[cfg(all(feature = "release", debug_assertions))]
+compile_error!(
+    "--features release with debug assertions on: the tests' trust overrides would be read - build the release profile without debug-assertions"
+);
+
 // The release gate (review 2, N-M4): a release build (`--features release`)
 // does not compile while the companion release the live view needs has no
 // pinned digest.

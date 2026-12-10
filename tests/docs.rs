@@ -201,6 +201,21 @@ fn the_proxy_is_documented() {
     }
 }
 
+/// crash.log and the thread dumps (src/diag.rs) are documented where a
+/// user looks: the full README, SECURITY.md, `--help` and the CHANGELOG.
+#[test]
+fn crash_log_and_thread_dumps_are_documented() {
+    let full = flat(&file(FULL));
+    assert!(full.contains("### Logs and crash reports"));
+    for w in ["kill -USR1 <pid>", "`crash.log`", "never the panic's text"] {
+        assert!(full.contains(w), "README-full: {w}");
+    }
+    let security = flat(&file("SECURITY.md"));
+    assert!(security.contains("`crash.log`") && security.contains("never its text"));
+    assert!(file("src/main.rs").contains("crash.log beside it"));
+    assert!(flat(&file("CHANGELOG.md")).contains("**crash.log** beside `buddy.log`"));
+}
+
 /// Leaving the terminal (src/detach.rs) is documented where it is used:
 /// the quickstart, the full README, `--help` and the CHANGELOG.
 #[test]

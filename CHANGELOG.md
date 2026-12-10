@@ -5,6 +5,16 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased
+
+### Added
+- **crash.log** beside `buddy.log` (0600): a line for every start, every panic with its place
+  and stack (never its text); `kill -USR1 <pid>` (Linux, macOS) writes every thread's stack
+  there and the program goes on (Windows: a named event, the threads' names); and when the
+  window stops answering for 5 s, one such dump by itself (docs/README-full.md, "Logs and crash
+  reports"). The same module as the other axross Rust tools (axross-shared `diag/diag.rs`, kept
+  by `kit.lock`); the log stays `src/logfile.rs`'s; no new dependency.
+
 ## 0.2.2 - 2026-12-10
 
 An APK whose app is installed already is no longer simply sent: the

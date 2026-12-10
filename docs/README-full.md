@@ -1557,6 +1557,37 @@ trace - `--log-level LEVEL`, `BUDDY_LOG=LEVEL`, `--debug`; `--log-stderr`
 writes it to standard error too; `--log-paths` adds file paths at trace
 level.
 
+### Logs and crash reports
+
+`crash.log` is in the log folder, beside `buddy.log` (mode 0600, moved to `crash.log.1` at
+1 MB). It gets a line for every start (version, process id, time, platform), every panic with
+its place and stack (never the panic's text), and the thread dumps below. Like the log it holds
+no message, notification or clipboard text, contact names, phone numbers, typed text or file
+contents: thread names, the program's own step names and code addresses; the home folder is
+written as `~`.
+
+**The window hangs?** Write every thread's stack into `crash.log`; the program goes on:
+
+```sh
+kill -USR1 <pid>        # Linux, macOS; the pid is in crash.log's last start line
+```
+
+On Windows, in PowerShell, with the pid from crash.log (every thread by name, without stacks):
+
+```powershell
+[System.Threading.EventWaitHandle]::OpenExisting('Local\axross-android-buddy-diag-<pid>').Set()
+```
+
+When the window stops answering for 5 seconds (a frame that does not end, or a frame asked for
+that does not come), the program writes one such dump by itself and a warning to `buddy.log`;
+once per hang. `AXROSS_DIAG_STALL_SECS=N` changes the 5 seconds (`0`: off).
+
+The release programs carry no symbol names, so a stack shows `axross-android-buddy+0x1a2b3c`.
+Those offsets match a build of the same version with `CARGO_PROFILE_RELEASE_STRIP=false`;
+`addr2line -f -C -e <that build> 0x1a2b3c` (Linux) or `atos` (macOS) names the functions. The
+step names (`phases: frame > ui > …`) usually say enough. Attach `crash.log` to a bug report
+about a hang or a crash.
+
 ## Requirements
 
 - Android **platform-tools** (the `adb` server, and `fastboot` for phones

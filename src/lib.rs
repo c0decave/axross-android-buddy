@@ -16,6 +16,9 @@ pub mod companion_status;
 pub mod companion_update;
 pub mod connlog;
 pub mod detach;
+/// crash.log, thread dumps on `kill -USR1` and the GUI-stall watchdog:
+/// axross-shared's diag/diag.rs, copied (kit.lock); the log is logfile's.
+pub mod diag;
 pub mod display;
 pub mod export;
 pub mod fastmode;

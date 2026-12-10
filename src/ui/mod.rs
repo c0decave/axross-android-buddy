@@ -564,6 +564,9 @@ impl App {
 
     /// Everything but drawing: events, streams, debounced work.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // (the GUI-stall watchdog's heartbeat, also while minimised: src/diag.rs)
+        let _frame = crate::diag::heartbeat();
+        let _phase = crate::diag::phase("logic");
         if !self.marked {
             buddy_adb::guard::mark_gui_thread();
             self.marked = true;
@@ -1366,6 +1369,9 @@ impl App {
     /// The window's content (DESIGN.md 4.1): the sidebar under the phone
     /// switcher, the status bar, the page with its header and banners.
     pub fn ui(&mut self, ui: &mut Ui) {
+        // (the GUI-stall watchdog's heartbeat: src/diag.rs)
+        let _frame = crate::diag::heartbeat();
+        let _phase = crate::diag::phase("ui");
         let pal = crate::theme::palette(ui.ctx());
         egui::Panel::bottom("status")
             .frame(

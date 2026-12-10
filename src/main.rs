@@ -79,7 +79,7 @@ fn main() -> eframe::Result<()> {
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!(
-            "axross-android-buddy {}\n\nUsage: axross-android-buddy [OPTIONS]\n\n  -f, --foreground   stay in the terminal (started from one, the program\n                     leaves it and the prompt comes back at once)\n  --debug            log at debug level (stays in the terminal)\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too (stays in the terminal)\n  --log-paths        file paths in the log (at trace level only)\n  -h, --help         this text\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does; BUDDY_FOREGROUND=1\nas --foreground. The log: {}",
+            "axross-android-buddy {}\n\nUsage: axross-android-buddy [OPTIONS]\n\n  -f, --foreground   stay in the terminal (started from one, the program\n                     leaves it and the prompt comes back at once)\n  --debug            log at debug level (stays in the terminal)\n  --log-level LEVEL  error, warn, info (default), debug or trace\n  --log-stderr       the log on standard error too (stays in the terminal)\n  --log-paths        file paths in the log (at trace level only)\n  -h, --help         this text\n  -V, --version\n\nBUDDY_LOG=LEVEL sets the level as --log-level does; BUDDY_FOREGROUND=1\nas --foreground. The log: {} - and crash.log beside it: every start and\npanic, and every thread's stack on kill -USR1 <pid> or when the window\nstops answering for 5 s.",
             env!("CARGO_PKG_VERSION"),
             axross_android_buddy::logfile::dir()
                 .join(axross_android_buddy::logfile::FILE_NAME)
@@ -139,6 +139,20 @@ fn main() -> eframe::Result<()> {
     // the job runtime, outside the window: its panics are reported by place
     // only (SPEC 8.6), and it is joined after the window closed (9.7)
     buddy_rt::thread::install_panic_hook(buddy_rt::thread::PanicReport::Quiet);
+    // crash.log beside the log: a line for this start, every panic (its
+    // place and stack, never its text), a dump of every thread on kill
+    // -USR1 and when the window stops answering (src/diag.rs; the log
+    // itself stays logfile's)
+    {
+        let mut diag = axross_android_buddy::diag::Config::new(
+            "axross-android-buddy",
+            env!("CARGO_PKG_VERSION"),
+        );
+        diag.dir = Some(axross_android_buddy::logfile::dir());
+        diag.logger = false;
+        diag.panic_text = false;
+        axross_android_buddy::diag::init(diag);
+    }
     let rt = match Runtime::start(Limits::default(), None) {
         Ok(rt) => {
             axross_android_buddy::jobs::use_runtime(&rt);
@@ -180,6 +194,9 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             // (the window is made: a parent waiting in the terminal ends)
             detach::report_started();
+            // (the GUI-stall watchdog asks for a frame this way)
+            let ctx = cc.egui_ctx.clone();
+            axross_android_buddy::diag::set_waker(move || ctx.request_repaint());
             let mut app = App::with_settings(&cc.egui_ctx, Adb::new(server), home, settings);
             // the custom themes are read by a worker (review 3, N3-L6)
             axross_android_buddy::ui::appearance::reload(&mut app);

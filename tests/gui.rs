@@ -2793,8 +2793,9 @@ fn terminal(g: &mut Gui, f: &FakeServer, serial: &str) -> axross_android_buddy::
     key
 }
 
-/// Review H1: hostile output - a few bytes that each cost a line or a
-/// screen (REP, SU, SD, DECALN, IL, DL, ED, ICH, the alternate screen) -
+/// Review H1, H5: hostile output - a few bytes that each cost a line or a
+/// screen (REP, SU, SD, DECALN, IL, DL, ED, ICH, the alternate screen,
+/// RIS, CHT, CBT) -
 /// flooded into the largest grid the window holds: every frame within the
 /// budgets (the feed charges each operation's cost and yields mid-piece).
 #[test]
@@ -2807,7 +2808,9 @@ fn hostile_output_stays_within_the_frame_budget() {
         (t.rows(), t.cols())
     };
     assert!(rows >= 50 && cols >= 150, "a small grid: {rows}x{cols}");
-    for seq in ["rep", "su", "sd", "decaln", "il", "dl", "ed", "ich", "alt"] {
+    for seq in [
+        "rep", "su", "sd", "decaln", "il", "dl", "ed", "ich", "alt", "ris", "cht", "cbt",
+    ] {
         g.app.sessions[&key].shell.tabs[0]
             .handle
             .as_ref()

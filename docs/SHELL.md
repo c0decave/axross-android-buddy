@@ -135,11 +135,23 @@ The emulator implements:
   the largest grid; the window's grid at 8 pt on a 4K screen is about a
   tenth of it). REP repeats at most one line; SU, SD, IL and DL rotate
   the region's rows once and blank the rows that came round, whatever
-  their count; ED, DECALN and the alternate screen's clear write every
-  cell once (rows x cols) - they are charged that.
+  their count; ED, DECALN, RIS and the alternate screen's clear write every
+  cell once (rows x cols) - they are charged that. CHT and CBT move at most
+  a line's worth of tab stops in one pass and are charged the columns
+  passed; insert mode charges the row it moves; a row's combining marks
+  are charged when they are looked through; bytes taken one by one (a
+  string, an ignored or cancelled sequence) cost a unit per 64 (review H5).
+  **Nothing goes uncharged by construction:** buddy-term's
+  `every_sequence_is_charged_for_its_time` feeds every C0 control, every
+  ESC final (with the intermediates the emulator knows), every CSI final
+  with each private marker, intermediate and huge parameters, every mode
+  and the strings, at 1000x1000, in quanta as the GUI feeds them, and
+  bounds both the time per charged unit and the time of a quantum.
 - **Scrollback:** a configurable limit (default 10 000 lines, at most
   200 000), and at most 4 Mi cells (64 MiB) whichever comes first:
-  a scrollback of full coloured rows is cut by its cells (review L3). Trailing blank cells are trimmed as a row leaves the screen.
+  a scrollback of full coloured rows is cut by its cells (review L3); a
+  row's combining marks count too, each its tuple and text in cells of
+  16 bytes (review N2). Trailing blank cells are trimmed as a row leaves the screen.
   Line ids are absolute (`u64`), so a selection or a search match keeps
   its place while old lines are trimmed. While the view is scrolled back
   it stays on its lines as output comes in. The alternate screen has no
@@ -193,15 +205,23 @@ The emulator implements:
      ^V (vim's block selection, the shell's quoted insert) - Ctrl+Shift+V
      and Shift+Insert paste then. The context menu's "Send key" sends
      ^V, ^C, ^Z, ^\\, ^Q, ^S and Esc whatever the platform keeps.
-   - Windows: egui turns Ctrl+Insert into Copy and Shift+Delete into Cut
-     too. With a selection, Copy copies (as Windows Terminal does), else
-     it is ^C; a Cut with Shift held is Shift+Delete.
+   - **Ctrl+C on Linux and Windows** (one rule, as Windows Terminal's):
+     with a selection it copies the selection (and clears it), without
+     one it is ^C. egui gives Ctrl+C - and on Windows Ctrl+Insert - as
+     the same Copy, so they cannot be told apart. On macOS Cmd+C copies
+     and Ctrl+C is always ^C. On Windows a Cut with Shift held is
+     Shift+Delete.
+   - "Ctrl+V sends ^V" works with an empty or picture clipboard too: egui
+     then gives no Paste, and ^V is sent on the V key's release (with Ctrl
+     still held). A paste asked of egui that brings nothing is let go
+     after a few frames.
    - Ctrl+Shift+C copies the selection. On macOS, Cmd+C and Cmd+V copy
      and paste, and Ctrl+C is ^C. "Option as Meta" (a setting, off by
      default) makes Option send ESC and the key there.
-   - Ctrl+Alt+key is Meta+Ctrl (ESC and the control character). On
-     Windows Ctrl+Alt is AltGr too: it is sent only when no text follows
-     within a frame.
+   - Ctrl+Alt+key is Meta+Ctrl (ESC and the control character), at once
+     on every platform: a real AltGr reaches egui as text, not as
+     Ctrl+Alt. With "Option as Meta" on macOS, Option+key sends ESC and
+     the key only - the Option layer's character is not typed (review N3).
    - While a terminal has the focus, the window's keys (Ctrl+K, Ctrl+P,
      F1, Alt/Ctrl+digits) and its zoom keys (Ctrl+0, Ctrl+=, Ctrl+-) are
      the phone's; Ctrl+Shift+E leaves the terminal. Ctrl+Q still asks to
@@ -243,14 +263,25 @@ The emulator implements:
      `bootroot::SU_PATHS`, or a root app of `bootroot::ROOT_APPS`. It
      opens only on the user's click: no auto-escalation, no `su -c`
      behind the user's back. A root tab has a red "ROOT" marker.
-   - **ROOT in a plain tab** (review M2) is the tab's state, not its
-     prompt: it is set when the user typed `su` (not `su -c`) and a root
-     prompt (`#`) followed, and cleared only when the user typed `exit`
-     (or ^D on an empty line) and a user prompt (`$`) followed. A prompt
-     alone, which a program can draw, neither sets nor clears it; it
-     stays while a command is typed and in full-screen programs. (No
-     `id` is run in the user's shell to check it: that would type into
-     it.)
+   - **ROOT in a plain tab** (reviews M2 and its confirmation) is the
+     tab's state, not its prompt:
+     - **adbd as root:** the read-only root check runs `id -u`; 0 (adb
+       root, a userdebug build, an emulator) marks every plain tab.
+     - **su entered:** at Enter the command is taken from the screen's
+       line (so a recalled, edited or pasted line counts; pasted lines
+       too), matched by its basename after `exec`, `command`, `env`,
+       `nohup`, `busybox` (`/system/xbin/su`, `./su`), and `su -c <a
+       shell>`, `sudo su`, `sudo -i/-s`, `sudo <a shell>` count; `su -c
+       <cmd>` does not. The next prompt decides: `#` - or one of no known
+       kind (zsh themes, a right prompt), at the next Enter: a missing
+       warning is worse than an extra one - marks it; `$`, `%` or `>`
+       does not. `su <user>` followed by a user prompt clears it, as does
+       `exit` (or ^D on an empty line) and a user prompt.
+     - A prompt alone, which a program can draw, neither sets nor clears
+       it; it stays while a command is typed and in full-screen programs.
+     - A session's start and end reset it (review N5).
+     - Not caught: aliases (`alias r=su`) and a su typed ahead while
+       another command runs.
    - **App:** `run-as <package>`, with the package name checked
      (Android's package-name rule). It is started from the Apps tab
      ("App shell (run-as)") or from the new-tab menu. It is probed first
@@ -303,6 +334,10 @@ The emulator implements:
       holds the raw output, as `script(1)` writes it.
     - The file is created 0600 on Unix (review M5; on Windows it gets the
       folder's permissions - the user's profile is private by default).
+    - Privacy mode is one flag for the window (review N1): every phone's
+      terminals - shown or not - drop their recordings on the next frame,
+      the recorder itself writes nothing more once the flag is set, and no
+      recording starts while it is.
     - A red "● REC" marker shows on the tab and on the terminal while it
       records. It is never on by default and never carried over a restart
       of the program. Privacy mode stops a recording and refuses a new one.
@@ -431,3 +466,30 @@ and tested:
   (history 0600), M11 (1 MiB paste cap), M13 (root shell offered without
   root), M15 (the feed budget: by the hostile floods), M18 (answers
   reaching the phone, `the_terminals_answers_reach_the_phone`).
+
+## 7. The confirmation review of 2026-12-09
+
+NO-SHIP, 8/10; each finding fixed and tested:
+
+- **H5** RIS and CHT/CBT charged (nearly) nothing: RIS is charged two
+  screens and blanks the rows in place; CHT/CBT move at most a line's
+  worth in one pass, charged per column; the audit also charges insert
+  mode, a row's combining marks, TBC and bytes taken one by one. The three
+  sequences are in buddy-term's HOSTILE list, its fuzz alphabet and the
+  GUI flood (`hostile_output_stays_within_the_frame_budget`);
+  `every_sequence_is_charged_for_its_time` checks every sequence by time.
+- **N1** privacy mode stops every recording: `privacy_mode_stops_a_recording_out_of_sight`.
+- **N2** marks count in the scrollback's cells: `combining_marks_count_in_the_scrollback`.
+- **N3** Option as Meta types no Option character: `option_as_meta_types_no_option_character` (macOS).
+- **N4** ^V with an empty clipboard, unanswered pastes let go, one Ctrl+C
+  rule, Ctrl+Alt at once: `middle_click_shift_insert_and_an_empty_clipboard`.
+- **N5** the root state resets with the session: `a_session_end_resets_root`.
+- **N6** the highlights are borrowed, a copy whose selection went says so,
+  the salt is the system's randomness.
+- **M2** the recommendation adopted (section 3.7): `root_from_the_line_at_enter`,
+  `unknown_prompts_and_one_commands`, `a_pasted_su`, `adbd_as_root_marks_plain_tabs`.
+- Mutation survivors, now with tests: the privacy stop (above), the middle
+  click's question and Shift+Insert (above), the history salt
+  (`the_history_key_depends_on_the_salt`), the copy cap
+  (`a_copy_takes_at_most_its_cap`), the line selection's cap
+  (`a_line_selection_is_capped`).

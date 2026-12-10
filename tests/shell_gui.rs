@@ -1221,3 +1221,227 @@ fn ctrl_v_can_be_the_phones() {
     assert!(contains(&raw, b"\x16"), "^V not sent");
     assert!(!contains(&raw, b"pasted"), "Ctrl+V pasted");
 }
+
+/// Review N1: privacy mode stops a recording of a terminal not shown (the
+/// phone's Shell tab not drawn), and nothing more is written.
+#[test]
+fn privacy_mode_stops_a_recording_out_of_sight() {
+    let f = FakeServer::start();
+    f.add_phone("PRIVREC", Phone::default());
+    let home = tmpdir("privrec");
+    let mut h = harness(f.addr, home.clone(), Default::default());
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    menu(&mut h, "More", "Record to a file…");
+    step(&mut h);
+    h.get_by_label("Start recording").click();
+    let k = key.clone();
+    until(&mut h, "recording", move |a| {
+        matches!(
+            a.sessions[&k].shell.tabs[0].recording,
+            Some(axross_android_buddy::ui::shell::tab::Recording::On(..))
+        )
+    });
+    let path = term(&h, &key)
+        .recording
+        .as_ref()
+        .unwrap()
+        .path()
+        .to_path_buf();
+    // another tab shown: the Shell pane is not drawn
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Files;
+    step(&mut h);
+    app_mut(&mut h).settings.privacy = true;
+    app_mut(&mut h).sync_privacy();
+    for _ in 0..5 {
+        step(&mut h);
+    }
+    assert!(
+        app(&h).sessions[&key].shell.tabs[0].recording.is_none(),
+        "recording on in privacy mode"
+    );
+    app(&h).sessions[&key].shell.tabs[0]
+        .handle
+        .as_ref()
+        .unwrap()
+        .input(b"echo after-privacy\r".to_vec());
+    for _ in 0..40 {
+        step(&mut h);
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    assert!(!text.contains("after-privacy"), "written in privacy mode");
+}
+
+/// Review L5, L2, N4: a middle click's paste asks even for one line;
+/// Shift+Insert asks for the clipboard (never sends its own sequence);
+/// with "Ctrl+V sends ^V", the V key's release sends it when the clipboard
+/// gave nothing.
+#[test]
+fn middle_click_shift_insert_and_an_empty_clipboard() {
+    let f = FakeServer::start();
+    let id = f.add_phone("MIDDLE", Phone::default());
+    let settings = axross_android_buddy::settings::Settings {
+        shell_ctrl_v_literal: true,
+        ..Default::default()
+    };
+    let mut h = harness(f.addr, tmpdir("middle"), settings);
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    let p = term(&h, &key).cell_pos(2, 2);
+    h.event(Event::PointerMoved(p));
+    h.event(Event::PointerButton {
+        pos: p,
+        button: PointerButton::Middle,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.event(Event::Paste("one plain line".into()));
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert!(
+        app(&h).sessions[&key].shell.tabs[0].paste_ask.is_some(),
+        "a middle click's paste did not ask"
+    );
+    h.get_by_label("Cancel").click();
+    step(&mut h);
+    step(&mut h);
+    let before = input_of(&f, id).len();
+    h.key_press_modifiers(Modifiers::SHIFT, Key::Insert);
+    step(&mut h);
+    assert!(
+        term(&h, &key).paste_requested,
+        "Shift+Insert asked for nothing"
+    );
+    assert!(!contains(&input_of(&f, id)[before..], b"\x1b[2;2~"));
+    for _ in 0..10 {
+        step(&mut h);
+    }
+    assert!(!term(&h, &key).paste_requested, "an unanswered ask stays");
+    if !cfg!(target_os = "macos") {
+        // Ctrl+V with an empty clipboard: egui gives the key's release only
+        h.event(Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        });
+        for _ in 0..3 {
+            step(&mut h);
+        }
+        assert!(contains(&input_of(&f, id)[before..], b"\x16"), "no ^V");
+    }
+}
+
+/// Review N3: on macOS with "Option as Meta", Option+b sends ESC b and
+/// not the Option layer's character too.
+#[test]
+fn option_as_meta_types_no_option_character() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let f = FakeServer::start();
+    let id = f.add_phone("OPTMETA", Phone::default());
+    let settings = axross_android_buddy::settings::Settings {
+        shell_option_meta: true,
+        ..Default::default()
+    };
+    let mut h = harness(f.addr, tmpdir("optmeta"), settings);
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    h.event(Event::Key {
+        key: Key::B,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::ALT,
+    });
+    h.event(Event::Text("∫".into()));
+    for _ in 0..4 {
+        step(&mut h);
+    }
+    let raw = input_of(&f, id);
+    assert!(contains(&raw, b"\x1bb"));
+    assert!(
+        !contains(&raw, "∫".as_bytes()),
+        "the Option character typed"
+    );
+}
+
+/// Review H2 (mutation k): a copy larger than its cap copies the cap's
+/// worth and says so.
+#[test]
+fn a_copy_takes_at_most_its_cap() {
+    let f = FakeServer::start();
+    f.add_phone("COPYCAP", Phone::default());
+    let mut h = harness(f.addr, tmpdir("copycap"), Default::default());
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    {
+        let t = &mut app_mut(&mut h).sessions.get_mut(&key).unwrap().shell.tabs[0];
+        t.copy_cap = 64 * 1024;
+        for i in 0..4000 {
+            t.term
+                .advance(format!("{i:06} {}\r\n", "z".repeat(90)).as_bytes());
+        }
+        t.term.select_all();
+    }
+    h.event(Event::Key {
+        key: Key::C,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+    });
+    step(&mut h);
+    let k = key.clone();
+    until(&mut h, "the copy's end", move |a| {
+        a.sessions[&k].shell.tabs[0].copy_job.is_none()
+    });
+    step(&mut h);
+    assert!(
+        h.query_by_label_contains("Copied the first 64 KiB")
+            .is_some(),
+        "the cap was not said"
+    );
+}
+
+/// Review M2: adbd as root - every plain tab is root, said at once.
+#[test]
+fn adbd_as_root_marks_plain_tabs() {
+    let f = FakeServer::start();
+    let mut p = Phone::default();
+    p.pty.adbd_root = true;
+    f.add_phone("ADBROOT", p);
+    let mut h = harness(f.addr, tmpdir("adbroot"), Default::default());
+    let key = shell_tab(&mut h);
+    let k = key.clone();
+    until(
+        &mut h,
+        "root read",
+        move |a| matches!(&a.sessions[&k].shell.root, RootState::Known(i) if i.shell_root),
+    );
+    open_terminal_root_prompt(&mut h, &key);
+    step(&mut h);
+    assert!(
+        h.query_by_label("ROOT").is_some(),
+        "no ROOT for adbd as root"
+    );
+}
+
+/// A terminal opened (Ctrl+Shift+T) at a `#` prompt.
+fn open_terminal_root_prompt(
+    h: &mut Harness<'_, State>,
+    key: &axross_android_buddy::jobs::DeviceKey,
+) {
+    h.key_press_modifiers(Modifiers::CTRL | Modifiers::SHIFT, Key::T);
+    step(h);
+    let k = key.clone();
+    until(h, "the # prompt", move |a| {
+        let s = &a.sessions[&k].shell;
+        s.tabs.get(s.active).is_some_and(|t| {
+            t.state == TabState::Live && t.term.cursor_line_text().contains("fake:/ #")
+        })
+    });
+}

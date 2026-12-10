@@ -3,7 +3,7 @@
 //! against fake phones whose companion APK is signed (v2) with a
 //! certificate made per run and carries - or not - the helpers:
 //!
-//! - from the APK: a checked companion 0.4.0 runs each helper (mirror,
+//! - from the APK: a checked companion 0.4.1 runs each helper (mirror,
 //!   audio, screen off) with `CLASSPATH=<its base.apk>`, nothing pushed,
 //!   no jar asked for;
 //! - the jar pushed instead: no companion, an older one (no helpers
@@ -13,7 +13,7 @@
 //!   signer's, same path) or gone (an update moved it) right before the
 //!   start - the start command's own check refuses it, nothing runs from
 //!   it, the jar is pushed;
-//! - the window says which way: "helper: from companion 0.4.0" or
+//! - the window says which way: "helper: from companion 0.4.1" or
 //!   "helper: pushed" (the screen-off switch, in the real App);
 //! - review fixes: a companion whose helper is older than the jar this
 //!   build pins (a release trusted by its signed SHA256SUMS) gets the jar
@@ -43,28 +43,28 @@ const FRAME_WALL: Duration = Duration::from_millis(250);
 
 /// The companion APKs of this run.
 struct Apks {
-    /// 0.4.0, the helpers inside, signed with the pinned certificate.
+    /// 0.4.1, the helpers inside, signed with the pinned certificate.
     good: Vec<u8>,
     /// 0.3.9: pinned, the pinned certificate, no helpers inside.
     old: Vec<u8>,
-    /// Pinned as 0.4.1, the helpers inside - signed with another certificate.
+    /// Pinned as 0.4.2, the helpers inside - signed with another certificate.
     strange: Vec<u8>,
     /// The pinned certificate, the helpers inside - its digest no release.
     unknown: Vec<u8>,
     /// Another signer's APK with the helpers inside (what replaces the good
     /// one between the check and the start).
     swapped: Vec<u8>,
-    /// Pinned as 0.4.3, the pinned certificate - its helpers a newer
+    /// Pinned as 0.4.4, the pinned certificate - its helpers a newer
     /// companion's (0.9.0: they refuse what this build asks).
     future: Vec<u8>,
-    /// 0.4.0 by its signed SHA256SUMS only (setup::add_verified), the
+    /// 0.4.1 by its signed SHA256SUMS only (setup::add_verified), the
     /// pinned certificate.
     sums: Vec<u8>,
-    /// Pinned as 0.4.4, used by one test only: what the phone's hash says
+    /// Pinned as 0.4.5, used by one test only: what the phone's hash says
     /// while other bytes are read back (its certificate never checked
     /// before in this run - a digest's check is remembered).
     readback: Vec<u8>,
-    /// Pinned as 0.4.5, the pinned certificate - and on the deny-list
+    /// Pinned as 0.4.6, the pinned certificate - and on the deny-list
     /// (BUDDY_HELPER_APK_TEST_DENY).
     denied: Vec<u8>,
 }
@@ -104,15 +104,17 @@ fn apks() -> &'static Apks {
         let signer = TestSigner::new("Companion Test");
         let stranger = TestSigner::new("Someone Else");
         let a = Apks {
-            good: apk(&signer, "0.4.0", true),
+            // (the good one: the release this build pins its helpers' jars
+            // at - a companion older than that is never run from)
+            good: apk(&signer, "0.4.1", true),
             old: apk(&signer, "0.3.9", false),
-            strange: apk(&stranger, "0.4.1", true),
-            unknown: apk(&signer, "0.4.2", true),
-            swapped: apk(&stranger, "0.4.0", true),
-            future: apk_with(&signer, "0.4.3", Some("0.9.0")),
-            sums: apk_with(&signer, "0.4.0-sums", Some("0.4.0")),
-            readback: apk_with(&signer, "0.4.4", Some("0.4.4")),
-            denied: apk_with(&signer, "0.4.5", Some("0.4.5")),
+            strange: apk(&stranger, "0.4.2", true),
+            unknown: apk(&signer, "0.4.3", true),
+            swapped: apk(&stranger, "0.4.1", true),
+            future: apk_with(&signer, "0.4.4", Some("0.9.0")),
+            sums: apk_with(&signer, "0.4.1-sums", Some("0.4.1")),
+            readback: apk_with(&signer, "0.4.5", Some("0.4.5")),
+            denied: apk_with(&signer, "0.4.6", Some("0.4.6")),
         };
         let cert = ring::digest::digest(&ring::digest::SHA256, &signer.cert);
         let cert: String = cert.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -134,7 +136,7 @@ fn apks() -> &'static Apks {
             std::env::set_var(
                 "BUDDY_HELPER_APK_TEST_PIN",
                 format!(
-                    "0.4.0:{},0.3.9:{},0.4.1:{},0.4.3:{},0.4.4:{},0.4.5:{}",
+                    "0.4.1:{},0.3.9:{},0.4.2:{},0.4.4:{},0.4.5:{},0.4.6:{}",
                     sha256_hex(&a.good),
                     sha256_hex(&a.old),
                     sha256_hex(&a.strange),
@@ -261,8 +263,8 @@ fn a_checked_companion_runs_the_fast_modes_helper_from_its_apk() {
     let a = apks();
     let (way, asked, ran) = mirror_on("HAPK1", phone(Some(&a.good)));
     assert!(!refused());
-    assert_eq!(way, HelperWay::Companion("0.4.0".into()));
-    assert_eq!(way.label(), "helper: from companion 0.4.0");
+    assert_eq!(way, HelperWay::Companion("0.4.1".into()));
+    assert_eq!(way.label(), "helper: from companion 0.4.1");
     assert_eq!(asked, 0, "no jar is asked for when the APK is used");
     assert_eq!(ran, vec![(mirror_main(), APK.to_owned())]);
 }
@@ -354,7 +356,7 @@ fn the_check_itself_refuses_what_is_not_the_companion() {
     };
     let ok = check("HCHK1", phone(Some(&a.good))).unwrap();
     assert!(ok.from_apk());
-    assert_eq!(ok.version, "0.4.0");
+    assert_eq!(ok.version, "0.4.1");
     assert_eq!(ok.classpath, APK);
     let why = |r: Result<helper_source::Placed, String>| r.unwrap_err();
     assert!(why(check("HCHK2", phone(None))).contains("not installed"));
@@ -405,7 +407,7 @@ fn a_helper_older_than_the_pinned_jar_is_not_run_from_the_apk() {
     let _s = serial();
     let a = apks();
     buddy_companion::setup::add_verified(
-        "0.4.0",
+        "0.4.1",
         ring::digest::digest(&ring::digest::SHA256, &a.sums)
             .as_ref()
             .try_into()
@@ -416,20 +418,20 @@ fn a_helper_older_than_the_pinned_jar_is_not_run_from_the_apk() {
     let id = f.add_phone("HMIN1", phone(Some(&a.sums)));
     let dev = device(&f, "HMIN1", id);
     let cancel = Cancel::new();
-    // (this build's own pins: the 0.4.0 helper is new enough)
+    // (this build's own pins: the 0.4.1 helper is new enough)
     let ok = helper_source::from_companion(&dev, &axross_android_buddy::fastmode::HELPER, &cancel)
         .unwrap();
-    assert_eq!(ok.version, "0.4.0");
-    // the mirror's jar pinned at 0.4.1 (a fix): the 0.4.0 companion's
+    assert_eq!(ok.version, "0.4.1");
+    // the mirror's jar pinned at 0.4.2 (a fix): the 0.4.1 companion's
     // helper is not run
     let newer = helper_source::Helper {
         kind: "mirror",
-        release: "0.4.1",
+        release: "0.4.2",
         verify: axross_android_buddy::fastmode::verify,
     };
     assert_eq!(
         helper_source::min_version(&newer).map(|v| v.to_string()),
-        Some("0.4.1".into())
+        Some("0.4.2".into())
     );
     let why = helper_source::from_companion(&dev, &newer, &cancel).unwrap_err();
     assert!(why.contains("older mirror helper"), "{why}");
@@ -546,7 +548,7 @@ fn the_audio_helper_runs_from_the_apk_or_is_pushed() {
     let _s = serial();
     let a = apks();
     let (way, ran) = audio_on("HAUD1", phone(Some(&a.good)));
-    assert_eq!(way, HelperWay::Companion("0.4.0".into()));
+    assert_eq!(way, HelperWay::Companion("0.4.1".into()));
     assert_eq!(
         ran,
         vec![(buddy_fake::audio::MAIN.to_owned(), APK.to_owned())]
@@ -687,14 +689,14 @@ fn the_screen_off_switch_says_where_its_helper_came_from() {
     let _s = serial();
     let a = apks();
     let (helper, note, ran, args) = screen_off_with("HDSP1", &a.good, None, 1);
-    assert_eq!(helper, HelperWay::Companion("0.4.0".into()));
+    assert_eq!(helper, HelperWay::Companion("0.4.1".into()));
     // (the APK's digest passed on: the helper checks it again before its
     // guard starts from the APK - review L3)
     assert!(
         args.contains(&format!("apk_sha256={}", sha256_hex(&a.good))),
         "{args}"
     );
-    assert!(note.contains("helper: from companion 0.4.0"), "{note}");
+    assert!(note.contains("helper: from companion 0.4.1"), "{note}");
     assert!(
         ran.contains(&(buddy_fake::tools::DISPLAY_MAIN.to_owned(), APK.to_owned())),
         "{ran:?}"

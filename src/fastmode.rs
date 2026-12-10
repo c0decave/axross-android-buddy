@@ -30,13 +30,17 @@ use buddy_device::Device;
 use crossbeam_channel::{Receiver, Sender, bounded};
 
 /// The helper's release (the companion's version that ships it).
-pub const MIRROR_RELEASE: &str = "0.4.0";
+pub const MIRROR_RELEASE: &str = "0.4.1";
 
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 /// Empty until the companion release that carries the helper is out: the
 /// fast mode is then unavailable, and a release build of the buddy is
 /// refused (src/lib.rs).
 pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.4.1",
+        "7f2b7d9a9a50d09fc0668a4cbbd12d332d6fc8909fef9856c1b88b9fa6c1df70",
+    ),
     (
         "0.4.0",
         "c3fc243cd370b50816627546e50546784ba64c3afb821e49fff7d0953a2e26d0",

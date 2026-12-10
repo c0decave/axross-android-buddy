@@ -248,18 +248,22 @@ latency settings (companion branch `low-latency-mirror`).
   PackageManager's shape is taken; the screen-off helper is given the
   APK's digest and checks it once more before it starts its guard.
 
-### Companion 0.4.0
+### Companion 0.4.1
 
 - The daily check of the companion's releases knows a newer release as
   soon as its signed `SHA256SUMS` verifies, before anything of it is
   downloaded: a companion installed another way (an APK fetched from
   GitHub by hand) is recognised as a released build.
-- The companion the release ships and the live view needs is 0.4.0
-  (`setup::NEEDED_RELEASE`), pinned by its APK's SHA-256; the three
-  helpers' jars are pinned at 0.4.0 too (audio, fast mode, screen-off).
-  The four digests were checked against the release's `SHA256SUMS`, and
-  its `SHA256SUMS.sig` against the pinned companion release key.
-- The quickstart and SECURITY name the 0.4.0 download.
+- The companion the release ships and the live view needs is **0.4.1**
+  (`setup::NEEDED_RELEASE`) - its low-latency screen encoder and faster
+  key-frame recovery - pinned by its APK's SHA-256; the three helpers'
+  jars are pinned at 0.4.1 too (audio, fast mode, screen-off). 0.4.0's
+  pins stay (a phone with it is a known release; its helpers are run
+  from its APK only where they are not older than this build's jars).
+  The four digests were checked against the release's `SHA256SUMS`, its
+  `SHA256SUMS.sig` against the pinned companion release key, and the
+  downloaded files against the sums.
+- The quickstart, README-full and SECURITY name the 0.4.1 download.
 - **Companion updates install the offered release** (reported against
   0.2.1: "the update says 0.4.0, but it installs 0.3.1"). With a Messages
   session open - it has no "stop" - or the live view running, the

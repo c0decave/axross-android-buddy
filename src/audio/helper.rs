@@ -25,13 +25,17 @@ use buddy_device::{Cmd, Device};
 use buddy_media::audio::Jitter;
 
 /// The helper's release (the companion's version that ships it).
-pub const AUDIO_RELEASE: &str = "0.4.0";
+pub const AUDIO_RELEASE: &str = "0.4.1";
 
 /// Released helpers (the companion release's SHA256SUMS), newest first.
 /// Empty until the companion release that carries the helper is out: phone
 /// audio is then unavailable (the window says why), and a release build of
 /// the buddy is refused (src/lib.rs).
 pub const PINNED: &[(&str, &str)] = &[
+    (
+        "0.4.1",
+        "c0e1cda59f6c3193d81b41fa794f40b74ecc706e5b435df0d406f75c082abf06",
+    ),
     (
         "0.4.0",
         "85cd618d8602d0a0d44aa40bf41586a9136f34d36143d2f177dcaa00fcd70108",

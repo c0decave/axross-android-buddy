@@ -621,11 +621,15 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             pm(slot, &args[1..], sink)
         }
         "am" if args.first().map(|a| a.as_slice()) == Some(b"get-current-user") => {
-            if ph.lock().unwrap().no_current_user {
+            let (none, user) = {
+                let p = ph.lock().unwrap();
+                (p.no_current_user, p.current_user)
+            };
+            if none {
                 sink.err(b"Unknown command: get-current-user\n")?;
                 return Ok(255);
             }
-            sink.out(b"0\n")?;
+            sink.out(format!("{user}\n").as_bytes())?;
             Ok(0)
         }
         "am" => {
@@ -1196,6 +1200,14 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             let k = args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ");
             let t = ph.lock().unwrap().dumpsys[&k].clone();
             sink.out(t.as_bytes())?;
+            Ok(0)
+        }
+        // (the window in front where a test set none: the launcher, as a
+        // phone at its home screen - a real phone always answers this)
+        "dumpsys" if args.len() == 2 && args[0] == b"window" && args[1] == b"windows" => {
+            sink.out(
+                b"  mCurrentFocus=Window{1a2b3c u0 com.android.launcher3/com.android.launcher3.Launcher}\n",
+            )?;
             Ok(0)
         }
         "dumpsys" if args.len() == 1 && health_dumpsys(&args[0]).is_some() => {

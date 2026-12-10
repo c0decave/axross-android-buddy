@@ -1185,3 +1185,151 @@ fn a_touch_after_a_quiet_while_waits_for_its_look_and_goes() {
     eprintln!("a touch after a quiet while: {took:?} (a look takes 400 ms)");
     assert!(took < Duration::from_millis(1000), "{took:?}");
 }
+
+/// Review 0.2.2 release, R-3: the first piece of typing after a tap is
+/// bound to no field yet - it waits only the 1 s limit through the
+/// companion, never the typing run's 5 s: by the time it would land,
+/// another app's field could have the focus (a dialog, a heads-up).
+#[test]
+fn a_first_piece_after_a_tap_never_waits_into_another_app() {
+    use axross_android_buddy::link::Cmd2;
+    use buddy_fake::FakeField;
+    let _s = serial();
+    let f = FakeServer::start();
+    let mut c = FakeCompanion::new();
+    let chat = FakeField::chat("org.example.chat", 1);
+    c.focus = Some(chat.clone());
+    let id = f.add_phone("GUARDR3", Phone::new("Pixel_9").with_companion(c));
+    let mut g = Gui::new(&f);
+    let key = g.start(false);
+    g.until(Duration::from_secs(20), "a picture", |a| {
+        a.sessions[&key].screen.has_picture()
+    });
+    focus_view(&mut g, &key);
+    g.for_time(Duration::from_millis(300));
+    // a tap: the next piece begins a new run, bound where it lands
+    g.app.sessions[&key].screen.send(Cmd2::Tap(0.5, 0.4));
+    g.for_time(Duration::from_millis(400));
+    let bank = FakeField::chat("com.bank.app", 2);
+    {
+        // the phone answers nothing for 1.6 s; meanwhile another app's
+        // field comes to the front
+        let phone = f.phone(id);
+        let mut p = phone.lock().unwrap();
+        g.events = vec![egui::Event::Text("secret".into())];
+        g.frame();
+        g.for_time(Duration::from_millis(1600));
+        p.companion.as_mut().unwrap().focus = Some(bank.clone());
+    }
+    g.for_time(Duration::from_millis(2500));
+    let got = joined(&companion_arrivals(&f, id));
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    let typed = &p.companion.as_ref().unwrap().typed;
+    assert!(
+        !typed.get(&bank.name).is_some_and(|t| t.contains("secret")),
+        "typed into another app's field: {typed:?}"
+    );
+    assert!(!got.contains("secret"), "a late first piece went: {got:?}");
+}
+
+/// Review 0.2.2 release, M-2: in the fast mode too, typing after a dropped
+/// tap is held - the rest of the run and its Enter go nowhere until the
+/// user clicks into the view again.
+#[test]
+fn typing_after_a_dropped_tap_is_held_in_the_fast_mode() {
+    use axross_android_buddy::link::Cmd2;
+    let _s = serial();
+    fixture_decoder();
+    helper_jar();
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    p.bench = Some(BenchScreen::new(270, 600, 8));
+    p.dumpsys
+        .insert("window windows".into(), TERMUX_FRONT.into());
+    let id = f.add_phone("GUARDF", p);
+    let mut g = Gui::new(&f);
+    let key = g.start(true);
+    g.until(Duration::from_secs(20), "the fast mode streams", |a| {
+        let s = &a.sessions[&key].screen;
+        s.state == LinkState::Streaming && s.has_picture()
+    });
+    g.for_time(Duration::from_millis(300));
+    focus_view(&mut g, &key);
+    g.for_time(Duration::from_millis(500));
+    g.events = vec![egui::Event::Text("one ".into())];
+    g.frame();
+    g.until(Duration::from_secs(5), "one", |_| {
+        joined(&fast_arrivals(&f, id)) == "one "
+    });
+    // the look at the window in front takes 1.5 s: a tap after a quiet
+    // while waits for it past its 1 s limit, and is dropped
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .cmd_delay_ms
+        .insert("dumpsys".into(), 1500);
+    g.for_time(Duration::from_millis(1200));
+    g.app.sessions[&key].screen.send(Cmd2::Tap(0.5, 0.4));
+    g.until(
+        Duration::from_secs(8),
+        "the tap dropped, typing held",
+        |a| a.sessions[&key].screen.typing_held,
+    );
+    f.phone(id).lock().unwrap().cmd_delay_ms.remove("dumpsys");
+    g.for_time(Duration::from_millis(600));
+    // typed after it, and its Enter: nothing goes
+    g.events = vec![egui::Event::Text("two".into())];
+    g.frame();
+    g.app.sessions[&key]
+        .screen
+        .send(Cmd2::Enter { shift: false });
+    g.for_time(Duration::from_millis(1500));
+    assert_eq!(
+        joined(&fast_arrivals(&f, id)),
+        "one ",
+        "typed or sent after a dropped tap"
+    );
+    assert!(g.app.sessions[&key].screen.typing_held);
+}
+
+/// Review 0.2.2 release, M9: a touch right after a look that saw the
+/// companion's own screen (fresh: no wait for another) is refused at once
+/// - the direct path, not only the held one.
+#[test]
+fn a_touch_right_after_a_look_at_the_own_screen_never_goes() {
+    use axross_android_buddy::link::{Cmd2, TouchPhase};
+    let _s = serial();
+    fixture_decoder();
+    helper_jar();
+    let f = FakeServer::start();
+    let mut p = Phone::new("Pixel_9");
+    p.bench = Some(BenchScreen::new(270, 600, 8));
+    let own = format!(
+        "  mCurrentFocus=Window{{9 u0 {}/{}.MainActivity}}\n",
+        buddy_companion::setup::PACKAGE,
+        buddy_companion::setup::PACKAGE
+    );
+    p.dumpsys.insert("window windows".into(), own);
+    let id = f.add_phone("OWNDIRECT", p);
+    let mut g = Gui::new(&f);
+    let key = g.start(true);
+    g.until(Duration::from_secs(20), "the fast mode streams", |a| {
+        let s = &a.sessions[&key].screen;
+        s.state == LinkState::Streaming && s.has_picture()
+    });
+    g.for_time(Duration::from_millis(300));
+    let before = touches(&f, id);
+    // Back looks at the window in front (refused there), and a stroke
+    // right behind it finds that look fresh
+    let s = &g.app.sessions[&key].screen;
+    s.send(Cmd2::Key(4));
+    s.send(Cmd2::Touch(TouchPhase::Down, 0.5, 0.5));
+    s.send(Cmd2::Touch(TouchPhase::Up, 0.5, 0.5));
+    g.for_time(Duration::from_millis(1500));
+    assert_eq!(
+        touches(&f, id),
+        before,
+        "a touch on the companion's own screen"
+    );
+}

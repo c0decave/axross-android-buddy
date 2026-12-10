@@ -482,7 +482,12 @@ impl Cmd2 {
             | Cmd2::Touch(TouchPhase::Down, ..)
             | Cmd2::Global(_)
             | Cmd2::Launch(_)
-            | Cmd2::NoteOpen(_) => true,
+            | Cmd2::NoteOpen(_)
+            // (a switch shown or the accessibility settings opened bring
+            // another screen up: typing after them begins anew - review
+            // 0.2.2 release, L-4)
+            | Cmd2::ShowSwitch(_)
+            | Cmd2::OpenAccessibility => true,
             Cmd2::Key(code) => !editing_key(*code) && !matches!(code, 24 | 25 | 26 | 164),
             Cmd2::Keys(code, _) => !editing_key(*code),
             _ => false,
@@ -630,6 +635,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             awake_at: None,
             run_field: None,
             run_broken: false,
+            front_unknown: false,
             run_password: String::new(),
             run_app: None,
             typing_last: None,
@@ -687,6 +693,10 @@ fn wipe(s: &mut String) {
 
 /// Input refused on the companion's own screen (012-security L4).
 pub const OWN_SCREEN: &str = "the companion's own screen is in front: its switches are turned on by the phone's user on the phone itself, never from this computer - not sent";
+/// The window in front could not be read (a look that timed out, and none
+/// recent): input is not done - the companion's own screen could be in
+/// front (review 0.2.2 release, L-2: never fail open).
+pub const FRONT_UNKNOWN: &str = "the window in front could not be read just now (the companion's own screen is never typed or tapped into): not sent";
 
 struct Supervisor {
     id: u64,
@@ -743,6 +753,8 @@ struct Supervisor {
     /// again), and a password field's text so far (only ever set whole).
     run_field: Option<remote::Field>,
     run_broken: bool,
+    /// The last look at the window in front did not read (and none recent).
+    front_unknown: bool,
     run_password: String,
     /// The app in front when this typing run's first piece went (as looked
     /// at then): a later piece may wait longer only into the same app
@@ -1775,7 +1787,12 @@ impl Supervisor {
     /// the app in front - looked at just now ([`Supervisor::own_screen`]) -
     /// is the one this run began in. Else [`INPUT_QUEUE_EXPIRY`] holds.
     fn typing_may_wait(&self) -> bool {
-        if self.fast.is_none() && self.can_control() && self.info.focus {
+        // (only a run bound to a field already: the companion checks the
+        // piece against that field - the first piece after a tap binds to
+        // whatever field has the focus when it lands, which could be
+        // another app's by then; review 0.2.2 release, R-3)
+        if self.fast.is_none() && self.can_control() && self.info.focus && self.run_field.is_some()
+        {
             return true;
         }
         let seen = self
@@ -1950,8 +1967,12 @@ impl Supervisor {
             .flatten()
             .filter(|l| l.ended.elapsed() < OWN_LOOK_FRESH)
             .max_by_key(|l| l.ended)?;
-        let p = look.seen.unwrap_or_else(|| self.foreground.clone());
-        Some(p == setup::PACKAGE || p == setup::DEBUG_PACKAGE)
+        // (a look that did not read: not known - the touch is not done)
+        let p = look
+            .seen
+            .or_else(|| (!self.foreground.is_empty()).then(|| self.foreground.clone()));
+        self.front_unknown = p.is_none();
+        Some(p.is_none_or(|p| p == setup::PACKAGE || p == setup::DEBUG_PACKAGE))
     }
 
     /// A held touch, once a fresh look is here: refused (and what came
@@ -1974,11 +1995,22 @@ impl Supervisor {
         };
         match verdict {
             Some(false) => self.cmd_after_look(at, down),
-            Some(true) => self.emit(LinkEvent::Done("Touch".into(), Err(OWN_SCREEN.into()))),
-            None => self.emit(LinkEvent::Done(
-                "Touch".into(),
-                Err("the window in front could not be looked at in time - not done".into()),
-            )),
+            Some(true) => {
+                self.hold_run();
+                self.emit(LinkEvent::Done(
+                    "Touch".into(),
+                    Err(self.own_words().into()),
+                ));
+            }
+            None => {
+                self.hold_run();
+                self.emit(LinkEvent::Done(
+                    "Touch".into(),
+                    Err(format!(
+                        "the window in front could not be looked at in time - not done: {HELD_AFTER}"
+                    )),
+                ));
+            }
         }
         // (the rest as it came: a refused down's moves and up go nowhere -
         // their down was never done)
@@ -1995,6 +2027,16 @@ impl Supervisor {
     /// screen - a tap, Back or Tab would have ended the run): a look by
     /// `dumpsys` begun within [`OWN_LOOK_TYPING`] will do. Anything else
     /// takes a look ended within [`OWN_LOOK_FRESH`], as before.
+    /// Why input was refused by the last look: the companion's own screen,
+    /// or a window in front not known.
+    fn own_words(&self) -> &'static str {
+        if self.front_unknown {
+            FRONT_UNKNOWN
+        } else {
+            OWN_SCREEN
+        }
+    }
+
     fn own_screen(&mut self, typing: bool) -> bool {
         if let Some(l) = &self.own_checked
             && l.fresh(typing)
@@ -2017,8 +2059,22 @@ impl Supervisor {
             Some(p) => (Some(p), started, Instant::now()),
             None => self.adb_front(typing),
         };
-        let p = seen.clone().unwrap_or_else(|| self.foreground.clone());
-        let own = p == setup::PACKAGE || p == setup::DEBUG_PACKAGE;
+        // (a look that did not come: the last one that did, while it is
+        // recent - else not known, and nothing goes: L-2)
+        let before = self
+            .own_checked
+            .as_ref()
+            .filter(|l| l.seen.is_some() && l.started.elapsed() < OWN_LOOK_TYPING)
+            .and_then(|l| l.seen.clone());
+        let known = seen
+            .clone()
+            .or(before)
+            .or_else(|| (!self.foreground.is_empty()).then(|| self.foreground.clone()));
+        let own = match &known {
+            Some(p) => p == setup::PACKAGE || p == setup::DEBUG_PACKAGE,
+            None => true,
+        };
+        self.front_unknown = known.is_none();
         self.own_checked = Some(OwnLook {
             started,
             ended,
@@ -2071,6 +2127,25 @@ impl Supervisor {
     /// or comes while the picture is stale is dropped and said - never
     /// done later on whatever the screen shows by then (chaos BUG-15).
     fn cmd_at(&mut self, at: Instant, c: Cmd2) {
+        // a keyboard report (the HID keyboard) that waited past the limit
+        // with keys down: its keys are let go instead - never pressed late
+        // on whatever the screen shows by then; a release always goes
+        // (review 0.2.2 release, L-3)
+        let c = match c {
+            Cmd2::Hid(HidCmd::Report(r))
+                if r.iter().any(|b| *b != 0) && at.elapsed() > INPUT_QUEUE_EXPIRY =>
+            {
+                self.emit(LinkEvent::Done(
+                    "Keyboard".into(),
+                    Err(format!(
+                        "dropped: a key waited {} ms for the phone - let go instead, never pressed late",
+                        at.elapsed().as_millis()
+                    )),
+                ));
+                Cmd2::Hid(HidCmd::Report([0; crate::hid::KEYBOARD_REPORT]))
+            }
+            c => c,
+        };
         // (behind a held touch: nothing overtakes it)
         if self.held_since.is_some() {
             self.held.push((at, c));
@@ -2084,7 +2159,13 @@ impl Supervisor {
         if let Cmd2::Touch(TouchPhase::Down, ..) = c {
             match self.touch_look() {
                 Some(true) => {
-                    self.emit(LinkEvent::Done("Touch".into(), Err(OWN_SCREEN.into())));
+                    // (a touch not done chose nothing: typing after it is
+                    // held - L-5)
+                    self.hold_run();
+                    self.emit(LinkEvent::Done(
+                        "Touch".into(),
+                        Err(self.own_words().into()),
+                    ));
                     return;
                 }
                 Some(false) => {}
@@ -2116,10 +2197,10 @@ impl Supervisor {
         ) && self.own_screen(c.is_typing() && self.run_app.is_some() && !self.run_broken)
         {
             let what = c.input_name().unwrap_or("Input");
-            if c.is_typing() {
+            if c.is_typing() || c.ends_run() {
                 self.hold_run();
             }
-            self.emit(LinkEvent::Done(what.into(), Err(OWN_SCREEN.into())));
+            self.emit(LinkEvent::Done(what.into(), Err(self.own_words().into())));
             return;
         }
         let typing = c.is_typing();
@@ -2182,7 +2263,11 @@ impl Supervisor {
             self.typing_last = Some((Instant::now(), waited));
             // (the run's app: what was in front at its first piece)
             if self.run_app.is_none() {
-                self.run_app = self.own_checked.as_ref().and_then(|l| l.seen.clone());
+                self.run_app = self
+                    .own_checked
+                    .as_ref()
+                    .and_then(|l| l.seen.clone())
+                    .filter(|a| !a.is_empty());
             }
         }
     }
@@ -2202,8 +2287,15 @@ impl Supervisor {
         // text - bound to the field then. Editing keys (Backspace, the
         // arrows, ...) choose nothing: they never end a run, and never
         // release a held Enter (review 5, N5-M1)
-        if c.ends_run() {
+        let ends = c.ends_run();
+        if ends {
             self.end_run();
+        }
+        // (the fast mode's typing is held too: after a dropped piece or tap
+        // the rest of the run and its Enter go nowhere - review 0.2.2
+        // release, M-2)
+        if typing && self.run_broken && self.fast.is_some() && fast_handles(&c) {
+            return;
         }
         let (what, r): (String, Result<String, String>) = match c {
             c if self.fast.is_some() && fast_handles(&c) => self.fast_cmd(c),
@@ -2335,6 +2427,13 @@ impl Supervisor {
                 } else {
                     Err(format!("{e}: {HELD}"))
                 }
+            }
+            // (a tap, Back, Tab ... that was not done chose nothing: what
+            // is typed next would go to the field before - held; review
+            // 0.2.2 release, L-5)
+            Err(e) if ends => {
+                self.hold_run();
+                Err(format!("{e}: {HELD_AFTER}"))
             }
             r => r,
         };
@@ -3742,7 +3841,9 @@ fn adb_foreground(dev: &Device) -> Option<String> {
     // too: a phone slower than this keeps the last app seen)
     let c = Cmd::new("dumpsys").lit("window").lit("windows");
     let o = dev.run_ok(&c, &Ctl::timeout(ADB_FRONT_TIMEOUT)).ok()?;
-    window_focus(&o.stdout_text())
+    // (an answer that names no window in front: "" - known, and not the
+    // companion; None is a look that did not come: not known - L-2)
+    Some(window_focus(&o.stdout_text()).unwrap_or_default())
 }
 
 /// `mCurrentFocus=Window{4f2a1b3 u0 com.app/com.app.Main}`'s package (a

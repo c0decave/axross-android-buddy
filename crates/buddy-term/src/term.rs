@@ -410,8 +410,19 @@ impl Term {
 
     /// RIS: everything back as it started (the scrollback is kept).
     pub fn reset(&mut self) {
-        self.primary = self.blank_screen();
-        self.alt = self.blank_screen();
+        // (both screens' rows blanked in place, not allocated anew - and
+        // charged: a flood of ESC c was free, review H5)
+        self.work += 2 * (self.rows * self.cols) as u64;
+        for i in 0..self.rows {
+            let g = self.next_gen();
+            for r in [&mut self.primary[i], &mut self.alt[i]] {
+                r.cells.clear();
+                r.cells.resize(self.cols, Cell::default());
+                r.marks.clear();
+                r.wrapped = false;
+                r.generation = g;
+            }
+        }
         self.cur = Cursor::default();
         self.saved = [None, None];
         self.top = 0;
@@ -465,7 +476,7 @@ impl Term {
                 let pull = (rows - self.rows).min(self.scrollback.len());
                 for _ in 0..pull {
                     if let Some(mut r) = self.scrollback.pop_back() {
-                        self.history_cells -= r.cells.len();
+                        self.history_cells -= r.cost_cells();
                         r.set_width(cols);
                         self.primary.insert(0, r);
                     }
@@ -585,7 +596,7 @@ impl Term {
             self.first += 1;
             self.spare = Some(row);
         } else {
-            self.history_cells += row.cells.len();
+            self.history_cells += row.cost_cells();
             self.scrollback.push_back(row);
             if self.offset > 0 {
                 self.offset += 1;
@@ -601,7 +612,7 @@ impl Term {
         {
             self.spare = self.scrollback.pop_front();
             if let Some(r) = &self.spare {
-                self.history_cells -= r.cells.len();
+                self.history_cells -= r.cost_cells();
             }
             self.first += 1;
             self.work += 1;
@@ -717,11 +728,14 @@ impl Term {
         }
         let g = self.next_gen();
         let r = &mut self.screen_mut()[row];
+        // (the row's marks are looked through: charged, review N2)
+        let marks = r.marks.len() as u64;
         if r.cells[col].width == 0 && col > 0 {
             col -= 1;
         }
         r.add_mark(col, c);
         r.generation = g;
+        self.work += marks + 1;
     }
 
     /// Row and column from 0, origin mode taken into account, clamped.
@@ -741,19 +755,45 @@ impl Term {
         self.cur.wrap = false;
     }
 
+    /// CHT: `n` tab stops on (at most a line's: one pass over the
+    /// columns, charged - ESC[65535I looped 65535 times, review H5).
     fn tab_forward(&mut self, n: usize) {
-        for _ in 0..n {
-            let next = (self.cur.col + 1..self.cols).find(|&c| self.tabs[c]);
-            self.cur.col = next.unwrap_or(self.cols - 1);
+        let mut left = n.min(self.cols);
+        let mut col = self.cur.col;
+        let mut c = col + 1;
+        while left > 0 && c < self.cols {
+            if self.tabs[c] {
+                col = c;
+                left -= 1;
+            }
+            c += 1;
         }
+        if left > 0 {
+            col = self.cols - 1;
+        }
+        self.work += (c - self.cur.col) as u64 + 1;
+        self.cur.col = col;
         self.cur.wrap = false;
     }
 
+    /// CBT: `n` tab stops back (one pass, charged).
     fn tab_back(&mut self, n: usize) {
-        for _ in 0..n {
-            let prev = (0..self.cur.col).rev().find(|&c| self.tabs[c]);
-            self.cur.col = prev.unwrap_or(0);
+        let mut left = n.min(self.cols);
+        let start = self.cur.col;
+        let mut col = start;
+        let mut c = start;
+        while left > 0 && c > 0 {
+            c -= 1;
+            if self.tabs[c] {
+                col = c;
+                left -= 1;
+            }
         }
+        if left > 0 {
+            col = 0;
+        }
+        self.work += (start - c) as u64 + 1;
+        self.cur.col = col;
         self.cur.wrap = false;
     }
 
@@ -1092,6 +1132,10 @@ fn clean_title(b: &[u8]) -> String {
 }
 
 impl Perform for Term {
+    fn charge(&mut self, n: u64) {
+        self.work += n;
+    }
+
     fn print(&mut self, mut c: char) {
         self.work += 1;
         if self.cur.charsets[self.cur.gl] == Charset::Graphics && ('\x5f'..='\x7e').contains(&c) {
@@ -1123,7 +1167,11 @@ impl Perform for Term {
         let pen = self.cur.pen;
         let insert = self.modes.insert;
         let g = self.next_gen();
+        let cols = self.cols as u64;
         let r = &mut self.screen_mut()[row];
+        // (insert mode moves the row's cells, and the row's marks are
+        // looked through: both charged - review H5's audit)
+        let cost = r.marks.len() as u64 + if insert { cols } else { 0 };
         if insert {
             r.insert_blanks(col, w, blank);
         }
@@ -1154,6 +1202,7 @@ impl Perform for Term {
             self.cur.wrap = true;
         }
         self.last = Some(c);
+        self.work += cost;
     }
 
     fn print_ascii(&mut self, s: &[u8]) {
@@ -1177,6 +1226,7 @@ impl Perform for Term {
             let n = (self.cols - col).min(s.len());
             let g = self.next_gen();
             let r = &mut self.screen_mut()[row];
+            let marks = r.marks.len() as u64;
             r.split_wide(col);
             r.split_wide(col + n - 1);
             for (cell, &b) in r.cells[col..col + n].iter_mut().zip(&s[..n]) {
@@ -1196,6 +1246,7 @@ impl Perform for Term {
                 self.cur.wrap = true;
             }
             self.last = Some(s[n - 1] as char);
+            self.work += marks;
             s = &s[n..];
         }
     }
@@ -1359,7 +1410,10 @@ impl Perform for Term {
                     let c = self.cur.col;
                     self.tabs[c] = false;
                 }
-                3 => self.tabs.fill(false),
+                3 => {
+                    self.work += self.cols as u64;
+                    self.tabs.fill(false)
+                }
                 _ => {}
             },
             (0, [], b'h' | b'l') => {

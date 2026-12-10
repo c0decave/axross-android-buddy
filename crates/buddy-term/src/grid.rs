@@ -259,6 +259,17 @@ impl Row {
         }
     }
 
+    /// What the row costs in the scrollback's cell budget: its cells, and
+    /// each combining mark's tuple and text (16 bytes a cell; review N2).
+    pub fn cost_cells(&self) -> usize {
+        self.cells.len()
+            + self
+                .marks
+                .iter()
+                .map(|(_, m)| 3 + m.len() / 16)
+                .sum::<usize>()
+    }
+
     /// Every wide character has its spacer right after it and every spacer
     /// a wide character right before it (the tests' invariant).
     pub fn wide_pairs_ok(&self) -> bool {

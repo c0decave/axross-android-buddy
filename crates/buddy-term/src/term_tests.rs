@@ -827,6 +827,10 @@ const HOSTILE: &[&[u8]] = &[
     b"\x1b[5;20r\x1b[999S\x1b[r",
     b"\x1b[1;1H\x1b[999X",
     b"\x1b[0J\x1b[1J",
+    // (review H5: RIS and the tab moves were all but free)
+    b"\x1bc",
+    b"\x1b[65535I",
+    b"\x1b[65535Z",
 ];
 
 /// Review H1: every operation's work is bounded by about two screens,
@@ -844,7 +848,7 @@ fn every_operation_costs_at_most_a_few_screens() {
         let op: Vec<u8> = if i % 3 == 0 {
             (0..(rng.next() % 16 + 1))
                 .map(|_| {
-                    const A: &[u8] = b"\x1b[0123456789;?bSTLM@PJKX#8xh";
+                    const A: &[u8] = b"\x1b[0123456789;?bSTLM@PJKX#8xhcIZ";
                     A[(rng.next() as usize) % A.len()]
                 })
                 .collect()
@@ -898,7 +902,10 @@ fn the_budget_is_charged_per_operation() {
             at += n;
             calls += 1;
         }
-        let cheap = seq == b"\x1b[3J" || seq == b"\x1b[999X";
+        let cheap = seq == b"\x1b[3J"
+            || seq == b"\x1b[999X"
+            || seq == b"\x1b[65535I"
+            || seq == b"\x1b[65535Z";
         assert!(
             cheap || calls > 1,
             "{:?} was fed in one go",
@@ -1018,4 +1025,188 @@ fn answers_are_bounded() {
     // (taken, there is room again)
     t.advance(b"\x1b[5n");
     assert_eq!(t.take_responses(), b"\x1b[0n");
+}
+
+/// Every sequence the parser can be sent, as finals and controls: the C0
+/// controls, ESC with each final (and the intermediates the emulator
+/// knows), CSI with each final, the private markers and intermediates it
+/// knows and huge parameters, and the strings (OSC, DCS, SOS, PM, APC).
+fn every_sequence() -> Vec<Vec<u8>> {
+    let mut v: Vec<Vec<u8>> = Vec::new();
+    for b in (0u8..0x20).chain([0x7f]) {
+        if b != 0x1b {
+            v.push(vec![b]);
+        }
+    }
+    for inter in [&b""[..], b"#", b"(", b")", b" ", b"%"] {
+        for fin in 0x30u8..=0x7e {
+            if matches!(fin, b'[' | b']' | b'P' | b'X' | b'^' | b'_') && inter.is_empty() {
+                continue;
+            }
+            let mut s = b"\x1b".to_vec();
+            s.extend_from_slice(inter);
+            s.push(fin);
+            v.push(s);
+        }
+    }
+    for private in [&b""[..], b"?", b">", b"="] {
+        for inter in [&b""[..], b" ", b"$", b"!", b"\""] {
+            for params in [&b""[..], b"65535", b"65535;65535", b"1;2;3;4;5;6;7;8;9;10;11;12;13;14;15;16;17;18;19;20;21;22;23;24;25;26;27;28;29;30;31;32;33"] {
+                for fin in 0x40u8..=0x7e {
+                    let mut s = b"\x1b[".to_vec();
+                    s.extend_from_slice(private);
+                    s.extend_from_slice(params);
+                    s.extend_from_slice(inter);
+                    s.push(fin);
+                    v.push(s);
+                }
+            }
+        }
+    }
+    // the modes the emulator sets, each on and off
+    for m in [
+        1, 5, 6, 7, 9, 12, 25, 47, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1015, 1047, 1048,
+        1049, 2004,
+    ] {
+        v.push(format!("\x1b[?{m}h").into_bytes());
+        v.push(format!("\x1b[?{m}l").into_bytes());
+    }
+    // strings: long payloads, terminated
+    let payload = "x".repeat(60_000);
+    for start in ["\x1b]0;", "\x1b]52;c;", "\x1bP", "\x1bX", "\x1b^", "\x1b_"] {
+        v.push(format!("{start}{payload}\x1b\\").into_bytes());
+    }
+    // text: wide, combining (onto one cell, at its limit), insert mode
+    v.push("日本".as_bytes().to_vec());
+    v.push("e\u{301}\u{302}\u{303}".as_bytes().to_vec());
+    v.push(b"\x1b[4hx".to_vec());
+    v
+}
+
+/// Review H5: nothing goes uncharged. Every sequence (every final, private
+/// marker and intermediate, huge parameters, strings) fed as the GUI feeds
+/// it - in quanta of work - at the largest grid: the time each quantum
+/// takes is bounded, and the time per charged unit of work is too. An
+/// operation that does a lot and charges little (ESC c, ESC[65535I were
+/// seconds a quantum) fails here by construction.
+#[test]
+fn every_sequence_is_charged_for_its_time() {
+    const QUANTUM: u64 = 32 * 1024;
+    let mut t = Term::new(1000, 1000, 1000);
+    t.advance(b"x");
+    let mut worst: (f64, String) = (0.0, String::new());
+    let mut slowest = (std::time::Duration::ZERO, String::new());
+    for seq in every_sequence() {
+        let buf: Vec<u8> = seq
+            .iter()
+            .copied()
+            .cycle()
+            .take((64 * 1024).max(seq.len() * 3))
+            .collect();
+        // (the best of three: a busy machine only ever adds time)
+        let mut best: Option<(f64, std::time::Duration, u64)> = None;
+        // (and the best of three of the dearest quantum)
+        let mut best_quantum = std::time::Duration::MAX;
+        for _ in 0..3 {
+            // (a fresh state for each: no scroll region, no insert mode)
+            t.advance(b"\x1b[!p\x1b[?1049l\x1b[4l\x1b[r\x1b[H");
+            let _ = t.take_responses();
+            let mut at = 0;
+            let (mut time, mut work) = (std::time::Duration::ZERO, 0u64);
+            let mut dearest = std::time::Duration::ZERO;
+            for _ in 0..4 {
+                if at >= buf.len() {
+                    break;
+                }
+                let w = t.work();
+                let s = std::time::Instant::now();
+                at += t.advance_budget(&buf[at..], QUANTUM).max(1);
+                let took = s.elapsed();
+                time += took;
+                dearest = dearest.max(took);
+                work += t.work() - w;
+                if took > slowest.0 {
+                    slowest = (
+                        took,
+                        String::from_utf8_lossy(&seq[..seq.len().min(40)]).into(),
+                    );
+                }
+            }
+            best_quantum = best_quantum.min(dearest);
+            let per = time.as_nanos() as f64 / (work.max(1)) as f64;
+            if best.is_none_or(|b| per < b.0) {
+                best = Some((per, time, work));
+            }
+        }
+        let (per, time, work) = best.unwrap();
+        let _ = t.take_responses();
+        // (nanoseconds per unit charged: ~1-500 for an honest operation;
+        // an uncharged one is tens of thousands)
+        if per > worst.0 {
+            worst = (
+                per,
+                String::from_utf8_lossy(&seq[..seq.len().min(40)]).into(),
+            );
+        }
+        let name = if seq.len() > 48 {
+            format!(
+                "{}…{}",
+                String::from_utf8_lossy(&seq[..20]),
+                String::from_utf8_lossy(&seq[seq.len() - 6..])
+            )
+        } else {
+            String::from_utf8_lossy(&seq).into_owned()
+        };
+        assert!(
+            per < 5_000.0,
+            "{name:?}: {per:.0} ns per unit of work charged ({work} units in {time:?})"
+        );
+        // (a quantum is 32 Ki units: an honest one takes a few ms even
+        // here; one whose operations charge less than they do takes more)
+        assert!(
+            best_quantum < std::time::Duration::from_millis(15),
+            "{name:?}: a quantum took {best_quantum:?} ({work} units in {time:?})"
+        );
+    }
+    eprintln!(
+        "worst ns per unit: {:.0} ({:?}); slowest quantum: {:?} ({:?})",
+        worst.0, worst.1, slowest.0, slowest.1
+    );
+}
+
+/// Review N2: combining marks count against the scrollback's cells.
+#[test]
+fn combining_marks_count_in_the_scrollback() {
+    let mut plain = Term::new(10, 250, Term::MAX_SCROLLBACK);
+    let mut marked = Term::new(10, 250, Term::MAX_SCROLLBACK);
+    let a = format!("{}\r\n", "a".repeat(250));
+    let m = format!("{}\r\n", format!("a{}", "\u{301}".repeat(16)).repeat(250));
+    for _ in 0..30_000 {
+        plain.advance(a.as_bytes());
+        marked.advance(m.as_bytes());
+    }
+    assert!(marked.history_cells() <= crate::term::MAX_HISTORY_CELLS);
+    // (a marked row costs several times a plain one: fewer are kept)
+    assert!(
+        marked.scrollback_len() * 2 < plain.scrollback_len(),
+        "{} marked rows kept, {} plain",
+        marked.scrollback_len(),
+        plain.scrollback_len()
+    );
+}
+
+/// Review H2 (mutation l): a triple click on a line never broken selects
+/// at most MAX_LOGICAL rows each way, not the whole scrollback.
+#[test]
+fn a_line_selection_is_capped() {
+    let mut t = Term::new(10, 100, Term::MAX_SCROLLBACK);
+    t.advance("y".repeat(100 * 20_000).as_bytes());
+    let mid = t.first_line() + 10_000;
+    t.select_start(Point { line: mid, col: 5 }, SelKind::Line);
+    let n = t.selection_lines();
+    assert!(
+        n <= 2 * crate::selection::MAX_LOGICAL + 1,
+        "{n} rows in one line selection"
+    );
+    assert!(n > crate::selection::MAX_LOGICAL);
 }

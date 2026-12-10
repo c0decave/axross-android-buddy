@@ -31,6 +31,9 @@ pub(crate) trait Perform {
     fn esc(&mut self, inter: &[u8], fin: u8);
     /// An OSC string, without its terminator.
     fn osc(&mut self, data: &[u8]);
+    /// Work no action charges (a string's bytes, an ignored sequence, a
+    /// cancelled one): one unit per 64 bytes taken one by one (review H5).
+    fn charge(&mut self, _n: u64) {}
 }
 
 /// A CSI sequence's parameters: groups (`;`-separated), each one value or
@@ -127,6 +130,8 @@ pub(crate) struct Parser {
     need: u8,
     cp: u32,
     len: u8,
+    /// Bytes taken one by one since the last charge.
+    quiet: u32,
 }
 
 impl Parser {
@@ -174,6 +179,13 @@ impl Parser {
             }
             self.byte(p, bytes[i]);
             i += 1;
+            // (every byte taken one by one costs a little: those of a
+            // string or an ignored sequence have no action to charge them)
+            self.quiet += 1;
+            if self.quiet >= 64 {
+                self.quiet = 0;
+                p.charge(1);
+            }
             if stop(p) {
                 return i;
             }

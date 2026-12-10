@@ -101,12 +101,20 @@ pub fn phone_ids(dev: &Device) -> Result<(String, String), String> {
 /// The phone's cache, opened (made with a new key when it has none).
 /// `fresh`: the phone connected anew (a worker's first open) - one
 /// forgotten earlier this run is allowed again.
-// gui-worker: the Messages worker and the call log's job
+// gui-worker: the call log's job
 pub fn open_for(
     cache: &Cache,
     dev: &Device,
     fresh: bool,
 ) -> Result<buddy_cache::Device, OpenFailed> {
+    let (id, label) = ids_for(cache, dev)?;
+    open_id(cache, &id, &label, fresh)
+}
+
+/// The phone's id in the cache and its label, read from the phone
+/// (nothing read while the cache is blocked).
+// gui-worker: the Messages worker and the call log's job
+pub fn ids_for(cache: &Cache, dev: &Device) -> Result<(String, Label), OpenFailed> {
     if let Some(b) = cache.blocked() {
         return Err(OpenFailed::Other(b.text().into()));
     }
@@ -117,16 +125,25 @@ pub fn open_for(
         .map(|m| buddy_adb::text::clean_line(m.trim(), 64))
         .unwrap_or_default();
     let id = buddy_cache::device_id(&serialno, &android_id);
+    Ok((id, Label { model, serialno }))
+}
+
+/// A phone's cache opened by its id (the phone asked nothing).
+// gui-worker: the Messages worker and the call log's job
+pub fn open_id(
+    cache: &Cache,
+    id: &str,
+    label: &Label,
+    fresh: bool,
+) -> Result<buddy_cache::Device, OpenFailed> {
     if fresh {
-        cache.unforget(&id);
+        cache.unforget(id);
     }
-    cache
-        .open(&id, &Label { model, serialno })
-        .map_err(|e| match e {
-            buddy_cache::Off::Keyring(k) => OpenFailed::Keyring(k.to_string()),
-            buddy_cache::Off::Busy(s) => OpenFailed::Busy(s),
-            e => OpenFailed::Other(e.to_string()),
-        })
+    cache.open(id, label).map_err(|e| match e {
+        buddy_cache::Off::Keyring(k) => OpenFailed::Keyring(k.to_string()),
+        buddy_cache::Off::Busy(s) => OpenFailed::Busy(s),
+        e => OpenFailed::Other(e.to_string()),
+    })
 }
 
 /// What the Settings page's cache jobs answer.

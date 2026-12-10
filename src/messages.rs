@@ -971,6 +971,9 @@ impl Worker {
         ) {
             Ok(v) => v,
             Err(e) => {
+                // (a re-check's read that failed: the next read is the
+                // program's own again - review cache-030, D11)
+                self.c.full_contacts = false;
                 self.emit(MsgEvent::Done("Contacts".into(), Err(e)));
                 return None;
             }
@@ -1008,12 +1011,20 @@ impl Worker {
                 Some(j)
             }
             _ => {
-                self.contacts_shown = j.acc.len();
                 // (more than said: the phone's count was a lower bound)
-                let total = j.total.map(|t| t.max(j.acc.len() as u64));
-                self.cache_contacts(&j.acc, !capped);
+                let mut total = j.total.map(|t| t.max(j.acc.len() as u64));
+                // (a read far shorter than kept and held back: the kept
+                // contacts shown, not the read)
+                let list = match self.cache_contacts(&j.acc, !capped) {
+                    Some(kept) => {
+                        total = Some(kept.len() as u64);
+                        kept
+                    }
+                    None => j.acc,
+                };
+                self.contacts_shown = list.len();
                 self.emit(MsgEvent::Contacts {
-                    list: j.acc,
+                    list,
                     done: true,
                     total,
                 });
@@ -1400,14 +1411,13 @@ impl Worker {
                 // (kept in the cache, sealed - unless it is off for now)
                 // (blocked meanwhile - privacy mode turned on: the cache
                 // refuses the write itself)
-                if let (Ok(b), Some(c)) = (&r, kept) {
-                    match c.put_bugle(b) {
-                        Ok(true) => {}
-                        Ok(false) => log::info!(
-                            "messages: Google Messages' read far shorter than the kept one: kept until a second read agrees"
-                        ),
-                        Err(e) => log::info!("messages: Google Messages' read not kept: {e}"),
-                    }
+                // (this read is the user's own click - Read Google
+                // Messages, after a question: taken as it is, even far
+                // shorter than the kept one - review cache-030, D1)
+                if let (Ok(b), Some(c)) = (&r, kept)
+                    && let Err(e) = c.put_bugle(b, true)
+                {
+                    log::info!("messages: Google Messages' read not kept: {e}");
                 }
                 busy.store(false, Ordering::SeqCst);
                 jobs.send(

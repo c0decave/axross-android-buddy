@@ -4382,13 +4382,20 @@ pub fn cache_text(v: &crate::messages::CacheView, clock: fn(u64) -> String) -> S
         n => format!(" · {n} conversations not synced"),
     };
     let progress = progress + &stale;
-    if v.from_cache || (!stale.is_empty() && v.progress.is_none()) {
+    let mut text = if v.from_cache || (!stale.is_empty() && v.progress.is_none()) {
         format!("From cache, {when}{progress}")
     } else if !progress.is_empty() {
         format!("Cached, {when}{progress}")
     } else {
         format!("Cached · {when}")
+    };
+    // (a list the phone read far shorter than kept: what shows of it is
+    // the cache's - review cache-030, D1)
+    for h in &v.held {
+        text.push_str(" · kept from the cache: ");
+        text.push_str(h);
     }
+    text
 }
 
 /// "a, b; c" -> ["a", "b", "c"] (the companion normalizes and checks them).

@@ -466,7 +466,7 @@ fn rcs_rows_are_kept() {
         ..Default::default()
     };
     let b = buddy_messages::bugle::Bugle::from_parts(vec![th.clone()], msgs, counts.clone());
-    dev.put_bugle(&b).unwrap();
+    dev.put_bugle(&b, false).unwrap();
     let back = dev.bugle().unwrap().unwrap();
     assert_eq!(back.threads, vec![th.clone()]);
     assert_eq!(back.counts, counts);
@@ -489,13 +489,15 @@ fn rcs_rows_are_kept() {
     let mut phone: Vec<Value> = (1..=120).rev().map(chat).collect();
     let asked = std::cell::Cell::new(0usize);
     let fetch_from = |phone: &Vec<Value>| chat_fetch(phone.clone(), &asked);
-    let (all, o) = sync::sync_chats(&dev, false, 100, 5000, &mut fetch_from(&phone)).unwrap();
+    let (all, o) =
+        sync::sync_chats(&dev, sync::Ask::Auto, 100, 5000, &mut fetch_from(&phone)).unwrap();
     assert_eq!(all.len(), 120);
     assert!(matches!(o, Outcome::Full { why: "first", .. }));
     assert_eq!(asked.get(), 2);
     phone.insert(0, chat(121));
     asked.set(0);
-    let (all, o) = sync::sync_chats(&dev, false, 100, 5000, &mut fetch_from(&phone)).unwrap();
+    let (all, o) =
+        sync::sync_chats(&dev, sync::Ask::Auto, 100, 5000, &mut fetch_from(&phone)).unwrap();
     assert_eq!(all.len(), 121);
     assert_eq!(all[0].id, 121);
     assert_eq!(
@@ -509,7 +511,8 @@ fn rcs_rows_are_kept() {
     assert_eq!(asked.get(), 1);
     // the companion pruned the oldest: kept no longer adds up - read whole
     phone.truncate(100);
-    let (all, o) = sync::sync_chats(&dev, false, 100, 5000, &mut fetch_from(&phone)).unwrap();
+    let (all, o) =
+        sync::sync_chats(&dev, sync::Ask::Auto, 100, 5000, &mut fetch_from(&phone)).unwrap();
     assert!(matches!(o, Outcome::Full { why: "count", .. }));
     assert_eq!(all.len(), 100);
     assert_eq!(dev.chats().unwrap().len(), 100);
@@ -566,7 +569,7 @@ fn contacts_and_the_call_log() {
         key: &key,
     };
     reset_requests(&f, id);
-    let (all, o) = sync::sync_keyed(&dev, &calls, false, &mut calls_fetch(&s)).unwrap();
+    let (all, o) = sync::sync_keyed(&dev, &calls, sync::Ask::Auto, &mut calls_fetch(&s)).unwrap();
     assert_eq!(all.len(), 700);
     assert!(matches!(o, Outcome::Full { why: "first", .. }));
     assert_eq!(requests(&f, id), ["calls.list", "calls.list"]);
@@ -579,7 +582,7 @@ fn contacts_and_the_call_log() {
         calls.insert(0, call(702));
     }
     reset_requests(&f, id);
-    let (all, o) = sync::sync_keyed(&dev, &calls, false, &mut calls_fetch(&s)).unwrap();
+    let (all, o) = sync::sync_keyed(&dev, &calls, sync::Ask::Auto, &mut calls_fetch(&s)).unwrap();
     assert_eq!(
         o,
         Outcome::Incremental {
@@ -598,7 +601,7 @@ fn contacts_and_the_call_log() {
         let calls = p.companion.as_mut().unwrap().calls.as_mut().unwrap();
         calls.retain(|c| c["id"] != 10);
     }
-    let (all, o) = sync::sync_keyed(&dev, &calls, false, &mut calls_fetch(&s)).unwrap();
+    let (all, o) = sync::sync_keyed(&dev, &calls, sync::Ask::Auto, &mut calls_fetch(&s)).unwrap();
     assert!(matches!(o, Outcome::Full { why: "count", .. }), "{o:?}");
     assert_eq!(all.len(), 701);
     assert!(!all.iter().any(|c| c["id"] == 10));
@@ -1545,12 +1548,12 @@ fn above_the_cap_the_read_stays_incremental() {
             Ok((page, Some(phone.len() as u64), next))
         }
     };
-    let (all, o) = sync::sync_keyed(&dev, &how, false, &mut fetch(&phone)).unwrap();
+    let (all, o) = sync::sync_keyed(&dev, &how, sync::Ask::Auto, &mut fetch(&phone)).unwrap();
     assert!(matches!(o, Outcome::Full { .. }));
     assert_eq!(all.len(), 100);
     phone.insert(0, call(151));
     asked.set(0);
-    let (all, o) = sync::sync_keyed(&dev, &how, false, &mut fetch(&phone)).unwrap();
+    let (all, o) = sync::sync_keyed(&dev, &how, sync::Ask::Auto, &mut fetch(&phone)).unwrap();
     assert_eq!(
         o,
         Outcome::Incremental {
@@ -1628,7 +1631,7 @@ fn no_plaintext_of_calls_and_google_messages() {
     let calls: Vec<Value> = (1..=20)
         .map(|i| json!({"id": i, "date": i, "number": NUMBER, "name": NAME}))
         .collect();
-    sync::sync_keyed(&dev, &how, false, &mut |_, _| {
+    sync::sync_keyed(&dev, &how, sync::Ask::Auto, &mut |_, _| {
         Ok((calls.clone(), Some(20), None))
     })
     .unwrap();
@@ -1650,11 +1653,10 @@ fn no_plaintext_of_calls_and_google_messages() {
             ..tm(1, th.thread.id)
         }],
     );
-    dev.put_bugle(&buddy_messages::bugle::Bugle::from_parts(
-        vec![th],
-        msgs,
-        Default::default(),
-    ))
+    dev.put_bugle(
+        &buddy_messages::bugle::Bugle::from_parts(vec![th], msgs, Default::default()),
+        false,
+    )
     .unwrap();
     let bytes = file_bytes(&dev);
     let wal = buddy_cache::store::files(&dev.path())[1].clone();
@@ -1768,11 +1770,11 @@ fn a_whole_read_short_of_the_phones_count_changes_nothing() {
         key: &key,
     };
     let call = |i: u64| json!({"id": i, "date": i});
-    sync::sync_keyed(&dev, &how, false, &mut |_, _| {
+    sync::sync_keyed(&dev, &how, sync::Ask::Auto, &mut |_, _| {
         Ok(((1..=5).rev().map(call).collect(), Some(5), None))
     })
     .unwrap();
-    let r = sync::sync_keyed(&dev, &how, true, &mut |_, _| {
+    let r = sync::sync_keyed(&dev, &how, sync::Ask::Full, &mut |_, _| {
         Ok(((1..=3).rev().map(call).collect(), Some(6), None))
     });
     assert!(matches!(r, Err(SyncError::Phone(_))), "{r:?}");
@@ -1783,11 +1785,11 @@ fn a_whole_read_short_of_the_phones_count_changes_nothing() {
             "sender": null, "text": "x", "when": i, "group": false}))
         .unwrap()
     };
-    sync::sync_chats(&dev, false, 100, 5000, &mut |_, _| {
+    sync::sync_chats(&dev, sync::Ask::Auto, 100, 5000, &mut |_, _| {
         Ok(((1..=5).rev().map(chat).collect(), None, Some(5)))
     })
     .unwrap();
-    let r = sync::sync_chats(&dev, true, 100, 5000, &mut |_, _| {
+    let r = sync::sync_chats(&dev, sync::Ask::Full, 100, 5000, &mut |_, _| {
         Ok(((1..=3).rev().map(chat).collect(), None, Some(6)))
     });
     assert!(matches!(r, Err(SyncError::Phone(_))), "{r:?}");
@@ -1884,4 +1886,396 @@ fn a_junction_as_the_cache_folder_is_refused() {
     assert!(ok, "mklink /J");
     let r = buddy_cache::fsperm::private_dir(&link);
     assert!(r.is_err(), "a junction taken: {r:?}");
+}
+
+// ---- confirmation review 2 of cache-030: its repros (they fail on
+// 63d9de1) and the mutation survivors' tests ----
+
+/// A keyring whose store waits until told to go on; every call after
+/// `marked` is noted.
+struct SlowSet {
+    inner: Arc<Memory>,
+    entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    after: std::sync::Mutex<Vec<String>>,
+    marked: std::sync::atomic::AtomicBool,
+}
+
+impl SlowSet {
+    fn note(&self, s: String) {
+        if self.marked.load(std::sync::atomic::Ordering::SeqCst) {
+            self.after.lock().unwrap().push(s);
+        }
+    }
+}
+
+impl buddy_cache::keyring::Keyring for SlowSet {
+    fn name(&self) -> &'static str {
+        "slow set"
+    }
+    fn get_key(&self, a: &str) -> Result<Option<Vec<u8>>, KeyError> {
+        self.note(format!("get {a}"));
+        self.inner.get_key(a)
+    }
+    fn set_key(&self, a: &str, l: &str, s: &[u8]) -> Result<(), KeyError> {
+        self.note(format!("set {a}"));
+        let r = self.inner.set_key(a, l, s);
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            tx.send(()).unwrap();
+            self.go.lock().unwrap().recv().unwrap();
+        }
+        r
+    }
+    fn delete_key(&self, a: &str) -> Result<(), KeyError> {
+        self.note(format!("delete {a}"));
+        self.inner.delete_key(a)
+    }
+}
+
+/// D3: privacy mode turned on while the keyring stores a new key: the
+/// keyring is asked nothing more - no delete, no old key put back - and no
+/// file is made.
+#[test]
+fn a_block_while_the_key_is_stored_asks_the_keyring_nothing_more() {
+    for with_old in [true, false] {
+        let dir = tmp(&format!("undo-{with_old}"));
+        let mem = Memory::new();
+        let id = device_id("S", "undo");
+        if with_old {
+            // (an old key that opens no file)
+            mem.set_key(&buddy_cache::account(&id), "x", b"00").unwrap();
+        }
+        let (etx, erx) = std::sync::mpsc::channel();
+        let (gtx, grx) = std::sync::mpsc::channel();
+        let k = Arc::new(SlowSet {
+            inner: mem.clone(),
+            entered: std::sync::Mutex::new(Some(etx)),
+            go: std::sync::Mutex::new(grx),
+            after: Default::default(),
+            marked: Default::default(),
+        });
+        let c = Cache::new(dir.clone(), k.clone());
+        let (c2, id2) = (c.clone(), id.clone());
+        let h = std::thread::spawn(move || c2.open(&id2, &label()).map(|_| ()));
+        erx.recv_timeout(Duration::from_secs(20))
+            .expect("the open never stored a key");
+        c.block(Some(buddy_cache::Block::Privacy));
+        k.marked.store(true, std::sync::atomic::Ordering::SeqCst);
+        gtx.send(()).unwrap();
+        let r = h.join().unwrap();
+        assert!(matches!(r, Err(Off::Disabled(_))), "{with_old}: {r:?}");
+        let after = k.after.lock().unwrap().clone();
+        assert!(
+            after.is_empty(),
+            "{with_old}: the keyring asked after the block: {after:?}"
+        );
+        assert!(
+            !dir.join(format!("{id}.db")).exists(),
+            "{with_old}: a file made"
+        );
+    }
+}
+
+/// D4: a conversation listing of one of 200 kept is taken only once a
+/// later listing agrees - and then only marks; two such listings never
+/// empty the cache.
+#[test]
+fn a_listing_of_one_of_many_waits_for_a_later_one() {
+    use sync::Listing::*;
+    let k = Memory::new();
+    let c = cache(&tmp("one"), &k);
+    let dev = c.open(&device_id("S", "one"), &label()).unwrap();
+    let rows: Vec<_> = (1..=200).map(CachedThreadRow::make).collect();
+    dev.put_threads(&rows).unwrap();
+    let one = vec![(CachedThreadRow::make(1).thread, 0u64)];
+    sync::apply_threads(&dev, &one, Complete).unwrap();
+    assert!(
+        dev.threads()
+            .unwrap()
+            .iter()
+            .all(|t| t.missing_since.is_none()),
+        "a listing of one taken at once"
+    );
+    sync::apply_threads(&dev, &one, Complete).unwrap();
+    assert_eq!(
+        dev.threads().unwrap().len(),
+        200,
+        "two listings of one emptied it"
+    );
+    // (the agreeing one marked them; a third deletes - as any delete)
+    sync::apply_threads(&dev, &one, Complete).unwrap();
+    assert_eq!(dev.threads().unwrap().len(), 1);
+}
+
+/// D4: contacts read half as many each time are not taken read after
+/// read: "far shorter" is measured against the last confirmed length.
+#[test]
+fn contacts_halved_read_after_read_wait() {
+    let k = Memory::new();
+    let c = Cache::new(tmp("halve"), k.clone());
+    let dev = c.open(&device_id("S", "halve"), &label()).unwrap();
+    let all: Vec<Contact> = (1..=1024)
+        .map(|i| Contact {
+            id: i,
+            ..Default::default()
+        })
+        .collect();
+    assert!(dev.replace_contacts(&all, false).unwrap());
+    let mut n = 1024;
+    while n > 1 {
+        n /= 2;
+        dev.replace_contacts(&all[..n], false).unwrap();
+    }
+    assert_eq!(dev.contacts().unwrap().len(), 1024, "halved");
+    // shorter by a little each time: once it is half of the confirmed
+    // length, it waits too
+    let mut n = 1024;
+    let mut taken = 1024;
+    while n > 300 {
+        n = n * 9 / 10;
+        if dev.replace_contacts(&all[..n], false).unwrap() {
+            taken = n;
+        }
+    }
+    assert!(taken > 512, "shrunk by tenths down to {taken}");
+    assert_eq!(dev.contacts().unwrap().len(), taken);
+    // a growing list moves the length it is measured against
+    assert!(dev.replace_contacts(&all, false).unwrap());
+    assert!(dev.replace_contacts(&all[..600], false).unwrap());
+    assert!(!dev.replace_contacts(&all[..500], false).unwrap());
+}
+
+/// m12: a second read of the same short length before the wait is over
+/// does not start the wait again - a third read 30 s after the first is
+/// taken.
+#[test]
+fn a_read_between_does_not_start_the_wait_again() {
+    let k = Memory::new();
+    let c = Cache::new(tmp("between"), k.clone());
+    c.set_confirm_after_ms(1500);
+    let dev = c.open(&device_id("S", "between"), &label()).unwrap();
+    let all: Vec<Contact> = (1..=10)
+        .map(|i| Contact {
+            id: i,
+            ..Default::default()
+        })
+        .collect();
+    assert!(dev.replace_contacts(&all, false).unwrap());
+    assert!(!dev.replace_contacts(&all[..2], false).unwrap());
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(
+        !dev.replace_contacts(&all[..2], false).unwrap(),
+        "taken before the wait"
+    );
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(
+        dev.replace_contacts(&all[..2], false).unwrap(),
+        "the read in between started the wait again"
+    );
+}
+
+/// D1, D4: the call log cleared on the phone: the program's reads hold
+/// the kept calls back (and say so); the user's Read again takes it.
+#[test]
+fn a_cleared_call_log_is_taken_on_the_users_read() {
+    let k = Memory::new();
+    let c = cache(&tmp("calls0"), &k);
+    let dev = c.open(&device_id("S", "calls0"), &label()).unwrap();
+    let key = |v: &Value| (v["id"].as_u64().unwrap(), v["date"].as_u64().unwrap());
+    let how = sync::Keyed {
+        tbl: Tbl::Call,
+        name: source::CALLS,
+        page: 500,
+        cap: 1000,
+        key: &key,
+    };
+    let call = |i: u64| json!({"id": i, "date": i});
+    sync::sync_keyed(&dev, &how, sync::Ask::Auto, &mut |_, _| {
+        Ok(((1..=5).rev().map(call).collect(), Some(5), None))
+    })
+    .unwrap();
+    for _ in 0..3 {
+        let (rows, o) = sync::sync_keyed(&dev, &how, sync::Ask::Auto, &mut |_, _| {
+            Ok((vec![], Some(0), None))
+        })
+        .unwrap();
+        assert_eq!(o, Outcome::Held { read: 0, kept: 5 });
+        assert_eq!(rows.len(), 5);
+    }
+    let (rows, o) = sync::sync_keyed(&dev, &how, sync::Ask::User, &mut |_, _| {
+        Ok((vec![], Some(0), None))
+    })
+    .unwrap();
+    assert!(matches!(o, Outcome::Full { rows: 0, .. }), "{o:?}");
+    assert!(rows.is_empty());
+    assert!(dev.rows::<Value>(Tbl::Call).unwrap().is_empty());
+    // (the user's read stays incremental where that is enough)
+    let (_, o) = sync::sync_keyed(&dev, &how, sync::Ask::User, &mut |_, _| {
+        Ok((vec![call(9)], Some(1), None))
+    })
+    .unwrap();
+    assert!(matches!(o, Outcome::Incremental { new: 1, .. }), "{o:?}");
+}
+
+/// D1: Google Messages' read on the user's click is taken as it is, even
+/// far shorter than the kept one; the program's own would wait.
+#[test]
+fn google_messages_read_on_the_users_click_is_taken() {
+    use buddy_messages::bugle::{Bugle, BugleThread};
+    let k = Memory::new();
+    // (the 30-s wait kept: a second read of the same length right after
+    // is no confirmation)
+    let c = Cache::new(tmp("bugle-user"), k.clone());
+    let dev = c.open(&device_id("S", "bugle-user"), &label()).unwrap();
+    let b = |n: u64| {
+        let threads: Vec<BugleThread> = (1..=n)
+            .map(|t| BugleThread {
+                thread: CachedThreadRow::make(t).thread,
+                ..Default::default()
+            })
+            .collect();
+        Bugle::from_parts(threads, Default::default(), Default::default())
+    };
+    assert!(dev.put_bugle(&b(10), false).unwrap());
+    assert!(!dev.put_bugle(&b(1), false).unwrap());
+    assert_eq!(dev.bugle().unwrap().unwrap().threads.len(), 10);
+    assert!(dev.put_bugle(&b(1), true).unwrap());
+    assert_eq!(dev.bugle().unwrap().unwrap().threads.len(), 1);
+}
+
+/// D12: a whole list replaced through the shell's read passes the same
+/// guard.
+#[test]
+fn a_whole_replace_is_guarded() {
+    let k = Memory::new();
+    let c = cache(&tmp("replace-whole"), &k);
+    let dev = c.open(&device_id("S", "replace-whole"), &label()).unwrap();
+    let rows: Vec<(String, Value)> = (1..=8)
+        .map(|i| (format!("{i}:{i}"), json!({"id": i, "date": i})))
+        .collect();
+    assert!(
+        dev.replace_whole(Tbl::Call, source::CALLS, &rows, false)
+            .unwrap()
+    );
+    assert!(
+        !dev.replace_whole(Tbl::Call, source::CALLS, &rows[..0], false)
+            .unwrap()
+    );
+    assert!(
+        !dev.replace_whole(Tbl::Call, source::CALLS, &rows[..2], false)
+            .unwrap()
+    );
+    assert_eq!(dev.rows::<Value>(Tbl::Call).unwrap().len(), 8);
+    assert!(
+        dev.replace_whole(Tbl::Call, source::CALLS, &rows[..0], true)
+            .unwrap()
+    );
+    assert!(dev.rows::<Value>(Tbl::Call).unwrap().is_empty());
+}
+
+/// m17: the open conversation's newest page read again with nothing
+/// changed writes no message row.
+#[test]
+fn a_window_read_of_nothing_new_writes_nothing() {
+    let k = Memory::new();
+    let c = cache(&tmp("window"), &k);
+    let dev = c.open(&device_id("S", "window"), &label()).unwrap();
+    let msgs: Vec<Message> = (1..=20).rev().map(|i| tm(i, 4)).collect();
+    let mut t = CachedThreadRow::make(4).thread;
+    t.date = 20;
+    let due = sync::apply_threads(&dev, &[(t.clone(), 20)], sync::Listing::Partial).unwrap();
+    assert_eq!(due.len(), 1);
+    let page = |lim: u64| -> sync::Page { (msgs[..lim.min(20) as usize].to_vec(), None) };
+    sync::sync_thread(&dev, 4, 20, 20, sync::How::Changed, 50, &mut |_, l| {
+        Ok(page(l))
+    })
+    .unwrap();
+    assert_eq!(dev.messages(4).unwrap().len(), 20);
+    let blobs = |d: &Device| -> Vec<Vec<u8>> {
+        d.with_raw(|c| {
+            let mut st = c
+                .prepare("SELECT blob FROM items WHERE tbl = 2 ORDER BY rk")
+                .unwrap();
+            st.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|x| x.unwrap())
+                .collect()
+        })
+        .unwrap()
+    };
+    let before = blobs(&dev);
+    let o = sync::sync_thread(&dev, 4, 20, 20, sync::How::Window, 50, &mut |_, l| {
+        Ok(page(l))
+    })
+    .unwrap();
+    assert!(
+        matches!(
+            o,
+            Outcome::Incremental {
+                new: 0,
+                deleted: 0,
+                ..
+            }
+        ),
+        "{o:?}"
+    );
+    assert_eq!(blobs(&dev), before, "rows sealed again");
+}
+
+/// m9: the caller's word that labels must not be read holds: no keyring
+/// asked, no label; with it, the label is read.
+#[test]
+fn a_list_without_labels_asks_the_keyring_nothing() {
+    let dir = tmp("nolabels");
+    let k = Memory::new();
+    let id = device_id("S", "nolabels");
+    {
+        let c = cache(&dir, &k);
+        let dev = c.open(&id, &label()).unwrap();
+        dev.put_threads(&[CachedThreadRow::make(1)]).unwrap();
+    }
+    let c = cache(&dir, &k);
+    let n = k.calls().len();
+    let l = c.list_with(false);
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].label, None);
+    assert_eq!(
+        k.calls().len(),
+        n,
+        "the keyring asked: {:?}",
+        &k.calls()[n..]
+    );
+    let l = c.list_with(true);
+    assert_eq!(l[0].label, Some(label()));
+}
+
+/// m8: privacy mode turned on while a list waits for a label's key: the
+/// file is not opened, no label read.
+#[test]
+fn privacy_on_while_a_label_waits_for_the_keyring() {
+    let dir = tmp("label-wait");
+    let mem = Memory::new();
+    let id = device_id("S", "label-wait");
+    {
+        let c = cache(&dir, &mem);
+        let dev = c.open(&id, &label()).unwrap();
+        dev.put_threads(&[CachedThreadRow::make(1)]).unwrap();
+    }
+    let (etx, erx) = std::sync::mpsc::channel();
+    let (gtx, grx) = std::sync::mpsc::channel();
+    let k = Arc::new(Slow {
+        inner: mem.clone(),
+        entered: std::sync::Mutex::new(Some(etx)),
+        go: std::sync::Mutex::new(grx),
+    });
+    let c = Cache::new(dir.clone(), k);
+    let c2 = c.clone();
+    let h = std::thread::spawn(move || c2.list_with(true));
+    erx.recv_timeout(Duration::from_secs(20))
+        .expect("the list never asked the keyring");
+    c.block(Some(buddy_cache::Block::Privacy));
+    gtx.send(()).unwrap();
+    let l = h.join().unwrap();
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].label, None, "a label read after privacy mode came on");
 }

@@ -512,8 +512,17 @@ pub fn read_cached(
     trust: Trust,
     cancel: &Cancel,
     cache: Option<&buddy_cache::Cache>,
+    user: bool,
     shown: &mut dyn FnMut(CallLog),
 ) -> Result<CallLog, CallError> {
+    // (the user's Read again: a whole read is taken as it is, even of
+    // none; otherwise one far shorter than kept waits for a later read -
+    // review cache-030, D1)
+    let ask = if user {
+        buddy_cache::sync::Ask::User
+    } else {
+        buddy_cache::sync::Ask::Auto
+    };
     let Some(kept_in) = cache.filter(|c| c.off().is_none()).and_then(|c| {
         match crate::cache::open_for(c, dev, false) {
             Ok(d) => Some(d),
@@ -541,7 +550,8 @@ pub fn read_cached(
         cap: MAX_CALLS,
         key: &kept_key,
     };
-    let through_companion = (|| -> Result<Option<Vec<Kept>>, (CallError, Option<String>)> {
+    type Read = (Vec<Kept>, Option<String>);
+    let through_companion = (|| -> Result<Option<Read>, (CallError, Option<String>)> {
         let s = crate::export::connect(dev, trust).map_err(|e| (CallError::Other(e), None))?;
         if !s.hello.has("calls.list") {
             s.close();
@@ -575,10 +585,13 @@ pub fn read_cached(
                 Err(e) => Err(e.to_string()),
             }
         };
-        let r = buddy_cache::sync::sync_keyed(&kept_in, &how, false, &mut fetch);
+        let r = buddy_cache::sync::sync_keyed(&kept_in, &how, ask, &mut fetch);
         s.close();
         match r {
-            Ok((rows, _)) => Ok(Some(rows)),
+            Ok((rows, buddy_cache::sync::Outcome::Held { read, kept })) => {
+                Ok(Some((rows, Some(held_note(read, kept)))))
+            }
+            Ok((rows, _)) => Ok(Some((rows, None))),
             Err(_) if denied => Err((
                 CallError::Permission {
                     text: "the companion lacks READ_CALL_LOG".into(),
@@ -590,7 +603,7 @@ pub fn read_cached(
         }
     })();
     match through_companion {
-        Ok(Some(rows)) => {
+        Ok(Some((rows, note))) => {
             log::info!(
                 "call log: {} calls kept, new ones through the companion",
                 rows.len()
@@ -598,7 +611,7 @@ pub fn read_cached(
             Ok(CallLog {
                 calls: labelled(rows),
                 via: Via::Companion,
-                note: None,
+                note,
             })
         }
         // (no calls.list, refused: the shell's way, kept whole)
@@ -617,13 +630,35 @@ pub fn read_cached(
                         (format!("{id}:{date}"), k)
                     })
                     .collect();
-                if let Err(e) = kept_in.replace_rows(tbl, &rows) {
-                    log::info!("call log: not kept ({e})");
+                // (through the same guard as the companion's whole read:
+                // one far shorter than kept waits - review cache-030, D12)
+                let name = buddy_cache::source::CALLS;
+                match kept_in.replace_whole(tbl, name, &rows, user) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Ok(kept) = kept_in.rows::<Kept>(tbl) {
+                            let note = held_note(rows.len(), kept.len());
+                            return Ok(CallLog {
+                                calls: labelled(kept),
+                                via: Via::Shell,
+                                note: Some(note),
+                            });
+                        }
+                    }
+                    Err(e) => log::info!("call log: not kept ({e})"),
                 }
             }
             Ok(r)
         }
     }
+}
+
+/// What the list says when the phone's read was far shorter than the
+/// kept calls and not taken (counts only).
+fn held_note(read: usize, kept: usize) -> String {
+    format!(
+        "kept from the cache: the phone listed {read} calls of {kept} kept - kept until a later read agrees; Read again takes the phone's list"
+    )
 }
 
 /// READ_CALL_LOG granted to the companion over ADB (the user's click; the

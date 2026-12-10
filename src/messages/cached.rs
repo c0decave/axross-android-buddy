@@ -34,6 +34,10 @@ pub struct CacheView {
     pub stale: Vec<u64>,
     /// The phone's id in the cache (the Wi-Fi list's Forget).
     pub id: Option<String>,
+    /// Lists the phone read far shorter than kept, not taken yet: what
+    /// is shown of them is the kept one (counts only - review cache-030,
+    /// D1).
+    pub held: Vec<String>,
 }
 
 /// The worker's cache state.
@@ -74,9 +78,24 @@ pub(super) struct CacheSide {
     /// is allowed again (it connected anew).
     pub fresh: bool,
     pub id: Option<String>,
+    /// The phone's id and label, read once (a retry asks the phone
+    /// nothing again - review cache-030, D2).
+    pub ids: Option<(String, buddy_cache::Label)>,
     /// When to try the open again (another window held the file).
     pub retry_at: Option<Instant>,
+    /// The wait before the next try: doubled at each, up to
+    /// [`RETRY_MAX`].
+    pub retry_wait: Duration,
+    /// The held file was logged (once per stretch).
+    pub busy_logged: bool,
+    /// Lists held back (their name: what the tab says).
+    pub held: std::collections::BTreeMap<&'static str, String>,
 }
+
+/// The first wait before the open is tried again while another window
+/// holds the file, and the longest (each try doubles it).
+pub(super) const RETRY_FIRST: Duration = Duration::from_secs(1);
+pub(super) const RETRY_MAX: Duration = Duration::from_secs(30);
 
 impl CacheSide {
     pub fn new(cache: Cache, not_now: Option<String>) -> CacheSide {
@@ -99,7 +118,11 @@ impl CacheSide {
             stale: BTreeSet::new(),
             fresh: true,
             id: None,
+            ids: None,
             retry_at: None,
+            retry_wait: RETRY_FIRST,
+            busy_logged: false,
+            held: Default::default(),
         }
     }
 }
@@ -124,6 +147,7 @@ impl Worker {
                 .then(|| (c.due_total - c.due.len(), c.due_total)),
             stale: c.stale.iter().copied().collect(),
             id: c.id.clone(),
+            held: c.held.values().cloned().collect(),
         }));
     }
 
@@ -133,6 +157,7 @@ impl Worker {
         self.c.reopen = matches!(e, buddy_cache::Error::Wiped(_));
         self.c.dev = None;
         self.c.stale.clear();
+        self.c.held.clear();
         self.c.due.clear();
         self.c.due_total = 0;
         self.c.from_cache = false;
@@ -163,22 +188,47 @@ impl Worker {
             return;
         }
         self.c.reopen = false;
-        let fresh = std::mem::take(&mut self.c.fresh);
-        let dev = match crate::cache::open_for(&self.c.cache, &self.dev, fresh) {
+        // (the phone's id read once: a retry asks the phone nothing)
+        let ids = match self.c.ids.clone() {
+            Some(x) => Ok(x),
+            None => crate::cache::ids_for(&self.c.cache, &self.dev),
+        };
+        let opened = ids.and_then(|(id, label)| {
+            self.c.ids = Some((id.clone(), label.clone()));
+            let fresh = std::mem::take(&mut self.c.fresh);
+            crate::cache::open_id(&self.c.cache, &id, &label, fresh)
+        });
+        let dev = match opened {
             Ok(d) => d,
+            Err(crate::cache::OpenFailed::Busy(e)) => {
+                // (another window still holds the file - a quitting one,
+                // or one left open: tried again after 1, 2, 4 ... 30 s,
+                // logged once - review cache-030, D2)
+                if !std::mem::replace(&mut self.c.busy_logged, true) {
+                    log::info!("messages: no cache for this phone for now: {e}");
+                }
+                let wait = self.c.retry_wait;
+                self.c.retry_wait = (wait * 2).min(RETRY_MAX);
+                self.c.retry_at = Some(Instant::now() + wait);
+                self.c.keyring_failed = false;
+                self.c.dev = None;
+                self.c.failed = Some(format!("{e} - tried again in {} s", wait.as_secs()));
+                self.cache_view();
+                return;
+            }
             Err(e) => {
                 log::info!("messages: no cache for this phone: {e}");
                 self.c.keyring_failed = matches!(e, crate::cache::OpenFailed::Keyring(_));
-                // (another window - a quitting one - still holds the file:
-                // tried again shortly)
-                self.c.retry_at = matches!(e, crate::cache::OpenFailed::Busy(_))
-                    .then(|| Instant::now() + Duration::from_secs(1));
+                self.c.retry_at = None;
                 self.c.dev = None;
                 self.c.failed = Some(e.to_string());
                 self.cache_view();
                 return;
             }
         };
+        self.c.retry_at = None;
+        self.c.retry_wait = RETRY_FIRST;
+        self.c.busy_logged = false;
         self.c.failed = None;
         self.c.keyring_failed = false;
         self.c.id = Some(dev.id.clone());
@@ -251,6 +301,7 @@ impl Worker {
             self.c.due.clear();
             self.c.due_total = 0;
             self.c.from_cache = false;
+            self.c.held.clear();
             self.cache_view();
         } else if was {
             self.cache_open();
@@ -342,9 +393,11 @@ impl Worker {
                 self.c.due = due.into_iter().map(|(t, d, n)| (t, d, n, how)).collect();
                 // (a mark of a conversation no longer due - gone from the
                 // phone, back to its kept fingerprint - goes: review
-                // cache-030, C6)
-                let due_now = &self.c.due;
-                self.c.stale.retain(|t| due_now.iter().any(|d| d.0 == *t));
+                // cache-030, C6; one this listing does not cover - a
+                // partial one - stays marked: D5)
+                let due_now: Vec<u64> = self.c.due.iter().map(|d| d.0).collect();
+                let listed: Vec<u64> = live.iter().map(|(t, _)| t.id).collect();
+                keep_marks(&mut self.c.stale, &due_now, &listed, complete);
                 // (the open conversation first; on a change or a Reload its
                 // newest page is read again even when nothing moved - a
                 // status, read or delivery change: review cache-030, M2)
@@ -386,26 +439,46 @@ impl Worker {
         self.cache_view();
     }
 
-    /// The contacts read whole: kept.
-    pub(super) fn cache_contacts(&mut self, list: &[Contact], complete: bool) {
+    /// The contacts read whole: kept. Some: the read was far shorter
+    /// than kept and held back - the kept contacts, to be shown instead
+    /// (and the strip says so).
+    pub(super) fn cache_contacts(
+        &mut self,
+        list: &[Contact],
+        complete: bool,
+    ) -> Option<Vec<Contact>> {
+        // (the re-check's read of the contacts ends here, whole or not:
+        // the next one is the program's own again - review cache-030,
+        // D11)
+        let explicit = std::mem::take(&mut self.c.full_contacts);
         if !complete {
-            return;
+            return None;
         }
-        if let Some(dev) = self.c.dev.clone() {
-            let explicit = std::mem::take(&mut self.c.full_contacts);
-            match dev.replace_contacts(list, explicit) {
-                Ok(true) => {}
-                // (far shorter than kept: the kept ones shown until a second
-                // read agrees)
-                Ok(false) => match dev.contacts() {
-                    Ok(kept) => self.emit(MsgEvent::Contacts {
-                        total: Some(kept.len() as u64),
-                        list: kept,
-                        done: true,
-                    }),
-                    Err(e) => self.cache_lost(e),
-                },
-                Err(e) => self.cache_lost(e),
+        let dev = self.c.dev.clone()?;
+        match dev.replace_contacts(list, explicit) {
+            Ok(true) => {
+                if self.c.held.remove("contacts").is_some() {
+                    self.cache_view();
+                }
+                None
+            }
+            // (far shorter than kept: the kept ones shown until a second
+            // read agrees - and said)
+            Ok(false) => match dev.contacts() {
+                Ok(kept) => {
+                    let t = held_text("contacts", list.len(), kept.len());
+                    self.c.held.insert("contacts", t);
+                    self.cache_view();
+                    Some(kept)
+                }
+                Err(e) => {
+                    self.cache_lost(e);
+                    None
+                }
+            },
+            Err(e) => {
+                self.cache_lost(e);
+                None
             }
         }
     }
@@ -539,9 +612,25 @@ impl Worker {
             let (page, next) = buddy_messages::chats::parse_page(&v);
             Ok((page, next, v.get("kept").and_then(Value::as_u64)))
         };
-        let full = std::mem::take(&mut self.c.full_chats);
-        match sync::sync_chats(&dev, full, CHATS_PAGE, CHATS_CAP, &mut fetch) {
-            Ok((all, _)) => Some(Ok(all)),
+        let ask = if std::mem::take(&mut self.c.full_chats) {
+            sync::Ask::Full
+        } else {
+            sync::Ask::Auto
+        };
+        match sync::sync_chats(&dev, ask, CHATS_PAGE, CHATS_CAP, &mut fetch) {
+            Ok((all, o)) => {
+                let changed = match o {
+                    Outcome::Held { read, kept } => {
+                        let t = held_text("chat messages", read, kept);
+                        self.c.held.insert("chats", t.clone()) != Some(t)
+                    }
+                    _ => self.c.held.remove("chats").is_some(),
+                };
+                if changed {
+                    self.cache_view();
+                }
+                Some(Ok(all))
+            }
             Err(SyncError::Phone(e)) => Some(Err(e)),
             Err(SyncError::Cache(e)) => {
                 self.cache_lost(e);
@@ -549,6 +638,21 @@ impl Worker {
             }
         }
     }
+}
+
+/// The marks of conversations whose last read failed, after a listing:
+/// those due again stay, those the listing shows not due go (gone, or
+/// back to their kept fingerprint - review cache-030, C6); a listing that
+/// is not the whole list leaves those it does not show marked (D5).
+fn keep_marks(stale: &mut BTreeSet<u64>, due: &[u64], listed: &[u64], complete: bool) {
+    stale.retain(|t| due.contains(t) || (!complete && !listed.contains(t)));
+}
+
+/// What the tab says of a list held back (counts only).
+fn held_text(what: &str, read: usize, kept: usize) -> String {
+    format!(
+        "{what}: the phone listed {read} of {kept} kept - the kept ones are shown until a later read agrees (Full re-check takes the phone's list)"
+    )
 }
 
 /// The chat copy's errors as the tab says them.
@@ -567,4 +671,22 @@ fn cached_page(dev: &buddy_cache::Device, thread: u64) -> Result<Vec<Message>, b
     let mut m = dev.messages(thread)?;
     let from = m.len().saturating_sub(MESSAGES_CAP);
     Ok(m.split_off(from))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D5: a partial listing keeps the marks of the conversations it does
+    /// not show; a whole one drops them; one shown and not due goes.
+    #[test]
+    fn a_partial_listing_keeps_the_marks_it_does_not_show() {
+        let marks = || BTreeSet::from([1u64, 2, 3]);
+        let mut s = marks();
+        keep_marks(&mut s, &[1], &[1, 2], false);
+        assert_eq!(s, BTreeSet::from([1, 3]));
+        let mut s = marks();
+        keep_marks(&mut s, &[1], &[1, 2], true);
+        assert_eq!(s, BTreeSet::from([1]));
+    }
 }

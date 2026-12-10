@@ -168,12 +168,24 @@ pub struct SourceState {
     pub counts: Option<Counts>,
     /// Complete listings so far (the conversations' tombstones).
     pub listings: u64,
+    /// What a whole read is measured against: the length of the last
+    /// confirmed one (a first read, the user's re-check, a far shorter
+    /// read a later one agreed with) or more, if the list grew since. A
+    /// read of half of it or less waits for a confirming one - measured
+    /// against this, not against what is kept, a list never shrinks by
+    /// halves read after read (review cache-030, D4).
+    pub base: u64,
     /// A whole read far shorter than kept, not taken yet: its length.
     pub pending_short: Option<u64>,
     /// When it was read (ms since 1970): a second read agrees only from
     /// [`CONFIRM_AFTER_MS`] later.
     pub pending_ms: u64,
 }
+
+/// A whole read this many rows short of the confirmed length or fewer is
+/// never "far shorter" (a short list that lost a row or two), unless it
+/// is a read of none.
+pub const FEW_GONE: u64 = 2;
 
 /// The sources [`SourceState`] is kept for.
 pub mod source {
@@ -594,15 +606,12 @@ impl Cache {
                 m.to_hex().as_bytes(),
             )
             .map_err(Off::Keyring)?;
-        // (blocked while the keyring stored it: taken out again - no key
-        // made in privacy mode; the old file is left as it was)
-        if let Err(e) = self.stop(id) {
-            let _ = keyring.delete_key(&acct);
-            if let Some(k) = keys.first() {
-                let _ = keyring.set_key(&acct, "axross-android-buddy: a phone's local cache", k);
-            }
-            return Err(e);
-        }
+        // (blocked while the keyring stored it: no file is made with it,
+        // and the keyring is not asked again - not even to take the key
+        // out (review cache-030, D3). The key stays: a key with no file
+        // reads nothing; what it replaced opened no file either - only a
+        // key that opens none comes this far. The next open uses it.)
+        self.stop(id)?;
         if wrong || path.exists() {
             log::warn!(
                 "cache: no key the keyring gives opens a phone's cache: deleted, read again"
@@ -830,18 +839,25 @@ impl Device {
     }
 
     /// A list replaced by a whole read only when the read is not far
-    /// shorter than what is kept: a read of none or of less than half is
-    /// taken only when the next read says the same (a glitch, a list read
-    /// while it changed - review cache-030, Q4). True: replace.
+    /// shorter than the list's last confirmed length: a read of none, or
+    /// of half of it or less, is taken only when a later read says the
+    /// same (a glitch, a list read while it changed - review cache-030,
+    /// Q4). True: replace.
     ///
     /// - A read of **none** while something is kept is never taken on its
-    ///   own: only on the user's explicit re-check (`explicit`) - a phone
-    ///   that keeps answering none (a permission taken away, another
-    ///   profile, a companion fault) never empties the cache (review
-    ///   cache-030, C8).
-    /// - A read of less than half is taken when a second read of the same
-    ///   length comes at least [`CONFIRM_AFTER_MS`] later, or on an
-    ///   explicit re-check.
+    ///   own: only on the user's explicit read (`explicit`: a re-check, a
+    ///   Read again, Read Google Messages) - a phone that keeps answering
+    ///   none (a permission taken away, another profile, a companion
+    ///   fault) never empties the cache (review cache-030, C8).
+    /// - A read of half or less is taken when a second read of the same
+    ///   length comes at least [`CONFIRM_AFTER_MS`] after the first one
+    ///   that length (a read in between does not move that time), or on an
+    ///   explicit read.
+    /// - A read at most [`FEW_GONE`] short of it is taken (a short list
+    ///   that lost one or two).
+    /// - "Half" is of [`SourceState::base`], the last confirmed length (or
+    ///   more): a list read shorter by a little each time still waits once
+    ///   it is half of what was confirmed (review cache-030, D4).
     pub fn accept_whole(
         &self,
         name: &str,
@@ -850,29 +866,47 @@ impl Device {
         explicit: bool,
     ) -> Result<bool, Error> {
         let mut st = self.state(name)?;
-        if read * 2 >= kept || explicit {
-            if st.pending_short.is_some() {
-                st.pending_short = None;
-                self.set_state(name, &st)?;
-            }
-            return Ok(true);
-        }
+        let (kept, read) = (kept as u64, read as u64);
+        let base = st.base.max(kept);
         let now = now_ms();
-        if read > 0
-            && st.pending_short == Some(read as u64)
-            && now.saturating_sub(st.pending_ms) >= self.confirm_after_ms()
-        {
+        let confirmed = explicit
+            || (read > 0
+                && st.pending_short == Some(read)
+                && now.saturating_sub(st.pending_ms) >= self.confirm_after_ms());
+        // (a few gone of a short list - one of two contacts deleted - is
+        // no glitch's mark: taken; none never is)
+        let few = read > 0 && base - read.min(base) <= FEW_GONE;
+        if confirmed || base == 0 || read * 2 > base || few {
+            // (confirmed, or grown: measured against this from now on;
+            // shorter by less than half: against the old length still)
+            st.base = if confirmed || read >= base {
+                read
+            } else {
+                base
+            };
             st.pending_short = None;
             self.set_state(name, &st)?;
             return Ok(true);
         }
-        if st.pending_short != Some(read as u64) {
+        if st.pending_short != Some(read) {
             log::info!("cache: a list read far shorter than kept: kept until a later read agrees");
-            st.pending_short = Some(read as u64);
+            st.pending_short = Some(read);
             st.pending_ms = now;
             self.set_state(name, &st)?;
         }
         Ok(false)
+    }
+
+    /// A list read whole or brought up to date: when, and the phone's
+    /// count (and Google Messages' counts) - what [`Device::accept_whole`]
+    /// keeps (the confirmed length, a read waiting) and the listings stay.
+    pub fn mark_synced(&self, name: &str, count: u64, counts: Option<Counts>) -> Result<(), Error> {
+        let mut st = self.state(name)?;
+        st.synced_ms = now_ms();
+        st.complete = true;
+        st.count = count;
+        st.counts = counts;
+        self.set_state(name, &st)
     }
 
     pub fn state(&self, name: &str) -> Result<SourceState, Error> {
@@ -990,15 +1024,7 @@ impl Device {
             )
             .map(|_| ())
         })?;
-        self.set_state(
-            source::CONTACTS,
-            &SourceState {
-                synced_ms: now_ms(),
-                complete: true,
-                count: list.len() as u64,
-                ..Default::default()
-            },
-        )?;
+        self.mark_synced(source::CONTACTS, list.len() as u64, None)?;
         Ok(true)
     }
 
@@ -1029,8 +1055,31 @@ impl Device {
     }
 
     /// A list kept whole by key replaced by a whole read (the call log
-    /// read through the shell).
-    pub fn replace_rows<T: Serialize>(&self, tbl: Tbl, rows: &[(String, T)]) -> Result<(), Error> {
+    /// read through the shell) - through the same guard as every whole
+    /// read ([`Device::accept_whole`]: review cache-030, D12). True:
+    /// replaced; false: far shorter than kept and not confirmed, kept as
+    /// it was.
+    pub fn replace_whole<T: Serialize>(
+        &self,
+        tbl: Tbl,
+        name: &str,
+        rows: &[(String, T)],
+        explicit: bool,
+    ) -> Result<bool, Error> {
+        let kept = self.with(|s| s.count(tbl))? as usize;
+        if !self.accept_whole(name, kept, rows.len(), explicit)? {
+            return Ok(false);
+        }
+        self.replace_rows(tbl, rows)?;
+        self.mark_synced(name, rows.len() as u64, None)?;
+        Ok(true)
+    }
+
+    pub(crate) fn replace_rows<T: Serialize>(
+        &self,
+        tbl: Tbl,
+        rows: &[(String, T)],
+    ) -> Result<(), Error> {
         self.with(|s| {
             s.replace_all(tbl, rows.iter().map(|(k, v)| (k.clone(), None, v)))
                 .map(|_| ())
@@ -1072,10 +1121,12 @@ impl Device {
     }
 
     /// A read of Google Messages' database kept, instead of the last -
-    /// unless far shorter than the last and not confirmed. True: kept.
-    pub fn put_bugle(&self, b: &Bugle) -> Result<bool, Error> {
+    /// unless far shorter than the last and not confirmed. `explicit`:
+    /// the user's own Read Google Messages (taken as it is - review
+    /// cache-030, D1). True: kept.
+    pub fn put_bugle(&self, b: &Bugle, explicit: bool) -> Result<bool, Error> {
         let kept = self.with(|s| s.count(Tbl::BugleThread))? as usize;
-        if !self.accept_whole(source::BUGLE, kept, b.threads.len(), false)? {
+        if !self.accept_whole(source::BUGLE, kept, b.threads.len(), explicit)? {
             return Ok(false);
         }
         self.with(|s| {
@@ -1096,15 +1147,10 @@ impl Device {
             s.replace_all(Tbl::BugleMessage, rows)?;
             Ok(())
         })?;
-        self.set_state(
+        self.mark_synced(
             source::BUGLE,
-            &SourceState {
-                synced_ms: now_ms(),
-                complete: true,
-                count: b.threads.len() as u64,
-                counts: Some(b.counts.clone()),
-                ..Default::default()
-            },
+            b.threads.len() as u64,
+            Some(b.counts.clone()),
         )?;
         Ok(true)
     }

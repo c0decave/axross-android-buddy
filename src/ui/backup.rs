@@ -524,18 +524,23 @@ impl BackupPane {
         }
         let cancel = Cancel::new();
         self.reading_calls = Some(cancel.clone());
+        // (a list is shown: this is the user's Read again - a whole read
+        // is taken as it is, even far shorter than the kept one: review
+        // cache-030, D1)
+        let user = self.calls.is_some();
         let (key, dev, cache) = (key.clone(), dev.clone(), self.cache.clone());
         jobs.spawn("calls", move |jobs| {
             let k2 = key.clone();
-            let r = crate::calllog::read_cached(&dev, trust, &cancel, cache.as_ref(), &mut |l| {
-                jobs.send(
-                    Event::Backup {
-                        key: k2.clone(),
-                        ev: BackupEvent::CallsKept(l),
-                    },
-                    None,
-                );
-            });
+            let r =
+                crate::calllog::read_cached(&dev, trust, &cancel, cache.as_ref(), user, &mut |l| {
+                    jobs.send(
+                        Event::Backup {
+                            key: k2.clone(),
+                            ev: BackupEvent::CallsKept(l),
+                        },
+                        None,
+                    );
+                });
             jobs.send(
                 Event::Backup {
                     key,

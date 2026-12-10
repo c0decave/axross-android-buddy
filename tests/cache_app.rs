@@ -1309,3 +1309,499 @@ fn a_file_held_by_another_window_is_opened_once_free() {
         synced(a, &key)
     });
 }
+
+// ---- confirmation review 2 of cache-030: its repros (they fail on
+// 63d9de1) and the mutation survivors' tests ----
+
+/// The other window: its own Cache holding the phone's file (tried until
+/// the first window let go of it).
+fn hold(dir: &std::path::Path, k: &Arc<Memory>, id: &str) -> (Cache, buddy_cache::Device) {
+    let other = Cache::new(dir.to_path_buf(), k.clone());
+    let t = Instant::now();
+    loop {
+        match other.open(id, &buddy_cache::Label::default()) {
+            Ok(d) => return (other, d),
+            Err(e) => {
+                assert!(t.elapsed() < Duration::from_secs(30), "{e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+/// The phone's id in the cache, once a first window filled it.
+fn filled(f: &FakeServer, ctx: &egui::Context, dir: &std::path::Path, k: &Arc<Memory>) -> String {
+    let (mut app, key) = opened(f, ctx, Cache::new(dir.to_path_buf(), k.clone()), false);
+    until(ctx, &mut app, "filled", |a| synced(a, &key));
+    app.sessions[&key]
+        .messages
+        .cache_view
+        .clone()
+        .unwrap()
+        .id
+        .unwrap()
+}
+
+fn off_text(a: &App, key: &DeviceKey) -> Option<String> {
+    a.sessions[key]
+        .messages
+        .cache_view
+        .as_ref()
+        .and_then(|v| v.off.clone())
+}
+
+/// D2: another window that keeps the file: the open is tried again after
+/// 1, 2, 4 ... s - the phone asked for its id once, the keyring never -
+/// and not at all in privacy mode.
+#[test]
+fn confirm2_a_held_file_is_tried_less_often_and_the_phone_asked_once() {
+    let dir = state_dir().join("c2-busy");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("C2B", phone(true));
+    let ctx = egui::Context::default();
+    let id = filled(&f, &ctx, &dir, &k);
+    let (other, held) = hold(&dir, &k, &id);
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "told busy", |a| {
+        off_text(a, &key).is_some_and(|o| o.contains("another window"))
+    });
+    let ids = |f: &FakeServer| {
+        f.requests()
+            .iter()
+            .filter(|r| r.contains("android_id"))
+            .count()
+    };
+    let (p0, k0) = (ids(&f), k.calls().len());
+    let mut waits = std::collections::BTreeSet::new();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(9) {
+        frame(&ctx, &mut app);
+        if let Some(o) = off_text(&app, &key)
+            && let Some(w) = o.split("tried again in ").nth(1)
+        {
+            waits.insert(w.trim_end_matches(" s").parse::<u64>().unwrap());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(ids(&f) - p0, 0, "the phone asked for its id again");
+    assert_eq!(k.calls().len() - k0, 0, "the keyring asked while busy");
+    assert!(
+        waits.contains(&2) && waits.contains(&4),
+        "not doubled: {waits:?}"
+    );
+    assert!(waits.len() <= 5, "tried too often: {waits:?}");
+    // privacy mode: no more tries
+    app.set_privacy(true);
+    for _ in 0..3 {
+        frame(&ctx, &mut app);
+    }
+    let p2 = f.requests().len();
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        frame(&ctx, &mut app);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let tried: Vec<String> = f.requests()[p2..]
+        .iter()
+        .filter(|r| r.contains("android_id") || r.contains("ro.serialno"))
+        .cloned()
+        .collect();
+    assert!(tried.is_empty(), "tried in privacy mode: {tried:?}");
+    drop(held);
+    drop(other);
+}
+
+/// a5: the file let go by the other window once this one is connected
+/// and has read its lists: it is opened by itself (the retry timer, no
+/// reconnect, no Reload) and filled.
+#[test]
+fn confirm2_a_held_file_opens_by_itself_once_free() {
+    let dir = state_dir().join("c2-free");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("C2F", phone(true));
+    let ctx = egui::Context::default();
+    let id = filled(&f, &ctx, &dir, &k);
+    let (other, held) = hold(&dir, &k, &id);
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "connected, lists read, told busy", |a| {
+        let m = &a.sessions[&key].messages;
+        m.connected
+            && !m.loading_threads
+            && !m.loading_contacts
+            && !m.threads.is_empty()
+            && off_text(a, &key).is_some_and(|o| o.contains("another window"))
+    });
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(1500) {
+        frame(&ctx, &mut app);
+    }
+    assert!(off_text(&app, &key).is_some_and(|o| o.contains("another window")));
+    drop(held);
+    drop(other);
+    until(&ctx, &mut app, "opened by itself once free, synced", |a| {
+        synced(a, &key)
+    });
+}
+
+/// D1, D12: the call log read through the shell: a read of none while
+/// calls are kept is held back on the program's read - the kept calls
+/// shown and said so - and taken on the user's Read again.
+#[test]
+fn confirm2_a_call_log_of_none_waits_unless_read_again() {
+    let dir = state_dir().join("c2-calls");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let mut p = phone(false);
+    p.call_log = (1..=10u64)
+        .map(|i| buddy_fake::FakeCall {
+            id: i,
+            number: Some(NUMBER.into()),
+            name: None,
+            kind: 1,
+            date: 1_700_000_000_000 + i,
+            duration: 3,
+            account: None,
+            video: false,
+        })
+        .collect();
+    let id = f.add_phone("C2C", p);
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    let read = |app: &mut App| {
+        let s = app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        let trust = buddy_companion::setup::Trust {
+            allow_unpinned: true,
+            allow_debug: false,
+            accept: None,
+        };
+        s.backup.read_calls(&app.jobs, &key, &dev, trust, true);
+    };
+    let done = |a: &App| {
+        !a.sessions[&key].backup.calls_reading()
+            && a.sessions[&key]
+                .backup
+                .calls_for_tests()
+                .is_some_and(|l| l.via == axross_android_buddy::calllog::Via::Shell)
+    };
+    read(&mut app);
+    until(&ctx, &mut app, "the calls", done);
+    assert_eq!(
+        app.sessions[&key]
+            .backup
+            .calls_for_tests()
+            .unwrap()
+            .calls
+            .len(),
+        10
+    );
+    f.phone(id).lock().unwrap().call_log.clear();
+    // (a new window's first read: the program's)
+    app.sessions.get_mut(&key).unwrap().backup.calls = None;
+    read(&mut app);
+    until(&ctx, &mut app, "read of none", done);
+    let l = app.sessions[&key].backup.calls_for_tests().unwrap().clone();
+    assert_eq!(
+        l.calls.len(),
+        10,
+        "a read of none emptied the kept call log"
+    );
+    assert!(
+        l.note
+            .as_deref()
+            .is_some_and(|n| n.contains("kept from the cache")),
+        "{:?}",
+        l.note
+    );
+    // the user's Read again: taken
+    read(&mut app);
+    until(&ctx, &mut app, "read again", done);
+    assert!(
+        app.sessions[&key]
+            .backup
+            .calls_for_tests()
+            .unwrap()
+            .calls
+            .is_empty()
+    );
+    app.sessions.get_mut(&key).unwrap().backup.calls = None;
+    read(&mut app);
+    until(&ctx, &mut app, "read once more", done);
+    assert!(
+        app.sessions[&key]
+            .backup
+            .calls_for_tests()
+            .unwrap()
+            .calls
+            .is_empty(),
+        "the user's read was not kept"
+    );
+}
+
+/// D1: Google Messages read on the user's click is kept as read, even far
+/// shorter than the kept read.
+#[test]
+fn confirm2_google_messages_read_on_click_is_kept_as_read() {
+    use buddy_messages::bugle::{Bugle, BugleThread};
+    let dir = state_dir().join("c2-bugle");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let mut p = phone(true);
+    p.su = true;
+    for d in [
+        "/data",
+        "/data/data",
+        "/data/data/com.google.android.apps.messaging",
+        "/data/data/com.google.android.apps.messaging/databases",
+    ] {
+        p.files
+            .entry(d.as_bytes().to_vec())
+            .or_insert_with(buddy_fake::Node::dir);
+    }
+    let data = |n: &str| {
+        std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("crates/buddy-messages/tests/data")
+                .join(n),
+        )
+        .unwrap()
+    };
+    let db = axross_android_buddy::rcs::DB_DIR;
+    p.files.insert(
+        format!("{db}/bugle_db").into_bytes(),
+        buddy_fake::Node::file(&data("bugle_synthetic.db")),
+    );
+    p.files.insert(
+        format!("{db}/bugle_db-wal").into_bytes(),
+        buddy_fake::Node::file(&data("bugle_synthetic.db-wal")),
+    );
+    f.add_phone("C2G", p);
+    let ctx = egui::Context::default();
+    let cache = Cache::new(dir.clone(), k.clone());
+    let (mut app, key) = opened(&f, &ctx, cache.clone(), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    let id = app.sessions[&key]
+        .messages
+        .cache_view
+        .clone()
+        .unwrap()
+        .id
+        .unwrap();
+    // (a kept read of ten conversations)
+    let threads: Vec<BugleThread> = (1001..=1010u64)
+        .map(|t| BugleThread {
+            thread: buddy_messages::Thread {
+                id: t,
+                date: t,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .collect();
+    let label = buddy_cache::Label::default();
+    let dev = cache.open(&id, &label).unwrap();
+    assert!(
+        dev.put_bugle(
+            &Bugle::from_parts(threads, Default::default(), Default::default()),
+            false
+        )
+        .unwrap()
+    );
+    assert!(
+        app.sessions[&key]
+            .messages
+            .handle
+            .as_ref()
+            .unwrap()
+            .send(MsgCmd::ReadRcs)
+    );
+    until(&ctx, &mut app, "Google Messages' database", |a| {
+        let m = &a.sessions[&key].messages;
+        m.rcs.is_some() || m.rcs_error.is_some()
+    });
+    assert_eq!(app.sessions[&key].messages.rcs_error, None);
+    let kept = dev.bugle().unwrap().unwrap();
+    assert_eq!(kept.threads.len(), 3, "the user's read not kept");
+}
+
+fn contacts_shown(a: &App, key: &DeviceKey) -> usize {
+    a.sessions[key].messages.contacts.len()
+}
+
+fn held(a: &App, key: &DeviceKey) -> Vec<String> {
+    a.sessions[key]
+        .messages
+        .cache_view
+        .as_ref()
+        .map(|v| v.held.clone())
+        .unwrap_or_default()
+}
+
+/// a6, D1: the phone's contacts read as none: held back on Reload (the
+/// kept ones shown, the strip says so), taken by the Full re-check.
+#[test]
+fn confirm2_full_check_takes_contacts_of_none() {
+    let dir = state_dir().join("c2-contacts");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let id = f.add_phone("C2K", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| {
+        synced(a, &key) && contacts_shown(a, &key) == 1
+    });
+    f.phone(id)
+        .lock()
+        .unwrap()
+        .companion
+        .as_mut()
+        .unwrap()
+        .contacts
+        .clear();
+    let send = |app: &mut App, c: MsgCmd| {
+        assert!(app.sessions[&key].messages.handle.as_ref().unwrap().send(c));
+    };
+    send(&mut app, MsgCmd::Reload);
+    until(&ctx, &mut app, "held back", |a| !held(a, &key).is_empty());
+    until(&ctx, &mut app, "read", |a| synced(a, &key));
+    assert_eq!(contacts_shown(&app, &key), 1);
+    let text = axross_android_buddy::ui::messages::cache_text(
+        app.sessions[&key].messages.cache_view.as_ref().unwrap(),
+        |_| "now".into(),
+    );
+    assert!(text.contains("kept from the cache: contacts"), "{text}");
+    send(&mut app, MsgCmd::FullCheck);
+    until(&ctx, &mut app, "taken", |a| {
+        held(a, &key).is_empty() && contacts_shown(a, &key) == 0 && synced(a, &key)
+    });
+}
+
+/// D11: a Full re-check whose contacts read failed leaves no re-check
+/// armed: the next read of none is the program's own, held back.
+#[test]
+fn confirm2_a_failed_recheck_arms_nothing() {
+    let dir = state_dir().join("c2-armed");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    let id = f.add_phone("C2A", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| {
+        synced(a, &key) && contacts_shown(a, &key) == 1
+    });
+    let set = |deny: bool| {
+        let p = f.phone(id);
+        let mut p = p.lock().unwrap();
+        let c = p.companion.as_mut().unwrap();
+        c.denied = if deny {
+            vec!["READ_CONTACTS".into()]
+        } else {
+            vec![]
+        };
+        c.contacts.clear();
+    };
+    set(true);
+    let asked = |f: &FakeServer| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .companion
+            .as_ref()
+            .unwrap()
+            .asked("contacts.list")
+    };
+    let n = asked(&f);
+    assert!(
+        app.sessions[&key]
+            .messages
+            .handle
+            .as_ref()
+            .unwrap()
+            .send(MsgCmd::FullCheck)
+    );
+    until(&ctx, &mut app, "the re-check's contacts read failed", |a| {
+        asked(&f) > n && !a.sessions[&key].messages.loading_contacts && synced(a, &key)
+    });
+    set(false);
+    assert!(
+        app.sessions[&key]
+            .messages
+            .handle
+            .as_ref()
+            .unwrap()
+            .send(MsgCmd::Reload)
+    );
+    until(&ctx, &mut app, "held back", |a| !held(a, &key).is_empty());
+    assert_eq!(
+        contacts_shown(&app, &key),
+        1,
+        "a read of none taken after a failed re-check"
+    );
+}
+
+/// A frame up to its end-of-frame sync (App::ui_before_sync).
+fn frame_before_sync(ctx: &egui::Context, app: &mut App) {
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1300.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui_before_sync(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// Privacy mode set in the settings between two frames (not through
+/// set_privacy): blocked within the next frame, before its end-of-frame
+/// sync. (Its first line, App::tighten_cache, is backed by the sync at
+/// the start of App::logic - mutation a4 is equivalent while logic runs
+/// before every ui.)
+#[test]
+fn confirm2_settings_privacy_blocks_before_the_frame_draws() {
+    let dir = state_dir().join("c2-tighten");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("C2T", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    assert_eq!(app.cache.blocked(), None);
+    app.settings.privacy = true;
+    frame_before_sync(&ctx, &mut app);
+    assert_eq!(app.cache.blocked(), Some(buddy_cache::Block::Privacy));
+}
+
+/// a2: privacy mode switched in the Messages tab's own header (the pane's
+/// flag, as its switch sets it): the cache is blocked by the header itself
+/// - drawn alone, no App sync at all.
+#[test]
+fn confirm2_the_tabs_privacy_switch_blocks_within_the_frame() {
+    let dir = state_dir().join("c2-pane");
+    let k = Memory::new();
+    let f = FakeServer::start();
+    f.add_phone("C2P", phone(true));
+    let ctx = egui::Context::default();
+    let (mut app, key) = opened(&f, &ctx, Cache::new(dir.clone(), k.clone()), false);
+    until(&ctx, &mut app, "filled", |a| synced(a, &key));
+    assert_eq!(app.cache.blocked(), None);
+    let pane = &mut app.sessions.get_mut(&key).unwrap().messages;
+    pane.privacy = true;
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1300.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        let _ = pane.header_tools(ui);
+    });
+    out.textures_delta.clear();
+    assert_eq!(app.cache.blocked(), Some(buddy_cache::Block::Privacy));
+}

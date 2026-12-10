@@ -70,15 +70,20 @@ PRAGMA application_id = 0x42444331 ('BDC1'); PRAGMA user_version = 3
   table, another conversation or another phone's file fails
   authentication. Format 1 (no group bound; 0.3.0's first files) is read
   once, by the migration to schema 3, and sealed again.
-- **Manifests:** each group (a conversation's messages; a table's rows
-  without a group) has a sealed `meta` row `m:<tbl>:<grp>` holding the
-  SHA-256 of its row keys and of each row's blob, written in the same
-  transaction. A row rolled back to an older blob of itself, a row
-  deleted or copied in is told at the next read of its group: the file is
-  reported damaged and deleted. The conversation rows are spread over 64
-  such groups (by id), so reading or writing one checks its bucket, not
-  the whole table: a first sync of thousands of conversations stays
-  linear. A window re-read writes only the messages that changed.
+- **Manifests:** each manifest group - a conversation's messages, one of
+  64 buckets of conversation rows (by id), or a table's rows without a
+  group (contacts, calls, ...) - has a sealed `meta` row `m:<tbl>:<grp>`
+  holding the SHA-256 of its row keys and of each row's blob, written in
+  the same transaction. A row rolled back to an older blob of itself, a
+  row deleted, copied in or moved to another group is told at the next
+  read of its group: the file is reported damaged and deleted. What a
+  manifest can't tell: a **whole group** put back to an older state of
+  itself (its rows and its manifest together), or deleted with its
+  manifest - one conversation's messages, or one bucket of conversation
+  rows, as they were or gone; the next sync reads them again from the
+  phone. Reading or writing a conversation row checks its bucket, not the
+  whole table: a first sync of thousands of conversations stays linear. A
+  window re-read writes only the messages that changed.
 - The plaintext is the row as JSON (buddy's own model types: serde),
   padded with spaces to a multiple of 64 bytes (a body's length is not
   told to the byte).
@@ -106,7 +111,11 @@ outbox), beside a lock file `<device id>.lock`.
   group's) and its DACL to this user and SYSTEM, protected (nothing
   inherited). A folder whose owner can't be set is refused with a message.
 - **One process per phone:** the lock file is held (`File::try_lock`)
-  while the file is open; another window gets no cache for that phone.
+  while the file is open; another window gets no cache for that phone
+  while it is held. That window tries again after 1 s, then 2, 4, ... up
+  to every 30 s - only the lock (the phone's id is read once, the keyring
+  is asked only once the lock is taken), logged once, never in privacy
+  mode - and fills the cache once it opens.
   A handle whose file was deleted or replaced by another process (device
   and inode compared) goes stale.
 - **SQLite hardened:** `SQLITE_DBCONFIG_DEFENSIVE` on, `TRUSTED_SCHEMA`,
@@ -159,7 +168,9 @@ ChaCha20-Poly1305 key (`enc`) and the HMAC key for row keys (`idx`).
   with a per-app access list. A keychain that refuses the attribute
   (`errSecParam`) gets the item without it: that is logged as a warning
   and said in Settings → Local cache ("the login keychain did not take the
-  this-device-only attribute").
+  this-device-only attribute") - for the run in which the key was stored;
+  the attribute is not read back from an existing item, so a later run
+  does not say it again (the item stays as it was stored).
 - **Key lost** (the keyring was reset, the entry deleted) or **another
   key**: no key opens the file → a new key is made and **stored first**;
   only once the keyring took it is the old file deleted and the phone read
@@ -174,12 +185,12 @@ kept up to date:
 
 | List | Phone side | Incremental rule | Deletes and edits |
 |---|---|---|---|
-| Conversations | `threads.list` (paged, newest first; `date`, `message_count`) | read whole every time (one call per 250); each conversation's fingerprint `(date, message_count)` compared with the cached one; only rows that changed are written | a conversation missing from a complete listing is marked, and deleted with its messages only when a **later** complete listing at least 30 s after lacks it too (a conversation skipped while the pages moved); a listing of **none** while conversations are kept is never taken as a delete (a permission taken away, another profile, a companion fault) - only the user's Full re-check does |
+| Conversations | `threads.list` (paged, newest first; `date`, `message_count`) | read whole every time (one call per 250); each conversation's fingerprint `(date, message_count)` compared with the cached one; only rows that changed are written | a conversation missing from a complete listing is marked, and deleted with its messages only when a **later** complete listing at least 30 s after lacks it too (a conversation skipped while the pages moved); a listing of **half** the kept conversations **or less** is first read as a partial one (nothing marked) until a listing of the same length 30 s or more later agrees; a listing of **none** while conversations are kept is never taken as a delete (a permission taken away, another profile, a companion fault) - only the user's Full re-check does |
 | Messages | `messages.list` (cursor, newest first: date, kind, id) | only conversations whose fingerprint changed; pages read newest first **until one reaches a message already cached** | count check: phone's count change ≠ new messages read → the conversation is read again whole and replaced; in the pages read, cached messages missing are deleted and the others overwritten (status edits of recent messages) |
-| Contacts | `contacts.list` (offset, by name; no change marker) | shown from the cache at once; read again whole (one call per 500) and replaced | replace - a read of less than half of what is kept only when a read of the same length 30 s or more later agrees; a read of **none** only on the user's Full re-check |
-| Call log | `calls.list` (offset, newest first; `total`) | pages until one reaches a cached call (same id and date); above the cap (100 000) the newest are kept and it stays incremental | `total` ≠ last total + new → read whole; a whole read that is not `total` long changes nothing |
-| RCS: chat copy | `chats.list` (ids rising, newest first, `before`) | pages until an id at or below the newest cached (cap 5000, as the tab) | `kept` ≠ last kept + new → read whole and replace (same guards) |
-| RCS: Google Messages (root) | the user's "Read Google Messages" click: a copy of `bugle_db` | the copy is whole by nature; its conversations and messages replace the cached ones | replace - the same guards as the contacts |
+| Contacts | `contacts.list` (offset, by name; no change marker) | shown from the cache at once; read again whole (one call per 500) and replaced | replace - a read of **half or less** (of the last confirmed length: a list shrinking read after read is not halved again and again) only when a read of the same length 30 s or more after the first agrees; a read of **none** only on the user's Full re-check. Held back, the kept contacts are shown and the strip says "kept from the cache: contacts: the phone listed N of M kept" |
+| Call log | `calls.list` (offset, newest first; `total`) | pages until one reaches a cached call (same id and date); above the cap (100 000) the newest are kept and it stays incremental | `total` ≠ last total + new → read whole; a whole read that is not `total` long changes nothing; a whole read far shorter than kept (the contacts' rule, the shell's read too) is held back on the program's reads - the kept calls shown with "kept from the cache: the phone listed N calls of M kept" - and taken on the user's **Read again** |
+| RCS: chat copy | `chats.list` (ids rising, newest first, `before`) | pages until an id at or below the newest cached (cap 5000, as the tab) | `kept` ≠ last kept + new → read whole and replace (the contacts' guards; held back, the strip says so) |
+| RCS: Google Messages (root) | the user's "Read Google Messages" click: a copy of `bugle_db` | the copy is whole by nature; its conversations and messages replace the cached ones | replace - every read here is the user's own click, so it is taken as it is, even far shorter than the kept one (the click is the confirmation) |
 
 The Messages tab shows the cached lists at once ("From cache · last
 synced …"), connects, then syncs: the conversation list, then the open
@@ -214,7 +225,10 @@ re-check.
   keyring (a Keychain dialog, a slow D-Bus) checks the block again when
   the keyring answers, before a key is stored, before a file is made or
   migrated and before the label is written: nothing is created once
-  privacy mode is on.
+  privacy mode is on, and the keyring is not called again once the block
+  is seen - not even to take out a key it was storing as the switch came
+  (that key, stored before the switch, opens no file: no file is made
+  with it; the next open outside privacy mode uses it).
   Settings lists the phones by their file names only (hashes, sizes): no
   label is decrypted, no keyring asked. Clear and Forget, explicit acts,
   still delete (keys and files) - and nothing is made again meanwhile.

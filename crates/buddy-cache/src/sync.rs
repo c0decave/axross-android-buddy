@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::store::Tbl;
-use crate::{CachedThread, Device, Error, MsgKey, SourceState, now_ms, source};
+use crate::{CachedThread, Device, Error, MsgKey, now_ms, source};
 
 /// What a sync of one list did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +29,32 @@ pub enum Outcome {
     /// Everything was read again and replaced (`why`: first read, a
     /// count that did not add up, asked for).
     Full { rows: usize, why: &'static str },
+    /// Read whole, but far shorter than the list's confirmed length and
+    /// not confirmed yet: the kept list stays (and is what is returned) -
+    /// the caller says so (review cache-030, D1).
+    Held { read: usize, kept: usize },
+}
+
+/// Who asked for a read of a whole list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// The program (a connect, a change): only what is new is read where
+    /// that is enough; a far shorter whole read waits for a later one.
+    Auto,
+    /// The user's own read (Read again, Reload): read as `Auto`, but a
+    /// whole read is taken as it is, even a read of none.
+    User,
+    /// The user's Full re-check: read whole, taken as it is.
+    Full,
+}
+
+impl Ask {
+    fn full(self) -> bool {
+        self == Ask::Full
+    }
+    fn explicit(self) -> bool {
+        self != Ask::Auto
+    }
 }
 
 /// Why a sync stopped. The cache is as it was before (each step writes in
@@ -104,14 +130,19 @@ pub fn apply_threads(
         .into_iter()
         .map(|t| (t.thread.id, t))
         .collect();
-    let mut st = dev.state(source::THREADS)?;
-    // (a listing of none while conversations are kept is no proof: only
-    // the user's re-check takes it - review cache-030, C8)
+    // (a listing of none, or of half the conversations or less, is no
+    // proof on its own: only a later listing that agrees or the user's
+    // re-check takes it - review cache-030, C8 and D4; until then it is
+    // read as a partial one: nothing goes)
+    // (conversations already marked missing are not counted as kept: the
+    // listing that confirms their delete is no new shortening)
+    let listed = kept.values().filter(|k| k.missing_since.is_none()).count();
     let complete = match listing {
         Listing::Partial => false,
-        Listing::Complete => !(live.is_empty() && !kept.is_empty()),
-        Listing::Confirmed => true,
+        Listing::Complete => dev.accept_whole(source::THREADS, listed, live.len(), false)?,
+        Listing::Confirmed => dev.accept_whole(source::THREADS, listed, live.len(), true)?,
     };
+    let mut st = dev.state(source::THREADS)?;
     if complete {
         st.listings += 1;
     }
@@ -199,7 +230,7 @@ pub type FetchChats<'a> = dyn FnMut(u64, u64) -> Result<Chats, String> + 'a;
 /// A list kept by `(id, date)` keys (the call log): where, and how.
 pub struct Keyed<'a, T> {
     pub tbl: Tbl,
-    /// Its [`SourceState`]'s name.
+    /// Its [`crate::SourceState`]'s name.
     pub name: &'a str,
     pub page: u64,
     /// The most rows kept (the newest).
@@ -365,9 +396,10 @@ fn whole(
 pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
     dev: &Device,
     how: &Keyed<'_, T>,
-    full: bool,
+    ask: Ask,
     fetch: &mut FetchRows<'_, T>,
 ) -> Result<(Vec<T>, Outcome), SyncError> {
+    let full = ask.full();
     let Keyed {
         tbl,
         name,
@@ -388,12 +420,6 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
             db.cmp(&da).then(ib.cmp(&ia))
         });
         v
-    };
-    let state = |total: u64| SourceState {
-        synced_ms: now_ms(),
-        complete: true,
-        count: total,
-        ..Default::default()
     };
     if !full && st.complete {
         let kept_keys: HashSet<(u64, u64)> = kept.iter().map(key).collect();
@@ -438,7 +464,7 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
             if !dropped.is_empty() {
                 dev.delete_rows(tbl, dropped.iter().map(natural))?;
             }
-            dev.set_state(name, &state(total.unwrap_or(0)))?;
+            dev.mark_synced(name, total.unwrap_or(0), None)?;
             return Ok((
                 all,
                 Outcome::Incremental {
@@ -484,12 +510,16 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
             "the list changed while it was read: read it again".into(),
         ));
     }
-    if !dev.accept_whole(name, kept.len(), all.len(), full)? {
-        return Ok((sorted(kept), Outcome::Unchanged));
+    if !dev.accept_whole(name, kept.len(), all.len(), ask.explicit())? {
+        let held = Outcome::Held {
+            read: all.len(),
+            kept: kept.len(),
+        };
+        return Ok((sorted(kept), held));
     }
     let rows: Vec<(String, T)> = all.iter().map(|r| (natural(r), r.clone())).collect();
     dev.replace_rows(tbl, &rows)?;
-    dev.set_state(name, &state(total.unwrap_or(all.len() as u64)))?;
+    dev.mark_synced(name, total.unwrap_or(all.len() as u64), None)?;
     let n = all.len();
     Ok((sorted(all), Outcome::Full { rows: n, why }))
 }
@@ -502,20 +532,15 @@ pub fn sync_keyed<T: Serialize + DeserializeOwned + Clone>(
 /// (messages, next, kept). Returns the kept messages, newest first.
 pub fn sync_chats(
     dev: &Device,
-    full: bool,
+    ask: Ask,
     page: u64,
     cap: usize,
     fetch: &mut FetchChats<'_>,
 ) -> Result<(Vec<ChatMessage>, Outcome), SyncError> {
+    let full = ask.full();
     let st = dev.state(source::CHATS)?;
     let kept = dev.chats()?;
     let newest = kept.iter().map(|c| c.id).max().unwrap_or(0);
-    let state = |phone: Option<u64>| SourceState {
-        synced_ms: now_ms(),
-        complete: true,
-        count: phone.unwrap_or(0),
-        ..Default::default()
-    };
     if !full && st.complete && !kept.is_empty() {
         let mut new: Vec<ChatMessage> = Vec::new();
         let mut before = 0u64;
@@ -548,7 +573,7 @@ pub fn sync_chats(
                 let dropped = all.split_off(cap);
                 dev.delete_rows(Tbl::Chat, dropped.iter().map(|c| c.id.to_string()))?;
             }
-            dev.set_state(source::CHATS, &state(phone))?;
+            dev.mark_synced(source::CHATS, phone.unwrap_or(0), None)?;
             return Ok((
                 all,
                 Outcome::Incremental {
@@ -586,13 +611,17 @@ pub fn sync_chats(
             "the chat copy changed while it was read: read it again".into(),
         ));
     }
-    if !dev.accept_whole(source::CHATS, kept.len(), all.len(), full)? {
-        return Ok((kept, Outcome::Unchanged));
+    if !dev.accept_whole(source::CHATS, kept.len(), all.len(), ask.explicit())? {
+        let held = Outcome::Held {
+            read: all.len(),
+            kept: kept.len(),
+        };
+        return Ok((kept, held));
     }
     let rows: Vec<(String, ChatMessage)> =
         all.iter().map(|c| (c.id.to_string(), c.clone())).collect();
     dev.replace_rows(Tbl::Chat, &rows)?;
-    dev.set_state(source::CHATS, &state(phone))?;
+    dev.mark_synced(source::CHATS, phone.unwrap_or(0), None)?;
     let n = all.len();
     Ok((all, Outcome::Full { rows: n, why }))
 }

@@ -33,11 +33,17 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   conversation whose read failed is marked "not synced", never "synced
   now".
 - **Safe against glitches:** a conversation missing from one listing is
-  deleted only when a listing 30 s or more later lacks it too; a list read
-  far shorter than the kept one is taken only when a read 30 s or more
-  later agrees, and a read of none only on the user's Full re-check; a
+  deleted only when a listing 30 s or more later lacks it too; a list
+  read far shorter than the kept one (half or less of its last confirmed
+  length - conversations, contacts, call log, chat copy) is taken only
+  when a read 30 s or more later agrees, and a read of none only on the
+  user's own read (Full re-check, the call log's Read again, Read Google
+  Messages); a list held back says so ("kept from the cache: ..."); a
   keyring that is locked never makes the cache be wiped (a new key is
   stored before an old file goes).
+- **Another window holding a phone's cache** (one still quitting): tried
+  again after 1, 2, 4 ... up to 30 s, asking the phone and the keyring
+  nothing meanwhile.
 - **Settings → Privacy and messages → Local cache:** on or off, the
   phones with a cache, Forget per phone (not kept again until it connects
   anew), Clear all (filled again while on), Clear and turn off, Full

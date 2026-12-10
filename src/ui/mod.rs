@@ -1379,11 +1379,19 @@ impl App {
     /// The window's content (DESIGN.md 4.1): the sidebar under the phone
     /// switcher, the status bar, the page with its header and banners.
     pub fn ui(&mut self, ui: &mut Ui) {
-        self.tighten_cache();
-        self.draw(ui);
+        self.ui_before_sync(ui);
         // (a switch made while drawing: given to every pane and the cache
         // before this frame ends)
         self.sync_privacy();
+    }
+
+    /// A frame up to its end-of-frame sync: the cache blocked first if
+    /// the settings say so, then everything drawn (the tests run it alone
+    /// to see what holds without that sync - review cache-030 conf. 2).
+    #[doc(hidden)]
+    pub fn ui_before_sync(&mut self, ui: &mut Ui) {
+        self.tighten_cache();
+        self.draw(ui);
     }
 
     fn draw(&mut self, ui: &mut Ui) {

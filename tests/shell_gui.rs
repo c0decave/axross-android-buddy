@@ -1590,3 +1590,32 @@ fn a_line_the_phone_drew_is_not_history() {
         "{hist:?}"
     );
 }
+
+/// Review L-5: privacy mode switched on in a frame is taken before the
+/// next frame feeds anything - the recording is gone after that one frame,
+/// before any output reached it.
+#[test]
+fn privacy_is_taken_before_the_feed() {
+    let f = FakeServer::start();
+    f.add_phone("PRIVFIRST", Phone::default());
+    let mut h = harness(f.addr, tmpdir("privfirst"), Default::default());
+    let key = shell_tab(&mut h);
+    open_terminal(&mut h, &key);
+    menu(&mut h, "More", "Record to a file…");
+    step(&mut h);
+    h.get_by_label("Start recording").click();
+    let k = key.clone();
+    until(&mut h, "recording", move |a| {
+        matches!(
+            a.sessions[&k].shell.tabs[0].recording,
+            Some(axross_android_buddy::ui::shell::tab::Recording::On(..))
+        )
+    });
+    // (as a switch in the window sets it: the setting only)
+    app_mut(&mut h).settings.privacy = true;
+    h.step();
+    assert!(
+        app(&h).sessions[&key].shell.tabs[0].recording.is_none(),
+        "a frame fed the recorder before privacy mode was taken"
+    );
+}

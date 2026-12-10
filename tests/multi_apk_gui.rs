@@ -468,12 +468,16 @@ fn one_app_is_uninstalled_as_a_batch_of_one_with_its_backup() {
         notice(&h)
     );
     // a system app alone: nothing until it is ticked
+    // (each step waited for, not a fixed number of frames: a loaded macOS
+    // runner took more than two - CI 48423886333)
     h.get_by_label("System apps").click();
-    h.step();
-    h.step();
+    until(&mut h, "the system apps listed", |h| {
+        h.query_by_label_contains(&row(SYS)).is_some()
+    });
     h.get_by_label_contains(&row(SYS)).click();
-    h.step();
-    h.step();
+    until(&mut h, "the system app picked", |h| {
+        h.query_by_label("Uninstall…").is_some()
+    });
     h.get_by_label("Uninstall…").click();
     until(&mut h, "asked, armed", |h| {
         app(h)

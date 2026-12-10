@@ -29,6 +29,22 @@ pub fn thread_cpu() -> Duration {
     Duration::ZERO
 }
 
+/// This thread's kernel CPU time and its page faults that read from disk
+/// so far (Linux; zero elsewhere): a frame stretched by the machine
+/// (swapping) is told from one that does too much.
+pub fn thread_kernel() -> (Duration, i64) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a zeroed rusage to write into, RUSAGE_THREAD is Linux's
+        let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut u) } == 0 {
+            let sys = Duration::new(u.ru_stime.tv_sec as u64, u.ru_stime.tv_usec as u32 * 1000);
+            return (sys, u.ru_majflt);
+        }
+    }
+    (Duration::ZERO, 0)
+}
+
 pub struct Gui {
     pub ctx: egui::Context,
     pub app: App,
@@ -60,6 +76,7 @@ impl Gui {
             ..Default::default()
         };
         let cpu = thread_cpu();
+        let (sys, majflt) = thread_kernel();
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
@@ -67,7 +84,23 @@ impl Gui {
         });
         out.textures_delta.clear();
         let used = thread_cpu().saturating_sub(cpu);
-        assert!(used < FRAME_CPU, "a frame used {used:?} of CPU");
+        let (sys2, majflt2) = thread_kernel();
+        let (kernel, swapped_in) = (sys2.saturating_sub(sys), majflt2 - majflt);
+        // (a frame that had to read this thread's own pages back from disk
+        // - a machine short of memory swapping it out between frames: the
+        // shared sandbox at 91% of its limit took 0.4-0.8 s of kernel time
+        // in a frame of 5 ms of work - is judged by the work it did itself,
+        // its time outside the kernel; every other frame by all of it, as
+        // ever)
+        let judged = if swapped_in > 0 {
+            used.saturating_sub(kernel)
+        } else {
+            used
+        };
+        assert!(
+            judged < FRAME_CPU,
+            "a frame used {used:?} of CPU ({kernel:?} of it in the kernel, {swapped_in} page faults from disk)"
+        );
         std::thread::sleep(Duration::from_millis(15));
     }
 

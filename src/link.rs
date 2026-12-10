@@ -4236,4 +4236,38 @@ mod credit_tests {
         assert_eq!(input_age(ms(1200), ms(0), ms(1100)), ms(100));
         assert_eq!(input_age(ms(3000), ms(800), ms(800)), ms(1500));
     }
+
+    /// C2-1's scenario with a mocked clock, at any speed: typing made with
+    /// a click (or after it) and held behind the click's touch while the
+    /// companion's look takes *look* gets no credit, so at whatever moment
+    /// it is let go - however late a slow machine gets there - its age is
+    /// its own, at least *look* when made with the click: past its 1 s,
+    /// dropped. Only typing made within the last 1 s before it goes can go
+    /// (R-3's own window - what a slow runner's late frame made in CI run
+    /// 48549086145, not a credit).
+    #[test]
+    fn typing_behind_a_companion_look_keeps_its_own_age_at_any_speed() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let text = Cmd2::Text("secret".into());
+        for look in [ms(1100), ms(1400), ms(1900)] {
+            // the look began with the touch (the watch is asked then)
+            let by_companion = Some((t0 + ms(1), true));
+            // let go as the look ends - or any time later (a slow machine)
+            for late in [0, 1, 50, 300, 1000, 5000] {
+                let now = t0 + look + ms(late);
+                let since = t0 + ms(1);
+                let k = hold_credit(now, since, t0, t0, &text, by_companion);
+                assert_eq!(k, Duration::ZERO, "{look:?} +{late} ms");
+                let age = input_age(now - t0, Duration::ZERO, k);
+                assert!(age >= look && age > INPUT_QUEUE_EXPIRY, "{look:?}: {age:?}");
+            }
+        }
+        // typing made 0.6 s after the click (a late frame), let go at 1.4 s:
+        // 0.8 s old - within its own 1 s, no credit taken
+        let (made, now) = (t0 + ms(600), t0 + ms(1400));
+        let k = hold_credit(now, t0 + ms(1), t0, made, &text, Some((t0 + ms(1), true)));
+        assert_eq!(k, Duration::ZERO);
+        assert_eq!(input_age(now - made, Duration::ZERO, k), ms(800));
+    }
 }

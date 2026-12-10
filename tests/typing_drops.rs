@@ -1636,13 +1636,33 @@ fn a_touch_while_the_window_in_front_is_not_known_is_not_done() {
 fn a_running_run_stops_typing_when_its_last_look_is_too_old() {
     let _s = serial();
     let (f, id, mut g, key) = fast_phone("KEPTBOUND", TERMUX_FRONT);
-    focus_view(&mut g, &key);
-    g.for_time(Duration::from_millis(500));
-    g.events = vec![egui::Event::Text("go ".into())];
-    g.frame();
-    g.until(Duration::from_secs(5), "the run's first piece", |_| {
-        joined(&fast_arrivals(&f, id)) == "go "
-    });
+    // (the setup: a click into the view and a run's first piece. On a
+    // starved machine the click's own look can miss its time - the click is
+    // then rightly not done and typing held (a local run with the sandbox's
+    // CPU throttled all the time): clicked and typed again then, three
+    // times at most - what is asserted below is the run that went)
+    let mut began = false;
+    for _ in 0..3 {
+        focus_view(&mut g, &key);
+        g.for_time(Duration::from_millis(500));
+        g.events = vec![egui::Event::Text("go ".into())];
+        g.frame();
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs(10)
+            && !joined(&fast_arrivals(&f, id)).contains("go ")
+        {
+            g.frame();
+        }
+        if joined(&fast_arrivals(&f, id)).contains("go ") {
+            began = true;
+            break;
+        }
+    }
+    assert!(
+        began,
+        "the run's first piece never went: {:?}",
+        g.app.sessions[&key].screen.notice
+    );
     // the look stops coming (4 s: past every limit); the run goes on, a
     // letter every 2 s (each after the link's own look for the one before
     // has timed out: none waits behind another)
@@ -1771,8 +1791,19 @@ fn a_late_hid_key_report_is_sent_as_let_go() {
 /// 1.9 s) - its answer tells the chat app, as when the call began - and
 /// 200 ms after the click a bank app comes to the front, its field
 /// focused. What was typed waited behind the click's look: it keeps its
-/// own age (1 s, R-3), and nothing is typed into the bank app.
+/// own age (1 s, R-3), and nothing is typed - not into the bank app, not
+/// anywhere.
+///
+/// The click and the text are sent together, as the view sends them (not
+/// a frame apart: on a slow runner one frame took 0.5 s, the text was then
+/// made after the bank app came up and was rightly typed there within its
+/// own 1 s - CI run 48549086145), and the phone is changed by a thread of
+/// its own, not by the frames: the touch can be let go only by its look,
+/// which ends at least *look_ms* after the text was made, so the text is
+/// always older than its 1 s when it could go - at any runner's speed.
+/// (The rule itself, with a mocked clock: link::credit_tests.)
 fn bank_after_a_slow_companion_look(look_ms: u64, serial_no: &str) {
+    use axross_android_buddy::link::{Cmd2, TouchPhase};
     use buddy_fake::FakeField;
     let mut c = FakeCompanion::new();
     c.stream_extras = true;
@@ -1788,47 +1819,69 @@ fn bank_after_a_slow_companion_look(look_ms: u64, serial_no: &str) {
         s.has_picture() && s.info.as_ref().is_some_and(|i| i.touch)
     });
     g.for_time(Duration::from_millis(500));
-    let set = |f: &FakeServer, apply: &dyn Fn(&mut FakeCompanion)| {
-        apply(f.phone(id).lock().unwrap().companion.as_mut().unwrap())
+    let phone = f.phone(id);
+    let set = move |apply: &dyn Fn(&mut FakeCompanion)| {
+        apply(phone.lock().unwrap().companion.as_mut().unwrap())
     };
-    set(&f, &|c| {
+    set(&|c| {
         c.call_delay_ms.insert("window.foreground".into(), look_ms);
     });
     let bank = FakeField::chat("com.bank.app", 2);
-    let t0 = Instant::now();
-    focus_view(&mut g, &key);
-    g.events = vec![egui::Event::Text("secret".into())];
-    g.frame();
-    let (mut switched, mut lifted) = (false, false);
-    while t0.elapsed() < Duration::from_millis(look_ms + 3000) {
-        if !switched && t0.elapsed() >= Duration::from_millis(200) {
-            let b = bank.clone();
-            set(&f, &move |c| {
+    // the click and the text, as one burst
+    let s = &g.app.sessions[&key].screen;
+    s.send(Cmd2::Touch(TouchPhase::Down, 0.5, 0.5));
+    s.send(Cmd2::Touch(TouchPhase::Up, 0.5, 0.5));
+    s.send(Cmd2::Text("secret".into()));
+    // the phone: the bank app in front 200 ms later, the look fast again
+    // once *look_ms* have passed - on its own clock, whatever the frames
+    // do: a look begun before that takes *look_ms*, one begun after it
+    // begins *look_ms* after the text was made - either way the touch is
+    // let go no sooner than *look_ms* (> 1 s) after the text
+    let changes = {
+        let (set, b) = (set.clone(), bank.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            set(&|c| {
                 c.focus = Some(b.clone());
                 c.foreground = "com.bank.app".into();
             });
-            switched = true;
-        }
-        if !lifted && t0.elapsed() >= Duration::from_millis(1000) {
-            set(&f, &|c| {
+            std::thread::sleep(Duration::from_millis(look_ms - 200));
+            set(&|c| {
                 c.call_delay_ms.remove("window.foreground");
             });
-            lifted = true;
-        }
-        g.frame();
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let p = f.phone(id);
-    let p = p.lock().unwrap();
-    let typed = &p.companion.as_ref().unwrap().typed;
-    eprintln!(
-        "look {look_ms} ms: typed {typed:?}, notice {:?}",
-        g.app.sessions[&key].screen.notice
+        })
+    };
+    let mut notices = Vec::new();
+    frames_noting(
+        &mut g,
+        &key,
+        Duration::from_millis(look_ms + 3000),
+        &mut notices,
     );
+    changes.join().unwrap();
+    // (read, then the lock let go before anything is asserted)
+    let (typed, texts) = {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        let c = p.companion.as_ref().unwrap();
+        (
+            c.typed.clone(),
+            c.input_log
+                .iter()
+                .filter(|(_, m, _, _)| m == "input.text")
+                .count(),
+        )
+    };
+    eprintln!("look {look_ms} ms: typed {typed:?}, notices {notices:?}");
     assert!(
         !typed.get(&bank.name).is_some_and(|t| t.contains("secret")),
         "look {look_ms} ms: typed into the bank app: {typed:?}"
     );
+    assert!(
+        texts == 0 && typed.values().all(|t| !t.contains("secret")),
+        "look {look_ms} ms: typed {typed:?} ({texts} input.text) - it was older than 1 s"
+    );
+    assert!(notices.iter().any(|n| n.contains("dropped")), "{notices:?}");
 }
 
 #[test]

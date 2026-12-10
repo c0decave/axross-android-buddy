@@ -28,12 +28,19 @@ fn chaos(budget: Duration, f: impl FnOnce() + Send + 'static) {
     let _g = serial();
     let before = Probe::now();
     within(budget, f);
-    before.settles(1, Duration::from_secs(5)).unwrap();
-    assert_eq!(
-        threads_named("buddy-companion"),
-        0,
-        "a reader thread is left"
+    // (a dropped session's reader and heartbeat end at once - its socket is
+    // shut down, its stop channel gone - but a thread that has ended may
+    // still be counted for a moment on a busy runner (CI run 48549086145):
+    // waited for, as the leak check itself waits, never more than 5 s)
+    let ended = eventually(Duration::from_secs(5), || {
+        threads_named("buddy-companion") == 0
+    });
+    assert!(
+        ended,
+        "a reader thread is left: {} after 5 s",
+        threads_named("buddy-companion")
     );
+    before.settles(1, Duration::from_secs(5)).unwrap();
 }
 
 struct Rig {

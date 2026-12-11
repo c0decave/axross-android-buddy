@@ -402,8 +402,16 @@ fn make_private_dir(dir: &Path) -> std::io::Result<()> {
 /// narrowed to 0600 when it was wider.
 // gui-worker: the log writer's, the diag thread's, a panic's and init's (before the window)
 fn open_private(path: &Path) -> std::io::Result<File> {
+    open_private_as(path, false)
+}
+
+/// [`open_private`], also for reading when `read`: a lock file's handle -
+/// Windows locks (LockFileEx) only a handle with read or write access, and
+/// an append-only one has neither (its lock is "Access is denied").
+// gui-worker: as open_private
+fn open_private_as(path: &Path, read: bool) -> std::io::Result<File> {
     let mut o = OpenOptions::new();
-    o.create(true).append(true);
+    o.create(true).append(true).read(read);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -488,7 +496,7 @@ static LOCK_NOTED: AtomicBool = AtomicBool::new(false);
 fn lock_file(path: &Path) -> Option<File> {
     let mut s = path.as_os_str().to_os_string();
     s.push(".lock");
-    let f = open_private(Path::new(&s)).ok()?;
+    let f = open_private_as(Path::new(&s), true).ok()?;
     let gui = GUI_TID.load(Ordering::Relaxed);
     let wait = if gui != 0 && gui == os_tid() {
         Duration::ZERO
@@ -502,11 +510,11 @@ fn lock_file(path: &Path) -> Option<File> {
             Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            Err(_) => {
+            Err(e) => {
                 if !LOCK_NOTED.swap(true, Ordering::Relaxed) {
                     log::warn!(
                         target: "diag",
-                        "another process holds the log folder's lock: written without it (rotation may race)"
+                        "the log folder's lock could not be had ({e}): written without it (rotation may race)"
                     );
                 }
                 return None;
@@ -4879,6 +4887,24 @@ mod tests {
     }
 
     #[test]
+    fn the_lock_is_had_and_excludes_another_handle() {
+        // (Windows: an append-only handle can't be locked - Access is denied)
+        let dir = temp("lockhad");
+        make_private_dir(&dir).unwrap();
+        let path = dir.join("l.log");
+        let held = lock_file(&path).expect("the lock");
+        let other = open_private_as(&dir.join("l.log.lock"), true).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        other.try_lock().unwrap();
+        drop(other);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn crash_rotation_keeps_a_full_older_file() {
         let dir = temp("crashrot");
         make_private_dir(&dir).unwrap();
@@ -5017,7 +5043,7 @@ mod tests {
         let dir = temp("lockheld");
         make_private_dir(&dir).unwrap();
         // (another process's lock: another open of the lock file)
-        let held = open_private(&dir.join("c.log.lock")).unwrap();
+        let held = open_private_as(&dir.join("c.log.lock"), true).unwrap();
         held.lock().unwrap();
         let d = dir.clone();
         let took = within(Duration::from_secs(5), move || {

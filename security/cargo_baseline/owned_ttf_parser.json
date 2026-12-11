@@ -1,29 +1,29 @@
 {
  "name": "owned_ttf_parser",
  "versions": {
-  "0.25.1": {
+  "0.25.3": {
    "accepted_findings": [],
    "archive": {
     "build_scripts": {},
     "files": 10,
     "links": "",
-    "manifest": "61d15323d63d8a1348d5a9d76ae030977ac9ac703e0088b2f3025ed508a3d769",
+    "manifest": "4a2116c55f9181e8eac3324fd182d0a2c988e4e840dde074bec8039db32f0b97",
     "native": {},
     "native_profiles": {},
     "native_sources": {},
     "proc_macro": false,
-    "sha256": "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b",
+    "sha256": "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f",
     "vcs": {
      "git": {
-      "sha1": "3abee95150b4c32f16ffbaf1bb922a68b465d48b"
+      "sha1": "74ba37b4fedac573f78982e83ed434c9121a82fe"
      },
      "path_in_vcs": ""
     }
    },
    "crates_io": {
-    "checksum": "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b",
-    "crate_size": 8989,
-    "created_at": "2025-07-24T08:13:23.649753Z",
+    "checksum": "9940e65afd456f5d960fb31337ddc19f3ab0d29683527145bde9b68d6a1cf17f",
+    "crate_size": 9039,
+    "created_at": "2026-12-11T10:48:38.478457Z",
     "description": "ttf-parser plus support for owned data",
     "license": "Apache-2.0",
     "published_by": "alexheretic",
@@ -32,15 +32,16 @@
    "name": "owned_ttf_parser",
    "reviewed": {
     "by": "claude",
-    "date": "2026-11-17",
-    "note": "Nothing flagged: no build-time code. No binary; checksum = crates.io's; published by alexheretic on 2025-07-24."
+    "date": "2026-12-11",
+    "note": "diff reviewed 2026-12-11 (full source diff vs previous accepted version, byte-identical to upstream release tag): soundness fix (PreParsedSubtables::face made private, face()/into_face() added; ab_glyph adapts its two call sites); no new deps, no build.rs/proc-macro/unsafe/network/fs added - see /work/supply-review-owned_ttf_parser-0.25.3.md"
    },
    "scans": {
     "capa": {},
     "keys": [],
     "yara": []
    },
-   "version": "0.25.1"
+   "version": "0.25.3",
+   "young_release": "user-approved exception 2026-12-11: upstream yanked owned_ttf_parser 0.25.0/0.25.1 on 2026-12-11 (soundness); replacement owned_ttf_parser 0.25.3 / ab_glyph 0.2.33 is younger than 14 days"
   }
  }
 }

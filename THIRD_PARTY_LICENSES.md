@@ -7,7 +7,7 @@ LICENSE (Apache-2.0).
 
 | Crate | Version | Licence |
 |---|---|---|
-| ab_glyph | 0.2.32 | Apache-2.0 |
+| ab_glyph | 0.2.33 | Apache-2.0 |
 | ab_glyph_rasterizer | 0.1.10 | Apache-2.0 |
 | accesskit | 0.25.2 | MIT OR Apache-2.0 |
 | accesskit_atspi_common | 0.21.1 | MIT OR Apache-2.0 |
@@ -163,7 +163,7 @@ LICENSE (Apache-2.0).
 | ordered-float | 5.5.1 | MIT |
 | ordered-stream | 0.2.0 | MIT OR Apache-2.0 |
 | os_pipe | 1.2.3 | MIT |
-| owned_ttf_parser | 0.25.1 | Apache-2.0 |
+| owned_ttf_parser | 0.25.3 | Apache-2.0 |
 | parking | 2.2.1 | Apache-2.0 OR MIT |
 | parking_lot | 0.12.5 | MIT OR Apache-2.0 |
 | parking_lot_core | 0.9.12 | MIT OR Apache-2.0 |
@@ -544,7 +544,7 @@ FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
 ```
 
-### ab_glyph 0.2.32 (LICENSE), ab_glyph_rasterizer 0.1.10 (LICENSE), alsa 0.11.0 (LICENSE-APACHE), arboard 3.7.0 (LICENSE-APACHE.txt), color 0.3.3 (LICENSE-APACHE), fdeflate 0.3.7 (LICENSE-APACHE), fearless_simd 0.4.1 (LICENSE-APACHE), half 2.7.1 (LICENSE-APACHE), image 0.25.10 (LICENSE-APACHE), linebender_resource_handle 0.1.1 (LICENSE-APACHE), miniz_oxide 0.8.9 (LICENSE-APACHE.md), miniz_oxide 0.9.1 (LICENSE-APACHE.md), naga 30.0.1 (LICENSE.APACHE), naga-types 30.0.1 (LICENSE.APACHE), owned_ttf_parser 0.25.1 (LICENSE), pin-project-lite 0.2.19 (LICENSE-APACHE), raw-window-handle 0.6.2 (LICENSE-APACHE.md), vello_common 0.2.0 (LICENSE-APACHE), vello_cpu 0.2.0 (LICENSE-APACHE), wgpu 30.0.1 (LICENSE.APACHE), wgpu-core 30.0.1 (LICENSE.APACHE), wgpu-core-deps-windows-linux-android 30.0.1 (LICENSE.APACHE), wgpu-hal 30.0.1 (LICENSE.APACHE), wgpu-naga-bridge 30.0.1 (LICENSE.APACHE), wgpu-types 30.0.1 (LICENSE.APACHE)
+### ab_glyph 0.2.33 (LICENSE), ab_glyph_rasterizer 0.1.10 (LICENSE), alsa 0.11.0 (LICENSE-APACHE), arboard 3.7.0 (LICENSE-APACHE.txt), color 0.3.3 (LICENSE-APACHE), fdeflate 0.3.7 (LICENSE-APACHE), fearless_simd 0.4.1 (LICENSE-APACHE), half 2.7.1 (LICENSE-APACHE), image 0.25.10 (LICENSE-APACHE), linebender_resource_handle 0.1.1 (LICENSE-APACHE), miniz_oxide 0.8.9 (LICENSE-APACHE.md), miniz_oxide 0.9.1 (LICENSE-APACHE.md), naga 30.0.1 (LICENSE.APACHE), naga-types 30.0.1 (LICENSE.APACHE), owned_ttf_parser 0.25.3 (LICENSE), pin-project-lite 0.2.19 (LICENSE-APACHE), raw-window-handle 0.6.2 (LICENSE-APACHE.md), vello_common 0.2.0 (LICENSE-APACHE), vello_cpu 0.2.0 (LICENSE-APACHE), wgpu 30.0.1 (LICENSE.APACHE), wgpu-core 30.0.1 (LICENSE.APACHE), wgpu-core-deps-windows-linux-android 30.0.1 (LICENSE.APACHE), wgpu-hal 30.0.1 (LICENSE.APACHE), wgpu-naga-bridge 30.0.1 (LICENSE.APACHE), wgpu-types 30.0.1 (LICENSE.APACHE)
 
 ```text
 Apache License

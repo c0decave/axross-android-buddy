@@ -6,3 +6,5 @@
 *.ico binary
 *.icns binary
 *.der binary
+scripts/kit/** -text
+src/diag.rs -text

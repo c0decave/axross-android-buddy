@@ -28,6 +28,9 @@ const TYPED: &str = "PLANTEDtypedJ6";
 const FILE_NAME: &str = "PLANTEDfileNameV1.txt";
 const FILE_BODY: &str = "PLANTEDfileBodyB5";
 const PC_FILE: &str = "PLANTEDpcFileT0.txt";
+const EDITED: &str = "PLANTEDeditedTextE2";
+const NEW_NAME: &str = "PLANTEDnewFileN7.txt";
+const NEW_BODY: &str = "PLANTEDnewBodyQ1";
 
 fn frame(ctx: &egui::Context, app: &mut App) {
     let raw = egui::RawInput {
@@ -157,6 +160,58 @@ fn the_log_file_holds_no_private_text() {
         frame(&ctx, &mut app);
     }
 
+    // the file editor (0.3.0): the file opened, edited, saved; a new file
+    {
+        let s = app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.files.open_editor(
+            &app.jobs,
+            &key,
+            &dev,
+            format!("/sdcard/Download/{FILE_NAME}").into_bytes(),
+        );
+        axross_android_buddy::fileedit::create(
+            &app.jobs,
+            key.clone(),
+            dev,
+            b"/sdcard/Download".to_vec(),
+            NEW_NAME.as_bytes().to_vec(),
+            NEW_BODY.as_bytes().to_vec(),
+            buddy_device::edit::How::Shell,
+            true,
+        );
+    }
+    until(&ctx, &mut app, "the file in the editor", |a| {
+        a.sessions[&key]
+            .files
+            .editors
+            .first()
+            .is_some_and(|e| e.ready())
+    });
+    {
+        let jobs = app.jobs.clone();
+        let s = app.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        let e = &mut s.files.editors[0];
+        e.insert = true;
+        e.paste_bytes(EDITED.as_bytes());
+        e.save_file(&jobs, &key, &dev);
+    }
+    until(&ctx, &mut app, "saved", |a| {
+        a.sessions[&key]
+            .files
+            .editors
+            .first()
+            .is_some_and(|e| !e.dirty() && !e.saving())
+    });
+    let saved = matches!(
+        f.phone(id).lock().unwrap().files.get(format!("/sdcard/Download/{FILE_NAME}").as_bytes()),
+        Some(Node::File { data, .. }) if data.windows(EDITED.len()).any(|w| w == EDITED.as_bytes())
+    );
+    for _ in 0..30 {
+        frame(&ctx, &mut app);
+    }
+
     // the live view: the clipboard, the notification mirror, a reply, typing
     {
         let s = app.sessions.get_mut(&key).unwrap();
@@ -219,6 +274,7 @@ fn the_log_file_holds_no_private_text() {
         replied,
         "the quick reply never reached the phone: the test did not run its path"
     );
+    assert!(saved, "the editor's save never reached the phone");
     for secret in [
         SMS,
         NAME,
@@ -234,6 +290,9 @@ fn the_log_file_holds_no_private_text() {
         FILE_NAME,
         FILE_BODY,
         PC_FILE,
+        EDITED,
+        NEW_NAME,
+        NEW_BODY,
         "PRIV1",
         "PLANTED",
     ] {

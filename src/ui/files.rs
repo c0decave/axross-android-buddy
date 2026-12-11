@@ -37,6 +37,7 @@ use buddy_device::foldersync::{Direction as SyncDirection, SyncPlan};
 use buddy_device::info::human_bytes;
 use egui::{Key, Modifiers, RichText, Ui};
 
+use super::editor::Editor;
 use super::filelist::{self, Entry, Listing, TableOut};
 use super::phones::{self, PhoneTag};
 use super::quickfind::{self, Finder};
@@ -294,6 +295,27 @@ pub struct FilesPane {
     /// an Enter in it (egui takes the field's focus away before the frame
     /// sees the key) is the field's, never the list's.
     field_keys: bool,
+    /// The phone's files open in the editor (0.3.0), and the one shown
+    /// (None: the file lists).
+    pub editors: Vec<Editor>,
+    pub shown_editor: Option<u64>,
+    /// "New file…" on the phone (0.3.0).
+    pub new_file: Option<NewFile>,
+}
+
+/// The "New file…" question: a name, an optional text, and - where the
+/// shell user may not write - root mode, asked for.
+pub struct NewFile {
+    pub dir: Vec<u8>,
+    pub name: String,
+    pub text: String,
+    pub busy: bool,
+    pub error: Option<String>,
+    /// The shell user may not write there: whether the phone has su.
+    pub denied: Option<bool>,
+    /// Root mode: the user's explicit choice for this file.
+    pub root: bool,
+    ask_root: bool,
 }
 
 /// The file the preview shows (or a rename's).
@@ -368,6 +390,10 @@ pub fn shortcut(keys: &str) -> String {
 }
 
 /// The small "×" that dismisses, named for screen readers.
+pub(super) fn dismiss(ui: &mut Ui) -> egui::Response {
+    dismiss_button(ui)
+}
+
 fn dismiss_button(ui: &mut Ui) -> egui::Response {
     let r = ui.small_button("×");
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Dismiss"));
@@ -454,6 +480,114 @@ impl FilesPane {
             finder_pc: Finder::default(),
             finder_phone: Finder::default(),
             field_keys: false,
+            editors: Vec::new(),
+            shown_editor: None,
+            new_file: None,
+        }
+    }
+
+    /// Whether the editor `id` is one of this pane's.
+    pub fn has_editor(&self, id: u64) -> bool {
+        self.editors.iter().any(|e| e.id == id)
+    }
+
+    /// An editor's job's result.
+    pub fn edit_event(&mut self, id: u64, ev: crate::fileedit::EditEv) {
+        if let Some(e) = self.editors.iter_mut().find(|e| e.id == id) {
+            e.event(ev);
+        }
+    }
+
+    /// The editors whose bytes are not saved, and the saves running
+    /// (quitting asks first).
+    pub fn unsaved(&self) -> (usize, usize) {
+        (
+            self.editors.iter().filter(|e| e.dirty()).count(),
+            self.editors.iter().filter(|e| e.saving()).count(),
+        )
+    }
+
+    /// The editors of a phone that came back (the same phone): their
+    /// bytes, unsaved changes included, go along.
+    pub fn carry_editors(&mut self, old: &mut FilesPane) {
+        self.editors.append(&mut old.editors);
+        if self.shown_editor.is_none() {
+            self.shown_editor = old.shown_editor.take();
+        }
+    }
+
+    /// Opens the phone's file in the editor (shown; one editor a file).
+    pub fn open_editor(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
+        if let Some(e) = self.editors.iter().find(|e| e.path == path) {
+            self.shown_editor = Some(e.id);
+            return;
+        }
+        let e = Editor::open(jobs, key, dev, path);
+        self.shown_editor = Some(e.id);
+        self.editors.push(e);
+    }
+
+    /// "New file…" in the phone's folder shown.
+    pub fn ask_new_file(&mut self) {
+        self.new_file = Some(NewFile {
+            dir: self.remote_path.clone(),
+            name: String::new(),
+            text: String::new(),
+            busy: false,
+            error: None,
+            denied: None,
+            root: false,
+            ask_root: false,
+        });
+    }
+
+    /// A new file's result.
+    pub fn file_made(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: Option<&Device>,
+        result: Result<buddy_device::edit::Saved, buddy_device::edit::EditError>,
+        then_edit: bool,
+    ) {
+        use buddy_device::edit::EditError;
+        // (the question closed meanwhile: a file made is still listed)
+        if self.new_file.is_none() && result.is_err() {
+            return;
+        }
+        if let Some(nf) = &mut self.new_file {
+            nf.busy = false;
+        }
+        match result {
+            Ok(saved) => {
+                let dir = files::parent(&saved.path);
+                self.new_file = None;
+                self.note = Some(format!(
+                    "Made {} on the phone.",
+                    show_bytes(files::base_name(&saved.path), 200)
+                ));
+                if let Some(dev) = dev {
+                    if buddy_device::fileops::normalize(&dir)
+                        == buddy_device::fileops::normalize(&self.remote_path)
+                    {
+                        self.refresh(jobs, key, dev, Side::Phone);
+                    }
+                    if then_edit {
+                        self.open_editor(jobs, key, dev, saved.path);
+                    }
+                }
+            }
+            Err(EditError::Denied { why, su }) => {
+                if let Some(nf) = &mut self.new_file {
+                    nf.denied = Some(su);
+                    nf.error = Some(format!("Not made: {why}."));
+                }
+            }
+            Err(e) => {
+                if let Some(nf) = &mut self.new_file {
+                    nf.error = Some(format!("Not made: {e}."));
+                }
+            }
         }
     }
 
@@ -468,6 +602,13 @@ impl FilesPane {
 
     /// Ctrl+F: the focused pane's filter field takes the keyboard.
     pub fn focus_filter(&mut self) {
+        // (an editor shown: its Find - 0.3.0)
+        if let Some(id) = self.shown_editor
+            && let Some(e) = self.editors.iter_mut().find(|e| e.id == id)
+        {
+            e.open_find();
+            return;
+        }
         let side = self.focus;
         if let Some(f) = self.finder(side) {
             f.focus_filter = true;
@@ -1707,6 +1848,10 @@ impl FilesPane {
         self.again_with = Some((jobs.clone(), key.clone()));
         self.sync_peer(jobs, key, phones);
         self.local_silent();
+        if self.editor_strip(ui, jobs, key, dev) {
+            self.new_file_dialog(ui.ctx(), jobs, key, dev);
+            return;
+        }
         self.keys(ui, jobs, key, dev, ask, out);
         ui.horizontal_wrapped(|ui| {
             // (with another phone on the left, the buttons name both phones)
@@ -1743,6 +1888,15 @@ impl FilesPane {
                 .clicked()
             {
                 self.new_folder = Some((self.focus, String::new()));
+            }
+            if super::kit::icon_text_button(ui, super::kit::Icon::File, "New file…")
+                .on_hover_text(format!(
+                    "{}: a file in the phone's folder on the right, empty or with a text",
+                    shortcut("Shift+F4")
+                ))
+                .clicked()
+            {
+                self.ask_new_file();
             }
             let one = match self.focus {
                 Side::Pc => self.local.selected.len() == 1,
@@ -1901,7 +2055,202 @@ impl FilesPane {
         self.transfer_list(ui);
         self.props_window(ui.ctx());
         self.local_delete_dialog(ui.ctx(), jobs, key);
+        self.new_file_dialog(ui.ctx(), jobs, key, dev);
         self.field_keys = ui.ctx().text_edit_focused();
+    }
+
+    /// The phone's file selected, opened in the editor.
+    fn edit_selected(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if self.remote.selected.len() != 1 {
+            return;
+        }
+        let Some(e) = self
+            .remote
+            .selected
+            .first()
+            .and_then(|&i| self.remote.items.get(i))
+        else {
+            return;
+        };
+        if e.is_dir() {
+            self.note = Some("A folder is not edited: pick a file.".into());
+            return;
+        }
+        let p = files::join(&self.remote.dir, &e.name);
+        self.open_editor(jobs, key, dev, p);
+    }
+
+    /// The tabs of the open editors above the pane ("Files", then each
+    /// file); true when an editor is shown (then it is drawn here and the
+    /// file lists are not).
+    fn editor_strip(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) -> bool {
+        for e in &mut self.editors {
+            for o in e.take_out() {
+                let super::editor::EditorOut::Refresh(dir) = o;
+                if buddy_device::fileops::normalize(&dir)
+                    == buddy_device::fileops::normalize(&self.remote_path)
+                {
+                    self.remote_fresh = false;
+                    ops::list_remote(
+                        jobs,
+                        key.clone(),
+                        dev.clone(),
+                        self.remote_path.clone(),
+                        ListTo::Files,
+                    );
+                }
+            }
+        }
+        self.editors.retain(|e| !e.closed);
+        if self
+            .shown_editor
+            .is_some_and(|id| !self.editors.iter().any(|e| e.id == id))
+        {
+            self.shown_editor = None;
+        }
+        if self.editors.is_empty() {
+            return false;
+        }
+        let labels: Vec<(Option<u64>, String)> = std::iter::once((None, "Panes".to_owned()))
+            .chain(self.editors.iter().map(|e| (Some(e.id), e.label())))
+            .collect();
+        let choices: Vec<(Option<u64>, &str)> =
+            labels.iter().map(|(id, l)| (*id, l.as_str())).collect();
+        let mut shown = self.shown_editor;
+        super::kit::tabs(ui, &mut shown, &choices);
+        self.shown_editor = shown;
+        let Some(id) = self.shown_editor else {
+            return false;
+        };
+        if let Some(e) = self.editors.iter_mut().find(|e| e.id == id) {
+            e.ui(ui, jobs, key, dev);
+        }
+        true
+    }
+
+    /// The "New file…" question (a modal), its result, and root mode where
+    /// the shell user may not write - asked first.
+    fn new_file_dialog(&mut self, ctx: &egui::Context, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        let Some(nf) = &mut self.new_file else {
+            return;
+        };
+        let mut go: Option<bool> = None;
+        let mut close = false;
+        let dir_shown = show_bytes(&nf.dir, 300);
+        egui::Modal::new(egui::Id::unique("files-new-file")).show(ctx, |ui| {
+            ui.heading("New file on the phone");
+            ui.label(RichText::new(format!("In {dir_shown}")).monospace().small());
+            let l = ui.label("Name:");
+            let r = ui
+                .add_enabled(
+                    !nf.busy,
+                    egui::TextEdit::singleline(&mut nf.name)
+                        .id(egui::Id::unique("files-new-file-name"))
+                        .desired_width(320.0),
+                )
+                .labelled_by(l.id);
+            if nf.name.is_empty() && !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                r.request_focus();
+            }
+            let l = ui.label("Its text (optional, UTF-8; empty makes an empty file):");
+            egui::ScrollArea::vertical()
+                .id_salt("files-new-file-text")
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        !nf.busy,
+                        egui::TextEdit::multiline(&mut nf.text)
+                            .id(egui::Id::unique("files-new-file-body"))
+                            .code_editor()
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(l.id);
+                });
+            ui.label(
+                RichText::new("An existing name is never overwritten.")
+                    .small()
+                    .weak(),
+            );
+            if let Some(e) = &nf.error {
+                super::error_label(ui, e);
+            }
+            if nf.root {
+                ui.label(
+                    RichText::new("Root mode (su) for this file: chosen.")
+                        .color(crate::theme::palette(ui.ctx()).warn),
+                );
+            }
+            if nf.ask_root {
+                ui.label(
+                    "Root mode writes the file as root (su) - the phone may ask you to allow it. A file in a folder of the system can stop the phone from starting.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Back").clicked() {
+                        nf.ask_root = false;
+                    }
+                    if super::kit::danger_button(ui, !nf.busy, "Make it as root").clicked() {
+                        nf.ask_root = false;
+                        nf.root = true;
+                        go = Some(false);
+                    }
+                });
+                return;
+            }
+            ui.horizontal(|ui| {
+                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if super::kit::primary_button_enabled(ui, !nf.busy, "Make and edit").clicked() {
+                    go = Some(true);
+                }
+                if ui.add_enabled(!nf.busy, egui::Button::new("Make")).clicked() || enter {
+                    go = Some(false);
+                }
+                if nf.denied == Some(true)
+                    && !nf.root
+                    && ui
+                        .add_enabled(!nf.busy, egui::Button::new("Make as root (su)…"))
+                        .clicked()
+                {
+                    nf.ask_root = true;
+                }
+                if ui.button("Cancel").clicked()
+                    || (!nf.busy && ui.input(|i| i.key_pressed(Key::Escape)))
+                {
+                    close = true;
+                }
+                super::delayed_spinner(
+                    ui,
+                    nf.busy.then(|| Instant::now() - std::time::Duration::from_secs(1)),
+                );
+            });
+        });
+        if close {
+            self.new_file = None;
+            return;
+        }
+        if let Some(then_edit) = go {
+            let name = nf.name.trim_end_matches(['\n', '\r']).to_owned();
+            if let Some(p) = buddy_device::edit::name_problem(name.as_bytes()) {
+                nf.error = Some(format!("Not made: {p}."));
+                return;
+            }
+            nf.busy = true;
+            nf.error = None;
+            crate::fileedit::create(
+                jobs,
+                key.clone(),
+                dev.clone(),
+                nf.dir.clone(),
+                name.into_bytes(),
+                nf.text.clone().into_bytes(),
+                if nf.root {
+                    buddy_device::edit::How::Root
+                } else {
+                    buddy_device::edit::How::Shell
+                },
+                then_edit,
+            );
+        }
     }
 
     /// Selects one row (the phone's side or this computer's), as a click.
@@ -2219,6 +2568,7 @@ impl FilesPane {
             || self.rename.is_some()
             || self.ask_local_delete.is_some()
             || self.drop_choice.is_some()
+            || self.new_file.is_some()
         {
             return;
         }
@@ -2285,6 +2635,13 @@ impl FilesPane {
         }
         if k(Key::F7, Modifiers::NONE) {
             self.new_folder = Some((side, String::new()));
+        }
+        // (the editor, 0.3.0: F4 edits the phone's file, Shift+F4 makes one)
+        if k(Key::F4, Modifiers::SHIFT) {
+            self.ask_new_file();
+        }
+        if k(Key::F4, Modifiers::NONE) && side == Side::Phone {
+            self.edit_selected(jobs, key, dev);
         }
         if k(Key::F2, Modifiers::NONE) {
             self.start_rename(side);
@@ -3383,6 +3740,11 @@ impl FilesPane {
                 Some(i) => Act2::Install(t, i),
                 None => return,
             },
+            Act::Edit(n) => match at(self, &n) {
+                Some(i) => Act2::Edit(i),
+                None => return,
+            },
+            Act::NewFile => Act2::NewFile,
             Act::Copy => Act2::Copy,
             Act::Cut => Act2::Cut,
             Act::ToOther(m) => Act2::ToOther(m),
@@ -3394,6 +3756,16 @@ impl FilesPane {
         };
         match a {
             Act2::Open(i) => self.open(jobs, key, dev, side, i),
+            Act2::Edit(i) => {
+                if side == Side::Phone
+                    && let Some(e) = self.remote.items.get(i)
+                    && !e.is_dir()
+                {
+                    let p = files::join(&self.remote.dir, &e.name);
+                    self.open_editor(jobs, key, dev, p);
+                }
+            }
+            Act2::NewFile => self.ask_new_file(),
             Act2::Copy => self.clip_selection(ctx, side, false),
             Act2::Cut => self.clip_selection(ctx, side, true),
             Act2::Paste(into) => {
@@ -3910,6 +4282,9 @@ enum Act {
     CopyPath(Vec<u8>),
     /// On this phone (None) or another; the row clicked.
     Install(Option<DeviceKey>, Vec<u8>),
+    /// The phone's file in the editor (0.3.0).
+    Edit(Vec<u8>),
+    NewFile,
 }
 
 /// A choice with its row found again in the listing as it is now.
@@ -3927,13 +4302,15 @@ enum Act2 {
     Properties(usize),
     CopyPath(usize),
     Install(Option<DeviceKey>, usize),
+    Edit(usize),
+    NewFile,
 }
 
 /// The right click's menu: on a row, or on the free space (`row` None).
 #[allow(clippy::too_many_arguments)]
 fn menu_ui(
     ui: &mut Ui,
-    _side: Side,
+    side: Side,
     across: &str,
     row: Option<filelist::MenuRow>,
     clip: bool,
@@ -3962,6 +4339,9 @@ fn menu_ui(
                 Act::Open(i.clone()),
                 true,
             );
+            if side == Side::Phone && !f.dir {
+                pick(ui, "Edit…", "F4", Act::Edit(i.clone()), true);
+            }
             ui.separator();
             pick(ui, "Copy", "Ctrl+C", Act::Copy, true);
             pick(ui, "Cut", "Ctrl+X", Act::Cut, true);
@@ -3990,6 +4370,9 @@ fn menu_ui(
             pick(ui, "Rename", "F2", Act::Rename, true);
             pick(ui, "Delete…", "Del", Act::Delete, true);
             pick(ui, "New folder", "F7", Act::NewFolder, true);
+            if side == Side::Phone {
+                pick(ui, "New file…", "Shift+F4", Act::NewFile, true);
+            }
             ui.separator();
             pick(
                 ui,
@@ -4038,6 +4421,9 @@ fn menu_ui(
         None => {
             pick(ui, "Paste", "Ctrl+V", Act::Paste(None), clip);
             pick(ui, "New folder", "F7", Act::NewFolder, true);
+            if side == Side::Phone {
+                pick(ui, "New file…", "Shift+F4", Act::NewFile, true);
+            }
             pick(ui, "Select all", "Ctrl+A", Act::SelectAll, true);
             pick(ui, "Refresh", "Ctrl+R", Act::Refresh, true);
         }

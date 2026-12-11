@@ -13,6 +13,7 @@ pub mod companion;
 pub mod companion_tab;
 pub mod companion_update;
 pub mod devices;
+pub mod editor;
 pub mod fastboot;
 pub mod filelist;
 pub mod files;
@@ -962,6 +963,28 @@ impl App {
                     s.files.preview_done(&self.ctx, seq, result);
                 }
             }
+            Event::Edit { key, id, ev } => {
+                // (an editor carried to the phone's new session after a
+                // replug: found by its id in any session of that serial)
+                if let Some(s) = self
+                    .sessions
+                    .values_mut()
+                    .find(|s| s.key.serial == key.serial && s.files.has_editor(id))
+                {
+                    s.files.edit_event(id, ev);
+                }
+            }
+            Event::FileMade {
+                key,
+                result,
+                then_edit,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    let (jobs, dev) = (self.jobs.clone(), s.device.clone());
+                    s.files
+                        .file_made(&jobs, &key, dev.as_ref(), result, then_edit);
+                }
+            }
             Event::SyncPlan { key, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.files.sync_planned(result);
@@ -1116,7 +1139,7 @@ impl App {
             return;
         }
         self.following = None;
-        let Some(old) = self.sessions.remove(&old_key) else {
+        let Some(mut old) = self.sessions.remove(&old_key) else {
             return;
         };
         let Some(s) = self.sessions.get_mut(key) else {
@@ -1143,6 +1166,8 @@ impl App {
         if same {
             s.tab = old.tab;
             s.files.carry_view(&old.files);
+            // (the editors' bytes, unsaved ones too: the same phone)
+            s.files.carry_editors(&mut old.files);
             s.shell.carry_view(&old.shell);
             s.logcat.carry_view(&old.logcat);
             s.modem.carry_view(&old.modem);
@@ -1695,8 +1720,20 @@ impl App {
         self.sessions.values().any(|s| s.backup.restoring())
     }
 
+    /// Files in the editor not saved, and saves running (0.3.0).
+    fn unsaved_edits(&self) -> (usize, usize) {
+        self.sessions
+            .values()
+            .map(|s| s.files.unsaved())
+            .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
+    }
+
     pub fn busy(&self) -> bool {
+        let (dirty, saving) = self.unsaved_edits();
         self.fb_panes.values().any(|p| p.busy())
+            || dirty > 0
+            || saving > 0
+            || crate::fileedit::saving() > 0
             || self.jobs.critical() > 0
             || self.restore_running()
             || self
@@ -1726,7 +1763,14 @@ impl App {
         // the phone, and where the backup is; review 0.2.2 release, R-2)
         let replaces = crate::install_check::replacing();
         let heading_n;
+        let (dirty, saving) = self.unsaved_edits();
+        let saving = saving.max(crate::fileedit::saving());
         let (heading, keep_label, quit_label) = match replaces.len() {
+            0 if saving == 0 && dirty > 0 => (
+                "Changes in the editor are not saved",
+                "Back to the editor",
+                "Quit without saving",
+            ),
             0 => (
                 "A change is being written",
                 "Keep waiting",
@@ -1738,7 +1782,13 @@ impl App {
                 (heading_n.as_str(), "Let it finish", "Quit anyway")
             }
         };
-        let what: String = if !replaces.is_empty() {
+        let what: String = if saving > 0 {
+            "A file is being saved to the phone. Quitting now stops the save: the file on the phone stays whole - the old version or the new one (a hidden temporary file beside it may be left).".to_owned()
+        } else if dirty > 0 {
+            format!(
+                "{dirty} file(s) in the editor have changes that are not saved. Quitting drops them."
+            )
+        } else if !replaces.is_empty() {
             // (each by the step it is at, every one of them: L-e, C-2)
             replaces
                 .iter()
@@ -3100,6 +3150,14 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ),
     ("F5 / F6", "Files: copy / move to the other side"),
     ("F2 / F7", "Files: rename / new folder"),
+    (
+        "F4 / Shift+F4",
+        "Files: edit the phone's file / a new file on the phone",
+    ),
+    (
+        "Ctrl+S / Ctrl+F / Ctrl+G",
+        "File editor: save / find / go to an offset",
+    ),
     ("Del, F8", "Files: delete (asked first)"),
     ("Ctrl+A / Ctrl+R", "Files: select all / refresh"),
     ("Ctrl+C / Ctrl+X / Ctrl+V", "Files: copy / cut / paste"),

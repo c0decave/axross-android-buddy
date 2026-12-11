@@ -159,6 +159,13 @@ pub fn focus_ring(ctx: &egui::Context) {
     let Some(id) = ctx.memory(|m| m.focused()) else {
         return;
     };
+    // (not in a frame with a click: egui's read of the response gives the
+    // focus up there when the click was elsewhere - a focus just given by
+    // that click, as a view's button moving it into the view, would be
+    // lost; the ring is drawn the next frame)
+    if ctx.input(|i| i.pointer.any_click()) {
+        return;
+    }
     let Some(r) = ctx.read_response(id) else {
         return;
     };

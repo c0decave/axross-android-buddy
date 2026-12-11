@@ -183,6 +183,19 @@ pub enum Event {
         seq: u64,
         result: Result<crate::ops::Preview, String>,
     },
+    /// The file editor's job for the editor `id` (0.3.0, src/fileedit.rs).
+    Edit {
+        key: DeviceKey,
+        id: u64,
+        ev: crate::fileedit::EditEv,
+    },
+    /// A new file made on the phone ("New file…"), or why not; then
+    /// opened in the editor when asked.
+    FileMade {
+        key: DeviceKey,
+        result: Result<buddy_device::edit::Saved, buddy_device::edit::EditError>,
+        then_edit: bool,
+    },
     SyncPlan {
         key: DeviceKey,
         result: Result<buddy_device::foldersync::SyncPlan, String>,

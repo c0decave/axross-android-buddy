@@ -1,0 +1,378 @@
+//! The file editor's jobs (0.3.0, docs/FILES.md "Edit files"): opening a
+//! phone's file, a page of a large one, a search in the bytes, a save, a
+//! save as a copy and a new file - each on a worker, its result an
+//! [`Event::Edit`] or [`Event::FileMade`]. The phone's side of each is
+//! `buddy_device::edit`.
+//!
+//! No job logs a byte, a character or a path of the file: the job runtime
+//! logs the job's name only (src/jobs.rs).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use buddy_adb::Cancel;
+use buddy_device::Device;
+use buddy_device::edit::{self, EditError, How, Opened, Saved, Version};
+
+use crate::editbuf::{self, Needle};
+use crate::jobs::{DeviceKey, Event, Jobs};
+
+/// What an editor's job sends back (to the editor `id`).
+#[derive(Debug)]
+pub enum EditEv {
+    /// Bytes read or written so far, of `total`.
+    Progress {
+        done: u64,
+        total: u64,
+    },
+    Opened(Result<Opened, EditError>),
+    /// Page `page` of a large file.
+    Page {
+        page: u64,
+        result: Result<Vec<u8>, EditError>,
+    },
+    /// A search's result (`seq`: the search's own number).
+    Found {
+        seq: u64,
+        at: Option<(usize, usize)>,
+    },
+    /// A save of the buffer's state `state`; `ours`: the SHA-256 of the
+    /// bytes it was to write; `copy`: saved as a copy beside the file.
+    Saved {
+        state: u64,
+        ours: String,
+        copy: bool,
+        result: Result<Saved, EditError>,
+    },
+}
+
+/// Saves running now (quitting asks first).
+static SAVING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many saves run now.
+pub fn saving() -> usize {
+    SAVING.load(Ordering::SeqCst)
+}
+
+struct Saving;
+
+impl Saving {
+    fn start() -> Saving {
+        SAVING.fetch_add(1, Ordering::SeqCst);
+        Saving
+    }
+}
+
+impl Drop for Saving {
+    fn drop(&mut self) {
+        SAVING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Progress at most ten times a second (and the end).
+struct Every(Instant);
+
+impl Every {
+    fn ready(&mut self, done: u64, total: u64) -> bool {
+        if done >= total || self.0.elapsed() >= Duration::from_millis(100) {
+            self.0 = Instant::now();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn send(jobs: &Jobs, key: &DeviceKey, id: u64, ev: EditEv, cancel: &Cancel) {
+    jobs.send(
+        Event::Edit {
+            key: key.clone(),
+            id,
+            ev,
+        },
+        Some(cancel),
+    );
+}
+
+/// Opens `path` for the editor `id`.
+pub fn open(jobs: &Jobs, key: DeviceKey, dev: Device, id: u64, path: Vec<u8>, cancel: Cancel) {
+    let key2 = key.clone();
+    jobs.spawn_or(
+        "edit-open",
+        move |jobs| {
+            let mut every = Every(Instant::now());
+            let r = edit::open(&dev, &path, &cancel, &mut |done, total| {
+                if every.ready(done, total) {
+                    // (never waits on a full channel: progress may be lost)
+                    jobs.post(Event::Edit {
+                        key: key.clone(),
+                        id,
+                        ev: EditEv::Progress { done, total },
+                    });
+                }
+            });
+            send(jobs, &key, id, EditEv::Opened(r), &cancel);
+        },
+        // (a job that panicked or never ran: said, the tab never waits)
+        move |jobs| {
+            jobs.post(Event::Edit {
+                key: key2,
+                id,
+                ev: EditEv::Opened(Err(EditError::Failed(
+                    "the open ended by an internal error".into(),
+                ))),
+            });
+        },
+    );
+}
+
+/// Reads page `page` of a large file.
+#[allow(clippy::too_many_arguments)]
+pub fn page(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    id: u64,
+    path: Vec<u8>,
+    size: u64,
+    page: u64,
+    cancel: Cancel,
+) {
+    let key2 = key.clone();
+    jobs.spawn_or(
+        "edit-page",
+        move |jobs| {
+            let result = edit::read_page(&dev, &path, size, page, &cancel);
+            send(jobs, &key, id, EditEv::Page { page, result }, &cancel);
+        },
+        move |jobs| {
+            jobs.post(Event::Edit {
+                key: key2,
+                id,
+                ev: EditEv::Page {
+                    page,
+                    result: Err(EditError::Failed(
+                        "the read ended by an internal error".into(),
+                    )),
+                },
+            });
+        },
+    );
+}
+
+/// Searches the bytes (a snapshot: the editor's buffer goes on changing).
+#[allow(clippy::too_many_arguments)]
+pub fn find(
+    jobs: &Jobs,
+    key: DeviceKey,
+    id: u64,
+    seq: u64,
+    data: Arc<Vec<u8>>,
+    needle: Needle,
+    from: usize,
+    forward: bool,
+    cancel: Cancel,
+) {
+    let key2 = key.clone();
+    jobs.spawn_or(
+        "edit-find",
+        move |jobs| {
+            let stop = || cancel.is_cancelled();
+            let at = editbuf::find(&data, &needle, from, forward, &stop);
+            send(jobs, &key, id, EditEv::Found { seq, at }, &cancel);
+        },
+        move |jobs| {
+            jobs.post(Event::Edit {
+                key: key2,
+                id,
+                ev: EditEv::Found { seq, at: None },
+            });
+        },
+    );
+}
+
+/// What a save writes over.
+#[derive(Clone, Debug)]
+pub enum SaveTo {
+    /// The file: `expect` the version opened (None: overwrite what is
+    /// there - the user's choice after a conflict).
+    File { mode: u32, expect: Option<Version> },
+    /// A copy: "<name> (edited)<.ext>", numbered if taken - beside it,
+    /// or in `dir`.
+    Copy { dir: Option<Vec<u8>> },
+}
+
+/// Saves the bytes of the buffer's state `state` to `path`.
+#[allow(clippy::too_many_arguments)]
+pub fn save(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    id: u64,
+    path: Vec<u8>,
+    data: Arc<Vec<u8>>,
+    state: u64,
+    to: SaveTo,
+    how: How,
+    cancel: Cancel,
+) {
+    let guard = Saving::start();
+    let key2 = key.clone();
+    jobs.spawn_or(
+        "edit-save",
+        move |jobs| {
+            let _guard = guard;
+            let ours = edit::sha256_hex(&data);
+            let mut every = Every(Instant::now());
+            let copy = matches!(to, SaveTo::Copy { .. });
+            let result = match to {
+                SaveTo::File { mode, expect } => edit::save(
+                    &dev,
+                    &path,
+                    &data,
+                    mode,
+                    expect.as_ref(),
+                    how,
+                    &cancel,
+                    &mut |done, total| {
+                        if every.ready(done, total) {
+                            jobs.post(Event::Edit {
+                                key: key.clone(),
+                                id,
+                                ev: EditEv::Progress { done, total },
+                            });
+                        }
+                    },
+                ),
+                SaveTo::Copy { dir } => save_copy(&dev, &path, dir, &data, how, &cancel),
+            };
+            // (a save's end is never dropped: it waits for room, closing
+            // ends the wait)
+            send(
+                jobs,
+                &key,
+                id,
+                EditEv::Saved {
+                    state,
+                    ours,
+                    copy,
+                    result,
+                },
+                &Cancel::new(),
+            );
+        },
+        move |jobs| {
+            jobs.post(Event::Edit {
+                key: key2,
+                id,
+                ev: EditEv::Saved {
+                    state,
+                    ours: String::new(),
+                    copy: false,
+                    result: Err(EditError::Failed(
+                        "the save ended by an internal error - the file is as it was, or whole; reopen it to see".into(),
+                    )),
+                },
+            });
+        },
+    );
+}
+
+/// A copy's name: "a (edited).txt", "a (edited 2).txt", ...
+pub fn copy_name(name: &[u8], k: u32) -> Vec<u8> {
+    // (the extension: after the last dot, not a leading one)
+    let dot = name.iter().rposition(|&c| c == b'.').filter(|&i| i > 0);
+    let (stem, ext) = match dot {
+        Some(i) => (&name[..i], &name[i..]),
+        None => (name, &b""[..]),
+    };
+    let tag = if k <= 1 {
+        " (edited)".to_owned()
+    } else {
+        format!(" (edited {k})")
+    };
+    let room = 255usize.saturating_sub(tag.len() + ext.len());
+    let mut n = stem[..stem.len().min(room)].to_vec();
+    n.extend_from_slice(tag.as_bytes());
+    n.extend_from_slice(ext);
+    n
+}
+
+// gui-worker: the save's job
+fn save_copy(
+    dev: &Device,
+    path: &[u8],
+    dir: Option<Vec<u8>>,
+    data: &[u8],
+    how: How,
+    cancel: &Cancel,
+) -> Result<Saved, EditError> {
+    let dir = dir.unwrap_or_else(|| buddy_device::files::parent(path));
+    let name = buddy_device::files::base_name(path).to_vec();
+    for k in 1..=50 {
+        match edit::create(dev, &dir, &copy_name(&name, k), data, how, cancel) {
+            Err(EditError::Exists) => continue,
+            r => return r,
+        }
+    }
+    Err(EditError::Failed(
+        "no free name for the copy (50 copies there already)".into(),
+    ))
+}
+
+/// A new file `name` in `dir` (the file manager's "New file…").
+#[allow(clippy::too_many_arguments)]
+pub fn create(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    dir: Vec<u8>,
+    name: Vec<u8>,
+    data: Vec<u8>,
+    how: How,
+    then_edit: bool,
+) {
+    let guard = Saving::start();
+    let key2 = key.clone();
+    jobs.spawn_or(
+        "edit-create",
+        move |jobs| {
+            let _guard = guard;
+            let result = edit::create(&dev, &dir, &name, &data, how, &Cancel::new());
+            jobs.send(
+                Event::FileMade {
+                    key,
+                    result,
+                    then_edit,
+                },
+                None,
+            );
+        },
+        move |jobs| {
+            jobs.post(Event::FileMade {
+                key: key2,
+                result: Err(EditError::Failed(
+                    "the new file ended by an internal error: refresh the folder to see".into(),
+                )),
+                then_edit: false,
+            });
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_names() {
+        assert_eq!(copy_name(b"a.txt", 1), b"a (edited).txt");
+        assert_eq!(copy_name(b"a.txt", 3), b"a (edited 3).txt");
+        assert_eq!(copy_name(b".bashrc", 1), b".bashrc (edited)");
+        assert_eq!(copy_name(b"noext", 2), b"noext (edited 2)");
+        assert_eq!(copy_name(b"a.tar.gz", 1), b"a.tar (edited).gz");
+        let long = vec![b'x'; 255];
+        assert!(copy_name(&long, 9).len() <= 255);
+    }
+}

@@ -155,6 +155,15 @@ it on. What was refused is not done later - the user does it again.
 - **Copy path** and Ctrl+C in the file manager put full paths on this
   computer's clipboard, as the user asked; clipboard managers and cloud
   clipboard sync may keep them.
+- **The file editor** (0.3.0) never writes a file's bytes or text to the
+  log, the settings or a crash report (its jobs are logged by name
+  only). Its copies (Copy as hex, Copy as text, Ctrl+C) go to this
+  computer's clipboard only when the user copies, at most 1 MiB. It
+  writes as ADB's shell user; root (`su`) only when the user chose root
+  mode for that file and said yes once more - `su` is looked for with
+  `which`, never run to find out. A save goes through a hidden temporary
+  file checked by SHA-256 on the phone and renamed over the file: never a
+  cut file.
 - The phone's clipboard is read only when the user clicks **Phone
   clipboard → here** (the phone shows a notification for each read): text
   goes into this computer's clipboard, an image into the folder the user

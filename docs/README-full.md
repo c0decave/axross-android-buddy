@@ -147,6 +147,8 @@ The live view with input, messages, the clipboard and notifications need the axr
 - **Moves are safe:** copied, verified by SHA-256, then the source removed.
 - Jump to a name, a wildcard filter (Ctrl+F) and **search subfolders**.
 - Names with spaces, quotes or newlines round-trip; big trees go on four lanes.
+- **Edit files on the phone** (0.3.0) in hex, ASCII or UTF-8 text, and make new ones: every byte kept,
+  a save checked by SHA-256 on the phone and renamed into place, a change on the phone asked about.
 - More: [FILES](FILES.md), the keys: [KEYS](KEYS.md#files).
 
 ## Apps

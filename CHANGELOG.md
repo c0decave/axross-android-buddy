@@ -5,6 +5,36 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## 0.3.0 - unreleased
+
+### Files: edit files on the phone
+
+- **New file…** (toolbar, right click, Shift+F4) in the phone's folder:
+  empty or with a typed text; a taken name is refused, nothing is ever
+  overwritten (written under a temporary name, checked, `mv -n`).
+- **Edit…** (right click, F4): the file in a tab above the panes, in
+  three views of one buffer - **hex** (offset, hex and ASCII columns, 8,
+  16 or 32 bytes a row), **ASCII** (other bytes as dots, kept) and
+  **UTF-8 text**. Overwrite and insert, selection, copy as hex or as
+  text, paste of hex or text, find (hex bytes or text, any case), go to
+  an offset, undo and redo; the keyboard in every view, named for screen
+  readers.
+- **Every byte kept:** in the text view invalid UTF-8 is shown marked and
+  written back byte for byte unless edited; CRLF and mixed line ends and
+  a byte order mark stay (or are changed when asked).
+- **Large files:** up to 16 MiB read whole with progress and Cancel;
+  larger ones read-only, a page at a time, in parts of 4 MiB.
+- **A safe save:** the file is compared with the version opened (size,
+  time, SHA-256 on the phone) - changed, it asks with both hashes:
+  reload, save as a copy or overwrite; the bytes go to a hidden file
+  beside it, are checked by size and SHA-256 on the phone, given the
+  file's owner and mode, and renamed over it - an unplug or a Cancel
+  never leaves a cut file. Closing, reloading or quitting with unsaved
+  changes asks.
+- **Root-owned and read-only places** are refused with a clear message;
+  root (`su`) only when chosen for that file and asked once more.
+- No file content in the log; copies to the clipboard only when you copy.
+
 ## 0.2.2 - 2026-12-10
 
 An APK whose app is installed already is no longer simply sent: the

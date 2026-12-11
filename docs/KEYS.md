@@ -53,7 +53,24 @@ appearance keys: [SETTINGS](SETTINGS.md#appearance).
 | Ctrl+I | install |
 | Ctrl+F (⌘F), Esc | the filter, empty it |
 | letters | jump to a name |
+| F4 / Shift+F4 | edit the phone's file / a new file on the phone (0.3.0) |
 
 - The mouse's middle and side "back" buttons go back, its "forward" button forward, in the pane under
   the pointer (and in the "Install APK…" browser).
 - The side with the keyboard has a ▶, "(keyboard)" and a frame.
+
+## The file editor
+
+0.3.0 ([FILES: Edit files](FILES.md#edit-files)).
+
+| Key | Does |
+|---|---|
+| Ctrl+S | save |
+| Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | undo / redo |
+| Ctrl+F, then Enter, F3 / Shift+F3 | find, next / previous |
+| Ctrl+G | go to an offset |
+| Insert | overwrite or insert (hex and ASCII) |
+| Tab | the hex or the ASCII column (hex view) |
+| arrows (Shift: select), Home / End, Ctrl+Home / Ctrl+End, Page Up / Down | move: the row, the file |
+| Ctrl+A, Ctrl+C / Ctrl+X / Ctrl+V | select all, copy / cut (insert mode) / paste - hex in the hex column, text in the ASCII column |
+| Backspace / Delete | remove bytes (insert mode); in overwrite mode Backspace moves left |

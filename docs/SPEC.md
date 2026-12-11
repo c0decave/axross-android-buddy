@@ -312,6 +312,17 @@ current rotation.
   computer dev+inode, on Windows the canonical path).
 - A phone listed without a usable serial (`(no serial number)`, a serial with spaces) is shown
   as such and never opened (L7).
+- **The file editor (0.3.0, docs/FILES.md "Edit files")**: a phone's file in hex, ASCII and UTF-8
+  views of one buffer (`src/editbuf.rs`: undo/redo, the hex and text forms, the search, the text
+  codec that keeps invalid UTF-8 as marker characters, CRLF and a BOM byte for byte;
+  `src/ui/editor.rs`: the views, painting visible rows only). The phone's side is
+  `buddy_device::edit`: read whole up to 16 MiB (sync `RECV`), larger files read-only a page of
+  1 MiB at a time (`dd` through `exec:`); a save compares size, time and the phone's SHA-256 with
+  the version opened, writes `.<name>.buddy-edit-<hex>` beside the file (sync `SEND`, its mode),
+  checks its size and SHA-256 on the phone, keeps owner and mode where allowed, looks at the file
+  once more and renames with `mv -f` (one `rename(2)`); a new file is the same with `mv -n`. Root
+  (`su -c`, a checked private copy in `/data/local/tmp` first) only on the user's explicit choice
+  per file. Every job runs on a worker (`src/fileedit.rs`); a search runs on a snapshot (`Arc`).
 
 ### 4.3 Apps and system
 

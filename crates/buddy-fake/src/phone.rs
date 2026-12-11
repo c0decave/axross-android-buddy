@@ -246,6 +246,11 @@ pub struct Phone {
     pub health_reads: u64,
     /// What `df` prints, where a phone has its own (else the fake's).
     pub df: Option<String>,
+    /// Folders only root may write in (a system folder, a read-only file
+    /// system): the shell user's sync SEND, `mv`, `cp`, `touch` and `rm`
+    /// of a name in them fail with "Permission denied"; a script run with
+    /// `su -c` on a [`Phone::root_shell`] phone may (the editor's tests).
+    pub root_dirs: Vec<Vec<u8>>,
 }
 
 /// One call of the fake's call log (the provider's columns).
@@ -510,6 +515,7 @@ impl Phone {
             rssi: Some(-58),
             dumpsys: BTreeMap::new(),
             corrupt: false,
+            root_dirs: Vec::new(),
             pm_reads_tmp_only: false,
             hard_restricted: Vec::new(),
             sync_open: 0,
@@ -752,6 +758,17 @@ impl Phone {
     }
 
     /// `data` as the phone writes it (see [`Phone::corrupt`]).
+    /// Whether a name at `path` is in a folder only root may write in
+    /// ([`Phone::root_dirs`]).
+    pub fn root_only(&self, path: &[u8]) -> bool {
+        let p = normalize(path);
+        let dir = match p.iter().rposition(|&c| c == b'/') {
+            Some(0) | None => b"/".to_vec(),
+            Some(i) => p[..i].to_vec(),
+        };
+        self.root_dirs.iter().any(|d| normalize(d) == dir)
+    }
+
     pub fn written(&self, mut data: Vec<u8>) -> Vec<u8> {
         if self.corrupt
             && let Some(b) = data.first_mut()

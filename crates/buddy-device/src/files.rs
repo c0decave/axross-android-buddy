@@ -173,10 +173,11 @@ pub fn stat(dev: &Device, path: &[u8], ctl: &Ctl) -> Result<Option<FileStat>> {
 }
 
 /// The prefixes of the private copies made in `/data/local/tmp` by a root
-/// read: Google Messages' database (`axross-rcs-<16 hex>`, src/rcs.rs) and
+/// read: Google Messages' database (`axross-rcs-<16 hex>`, src/rcs.rs),
 /// an app's data (`buddy-data-<16 hex>`, bootroot::backup_full /
-/// restore_data).
-pub const PRIVATE_COPY_PREFIXES: &[&str] = &["axross-rcs-", "buddy-data-"];
+/// restore_data) - and the checked copy of a root save of the editor
+/// (`buddy-edit-<16 hex>`, edit::ROOT_STAGING).
+pub const PRIVATE_COPY_PREFIXES: &[&str] = &["axross-rcs-", "buddy-data-", "buddy-edit-"];
 
 /// Whether `name` (in `/data/local/tmp`) is one of this program's private
 /// copies: a prefix of [`PRIVATE_COPY_PREFIXES`] and 16 lower-case hex

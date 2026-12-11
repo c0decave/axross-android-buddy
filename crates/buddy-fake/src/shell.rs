@@ -2,12 +2,35 @@
 //! double quotes, backslashes, `;` and `&&`), then runs a handful of
 //! commands against the fake phone.
 
+use std::cell::Cell;
 use std::io::{self, Read};
 use std::thread;
 use std::time::Duration;
 
 use crate::phone::{FakeLog, Node, normalize};
 use crate::{Peer, Slot};
+
+thread_local! {
+    /// A script runs as root (`su -c` on a rooted phone): it may write in
+    /// [`crate::Phone::root_dirs`].
+    static AS_ROOT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the shell user is refused writing a name at each of `paths`
+/// (said on stderr then).
+fn refused(slot: &Slot, paths: &[Vec<u8>], sink: &mut dyn Sink, cmd: &str) -> io::Result<bool> {
+    if AS_ROOT.with(Cell::get) {
+        return Ok(false);
+    }
+    let no = {
+        let p = slot.phone.lock().unwrap();
+        paths.iter().any(|t| p.root_only(t))
+    };
+    if no {
+        sink.err(format!("{cmd}: Permission denied\n").as_bytes())?;
+    }
+    Ok(no)
+}
 
 /// Where a command's output goes.
 pub(crate) trait Sink {
@@ -891,6 +914,9 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(status)
         }
         "touch" => {
+            if refused(slot, &operands(args), sink, "touch")? {
+                return Ok(1);
+            }
             let mut p = ph.lock().unwrap();
             for t in operands(args) {
                 p.files.entry(t).or_insert_with(|| Node::file(b""));
@@ -917,6 +943,9 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         }
         "tar" => fake_tar(slot, args, sink),
         "rm" => {
+            if refused(slot, &operands(args), sink, "rm")? {
+                return Ok(1);
+            }
             let mut p = ph.lock().unwrap();
             for t in operands(args) {
                 p.remove_tree(&t);
@@ -928,6 +957,9 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             let no_clobber = args.iter().any(|a| a == b"-n");
             if ops.len() != 2 {
                 sink.err(b"mv: needs 2 arguments\n")?;
+                return Ok(1);
+            }
+            if refused(slot, &ops, sink, "mv")? {
                 return Ok(1);
             }
             let mut p = ph.lock().unwrap();
@@ -976,6 +1008,9 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             let tree = args.iter().any(|a| a == b"-R" || a == b"-r" || a == b"-a");
             if ops.len() != 2 {
                 sink.err(b"cp: needs 2 arguments\n")?;
+                return Ok(1);
+            }
+            if refused(slot, &ops[1..], sink, "cp")? {
                 return Ok(1);
             }
             let mut p = ph.lock().unwrap();
@@ -1075,7 +1110,17 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                             Node::File { data, mtime, .. } => (data.len() as u64, *mtime),
                             _ => (4096, 0),
                         };
+                        // (the owner: root in a folder only root writes in,
+                        // else the shell user)
+                        let uid = if p.root_only(&t) { "0" } else { "2000" };
+                        let mode = match n {
+                            Node::File { mode, .. } | Node::Dir { mode, .. } => *mode,
+                            Node::Symlink { .. } => 0o777,
+                        };
                         let line = fmt
+                            .replace("%u", uid)
+                            .replace("%g", uid)
+                            .replace("%a", &format!("{mode:o}"))
                             .replace("%d", &dev.to_string())
                             .replace("%i", &ino.to_string())
                             .replace("%s", &size.to_string())
@@ -1147,7 +1192,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                     sink.out(b"0\n")?;
                     return Ok(0);
                 }
-                return run_script(slot, &script, sink);
+                let was = AS_ROOT.with(|r| r.replace(true));
+                let r = run_script(slot, &script, sink);
+                AS_ROOT.with(|r| r.set(was));
+                return r;
             }
             // `su -c "ls <dir>"`: a listing as root (a missing folder fails,
             // as there); anything else answers "0" (`id -u`)

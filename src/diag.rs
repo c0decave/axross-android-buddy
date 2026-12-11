@@ -1241,15 +1241,15 @@ impl Watch {
             }
             return Act::Nothing;
         }
-        // (between frames: a frame is asked for after half the limit, and
-        // one that has not come by the limit is a stall)
-        let half = self.limit / 2;
-        if let Some((_, begun)) = self.ping {
+        // (between frames: a frame is asked for after the limit - not
+        // sooner: an idle window's extra frame costs - and one that has not
+        // come a limit later is a stall)
+        if let Some((at, begun)) = self.ping {
             if g.begun > begun {
                 self.ping = None;
             } else {
                 let quiet = g.now.saturating_sub(end);
-                if quiet >= self.limit {
+                if g.now.saturating_sub(at) >= self.limit {
                     return self.stall(
                         g,
                         end,
@@ -1262,7 +1262,7 @@ impl Watch {
                 return Act::Nothing;
             }
         }
-        if g.waker && g.now.saturating_sub(end) >= half {
+        if g.waker && g.now.saturating_sub(end) >= self.limit {
             self.ping = Some((g.now, g.begun));
             return Act::Poke;
         }
@@ -4964,21 +4964,21 @@ mod tests {
     #[test]
     fn the_watchdog_rules() {
         let mut w = Watch::new(Duration::from_secs(5));
-        // idle, answering every poke (asked for after half the limit)
+        // idle, answering every poke (asked for after the limit)
         assert_eq!(w.tick(gui(1_000, 0, 1, 1, 0, 100)), Act::Nothing);
-        assert_eq!(w.tick(gui(2_700, 0, 1, 1, 0, 100)), Act::Poke);
-        assert_eq!(w.tick(gui(2_800, 0, 2, 2, 2_750, 2_760)), Act::Nothing);
-        assert_eq!(w.tick(gui(5_300, 0, 2, 2, 2_750, 2_760)), Act::Poke);
-        // a poke not answered: a stall at the limit after the last frame, once
-        assert_eq!(w.tick(gui(7_700, 0, 2, 2, 2_750, 2_760)), Act::Nothing);
+        assert_eq!(w.tick(gui(5_100, 0, 1, 1, 0, 100)), Act::Poke);
+        assert_eq!(w.tick(gui(5_200, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
+        assert_eq!(w.tick(gui(10_200, 0, 2, 2, 5_150, 5_160)), Act::Poke);
+        // a poke not answered for the limit: a stall, once
+        assert_eq!(w.tick(gui(15_100, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
         assert!(matches!(
-            w.tick(gui(7_800, 0, 2, 2, 2_750, 2_760)),
+            w.tick(gui(15_300, 0, 2, 2, 5_150, 5_160)),
             Act::Stall(_, true)
         ));
-        assert_eq!(w.tick(gui(25_300, 0, 2, 2, 2_750, 2_760)), Act::Nothing);
+        assert_eq!(w.tick(gui(25_300, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
         assert_eq!(
             w.tick(gui(26_000, 0, 3, 3, 25_900, 25_950)),
-            Act::Recovered(23_240)
+            Act::Recovered(20_840)
         );
         // a long frame: a stall, a warning only within 10 minutes
         assert_eq!(w.tick(gui(27_000, 1, 4, 3, 26_000, 25_950)), Act::Nothing);
@@ -5020,7 +5020,7 @@ mod tests {
         ));
         // a poke outstanding across a stop
         let mut w = Watch::new(Duration::from_secs(5));
-        assert_eq!(w.tick(gui(3_000, 0, 1, 1, 0, 100)), Act::Poke);
+        assert_eq!(w.tick(gui(5_200, 0, 1, 1, 0, 100)), Act::Poke);
         w.resumed(12_000);
         assert_eq!(w.tick(gui(12_100, 0, 1, 1, 0, 100)), Act::Nothing);
         // a closed window: nothing at all

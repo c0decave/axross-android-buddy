@@ -1580,8 +1580,8 @@ name, without stacks):
 [System.Threading.EventWaitHandle]::OpenExisting('Local\axross-android-buddy-diag-<pid>').Set()
 ```
 
-When the window stops answering for 5 seconds (a frame that does not end, or a frame asked for
-that does not come), the program writes one such dump by itself and a warning to `buddy.log`;
+When the window stops answering - a frame that does not end for 5 seconds, or, after 5 quiet
+seconds, a frame asked for that does not come within 5 more - the program writes one such dump by itself and a warning to `buddy.log`;
 once per hang. `AXROSS_DIAG_STALL_SECS=N` changes the 5 seconds (`0`: off). A program stopped
 (Ctrl+Z, a debugger) is not taken for a hang, and watching ends when the window closes.
 

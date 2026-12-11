@@ -1566,8 +1566,11 @@ no message, notification or clipboard text, contact names, phone numbers, typed 
 contents: thread names, the program's own step names and code addresses; the home folder is
 written as `~`.
 
-**The window hangs?** Write every thread into `crash.log`; the program goes on. The program's own threads come with
-their stacks; threads of libraries are never interrupted, only listed with their state:
+**The window hangs?** Write every thread into `crash.log`, and the program goes on. The
+window's thread comes with its stack; the program's other threads with their names, their steps
+(`phases:`) and what the system says they wait on; threads of libraries likewise. Only the
+window's thread is interrupted for its stack, so no other thread's work is disturbed (macOS:
+every thread's stack, read while it is held for a moment):
 
 ```sh
 kill -USR1 <pid>        # Linux, macOS; pgrep -f axross-android-buddy lists the pids

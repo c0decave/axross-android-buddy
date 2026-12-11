@@ -256,12 +256,26 @@ pub fn crash_log() -> Option<&'static Path> {
     STATE.get().map(|s| s.crash.as_path())
 }
 
+/// Dumps asked for and not yet written, at most.
+const MAX_REQUESTS: usize = 4;
+
+/// Queues a dump's reason - at most a few waiting: a caller faster than
+/// dumps never starves `kill -USR1` or the watchdog. False: dropped.
+fn queue_request(q: &mut Vec<String>, reason: &str) -> bool {
+    if q.len() >= MAX_REQUESTS {
+        return false;
+    }
+    q.push(reason.chars().take(200).collect());
+    true
+}
+
 /// Asks the diag thread for a dump of every thread (a menu entry's "Write
 /// diagnostics"). Returns at once.
 pub fn write_dump(reason: &str) {
     let Some(st) = STATE.get() else { return };
-    lock(&REQUESTS).push(reason.chars().take(200).collect());
-    platform::poke(st.trigger);
+    if queue_request(&mut lock(&REQUESTS), reason) {
+        platform::poke(st.trigger);
+    }
 }
 
 /// Has the watchdog ask the window for a frame this way (eframe:
@@ -393,8 +407,10 @@ fn open_private(path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
+        // (O_NONBLOCK: a FIFO put at the path never blocks the open - it
+        // fails, or is refused below as no plain file; cleared again after)
         o.mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -406,6 +422,17 @@ fn open_private(path: &Path) -> std::io::Result<File> {
     let m = f.metadata()?;
     if !m.is_file() {
         return Err(refused("not a plain file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: our own descriptor's flags.
+        unsafe {
+            let fl = libc::fcntl(f.as_raw_fd(), libc::F_GETFL);
+            if fl >= 0 {
+                libc::fcntl(f.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK);
+            }
+        }
     }
     #[cfg(unix)]
     {
@@ -448,15 +475,44 @@ fn identity(m: &fs::Metadata) -> (u64, u64) {
     }
 }
 
+/// How long a lock between processes is waited for at most (on the GUI
+/// thread - a panic there - it is only tried, never waited for).
+const LOCK_WAIT: Duration = Duration::from_millis(1500);
+static LOCK_NOTED: AtomicBool = AtomicBool::new(false);
+
 /// An exclusive lock between processes on `<path>.lock`, held while the
-/// guard lives (None: no lock could be had; the caller goes on without).
+/// guard lives. Never waited for without bound: tried for at most
+/// [`LOCK_WAIT`], then None - the caller goes on without it (the lock only
+/// guards rotation), and the log says so once.
 // gui-worker: the log writer's, the diag thread's, a panic's and init's (before the window)
 fn lock_file(path: &Path) -> Option<File> {
     let mut s = path.as_os_str().to_os_string();
     s.push(".lock");
     let f = open_private(Path::new(&s)).ok()?;
-    f.lock().ok()?;
-    Some(f)
+    let gui = GUI_TID.load(Ordering::Relaxed);
+    let wait = if gui != 0 && gui == os_tid() {
+        Duration::ZERO
+    } else {
+        LOCK_WAIT
+    };
+    let started = Instant::now();
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Some(f),
+            Err(std::fs::TryLockError::WouldBlock) if started.elapsed() < wait => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                if !LOCK_NOTED.swap(true, Ordering::Relaxed) {
+                    log::warn!(
+                        target: "diag",
+                        "another process holds the log folder's lock: written without it (rotation may race)"
+                    );
+                }
+                return None;
+            }
+        }
+    }
 }
 
 /// `path` -> `path.1` -> ... -> `path.<keep-1>` (the oldest is overwritten;
@@ -886,6 +942,12 @@ struct Crumbs {
     /// other platforms do not read these three).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ours: AtomicBool,
+    /// A `kill -USR1` dump may interrupt it (SIGUSR2) for its stack: the
+    /// GUI thread, and threads registered with
+    /// [`register_thread_interruptible`] - their blocking calls must take
+    /// EINTR.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    interruptible: AtomicBool,
     /// Its stack (Linux): the most a dump copies.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     stack_lo: AtomicUsize,
@@ -913,6 +975,7 @@ impl Crumbs {
             len: std::array::from_fn(|_| AtomicUsize::new(0)),
             since: std::array::from_fn(|_| AtomicU64::new(0)),
             ours: AtomicBool::new(false),
+            interruptible: AtomicBool::new(false),
             stack_lo: AtomicUsize::new(0),
             stack_hi: AtomicUsize::new(0),
             started: AtomicU64::new(0),
@@ -1092,6 +1155,7 @@ pub fn heartbeat() -> Frame {
     let tid = MINE
         .try_with(|c| {
             c.0.mark_ours();
+            c.0.interruptible.store(true, Ordering::Relaxed);
             c.0.tid
         })
         .unwrap_or(0);
@@ -1106,12 +1170,24 @@ pub fn heartbeat() -> Frame {
     }
 }
 
-/// Marks the calling thread as one of the tool's own: a dump (Linux) may
-/// then interrupt it for its stack. Threads of libraries (audio, graphics
-/// drivers, runtimes) are never interrupted, only listed; the GUI thread is
-/// marked by [`heartbeat`].
+/// Marks the calling thread as one of the tool's own: a dump lists it with
+/// its phases and the kernel's view, under its full name - it is never
+/// interrupted (its blocking calls need not take EINTR). Threads of
+/// libraries are only listed; the GUI thread is marked by [`heartbeat`].
 pub fn register_thread() {
     let _ = MINE.try_with(|c| c.0.mark_ours());
+}
+
+/// As [`register_thread`], and a `kill -USR1` dump (Linux) also interrupts
+/// it with SIGUSR2 for its stack. Only for a thread whose every blocking
+/// call retries on EINTR: std's and crossbeam's waits, file reads and
+/// sleeps do; raw `poll`/`epoll_wait`, `select`, and socket reads with a
+/// timeout (`SO_RCVTIMEO`) return EINTR to the caller (signal(7)).
+pub fn register_thread_interruptible() {
+    let _ = MINE.try_with(|c| {
+        c.0.mark_ours();
+        c.0.interruptible.store(true, Ordering::Release);
+    });
 }
 
 static GUI_CLOSED: AtomicBool = AtomicBool::new(false);
@@ -1299,17 +1375,27 @@ fn diag_thread(stall: Option<Duration>) {
     platform::diag_thread_start();
     let mut watch = stall.map(Watch::new);
     let mut last_usr1: Option<Instant> = None;
+    // (a kill -USR1 within a second of the last dump: written when the
+    // second is over, not dropped)
+    let mut usr1_pending = false;
     let mut tick = Instant::now();
     loop {
-        let usr1 = platform::wait(TICK_MS);
-        let gap = tick.elapsed().as_millis();
-        if usr1 && last_usr1.is_none_or(|t| t.elapsed() >= USR1_EVERY) {
+        usr1_pending |= platform::wait(TICK_MS);
+        let mut gap = tick.elapsed().as_millis();
+        let dumps = Instant::now();
+        if usr1_pending && last_usr1.is_none_or(|t| t.elapsed() >= USR1_EVERY) {
+            usr1_pending = false;
             last_usr1 = Some(Instant::now());
             guarded(|| dump(platform::TRIGGER_NAME, Scope::All));
         }
         let asked = std::mem::take(&mut *lock(&REQUESTS));
         for reason in asked {
             guarded(|| dump(&reason, Scope::All));
+        }
+        // (a stop during a long dump is a gap too)
+        let took = dumps.elapsed().as_millis();
+        if took > FROZEN_MS {
+            gap = gap.max(took);
         }
         if let Some(w) = watch.as_mut() {
             if gap > FROZEN_MS {
@@ -1652,8 +1738,16 @@ mod unix {
     }
 
     /// The diag thread: the one thread SIGUSR1 is delivered to.
+    /// The diag thread: SIGUSR1 stays blocked in it too, but for its waits
+    /// on the pipe ([`wait`]). (Linux: no timer slack, so an interrupted
+    /// sleep never grows.)
     pub fn diag_thread_start() {
-        usr1_mask(libc::SIG_UNBLOCK);
+        usr1_mask(libc::SIG_BLOCK);
+        #[cfg(target_os = "linux")]
+        // SAFETY: a plain prctl on the calling thread.
+        unsafe {
+            libc::prctl(libc::PR_SET_TIMERSLACK, 1, 0, 0, 0);
+        }
     }
 
     /// Starts a helper thread from the diag thread with SIGUSR1 blocked, as
@@ -1718,21 +1812,38 @@ mod unix {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: poll on one pollfd, then reads into a local buffer.
+        // SIGUSR1 is unblocked only while the diag thread waits here: a
+        // flood of it is one pending signal the rest of the time, never a
+        // stream of interrupted sleeps (Linux: ppoll's mask, atomically;
+        // elsewhere unblock - poll - block, the byte stays in the pipe).
+        // SAFETY: poll on one pollfd, then one read into a local buffer.
         unsafe {
-            if libc::poll(&mut p, 1, ms as c_int) <= 0 {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let ready = {
+                let mut mask: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_SETMASK, std::ptr::null(), &mut mask);
+                libc::sigdelset(&mut mask, libc::SIGUSR1);
+                let ts = libc::timespec {
+                    tv_sec: (ms / 1000) as libc::time_t,
+                    tv_nsec: ((ms % 1000) * 1_000_000) as _,
+                };
+                libc::ppoll(&mut p, 1, &ts, &mask)
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "android")))]
+            let ready = {
+                usr1_mask(libc::SIG_UNBLOCK);
+                let r = libc::poll(&mut p, 1, ms as c_int);
+                usr1_mask(libc::SIG_BLOCK);
+                r
+            };
+            if ready <= 0 {
+                // (EINTR: the handler wrote its byte - read it next time)
                 return false;
             }
-            let mut usr1 = false;
-            let mut buf = [0u8; 64];
-            loop {
-                let n = libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len());
-                if n <= 0 {
-                    break;
-                }
-                usr1 |= buf[..n as usize].contains(&b'U');
-            }
-            usr1
+            // (one read, never a drain a flood keeps going)
+            let mut buf = [0u8; 4096];
+            let n = libc::read(fd, buf.as_mut_ptr() as *mut c_void, buf.len());
+            n > 0 && buf[..n as usize].contains(&b'U')
         }
     }
 
@@ -1990,6 +2101,19 @@ mod platform {
         );
         if !CAPTURE.load(Ordering::Relaxed) {
             return Err("SIGUSR2 is taken: no stacks");
+        }
+        // (a library may have put its own SIGUSR2 handler since: then it
+        // would get our signals - looked at before every capture)
+        // SAFETY: reads the disposition only.
+        let still_ours = unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(SIG, std::ptr::null(), &mut old) == 0
+                && old.sa_sigaction
+                    == on_capture as extern "C" fn(c_int, *mut libc::siginfo_t, *mut c_void)
+                        as usize
+        };
+        if !still_ours {
+            return Err("SIGUSR2 has another handler now: no stacks");
         }
         if BROKEN.load(Ordering::Relaxed) {
             return Err("stacks are off: an earlier capture never finished");
@@ -3086,14 +3210,17 @@ mod platform {
             };
             let state = kernel_state(t);
             let ours = crumbs.get(&t).filter(|c| c.ours.load(Ordering::Acquire));
-            let asked = match scope {
-                Scope::All => true,
+            let asked = |c: &Crumbs| match scope {
+                Scope::All => c.interruptible.load(Ordering::Acquire),
                 Scope::Gui(g) => g == t,
             };
             let frames = match ours {
                 _ if t == me => Err("this thread writes the dump"),
                 None => Err("not one of ours: not interrupted, the kernel's view only"),
-                Some(_) if !asked => Err("not interrupted for this dump"),
+                Some(c) if !c.interruptible.load(Ordering::Acquire) => {
+                    Err("one of ours, never interrupted: the kernel's view and its phases")
+                }
+                Some(c) if !asked(c) => Err("not interrupted for this dump"),
                 // (a thread of ours that ended, its id now another thread's)
                 Some(c) if c.started.load(Ordering::Relaxed) != thread_start(t) => {
                     Err("not one of ours (any more): not interrupted, the kernel's view only")
@@ -3889,6 +4016,11 @@ mod tests {
             "epipe" => child_epipe(&dir),
             "survive" => child_survive(&dir),
             "busy" => child_busy(&dir),
+            "fifo" => child_fifo(&dir),
+            #[cfg(unix)]
+            "flood" => child_flood(&dir),
+            #[cfg(target_os = "linux")]
+            "usr2" => child_usr2(&dir),
             #[cfg(target_os = "linux")]
             "stale" => child_stale(&dir),
             other => panic!("unknown scenario {other}"),
@@ -3943,7 +4075,7 @@ mod tests {
         let t = std::thread::Builder::new()
             .name("diag-blocked".into())
             .spawn(move || {
-                register_thread();
+                register_thread_interruptible();
                 parked(&l2);
             })
             .unwrap();
@@ -3972,6 +4104,89 @@ mod tests {
         drop(held);
         t.join().unwrap();
         say(&format!("survived {ok}"));
+    }
+
+    /// init with FIFOs at crash.log and the log's path: it must return.
+    fn child_fifo(dir: &Path) {
+        let started = Instant::now();
+        init(child_config(dir, None));
+        log::info!("after init");
+        flush();
+        say(&format!("init {}", started.elapsed().as_millis()));
+    }
+
+    /// One registered (interruptible) thread blocked on a lock, then the
+    /// parent's flood of kill -USR1; after it, a dump asked for must come
+    /// within 2 s.
+    #[cfg(unix)]
+    fn child_flood(dir: &Path) {
+        init(child_config(dir, None)).unwrap();
+        let lock = Arc::new(Mutex::new(()));
+        let held = lock.lock().unwrap();
+        let l2 = Arc::clone(&lock);
+        let t = std::thread::Builder::new()
+            .name("diag-blocked".into())
+            .spawn(move || {
+                register_thread_interruptible();
+                parked(&l2);
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        say("ready");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
+        let started = Instant::now();
+        write_dump("after the flood");
+        let mut took = None;
+        while started.elapsed() < Duration::from_secs(10) {
+            let c = crash_text(dir);
+            if let Some(at) = c.find("thread dump (after the flood)")
+                && c[at..].contains("=== end of thread dump ===")
+            {
+                took = Some(started.elapsed().as_millis());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
+        t.join().unwrap();
+        say(&format!("after {}", took.map_or(-1, |t| t as i64)));
+    }
+
+    /// A library puts its own SIGUSR2 handler after init: a dump must not
+    /// signal it.
+    #[cfg(target_os = "linux")]
+    fn child_usr2(dir: &Path) {
+        extern "C" fn theirs(_: std::ffi::c_int) {}
+        init(child_config(dir, None)).unwrap();
+        let lock = Arc::new(Mutex::new(()));
+        let held = lock.lock().unwrap();
+        let l2 = Arc::clone(&lock);
+        let t = std::thread::Builder::new()
+            .name("diag-blocked".into())
+            .spawn(move || {
+                register_thread_interruptible();
+                parked(&l2);
+            })
+            .unwrap();
+        // SAFETY: a plain handler that does nothing.
+        unsafe {
+            libc::signal(
+                libc::SIGUSR2,
+                theirs as extern "C" fn(std::ffi::c_int) as usize,
+            )
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        write_dump("their SIGUSR2");
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(10)
+            && !crash_text(dir).contains("=== end of thread dump ===")
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(held);
+        t.join().unwrap();
+        say("done");
     }
 
     /// Frames of 12 ms every 16 ms for 9 s (the parent stops the process
@@ -4018,6 +4233,7 @@ mod tests {
         let mut c = Crumbs::new();
         c.tid = poll_tid;
         c.ours.store(true, Ordering::Release);
+        c.interruptible.store(true, Ordering::Release);
         c.started.store(12_345, Ordering::Relaxed);
         let (lo, hi) = platform::stack_bounds();
         c.stack_lo.store(lo, Ordering::Relaxed);
@@ -4159,11 +4375,23 @@ mod tests {
         let blocked = std::thread::Builder::new()
             .name("diag-blocked".into())
             .spawn(move || {
-                register_thread();
+                register_thread_interruptible();
                 parked(&l2);
             })
             .unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        // (one of ours, registered without interruption: listed, never signalled)
+        let s3 = Arc::clone(&stop);
+        let listed = std::thread::Builder::new()
+            .name("diag-listed".into())
+            .spawn(move || {
+                register_thread();
+                let _p = phase("listed work");
+                while !s3.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            })
+            .unwrap();
         let s2 = Arc::clone(&stop);
         let sleeper = std::thread::Builder::new()
             .name("diag-sleeper".into())
@@ -4196,6 +4424,7 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         blocked.join().unwrap();
         sleeper.join().unwrap();
+        listed.join().unwrap();
         #[cfg(unix)]
         {
             end_foreign(&stop, foreign, wr);
@@ -4244,7 +4473,7 @@ mod tests {
         let worker = std::thread::Builder::new()
             .name("diag-worker".into())
             .spawn(move || {
-                register_thread();
+                register_thread_interruptible();
                 while !s2.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -4434,6 +4663,10 @@ mod tests {
             blocked.contains("phases: waiting for the lock"),
             "{blocked}"
         );
+        let listed = section("diag-listed");
+        assert!(listed.contains("phases: listed work"), "{listed}");
+        #[cfg(target_os = "linux")]
+        assert!(listed.contains("never interrupted"), "{listed}");
         let sleeper = section("diag-sleeper");
         let _ = section("diag");
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4725,6 +4958,143 @@ mod tests {
             t.ends_with(&format!("{sign}{:02}{:02}", a / 3600, a % 3600 / 60)),
             "{t}"
         );
+    }
+
+    #[cfg(unix)]
+    fn mkfifo(p: &Path) {
+        let c = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `f` on a thread of its own: done within `limit`, or the test fails.
+    fn within<T: Send + 'static>(limit: Duration, f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(limit).expect("it hung")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_at_a_log_path_never_hangs() {
+        let dir = temp("fifo");
+        make_private_dir(&dir).unwrap();
+        for name in ["crash.log", "t.log", "y.log.lock"] {
+            mkfifo(&dir.join(name));
+        }
+        let d = dir.clone();
+        within(Duration::from_secs(5), move || {
+            assert!(open_private(&d.join("crash.log")).is_err());
+            append_capped(&d.join("crash.log"), "x\n", 1000);
+            let mut f = RotatingFile::new(d.join("t.log"), 1000, 3);
+            f.write("line\n");
+            // (its lock a FIFO: written without the lock)
+            append_capped(&d.join("y.log"), "y\n", 1000);
+        });
+        assert_eq!(fs::read_to_string(dir.join("y.log")).unwrap(), "y\n");
+        // (and init itself, with FIFOs at crash.log and its log)
+        let dir2 = temp("fifo-init");
+        make_private_dir(&dir2).unwrap();
+        mkfifo(&dir2.join("crash.log"));
+        mkfifo(&dir2.join("diag-test.log"));
+        let mut child = spawn_child("fifo", &dir2);
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let (ms, _out) = within(Duration::from_secs(10), move || {
+            let ms: u128 = read_until(&mut out, "init").parse().unwrap();
+            // (kept open: the child's last lines must not meet a closed pipe)
+            (ms, out)
+        });
+        assert!(ms < 3000, "init took {ms} ms");
+        assert!(child.wait().unwrap().success());
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir2);
+    }
+
+    #[test]
+    fn a_lock_held_elsewhere_is_waited_for_a_while_only() {
+        let dir = temp("lockheld");
+        make_private_dir(&dir).unwrap();
+        // (another process's lock: another open of the lock file)
+        let held = open_private(&dir.join("c.log.lock")).unwrap();
+        held.lock().unwrap();
+        let d = dir.clone();
+        let took = within(Duration::from_secs(5), move || {
+            let started = Instant::now();
+            append_capped(&d.join("c.log"), "written\n", 1000);
+            started.elapsed()
+        });
+        assert!(
+            took >= LOCK_WAIT && took < LOCK_WAIT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.join("c.log")).unwrap(), "written\n");
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dumps_asked_for_are_capped() {
+        let mut q = Vec::new();
+        for i in 0..10 {
+            let kept = queue_request(&mut q, &format!("r{i}"));
+            assert_eq!(kept, i < MAX_REQUESTS);
+        }
+        assert_eq!(q.len(), MAX_REQUESTS);
+    }
+
+    /// 30 s of `kill -USR1` as fast as two threads can send it; then a dump
+    /// asked for comes within 2 s (an interrupted sleep never grows).
+    #[cfg(unix)]
+    #[test]
+    fn a_long_usr1_flood_never_starves_the_diag_thread() {
+        let dir = temp("flood");
+        let mut child = spawn_child("flood", &dir);
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        assert_eq!(read_until(&mut out, "ready"), "");
+        let pid = child.id() as libc::pid_t;
+        let stop = Arc::new(AtomicBool::new(false));
+        let flooders: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        // SAFETY: a signal to our own child.
+                        unsafe { libc::kill(pid, libc::SIGUSR1) };
+                    }
+                })
+            })
+            .collect();
+        std::thread::sleep(Duration::from_secs(30));
+        stop.store(true, Ordering::Relaxed);
+        for f in flooders {
+            f.join().unwrap();
+        }
+        let mut stdin = child.stdin.take().unwrap();
+        let _ = writeln!(stdin, "go");
+        drop(stdin);
+        let ms: i64 = read_until(&mut out, "after").parse().unwrap();
+        assert!(
+            (0..2000).contains(&ms),
+            "the dump after the flood took {ms} ms"
+        );
+        assert!(child.wait().unwrap().success());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sigusr2_taken_later_is_never_used() {
+        let dir = temp("usr2");
+        let mut child = spawn_child("usr2", &dir);
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        assert_eq!(read_until(&mut out, "done"), "");
+        assert!(child.wait().unwrap().success());
+        let crash = crash_text(&dir);
+        assert!(crash.contains("SIGUSR2 has another handler now"), "{crash}");
+        assert!(!crash.contains("    #0 "), "{crash}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn gui_run(scenario: &str) -> (String, String, u32) {

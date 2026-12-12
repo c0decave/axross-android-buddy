@@ -54,6 +54,9 @@ fn env(flash_ms: u64) -> Env {
 }
 
 fn write_state(path: &PathBuf, devices: serde_json::Value, flash_ms: u64) {
+    // (the fake fastboot's lock: the app's watcher runs it meanwhile)
+    let lock = std::fs::File::create(format!("{}.lock", path.display())).unwrap();
+    lock.lock().unwrap();
     let old: serde_json::Value = std::fs::read(path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())

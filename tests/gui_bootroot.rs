@@ -60,7 +60,16 @@ fn env() -> Env {
     Env { dir, state }
 }
 
+/// The fake fastboot's lock (its runs, the app's watcher among them, and
+/// the test's own changes of the state one at a time).
+fn fb_lock(e: &Env) -> std::fs::File {
+    let lock = std::fs::File::create(format!("{}.lock", e.state.display())).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
 fn fb_state(e: &Env, vars: serde_json::Value) {
+    let _lock = fb_lock(e);
     let old: serde_json::Value = std::fs::read(&e.state)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -471,6 +480,7 @@ fn the_wizards_in_the_window() {
     wizard(&mut h).serial = "PX7".into();
     {
         // (the phone's boot images, as fastbootd's fetch gives them)
+        let _lock = fb_lock(&e);
         let mut st = fb_read(&e);
         st["devices"][0]["images"] = json!({
             "boot_a": hex(&boot_img("boot")),

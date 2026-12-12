@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 
 fn main() {
     let path = std::env::var("FAKE_FASTBOOT_STATE").expect("FAKE_FASTBOOT_STATE");
+    // (one run at a time: the app's watcher runs `devices` every few
+    // seconds, and a run that read the state before a `flash` wrote it
+    // back would undo the flash - CI macOS, version-baseband)
+    let lock = std::fs::File::create(format!("{path}.lock")).expect("the state's lock file");
+    lock.lock().expect("the state's lock");
     let mut state: Value = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -17,6 +22,7 @@ fn main() {
     let tmp = format!("{path}.tmp{}", std::process::id());
     std::fs::write(&tmp, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
     std::fs::rename(&tmp, &path).unwrap();
+    drop(lock);
     std::process::exit(code);
 }
 

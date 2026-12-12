@@ -312,18 +312,19 @@ fn a_view_notices_a_silent_phone_and_ends() {
         l.set_flow(Dir::Down, Flow::Stop);
         l.set_flow(Dir::Up, Flow::Hold);
     }
-    let t = Instant::now();
     wait(Duration::from_secs(12), "the stale picture said", &|i| {
         i.notice
             .as_deref()
             .is_some_and(|n| n.contains("no answer from the phone"))
     });
     // (stale once the heartbeat's PING went unanswered: 3.5 s -
-    // confirmation review M3 - never at the first quiet moment)
+    // confirmation review M3 - never at the first quiet moment; the
+    // silence counts from the last bytes the view got, which on a slow
+    // runner can be well before the flow was stopped)
+    let quiet = sock.quiet_down_for().expect("the picture came");
     assert!(
-        t.elapsed() >= Duration::from_secs(3) && t.elapsed() < Duration::from_secs(6),
-        "said stale at {:?}",
-        t.elapsed()
+        quiet >= Duration::from_secs(3) && quiet < Duration::from_secs(6),
+        "said stale after {quiet:?} of silence"
     );
     assert!(h.send(ViewCmd::Touch(
         axross_android_buddy::link::TouchPhase::Down,

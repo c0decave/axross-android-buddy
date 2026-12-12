@@ -107,6 +107,9 @@ pub struct Link {
     pub head: Mutex<Vec<u8>>,
     pub up_bytes: AtomicU64,
     pub down_bytes: AtomicU64,
+    /// When the last bytes went on to the client (a test of a heartbeat
+    /// counts its silence from here, not from when it stopped the flow).
+    last_down: Mutex<Option<Instant>>,
     cut_after: Mutex<Option<(Dir, u64, Cut)>>,
 }
 
@@ -128,6 +131,11 @@ impl Link {
             Dir::Up => self.up.store(f as u8, Ordering::SeqCst),
             Dir::Down => self.down.store(f as u8, Ordering::SeqCst),
         }
+    }
+
+    /// How long since the last bytes went on to the client (None: none yet).
+    pub fn quiet_down_for(&self) -> Option<Duration> {
+        self.last_down.lock().unwrap().map(|t| t.elapsed())
     }
 
     pub fn is_dead(&self) -> bool {
@@ -369,6 +377,7 @@ fn accept(i: &Arc<Inner>, client: TcpStream) {
         head: Mutex::new(Vec::new()),
         up_bytes: AtomicU64::new(0),
         down_bytes: AtomicU64::new(0),
+        last_down: Mutex::new(None),
         cut_after: Mutex::new(f.cut_after),
     });
     i.links.lock().unwrap().push(link.clone());
@@ -561,6 +570,9 @@ fn writer(l: &Link, i: &Inner, d: Dir, mut dst: TcpStream, rx: Receiver<(Instant
                 return;
             }
             counter.fetch_add(c.len() as u64, Ordering::SeqCst);
+            if d == Dir::Down {
+                *l.last_down.lock().unwrap() = Some(Instant::now());
+            }
             if let Some(gap) = trickle {
                 thread::sleep(gap);
             } else if let Some(bps) = f.bandwidth {

@@ -151,13 +151,21 @@ fn window(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> 
         .with_context_setup(system_fonts)
         .wgpu()
         // (the real window: eframe's app, as main.rs starts it)
-        .build_eframe(move |cc| Window {
-            app: App::with_settings(
+        .build_eframe(move |cc| {
+            let mut app = App::with_settings(
                 &cc.egui_ctx,
                 Adb::new(Server::new(addr).unwrap()),
                 home,
                 Default::default(),
-            ),
+            );
+            // (the local cache as a user has it, its key in a keyring of
+            // the run's own - never this computer's keyring; the files in
+            // the run's folder)
+            app.cache = buddy_cache::Cache::new(
+                axross_android_buddy::cache::root(),
+                buddy_cache::keyring::Memory::new(),
+            );
+            Window { app }
         })
 }
 
@@ -377,6 +385,10 @@ fn prepare(h: &mut Harness<'_, State>, theme: &str, shot: Shot) {
             h.get_by_label_contains("Lena Fischer").click();
             steps_until(h, "the conversation", |a| {
                 session(a).messages.messages.len() > 4
+            });
+            // (the whole thread: from the local cache it lands in parts)
+            steps_until(h, "the whole conversation", |a| {
+                session(a).messages.messages.len() >= 8
             });
         }
         Shot::Companion => {

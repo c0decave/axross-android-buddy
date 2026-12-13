@@ -149,6 +149,17 @@ pub enum EditorOut {
     Refresh(Vec<u8>),
 }
 
+thread_local! {
+    /// The last copy or cut as text in any editor (the window's thread
+    /// only): the text put on the clipboard and the bytes it stands for -
+    /// a paste of that text, in this editor or another file's, pastes
+    /// these bytes (review 1 M3: the text is lossy, CRLF comes back as
+    /// LF; a cut in one file pasted into another lost its bytes while the
+    /// bytes were kept by the editor they were cut from).
+    static CLIP: std::cell::RefCell<Option<(String, Vec<u8>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn next_id() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -202,10 +213,6 @@ pub struct Editor {
     goto: Option<String>,
     /// The go-to field takes the keyboard (Ctrl+G, the button: review 2 H3).
     goto_focus: bool,
-    /// The last copy or cut as text: the text put on the clipboard and the
-    /// bytes it stands for - a paste of that text pastes these bytes
-    /// (review 1 M3: the text is lossy, CRLF comes back as LF).
-    clip: Option<(String, Vec<u8>)>,
     saving: Option<Saving>,
     pub conflict: Option<Conflict>,
     /// The shell user may not write there: why, and whether the phone has su.
@@ -280,7 +287,6 @@ impl Editor {
             },
             goto: None,
             goto_focus: false,
-            clip: None,
             saving: None,
             conflict: None,
             denied: None,
@@ -556,7 +562,6 @@ impl Editor {
                 self.anchor = None;
                 self.low = false;
                 self.half = None;
-                self.clip = None;
                 self.text_cursor = None;
                 self.text_anchor = None;
                 self.win = 0;
@@ -576,6 +581,7 @@ impl Editor {
         result: Result<buddy_device::edit::Saved, EditError>,
     ) {
         self.saving = None;
+        let saved_ok = result.is_ok();
         match result {
             Ok(s) => {
                 if copy {
@@ -651,7 +657,10 @@ impl Editor {
                 self.note = Some((format!("Not saved: {e}."), true));
             }
         }
-        if !matches!(self.note, Some((_, false))) || self.conflict.is_some() {
+        // ("Save and close" holds for the save it started: one that did
+        // not go through - cancelled too - leaves the editor open, and a
+        // later plain save does not close it)
+        if !saved_ok {
             self.close_after_save = false;
         }
         // (closed while the save ran, and it did not save: shown again,
@@ -927,11 +936,11 @@ impl Editor {
         // of this text here pastes the bytes themselves - review 1 M3)
         let t = String::from_utf8_lossy(b).into_owned();
         let lost = std::str::from_utf8(b).is_err();
-        self.clip = Some((t.clone(), b.to_vec()));
+        CLIP.with(|c| *c.borrow_mut() = Some((t.clone(), b.to_vec())));
         self.note = Some(if lost {
             (
                 format!(
-                    "Copied {n} bytes as text: the bytes that are no UTF-8 became U+FFFD in it (a paste here keeps them; elsewhere use Copy as hex)."
+                    "Copied {n} bytes as text: the bytes that are no UTF-8 became U+FFFD in it (a paste in buddy's editor keeps them; elsewhere use Copy as hex)."
                 ),
                 true,
             )
@@ -2272,11 +2281,12 @@ impl Editor {
         // (a paste of what was copied here as text: its own bytes -
         // the clipboard's text lost the ones that are no UTF-8, and a
         // CRLF came back as LF: review 1 M3)
-        let mine = self
-            .clip
-            .as_ref()
-            .filter(|(c, _)| *c == t || c.replace("\r\n", "\n") == t)
-            .map(|(_, b)| b.clone());
+        let mine = CLIP.with(|c| {
+            c.borrow()
+                .as_ref()
+                .filter(|(c, _)| *c == t || c.replace("\r\n", "\n") == t)
+                .map(|(_, b)| b.clone())
+        });
         if let Some(b) = mine {
             self.paste_bytes(&b);
         } else if hex {
@@ -2348,6 +2358,14 @@ impl Editor {
                 self.buf.overwrite(self.cursor, &[b], true);
                 self.low = false;
                 self.buf.seal();
+                return;
+            }
+            // (a half-typed byte added at the end - there was none before:
+            // taken out again)
+            if self.low && self.half.is_none() && self.cursor + 1 == self.buf.len() {
+                self.buf.delete(self.cursor..self.cursor + 1);
+                self.low = false;
+                self.follow_cursor();
                 return;
             }
             self.move_to(self.cursor.saturating_sub(1), false);
@@ -2818,7 +2836,7 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_saved_ends_root_mode_and_a_shorter_text_keeps_the_cursor_in() {
+    fn small_state_slips_a_copy_ends_root_mode_a_cancelled_save_and_close_a_half_byte_at_the_end() {
         // (root mode was chosen for the file, not for the copy the editor
         // shows after "Save mine as a copy")
         let mut e = editor(b"abc");
@@ -2843,6 +2861,32 @@ mod tests {
             expect: None,
         };
         assert_eq!(e.how_for(&to), How::Shell);
+        // ("Save and close", the save cancelled: a later save closes nothing)
+        let mut e = editor(b"abc");
+        e.cursor = 0;
+        e.type_hex(4);
+        e.close_after_save = true;
+        e.saving = Some(Saving {
+            since: Instant::now(),
+            done: 0,
+            total: 3,
+        });
+        e.event(EditEv::Saved {
+            state: e.buf.state(),
+            ours: String::new(),
+            copy: false,
+            result: Err(EditError::Cancelled),
+        });
+        assert!(!e.close_after_save && !e.closed && e.dirty());
+        // (overwrite mode, a half byte typed past the end: Backspace takes
+        // it out again)
+        let mut e = editor(b"\x11");
+        e.cursor = 1;
+        e.type_hex(0xA);
+        assert_eq!(e.buf.bytes(), b"\x11\xA0");
+        e.backspace();
+        assert_eq!(e.buf.bytes(), b"\x11");
+        assert_eq!(e.cursor, 1);
         // (line ends made LF in the text view: fewer bytes than where the
         // hex view's cursor was)
         let mut e = editor(b"a\r\nb\r\n");
@@ -2875,6 +2919,13 @@ mod tests {
         // another text: as its UTF-8
         e.paste_text("ok", false);
         assert!(e.buf.bytes().ends_with(b"ok"));
+        // (cut in one file, pasted into another: the same bytes there -
+        // the other editor got the lossy text, EF BF BD for FF and 80)
+        let mut other = editor(b"");
+        other.insert = true;
+        other.col = Col::Ascii;
+        other.paste_text(&t.replace("\r\n", "\n"), false);
+        assert_eq!(other.buf.bytes(), b"\xFF\x00\x0D\x0A\x80");
     }
 
     #[test]

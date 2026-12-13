@@ -640,7 +640,15 @@ impl FilesPane {
 
     /// Opens the phone's file in the editor (shown; one editor a file).
     pub fn open_editor(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
-        if let Some(e) = self.editors.iter().find(|e| !e.closing && e.shows(&path)) {
+        // (one closed while its save runs is this file's editor still:
+        // shown again - a second one's open would take the save's
+        // temporary file for one left behind and remove it)
+        if let Some(e) = self
+            .editors
+            .iter_mut()
+            .find(|e| !e.closed && e.shows(&path))
+        {
+            e.closing = false;
             self.shown_editor = Some(e.id);
             return;
         }

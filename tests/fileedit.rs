@@ -852,6 +852,18 @@ fn root_mode_looks_as_root_where_the_shell_user_cannot_search() {
         file(&ph, b"/system/etc/new.conf").as_deref(),
         Some(&b"x=1\n"[..])
     );
+    // (a new file made as root is 0644 as one made by the shell user - not
+    // the private copy's 0600, which nothing but root reads)
+    assert!(
+        ph.lock()
+            .unwrap()
+            .perm_ops
+            .iter()
+            .any(|o| o.starts_with("chmod 644 ")
+                && o.contains("/system/etc/.new.conf.buddy-edit-")),
+        "{:?}",
+        ph.lock().unwrap().perm_ops
+    );
     // a taken name is seen too (not a hidden temporary file left there)
     assert_eq!(
         edit::create(

@@ -938,6 +938,58 @@ fn rv1_close_during_a_save_that_then_fails_drops_the_edit() {
 }
 
 #[test]
+fn a_file_opened_again_while_its_closed_editor_saves_shows_that_editor() {
+    // (a second editor's open swept the running save's temporary file
+    // away as "left by an interrupted save": the save failed, and the file
+    // was open twice)
+    let f = FakeServer::start();
+    let mut p = phone();
+    p.files.insert(
+        b"/sdcard/Download/two.bin".to_vec(),
+        Node::file(&vec![b'o'; 2 << 20]),
+    );
+    let id = f.add_phone("REOP", p);
+    let mut h = harness(f.addr, tmpdir("reop"));
+    ready(&mut h, b"/sdcard/Download", "two.bin");
+    edit(&mut h, "two.bin");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Home);
+    steps(&mut h, 2);
+    typed(&mut h, "4");
+    typed(&mut h, "1");
+    f.phone(id).lock().unwrap().stall_send_at = Some((256 << 10, 1500));
+    save(&mut h);
+    until(&mut h, "saving", |h| editor(h).saving());
+    h.get_by_label("Close").click();
+    steps(&mut h, 3);
+    h.query_all_by_label("Close").last().unwrap().click();
+    steps(&mut h, 3);
+    assert!(session(&h).files.shown_editor.is_none(), "hidden");
+    {
+        let a = app_mut(&mut h);
+        let jobs = a.jobs.clone();
+        let key = a.selected.clone().unwrap();
+        let s = a.sessions.get_mut(&key).unwrap();
+        let dev = s.device.clone().unwrap();
+        s.files
+            .open_editor(&jobs, &key, &dev, b"/sdcard/Download/two.bin".to_vec());
+    }
+    steps(&mut h, 3);
+    assert_eq!(session(&h).files.editors.len(), 1, "one editor a file");
+    assert!(editor(&h).saving() || !editor(&h).dirty());
+    until(&mut h, "the save ended", |h| {
+        session(h).files.editors.iter().all(|e| !e.saving())
+    });
+    assert_eq!(
+        phone_file(&f, id, b"/sdcard/Download/two.bin").unwrap()[0],
+        0x41,
+        "the save went through"
+    );
+    // (shown again by the user: it stays open, saved)
+    assert_eq!(session(&h).files.editors.len(), 1);
+    assert!(!editor(&h).dirty());
+}
+
+#[test]
 fn rv2_close_during_a_save_whose_last_look_fails() {
     // (review 2 M1 = R6: the file's time moved - Err(Changed))
     let f = FakeServer::start();

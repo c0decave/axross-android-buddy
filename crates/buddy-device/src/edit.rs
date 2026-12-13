@@ -856,6 +856,11 @@ fn write_new(
                     c = c
                         .and(Cmd::new("chown").arg(o)?.lit("--").path(&tmp)?)
                         .and(Cmd::new("chmod").arg(m)?.lit("--").path(&tmp)?);
+                } else {
+                    // (no owner to keep - a new file: the mode asked for,
+                    // not the private copy's 0600 nothing but root reads)
+                    let m = format!("{:o}", mode & 0o777);
+                    c = c.and(Cmd::new("chmod").arg(&m)?.lit("--").path(&tmp)?);
                 }
                 if let Some(l) = &label {
                     c = c.and(Cmd::new("chcon").lit("--").arg(l)?.path(&tmp)?);
@@ -1252,11 +1257,7 @@ mod tests {
             b"/dev/block/by-name/frp",
             b"/proc/self/root/sdcard/a.txt",
         ] {
-            assert!(
-                never_edited(p).is_some(),
-                "{}",
-                String::from_utf8_lossy(p)
-            );
+            assert!(never_edited(p).is_some(), "{}", String::from_utf8_lossy(p));
         }
         for p in [
             &b"/sdcard/Download/efs"[..],
@@ -1265,11 +1266,7 @@ mod tests {
             b"/data/local/tmp/persist",
             b"/system/etc/hosts",
         ] {
-            assert!(
-                never_edited(p).is_none(),
-                "{}",
-                String::from_utf8_lossy(p)
-            );
+            assert!(never_edited(p).is_none(), "{}", String::from_utf8_lossy(p));
         }
     }
 

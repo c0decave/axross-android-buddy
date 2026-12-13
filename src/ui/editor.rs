@@ -195,6 +195,9 @@ pub struct Editor {
     text_cursor: Option<usize>,
     /// The other end of the text view's selection (a character index).
     text_anchor: Option<usize>,
+    /// The last match found: where, how long, in which bytes (a search
+    /// back from it starts before it - review 2 M3).
+    found: Option<(usize, usize, u64)>,
     find: Find,
     goto: Option<String>,
     /// The go-to field takes the keyboard (Ctrl+G, the button: review 2 H3).
@@ -270,6 +273,7 @@ impl Editor {
             text_cursor_to: None,
             text_cursor: None,
             text_anchor: None,
+            found: None,
             find: Find {
                 forward: true,
                 ..Default::default()
@@ -476,6 +480,7 @@ impl Editor {
                 self.find.busy = None;
                 match at {
                     Some((at, len)) => {
+                        self.found = Some((at, len.max(1), self.buf.state()));
                         self.select(at, len.max(1));
                         self.note = Some((format!("Found at offset 0x{at:X} ({at})."), false));
                     }
@@ -1105,10 +1110,20 @@ impl Editor {
         if self.view == View::Text
             && let Some(ci) = self.text_cursor_char()
         {
-            let b = editbuf::byte_of_char_index(&self.text, self.form, ci);
-            let a = self.text_anchor.map_or(b, |ca| {
+            let mut b = editbuf::byte_of_char_index(&self.text, self.form, ci);
+            let mut a = self.text_anchor.map_or(b, |ca| {
                 editbuf::byte_of_char_index(&self.text, self.form, ca)
             });
+            // (egui may give the selection of a match found back as its
+            // end alone: the cursor at an end of the last match, the
+            // bytes as they were - that match is the selection)
+            if a == b
+                && let Some((at, len, state)) = self.found
+                && state == self.buf.state()
+                && (b == at || b == at + len)
+            {
+                (a, b) = (at, at + len);
+            }
             if a == b {
                 self.cursor = b;
                 self.anchor = None;
@@ -1713,6 +1728,10 @@ impl Editor {
         let id = self.text_id();
         let pal = crate::theme::palette(ui.ctx());
         if let Some((a, b)) = self.text_cursor_to.take() {
+            // (known at once: egui says the cursor only while the field
+            // has the focus - a search from a button reads these)
+            self.text_anchor = Some(a);
+            self.text_cursor = Some(b);
             let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
             st.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                 egui::text::CCursor::new(a),

@@ -137,7 +137,15 @@ Still needs the companion 0.4.1.
   never leaves a cut file. Closing, reloading or quitting with unsaved
   changes asks.
 - **Root-owned and read-only places** are refused with a clear message;
-  root (`su`) only when chosen for that file and asked once more.
+  root (`su`) only when chosen for that file and asked once more. A save
+  as root keeps the file's owner, mode (owner first: setuid stays) and
+  SELinux label; a program is never saved as root.
+- **Never edited, root or not:** the phone's identity and NV places
+  (`/efs`, `/persist`, `/nvdata`, `/nvcfg`, `/data/nvram`, ...), `/dev`,
+  `/proc`, `/sys` - also through a link.
+- **Unsaved edits are never dropped unasked:** a phone that goes keeps
+  them (the same phone gets them back; another one never), quitting asks,
+  and a save that fails after Close brings the editor back.
 - No file content in the log; copies to the clipboard only when you copy.
 
 ## 0.2.2 - 2026-12-10

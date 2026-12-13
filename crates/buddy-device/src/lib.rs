@@ -5,6 +5,7 @@
 pub mod between;
 pub mod bootroot;
 pub mod cmd;
+pub mod edit;
 pub mod fileops;
 pub mod files;
 pub mod fold;

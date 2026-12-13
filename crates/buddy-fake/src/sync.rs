@@ -237,7 +237,9 @@ fn serve_open(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 let mut p = slot.phone.lock().unwrap();
                 let parent_ok = matches!(p.files.get(&parent), Some(Node::Dir { .. }));
                 let target_dir = matches!(p.files.get(&path), Some(Node::Dir { .. }));
-                if !parent_ok || target_dir {
+                // (adbd runs as the shell user: a folder only root writes in
+                // refuses it)
+                if !parent_ok || target_dir || p.root_only(&path) {
                     drop(p);
                     send_fail(peer, "Permission denied")?;
                     return Ok(());

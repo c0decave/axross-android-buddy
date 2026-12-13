@@ -18,7 +18,7 @@ Wi-Fi debugging, for Linux, macOS and Windows. Written in Rust (egui); the windo
 ## Why axross-android-buddy
 
 - **Live screen and remote control:** up to 60 H.264 pictures a second, click, drag and type, the phone's sound here.
-- **Files both ways and phone to phone:** two panes, drag and drop, moves only after a verified copy.
+- **Files both ways and phone to phone:** two panes, drag and drop, moves only after a verified copy; edit them in hex, ASCII or UTF-8.
 - **Messenger apps from the desktop:** typing stays in the field and chat it began in, files and clipboard into chats.
 - **Messages, contacts and call log:** read, send ("not sent" only with proof), export to XML, HTML, vCard and CSV.
 - **Several phones at once:** install, push, screenshot or restart on every checked phone.

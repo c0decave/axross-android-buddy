@@ -1,5 +1,6 @@
-//! The shell: one command at a time, each on a stream of its own (output
-//! and errors apart, the exit status, Cancel ends the stream).
+//! "Run command", the Shell tab's one-shot mode (before 0.3.0 the whole
+//! tab): one command at a time, each on a stream of its own (output and
+//! errors apart, the exit status, Cancel ends the stream) - for scripts.
 
 use std::collections::VecDeque;
 
@@ -22,9 +23,8 @@ pub const MAX_BYTES: usize = 64 << 20;
 pub const SHOW_CHARS: usize = 2000;
 
 #[derive(Default)]
-pub struct ShellPane {
-    input: String,
-    history: Vec<String>,
+pub struct RunPane {
+    pub input: String,
     hist_pos: Option<usize>,
     /// (text, is stderr, is the command line)
     pub lines: VecDeque<(String, bool, bool)>,
@@ -68,12 +68,11 @@ pub fn shown(t: &str) -> (std::borrow::Cow<'_, str>, bool) {
     }
 }
 
-impl ShellPane {
+impl RunPane {
     /// The history and the lines of a phone that came back (chaos BUG-10);
     /// nothing runs.
-    pub fn carry_view(&mut self, old: &ShellPane) {
+    pub fn carry_view(&mut self, old: &RunPane) {
         self.input = old.input.clone();
-        self.history = old.history.clone();
         self.lines = old.lines.clone();
         self.bytes = old.bytes;
     }
@@ -129,18 +128,16 @@ impl ShellPane {
         self.lines.push_back((text, true, false));
     }
 
-    fn run(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+    /// Runs the command typed; the command (for the history), if it ran.
+    fn run(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) -> Option<String> {
         let cmd = self.input.trim().to_owned();
         if cmd.is_empty() || self.running.is_some() {
-            return;
+            return None;
         }
         if cmd.contains('\0') {
             self.lines
                 .push_back(("(a NUL character cannot be sent)".into(), true, false));
-            return;
-        }
-        if self.history.last() != Some(&cmd) {
-            self.history.push(cmd.clone());
+            return None;
         }
         self.hist_pos = None;
         self.input.clear();
@@ -150,10 +147,29 @@ impl ShellPane {
         self.open_line = false;
         let cancel = Cancel::new();
         self.running = Some(cancel.clone());
-        ops::shell_run(jobs, key.clone(), dev.clone(), self.run, cmd, cancel);
+        ops::shell_run(
+            jobs,
+            key.clone(),
+            dev.clone(),
+            self.run,
+            cmd.clone(),
+            cancel,
+        );
+        Some(cmd)
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+    /// The mode's view; the command run this frame (for `history`, which
+    /// Up and Down walk; `keep` false: privacy mode, none is kept).
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        history: &mut Vec<String>,
+        keep: bool,
+    ) -> Option<String> {
+        let mut ran = None;
         let input_h = 36.0;
         let row_h = ui.text_style_height(&egui::TextStyle::Monospace) + 2.0;
         let pal = crate::theme::palette(ui.ctx());
@@ -203,23 +219,24 @@ impl ShellPane {
                     .desired_width(ui.available_width() - 150.0),
             );
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                self.run(jobs, key, dev);
+                ran = self.run(jobs, key, dev);
                 r.request_focus();
             }
             if r.has_focus() {
                 let (up, down) =
                     ui.input(|i| (i.key_pressed(Key::ArrowUp), i.key_pressed(Key::ArrowDown)));
-                if up && !self.history.is_empty() {
+                if up && !history.is_empty() {
                     let p = self
                         .hist_pos
-                        .map_or(self.history.len() - 1, |p| p.saturating_sub(1));
+                        .filter(|&p| p < history.len())
+                        .map_or(history.len() - 1, |p| p.saturating_sub(1));
                     self.hist_pos = Some(p);
-                    self.input = self.history[p].clone();
+                    self.input = history[p].clone();
                 }
                 if down && let Some(p) = self.hist_pos {
-                    if p + 1 < self.history.len() {
+                    if p + 1 < history.len() {
                         self.hist_pos = Some(p + 1);
-                        self.input = self.history[p + 1].clone();
+                        self.input = history[p + 1].clone();
                     } else {
                         self.hist_pos = None;
                         self.input.clear();
@@ -232,11 +249,21 @@ impl ShellPane {
                 }
                 ui.spinner();
             } else if ui.button("Run").clicked() {
-                self.run(jobs, key, dev);
+                ran = self.run(jobs, key, dev);
             }
             if ui.button("Clear").clicked() {
                 self.lines.clear();
             }
         });
+        // (privacy mode: the command ran, nothing of it is kept)
+        if !keep {
+            return None;
+        }
+        if let Some(c) = &ran
+            && history.last() != Some(c)
+        {
+            history.push(c.clone());
+        }
+        ran
     }
 }

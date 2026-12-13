@@ -18,6 +18,7 @@ own = [
     "axross-buddy-messages",
     "axross-buddy-modem",
     "axross-buddy-rt",
+    "axross-buddy-term",
     "buddy-fake",
 ]
 baseline_dir = "cargo_baseline"

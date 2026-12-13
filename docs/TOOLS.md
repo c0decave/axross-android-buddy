@@ -44,7 +44,27 @@ Freeing caches is asked: every app's (`pm trim-caches`) or one app's on Android 
 | **Logcat** | follows the log in its binary format (a message cannot fake entries), keeps 200,000 lines, filters by level, tag, text or a regular expression in linear time (no pattern can freeze the window) |
 | **Network** | the phone's sockets (`/proc/net` over ADB) with their apps, the active network, VPN and Private DNS. Addresses shown as they are: no lookups from this computer. |
 | **Certificates** | the system CA store, and with root the user store (subject, issuer, validity, key, SHA-256) |
-| **Shell** | commands with stdout and stderr apart, the exit status, cancel and history |
+| **Shell** | a real terminal since 0.3.0 ([SHELL](SHELL.md)), below; **Run command** keeps the one-shot mode: stdout and stderr apart, the exit status, cancel |
+
+### The shell (0.3.0)
+
+- **Terminals in tabs**, several per phone and several phones at once, each named by its phone, with
+  a split view. Interactive PTY sessions: `top`, `vi`, `less`, `su` and ncurses programs work.
+- **Protocol:** shell protocol v2 with window-size packets and the exit status; on a phone without
+  v2 the legacy `shell:` (said in the tab).
+- **Emulator:** its own (crate `buddy-term`, no extra crate): xterm-256color and truecolor, the
+  alternate screen, scroll regions, wide and combining characters, mouse reporting (Shift goes
+  around it), bracketed paste, the window title. Phone output can never read the clipboard or make
+  the terminal answer with its title.
+- **Keys and scrolling:** every key (both cursor modes, function keys, Ctrl, Alt); a large
+  scrollback with search (Ctrl+Shift+F), selection by word and line, copy.
+- **Root shell (su):** offered only when root is found, opened only on your click (also after a
+  reconnect), marked red. **App shell (run-as)** for a debuggable app, from the Apps tab.
+- **Pastes** with a line break or a control character ask first, every line shown whole.
+- **Dropping a file** copies it to /sdcard/Download and types its path (no Enter).
+- **Recording** to a file is opt-in and marked "● REC"; **per-phone history** only if you turn it
+  on, never in privacy mode; snippets can be saved.
+- **Display:** fonts, sizes, colour schemes (the window's themes), cursor style - default or per tab.
 
 - **The DNS observer** (the queries themselves) is a separate app, designed in
   [`android/dns-observer/SPEC.md`](../android/dns-observer/SPEC.md), not built yet.

@@ -125,6 +125,75 @@ pub struct Settings {
     /// Reduce motion (no animations): None follows the system where it
     /// says (read once at start, off the GUI thread).
     pub reduce_motion: Option<bool>,
+    /// The terminal's defaults (0.3.0, docs/SHELL.md 3.8; a tab may
+    /// override each for itself): the font ("atkinson" or "hack"), its
+    /// size (8 ..= 32), the colour scheme ("theme": the window's, a
+    /// built-in theme's id, or "xterm"), the cursor ("block", "underline",
+    /// "bar") and whether it blinks, and the scrollback's lines.
+    #[serde(deserialize_with = "lenient_string")]
+    pub shell_font: String,
+    #[serde(deserialize_with = "lenient_f32")]
+    pub shell_font_size: f32,
+    #[serde(deserialize_with = "lenient_string")]
+    pub shell_scheme: String,
+    #[serde(deserialize_with = "lenient_string")]
+    pub shell_cursor: String,
+    pub shell_cursor_blink: bool,
+    #[serde(deserialize_with = "lenient_u32")]
+    pub shell_scrollback: u32,
+    /// The shell's commands kept per phone between runs (shell-history.json
+    /// beside this file, by the phone's hash): off unless the user turns it
+    /// on; privacy mode keeps none, whatever this says.
+    pub shell_history: bool,
+    /// Saved commands, inserted into a terminal without Enter.
+    #[serde(deserialize_with = "lenient_snippets")]
+    pub shell_snippets: Vec<Snippet>,
+    /// Where a file dropped on a terminal goes on the phone.
+    #[serde(deserialize_with = "lenient_string")]
+    pub shell_drop_folder: String,
+    /// This installation's random salt for the history's phone keys
+    /// (made at the first use; review L1).
+    #[serde(deserialize_with = "lenient_string")]
+    pub shell_history_salt: String,
+    /// Ctrl+V sends ^V to the phone (vim's block selection, the shell's
+    /// quoted insert) - Ctrl+Shift+V and Shift+Insert paste then. Off: it
+    /// pastes.
+    pub shell_ctrl_v_literal: bool,
+    /// macOS: Option is Meta in a terminal (ESC and the key, as Alt on
+    /// Linux and Windows); off, Option types its own characters.
+    pub shell_option_meta: bool,
+}
+
+/// A saved command of the shell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snippet {
+    pub name: String,
+    pub text: String,
+}
+
+/// The most snippets kept, and the longest one.
+pub const MAX_SNIPPETS: usize = 100;
+pub const MAX_SNIPPET: usize = 16 * 1024;
+
+/// Snippets: entries of the wrong kind or too long are left out.
+fn lenient_snippets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Snippet>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| serde_json::from_value::<Snippet>(x.clone()).ok())
+                .filter(|s| s.name.len() <= 200 && s.text.len() <= MAX_SNIPPET)
+                .take(MAX_SNIPPETS)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+fn lenient_u32<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_u64()
+        .map(|n| n.min(u32::MAX as u64) as u32)
+        .unwrap_or(0))
 }
 
 /// How many recent folders are kept.
@@ -228,6 +297,18 @@ impl Default for Settings {
             pinned: std::collections::BTreeMap::new(),
             sims: std::collections::BTreeMap::new(),
             reduce_motion: None,
+            shell_font: "atkinson".into(),
+            shell_font_size: 14.0,
+            shell_scheme: "theme".into(),
+            shell_cursor: "block".into(),
+            shell_cursor_blink: true,
+            shell_scrollback: 10_000,
+            shell_history: false,
+            shell_snippets: Vec::new(),
+            shell_drop_folder: "/sdcard/Download".into(),
+            shell_history_salt: String::new(),
+            shell_ctrl_v_literal: false,
+            shell_option_meta: false,
         }
     }
 }

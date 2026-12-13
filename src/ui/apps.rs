@@ -44,6 +44,8 @@ use buddy_device::files::RemoteEntry;
 #[derive(Default)]
 pub struct AppsPane {
     pub list: Vec<Package>,
+    /// "App shell (run-as)" asked for this app: the Shell tab opens it.
+    pub shell_for: Option<String>,
     loading_since: Option<Instant>,
     error: Option<String>,
     filter: String,
@@ -1636,6 +1638,13 @@ impl AppsPane {
                 .clicked()
             {
                 ops::export_apk(jobs, key.clone(), dev.clone(), name.clone(), pc_folder.to_path_buf());
+            }
+            if ui
+                .button("App shell (run-as)")
+                .on_hover_text("A terminal as this app (run-as): its own files in /data/data. Only a debuggable app allows it.")
+                .clicked()
+            {
+                self.shell_for = Some(name.clone());
             }
             if ui.button("Clear data…").clicked() {
                 *ask = Some((

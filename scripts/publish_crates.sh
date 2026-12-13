@@ -37,6 +37,7 @@ ORDER=(
     axross-buddy-media
     axross-buddy-fastboot
     axross-buddy-rt
+    axross-buddy-term
     axross-buddy-device
     axross-buddy-companion
     axross-buddy-cert

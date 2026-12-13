@@ -177,8 +177,10 @@ The live view with input, messages, the clipboard and notifications need the axr
 
 - **Device info** with restart into system, bootloader, recovery, fastbootd or sideload.
 - **Logcat** in its binary format, 200,000 lines, filters in linear time.
-- **Network** sockets with their apps, no lookups; **Certificates** of the CA stores; a **Shell**.
-- More: [TOOLS](TOOLS.md#device-info-logcat-network-certificates-shell).
+- **Network** sockets with their apps, no lookups; **Certificates** of the CA stores.
+- **Shell** (0.3.0): a real terminal (PTY) in tabs - `top`, `vi`, `su` work; its own emulator,
+  scrollback and search, root and run-as shells only on your click; history opt-in.
+- More: [TOOLS](TOOLS.md#device-info-logcat-network-certificates-shell), [SHELL](SHELL.md).
 
 ## Companion tab
 
@@ -304,7 +306,7 @@ The details are in [SECURITY.md](../SECURITY.md); in short:
 | Messenger apps | [MESSENGERS](MESSENGERS.md) |
 | Messages, contacts, backup | [MESSAGES](MESSAGES.md) |
 | Files / Apps | [FILES](FILES.md) / [APPS](APPS.md) |
-| Health, Device info, Logcat, Network, Certificates, Shell, quick switches, bug report | [TOOLS](TOOLS.md) |
+| Health, Device info, Logcat, Network, Certificates, Shell, quick switches, bug report | [TOOLS](TOOLS.md), [SHELL](SHELL.md) |
 | The Modem tab | [MODEM](MODEM.md) |
 | Fastboot, boot and root | [BOOT-AND-ROOT](BOOT-AND-ROOT.md) |
 | Keys / settings and themes | [KEYS](KEYS.md) / [SETTINGS](SETTINGS.md) |

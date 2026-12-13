@@ -454,6 +454,7 @@ dependencies = [
  "axross-buddy-messages",
  "axross-buddy-modem",
  "axross-buddy-rt",
+ "axross-buddy-term",
  "buddy-fake",
  "bytemuck",
  "cpal",
@@ -577,6 +578,13 @@ version = "0.2.2"
 dependencies = [
  "axross-buddy-adb",
  "crossbeam-channel",
+]
+
+[[package]]
+name = "axross-buddy-term"
+version = "0.2.2"
+dependencies = [
+ "unicode-width",
 ]
 
 [[package]]

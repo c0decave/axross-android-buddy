@@ -221,7 +221,8 @@ pub fn restore(app: &mut App) {
 /// The window's keys (DESIGN.md 4.2), taken before the pages see them:
 /// Ctrl+K, Ctrl+P, Alt+1…9, Ctrl+1…9, Ctrl+comma, F1, Ctrl+N, Ctrl+F. On
 /// the live screen (its keyboard goes to the phone) Ctrl+digit, Ctrl+N and
-/// Ctrl+F are the phone's.
+/// Ctrl+F are the phone's; in a terminal with the focus every one of them
+/// is (Ctrl+K and Ctrl+P are the shell's own - Ctrl+Shift+E leaves it).
 pub fn keys(app: &mut App, ctx: &egui::Context) {
     use egui::{Key, Modifiers};
     let live = app
@@ -230,6 +231,15 @@ pub fn keys(app: &mut App, ctx: &egui::Context) {
         .and_then(|k| app.sessions.get(k))
         .is_some_and(|s| s.tab == Tab::Screen && s.screen.link.is_some());
     let modal = app.ask.is_some() || app.quit_ask;
+    let term = app
+        .selected
+        .as_ref()
+        .and_then(|k| app.sessions.get(k))
+        .is_some_and(|s| s.tab == Tab::Shell && s.shell.has_focus())
+        && page_is_phone(app);
+    if term {
+        return;
+    }
     let (palette, picker, settings, sheet) = ctx.input_mut(|i| {
         (
             i.consume_key(Modifiers::COMMAND, Key::K),
@@ -1348,6 +1358,14 @@ pub const WINDOW_KEYS: &[(&str, &str)] = &[
         "Messages: search; Logcat: find; Files and the APK browser: the filter",
     ),
     ("Esc", "Close a dialog or a popover"),
+    (
+        "Shell",
+        "In a terminal every key is the phone's (the window's keys too): Ctrl+Shift+T a new terminal, Ctrl+Shift+W close it, Ctrl+PgUp / Ctrl+PgDn the one before or after, Ctrl+Shift+E leaves the terminal",
+    ),
+    (
+        "Shell: copy, paste, find",
+        "Ctrl+Shift+C copy, Ctrl+Shift+V or Ctrl+V paste (Ctrl+C is the interrupt), Ctrl+Shift+F find, Shift+PgUp / Shift+PgDn the scrollback",
+    ),
     (
         "F6",
         "Files: move to the other side (F6 does not cycle the window's regions: Files has F5 to F8; Tab and the sidebar's rows reach every region)",

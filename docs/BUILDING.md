@@ -63,6 +63,7 @@ cargo run --example screenshots -- <folder>  # or somewhere else
 | `crates/buddy-fastboot` | The platform's fastboot: argv only, a process group, journaled changes, image checks, the typed-serial rule, identity checks; a fake fastboot for the tests. |
 | `crates/buddy-media` | The stream's pictures in the texture's layout: JPEG (zune-jpeg), H.264 through Cisco's OpenH264 loaded at run time (pinned), YUV, raw `screencap`, a bzip2 decompressor for Cisco's downloads, the MJPEG AVI writer. |
 | `crates/buddy-rt` | The job runtime on std threads: hierarchical cancel, deadlines, the scheduler (classes, per-phone limits, an Interactive reserve) and its worker pool. |
+| `crates/buddy-term` | The shell's VT/xterm emulator (0.3.0), without I/O: the parser, the primary and alternate screens, a scrollback of stable line ids, selection, search, and the key, mouse and paste encoders. Only unicode-width. |
 | `crates/buddy-fake` | A fake adb server with fake phones and a fake companion, threaded, with hostile modes, for the tests. |
 | `axross-android-buddy` | The program: egui shell, Hub, workers, panes. |
 

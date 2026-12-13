@@ -438,6 +438,8 @@ pub struct App {
     /// The sidebar's picker, the "go to" box, the keyboard sheet, the
     /// start page (src/ui/nav.rs).
     pub nav: nav::Nav,
+    /// Privacy mode for the terminals' recorders (term_session::open_log).
+    pub shell_privacy: crate::term_session::PrivacyFlag,
 }
 
 impl App {
@@ -536,6 +538,7 @@ impl App {
             boot: bootroot::BootUi::default(),
             companion_update: Default::default(),
             nav: nav::Nav::default(),
+            shell_privacy: Default::default(),
         }
     }
 
@@ -572,7 +575,16 @@ impl App {
         self.appearance.ensure(ctx, &mut self.settings);
         // the scale's keys: Ctrl+0, Ctrl+plus, Ctrl+minus (review 3,
         // N3-M2: the scale can always be put back from the keyboard)
-        appearance::scale_keys(ctx, &mut self.settings);
+        // (not while a terminal has the keys: Ctrl+- is the shell's ^_ there,
+        // Ctrl+0 and Ctrl+= its own - review L2)
+        let term_keys = self
+            .selected
+            .as_ref()
+            .and_then(|k| self.sessions.get(k))
+            .is_some_and(|s| s.tab == Tab::Shell && s.shell.has_focus());
+        if !term_keys {
+            appearance::scale_keys(ctx, &mut self.settings);
+        }
         // (the workers scale pictures to what this GPU takes)
         crate::texture::set_max_side(ctx.input(|i| i.max_texture_side));
         // work that could not start: said, and nothing waits for it
@@ -614,6 +626,17 @@ impl App {
             s.logcat.tick(&self.jobs, &s.key);
             if more || s.logcat.waiting() {
                 ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        // the terminals are fed whichever tab shows (docs/SHELL.md 1: the
+        // phone's programs never wait on a hidden tab), within a budget
+        // (privacy mode as the user set it in the last frame, before any
+        // output goes to a recorder - review L-5)
+        self.sync_privacy();
+        let shell_end = Instant::now() + shell::FEED_BUDGET;
+        for s in self.sessions.values_mut() {
+            if s.shell.pump(shell_end) {
+                ctx.request_repaint();
             }
         }
         // the battery history goes on while another tab shows (once the
@@ -944,12 +967,17 @@ impl App {
                 stderr,
             } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    s.shell.output(run, &text, stderr);
+                    s.shell.run.output(run, &text, stderr);
                 }
             }
             Event::ShellDone { key, run, result } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    s.shell.done(run, result);
+                    s.shell.run.done(run, result);
+                }
+            }
+            Event::Shell { key, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.shell.event(ev);
                 }
             }
             Event::Info { key, result } => {
@@ -1116,7 +1144,7 @@ impl App {
             return;
         }
         self.following = None;
-        let Some(old) = self.sessions.remove(&old_key) else {
+        let Some(mut old) = self.sessions.remove(&old_key) else {
             return;
         };
         let Some(s) = self.sessions.get_mut(key) else {
@@ -1143,7 +1171,7 @@ impl App {
         if same {
             s.tab = old.tab;
             s.files.carry_view(&old.files);
-            s.shell.carry_view(&old.shell);
+            s.shell.carry_view(&mut old.shell);
             s.logcat.carry_view(&old.logcat);
             s.modem.carry_view(&old.modem);
             s.notice = Some(("The phone is back (connected again).".into(), false));
@@ -1350,6 +1378,11 @@ impl App {
             }
             Tab::Files => {
                 s.files.os_drop(&self.jobs, &key, &dev, dropped, None);
+            }
+            // a terminal: copied to the phone, its path typed (no Enter)
+            Tab::Shell => {
+                let folder = self.settings.shell_drop_folder.clone();
+                s.shell.drop_files(&self.jobs, &key, &dev, dropped, &folder);
             }
             // (a tab that takes no files: said, nothing is copied out of
             // sight - 012-ui L9)
@@ -1573,10 +1606,14 @@ impl App {
         }
         self.settings.privacy = now;
         self.privacy_given = now;
+        // (the terminals' recorders see it at once, whatever is shown)
+        self.shell_privacy
+            .store(now, std::sync::atomic::Ordering::Release);
         for s in self.sessions.values_mut() {
             s.messages.privacy = now;
             s.screen.privacy = now;
             s.apps.privacy = now;
+            s.shell.privacy = now;
         }
     }
 
@@ -1987,11 +2024,45 @@ impl App {
                 s.files
                     .ui(ui, &jobs, &key, &dev, &mut ask, &phones, &mut outs)
             }
-            Tab::Apps => s
-                .apps
-                .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask),
+            Tab::Apps => {
+                s.apps
+                    .ui(ui, &jobs, &key, &dev, &s.files.local_path, &mut ask);
+                // "App shell (run-as)": the Shell tab, a terminal as that app
+                if let Some(pkg) = s.apps.shell_for.take() {
+                    s.shell.open_app = Some(pkg);
+                    s.shell.mode = shell::Mode::Terminal;
+                    s.tab = Tab::Shell;
+                }
+            }
             Tab::Logcat => s.logcat.ui(ui, &jobs, &key, &dev, &s.files.local_path),
-            Tab::Shell => s.shell.ui(ui, &jobs, &key, &dev),
+            Tab::Shell => {
+                let phone = nav::phone_name(&s.entry.model, &key.serial);
+                let colour =
+                    crate::theme::phone_colour(self.colours.get(&key).copied().unwrap_or(0));
+                // the saved history's key: the phone's identity (as the
+                // reconnect check has it) with this installation's salt
+                if self.settings.shell_history_salt.is_empty() {
+                    self.settings.shell_history_salt = crate::term_session::new_salt();
+                }
+                let history_key = crate::term_session::history_key(
+                    &self.settings.shell_history_salt,
+                    s.identity
+                        .as_ref()
+                        .map_or(key.serial.as_str(), |i| i.serialno.as_str()),
+                    s.identity.as_ref().map_or("", |i| i.fingerprint.as_str()),
+                    dev.android_id.as_deref(),
+                );
+                let mut cx = shell::Cx {
+                    settings: &mut self.settings,
+                    settings_file: &self.settings_file,
+                    phone,
+                    colour,
+                    pc_folder: &s.files.local_path,
+                    history_key,
+                    privacy: self.shell_privacy.clone(),
+                };
+                s.shell.ui(ui, &jobs, &key, &dev, &mut cx)
+            }
             Tab::Companion => {
                 let trust = s.trust();
                 let twin =

@@ -41,11 +41,3 @@ fn lock(ui: &egui::Ui, id: egui::Id, f: egui::EventFilter) {
     #[allow(clippy::disallowed_methods)]
     ui.memory_mut(|m| m.set_focus_lock_filter(id, f));
 }
-
-/// `id` gives the keyboard up (the file editor's hex view on Esc with
-/// nothing selected: no keyboard trap - review 2 of the editor, L1).
-pub fn give_up_focus(ui: &egui::Ui, id: egui::Id) {
-    // (a write to egui's memory: allowed here, beside the lock's)
-    #[allow(clippy::disallowed_methods)]
-    ui.memory_mut(|m| m.surrender_focus(id));
-}

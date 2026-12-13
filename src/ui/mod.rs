@@ -1987,7 +1987,8 @@ impl App {
                 .iter()
                 .map(crate::install_check::Replacing::quit_words),
         );
-        if self.jobs.critical() > 0 {
+        // (a replace holds a guard of its own: said above, in its words)
+        if self.jobs.critical() > replaces.len() {
             what.push("The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result.".to_owned());
         }
         let data_job = self.boot.job.as_ref().is_some_and(|j| {

@@ -2134,7 +2134,7 @@ impl Editor {
             // (Esc with nothing selected gives the keyboard back: no trap -
             // review 2 L1)
             if self.hex_keys(ui, page_rows) {
-                super::keys_lock::give_up_focus(ui, id);
+                resp.surrender_focus();
             }
         }
         // a page of a large file not read yet: asked for (one at a time;

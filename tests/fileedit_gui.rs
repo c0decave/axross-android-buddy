@@ -1223,8 +1223,10 @@ fn the_quit_question_names_every_reason_and_goes_back_to_the_editor() {
         "in the editor have changes that are not saved"
     ));
     assert!(has_text(&h, "The system CA change is running"));
+    // (a save of another test in this process may run: then it is named
+    // first - the counter is the process's)
     assert!(
-        has(&h, "Quit anyway"),
+        has(&h, "Quit anyway") || has(&h, "Quit, stop the save"),
         "{:?}",
         h.query_all_by_role(egui::accesskit::Role::Button)
             .map(|n| format!("{:?}", n.accesskit_node().label()))

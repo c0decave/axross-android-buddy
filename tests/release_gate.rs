@@ -1095,7 +1095,12 @@ fn the_linux_package_files_are_complete() {
         .lines()
         .find_map(|l| l.strip_prefix("Icon="))
         .expect("Icon=");
-    file(&format!("packaging/{icon}.png"));
+    assert!(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("packaging/{icon}.png"))
+            .is_file(),
+        "packaging/{icon}.png"
+    );
     let man = file("packaging/linux/axross-android-buddy.1").replace("\\-", "-");
     // (`--help`'s text, from its literal in src/main.rs)
     let main = file("src/main.rs");
@@ -1107,6 +1112,7 @@ fn the_linux_package_files_are_complete() {
         .replace("\\n", "\n");
     let options: Vec<&str> = help
         .split(|c: char| c.is_whitespace() || c == ',')
+        .map(|w| w.trim_end_matches(['.', ';', ')']))
         .filter(|w| w.starts_with('-') && w.len() > 1)
         .collect();
     assert!(options.len() >= 8, "{help}");

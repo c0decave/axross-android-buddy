@@ -44,6 +44,17 @@ fn pty() -> (OwnedFd, File) {
     }
 }
 
+/// A distribution's build without the X client libraries the window loads
+/// (libX11, libxcb): `BUDDY_TEST_NO_DISPLAY=1` skips the tests that start
+/// the real window (PACKAGING.md, "Tests").
+fn no_display() -> bool {
+    let skip = std::env::var("BUDDY_TEST_NO_DISPLAY").as_deref() == Ok("1");
+    if skip {
+        eprintln!("BUDDY_TEST_NO_DISPLAY=1: the real window is not started");
+    }
+    skip
+}
+
 /// A folder of the test's own.
 fn folder(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -168,6 +179,9 @@ fn an_early_error_reaches_the_terminal() {
 
 #[test]
 fn the_parent_returns_and_the_child_outlives_the_terminal() {
+    if no_display() {
+        return;
+    }
     let home = folder("detached");
     let (listener, display) = silent_display();
     let (mut child, master) = start(&[], Some(&display), &home);
@@ -194,6 +208,9 @@ fn the_parent_returns_and_the_child_outlives_the_terminal() {
 
 #[test]
 fn foreground_stays() {
+    if no_display() {
+        return;
+    }
     let home = folder("foreground");
     let (listener, display) = silent_display();
     for args in [&["--foreground"][..], &["-f"]] {

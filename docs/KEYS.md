@@ -65,12 +65,14 @@ appearance keys: [SETTINGS](SETTINGS.md#appearance).
 
 | Key | Does |
 |---|---|
-| Ctrl+S | save |
-| Ctrl+Z / Ctrl+Y or Ctrl+Shift+Z | undo / redo |
-| Ctrl+F, then Enter, F3 / Shift+F3 | find, next / previous |
-| Ctrl+G | go to an offset |
+| Ctrl+S (⌘S) | save |
+| Ctrl+Z (⌘Z) / Ctrl+Y (⌘Y) or Ctrl+Shift+Z (⌘⇧Z) | undo / redo |
+| Ctrl+F (⌘F), then Enter, F3 / Shift+F3 | find, next / previous |
+| Ctrl+G (⌘G) | go to an offset (its field takes the keyboard; on macOS ⌘G is not "find next" here) |
 | Insert | overwrite or insert (hex and ASCII) |
 | Tab | the hex or the ASCII column (hex view) |
-| arrows (Shift: select), Home / End, Ctrl+Home / Ctrl+End, Page Up / Down | move: the row, the file |
-| Ctrl+A, Ctrl+C / Ctrl+X / Ctrl+V | select all, copy / cut (insert mode) / paste - hex in the hex column, text in the ASCII column |
-| Backspace / Delete | remove bytes (insert mode); in overwrite mode Backspace moves left |
+| arrows (Shift: select), Home / End, Ctrl+Home / Ctrl+End (⌘Home / ⌘End), Page Up / Down | move: the row, the file |
+| Ctrl+A (⌘A), Ctrl+C / Ctrl+X / Ctrl+V (⌘C / ⌘X / ⌘V) | select all, copy / cut (insert mode) / paste - hex in the hex column, text in the ASCII column |
+| Backspace / Delete | remove bytes (insert mode; after one hex digit Backspace removes the byte it started); in overwrite mode Backspace moves left (after one hex digit: puts the byte back) |
+| Esc | clear the selection; with none, leave the hex or ASCII view (the keyboard goes on) |
+| Esc in a question | Cancel |

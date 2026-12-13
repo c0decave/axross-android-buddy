@@ -341,18 +341,14 @@ pub fn bytes_of_hex(s: &str) -> Result<Vec<u8>, String> {
 }
 
 /// An offset typed by the user: hex by default (`1F40`, `0x1F40`, `1f40h`),
-/// decimal with a `#` or a `d` suffix (`#8000`, `8000d`).
+/// decimal with a `#` (`#8000`). No `d` suffix: `1d` is the hex 0x1D, not
+/// the decimal 1 (review 1 L11).
 pub fn offset_of_text(s: &str) -> Result<u64, String> {
     let t = s.trim().replace(['_', ' '], "");
     if t.is_empty() {
         return Err("an offset is needed".into());
     }
     let (digits, radix) = if let Some(d) = t.strip_prefix('#') {
-        (d.to_owned(), 10)
-    } else if let Some(d) = t
-        .strip_suffix(['d', 'D'])
-        .filter(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()))
-    {
         (d.to_owned(), 10)
     } else if let Some(d) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
         (d.to_owned(), 16)
@@ -940,7 +936,10 @@ mod tests {
         assert_eq!(offset_of_text(" 0x10 "), Ok(16));
         assert_eq!(offset_of_text("10h"), Ok(16));
         assert_eq!(offset_of_text("#100"), Ok(100));
-        assert_eq!(offset_of_text("100d"), Ok(100));
+        // (hex, as every offset without "#": review 1 L11)
+        assert_eq!(offset_of_text("1d"), Ok(0x1d));
+        assert_eq!(offset_of_text("3D"), Ok(0x3d));
+        assert_eq!(offset_of_text("100d"), Ok(0x100d));
         // (a hex number that ends in d is hex: "ad")
         assert_eq!(offset_of_text("ad"), Ok(0xad));
         assert!(offset_of_text("").is_err());

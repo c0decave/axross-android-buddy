@@ -464,6 +464,7 @@ pub fn create(
     data: Vec<u8>,
     how: How,
     then_edit: bool,
+    cancel: Cancel,
 ) {
     let guard = Saving::start();
     let key2 = key.clone();
@@ -471,7 +472,7 @@ pub fn create(
         "edit-create",
         move |jobs| {
             let _guard = guard;
-            let result = edit::create(&dev, &dir, &name, &data, how, &Cancel::new());
+            let result = edit::create(&dev, &dir, &name, &data, how, &cancel);
             jobs.send(
                 Event::FileMade {
                     key,

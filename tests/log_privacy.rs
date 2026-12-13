@@ -179,6 +179,7 @@ fn the_log_file_holds_no_private_text() {
             NEW_BODY.as_bytes().to_vec(),
             buddy_device::edit::How::Shell,
             true,
+            buddy_adb::Cancel::new(),
         );
     }
     until(&ctx, &mut app, "the file in the editor", |a| {

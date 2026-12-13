@@ -163,7 +163,14 @@ it on. What was refused is not done later - the user does it again.
   mode for that file and said yes once more - `su` is looked for with
   `which`, never run to find out. A save goes through a hidden temporary
   file checked by SHA-256 on the phone and renamed over the file: never a
-  cut file.
+  cut file. It never opens, saves or makes a file - root or not - in the
+  phone's identity and radio calibration places (`/efs`, `/persist`,
+  `/nvdata`, `/nvcfg`, `/protect_f`/`_s`, `/data/nvram`,
+  `/data/vendor/radio`, `/factory`, their `/mnt/vendor/` places) nor in
+  `/dev`, `/proc`, `/sys`, `/d`, checked by the path as the phone
+  resolves it; a program is never saved as root. Unsaved bytes of a
+  phone that went away are kept in memory only, and written to this
+  computer only when the user picks **Save on this computer**.
 - The phone's clipboard is read only when the user clicks **Phone
   clipboard → here** (the phone shows a notification for each read): text
   goes into this computer's clipboard, an image into the folder the user

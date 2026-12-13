@@ -82,7 +82,9 @@ fn serve_open(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 let p = slot.phone.lock().unwrap();
                 // (an lstat - but a path that ends in `/` is followed by the
                 // kernel, to a folder only)
-                let (mode, size, mtime) = if data.ends_with(b"/") && data.len() > 1 {
+                let (mode, size, mtime) = if p.root_dirs_blind && p.root_only(&data) {
+                    (0, 0, 0)
+                } else if data.ends_with(b"/") && data.len() > 1 {
                     match lookup(&p, &data, true) {
                         Some(n @ Node::Dir { .. }) => stat_of(n),
                         _ => (0, 0, 0),
@@ -99,10 +101,18 @@ fn serve_open(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
             }
             b"STA2" | b"LST2" => {
                 let p = slot.phone.lock().unwrap();
-                let n = lookup(&p, &data, &id == b"STA2").cloned();
+                let blind = p.root_dirs_blind && p.root_only(&data);
+                let n = lookup(&p, &data, &id == b"STA2")
+                    .cloned()
+                    .filter(|_| !blind);
                 drop(p);
                 let mut r = id.to_vec();
-                r.extend_from_slice(&stat2(if n.is_some() { 0 } else { 2 }, n.as_ref()));
+                let error = match (&n, blind) {
+                    (_, true) => 13,
+                    (Some(_), _) => 0,
+                    (None, _) => 2,
+                };
+                r.extend_from_slice(&stat2(error, n.as_ref()));
                 peer.send(&r)?;
             }
             b"LIST" | b"LIS2" => {

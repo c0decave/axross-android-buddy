@@ -319,6 +319,10 @@ pub struct NewFile {
     /// Root mode: the user's explicit choice for this file.
     pub root: bool,
     ask_root: bool,
+    /// The make's own cancel (Cancel stops it: review 2 L4).
+    cancel: Cancel,
+    /// "Make and edit" was asked (kept for "Make it as root").
+    then_edit: bool,
 }
 
 /// The file the preview shows (or a rename's).
@@ -656,6 +660,8 @@ impl FilesPane {
             denied: None,
             root: false,
             ask_root: false,
+            cancel: Cancel::new(),
+            then_edit: false,
         });
     }
 
@@ -669,8 +675,10 @@ impl FilesPane {
         then_edit: bool,
     ) {
         use buddy_device::edit::EditError;
-        // (the question closed meanwhile: a file made is still listed)
-        if self.new_file.is_none() && result.is_err() {
+        // (the question closed meanwhile: a file made is still listed -
+        // never opened: review 2 L4)
+        let asked = self.new_file.is_some();
+        if !asked && result.is_err() {
             return;
         }
         if let Some(nf) = &mut self.new_file {
@@ -690,7 +698,7 @@ impl FilesPane {
                     {
                         self.refresh(jobs, key, dev, Side::Phone);
                     }
-                    if then_edit {
+                    if then_edit && asked {
                         self.open_editor(jobs, key, dev, saved.path);
                     }
                 }
@@ -2195,6 +2203,12 @@ impl FilesPane {
             return;
         }
         let p = files::join(&self.remote.dir, &e.name);
+        // (the never-list, said at once - the phone's side checks the
+        // resolved path too: review 1 L3)
+        if let Some(why) = buddy_device::edit::never_edited(&p) {
+            self.note = Some(format!("Not opened: {why}."));
+            return;
+        }
         self.open_editor(jobs, key, dev, p);
     }
 
@@ -2316,17 +2330,21 @@ impl FilesPane {
                     if super::kit::danger_button(ui, !nf.busy, "Make it as root").clicked() {
                         nf.ask_root = false;
                         nf.root = true;
-                        go = Some(false);
+                        // (as asked: "Make and edit" opens it after)
+                        go = Some(nf.then_edit);
                     }
                 });
                 return;
             }
             ui.horizontal(|ui| {
+                // (Enter: the primary button's - review 2 L4)
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if super::kit::primary_button_enabled(ui, !nf.busy, "Make and edit").clicked() {
+                if super::kit::primary_button_enabled(ui, !nf.busy, "Make and edit").clicked()
+                    || (enter && !nf.busy)
+                {
                     go = Some(true);
                 }
-                if ui.add_enabled(!nf.busy, egui::Button::new("Make")).clicked() || enter {
+                if ui.add_enabled(!nf.busy, egui::Button::new("Make")).clicked() {
                     go = Some(false);
                 }
                 if nf.denied == Some(true)
@@ -2337,10 +2355,17 @@ impl FilesPane {
                 {
                     nf.ask_root = true;
                 }
-                if ui.button("Cancel").clicked()
-                    || (!nf.busy && ui.input(|i| i.key_pressed(Key::Escape)))
-                {
+                // (Esc drops nothing typed: only an empty question closes
+                // with it - review 2 L4)
+                if ui.button("Cancel").clicked() {
                     close = true;
+                }
+                if !nf.busy && ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if nf.name.is_empty() && nf.text.is_empty() {
+                        close = true;
+                    } else {
+                        nf.error = Some("Esc keeps what you typed: Cancel drops it.".into());
+                    }
                 }
                 super::delayed_spinner(
                     ui,
@@ -2349,6 +2374,9 @@ impl FilesPane {
             });
         });
         if close {
+            // (a make that runs is stopped: never made after a Cancel when
+            // it can still be helped)
+            nf.cancel.cancel();
             self.new_file = None;
             return;
         }
@@ -2358,8 +2386,22 @@ impl FilesPane {
                 nf.error = Some(format!("Not made: {p}."));
                 return;
             }
+            if name.trim() != name {
+                nf.error = Some(
+                    "Not made: the name starts or ends with a space - remove it (or the phone gets a name that is hard to see).".into(),
+                );
+                return;
+            }
+            if let Some(why) =
+                buddy_device::edit::never_edited(&files::join(&nf.dir, name.as_bytes()))
+            {
+                nf.error = Some(format!("Not made: {why}."));
+                return;
+            }
             nf.busy = true;
             nf.error = None;
+            nf.then_edit = then_edit;
+            nf.cancel = Cancel::new();
             crate::fileedit::create(
                 jobs,
                 key.clone(),
@@ -2373,6 +2415,7 @@ impl FilesPane {
                     buddy_device::edit::How::Shell
                 },
                 then_edit,
+                nf.cancel.clone(),
             );
         }
     }

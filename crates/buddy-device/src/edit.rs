@@ -563,6 +563,14 @@ pub fn save(
 ) -> R<Saved> {
     refuse_never(path)?;
     dev.still_same(cancel)?;
+    // (resolved: a link to a place of the never-list is that place)
+    if let Some(r) = files::resolve(dev, &[path.to_vec()], cancel)?
+        .into_iter()
+        .next()
+        .filter(|r| !r.path.is_empty())
+    {
+        refuse_never(&r.path)?;
+    }
     let st = stat_as(dev, path, how, true, cancel)?;
     // (the file's hash as checked: looked at again right before the rename)
     let mut sum_then: Option<String> = None;

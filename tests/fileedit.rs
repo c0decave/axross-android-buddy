@@ -629,3 +629,233 @@ fn not_a_file_is_not_opened() {
         Err(EditError::Failed(_))
     ));
 }
+
+// ---- the reviews of the editor (review 1: correctness and safety) --------
+
+#[test]
+fn the_never_list_is_refused_root_or_not_and_through_a_link() {
+    // (review 1 L3: the phone's identity and NV places, /dev, /proc, /sys)
+    let f = FakeServer::start();
+    let mut p = phone().rooted();
+    p.files
+        .insert(b"/efs/imei/mps_code.dat".to_vec(), Node::file(b"XAA"));
+    p.files.insert(
+        b"/mnt/vendor/persist/mac.bin".to_vec(),
+        Node::file(b"\x01\x02"),
+    );
+    // (in /data/local/tmp: the fake's /sdcard resolves elsewhere)
+    p.files.insert(
+        b"/data/local/tmp/nv".to_vec(),
+        Node::Symlink {
+            target: b"/mnt/vendor/persist/mac.bin".to_vec(),
+        },
+    );
+    p.links.push((
+        b"/data/local/tmp/nv".to_vec(),
+        b"/mnt/vendor/persist/mac.bin".to_vec(),
+    ));
+    p.files
+        .insert(b"/proc/version".to_vec(), Node::file(b"Linux"));
+    let id = f.add_phone("NEV1", p);
+    let d = device(&f, "NEV1", id);
+    let ph = f.phone(id);
+    let refused = |r: Result<(), EditError>| match r {
+        Err(EditError::Failed(m)) => m.contains("buddy never edits files in"),
+        _ => false,
+    };
+    for path in [
+        &b"/efs/imei/mps_code.dat"[..],
+        b"/mnt/vendor/persist/mac.bin",
+        b"/data/local/tmp/nv",
+        b"/proc/version",
+        b"/efs/../efs/imei/mps_code.dat",
+    ] {
+        let r = edit::open(&d, path, &Cancel::new(), &mut |_, _| {}).map(|_| ());
+        assert!(
+            refused(r.clone()),
+            "{}: {r:?}",
+            String::from_utf8_lossy(path)
+        );
+        for how in [How::Shell, How::Root] {
+            let r = edit::save(
+                &d,
+                path,
+                b"x",
+                0o644,
+                None,
+                how,
+                &Cancel::new(),
+                &mut |_, _| {},
+            )
+            .map(|_| ());
+            assert!(refused(r.clone()), "{how:?} {r:?}");
+        }
+    }
+    for (dir, how) in [(&b"/efs/imei"[..], How::Root), (b"/data/nvram", How::Shell)] {
+        let r = edit::create(&d, dir, b"new", b"x", how, &Cancel::new()).map(|_| ());
+        assert!(refused(r.clone()), "{r:?}");
+    }
+    assert_eq!(
+        file(&ph, b"/efs/imei/mps_code.dat").as_deref(),
+        Some(&b"XAA"[..])
+    );
+    assert_eq!(
+        file(&ph, b"/mnt/vendor/persist/mac.bin").as_deref(),
+        Some(&b"\x01\x02"[..])
+    );
+    assert!(edit::never_edited(b"/efsx/a").is_none());
+    assert!(edit::never_edited(b"/sdcard/Download/efs").is_none());
+}
+
+#[test]
+fn a_root_save_keeps_the_label_sets_the_owner_before_the_mode_and_never_a_program() {
+    // (review 1 M4)
+    let f = FakeServer::start();
+    let mut p = phone().rooted();
+    p.labels.insert(
+        b"/system/etc/hosts".to_vec(),
+        "u:object_r:system_hosts_file:s0".into(),
+    );
+    p.files.insert(
+        b"/system/etc/hal-service".to_vec(),
+        Node::File {
+            data: b"\x7fELF".to_vec(),
+            mode: 0o755,
+            mtime: 1_700_000_000,
+        },
+    );
+    let id = f.add_phone("LAB1", p);
+    let d = device(&f, "LAB1", id);
+    let ph = f.phone(id);
+    let hosts = b"/system/etc/hosts";
+    let o = edit::open(&d, hosts, &Cancel::new(), &mut |_, _| {}).unwrap();
+    edit::save(
+        &d,
+        hosts,
+        b"0.0.0.0 ads\n",
+        0o644,
+        Some(&o.version),
+        How::Root,
+        &Cancel::new(),
+        &mut |_, _| {},
+    )
+    .unwrap();
+    let p = ph.lock().unwrap();
+    assert_eq!(
+        p.labels.get(&hosts[..]).map(String::as_str),
+        Some("u:object_r:system_hosts_file:s0"),
+        "the label went with the rename: {:?}",
+        p.chcons
+    );
+    let ops: Vec<&str> = p
+        .perm_ops
+        .iter()
+        .map(|o| o.split(' ').next().unwrap())
+        .collect();
+    assert_eq!(ops, ["chown", "chmod", "chcon"], "{:?}", p.perm_ops);
+    drop(p);
+    // a program: never as root, unchanged
+    let prog = b"/system/etc/hal-service";
+    let o = edit::open(&d, prog, &Cancel::new(), &mut |_, _| {}).unwrap();
+    let r = edit::save(
+        &d,
+        prog,
+        b"\x7fELF2",
+        0o755,
+        Some(&o.version),
+        How::Root,
+        &Cancel::new(),
+        &mut |_, _| {},
+    );
+    assert!(
+        matches!(&r, Err(EditError::Failed(m)) if m.contains("never saved as root")),
+        "{r:?}"
+    );
+    assert_eq!(file(&ph, prog).as_deref(), Some(&b"\x7fELF"[..]));
+}
+
+#[test]
+fn root_mode_looks_as_root_where_the_shell_user_cannot_search() {
+    // (review 1 L2: sync v1 - an unsearchable path's stat is mode 0)
+    let f = FakeServer::start();
+    let mut p = phone().rooted();
+    p.root_dirs_blind = true;
+    p.features = "shell_v2,cmd".into();
+    let id = f.add_phone("BL1", p);
+    let d = device(&f, "BL1", id);
+    let ph = f.phone(id);
+    let s = edit::create(
+        &d,
+        b"/system/etc",
+        b"new.conf",
+        b"x=1\n",
+        How::Root,
+        &Cancel::new(),
+    );
+    assert!(s.is_ok(), "made as root, said so: {s:?}");
+    assert_eq!(
+        file(&ph, b"/system/etc/new.conf").as_deref(),
+        Some(&b"x=1\n"[..])
+    );
+    // a taken name is seen too (not a hidden temporary file left there)
+    assert_eq!(
+        edit::create(
+            &d,
+            b"/system/etc",
+            b"new.conf",
+            b"y",
+            How::Root,
+            &Cancel::new()
+        ),
+        Err(EditError::Exists)
+    );
+    assert!(temps(&ph, b"/system/etc").is_empty());
+}
+
+#[test]
+fn a_write_of_the_same_size_in_the_same_second_is_caught_before_the_rename() {
+    // (review 1 L4: size and time alike - the hash is not)
+    let f = FakeServer::start();
+    let id = f.add_phone("RH1", phone());
+    let d = device(&f, "RH1", id);
+    let ph = f.phone(id);
+    let o = opened(&d);
+    ph.lock().unwrap().stall_send_at = Some((4, 800));
+    let d2 = d.clone();
+    let v = o.version.clone();
+    let t = std::thread::spawn(move || {
+        save(&d2, b"mine, the same length..xx\r\n", Some(&v), How::Shell)
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    let theirs = b"THE PHONE'S TEXT\r\nLINE TWO\r\n";
+    assert_eq!(theirs.len(), OLD.len());
+    if let Some(Node::File { data, .. }) = ph.lock().unwrap().files.get_mut(NOTE) {
+        *data = theirs.to_vec();
+    }
+    let r = t.join().unwrap();
+    assert!(matches!(r, Err(EditError::Changed { .. })), "{r:?}");
+    assert_eq!(file(&ph, NOTE).as_deref(), Some(&theirs[..]));
+    assert!(temps(&ph, b"/sdcard/Download").is_empty());
+}
+
+#[test]
+fn an_open_says_hard_links_and_removes_temporary_files_left_beside_it() {
+    // (review 1 L10, L8)
+    let f = FakeServer::start();
+    let mut p = phone();
+    p.nlinks.insert(NOTE.to_vec(), 3);
+    let left = b"/sdcard/Download/.note.txt.buddy-edit-0123456789ab".to_vec();
+    p.files.insert(left.clone(), Node::file(b"half"));
+    let other = b"/sdcard/Download/.other.txt.buddy-edit-0123456789ab".to_vec();
+    p.files
+        .insert(other.clone(), Node::file(b"not this file's"));
+    let id = f.add_phone("HL1", p);
+    let d = device(&f, "HL1", id);
+    let ph = f.phone(id);
+    let o = opened(&d);
+    let notes = o.notes.join(" | ");
+    assert!(notes.contains("3 hard links"), "{notes}");
+    assert!(notes.contains("1 temporary file"), "{notes}");
+    assert!(file(&ph, &left).is_none());
+    assert!(file(&ph, &other).is_some(), "another file's is left alone");
+}

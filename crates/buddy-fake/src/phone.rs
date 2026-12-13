@@ -105,6 +105,12 @@ pub struct Phone {
     pub chcons: Vec<(String, Vec<u8>)>,
     /// Hard links `stat -c %h` says (else 1).
     pub nlinks: HashMap<Vec<u8>, u64>,
+    /// The shell user can't search the folders only root writes in: the
+    /// sync service's stat of a path there says nothing (v1: mode 0) or
+    /// "permission denied" (v2), as on a phone.
+    pub root_dirs_blind: bool,
+    /// chown, chmod and chcon as run, in order ("chown 0:0 <path>").
+    pub perm_ops: Vec<String>,
     /// `su -c <script>` runs the script (the boot-and-root tests' rooted
     /// phone); otherwise it answers as before (`ls` and "0").
     pub root_shell: bool,
@@ -519,6 +525,8 @@ impl Phone {
             labels: HashMap::new(),
             chcons: Vec::new(),
             nlinks: HashMap::new(),
+            root_dirs_blind: false,
+            perm_ops: Vec::new(),
             root_shell: false,
             sideload: None,
             sessions: Default::default(),

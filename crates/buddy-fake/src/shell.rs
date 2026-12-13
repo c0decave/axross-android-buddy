@@ -473,7 +473,16 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             })
         }
         // (the fake's files have no owners or modes: nothing to change)
-        "umask" | "chown" | "chmod" | "restorecon" => Ok(0),
+        // (chown and chmod: kept in order - the editor's root save sets
+        // the owner before the mode)
+        "chown" | "chmod" => {
+            ph.lock().unwrap().perm_ops.push(format!(
+                "{name} {}",
+                args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ")
+            ));
+            Ok(0)
+        }
+        "umask" | "restorecon" => Ok(0),
         // chcon [--] <label> <path>: the label kept (`stat -c %C` says it)
         "chcon" => {
             let ops: Vec<Vec<u8>> = args.iter().filter(|a| *a != b"--").cloned().collect();
@@ -486,6 +495,7 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             }
             let mut p = ph.lock().unwrap();
             let label = s(&ops[0]);
+            p.perm_ops.push(format!("chcon {label} {}", s(&ops[1])));
             p.chcons.push((label.clone(), ops[1].clone()));
             p.labels.insert(ops[1].clone(), label);
             Ok(0)

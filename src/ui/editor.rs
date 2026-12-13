@@ -89,6 +89,14 @@ struct Paged {
     failed: Option<(u64, String)>,
 }
 
+impl Paged {
+    /// Whether page `page` is to be asked for now: none asked, and not the
+    /// one that failed (that one waits for "Try again").
+    fn wants(&self, page: u64) -> bool {
+        self.asked.is_none() && self.failed.as_ref().is_none_or(|(f, _)| *f != page)
+    }
+}
+
 struct Saving {
     since: Instant,
     done: u64,
@@ -1034,12 +1042,7 @@ impl Editor {
         self.conflict = None;
         self.denied = None;
         self.buf.seal();
-        // (root mode writes the file itself only: a copy is the shell
-        // user's, never root's - review 1 L9)
-        let how = match (&to, self.root) {
-            (SaveTo::File { .. }, true) => How::Root,
-            _ => How::Shell,
-        };
+        let how = self.how_for(&to);
         fileedit::save(
             jobs,
             key.clone(),
@@ -1052,6 +1055,15 @@ impl Editor {
             how,
             self.cancel.clone(),
         );
+    }
+
+    /// As whom a save writes: root mode writes the file itself only - a
+    /// copy is the shell user's, never root's (review 1 L9).
+    fn how_for(&self, to: &SaveTo) -> How {
+        match (to, self.root) {
+            (SaveTo::File { .. }, true) => How::Root,
+            _ => How::Shell,
+        }
     }
 
     /// Saves to the file, checked against the version opened (Ctrl+S).
@@ -2110,8 +2122,7 @@ impl Editor {
         // one that failed is asked again only on "Try again" - another
         // one still is: review 2 M5)
         if let (Some(page), Some(p)) = (missing, &mut self.paged)
-            && p.asked.is_none()
-            && p.failed.as_ref().is_none_or(|(f, _)| *f != page)
+            && p.wants(page)
         {
             p.asked = Some(page);
             fileedit::page(
@@ -2220,39 +2231,45 @@ impl Editor {
             }
         }
         if let Some(t) = paste {
-            if self.read_only() {
-                return leave;
-            }
-            // (a paste of what was copied here as text: its own bytes -
-            // the clipboard's text lost the ones that are no UTF-8, and a
-            // CRLF came back as LF: review 1 M3)
-            let mine = self
-                .clip
-                .as_ref()
-                .filter(|(c, _)| *c == t || c.replace("\r\n", "\n") == t)
-                .map(|(_, b)| b.clone());
-            if let Some(b) = mine {
-                self.paste_bytes(&b);
-            } else if hex {
-                // (two digits a byte at the least: a text too long is
-                // refused before it is read - review 2 L5)
-                if self.paste_too_big(t.len() / 3) {
-                    return leave;
-                }
-                match editbuf::bytes_of_hex(&t) {
-                    Ok(b) => self.paste_bytes(&b),
-                    Err(e) => {
-                        self.note = Some((
-                            format!("Not pasted: {e} - text goes into the ASCII column (Tab)."),
-                            true,
-                        ))
-                    }
-                }
-            } else {
-                self.paste_bytes(t.as_bytes());
-            }
+            self.paste_text(&t, hex);
         }
         leave
+    }
+
+    /// A paste from the clipboard: hex in the hex column, text in the
+    /// ASCII column - or what was copied here as text, as its own bytes.
+    pub fn paste_text(&mut self, t: &str, hex: bool) {
+        if self.read_only() {
+            return;
+        }
+        // (a paste of what was copied here as text: its own bytes -
+        // the clipboard's text lost the ones that are no UTF-8, and a
+        // CRLF came back as LF: review 1 M3)
+        let mine = self
+            .clip
+            .as_ref()
+            .filter(|(c, _)| *c == t || c.replace("\r\n", "\n") == t)
+            .map(|(_, b)| b.clone());
+        if let Some(b) = mine {
+            self.paste_bytes(&b);
+        } else if hex {
+            // (two digits a byte at the least: a text too long is
+            // refused before it is read - review 2 L5)
+            if self.paste_too_big(t.len() / 3) {
+                return;
+            }
+            match editbuf::bytes_of_hex(&t) {
+                Ok(b) => self.paste_bytes(&b),
+                Err(e) => {
+                    self.note = Some((
+                        format!("Not pasted: {e} - text goes into the ASCII column (Tab)."),
+                        true,
+                    ))
+                }
+            }
+        } else {
+            self.paste_bytes(t.as_bytes());
+        }
     }
 
     fn move_to(&mut self, to: usize, extend: bool) {
@@ -2544,5 +2561,296 @@ impl Editor {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use buddy_device::edit::Opened;
+
+    fn ok(data: Option<Vec<u8>>, size: u64) -> Result<Opened, EditError> {
+        Ok(Opened {
+            path: b"/sdcard/Download/f.bin".to_vec(),
+            via_link: None,
+            mode: 0o644,
+            version: Version {
+                size,
+                mtime: 1,
+                sha256: None,
+            },
+            data,
+            notes: Vec::new(),
+        })
+    }
+
+    /// An editor of `data`, read (as the job would).
+    fn editor(data: &[u8]) -> Editor {
+        let mut e = Editor::new(b"/sdcard/Download/f.bin".to_vec());
+        e.reload_for_test();
+        e.event(EditEv::Opened {
+            load: e.load_gen,
+            result: ok(Some(data.to_vec()), data.len() as u64),
+        });
+        assert!(e.ready());
+        e
+    }
+
+    impl Editor {
+        fn reload_for_test(&mut self) {
+            self.load_gen += 1;
+            self.load = Load::Loading {
+                since: Instant::now(),
+                done: 0,
+                total: 0,
+            };
+        }
+    }
+
+    #[test]
+    fn a_reload_after_a_half_typed_byte_starts_a_byte() {
+        // (review 1 H2, review 2 H1: was an index out of bounds - a panic
+        // of the GUI thread)
+        let mut e = editor(b"\x00\x01\x02\x03");
+        e.insert = true;
+        e.cursor = 4;
+        e.type_hex(4);
+        assert_eq!(e.buf.bytes(), b"\x00\x01\x02\x03\x40");
+        e.reload_for_test();
+        e.event(EditEv::Opened {
+            load: e.load_gen,
+            result: ok(Some(b"\x00\x01\x02\x03".to_vec()), 4),
+        });
+        assert_eq!(e.cursor, 4);
+        e.type_hex(1);
+        assert_eq!(e.buf.bytes(), b"\x00\x01\x02\x03\x10");
+        // (overwrite, mid-file: the next digit is the high one)
+        let mut e = editor(b"\x00\x11\x22");
+        e.cursor = 1;
+        e.type_hex(4);
+        e.reload_for_test();
+        e.event(EditEv::Opened {
+            load: e.load_gen,
+            result: ok(Some(b"\x00\x11\x22".to_vec()), 3),
+        });
+        e.type_hex(7);
+        assert_eq!(e.buf.bytes(), b"\x00\x71\x22");
+    }
+
+    #[test]
+    fn a_jump_leaves_no_half_typed_byte() {
+        // (review 1 L1, review 2 H1: Select all, a part)
+        let mut e = editor(b"\x00\x11\x22\x33");
+        e.type_hex(4);
+        e.select_all();
+        assert!(!e.low);
+        e.type_hex(5);
+        assert_eq!(e.buf.bytes(), b"\x40\x11\x22\x53");
+    }
+
+    #[test]
+    fn backspace_takes_a_half_byte_out_or_puts_it_back() {
+        // (review 1 M2, review 2 M4)
+        let mut e = editor(b"hello\n");
+        e.insert = true;
+        e.type_hex(4);
+        e.backspace();
+        assert_eq!(e.buf.bytes(), b"hello\n");
+        e.type_hex(4);
+        e.type_hex(1);
+        assert_eq!(e.buf.bytes(), b"Ahello\n");
+        let mut e = editor(b"\x11\x22");
+        e.type_hex(0xA);
+        assert_eq!(e.buf.bytes(), b"\xA1\x22");
+        e.backspace();
+        assert_eq!(e.buf.bytes(), b"\x11\x22");
+        assert_eq!(e.cursor, 0);
+        assert!(!e.low);
+    }
+
+    #[test]
+    fn a_page_of_an_older_read_is_dropped_and_a_failed_one_asked_again() {
+        // (review 1 L7, review 2 M5)
+        let big = buddy_device::edit::EDIT_LIMIT + 3 * PAGE;
+        let mut e = Editor::new(b"/sdcard/big.img".to_vec());
+        e.reload_for_test();
+        e.event(EditEv::Opened {
+            load: e.load_gen,
+            result: ok(None, big),
+        });
+        let old = e.load_gen;
+        e.reload_for_test();
+        e.event(EditEv::Opened {
+            load: e.load_gen,
+            result: ok(None, big),
+        });
+        e.event(EditEv::Page {
+            load: old,
+            page: 0,
+            result: Ok(vec![0xEE; PAGE as usize]),
+        });
+        e.event(EditEv::Page {
+            load: old,
+            page: 1,
+            result: Err(EditError::Cancelled),
+        });
+        let p = e.paged.as_ref().unwrap();
+        assert!(p.pages.is_empty() && p.failed.is_none());
+        assert_eq!(e.byte(0), None);
+        e.paged.as_mut().unwrap().asked = Some(2);
+        e.event(EditEv::Page {
+            load: e.load_gen,
+            page: 2,
+            result: Err(EditError::Failed("timed out".into())),
+        });
+        let p = e.paged.as_ref().unwrap();
+        assert!(!p.wants(2), "the failed page waits for Try again");
+        assert!(p.wants(3), "another page is still read");
+        e.paged.as_mut().unwrap().failed = None; // Try again
+        assert!(e.paged.as_ref().unwrap().wants(2));
+        // (an older read's Opened: dropped too)
+        e.event(EditEv::Opened {
+            load: old,
+            result: Err(EditError::Cancelled),
+        });
+        assert!(!e.closed);
+    }
+
+    #[test]
+    fn a_save_that_fails_after_close_brings_the_editor_back() {
+        // (review 1 M1, review 2 M1)
+        let mut e = editor(b"abc");
+        e.type_byte(b'x');
+        e.saving = Some(Saving {
+            since: Instant::now(),
+            done: 0,
+            total: 3,
+        });
+        e.close_now();
+        assert!(e.closing && !e.closed, "it waits for the save, hidden");
+        e.event(EditEv::Saved {
+            state: e.buf.state(),
+            ours: "00".into(),
+            copy: false,
+            result: Err(EditError::Changed { now: None }),
+        });
+        assert!(!e.closing && !e.closed);
+        assert!(e.take_reopened());
+        assert!(e.conflict.is_some() && e.dirty());
+        // and a save that ends well closes it
+        e.conflict = None;
+        e.saving = Some(Saving {
+            since: Instant::now(),
+            done: 0,
+            total: 3,
+        });
+        e.close_now();
+        e.event(EditEv::Saved {
+            state: e.buf.state(),
+            ours: "00".into(),
+            copy: false,
+            result: Ok(buddy_device::edit::Saved {
+                path: e.path.clone(),
+                version: Version {
+                    size: 3,
+                    mtime: 2,
+                    sha256: None,
+                },
+                notes: Vec::new(),
+            }),
+        });
+        assert!(e.closed);
+    }
+
+    #[test]
+    fn unsure_is_said_as_not_known_not_as_not_saved() {
+        // (review 1 L5)
+        let mut e = editor(b"abc");
+        e.event(EditEv::Saved {
+            state: e.buf.state(),
+            ours: String::new(),
+            copy: false,
+            result: Err(EditError::Unsure("the connection went".into())),
+        });
+        let (t, _) = e.note.clone().unwrap();
+        assert!(t.starts_with("Saved or not - not known"), "{t}");
+        assert!(t.contains("Reload"));
+    }
+
+    #[test]
+    fn copies_are_saved_as_the_shell_user_in_root_mode() {
+        // (review 1 L9)
+        let mut e = editor(b"abc");
+        e.root = true;
+        let file = SaveTo::File {
+            mode: 0o644,
+            expect: None,
+        };
+        assert_eq!(e.how_for(&file), How::Root);
+        assert_eq!(e.how_for(&SaveTo::Copy { dir: None }), How::Shell);
+    }
+
+    #[test]
+    fn a_copy_as_text_pastes_its_own_bytes_here() {
+        // (review 1 M3: lossy text, CRLF back as LF)
+        let mut e = editor(b"\xFF\x00\x0D\x0A\x80");
+        e.insert = true;
+        e.col = Col::Ascii;
+        e.select_all();
+        let t = e.copy_text(false).unwrap();
+        assert!(
+            e.note
+                .as_ref()
+                .is_some_and(|(n, bad)| *bad && n.contains("U+FFFD"))
+        );
+        e.cursor = e.len();
+        e.anchor = None;
+        // (what the clipboard gives back: CRLF as LF)
+        e.paste_text(&t.replace("\r\n", "\n"), false);
+        assert_eq!(e.buf.bytes(), b"\xFF\x00\x0D\x0A\x80\xFF\x00\x0D\x0A\x80");
+        // another text: as its UTF-8
+        e.paste_text("ok", false);
+        assert!(e.buf.bytes().ends_with(b"ok"));
+    }
+
+    #[test]
+    fn a_paste_past_the_limit_is_refused() {
+        // (review 2 L5)
+        let mut e = editor(b"abc");
+        e.insert = true;
+        let big = vec![b'a'; buddy_device::edit::EDIT_LIMIT as usize];
+        e.paste_bytes(&big);
+        assert_eq!(e.buf.bytes(), b"abc");
+        assert!(
+            e.note
+                .as_ref()
+                .is_some_and(|(n, bad)| *bad && n.starts_with("Not pasted"))
+        );
+        let hex = "00 ".repeat(buddy_device::edit::EDIT_LIMIT as usize);
+        e.paste_text(&hex, true);
+        assert_eq!(e.buf.bytes(), b"abc");
+    }
+
+    #[test]
+    fn a_tab_label_is_cut() {
+        // (review 2 L6)
+        let mut e = Editor::new(format!("/sdcard/{}.txt", "n".repeat(200)).into_bytes());
+        e.name = show_bytes(files::base_name(&e.path), 200);
+        assert_eq!(e.label().chars().count(), TAB_CHARS + 1);
+        assert!(e.label().ends_with('…'));
+        let e = Editor::new(b"/sdcard/a.txt".to_vec());
+        assert_eq!(e.label(), "a.txt");
+    }
+
+    #[test]
+    fn a_marked_text_is_shown_as_text_up_to_its_own_limit() {
+        // (review 2 M7: a Latin-1 text of 512 KiB missed the frame budget)
+        let latin = b"Gr\xfc\xdfe aus K\xf6ln\n".repeat(8 << 10);
+        assert!(latin.len() > MARKED_TEXT_LIMIT);
+        assert!(!text_ok_for(&latin));
+        assert!(text_ok_for(&latin[..MARKED_TEXT_LIMIT]));
+        let utf8 = "Grüße aus Köln\n".repeat(25 << 10);
+        assert!(utf8.len() <= TEXT_LIMIT);
+        assert!(text_ok_for(utf8.as_bytes()));
     }
 }

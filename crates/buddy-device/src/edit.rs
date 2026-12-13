@@ -471,16 +471,7 @@ pub fn create_with(
     if files::lstat(dev, &path, cancel)?.is_some() {
         return Err(EditError::Exists);
     }
-    write_new(
-        dev,
-        &path,
-        data,
-        0o644,
-        how,
-        Place::New,
-        cancel,
-        progress,
-    )
+    write_new(dev, &path, data, 0o644, how, Place::New, cancel, progress)
 }
 
 /// Where the checked temporary file goes.

@@ -271,7 +271,11 @@ fn the_proxy_is_documented() {
 #[test]
 fn crash_log_and_thread_dumps_are_documented() {
     let full = flat(&file(FULL));
-    for w in ["kill -USR1 <pid>", "`crash.log`", "TROUBLESHOOTING.md#logs-and-crash-reports"] {
+    for w in [
+        "kill -USR1 <pid>",
+        "`crash.log`",
+        "TROUBLESHOOTING.md#logs-and-crash-reports",
+    ] {
         assert!(full.contains(w), "README-full: {w}");
     }
     let topic = flat(&file("docs/TROUBLESHOOTING.md"));

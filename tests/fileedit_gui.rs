@@ -92,7 +92,8 @@ fn state(h: &Harness<'_, State>) -> String {
     let e = s.files.shown_editor.and_then(|id| s.files.editors.iter().find(|e| e.id == id)).map(|e| {
         format!(
             "editor: {:?} dirty {} saving {} note {:?} denied {:?} conflict {} view {:?} cursor {} focus {:?}",
-            String::from_utf8_lossy(e.buf.bytes()),
+            // (the first bytes: a large file's whole would flood the output)
+            String::from_utf8_lossy(&e.buf.bytes()[..e.buf.len().min(200)]),
             e.dirty(),
             e.saving(),
             e.note,

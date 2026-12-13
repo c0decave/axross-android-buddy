@@ -11,7 +11,7 @@ keywords = ["cache", "sqlite", "encryption", "keyring", "android"]
 categories = ["database", "cryptography"]
 # (the code and its licence: the tests need the workspace's fake phones,
 # buddy-fake, which is not published)
-include = ["/src/**/*", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/README.md", "/LICENSE", "/NOTICE"]
 
 # (published as axross-buddy-cache, named buddy_cache in Rust)
 [lib]

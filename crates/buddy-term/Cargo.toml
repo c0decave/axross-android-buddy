@@ -9,7 +9,7 @@ rust-version.workspace = true
 readme = "README.md"
 keywords = ["terminal", "vt100", "xterm", "emulator", "ansi"]
 categories = ["command-line-interface", "parser-implementations"]
-include = ["/src/**/*", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/README.md", "/LICENSE", "/NOTICE"]
 
 # (published as axross-buddy-term, named buddy_term in Rust)
 [lib]

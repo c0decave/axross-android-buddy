@@ -1,0 +1,7 @@
+axross-buddy-cache (part of axross-android-buddy)
+Copyright 2026 Marco Lux
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+SQLite (compiled in through libsqlite3-sys, bundled) is in the public domain
+(https://sqlite.org/copyright.html).

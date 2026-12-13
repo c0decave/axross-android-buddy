@@ -109,6 +109,10 @@ pub struct Phone {
     /// sync service's stat of a path there says nothing (v1: mode 0) or
     /// "permission denied" (v2), as on a phone.
     pub root_dirs_blind: bool,
+    /// Places the shell user can't look into (DAC or SELinux, as `/efs`):
+    /// its `readlink -f` of a path that leads there says nothing and
+    /// fails; root's (`su -c`) says the place.
+    pub shell_blind: Vec<Vec<u8>>,
     /// chown, chmod and chcon as run, in order ("chown 0:0 <path>").
     pub perm_ops: Vec<String>,
     /// `su -c <script>` runs the script (the boot-and-root tests' rooted
@@ -526,6 +530,7 @@ impl Phone {
             chcons: Vec::new(),
             nlinks: HashMap::new(),
             root_dirs_blind: false,
+            shell_blind: Vec::new(),
             perm_ops: Vec::new(),
             root_shell: false,
             sideload: None,

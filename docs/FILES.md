@@ -123,7 +123,9 @@ to a file open already shows that one.
 **Never edited, root or not:** the phone's identity and radio calibration - `/efs`, `/persist`,
 `/nvdata`, `/nvcfg`, `/protect_f`, `/protect_s`, `/data/nvram`, `/data/vendor/radio`, `/factory`
 and their `/mnt/vendor/` places (IMEI, MAC, serial: NV data) - and `/dev`, `/proc`, `/sys`, `/d`.
-The path is checked as typed and as the phone resolves it (a link to such a place is that place);
+The path is checked as typed and as the phone resolves it (a link to such a place is that place;
+root mode asks as root, since the shell user can't look into most of these places, and writes
+nothing where the phone does not say where the path leads);
 opening, saving and **New file…** there are refused with a message that says why.
 
 **New file…** makes a file in the phone's folder shown on the right: empty, or with a text typed in

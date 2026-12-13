@@ -1018,14 +1018,12 @@ impl App {
                     s.files.preview_done(&self.ctx, seq, result);
                 }
             }
-            Event::Edit { key, id, ev } => {
+            Event::Edit { id, ev, .. } => {
                 // (an editor carried to the phone's new session after a
-                // replug: found by its id in any session of that serial)
-                if let Some(s) = self
-                    .sessions
-                    .values_mut()
-                    .find(|s| s.key.serial == key.serial && s.files.has_editor(id))
-                {
+                // replug: found by its id - one of the process, whatever
+                // the session's serial: a Wi-Fi phone back at a new
+                // address has another, and a save's end must reach it)
+                if let Some(s) = self.sessions.values_mut().find(|s| s.files.has_editor(id)) {
                     s.files.edit_event(id, ev);
                 }
             }

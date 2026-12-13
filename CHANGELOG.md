@@ -142,7 +142,8 @@ Still needs the companion 0.4.1.
   SELinux label; a program is never saved as root.
 - **Never edited, root or not:** the phone's identity and NV places
   (`/efs`, `/persist`, `/nvdata`, `/nvcfg`, `/data/nvram`, ...), `/dev`,
-  `/proc`, `/sys` - also through a link.
+  `/proc`, `/sys` - also through a link (root mode resolves the path as
+  root, and writes nothing where the phone does not say where it leads).
 - **Unsaved edits are never dropped unasked:** a phone that goes keeps
   them (the same phone gets them back; another one never), quitting asks,
   and a save that fails after Close brings the editor back.

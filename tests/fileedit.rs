@@ -775,6 +775,61 @@ fn a_root_save_keeps_the_label_sets_the_owner_before_the_mode_and_never_a_progra
 }
 
 #[test]
+fn a_root_write_through_a_link_the_shell_user_cannot_resolve_is_refused() {
+    // (the never-list holds for root where the shell user's `readlink -f`
+    // says nothing: /efs is not the shell user's to look into, a link to
+    // it made in /data/local/tmp is)
+    let f = FakeServer::start();
+    let mut p = phone().rooted();
+    p.files
+        .insert(b"/efs/imei/mps_code.dat".to_vec(), Node::file(b"XAA"));
+    p.root_dirs.push(b"/efs".to_vec());
+    p.root_dirs.push(b"/efs/imei".to_vec());
+    p.shell_blind = vec![b"/efs".to_vec()];
+    p.links
+        .push((b"/data/local/tmp/l".to_vec(), b"/efs".to_vec()));
+    let id = f.add_phone("NEV2", p);
+    let d = device(&f, "NEV2", id);
+    let ph = f.phone(id);
+    let refused = |r: Result<(), EditError>| match r {
+        Err(EditError::Failed(m)) => m.contains("buddy never edits files in /efs"),
+        _ => false,
+    };
+    for dir in [&b"/data/local/tmp/l"[..], b"/data/local/tmp/l/imei"] {
+        let r = edit::create(&d, dir, b"new.bin", b"x", How::Root, &Cancel::new()).map(|_| ());
+        assert!(
+            refused(r.clone()),
+            "{}: {r:?}",
+            String::from_utf8_lossy(dir)
+        );
+    }
+    let r = edit::save(
+        &d,
+        b"/data/local/tmp/l/imei/mps_code.dat",
+        b"YBB",
+        0o644,
+        None,
+        How::Root,
+        &Cancel::new(),
+        &mut |_, _| {},
+    )
+    .map(|_| ());
+    assert!(refused(r.clone()), "{r:?}");
+    let p = ph.lock().unwrap();
+    assert!(
+        p.files.keys().all(|k| !k.starts_with(b"/efs/")
+            || k == b"/efs/imei/mps_code.dat"
+            || k == b"/efs/imei"),
+        "nothing made in /efs"
+    );
+    drop(p);
+    assert_eq!(
+        file(&ph, b"/efs/imei/mps_code.dat").as_deref(),
+        Some(&b"XAA"[..])
+    );
+}
+
+#[test]
 fn root_mode_looks_as_root_where_the_shell_user_cannot_search() {
     // (review 1 L2: sync v1 - an unsearchable path's stat is mode 0)
     let f = FakeServer::start();

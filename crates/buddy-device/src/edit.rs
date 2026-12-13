@@ -218,6 +218,21 @@ const NEVER: &[(&str, &str)] = &[
     ("/data/vendor/radio", IDENTITY),
     ("/factory", IDENTITY),
     ("/mnt/vendor/factory", IDENTITY),
+    // (more of the same under other makers' names: the modem's own EFS
+    // and its backup, the modem's NV folders, the files the Wi-Fi and
+    // Bluetooth addresses are read from)
+    ("/cpefs", IDENTITY),
+    ("/mnt/vendor/cpefs", IDENTITY),
+    ("/mnt/vendor/efs_backup", IDENTITY),
+    ("/mnt/vendor/modem_userdata", IDENTITY),
+    ("/mnvm2:0", IDENTITY),
+    ("/3rdmodemnvm", IDENTITY),
+    ("/3rdmodemnvmbkp", IDENTITY),
+    ("/modem_secure", IDENTITY),
+    ("/data/radio", IDENTITY),
+    ("/data/misc/radio", IDENTITY),
+    ("/data/vendor/mac_addr", IDENTITY),
+    ("/data/vendor/wifi/wlan_mac.bin", IDENTITY),
     (
         "/dev",
         "it holds the phone's devices and partitions, not files",
@@ -564,13 +579,7 @@ pub fn save(
     refuse_never(path)?;
     dev.still_same(cancel)?;
     // (resolved: a link to a place of the never-list is that place)
-    if let Some(r) = files::resolve(dev, &[path.to_vec()], cancel)?
-        .into_iter()
-        .next()
-        .filter(|r| !r.path.is_empty())
-    {
-        refuse_never(&r.path)?;
-    }
+    refuse_never(&real_as(dev, path, how, cancel)?)?;
     let st = stat_as(dev, path, how, true, cancel)?;
     // (the file's hash as checked: looked at again right before the rename)
     let mut sum_then: Option<String> = None;
@@ -656,17 +665,41 @@ pub fn create_with(
     dev.still_same(cancel)?;
     // (the folder resolved: a link to a place of the never-list is that
     // place)
-    if let Some(r) = files::resolve(dev, &[dir.to_vec()], cancel)?
-        .into_iter()
-        .next()
-        .filter(|r| !r.path.is_empty())
-    {
-        refuse_never(&join(&r.path, name))?;
+    let real = real_as(dev, dir, how, cancel)?;
+    if !real.is_empty() {
+        refuse_never(&join(&real, name))?;
     }
     if stat_as(dev, &path, how, false, cancel)?.is_some() {
         return Err(EditError::Exists);
     }
     write_new(dev, &path, data, 0o644, how, Place::New, cancel, progress)
+}
+
+/// Where `path` leads, as the phone resolves it (`readlink -f`), for the
+/// never-list. The shell user's answer may be empty (it can't look into
+/// most places of the never-list - and can't write there either). Root
+/// mode asks as root, and a path root does not resolve is refused: a link
+/// made in a folder of the shell user's (`/data/local/tmp/l` -> `/efs`)
+/// would else lead a write as root into a place nobody checked.
+fn real_as(dev: &Device, path: &[u8], how: How, cancel: &Cancel) -> R<Vec<u8>> {
+    match how {
+        How::Shell => Ok(files::resolve(dev, &[path.to_vec()], cancel)?
+            .into_iter()
+            .next()
+            .map(|r| r.path)
+            .unwrap_or_default()),
+        How::Root => {
+            let c = Cmd::new("readlink").lit("-f").lit("--").path(path)?;
+            let o = su_run(dev, &c, cancel)?;
+            let real = o.strip_suffix(b"\n").unwrap_or(&o).to_vec();
+            if real.first() != Some(&b'/') {
+                return Err(EditError::Failed(
+                    "the phone did not say where this path leads: nothing is written as root in a place that could not be checked".into(),
+                ));
+            }
+            Ok(real)
+        }
+    }
 }
 
 /// Where the checked temporary file goes.
@@ -1204,6 +1237,40 @@ mod tests {
         }));
         assert!(!is_denied(&AdbError::Fail("No such file".into())));
         assert!(!is_denied(&AdbError::Timeout));
+    }
+
+    #[test]
+    fn the_never_list_by_path() {
+        for p in [
+            &b"/efs"[..],
+            b"/efs/imei/x",
+            b"/mnt/vendor/persist/wlan_mac.bin",
+            b"/cpefs/nv_data.bin",
+            b"/mnt/vendor/efs_backup/a",
+            b"/data/vendor/wifi/wlan_mac.bin",
+            b"/data//vendor/./mac_addr/x/../y",
+            b"/dev/block/by-name/frp",
+            b"/proc/self/root/sdcard/a.txt",
+        ] {
+            assert!(
+                never_edited(p).is_some(),
+                "{}",
+                String::from_utf8_lossy(p)
+            );
+        }
+        for p in [
+            &b"/sdcard/Download/efs"[..],
+            b"/efsx/a",
+            b"/data/vendor/wifi/other.conf",
+            b"/data/local/tmp/persist",
+            b"/system/etc/hosts",
+        ] {
+            assert!(
+                never_edited(p).is_none(),
+                "{}",
+                String::from_utf8_lossy(p)
+            );
+        }
     }
 
     #[test]

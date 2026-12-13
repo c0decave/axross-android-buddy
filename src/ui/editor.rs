@@ -583,6 +583,9 @@ impl Editor {
                     self.path = s.path.clone();
                     self.name = show_bytes(files::base_name(&self.path), 200);
                     self.via_link = None;
+                    // (the copy is the shell user's file: root mode was
+                    // chosen for the file it was made from)
+                    self.root = false;
                 }
                 self.version = Some(s.version.clone());
                 self.buf.mark_saved_state(state);
@@ -983,6 +986,9 @@ impl Editor {
                 self.anchor = None;
             }
         }
+        // (the bytes may be fewer than when the cursor was put: line ends
+        // made LF, a BOM taken out in the text view)
+        self.cursor = self.cursor.min(self.max_cursor());
         self.view = v;
         self.col = if v == View::Ascii {
             Col::Ascii
@@ -1484,7 +1490,9 @@ impl Editor {
                     );
                     if ins != self.insert {
                         self.insert = ins;
-                        self.buf.seal();
+                        // (a half-typed byte is left as it is: the other
+                        // mode's Backspace would take a whole byte out)
+                        self.jumped();
                     }
                 }
             }
@@ -2222,7 +2230,7 @@ impl Editor {
                         }
                         Key::Insert if !self.read_only() => {
                             self.insert = !self.insert;
-                            self.buf.seal();
+                            self.jumped();
                         }
                         Key::Backspace if !self.read_only() => self.backspace(),
                         Key::Delete if !self.read_only() => self.delete_pressed(),
@@ -2807,6 +2815,43 @@ mod tests {
         };
         assert_eq!(e.how_for(&file), How::Root);
         assert_eq!(e.how_for(&SaveTo::Copy { dir: None }), How::Shell);
+    }
+
+    #[test]
+    fn a_copy_saved_ends_root_mode_and_a_shorter_text_keeps_the_cursor_in() {
+        // (root mode was chosen for the file, not for the copy the editor
+        // shows after "Save mine as a copy")
+        let mut e = editor(b"abc");
+        e.root = true;
+        e.event(EditEv::Saved {
+            state: e.buf.state(),
+            ours: String::new(),
+            copy: true,
+            result: Ok(buddy_device::edit::Saved {
+                path: b"/sdcard/Download/f (edited).bin".to_vec(),
+                version: Version {
+                    size: 3,
+                    mtime: 2,
+                    sha256: None,
+                },
+                notes: Vec::new(),
+            }),
+        });
+        assert!(!e.root);
+        let to = SaveTo::File {
+            mode: 0o644,
+            expect: None,
+        };
+        assert_eq!(e.how_for(&to), How::Shell);
+        // (line ends made LF in the text view: fewer bytes than where the
+        // hex view's cursor was)
+        let mut e = editor(b"a\r\nb\r\n");
+        e.cursor = 6;
+        e.view = View::Text;
+        let b = editbuf::convert_eol(e.buf.bytes(), Eol::Lf);
+        e.buf.set_all(&b, false);
+        e.set_view(View::Hex);
+        assert!(e.cursor <= e.len(), "{} of {}", e.cursor, e.len());
     }
 
     #[test]

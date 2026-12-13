@@ -903,13 +903,25 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         "readlink" if args.first().map(|a| a.as_slice()) == Some(b"-f") => {
             let p = ph.lock().unwrap();
             let mut out = Vec::new();
+            let root = AS_ROOT.with(Cell::get);
+            let mut status = 0;
             for t in operands(args) {
-                out.extend_from_slice(&p.real_path(&t));
+                let real = p.real_path(&t);
+                // (the shell user can't look into some places: nothing said)
+                if !root
+                    && p.shell_blind.iter().any(|b| {
+                        real == *b || (real.starts_with(b) && real.get(b.len()) == Some(&b'/'))
+                    })
+                {
+                    status = 1;
+                    continue;
+                }
+                out.extend_from_slice(&real);
                 out.push(b'\n');
             }
             drop(p);
             sink.out(&out)?;
-            Ok(0)
+            Ok(status)
         }
         "rmdir" => {
             let mut p = ph.lock().unwrap();

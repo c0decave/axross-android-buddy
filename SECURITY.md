@@ -168,7 +168,9 @@ it on. What was refused is not done later - the user does it again.
   `/nvdata`, `/nvcfg`, `/protect_f`/`_s`, `/data/nvram`,
   `/data/vendor/radio`, `/factory`, their `/mnt/vendor/` places) nor in
   `/dev`, `/proc`, `/sys`, `/d`, checked by the path as the phone
-  resolves it; a program is never saved as root. Unsaved bytes of a
+  resolves it (in root mode as root resolves it: a link the shell user
+  can't follow is followed there, and a path nobody resolves is not
+  written); a program is never saved as root. Unsaved bytes of a
   phone that went away are kept in memory only, and written to this
   computer only when the user picks **Save on this computer**.
 - The phone's clipboard is read only when the user clicks **Phone

@@ -85,6 +85,6 @@ phone, then **▶ Show the screen**. Without it: screenshots, or **Fast mode ove
 
 - **[The full README](docs/README-full.md)** (every feature in short, each with its details file) ·
   [Troubleshooting](docs/README-full.md#troubleshooting) · [SECURITY](SECURITY.md) · [SPEC](docs/SPEC.md) ·
-  [CHANGELOG](CHANGELOG.md)
+  [CHANGELOG](CHANGELOG.md) · [PACKAGING](PACKAGING.md) (for distributions)
 - Support: [GitHub issues](https://github.com/c0decave/axross-android-buddy/issues). Licence: Apache-2.0
-  ([LICENSE](LICENSE)); third-party licences in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and its siblings.
+  ([LICENSE](LICENSE), [NOTICE](NOTICE)); third-party licences in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) and its siblings.

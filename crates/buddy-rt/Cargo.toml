@@ -11,7 +11,7 @@ keywords = ["cancellation", "scheduler", "threads", "runtime", "channels"]
 categories = ["concurrency"]
 # (the code and its licence: the tests need the workspace's fake phones,
 # buddy-fake, which is not published)
-include = ["/src/**/*", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/README.md", "/LICENSE", "/NOTICE"]
 
 # (published as axross-buddy-rt, named buddy_rt in Rust)
 [lib]

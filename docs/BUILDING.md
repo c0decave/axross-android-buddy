@@ -16,6 +16,9 @@ cargo test --workspace         # the fake ADB server; no phone needed
 python3 scripts/check_gui_thread.py
 ```
 
+For distributions (build features without the self-update, what to install
+where, the offline test command): [PACKAGING.md](../PACKAGING.md).
+
 ## The rule: the window never hangs
 
 All ADB, file and network work runs on worker threads with deadlines and a cancel; the GUI thread only

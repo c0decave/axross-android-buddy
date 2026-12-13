@@ -467,6 +467,15 @@ fn the_crates_are_ready_for_crates_io() {
             "{folder}"
         );
         assert!(dir.join("README.md").is_file(), "{folder}");
+        // (the copyright line beside the verbatim licence text, packed too)
+        assert!(dir.join("NOTICE").is_file(), "{folder}: NOTICE");
+        assert!(
+            p["include"]
+                .as_array()
+                .unwrap()
+                .contains(&toml::Value::from("/NOTICE")),
+            "{folder}: NOTICE not in include"
+        );
         assert!(
             script.contains(&format!("\n    {name}\n")),
             "publish_crates.sh: {name}"
@@ -595,11 +604,12 @@ fn what_the_code_compiles_in_is_packed() {
 #[test]
 fn the_archives_carry_the_licences() {
     let pack = file("scripts/pack_release.sh");
-    for f in ["LICENSE", "THIRD_PARTY_LICENSES.md"] {
+    for f in ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"] {
         assert!(pack.contains(&format!("\"$DIR/{f}\"")), "{f}");
     }
     let app = file("scripts/build_macos_app.sh");
     assert!(app.contains("Resources/LICENSE") && app.contains("Resources/THIRD_PARTY_LICENSES.md"));
+    assert!(app.contains("Resources/NOTICE"));
     file("packaging/macos/Info.plist");
     file("scripts/glibc_floor.py");
 }
@@ -1043,4 +1053,67 @@ fn the_release_checks_mean_what_they_say() {
         "release() calls GitHub before it checks the key's pin"
     );
     assert!(sign.contains("except subprocess.CalledProcessError"));
+}
+
+/// What a distribution installs (PACKAGING.md, "Install"): LICENSE is the
+/// licence text alone (GitHub and the distributions' tools recognise it),
+/// the copyright line in NOTICE; the AppStream metainfo names this version
+/// and the desktop entry it launches; the desktop entry's program and icon
+/// exist; the man page has every option of `--help` (src/main.rs).
+#[test]
+fn the_linux_package_files_are_complete() {
+    let v = env!("CARGO_PKG_VERSION");
+    let licence = file("LICENSE");
+    assert!(licence.contains("Copyright [yyyy] [name of copyright owner]"));
+    assert!(file("NOTICE").contains("Copyright 2026"));
+    let root: toml::Table = file("Cargo.toml").parse().unwrap();
+    assert!(
+        root["package"]["include"]
+            .as_array()
+            .unwrap()
+            .contains(&toml::Value::from("/NOTICE"))
+    );
+    let meta = file("packaging/linux/io.github.c0decave.axross-android-buddy.metainfo.xml");
+    assert!(meta.contains("<id>io.github.c0decave.axross-android-buddy</id>"));
+    assert!(
+        meta.contains(&format!("<release version=\"{v}\"")),
+        "the metainfo has no <release> for {v}"
+    );
+    assert!(meta.contains("<binary>axross-android-buddy</binary>"));
+    assert!(meta.contains(&format!(
+        "<project_license>{}</project_license>",
+        root["workspace"]["package"]["license"].as_str().unwrap()
+    )));
+    let launch = meta
+        .split("<launchable type=\"desktop-id\">")
+        .nth(1)
+        .and_then(|r| r.split('<').next())
+        .expect("a launchable");
+    let desktop = file(&format!("packaging/{launch}"));
+    assert!(desktop.lines().any(|l| l == "Exec=axross-android-buddy"));
+    let icon = desktop
+        .lines()
+        .find_map(|l| l.strip_prefix("Icon="))
+        .expect("Icon=");
+    file(&format!("packaging/{icon}.png"));
+    let man = file("packaging/linux/axross-android-buddy.1").replace("\\-", "-");
+    // (`--help`'s text, from its literal in src/main.rs)
+    let main = file("src/main.rs");
+    let help = main
+        .split("\"axross-android-buddy {}\\n\\nUsage:")
+        .nth(1)
+        .and_then(|r| r.split("\",\n").next())
+        .expect("--help's text in src/main.rs")
+        .replace("\\n", "\n");
+    let options: Vec<&str> = help
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|w| w.starts_with('-') && w.len() > 1)
+        .collect();
+    assert!(options.len() >= 8, "{help}");
+    for o in options {
+        assert!(man.contains(o), "the man page lacks {o}");
+    }
+    for var in ["BUDDY_LOG=", "BUDDY_FOREGROUND=1"] {
+        assert!(help.contains(var) && man.contains(var), "{var}");
+    }
 }

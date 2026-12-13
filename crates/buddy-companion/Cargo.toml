@@ -11,7 +11,7 @@ keywords = ["android", "axross", "remote-control", "screen", "hmac"]
 categories = ["hardware-support", "network-programming"]
 # (the code and its licence: the tests need the workspace's fake phones,
 # buddy-fake, which is not published)
-include = ["/src/**/*", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/README.md", "/LICENSE", "/NOTICE"]
 
 # (published as axross-buddy-companion, named buddy_companion in Rust)
 [lib]

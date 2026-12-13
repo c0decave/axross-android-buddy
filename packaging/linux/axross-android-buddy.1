@@ -1,0 +1,80 @@
+.\" axross-android-buddy(1). Written from `axross-android-buddy --help`;
+.\" tests/release_gate.rs checks every option of --help is here.
+.TH AXROSS-ANDROID-BUDDY 1 "2026-12" "axross-android-buddy" "User Commands"
+.SH NAME
+axross-android-buddy \- control Android phones from the desktop over ADB
+.SH SYNOPSIS
+.B axross-android-buddy
+[\fIOPTION\fR]...
+.SH DESCRIPTION
+.B axross-android-buddy
+is a desktop program for Android phones connected over USB or Wi-Fi
+debugging: the live screen with mouse, keyboard and sound, files both ways
+and from phone to phone, messages, apps, Logcat, a shell, backups, the
+bootloader and root. It talks to the phones through Android's
+.BR adb (1)
+server, which must be installed.
+.PP
+Started from a terminal, the program leaves it and the prompt comes back at
+once, unless \fB\-\-foreground\fR, \fB\-\-debug\fR or \fB\-\-log\-stderr\fR
+is given.
+.SH OPTIONS
+.TP
+.BR \-f ", " \-\-foreground
+Stay in the terminal.
+.TP
+.B \-\-debug
+Log at debug level; stays in the terminal.
+.TP
+.BI \-\-log\-level " LEVEL"
+The log's level: \fBerror\fR, \fBwarn\fR, \fBinfo\fR (the default),
+\fBdebug\fR or \fBtrace\fR.
+.TP
+.B \-\-log\-stderr
+Write the log to standard error too; stays in the terminal.
+.TP
+.B \-\-log\-paths
+Include file paths in the log (at trace level only).
+.TP
+.BR \-h ", " \-\-help
+Print the options and the log file's path.
+.TP
+.BR \-V ", " \-\-version
+Print the version.
+.SH ENVIRONMENT
+.TP
+.BI BUDDY_LOG= LEVEL
+Sets the log's level as \fB\-\-log\-level\fR does.
+.TP
+.B BUDDY_FOREGROUND=1
+As \fB\-\-foreground\fR.
+.TP
+\fBBUDDY_CONFIG_DIR\fR, \fBBUDDY_LOG_DIR\fR, \fBBUDDY_STATE_DIR\fR, \fBBUDDY_CACHE_DIR\fR
+Folders used instead of the defaults below.
+.TP
+.B BUDDY_COMPANION_APK_DIR
+The folder searched for the bundled companion APK, instead of the
+program's folder and \fI../share/axross\-android\-buddy/\fR beside it.
+.SH FILES
+.TP
+.I ~/.config/axross\-android\-buddy/settings.json
+The settings.
+.TP
+.I ~/.local/state/axross\-android\-buddy/buddy.log
+The log (\fB\-\-help\fR prints its path).
+.TP
+.I /usr/share/axross\-android\-buddy/
+Where a package may put the companion APK
+(\fIaxross\-android\-companion\-VERSION.apk\fR); it is installed on a phone
+only if its SHA-256 is the release the program pins.
+.TP
+.I /etc/axross\-android\-buddy/no\-update\-check
+Installed by a distribution's package: its existence keeps the program from
+looking for new releases of itself; the package manager updates it.
+.SH SEE ALSO
+.BR adb (1),
+.BR fastboot (1)
+.PP
+https://github.com/c0decave/axross\-android\-buddy
+.SH AUTHOR
+c0decave <c0decave@users.noreply.github.com>

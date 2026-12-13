@@ -1,0 +1,10 @@
+axross-android-buddy
+Copyright 2026 Marco Lux
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party crates and their licences, per platform: THIRD_PARTY_LICENSES.md
+(Linux), THIRD_PARTY_LICENSES-macos.md, THIRD_PARTY_LICENSES-windows.md.
+The fonts in assets/fonts/ are under the SIL Open Font License 1.1 (their
+licence texts beside them). Cisco's OpenH264 binary, downloaded only on the
+user's click, comes under docs/OPENH264-BINARY-LICENSE.txt.

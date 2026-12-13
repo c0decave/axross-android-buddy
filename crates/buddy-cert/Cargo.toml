@@ -11,7 +11,7 @@ keywords = ["x509", "certificate", "der", "pem", "android"]
 categories = ["cryptography", "parser-implementations", "development-tools"]
 # (the code and its licence: the tests need the workspace's fake phones,
 # buddy-fake, which is not published)
-include = ["/src/**/*", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/README.md", "/LICENSE", "/NOTICE"]
 
 # (published as axross-buddy-cert, named buddy_cert in Rust)
 [lib]

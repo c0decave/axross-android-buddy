@@ -316,7 +316,8 @@ The details are in [SECURITY.md](../SECURITY.md); in short:
 
 ## Licence
 
-Apache-2.0, see [LICENSE](../LICENSE). Third-party crates and their licences are listed per platform -
+Apache-2.0, see [LICENSE](../LICENSE) (the licence text) and [NOTICE](../NOTICE) (the copyright
+line). Third-party crates and their licences are listed per platform -
 [Linux](../THIRD_PARTY_LICENSES.md), [Windows](../THIRD_PARTY_LICENSES-windows.md),
 [macOS](../THIRD_PARTY_LICENSES-macos.md) (the same crates for Apple silicon and Intel) - made from
 `Cargo.lock` by `scripts/third_party_licenses.py`, checked in CI.

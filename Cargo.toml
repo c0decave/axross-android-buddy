@@ -29,6 +29,7 @@ include = [
     "/docs/OPENH264-BINARY-LICENSE.txt",
     "/security/companion-keys.txt",
     "/LICENSE",
+    "/NOTICE",
     "/README.md",
     "/CHANGELOG.md",
     "/SECURITY.md",

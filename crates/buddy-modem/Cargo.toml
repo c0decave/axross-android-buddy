@@ -11,7 +11,7 @@ keywords = ["android", "modem", "at-commands", "pixel", "serial"]
 categories = ["hardware-support"]
 # (the code, the embedded AT catalog and its provenance, the licence: the
 # tests need the workspace's fake phones, buddy-fake, which is not published)
-include = ["/src/**/*", "/data/at-catalog.tsv.deflate", "/data/SOURCE", "/README.md", "/LICENSE"]
+include = ["/src/**/*", "/data/at-catalog.tsv.deflate", "/data/SOURCE", "/README.md", "/LICENSE", "/NOTICE"]
 
 # (published as axross-buddy-modem, named buddy_modem in Rust)
 [lib]

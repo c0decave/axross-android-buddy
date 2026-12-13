@@ -13,7 +13,7 @@ categories = ["development-tools", "hardware-support"]
 # buddy-fake, which is not published. The fake fastboot below goes with
 # the package - serde_json is its - but is never installed with the
 # program)
-include = ["/src/**/*.rs", "/README.md", "/LICENSE"]
+include = ["/src/**/*.rs", "/README.md", "/LICENSE", "/NOTICE"]
 
 # (published as axross-buddy-fastboot, named buddy_fastboot in Rust)
 [lib]

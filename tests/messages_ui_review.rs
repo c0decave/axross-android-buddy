@@ -193,3 +193,51 @@ fn the_search_finds_contacts_without_a_conversation() {
     assert!(h.query_by_label_contains("Person 001").is_none());
     assert!(h.query_by_label("Person Without").is_none());
 }
+
+/// A tall picture in a conversation never pushes the newer messages out
+/// under the end: the bubbles are placed by estimates, and a loaded
+/// picture counts its drawn height (0.3.0 - with the local cache's order
+/// of equal dates the newest message sat hidden below an MMS picture).
+#[test]
+fn a_tall_picture_never_hides_the_newer_messages() {
+    use buddy_messages::model::{Attachment, Message};
+    let mut m = pane(1);
+    m.selected = Some(1);
+    let msg = |id: u64, body: &str, att: bool| Message {
+        kind: if att { "mms" } else { "sms" }.into(),
+        id,
+        date: 1_764_150_000_000 + id * 60_000,
+        folder: "inbox".into(),
+        address: "+15550000000".into(),
+        body: body.into(),
+        status: "none".into(),
+        attachments: if att {
+            vec![Attachment::Picture]
+        } else {
+            vec![]
+        },
+        thread_id: 1,
+        part_ids: if att { vec![77] } else { vec![] },
+    };
+    // (more than a window of older lines: the view sits at the end)
+    m.messages = (1..=30)
+        .map(|i| msg(i, &format!("an older line {i}"), false))
+        .collect();
+    m.messages.push(msg(31, "the picture", true));
+    m.messages.push(msg(32, "THE NEWEST LINE", false));
+    let mut h = harness(m, [1300.0, 900.0]);
+    // a portrait thumbnail, 320 x 480: far taller than the 200 guessed
+    let tex = h.ctx.load_texture(
+        "tall",
+        egui::ColorImage::from_rgba_unmultiplied([320, 480], &vec![128u8; 320 * 480 * 4]),
+        egui::TextureOptions::LINEAR,
+    );
+    h.state_mut().put_thumb(77, tex);
+    h.run_steps(6);
+    let newest = h.get_by_label_contains("THE NEWEST LINE").rect();
+    let picture = h.get_by_label("Picture").rect();
+    assert!(
+        newest.min.y >= picture.max.y && newest.max.y <= 900.0,
+        "the newest message at {newest:?}, the picture at {picture:?}"
+    );
+}

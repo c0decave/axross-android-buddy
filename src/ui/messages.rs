@@ -2362,6 +2362,13 @@ impl MessagesPane {
         }
     }
 
+    /// A picture's texture as if its thumbnail had come (the tests: a
+    /// picture of a given size without a companion).
+    #[doc(hidden)]
+    pub fn put_thumb(&mut self, part: u64, tex: egui::TextureHandle) {
+        self.thumbs.insert(part, ThumbState::Ready(tex));
+    }
+
     /// The drawn height of an MMS's loaded pictures (as
     /// [`Self::attachments_ui`] draws them: at most 320 points wide, or the
     /// bubble's width); None while none is loaded.

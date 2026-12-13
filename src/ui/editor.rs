@@ -2134,7 +2134,7 @@ impl Editor {
             // (Esc with nothing selected gives the keyboard back: no trap -
             // review 2 L1)
             if self.hex_keys(ui, page_rows) {
-                ui.memory_mut(|m| m.surrender_focus(id));
+                super::keys_lock::give_up_focus(ui, id);
             }
         }
         // a page of a large file not read yet: asked for (one at a time;
@@ -2277,7 +2277,7 @@ impl Editor {
             if self.paste_too_big(t.len() / 3) {
                 return;
             }
-            match editbuf::bytes_of_hex(&t) {
+            match editbuf::bytes_of_hex(t) {
                 Ok(b) => self.paste_bytes(&b),
                 Err(e) => {
                     self.note = Some((

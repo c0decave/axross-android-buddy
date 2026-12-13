@@ -70,13 +70,30 @@ impl Drop for Saving {
     }
 }
 
-/// Progress at most ten times a second (and the end).
-struct Every(Instant);
+/// Progress at most ten times a second, and at every 1/32 of the whole
+/// and the end: a phone that stalls right after a fast part still shows
+/// where it is (not the last figure older than 100 ms) - at most 32 more.
+struct Every {
+    at: Instant,
+    sent: u64,
+}
 
 impl Every {
+    fn new() -> Every {
+        Every {
+            at: Instant::now(),
+            sent: 0,
+        }
+    }
+
     fn ready(&mut self, done: u64, total: u64) -> bool {
-        if done >= total || self.0.elapsed() >= Duration::from_millis(100) {
-            self.0 = Instant::now();
+        let step = (total / 32).max(1);
+        if done >= total
+            || self.at.elapsed() >= Duration::from_millis(100)
+            || done.saturating_sub(self.sent) >= step
+        {
+            self.at = Instant::now();
+            self.sent = done;
             true
         } else {
             false
@@ -101,7 +118,7 @@ pub fn open(jobs: &Jobs, key: DeviceKey, dev: Device, id: u64, path: Vec<u8>, ca
     jobs.spawn_or(
         "edit-open",
         move |jobs| {
-            let mut every = Every(Instant::now());
+            let mut every = Every::new();
             let r = edit::open(&dev, &path, &cancel, &mut |done, total| {
                 if every.ready(done, total) {
                     // (never waits on a full channel: progress may be lost)
@@ -224,7 +241,7 @@ pub fn save(
         move |jobs| {
             let _guard = guard;
             let ours = edit::sha256_hex(&data);
-            let mut every = Every(Instant::now());
+            let mut every = Every::new();
             let copy = matches!(to, SaveTo::Copy { .. });
             let result = match to {
                 SaveTo::File { mode, expect } => edit::save(
@@ -245,7 +262,17 @@ pub fn save(
                         }
                     },
                 ),
-                SaveTo::Copy { dir } => save_copy(&dev, &path, dir, &data, how, &cancel),
+                SaveTo::Copy { dir } => {
+                    save_copy(&dev, &path, dir, &data, how, &cancel, &mut |done, total| {
+                        if every.ready(done, total) {
+                            jobs.post(Event::Edit {
+                                key: key.clone(),
+                                id,
+                                ev: EditEv::Progress { done, total },
+                            });
+                        }
+                    })
+                }
             };
             // (a save's end is never dropped: it waits for room, closing
             // ends the wait)
@@ -307,11 +334,12 @@ fn save_copy(
     data: &[u8],
     how: How,
     cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<Saved, EditError> {
     let dir = dir.unwrap_or_else(|| buddy_device::files::parent(path));
     let name = buddy_device::files::base_name(path).to_vec();
     for k in 1..=50 {
-        match edit::create(dev, &dir, &copy_name(&name, k), data, how, cancel) {
+        match edit::create_with(dev, &dir, &copy_name(&name, k), data, how, cancel, progress) {
             Err(EditError::Exists) => continue,
             r => return r,
         }
@@ -364,6 +392,18 @@ pub fn create(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_is_said_at_each_step_even_when_fast() {
+        let mut e = Every::new();
+        let total = 32 << 20;
+        // (a fast start: every 1/32 is said, the small ones in between not)
+        assert!(!e.ready(64 << 10, total));
+        assert!(e.ready(1 << 20, total));
+        assert!(!e.ready((1 << 20) + 1, total));
+        assert!(e.ready(2 << 20, total));
+        assert!(e.ready(total, total));
+    }
 
     #[test]
     fn copy_names() {

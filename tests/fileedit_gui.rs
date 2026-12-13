@@ -676,3 +676,94 @@ fn a_text_of_the_text_views_limit_types_within_the_frame_budget() {
         phone_file(&f, id, b"/sdcard/Download/long.txt").is_some_and(|d| d.len() == text.len() + 5)
     });
 }
+
+/// "Edit…" from the right click on the phone's row `name`, not waiting
+/// for the read.
+fn edit_start(h: &mut Harness<'_, State>, name: &str) {
+    let (_, pane) = session(h).files.pane_rects();
+    let at = h
+        .query_all_by_label(name)
+        .map(|n| n.rect())
+        .find(|r| pane.contains(r.center()))
+        .unwrap()
+        .center();
+    click_at(h, at, egui::PointerButton::Secondary);
+    h.get_by_label(&k("Edit… F4")).click();
+    steps(h, 2);
+}
+
+/// A phone that stalls in the middle of a read and of a save (the freeze
+/// rule): the window shows where it is, its frames stay short while the
+/// phone says nothing, and Cancel ends either - the file on the phone as it
+/// was, the edit kept.
+#[test]
+fn a_stalled_phone_shows_progress_keeps_frames_short_and_cancels() {
+    let f = FakeServer::start();
+    let mut p = phone();
+    let size = 4usize << 20;
+    let big: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+    p.files
+        .insert(b"/sdcard/Download/slow.bin".to_vec(), Node::file(&big));
+    let two = vec![b'o'; 2 << 20];
+    p.files
+        .insert(b"/sdcard/Download/two.bin".to_vec(), Node::file(&two));
+    p.stall_recv_at = Some((1 << 20, 4000));
+    let id = f.add_phone("SLOW1", p);
+    let mut h = harness(f.addr, tmpdir("slow"));
+    ready(&mut h, b"/sdcard/Download", "slow.bin");
+    // the read: stalled after a quarter, said so
+    edit_start(&mut h, "slow.bin");
+    until(&mut h, "the read's progress at a quarter", |h| {
+        has_text(h, "Reading slow.bin from the phone") && has(h, "25 %")
+    });
+    let worst = worst_frame(&mut h, 30);
+    assert!(
+        worst < Duration::from_millis(50),
+        "a frame while the read stalled took {worst:?} of CPU"
+    );
+    let t = Instant::now();
+    h.get_by_label("Cancel").click();
+    steps(&mut h, 3);
+    assert!(
+        session(&h).files.editors.is_empty(),
+        "the cancelled read's editor is still there: {}",
+        state(&h)
+    );
+    assert!(t.elapsed() < Duration::from_secs(2));
+    assert_eq!(phone_file(&f, id, b"/sdcard/Download/slow.bin"), Some(big));
+    // the save: a byte changed, the phone stalls after 256 KiB
+    edit(&mut h, "two.bin");
+    assert_eq!(editor(&h).view, View::Hex);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Home);
+    steps(&mut h, 2);
+    typed(&mut h, "4");
+    typed(&mut h, "1");
+    assert!(editor(&h).dirty(), "{}", state(&h));
+    f.phone(id).lock().unwrap().stall_send_at = Some((256 << 10, 4000));
+    save(&mut h);
+    until(&mut h, "the save's progress", |h| {
+        editor(h).saving() && has_text(h, "Saving to the phone")
+    });
+    let worst = worst_frame(&mut h, 30);
+    assert!(
+        worst < Duration::from_millis(50),
+        "a frame while the save stalled took {worst:?} of CPU"
+    );
+    h.get_by_label("Cancel").click();
+    until(&mut h, "the save cancelled", |h| !editor(h).saving());
+    assert!(editor(&h).dirty(), "the edit was lost: {}", state(&h));
+    assert!(has_text(&h, "cancelled"), "{}", state(&h));
+    assert_eq!(phone_file(&f, id, b"/sdcard/Download/two.bin"), Some(two));
+    // (the cut copy removed once the phone answers again; none renamed)
+    until(&mut h, "no temporary file left", |_| {
+        let p = f.phone(id);
+        let p = p.lock().unwrap();
+        !p.files
+            .keys()
+            .any(|k| buddy_device::edit::is_temp(buddy_device::files::base_name(k)))
+    });
+    assert_eq!(
+        phone_file(&f, id, b"/sdcard/Download/two.bin"),
+        Some(vec![b'o'; 2 << 20])
+    );
+}

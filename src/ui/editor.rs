@@ -1890,7 +1890,7 @@ impl Editor {
                             self.buf.seal();
                         }
                         Key::Backspace if !self.read_only() => self.backspace(),
-                        Key::Delete if !self.read_only() => self.delete_key(),
+                        Key::Delete if !self.read_only() => self.delete_pressed(),
                         Key::Escape => self.anchor = None,
                         _ => {}
                     }
@@ -1993,7 +1993,7 @@ impl Editor {
         }
     }
 
-    fn delete_key(&mut self) {
+    fn delete_pressed(&mut self) {
         if !self.insert {
             self.note = Some((
                 "Delete removes bytes in insert mode only (the Insert key switches).".into(),

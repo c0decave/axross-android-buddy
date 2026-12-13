@@ -450,6 +450,19 @@ pub fn create(
     how: How,
     cancel: &Cancel,
 ) -> R<Saved> {
+    create_with(dev, dir, name, data, how, cancel, &mut |_, _| {})
+}
+
+/// [`create`] with progress: (sent, of).
+pub fn create_with(
+    dev: &Device,
+    dir: &[u8],
+    name: &[u8],
+    data: &[u8],
+    how: How,
+    cancel: &Cancel,
+    progress: &mut dyn FnMut(u64, u64),
+) -> R<Saved> {
     if let Some(p) = name_problem(name) {
         return Err(EditError::Failed(p.into()));
     }
@@ -466,7 +479,7 @@ pub fn create(
         how,
         Place::New,
         cancel,
-        &mut |_, _| {},
+        progress,
     )
 }
 

@@ -93,7 +93,9 @@ axross-buddy-rt.workspace = true
 # baseline entries, reviewed again for this tree - security/cargo_baseline)
 cpal = "0.18.2"
 crossbeam-channel = "0.5.17"
-dirs = "7.0.0"
+# (6 or 7: the same API for what is used here - 7 changed only Windows'
+# preference_dir, which is not; Debian and Fedora ship 6, the lock has 7)
+dirs = ">=6, <8"
 eframe = "0.37.0"
 # (with egui's own symbol fonts - emoji-icon-font, MIT, and Noto Emoji, OFL;
 # part of epaint_default_fonts, already in the lock: the record/stop/pause
@@ -106,7 +108,7 @@ bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 # (the log facade, in the lock already through egui; the program's own file
 # logger is src/logfile.rs - no logger crate)
-log = "0.4.35"
+log = "0.4.34"
 # (in the lock and in all three licence lists already, through png and
 # image: the update's archives - gzip and zip's deflate, src/update.rs)
 miniz_oxide = "0.9.1"
@@ -167,13 +169,13 @@ objc2 = "0.5.3"
 [target.'cfg(unix)'.dependencies]
 # (in the lock already: buddy-fastboot's; O_NONBLOCK for reading the
 # settings and themes files - review 3, N3-L6)
-libc = "0.2.191"
+libc = "0.2.186"
 
 [target.'cfg(unix)'.dev-dependencies]
 # (already in the lock through the window crates: the GUI tests measure a
 # frame's CPU time on its thread - a busy machine's scheduling is not the
 # program's - beside its wall-clock time)
-libc = "0.2.191"
+libc = "0.2.186"
 
 [profile.release]
 # (kept explicit: the job runtime catches a worker's panic and reports it -

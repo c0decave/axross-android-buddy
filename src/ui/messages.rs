@@ -2362,6 +2362,31 @@ impl MessagesPane {
         }
     }
 
+    /// The drawn height of an MMS's loaded pictures (as
+    /// [`Self::attachments_ui`] draws them: at most 320 points wide, or the
+    /// bubble's width); None while none is loaded.
+    fn thumbs_height(&self, m: &Message, max_w: f32) -> Option<f32> {
+        let w_max = 320.0f32.min(max_w);
+        let mut sum = None;
+        for (k, a) in m.attachments.iter().enumerate() {
+            let part = m.part_ids.get(k).copied().unwrap_or(0);
+            if matches!(a, buddy_messages::model::Attachment::Picture)
+                && part > 0
+                && !self.privacy
+                && let Some(ThumbState::Ready(tex)) = self.thumbs.get(&part)
+            {
+                let size = tex.size_vec2();
+                let h = if size.x > w_max && size.x > 0.0 {
+                    size.y * w_max / size.x
+                } else {
+                    size.y
+                };
+                *sum.get_or_insert(0.0) += h + 4.0;
+            }
+        }
+        sum
+    }
+
     /// An MMS's attachments in its bubble: a picture as its thumbnail
     /// (asked of the worker; "click to load" where the companion makes
     /// none), a file or a sound as a chip. In privacy mode no picture is
@@ -2938,7 +2963,10 @@ impl MessagesPane {
                         .iter()
                         .any(|a| matches!(a, buddy_messages::model::Attachment::Picture))
                     {
-                        200.0
+                        // (a picture shown: its own height as drawn - at
+                        // most 320 wide - so the bubbles after it are not
+                        // pushed out under the end; before it is loaded, 200)
+                        self.thumbs_height(m, max_w).unwrap_or(200.0)
                     } else {
                         26.0
                     };

@@ -3979,6 +3979,7 @@ pub fn window_focus(dumpsys: &str) -> Option<String> {
 
 /// `input <args>` through ADB (keys always; taps where the companion
 /// cannot).
+// gui-worker: the link's commands run on its worker
 fn adb_input(dev: &Device, args: &[&str]) -> Result<String, String> {
     let mut c = Cmd::new("input");
     for a in args {

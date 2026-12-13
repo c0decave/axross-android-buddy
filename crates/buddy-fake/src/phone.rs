@@ -1,7 +1,7 @@
 //! The fake phone: files (byte paths), properties, packages, a log, and
 //! switches for the hostile tests.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Node {
@@ -98,6 +98,13 @@ pub struct Phone {
     pub su: bool,
     /// The scripts run with `su -c` (buddy's RCS copy), as given.
     pub su_scripts: Vec<String>,
+    /// SELinux labels `stat -c %C` says (else `u:object_r:fake_file:s0`);
+    /// `chcon` sets them.
+    pub labels: HashMap<Vec<u8>, String>,
+    /// `chcon -- <label> <path>` as run, in order.
+    pub chcons: Vec<(String, Vec<u8>)>,
+    /// Hard links `stat -c %h` says (else 1).
+    pub nlinks: HashMap<Vec<u8>, u64>,
     /// `su -c <script>` runs the script (the boot-and-root tests' rooted
     /// phone); otherwise it answers as before (`ls` and "0").
     pub root_shell: bool,
@@ -509,6 +516,9 @@ impl Phone {
             abstract_sockets: BTreeSet::new(),
             su: false,
             su_scripts: Vec::new(),
+            labels: HashMap::new(),
+            chcons: Vec::new(),
+            nlinks: HashMap::new(),
             root_shell: false,
             sideload: None,
             sessions: Default::default(),

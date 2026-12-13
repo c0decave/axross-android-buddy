@@ -22,11 +22,20 @@
 //!    to see which).
 //!
 //! Root (`su -c`) is used only when the caller passes [`How::Root`] - the
-//! user's explicit choice in the editor, asked each time: the bytes are
-//! checked in a private copy in `/data/local/tmp` first (swept at the next
-//! connect when a cut leaves it: [`crate::files::PRIVATE_COPY_PREFIXES`]),
-//! then root copies, checks and renames as above. Without it a place the
+//! user's explicit choice in the editor, asked once for a file (it holds
+//! until that file's editor closes; copies are never saved as root): the
+//! bytes are checked in a private copy in `/data/local/tmp` first (swept at
+//! the next connect when a cut leaves it:
+//! [`crate::files::PRIVATE_COPY_PREFIXES`]), then root copies, gives the
+//! copy the file's owner, then its mode (in that order: a `chown` clears
+//! setuid), then its SELinux label (`chcon`), checks and renames as above.
+//! A program (a file with an x bit, setuid or setgid) is never saved as
+//! root: its file capabilities can't be kept. Without root a place the
 //! shell user may not write is [`EditError::Denied`].
+//!
+//! Never edited, root or not ([`never_edited`]): the phone's identity and
+//! radio calibration (EFS, persist, NV data: IMEI, MAC, serial), the
+//! kernel's views (`/proc`, `/sys`) and the device nodes (`/dev`).
 //!
 //! Nothing here logs: neither the bytes nor the path.
 
@@ -82,6 +91,9 @@ pub struct Opened {
     /// The bytes; None above [`EDIT_LIMIT`] (read a page at a time:
     /// [`read_page`]).
     pub data: Option<Vec<u8>>,
+    /// What the user is told, in words: the file's other hard links, the
+    /// temporary files an interrupted save had left beside it (removed).
+    pub notes: Vec<String>,
 }
 
 /// A save's or a new file's result.
@@ -184,6 +196,65 @@ pub fn sha256_hex(b: &[u8]) -> String {
     d.as_ref().iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// The places the editor never reads or writes, root or not, and why
+/// (SECURITY.md's never-list: no IMEI, MAC or serial editing, no NV
+/// identity writes - review 1 L3).
+const NEVER: &[(&str, &str)] = &[
+    ("/efs", IDENTITY),
+    ("/sec_efs", IDENTITY),
+    ("/mnt/vendor/efs", IDENTITY),
+    ("/persist", IDENTITY),
+    ("/mnt/vendor/persist", IDENTITY),
+    ("/nvdata", IDENTITY),
+    ("/mnt/vendor/nvdata", IDENTITY),
+    ("/nvcfg", IDENTITY),
+    ("/mnt/vendor/nvcfg", IDENTITY),
+    ("/protect_f", IDENTITY),
+    ("/protect_s", IDENTITY),
+    ("/mnt/vendor/protect_f", IDENTITY),
+    ("/mnt/vendor/protect_s", IDENTITY),
+    ("/data/nvram", IDENTITY),
+    ("/data/vendor/nvram", IDENTITY),
+    ("/data/vendor/radio", IDENTITY),
+    ("/factory", IDENTITY),
+    ("/mnt/vendor/factory", IDENTITY),
+    (
+        "/dev",
+        "it holds the phone's devices and partitions, not files",
+    ),
+    (
+        "/proc",
+        "it is the kernel's view of the running system, not files",
+    ),
+    ("/sys", "it is the kernel's view of the hardware, not files"),
+    ("/d", "it is the kernel's debug view, not files"),
+];
+
+const IDENTITY: &str =
+    "it holds the phone's identity and radio calibration (IMEI, MAC, serial: NV data)";
+
+/// Why the editor refuses `path` (None: it may be edited): a place of the
+/// never-list, root or not (review 1 L3).
+pub fn never_edited(path: &[u8]) -> Option<String> {
+    let p = crate::fileops::normalize(path);
+    NEVER.iter().find_map(|(at, why)| {
+        let at = at.as_bytes();
+        (p == at || (p.starts_with(at) && p.get(at.len()) == Some(&b'/'))).then(|| {
+            format!(
+                "buddy never edits files in {}: {why}",
+                String::from_utf8_lossy(at)
+            )
+        })
+    })
+}
+
+fn refuse_never(path: &[u8]) -> R<()> {
+    match never_edited(path) {
+        Some(why) => Err(EditError::Failed(why)),
+        None => Ok(()),
+    }
+}
+
 /// What a name typed for a new file has wrong (None: fine): one name, not
 /// a path, at most 255 bytes.
 pub fn name_problem(name: &[u8]) -> Option<&'static str> {
@@ -234,11 +305,20 @@ pub fn open(
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64, u64),
 ) -> R<Opened> {
+    refuse_never(path)?;
     let l = files::lstat(dev, path, cancel)?
         .ok_or_else(|| EditError::Failed("no such file on the phone".into()))?;
+    // (resolved whole: a link on the way - a folder's - to a place of the
+    // never-list is refused as the place itself)
+    let to = files::resolve(dev, &[path.to_vec()], cancel)?
+        .into_iter()
+        .next()
+        .map(|r| r.path)
+        .unwrap_or_default();
+    if !to.is_empty() {
+        refuse_never(&to)?;
+    }
     let (real, via_link) = if l.is_symlink() {
-        let r = files::resolve(dev, &[path.to_vec()], cancel)?;
-        let to = r.into_iter().next().map(|r| r.path).unwrap_or_default();
         if to.is_empty() {
             return Err(EditError::Failed(
                 "a link whose target the phone does not say".into(),
@@ -267,6 +347,7 @@ pub fn open(
                     sha256: None,
                 },
                 data: None,
+                notes: Vec::new(),
             });
         }
         let ctl = Ctl::stall(STALL).with_cancel(cancel);
@@ -294,6 +375,7 @@ pub fn open(
         let after = stat(dev, &real, cancel)?;
         if after.is_some_and(|a| a.size == data.len() as u64 && a.mtime == st.mtime) {
             let sum = sha256_hex(&data);
+            let notes = opened_notes(dev, &real, cancel);
             return Ok(Opened {
                 path: real,
                 via_link,
@@ -304,6 +386,7 @@ pub fn open(
                     sha256: Some(sum),
                 },
                 data: Some(data),
+                notes,
             });
         }
         if attempt == 1 {
@@ -313,6 +396,67 @@ pub fn open(
     Err(EditError::Failed(
         "the file changed on the phone while it was read (something writes it): try again".into(),
     ))
+}
+
+/// What is said when a file opens: its other hard links (a save gives the
+/// path a new file: review 1 L10) and the temporary files of an
+/// interrupted save beside it - removed (review 1 L8). Best effort.
+fn opened_notes(dev: &Device, path: &[u8], cancel: &Cancel) -> Vec<String> {
+    let mut notes = Vec::new();
+    let links = Cmd::new("stat")
+        .lit("-c")
+        .lit("%h")
+        .lit("--")
+        .path(path)
+        .ok()
+        .and_then(|c| {
+            dev.run_ok(&c, &Ctl::timeout(SHORT).with_cancel(cancel))
+                .ok()
+        })
+        .and_then(|o| o.stdout_text().trim().parse::<u64>().ok());
+    if let Some(n) = links.filter(|&n| n > 1) {
+        notes.push(format!(
+            "this file has {n} hard links: a save gives this name the new bytes, the other {} keep the old ones",
+            n - 1
+        ));
+    }
+    let dir = parent(path);
+    let mine = {
+        let mut m = vec![b'.'];
+        m.extend_from_slice(cut_name(base_name(path), 255 - 1 - TEMP_TAG.len() - 12));
+        m.extend_from_slice(TEMP_TAG);
+        m
+    };
+    let left: Vec<Vec<u8>> = files::list(dev, &dir, &Ctl::timeout(SHORT).with_cancel(cancel))
+        .map(|l| {
+            l.into_iter()
+                .filter(|e| {
+                    e.name.len() == mine.len() + 12
+                        && e.name.starts_with(&mine)
+                        && e.name[mine.len()..].iter().all(u8::is_ascii_hexdigit)
+                        && e.stat.is_file()
+                })
+                .map(|e| join(&dir, &e.name))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut removed = 0;
+    for t in &left {
+        if Cmd::new("rm")
+            .lit("-f")
+            .lit("--")
+            .path(t)
+            .is_ok_and(|c| dev.run_ok(&c, &Ctl::timeout(SHORT)).is_ok())
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        notes.push(format!(
+            "{removed} temporary file(s) an interrupted save had left beside it were removed"
+        ));
+    }
+    notes
 }
 
 /// Keeps at most `cap` bytes (a file that grew past the limit while read).
@@ -373,10 +517,29 @@ pub fn temp_beside(path: &[u8]) -> Vec<u8> {
     let name = base_name(path);
     let room = 255 - 1 - TEMP_TAG.len() - tag.len();
     let mut n = vec![b'.'];
-    n.extend_from_slice(&name[..name.len().min(room)]);
+    n.extend_from_slice(cut_name(name, room));
     n.extend_from_slice(TEMP_TAG);
     n.extend_from_slice(tag);
     join(&parent(path), &n)
+}
+
+/// `b` cut to at most `max` bytes - at a character's boundary where it is
+/// UTF-8 (a cut inside a character makes a name root mode refuses: review
+/// 1 L6).
+pub fn cut_name(b: &[u8], max: usize) -> &[u8] {
+    if b.len() <= max {
+        return b;
+    }
+    match std::str::from_utf8(b) {
+        Ok(s) => {
+            let mut i = max;
+            while !s.is_char_boundary(i) {
+                i -= 1;
+            }
+            &b[..i]
+        }
+        Err(_) => &b[..max],
+    }
 }
 
 /// Whether a name is one of the editor's temporary files.
@@ -398,8 +561,11 @@ pub fn save(
     cancel: &Cancel,
     progress: &mut dyn FnMut(u64, u64),
 ) -> R<Saved> {
+    refuse_never(path)?;
     dev.still_same(cancel)?;
-    let st = stat(dev, path, cancel)?;
+    let st = stat_as(dev, path, how, true, cancel)?;
+    // (the file's hash as checked: looked at again right before the rename)
+    let mut sum_then: Option<String> = None;
     if let Some(v) = expect {
         let Some(st) = st else {
             return Err(EditError::Changed { now: None });
@@ -410,9 +576,8 @@ pub fn save(
             });
         }
         if let Some(want) = &v.sha256 {
-            let now = crate::between::sums_on(dev, &[path.to_vec()], cancel)?
-                .pop()
-                .flatten();
+            let now = sum_as(dev, path, how, cancel)?;
+            sum_then = now.clone();
             if now.as_ref().is_some_and(|h| h != want) {
                 return Err(EditError::Changed {
                     now: Some(Version {
@@ -427,14 +592,26 @@ pub fn save(
     if st.is_some_and(|s| !s.is_file()) {
         return Err(EditError::Failed("not a regular file".into()));
     }
-    let checked = st;
+    // (a program is never saved as root: its file capabilities - and a
+    // setuid bit - can't be kept by a copy: review 1 M4)
+    if how == How::Root
+        && let Some(s) = st
+        && s.mode & 0o6111 != 0
+    {
+        return Err(EditError::Failed(
+            "a program (an executable file) is never saved as root: its file capabilities and setuid bits can't be kept, and a wrong one can stop the phone from starting - the file is unchanged".into(),
+        ));
+    }
+    if st.is_some() && sum_then.is_none() {
+        sum_then = sum_as(dev, path, how, cancel)?;
+    }
     write_new(
         dev,
         path,
         data,
         mode,
         how,
-        Place::Over(checked),
+        Place::Over(st, sum_then),
         cancel,
         progress,
     )
@@ -466,21 +643,104 @@ pub fn create_with(
     if let Some(p) = name_problem(name) {
         return Err(EditError::Failed(p.into()));
     }
-    dev.still_same(cancel)?;
     let path = join(dir, name);
-    if files::lstat(dev, &path, cancel)?.is_some() {
+    refuse_never(&path)?;
+    dev.still_same(cancel)?;
+    // (the folder resolved: a link to a place of the never-list is that
+    // place)
+    if let Some(r) = files::resolve(dev, &[dir.to_vec()], cancel)?
+        .into_iter()
+        .next()
+        .filter(|r| !r.path.is_empty())
+    {
+        refuse_never(&join(&r.path, name))?;
+    }
+    if stat_as(dev, &path, how, false, cancel)?.is_some() {
         return Err(EditError::Exists);
     }
     write_new(dev, &path, data, 0o644, how, Place::New, cancel, progress)
 }
 
 /// Where the checked temporary file goes.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Place {
-    /// Over the file, as it was when checked (None: it was not there).
-    Over(Option<FileStat>),
+    /// Over the file, as it was when checked (None: it was not there),
+    /// and its SHA-256 then (None: not known).
+    Over(Option<FileStat>, Option<String>),
     /// A new file: never over anything.
     New,
+}
+
+/// A file's stat as the shell user or as root (`lstat`: links not
+/// followed) - root sees in folders the shell user can't search (review 1
+/// L2).
+fn stat_as(
+    dev: &Device,
+    path: &[u8],
+    how: How,
+    follow: bool,
+    cancel: &Cancel,
+) -> R<Option<FileStat>> {
+    match how {
+        How::Shell if follow => stat(dev, path, cancel),
+        How::Shell => Ok(files::lstat(dev, path, cancel)?),
+        How::Root => {
+            let mut c = Cmd::new("stat");
+            if follow {
+                c = c.lit("-L");
+            }
+            let c = c.lit("-c").lit("%f %s %Y").lit("--").path(path)?;
+            let o = dev.run(
+                &su_cmd(&c)?,
+                &Ctl::timeout(Duration::from_secs(30)).with_cancel(cancel),
+            )?;
+            let t = String::from_utf8_lossy(&o.stdout);
+            let mut w = t.split_whitespace();
+            let parsed = (|| {
+                let mode = u32::from_str_radix(w.next()?, 16).ok()?;
+                let size = w.next()?.parse().ok()?;
+                let mtime = w.next()?.parse().ok()?;
+                Some(FileStat { mode, size, mtime })
+            })();
+            match parsed {
+                Some(st) if o.status == 0 => Ok(Some(st)),
+                _ if String::from_utf8_lossy(&o.stderr).contains("No such file") => Ok(None),
+                _ => Err(EditError::Failed(format!(
+                    "the phone did not say what is there as root ({})",
+                    buddy_adb::text::show_bytes(o.stderr.trim_ascii(), 200)
+                ))),
+            }
+        }
+    }
+}
+
+/// A file's SHA-256 on the phone, as the shell user or as root (None: the
+/// phone could not say).
+fn sum_as(dev: &Device, path: &[u8], how: How, cancel: &Cancel) -> R<Option<String>> {
+    match how {
+        How::Shell => Ok(crate::between::sums_on(dev, &[path.to_vec()], cancel)?
+            .pop()
+            .flatten()),
+        How::Root => {
+            let c = Cmd::new("sha256sum").lit("--").path(path)?;
+            let o = su_run(dev, &c, cancel)?;
+            let hex: Vec<u8> = o.iter().copied().take(64).collect();
+            Ok((hex.len() == 64 && hex.iter().all(u8::is_ascii_hexdigit))
+                .then(|| String::from_utf8_lossy(&hex).to_ascii_lowercase()))
+        }
+    }
+}
+
+/// A file's SELinux label as root sees it (None: no label said - a phone
+/// without SELinux, an old `stat`).
+fn label_of(dev: &Device, path: &[u8], cancel: &Cancel) -> R<Option<String>> {
+    let c = Cmd::new("stat").lit("-c").lit("%C").lit("--").path(path)?;
+    let o = su_run(dev, &c, cancel)?;
+    let t = String::from_utf8_lossy(&o).trim().to_owned();
+    let ok = t.split(':').count() >= 4
+        && t.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_:.,-".contains(&c));
+    Ok(ok.then_some(t))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,11 +757,11 @@ fn write_new(
     let want = sha256_hex(data);
     let total = data.len() as u64;
     let mut tmp = temp_beside(path);
-    if files::lstat(dev, &tmp, cancel)?.is_some() {
+    if stat_as(dev, &tmp, how, false, cancel)?.is_some() {
         tmp = temp_beside(path);
     }
     let owner = match place {
-        Place::Over(Some(_)) => owner_of(dev, path, cancel),
+        Place::Over(Some(_), _) => owner_of(dev, path, how, cancel),
         _ => None,
     };
     let mut notes = Vec::new();
@@ -524,10 +784,23 @@ fn write_new(
             }
         }
         How::Root => {
-            if owner.is_none() && matches!(place, Place::Over(Some(_))) {
+            let over = matches!(place, Place::Over(Some(_), _));
+            if owner.is_none() && over {
                 notes.push(
                     "its owner and permissions were not readable: the saved file has root's".into(),
                 );
+            }
+            // (the file's SELinux label, kept: a copy gets the folder's,
+            // and a service's file with the wrong one stops the service -
+            // review 1 M4)
+            let label = if over {
+                label_of(dev, path, cancel)?
+            } else {
+                None
+            };
+            if over && label.is_none() {
+                notes
+                    .push("its SELinux label was not said: the saved file has the folder's".into());
             }
             // (held - no sweep removes it - until it is removed below)
             let (staging, _hold) = root_stage(dev, data, &want, cancel, progress)?;
@@ -536,13 +809,26 @@ fn write_new(
                     .lit("--")
                     .path(staging.as_bytes())?
                     .path(&tmp)?;
+                // (the owner first: a chown clears setuid and setgid, the
+                // mode after it sets them as they were - review 1 M4)
                 if let Some((o, m)) = &owner {
                     c = c
-                        .and(Cmd::new("chmod").arg(m)?.lit("--").path(&tmp)?)
-                        .and(Cmd::new("chown").arg(o)?.lit("--").path(&tmp)?);
+                        .and(Cmd::new("chown").arg(o)?.lit("--").path(&tmp)?)
+                        .and(Cmd::new("chmod").arg(m)?.lit("--").path(&tmp)?);
+                }
+                if let Some(l) = &label {
+                    c = c.and(Cmd::new("chcon").lit("--").arg(l)?.path(&tmp)?);
                 }
                 su_run(dev, &c, cancel)?;
-                verify(dev, &tmp, total, &want, How::Root, cancel)
+                verify(dev, &tmp, total, &want, How::Root, cancel)?;
+                if let Some(l) = &label
+                    && label_of(dev, &tmp, cancel)?.as_deref() != Some(l.as_str())
+                {
+                    return Err(EditError::Failed(
+                        "the SELinux label could not be kept: the file is unchanged".into(),
+                    ));
+                }
+                Ok(())
             })();
             let _ = dev.run(
                 &Cmd::new("rm")
@@ -559,16 +845,29 @@ fn write_new(
     }
     // (looked at once more right before the rename: a change since the
     // check keeps the file as it is now)
-    if let Place::Over(Some(was)) = place {
-        match stat(dev, path, cancel) {
-            Ok(Some(now)) if now.size == was.size && now.mtime == was.mtime => {}
-            Ok(now) => {
+    // (and its hash: a write of the same size in the same second is seen
+    // too - review 1 L4)
+    if let Place::Over(Some(was), sum_then) = &place {
+        let now = stat_as(dev, path, how, true, cancel).and_then(|st| match st {
+            Some(n) if n.size == was.size && n.mtime == was.mtime => match sum_then {
+                Some(h) => match sum_as(dev, path, how, cancel)? {
+                    Some(now_h) if now_h != *h => Ok(Some((n, Some(now_h)))),
+                    _ => Ok(None),
+                },
+                None => Ok(None),
+            },
+            Some(n) => Ok(Some((n, None))),
+            None => Err(EditError::Changed { now: None }),
+        });
+        match now {
+            Ok(None) => {}
+            Ok(Some((n, h))) => {
                 remove(dev, &tmp, how);
                 return Err(EditError::Changed {
-                    now: now.map(|n| Version {
+                    now: Some(Version {
                         size: n.size,
                         mtime: n.mtime,
-                        sha256: None,
+                        sha256: h,
                     }),
                 });
             }
@@ -610,15 +909,11 @@ fn write_new(
     }
     // (a new file: `mv -n` skips a name that came meanwhile - the
     // temporary file is then still there)
-    if new
-        && files::lstat(dev, &tmp, &Cancel::new())
-            .map_err(EditError::from)?
-            .is_some()
-    {
+    if new && stat_as(dev, &tmp, how, false, &Cancel::new())?.is_some() {
         remove(dev, &tmp, how);
         return Err(EditError::Exists);
     }
-    let after = stat(dev, path, &Cancel::new()).map_err(|e| match e {
+    let after = stat_as(dev, path, how, true, &Cancel::new()).map_err(|e| match e {
         EditError::Failed(m) => EditError::Unsure(m),
         e => e,
     })?;
@@ -718,17 +1013,20 @@ fn verify(dev: &Device, tmp: &[u8], total: u64, want: &str, how: How, cancel: &C
 
 /// The file's owner (`uid:gid`) and mode (octal), as `stat` says; None
 /// where the phone does not say.
-fn owner_of(dev: &Device, path: &[u8], cancel: &Cancel) -> Option<(String, String)> {
+fn owner_of(dev: &Device, path: &[u8], how: How, cancel: &Cancel) -> Option<(String, String)> {
     let c = Cmd::new("stat")
         .lit("-c")
         .lit("%u:%g %a")
         .lit("--")
         .path(path)
         .ok()?;
-    let o = dev
-        .run_ok(&c, &Ctl::timeout(SHORT).with_cancel(cancel))
-        .ok()?
-        .stdout_text();
+    let o = match how {
+        How::Shell => dev
+            .run_ok(&c, &Ctl::timeout(SHORT).with_cancel(cancel))
+            .ok()?
+            .stdout_text(),
+        How::Root => String::from_utf8_lossy(&su_run(dev, &c, cancel).ok()?).into_owned(),
+    };
     let (own, mode) = o.trim().split_once(' ')?;
     let (u, g) = own.split_once(':')?;
     let num = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
@@ -748,11 +1046,26 @@ fn keep_owner(
     notes: &mut Vec<String>,
     cancel: &Cancel,
 ) {
-    let Some((o, m)) = owner_of(dev, tmp, cancel) else {
+    let Some((o, m)) = owner_of(dev, tmp, how, cancel) else {
         return;
     };
     let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
-    if m != mode {
+    // (the owner first: a chown clears setuid and setgid - review 1 M4)
+    let mut owner_changed = false;
+    if o != owner && how == How::Shell {
+        let ok = Cmd::new("chown")
+            .arg(owner)
+            .and_then(|c| c.lit("--").path(tmp))
+            .and_then(|c| dev.run_ok(&c, &ctl).map(|_| ()))
+            .is_ok();
+        owner_changed = ok;
+        if !ok {
+            notes.push(format!(
+                "its owner could not be kept (it was {owner}, the saved file is {o}: the shell user can't give files away)"
+            ));
+        }
+    }
+    if m != mode || owner_changed {
         let ok = Cmd::new("chmod")
             .arg(mode)
             .and_then(|c| c.lit("--").path(tmp))
@@ -761,18 +1074,6 @@ fn keep_owner(
         if !ok {
             notes.push(format!(
                 "its permissions could not be kept ({mode}; now {m})"
-            ));
-        }
-    }
-    if o != owner && how == How::Shell {
-        let ok = Cmd::new("chown")
-            .arg(owner)
-            .and_then(|c| c.lit("--").path(tmp))
-            .and_then(|c| dev.run_ok(&c, &ctl).map(|_| ()))
-            .is_ok();
-        if !ok {
-            notes.push(format!(
-                "its owner could not be kept (it was {owner}, the saved file is {o}: the shell user can't give files away)"
             ));
         }
     }
@@ -867,6 +1168,11 @@ mod tests {
         assert_eq!(base_name(&t).len(), 255);
         assert_eq!(parent(&t), b"/sdcard");
         assert!(!is_temp(b"note.txt"));
+        // (a long name of non-ASCII characters: cut between two of them)
+        let u = "\u{e4}".repeat(120);
+        let t = temp_beside(&join(b"/sdcard", u.as_bytes()));
+        assert!(std::str::from_utf8(&t).is_ok());
+        assert!(base_name(&t).len() <= 255);
     }
 
     #[test]

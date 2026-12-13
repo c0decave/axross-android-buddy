@@ -1388,6 +1388,36 @@ pub fn all_phones(app: &mut App, ui: &mut Ui) {
     if wifi {
         super::wifi::open(app);
     }
+    // (a phone that went with unsaved bytes in its editor: kept, and said -
+    // review 1 H1, review 2 H2)
+    let kept: Vec<(DeviceKey, String, usize)> = app
+        .sessions
+        .iter()
+        .filter(|(_, s)| !s.present && !s.files.editors.is_empty())
+        .map(|(k, s)| {
+            (
+                k.clone(),
+                phone_name(&s.entry.model, &s.entry.serial),
+                s.files.editors.len(),
+            )
+        })
+        .collect();
+    for (k, name, count) in kept {
+        if kit::banner(
+            ui,
+            kit::Banner::Warn,
+            &format!(
+                "{name} is disconnected: {count} file(s) in its editor are kept, with changes not saved."
+            ),
+            &["Show them"],
+            false,
+        ) == Some(0)
+            && let Some(s) = app.sessions.get_mut(&k)
+        {
+            s.tab = Tab::Files;
+            app.selected = Some(k);
+        }
+    }
     if n == 0 {
         let why = if app.server_down.is_some() {
             "Start the ADB server (adb start-server) and connect a phone with USB debugging on."

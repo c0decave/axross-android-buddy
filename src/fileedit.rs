@@ -22,16 +22,22 @@ use crate::jobs::{DeviceKey, Event, Jobs};
 #[derive(Debug)]
 pub enum EditEv {
     /// Bytes read or written so far, of `total`.
-    Progress {
-        done: u64,
-        total: u64,
+    Progress { done: u64, total: u64 },
+    /// The file read (`load`: the read's number - an older read's result
+    /// is dropped).
+    Opened {
+        load: u64,
+        result: Result<Opened, EditError>,
     },
-    Opened(Result<Opened, EditError>),
-    /// Page `page` of a large file.
+    /// Page `page` of a large file (`load`: the read it belongs to).
     Page {
+        load: u64,
         page: u64,
         result: Result<Vec<u8>, EditError>,
     },
+    /// The unsaved bytes written to this computer (a phone that is gone:
+    /// review 1 H1): the file written, or why not.
+    SavedHere(Result<std::path::PathBuf, String>),
     /// A search's result (`seq`: the search's own number).
     Found {
         seq: u64,
@@ -112,8 +118,16 @@ fn send(jobs: &Jobs, key: &DeviceKey, id: u64, ev: EditEv, cancel: &Cancel) {
     );
 }
 
-/// Opens `path` for the editor `id`.
-pub fn open(jobs: &Jobs, key: DeviceKey, dev: Device, id: u64, path: Vec<u8>, cancel: Cancel) {
+/// Opens `path` for the editor `id` (`load`: the read's number).
+pub fn open(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    id: u64,
+    load: u64,
+    path: Vec<u8>,
+    cancel: Cancel,
+) {
     let key2 = key.clone();
     jobs.spawn_or(
         "edit-open",
@@ -129,16 +143,19 @@ pub fn open(jobs: &Jobs, key: DeviceKey, dev: Device, id: u64, path: Vec<u8>, ca
                     });
                 }
             });
-            send(jobs, &key, id, EditEv::Opened(r), &cancel);
+            send(jobs, &key, id, EditEv::Opened { load, result: r }, &cancel);
         },
         // (a job that panicked or never ran: said, the tab never waits)
         move |jobs| {
             jobs.post(Event::Edit {
                 key: key2,
                 id,
-                ev: EditEv::Opened(Err(EditError::Failed(
-                    "the open ended by an internal error".into(),
-                ))),
+                ev: EditEv::Opened {
+                    load,
+                    result: Err(EditError::Failed(
+                        "the open ended by an internal error".into(),
+                    )),
+                },
             });
         },
     );
@@ -151,6 +168,7 @@ pub fn page(
     key: DeviceKey,
     dev: Device,
     id: u64,
+    load: u64,
     path: Vec<u8>,
     size: u64,
     page: u64,
@@ -161,13 +179,14 @@ pub fn page(
         "edit-page",
         move |jobs| {
             let result = edit::read_page(&dev, &path, size, page, &cancel);
-            send(jobs, &key, id, EditEv::Page { page, result }, &cancel);
+            send(jobs, &key, id, EditEv::Page { load, page, result }, &cancel);
         },
         move |jobs| {
             jobs.post(Event::Edit {
                 key: key2,
                 id,
                 ev: EditEv::Page {
+                    load,
                     page,
                     result: Err(EditError::Failed(
                         "the read ended by an internal error".into(),
@@ -308,6 +327,13 @@ pub fn save(
 
 /// A copy's name: "a (edited).txt", "a (edited 2).txt", ...
 pub fn copy_name(name: &[u8], k: u32) -> Vec<u8> {
+    tagged_name(name, "edited", k)
+}
+
+/// "a (<word>).txt", "a (<word> 2).txt", ... within 255 bytes: the stem
+/// and a long extension cut, at a character's boundary where the name is
+/// UTF-8 (review 1 L6).
+pub fn tagged_name(name: &[u8], word: &str, k: u32) -> Vec<u8> {
     // (the extension: after the last dot, not a leading one)
     let dot = name.iter().rposition(|&c| c == b'.').filter(|&i| i > 0);
     let (stem, ext) = match dot {
@@ -315,15 +341,93 @@ pub fn copy_name(name: &[u8], k: u32) -> Vec<u8> {
         None => (name, &b""[..]),
     };
     let tag = if k <= 1 {
-        " (edited)".to_owned()
+        format!(" ({word})")
     } else {
-        format!(" (edited {k})")
+        format!(" ({word} {k})")
     };
+    // (a long extension leaves the stem half the room at the least)
+    let ext = edit::cut_name(ext, (255 - tag.len()) / 2);
     let room = 255usize.saturating_sub(tag.len() + ext.len());
-    let mut n = stem[..stem.len().min(room)].to_vec();
+    let mut n = edit::cut_name(stem, room).to_vec();
     n.extend_from_slice(tag.as_bytes());
     n.extend_from_slice(ext);
     n
+}
+
+/// An editor's bytes saved on this computer, in `dir`, as "<name> (unsaved
+/// edit).ext" (numbered if taken; never over a file): a phone that is gone
+/// (review 1 H1).
+pub fn save_here(
+    jobs: &Jobs,
+    key: DeviceKey,
+    id: u64,
+    dir: std::path::PathBuf,
+    name: Vec<u8>,
+    data: Arc<Vec<u8>>,
+) {
+    let key2 = key.clone();
+    jobs.spawn_or(
+        "edit-save-here",
+        move |jobs| {
+            let r = write_here(&dir, &name, &data);
+            jobs.send(
+                Event::Edit {
+                    key,
+                    id,
+                    ev: EditEv::SavedHere(r),
+                },
+                None,
+            );
+        },
+        move |jobs| {
+            jobs.post(Event::Edit {
+                key: key2,
+                id,
+                ev: EditEv::SavedHere(Err("ended by an internal error".into())),
+            });
+        },
+    );
+}
+
+// gui-worker: save_here's job
+fn write_here(
+    dir: &std::path::Path,
+    name: &[u8],
+    data: &[u8],
+) -> Result<std::path::PathBuf, String> {
+    use std::io::Write;
+    // (a name this computer takes: no separators, no characters Windows
+    // refuses, no control characters)
+    let safe: String = String::from_utf8_lossy(name)
+        .chars()
+        .map(|c| {
+            if c.is_control() || "/\\:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    for k in 1..=50 {
+        let n = tagged_name(safe.as_bytes(), "unsaved edit", k);
+        let path = dir.join(String::from_utf8_lossy(&n).as_ref());
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                return f
+                    .write_all(data)
+                    .and_then(|_| f.sync_all())
+                    .map(|_| path)
+                    .map_err(|e| e.to_string());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Err("no free name (50 of them there already)".into())
 }
 
 // gui-worker: the save's job
@@ -414,5 +518,38 @@ mod tests {
         assert_eq!(copy_name(b"a.tar.gz", 1), b"a.tar (edited).gz");
         let long = vec![b'x'; 255];
         assert!(copy_name(&long, 9).len() <= 255);
+    }
+
+    #[test]
+    fn copy_names_stay_within_a_name_and_whole_characters() {
+        // (review 1 L6: a long extension, a cut inside a character)
+        let mut n = b"a.".to_vec();
+        n.extend(std::iter::repeat_n(b'e', 250));
+        let c = copy_name(&n, 1);
+        assert!(c.len() <= 255, "{}", c.len());
+        assert!(c.starts_with(b"a (edited)."));
+        let u = "\u{e4}".repeat(120) + ".txt";
+        let c = copy_name(u.as_bytes(), 2);
+        assert!(c.len() <= 255);
+        assert!(std::str::from_utf8(&c).is_ok());
+        assert!(c.ends_with(b" (edited 2).txt"));
+    }
+
+    #[test]
+    fn unsaved_bytes_are_written_here_never_over_a_file() {
+        let d = std::env::temp_dir().join(format!("buddy-save-here-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("a (unsaved edit).txt"), b"there").unwrap();
+        let p = write_here(&d, b"a.txt", b"mine").unwrap();
+        assert_eq!(p, d.join("a (unsaved edit 2).txt"));
+        assert_eq!(std::fs::read(&p).unwrap(), b"mine");
+        assert_eq!(
+            std::fs::read(d.join("a (unsaved edit).txt")).unwrap(),
+            b"there"
+        );
+        let p = write_here(&d, b"x:y?.bin", b"1").unwrap();
+        assert_eq!(p, d.join("x_y_ (unsaved edit).bin"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

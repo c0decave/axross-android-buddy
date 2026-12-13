@@ -61,6 +61,22 @@ pub const EVENT_BUDGET: Duration = Duration::from_millis(4);
 /// A spinner shows only after this long (no flicker on fast answers).
 pub const SPINNER_DELAY: Duration = Duration::from_millis(300);
 
+/// Whether a session's phone is the one of another (hardware serial,
+/// build, android_id); None: not known (an identity not read).
+fn same_phone(old: &Session, new: &Session) -> Option<bool> {
+    match (&old.identity, &new.identity, &old.device, &new.device) {
+        (Some(a), Some(b), Some(da), Some(db)) => Some(
+            a.serialno == b.serialno
+                && a.fingerprint == b.fingerprint
+                && da.android_id == db.android_id,
+        ),
+        (Some(a), Some(b), _, _) => {
+            Some(a.serialno == b.serialno && a.fingerprint == b.fingerprint)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Screen,
@@ -769,6 +785,7 @@ impl App {
                             s.identity = Some(i);
                             s.open_error = None;
                             self.follow_up(&key);
+                            self.adopt_editors(&key);
                             let s = self.sessions.get_mut(&key).unwrap();
                             s.files.start(&self.jobs, &key, s.device.as_ref().unwrap());
                             // (its backup settings read; a run on connect
@@ -1189,24 +1206,33 @@ impl App {
         let Some(s) = self.sessions.get_mut(key) else {
             return;
         };
-        let same = match (&old.identity, &s.identity, &old.device, &s.device) {
-            (Some(a), Some(b), Some(da), Some(db)) => {
-                a.serialno == b.serialno
-                    && a.fingerprint == b.fingerprint
-                    && da.android_id == db.android_id
-            }
-            (Some(a), Some(b), _, _) => a.serialno == b.serialno && a.fingerprint == b.fingerprint,
-            _ => false,
-        };
+        // (None: not known - an identity not read on either side)
+        let same = same_phone(&old, s);
         log::info!(
             "device {}: identity checked after it came back: {}",
             crate::logfile::serial(&key.serial),
-            if same {
-                "the same phone"
-            } else {
-                "another phone"
+            match same {
+                Some(true) => "the same phone",
+                Some(false) => "another phone",
+                None => "not known",
             }
         );
+        let same = same == Some(true);
+        // (another phone, or one not known to be the same: the editors with
+        // unsaved bytes stay with the phone they came from - its session
+        // kept, gone, until the user saves them on this computer or drops
+        // them; never dropped unasked - review 1 H1, review 2 H2)
+        if !same && old.files.unsaved() != (0, 0) {
+            let n = old.files.editors.len();
+            s.notice = Some((
+                format!(
+                    "This is not known to be the phone that was here before: its {n} file(s) in the editor stay with that phone (All phones: unsaved edits)."
+                ),
+                true,
+            ));
+            self.sessions.insert(old_key, old);
+            return;
+        }
         if same {
             s.tab = old.tab;
             s.files.carry_view(&old.files);
@@ -1231,6 +1257,49 @@ impl App {
                     .into(),
                 true,
             ));
+        }
+    }
+
+    /// Editors kept with a phone that went (unsaved bytes): carried to
+    /// `key` - just opened - when it is the same phone (review 1 H1: a
+    /// phone not selected when it left is never followed).
+    fn adopt_editors(&mut self, key: &DeviceKey) {
+        let olds: Vec<DeviceKey> = self
+            .sessions
+            .iter()
+            .filter(|(k, o)| {
+                *k != key
+                    && !o.present
+                    && !o.files.editors.is_empty()
+                    && (k.serial == key.serial
+                        || wifi::same_wireless_phone(self, &k.serial, &key.serial))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for ok in olds {
+            let Some(mut old) = self.sessions.remove(&ok) else {
+                continue;
+            };
+            let Some(s) = self.sessions.get_mut(key) else {
+                self.sessions.insert(ok, old);
+                return;
+            };
+            if same_phone(&old, s) != Some(true) {
+                self.sessions.insert(ok, old);
+                continue;
+            }
+            let n = old.files.editors.len();
+            s.files.carry_editors(&mut old.files);
+            s.notice = Some((
+                format!("The phone is back: its {n} file(s) in the editor came along (Files)."),
+                false,
+            ));
+            // (nothing else running there: its rows go along too)
+            if old.files.transfers.iter().all(|t| t.result.is_some()) {
+                s.files.carry_rows(old.files);
+            } else {
+                self.sessions.insert(ok, old);
+            }
         }
     }
 
@@ -1321,7 +1390,8 @@ impl App {
         }
         // (gone phones are forgotten unless selected or followed - or a job
         // of theirs still runs: it is seen to its end, and can be cancelled -
-        // 012-robustness L4)
+        // 012-robustness L4 - or a file in their editor has unsaved bytes or
+        // is being saved: never dropped unasked - review 1 H1, review 2 H2)
         let selected = self.selected.clone();
         let followed = self.following.clone();
         self.sessions.retain(|k, s| {
@@ -1329,6 +1399,7 @@ impl App {
                 || Some(k) == selected.as_ref()
                 || Some(k) == followed.as_ref()
                 || s.files.transfers.iter().any(|t| t.result.is_none())
+                || s.files.unsaved() != (0, 0)
         });
         // (every phone a question names: one changed, the question is void)
         if self.ask.as_ref().is_some_and(|a| {
@@ -1843,6 +1914,26 @@ impl App {
             .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1))
     }
 
+    /// The first editor with unsaved bytes (or a save running), shown:
+    /// its phone selected, its Files tab, its editor.
+    fn show_first_unsaved(&mut self) {
+        let mut keys: Vec<DeviceKey> = self.selected.iter().cloned().collect();
+        keys.extend(self.sessions.keys().cloned());
+        for k in keys {
+            if let Some(s) = self.sessions.get_mut(&k)
+                && s.files.show_first_unsaved()
+            {
+                s.tab = Tab::Files;
+                self.selected = Some(k);
+                self.selected_fb = None;
+                self.multi.open = false;
+                self.appearance.settings_open = false;
+                self.pc_modem_shown = false;
+                return;
+            }
+        }
+    }
+
     pub fn busy(&self) -> bool {
         let (dirty, saving) = self.unsaved_edits();
         self.fb_panes.values().any(|p| p.busy())
@@ -1877,50 +1968,83 @@ impl App {
         // (an app being replaced: its own words - what quitting leaves on
         // the phone, and where the backup is; review 0.2.2 release, R-2)
         let replaces = crate::install_check::replacing();
-        let heading_n;
         let (dirty, saving) = self.unsaved_edits();
         let saving = saving.max(crate::fileedit::saving());
-        let (heading, keep_label, quit_label) = match replaces.len() {
-            0 if saving == 0 && dirty > 0 => (
-                "Changes in the editor are not saved",
-                "Back to the editor",
-                "Quit without saving",
-            ),
-            0 => (
-                "A change is being written",
-                "Keep waiting",
-                "Quit, let it finish",
-            ),
-            1 => ("An app is being replaced", "Let it finish", "Quit anyway"),
-            n => {
-                heading_n = format!("{n} apps are being replaced");
-                (heading_n.as_str(), "Let it finish", "Quit anyway")
-            }
-        };
-        let what: String = if saving > 0 {
-            "A file is being saved to the phone. Quitting now stops the save: the file on the phone stays whole - the old version or the new one (a hidden temporary file beside it may be left).".to_owned()
-        } else if dirty > 0 {
-            format!(
+        // (every reason, each in its own words - an editor's never hides
+        // another's: review 2 M8)
+        let mut what: Vec<String> = Vec::new();
+        if saving > 0 {
+            what.push("A file is being saved to the phone. Quitting now stops the save: the file on the phone stays whole - the old version or the new one (a hidden temporary file beside it may be left).".to_owned());
+        }
+        if dirty > 0 {
+            what.push(format!(
                 "{dirty} file(s) in the editor have changes that are not saved. Quitting drops them."
-            )
-        } else if !replaces.is_empty() {
-            // (each by the step it is at, every one of them: L-e, C-2)
+            ));
+        }
+        // (each by the step it is at, every one of them: L-e, C-2)
+        what.extend(
             replaces
                 .iter()
-                .map(crate::install_check::Replacing::quit_words)
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        } else if self.jobs.critical() > 0 {
-            "The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result.".to_owned()
-        } else if self.boot.job.as_ref().is_some_and(|j| {
+                .map(crate::install_check::Replacing::quit_words),
+        );
+        if self.jobs.critical() > 0 {
+            what.push("The system CA change is running on the phone. Quitting now lets it finish there on its own (it undoes itself on failure), but this program can no longer tell you how it ended: wait for its result.".to_owned());
+        }
+        let data_job = self.boot.job.as_ref().is_some_and(|j| {
             j.what.starts_with("put back the data") || j.what.starts_with("back up ")
-        }) {
-            "An app's data is being saved or put back. Quitting now stops it: a backup is then incomplete; a restore that had not yet swapped the app's folder leaves the app's data as it was. Wait for its result to be sure.".to_owned()
-        } else if self.restore_running() {
-            "Messages are being restored to the phone. Quitting now stops the restore part way: the phone keeps what was written, and the companion asks the phone's user to make their messaging app the default SMS app again.".to_owned()
+        });
+        let boot_job = self
+            .boot
+            .job
+            .as_ref()
+            .is_some_and(|j| j.stop.is_some() || j.cancel.is_some());
+        if data_job {
+            what.push("An app's data is being saved or put back. Quitting now stops it: a backup is then incomplete; a restore that had not yet swapped the app's folder leaves the app's data as it was. Wait for its result to be sure.".to_owned());
+        }
+        if self.restore_running() {
+            what.push("Messages are being restored to the phone. Quitting now stops the restore part way: the phone keeps what was written, and the companion asks the phone's user to make their messaging app the default SMS app again.".to_owned());
+        }
+        if self.fb_panes.values().any(|p| p.busy()) || (boot_job && !data_job) {
+            what.push("A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended.".to_owned());
+        }
+        if what.is_empty() {
+            what.push("A change is being written. Quitting now may cut it off.".to_owned());
+        }
+        let heading_n;
+        let others = what.len() > usize::from(saving > 0) + usize::from(dirty > 0);
+        let heading = if saving > 0 {
+            "A file is being saved"
+        } else if !replaces.is_empty() {
+            if replaces.len() == 1 {
+                "An app is being replaced"
+            } else {
+                heading_n = format!("{} apps are being replaced", replaces.len());
+                heading_n.as_str()
+            }
+        } else if dirty > 0 && !others {
+            "Changes in the editor are not saved"
         } else {
-            "A fastboot change is running. Quitting now leaves it running on its own; its journal records how it ended.".to_owned()
+            "A change is being written"
         };
+        let keep_label = if saving > 0 || dirty > 0 {
+            "Back to the editor"
+        } else if !replaces.is_empty() {
+            "Let it finish"
+        } else {
+            "Keep waiting"
+        };
+        // (the button says what quitting does: a save is stopped)
+        let quit_label = if saving > 0 {
+            "Quit, stop the save"
+        } else if dirty > 0 && !others {
+            "Quit without saving"
+        } else if !replaces.is_empty() || dirty > 0 {
+            "Quit anyway"
+        } else {
+            "Quit, let it finish"
+        };
+        let what = what.join("\n\n");
+        let back_to_editor = saving > 0 || dirty > 0;
         egui::Modal::new(egui::Id::unique("quit-busy")).show(ctx, |ui| {
             ui.heading(heading);
             ui.label(what);
@@ -1949,6 +2073,11 @@ impl App {
                 // taken back - review 9, L2)
                 if self.update.restart.take().is_some() {
                     log::info!("update: the restart was taken back (keep waiting)");
+                }
+                // ("Back to the editor": the first file not saved, shown -
+                // on a phone that is gone too)
+                if back_to_editor {
+                    self.show_first_unsaved();
                 }
             }
             None => {}
@@ -2026,6 +2155,7 @@ impl App {
                 &[],
                 false,
             );
+            s.files.kept_editors_ui(ui, &jobs, &key);
         } else if !s.entry.state.usable() && s.entry.state != buddy_adb::DeviceState::Sideload {
             kit::banner(
                 ui,

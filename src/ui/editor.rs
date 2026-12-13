@@ -43,6 +43,14 @@ pub const TEXT_LIMIT: usize = 512 << 10;
 pub const WINDOW: usize = 4 << 20;
 /// A copy to the clipboard takes at most this many bytes.
 pub const COPY_LIMIT: usize = 1 << 20;
+/// A text with many bytes that are no UTF-8 (each one marked: a section of
+/// its own to lay out) is shown in the text view up to this size only - a
+/// Latin-1 text of [`TEXT_LIMIT`] took 60-130 ms a frame (review 2, M7).
+pub const MARKED_TEXT_LIMIT: usize = 64 << 10;
+/// "Many": more bytes that are no UTF-8 than this.
+pub const MARKS_MANY: usize = 1000;
+/// A tab's label shows at most this many characters of the name.
+pub const TAB_CHARS: usize = 40;
 /// The pages of a large file kept in memory.
 const PAGES_KEPT: usize = 6;
 
@@ -76,7 +84,9 @@ struct Paged {
     pages: HashMap<u64, Vec<u8>>,
     order: VecDeque<u64>,
     asked: Option<u64>,
-    failed: Option<String>,
+    /// A page that was not read, and why (another page is still asked for;
+    /// "Try again" asks for this one again).
+    failed: Option<(u64, String)>,
 }
 
 struct Saving {
@@ -105,6 +115,25 @@ struct Find {
     forward: bool,
 }
 
+/// Whether the text view takes these bytes: up to [`TEXT_LIMIT`], and a
+/// text with many bytes that are no UTF-8 up to [`MARKED_TEXT_LIMIT`].
+pub fn text_ok_for(b: &[u8]) -> bool {
+    if b.len() > TEXT_LIMIT {
+        return false;
+    }
+    if b.len() <= MARKED_TEXT_LIMIT {
+        return true;
+    }
+    let mut bad = 0;
+    for c in b.utf8_chunks() {
+        bad += c.invalid().len();
+        if bad > MARKS_MANY {
+            return false;
+        }
+    }
+    true
+}
+
 /// What the pane is asked to do after the editor's frame.
 #[derive(Debug, PartialEq, Eq)]
 pub enum EditorOut {
@@ -124,8 +153,13 @@ pub struct Editor {
     pub name: String,
     via_link: Option<Vec<u8>>,
     load: Load,
-    /// The running job's cancel (the read, a page, a save).
+    /// The running job's cancel (the read, a save).
     cancel: Cancel,
+    /// The page reads' own cancel (a reload stops them, never a save).
+    page_cancel: Cancel,
+    /// The number of the read running or done: a result of an older read
+    /// (a page, the file) is dropped (review 1 L7, review 2 M5).
+    load_gen: u64,
     find_cancel: Cancel,
     pub buf: Buffer,
     paged: Option<Paged>,
@@ -135,6 +169,9 @@ pub struct Editor {
     pub col: Col,
     pub cursor: usize,
     low: bool,
+    /// Overwrite mode, a half-typed byte: what the byte was before
+    /// (Backspace puts it back).
+    half: Option<u8>,
     pub anchor: Option<usize>,
     pub insert: bool,
     pub width: usize,
@@ -148,8 +185,16 @@ pub struct Editor {
     text_cursor_to: Option<(usize, usize)>,
     /// The text view's cursor (a character index) as egui's field last had it.
     text_cursor: Option<usize>,
+    /// The other end of the text view's selection (a character index).
+    text_anchor: Option<usize>,
     find: Find,
     goto: Option<String>,
+    /// The go-to field takes the keyboard (Ctrl+G, the button: review 2 H3).
+    goto_focus: bool,
+    /// The last copy or cut as text: the text put on the clipboard and the
+    /// bytes it stands for - a paste of that text pastes these bytes
+    /// (review 1 M3: the text is lossy, CRLF comes back as LF).
+    clip: Option<(String, Vec<u8>)>,
     saving: Option<Saving>,
     pub conflict: Option<Conflict>,
     /// The shell user may not write there: why, and whether the phone has su.
@@ -160,6 +205,11 @@ pub struct Editor {
     pub ask_close: bool,
     ask_reload: bool,
     close_after_save: bool,
+    /// Closed by the user while its save ran: hidden until the save ends -
+    /// then removed, or (the save failed) shown again (review 1 M1).
+    pub closing: bool,
+    /// The save of a closing editor failed: the pane shows it again.
+    reopened: bool,
     /// Done: the pane removes it.
     pub closed: bool,
     pub note: Option<(String, bool)>,
@@ -184,6 +234,8 @@ impl Editor {
             via_link: None,
             load: Load::Ready,
             cancel: Cancel::new(),
+            page_cancel: Cancel::new(),
+            load_gen: 0,
             find_cancel: Cancel::new(),
             buf: Buffer::new(Vec::new()),
             paged: None,
@@ -193,6 +245,7 @@ impl Editor {
             col: Col::Hex,
             cursor: 0,
             low: false,
+            half: None,
             anchor: None,
             insert: false,
             width: 16,
@@ -208,11 +261,14 @@ impl Editor {
             marks: 0,
             text_cursor_to: None,
             text_cursor: None,
+            text_anchor: None,
             find: Find {
                 forward: true,
                 ..Default::default()
             },
             goto: None,
+            goto_focus: false,
+            clip: None,
             saving: None,
             conflict: None,
             denied: None,
@@ -221,6 +277,8 @@ impl Editor {
             ask_close: false,
             ask_reload: false,
             close_after_save: false,
+            closing: false,
+            reopened: false,
             closed: false,
             note: None,
             focus_view: false,
@@ -231,6 +289,9 @@ impl Editor {
     fn start_load(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         self.cancel.cancel();
         self.cancel = Cancel::new();
+        self.page_cancel.cancel();
+        self.page_cancel = Cancel::new();
+        self.load_gen += 1;
         self.load = Load::Loading {
             since: Instant::now(),
             done: 0,
@@ -241,6 +302,7 @@ impl Editor {
             key.clone(),
             dev.clone(),
             self.id,
+            self.load_gen,
             self.path.clone(),
             self.cancel.clone(),
         );
@@ -268,12 +330,18 @@ impl Editor {
         self.paged.is_some()
     }
 
-    /// The tab's label: the name, a dot when changed.
+    /// The tab's label: the name (at most [`TAB_CHARS`] characters: the
+    /// whole one is in the editor's header - review 2 L6), a dot when
+    /// changed.
     pub fn label(&self) -> String {
+        let mut name: String = self.name.chars().take(TAB_CHARS).collect();
+        if name.len() < self.name.len() {
+            name.push('…');
+        }
         if self.dirty() {
-            format!("{} ●", self.name)
+            format!("{name} ●")
         } else {
-            self.name.clone()
+            name
         }
     }
 
@@ -282,10 +350,47 @@ impl Editor {
         if self.dirty() || self.saving() {
             self.ask_close = true;
         } else {
+            self.close_now();
+        }
+    }
+
+    /// Closed: its jobs stopped (a save that runs is never cut: the
+    /// editor stays, hidden, until it ends - review 1 M1).
+    fn close_now(&mut self) {
+        self.find_cancel.cancel();
+        self.page_cancel.cancel();
+        if self.saving() {
+            self.closing = true;
+        } else {
             self.cancel.cancel();
-            self.find_cancel.cancel();
             self.closed = true;
         }
+    }
+
+    /// Its unsaved bytes dropped and the editor closed (the user's answer
+    /// for a phone that is gone).
+    pub fn drop_changes(&mut self) {
+        self.find_cancel.cancel();
+        self.page_cancel.cancel();
+        self.cancel.cancel();
+        self.closed = true;
+    }
+
+    /// The save of a closing editor failed: taken once - the pane shows
+    /// the editor again.
+    pub fn take_reopened(&mut self) -> bool {
+        std::mem::take(&mut self.reopened)
+    }
+
+    /// Whether the phone's file `path` is the one open here (the path
+    /// clicked, or the link it was opened through - review 2 L8).
+    pub fn shows(&self, path: &[u8]) -> bool {
+        self.path == path || self.via_link.as_deref() == Some(path)
+    }
+
+    /// Its bytes, to save on this computer (a phone that is gone).
+    pub fn bytes_snapshot(&mut self) -> std::sync::Arc<Vec<u8>> {
+        self.buf.snapshot()
     }
 
     /// The find bar, its field focused (Ctrl+F).
@@ -313,8 +418,16 @@ impl Editor {
                     (s.done, s.total) = (done, total);
                 }
             }
-            EditEv::Opened(r) => self.opened(r),
-            EditEv::Page { page, result } => {
+            EditEv::Opened { load, result } => {
+                if load == self.load_gen && matches!(self.load, Load::Loading { .. }) {
+                    self.opened(result);
+                }
+            }
+            EditEv::Page { load, page, result } => {
+                // (a page of an older read: dropped - review 1 L7, review 2 M5)
+                if load != self.load_gen {
+                    return;
+                }
                 let Some(p) = &mut self.paged else { return };
                 if p.asked == Some(page) {
                     p.asked = None;
@@ -328,10 +441,25 @@ impl Editor {
                                 p.pages.remove(&old);
                             }
                         }
-                        p.failed = None;
+                        if p.failed.as_ref().is_some_and(|(f, _)| *f == page) {
+                            p.failed = None;
+                        }
                     }
-                    Err(e) => p.failed = Some(e.to_string()),
+                    Err(EditError::Cancelled) => {}
+                    Err(e) => p.failed = Some((page, e.to_string())),
                 }
+            }
+            EditEv::SavedHere(r) => {
+                self.note = Some(match r {
+                    Ok(at) => (
+                        format!(
+                            "Your unsaved bytes are on this computer now: {} (the phone's file is unchanged).",
+                            at.display()
+                        ),
+                        false,
+                    ),
+                    Err(e) => (format!("Not saved on this computer: {e}."), true),
+                });
             }
             EditEv::Found { seq, at } => {
                 if seq != self.find.seq {
@@ -365,8 +493,16 @@ impl Editor {
     }
 
     fn opened(&mut self, r: Result<buddy_device::edit::Opened, EditError>) {
+        // (the first read picks the view; a reload keeps the user's -
+        // review 1 I3)
+        let first = self.version.is_none();
         match r {
             Ok(o) => {
+                // (its hard links, temporary files left beside it: said)
+                if !o.notes.is_empty() {
+                    let t: Vec<String> = o.notes.iter().map(|n| format!("Note: {n}.")).collect();
+                    self.note = Some((t.join(" "), false));
+                }
                 self.path = o.path;
                 self.name = show_bytes(files::base_name(&self.path), 200);
                 self.via_link = o.via_link;
@@ -375,13 +511,14 @@ impl Editor {
                 match o.data {
                     Some(d) => {
                         // (text opens in the text view, anything else in hex)
-                        let text = d.len() <= TEXT_LIMIT && editbuf::looks_like_text(&d);
+                        let text = text_ok_for(&d) && editbuf::looks_like_text(&d);
+                        let text_ok = text_ok_for(&d);
                         self.buf = Buffer::new(d);
                         self.paged = None;
                         self.text_of = None;
-                        if self.view == View::Text && !text {
+                        if self.view == View::Text && !text_ok {
                             self.view = View::Hex;
-                        } else if text && matches!(self.load, Load::Loading { .. }) {
+                        } else if text && first {
                             self.view = View::Text;
                         }
                     }
@@ -399,10 +536,18 @@ impl Editor {
                         }
                     }
                 }
-                self.cursor = self.cursor.min(self.len());
-                self.anchor = None;
-                self.win = 0;
+                // (a half-typed byte of the bytes before is gone with them:
+                // the next digit starts a byte - review 1 H2)
                 self.load = Load::Ready;
+                self.cursor = self.cursor.min(self.max_cursor());
+                self.anchor = None;
+                self.low = false;
+                self.half = None;
+                self.clip = None;
+                self.text_cursor = None;
+                self.text_anchor = None;
+                self.win = 0;
+                self.follow_cursor();
                 self.focus_view = true;
             }
             Err(EditError::Cancelled) => self.closed = true,
@@ -449,7 +594,7 @@ impl Editor {
                     t.push_str(&format!(" Note: {n}."));
                 }
                 self.note = Some((t, false));
-                if self.close_after_save && !self.dirty() {
+                if (self.close_after_save || self.closing) && !self.dirty() {
                     self.closed = true;
                 }
             }
@@ -476,12 +621,36 @@ impl Editor {
                     false,
                 ));
             }
+            // (the file may well be the new version: not "not saved" -
+            // review 1 L5)
+            Err(EditError::Unsure(m)) => {
+                self.note = Some((
+                    format!(
+                        "Saved or not - not known: {m}. Reload to see which version the phone has (your bytes stay here until then)."
+                    ),
+                    true,
+                ));
+            }
             Err(e) => {
                 self.note = Some((format!("Not saved: {e}."), true));
             }
         }
         if !matches!(self.note, Some((_, false))) || self.conflict.is_some() {
             self.close_after_save = false;
+        }
+        // (closed while the save ran, and it did not save: shown again,
+        // its bytes and the reason with it)
+        if self.closing && !self.closed {
+            self.closing = false;
+            self.reopened = true;
+            let why = match &self.note {
+                Some((t, _)) if self.conflict.is_none() && self.denied.is_none() => t.clone(),
+                _ => "see the question below.".to_owned(),
+            };
+            self.note = Some((
+                format!("Not closed, the save did not end well: {why}"),
+                true,
+            ));
         }
     }
 
@@ -569,6 +738,7 @@ impl Editor {
                 self.cursor = start;
                 self.anchor = None;
                 self.low = false;
+                self.half = None;
                 true
             }
             None => false,
@@ -576,37 +746,64 @@ impl Editor {
     }
 
     fn type_hex(&mut self, d: u8) {
+        // (a half-typed byte is one at the cursor - never past the end:
+        // then the digit starts a byte, whatever `low` says - review 1 H2)
+        let at = self.buf.bytes().get(self.cursor).copied();
+        let low = self.low && at.is_some();
         if self.insert {
             if self.delete_selection() {
                 self.buf.seal();
             }
-            if !self.low {
-                self.buf.insert(self.cursor, &[d << 4], true);
-                self.low = true;
-            } else {
-                let b = self.buf.bytes()[self.cursor];
-                self.buf.overwrite(self.cursor, &[(b & 0xf0) | d], true);
-                self.low = false;
-                self.cursor += 1;
+            match (low, at) {
+                (true, Some(b)) => {
+                    self.buf.overwrite(self.cursor, &[(b & 0xf0) | d], true);
+                    self.low = false;
+                    self.cursor += 1;
+                }
+                _ => {
+                    self.buf.insert(self.cursor, &[d << 4], true);
+                    self.low = true;
+                }
             }
+            self.half = None;
         } else {
             self.anchor = None;
-            if self.cursor >= self.buf.len() {
-                self.buf.insert(self.cursor, &[d << 4], true);
-                self.low = true;
-            } else if !self.low {
-                let b = self.buf.bytes()[self.cursor];
-                self.buf
-                    .overwrite(self.cursor, &[(d << 4) | (b & 0x0f)], true);
-                self.low = true;
-            } else {
-                let b = self.buf.bytes()[self.cursor];
-                self.buf.overwrite(self.cursor, &[(b & 0xf0) | d], true);
-                self.low = false;
-                self.cursor += 1;
+            match (low, at) {
+                (_, None) => {
+                    self.buf.insert(self.cursor, &[d << 4], true);
+                    self.low = true;
+                    self.half = None;
+                }
+                (false, Some(b)) => {
+                    self.buf
+                        .overwrite(self.cursor, &[(d << 4) | (b & 0x0f)], true);
+                    self.low = true;
+                    self.half = Some(b);
+                }
+                (true, Some(b)) => {
+                    self.buf.overwrite(self.cursor, &[(b & 0xf0) | d], true);
+                    self.low = false;
+                    self.half = None;
+                    self.cursor += 1;
+                }
             }
         }
         self.follow_cursor();
+    }
+
+    /// The cursor put somewhere by a jump (a part, Select all): a
+    /// half-typed byte is left as it is, the next digit starts a byte
+    /// (review 1 L1, review 2 H1).
+    fn jumped(&mut self) {
+        self.low = false;
+        self.half = None;
+        self.buf.seal();
+    }
+
+    fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.len().saturating_sub(1);
+        self.jumped();
     }
 
     fn type_byte(&mut self, b: u8) {
@@ -619,6 +816,7 @@ impl Editor {
         }
         self.cursor += 1;
         self.low = false;
+        self.half = None;
         self.follow_cursor();
     }
 
@@ -626,6 +824,9 @@ impl Editor {
     /// the bytes from the cursor (or the selection's start).
     pub fn paste_bytes(&mut self, b: &[u8]) {
         if b.is_empty() || self.read_only() {
+            return;
+        }
+        if self.paste_too_big(b.len()) {
             return;
         }
         let at = if self.insert {
@@ -640,9 +841,35 @@ impl Editor {
         self.buf.seal();
         self.anchor = None;
         self.low = false;
+        self.half = None;
         self.cursor = (at + b.len()).min(self.max_cursor());
         self.follow_cursor();
         self.note = Some((format!("Pasted {} bytes.", b.len()), false));
+    }
+
+    /// Whether a paste of `n` bytes would make the file larger than the
+    /// editor takes (said: review 2 L5).
+    fn paste_too_big(&mut self, n: usize) -> bool {
+        let len = self.buf.len();
+        let after = if self.insert {
+            len - self.selection().map_or(0, |r| r.len()) + n
+        } else {
+            let at = self.selection().map_or(self.cursor, |r| r.start);
+            len.max(at + n)
+        };
+        let max = buddy_device::edit::EDIT_LIMIT as usize;
+        if after > max {
+            self.note = Some((
+                format!(
+                    "Not pasted: the file would be {} - the editor takes files up to {}.",
+                    human_bytes(after as u64),
+                    human_bytes(max as u64)
+                ),
+                true,
+            ));
+            return true;
+        }
+        false
     }
 
     /// The selection (or the byte at the cursor) as hex or as text, at most
@@ -673,18 +900,31 @@ impl Editor {
         }
         let b = &self.buf.bytes()[r];
         let n = b.len();
-        let t = if hex {
-            editbuf::hex_string(b, " ")
+        if hex {
+            self.note = Some((
+                format!("Copied {n} bytes as hex to this computer's clipboard."),
+                false,
+            ));
+            return Some(editbuf::hex_string(b, " "));
+        }
+        // (as text: bytes that are no UTF-8 can't be text - said; a paste
+        // of this text here pastes the bytes themselves - review 1 M3)
+        let t = String::from_utf8_lossy(b).into_owned();
+        let lost = std::str::from_utf8(b).is_err();
+        self.clip = Some((t.clone(), b.to_vec()));
+        self.note = Some(if lost {
+            (
+                format!(
+                    "Copied {n} bytes as text: the bytes that are no UTF-8 became U+FFFD in it (a paste here keeps them; elsewhere use Copy as hex)."
+                ),
+                true,
+            )
         } else {
-            String::from_utf8_lossy(b).into_owned()
-        };
-        self.note = Some((
-            format!(
-                "Copied {n} bytes as {} to this computer's clipboard.",
-                if hex { "hex" } else { "text" }
-            ),
-            false,
-        ));
+            (
+                format!("Copied {n} bytes as text to this computer's clipboard."),
+                false,
+            )
+        });
         Some(t)
     }
 
@@ -696,6 +936,7 @@ impl Editor {
             self.cursor = at.min(self.max_cursor());
             self.anchor = None;
             self.low = false;
+            self.half = None;
             self.follow_cursor();
         }
     }
@@ -708,6 +949,7 @@ impl Editor {
             self.cursor = at.min(self.max_cursor());
             self.anchor = None;
             self.low = false;
+            self.half = None;
             self.follow_cursor();
         }
     }
@@ -735,6 +977,7 @@ impl Editor {
             Col::Hex
         };
         self.low = false;
+        self.half = None;
         if v == View::Text {
             self.sync_text();
             let ci = editbuf::char_index_of_byte(&self.text, self.form, self.cursor);
@@ -748,7 +991,7 @@ impl Editor {
 
     /// Whether the text view can show the file.
     pub fn text_ok(&self) -> bool {
-        self.paged.is_none() && self.buf.len() <= TEXT_LIMIT
+        self.paged.is_none() && text_ok_for(self.buf.bytes())
     }
 
     fn sync_text(&mut self) {
@@ -791,6 +1034,12 @@ impl Editor {
         self.conflict = None;
         self.denied = None;
         self.buf.seal();
+        // (root mode writes the file itself only: a copy is the shell
+        // user's, never root's - review 1 L9)
+        let how = match (&to, self.root) {
+            (SaveTo::File { .. }, true) => How::Root,
+            _ => How::Shell,
+        };
         fileedit::save(
             jobs,
             key.clone(),
@@ -800,7 +1049,7 @@ impl Editor {
             self.buf.snapshot(),
             self.buf.state(),
             to,
-            if self.root { How::Root } else { How::Shell },
+            how,
             self.cancel.clone(),
         );
     }
@@ -839,11 +1088,22 @@ impl Editor {
         if needle.is_empty() {
             return;
         }
+        // (the text view's selection, both ends: a search back starts
+        // before a match found, not at its end - review 2 M3)
         if self.view == View::Text
             && let Some(ci) = self.text_cursor_char()
         {
-            self.cursor = editbuf::byte_of_char_index(&self.text, self.form, ci);
-            self.anchor = None;
+            let b = editbuf::byte_of_char_index(&self.text, self.form, ci);
+            let a = self.text_anchor.map_or(b, |ca| {
+                editbuf::byte_of_char_index(&self.text, self.form, ca)
+            });
+            if a == b {
+                self.cursor = b;
+                self.anchor = None;
+            } else {
+                self.anchor = Some(a.min(b));
+                self.cursor = a.max(b) - 1;
+            }
         }
         let from = match (forward, self.selection()) {
             (true, Some(r)) => r.start + 1,
@@ -874,7 +1134,7 @@ impl Editor {
             Ok(o) if (o as usize) <= self.max_cursor() => {
                 self.cursor = o as usize;
                 self.anchor = None;
-                self.low = false;
+                self.jumped();
                 self.follow_cursor();
                 if self.view == View::Text {
                     let ci = editbuf::char_index_of_byte(&self.text, self.form, self.cursor);
@@ -1043,10 +1303,21 @@ impl Editor {
                 }
             });
         }
-        if let Some(p) = &self.paged
-            && let Some(f) = &p.failed
+        if let Some(p) = &mut self.paged
+            && let Some((page, f)) = p.failed.clone()
         {
-            super::error_label(ui, &format!("A part of the file was not read: {f}"));
+            ui.horizontal_wrapped(|ui| {
+                super::error_label(
+                    ui,
+                    &format!(
+                        "The part at 0x{:X} was not read: {f}",
+                        page.saturating_mul(PAGE)
+                    ),
+                );
+                if ui.button("Try again").clicked() {
+                    p.failed = None;
+                }
+            });
         }
         let status = self.status();
         let status_h = ui.text_style_height(&TextStyle::Small) + 8.0;
@@ -1153,8 +1424,9 @@ impl Editor {
                 if v == View::Text && !text_ok {
                     self.note = Some((
                         format!(
-                            "The text view takes files up to {}: use hex or ASCII.",
-                            human_bytes(TEXT_LIMIT as u64)
+                            "The text view takes files up to {} (with many bytes that are no UTF-8: up to {}): use hex or ASCII.",
+                            human_bytes(TEXT_LIMIT as u64),
+                            human_bytes(MARKED_TEXT_LIMIT as u64)
                         ),
                         true,
                     ));
@@ -1203,7 +1475,7 @@ impl Editor {
                 .on_hover_text(super::files::shortcut("Ctrl+G"))
                 .clicked()
             {
-                self.goto = Some(String::new());
+                self.open_goto();
             }
             if self.view != View::Text {
                 if ui.button("Copy as hex").clicked()
@@ -1292,14 +1564,16 @@ impl Editor {
             self.open_find();
         }
         if k(ui, Modifiers::COMMAND, Key::G) {
-            self.goto = Some(String::new());
+            self.open_goto();
         }
+        // (Shift+F3 first: F3's check ignores a Shift it does not name -
+        // review 2 M2)
         if self.find.open && !self.find.query.is_empty() {
-            if k(ui, Modifiers::NONE, Key::F3) {
-                self.start_find(jobs, key, true);
-            }
             if k(ui, Modifiers::SHIFT, Key::F3) {
                 self.start_find(jobs, key, false);
+            }
+            if k(ui, Modifiers::NONE, Key::F3) {
+                self.start_find(jobs, key, true);
             }
         }
         // (undo and redo: the views' - a field of the find or go-to bar
@@ -1316,6 +1590,14 @@ impl Editor {
                 self.undo_any();
             }
         }
+    }
+
+    /// The go-to bar, its field taking the keyboard (review 2 H3: never the
+    /// view's - an offset typed there went into the file).
+    fn open_goto(&mut self) {
+        self.goto = Some(String::new());
+        self.goto_focus = true;
+        self.focus_view = false;
     }
 
     fn find_bar(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey) {
@@ -1389,7 +1671,7 @@ impl Editor {
                             .desired_width(260.0),
                     )
                     .labelled_by(l.id);
-                if t.is_empty() && !r.has_focus() && ui.memory(|m| m.focused().is_none()) {
+                if std::mem::take(&mut self.goto_focus) {
                     r.request_focus();
                 }
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1500,6 +1782,7 @@ impl Editor {
         }
         if let Some(c) = out.inner.cursor_range {
             self.text_cursor = Some(c.primary.index.0);
+            self.text_anchor = Some(c.secondary.index.0);
         }
         if r.changed() && editable {
             let b = editbuf::encode(&self.text, self.form);
@@ -1540,6 +1823,7 @@ impl Editor {
                     self.win = w0 - WINDOW;
                     self.cursor = self.win;
                     self.anchor = None;
+                    self.jumped();
                     self.scroll_to = Some(self.cursor);
                 }
                 if ui
@@ -1549,6 +1833,7 @@ impl Editor {
                     self.win = w1;
                     self.cursor = self.win;
                     self.anchor = None;
+                    self.jumped();
                     self.scroll_to = Some(self.cursor);
                 }
             });
@@ -1725,6 +2010,7 @@ impl Editor {
             w.current_text_value = Some(value.clone());
             w
         });
+        let maxc = self.max_cursor();
         let at_pointer = |pos: egui::Pos2| -> (usize, Col) {
             let row = ((pos.y - origin.y) / row_h).floor().max(0.0) as usize;
             let x = pos.x - origin.x;
@@ -1740,13 +2026,19 @@ impl Editor {
                     Col::Ascii,
                 )
             };
-            let i = (w0 + row * width + k)
-                .min(self.max_cursor())
-                .max(w0.min(self.max_cursor()));
+            let i = (w0 + row * width + k).min(maxc).max(w0.min(maxc));
             (i, if ascii_view { Col::Ascii } else { c })
         };
+        // (a drag starts where the button went down, not where egui saw
+        // it become a drag a few points on - review 2 L3)
+        let pressed_at = if resp.drag_started() {
+            ui.input(|i| i.pointer.press_origin())
+                .or(resp.interact_pointer_pos())
+        } else {
+            resp.interact_pointer_pos()
+        };
         if (resp.drag_started() || resp.clicked())
-            && let Some(p) = resp.interact_pointer_pos()
+            && let Some(p) = pressed_at
         {
             let (i, c) = at_pointer(p);
             let shift = ui.input(|i| i.modifiers.shift);
@@ -1757,9 +2049,17 @@ impl Editor {
             }
             self.cursor = i;
             self.col = c;
-            self.low = false;
-            self.buf.seal();
+            self.jumped();
             resp.request_focus();
+            if resp.drag_started()
+                && let Some(now) = resp.interact_pointer_pos()
+            {
+                let (j, _) = at_pointer(now);
+                if j != i {
+                    self.anchor = self.anchor.or(Some(i));
+                    self.cursor = j;
+                }
+            }
         } else if resp.dragged()
             && let Some(p) = resp.interact_pointer_pos()
         {
@@ -1787,8 +2087,7 @@ impl Editor {
                     .small(),
             );
             if ui.button("Select all").clicked() {
-                self.anchor = Some(0);
-                self.cursor = self.len().saturating_sub(1);
+                self.select_all();
                 ui.close();
             }
         });
@@ -1801,12 +2100,18 @@ impl Editor {
         if resp.has_focus() {
             super::keys_lock::keep_keys(ui, id);
             let page_rows = last.saturating_sub(first).max(2) - 1;
-            self.hex_keys(ui, page_rows);
+            // (Esc with nothing selected gives the keyboard back: no trap -
+            // review 2 L1)
+            if self.hex_keys(ui, page_rows) {
+                ui.memory_mut(|m| m.surrender_focus(id));
+            }
         }
-        // a page of a large file not read yet: asked for (one at a time)
+        // a page of a large file not read yet: asked for (one at a time;
+        // one that failed is asked again only on "Try again" - another
+        // one still is: review 2 M5)
         if let (Some(page), Some(p)) = (missing, &mut self.paged)
             && p.asked.is_none()
-            && p.failed.is_none()
+            && p.failed.as_ref().is_none_or(|(f, _)| *f != page)
         {
             p.asked = Some(page);
             fileedit::page(
@@ -1814,16 +2119,19 @@ impl Editor {
                 key.clone(),
                 dev.clone(),
                 self.id,
+                self.load_gen,
                 self.path.clone(),
                 p.size,
                 page,
-                self.cancel.clone(),
+                self.page_cancel.clone(),
             );
         }
     }
 
-    /// The hex and ASCII views' keys while they have the focus.
-    fn hex_keys(&mut self, ui: &mut Ui, page_rows: usize) {
+    /// The hex and ASCII views' keys while they have the focus; true: Esc
+    /// with nothing selected (the view gives the keyboard up).
+    fn hex_keys(&mut self, ui: &mut Ui, page_rows: usize) -> bool {
+        let mut leave = false;
         let events = ui.input(|i| i.events.clone());
         let (mut copy, mut cut) = (false, false);
         let mut paste: Option<String> = None;
@@ -1850,10 +2158,7 @@ impl Editor {
                         match key {
                             Key::C => copy = true,
                             Key::X => cut = true,
-                            Key::A => {
-                                self.anchor = Some(0);
-                                self.cursor = self.len().saturating_sub(1);
-                            }
+                            Key::A => self.select_all(),
                             Key::Home => self.move_to(0, false),
                             Key::End => self.move_to(self.max_cursor(), false),
                             _ => {}
@@ -1891,7 +2196,8 @@ impl Editor {
                         }
                         Key::Backspace if !self.read_only() => self.backspace(),
                         Key::Delete if !self.read_only() => self.delete_pressed(),
-                        Key::Escape => self.anchor = None,
+                        Key::Escape if self.anchor.is_some() => self.anchor = None,
+                        Key::Escape => leave = true,
                         _ => {}
                     }
                 }
@@ -1915,9 +2221,24 @@ impl Editor {
         }
         if let Some(t) = paste {
             if self.read_only() {
-                return;
+                return leave;
             }
-            if hex {
+            // (a paste of what was copied here as text: its own bytes -
+            // the clipboard's text lost the ones that are no UTF-8, and a
+            // CRLF came back as LF: review 1 M3)
+            let mine = self
+                .clip
+                .as_ref()
+                .filter(|(c, _)| *c == t || c.replace("\r\n", "\n") == t)
+                .map(|(_, b)| b.clone());
+            if let Some(b) = mine {
+                self.paste_bytes(&b);
+            } else if hex {
+                // (two digits a byte at the least: a text too long is
+                // refused before it is read - review 2 L5)
+                if self.paste_too_big(t.len() / 3) {
+                    return leave;
+                }
                 match editbuf::bytes_of_hex(&t) {
                     Ok(b) => self.paste_bytes(&b),
                     Err(e) => {
@@ -1931,6 +2252,7 @@ impl Editor {
                 self.paste_bytes(t.as_bytes());
             }
         }
+        leave
     }
 
     fn move_to(&mut self, to: usize, extend: bool) {
@@ -1940,8 +2262,7 @@ impl Editor {
             self.anchor = None;
         }
         self.cursor = to.min(self.max_cursor());
-        self.low = false;
-        self.buf.seal();
+        self.jumped();
         self.follow_cursor();
     }
 
@@ -1975,6 +2296,16 @@ impl Editor {
 
     fn backspace(&mut self) {
         if !self.insert {
+            // (a half-typed byte: what it was, back - review 2 M4)
+            if self.low
+                && let Some(b) = self.half.take()
+                && self.cursor < self.buf.len()
+            {
+                self.buf.overwrite(self.cursor, &[b], true);
+                self.low = false;
+                self.buf.seal();
+                return;
+            }
             self.move_to(self.cursor.saturating_sub(1), false);
             return;
         }
@@ -1982,8 +2313,13 @@ impl Editor {
             return;
         }
         if self.low {
-            // (the half-typed byte goes back to the start of it)
+            // (the half-typed byte is taken out again: it was inserted with
+            // its first digit - review 1 M2, review 2 M4)
             self.low = false;
+            if self.cursor < self.buf.len() {
+                self.buf.delete(self.cursor..self.cursor + 1);
+            }
+            self.follow_cursor();
             return;
         }
         if self.cursor > 0 {
@@ -2026,7 +2362,7 @@ impl Editor {
             };
             let (was, now, ours) = (hash(&c.was), hash(&c.now), c.ours.clone());
             let mut pick = None;
-            egui::Modal::new(egui::Id::unique(("edit-conflict", self.id))).show(ctx, |ui| {
+            let m = egui::Modal::new(egui::Id::unique(("edit-conflict", self.id))).show(ctx, |ui| {
                 ui.heading("The file changed on the phone");
                 ui.label(format!(
                     "{} is no longer the version you opened: something else wrote it meanwhile. Saving now would replace that.",
@@ -2072,6 +2408,10 @@ impl Editor {
                     }
                 });
             });
+            // (Esc, a click beside it: Cancel - review 2 L2)
+            if pick.is_none() && m.should_close() {
+                pick = Some(0);
+            }
             if pick.is_some() {
                 self.focus_view = true;
             }
@@ -2101,10 +2441,10 @@ impl Editor {
         }
         if self.ask_root {
             let mut pick = None;
-            egui::Modal::new(egui::Id::unique(("edit-root", self.id))).show(ctx, |ui| {
+            let m = egui::Modal::new(egui::Id::unique(("edit-root", self.id))).show(ctx, |ui| {
                 ui.heading("Save as root?");
                 ui.label(format!(
-                    "Root mode writes {} as root (su) - the phone may ask you to allow it. A wrong change to a file of the system can stop the phone from starting. It holds for this file until its editor closes.",
+                    "Root mode writes {} as root (su) - the phone may ask you to allow it. A wrong change to a file of the system can stop the phone from starting. The saved file keeps the file's owner, permissions and SELinux label; a program (an executable file) is never saved as root - its file capabilities can't be kept. Root mode holds for this file until its editor closes; copies are saved as the shell user.",
                     show_bytes(&self.path, 300)
                 ));
                 ui.horizontal(|ui| {
@@ -2120,6 +2460,9 @@ impl Editor {
                     }
                 });
             });
+            if pick.is_none() && m.should_close() {
+                pick = Some(false);
+            }
             if pick.is_some() {
                 self.focus_view = true;
             }
@@ -2137,10 +2480,10 @@ impl Editor {
         if self.ask_close || self.ask_reload {
             let reload = self.ask_reload;
             let mut pick = None;
-            egui::Modal::new(egui::Id::unique(("edit-close", self.id))).show(ctx, |ui| {
+            let m = egui::Modal::new(egui::Id::unique(("edit-close", self.id))).show(ctx, |ui| {
                 ui.heading(format!("{} has unsaved changes", self.name));
                 ui.label(if self.saving() {
-                    "It is being saved now: wait for the save, or close and let it finish (the file is whole either way)."
+                    "It is being saved now: wait for the save, or close it - the editor closes when the save is done; a save that fails brings it back with your bytes."
                 } else if reload {
                     "Reading it again from the phone drops them."
                 } else {
@@ -2172,6 +2515,9 @@ impl Editor {
                     }
                 });
             });
+            if pick.is_none() && m.should_close() {
+                pick = Some(0);
+            }
             if pick.is_some() {
                 self.focus_view = true;
             }
@@ -2191,12 +2537,9 @@ impl Editor {
                 }
                 Some(2) => {
                     self.ask_close = false;
-                    // (a save that runs goes on to its end: never cut)
-                    if !self.saving() {
-                        self.cancel.cancel();
-                    }
-                    self.find_cancel.cancel();
-                    self.closed = true;
+                    // (a save that runs goes on to its end: never cut - the
+                    // editor waits for it, hidden)
+                    self.close_now();
                 }
                 _ => {}
             }

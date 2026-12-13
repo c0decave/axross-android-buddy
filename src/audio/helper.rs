@@ -464,6 +464,7 @@ impl AudioSession {
 }
 
 impl Drop for AudioSession {
+    // gui-worker: the session lives and ends on the audio loop's worker
     fn drop(&mut self) {
         let _ = self.ctl.try_send(wire::Control::Bye.bytes());
         self.closed.store(true, Ordering::Release);

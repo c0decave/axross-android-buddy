@@ -301,6 +301,9 @@ pub struct FilesPane {
     pub shown_editor: Option<u64>,
     /// "New file…" on the phone (0.3.0).
     pub new_file: Option<NewFile>,
+    /// A phone that is gone: the editor whose unsaved bytes the user is
+    /// asked to drop.
+    drop_ask: Option<u64>,
 }
 
 /// The "New file…" question: a name, an optional text, and - where the
@@ -483,6 +486,7 @@ impl FilesPane {
             editors: Vec::new(),
             shown_editor: None,
             new_file: None,
+            drop_ask: None,
         }
     }
 
@@ -493,8 +497,35 @@ impl FilesPane {
 
     /// An editor's job's result.
     pub fn edit_event(&mut self, id: u64, ev: crate::fileedit::EditEv) {
-        if let Some(e) = self.editors.iter_mut().find(|e| e.id == id) {
-            e.event(ev);
+        let opened = matches!(ev, crate::fileedit::EditEv::Opened { .. });
+        let Some(e) = self.editors.iter_mut().find(|e| e.id == id) else {
+            return;
+        };
+        e.event(ev);
+        // (closed while its save ran, and the save failed: back, with the
+        // bytes and why - review 1 M1)
+        if e.take_reopened() {
+            self.shown_editor = Some(id);
+            self.note = Some(format!(
+                "The save of {} did not end well: its editor is open again, your changes in it.",
+                e.name
+            ));
+        }
+        // (opened through a link to a file open here already: that one is
+        // shown - one editor a file, review 2 L8)
+        if opened && e.ready() && !e.dirty() {
+            let path = e.path.clone();
+            if let Some(other) = self
+                .editors
+                .iter()
+                .find(|o| o.id != id && !o.closed && o.shows(&path))
+                .map(|o| o.id)
+            {
+                if let Some(e) = self.editors.iter_mut().find(|e| e.id == id) {
+                    e.drop_changes();
+                }
+                self.shown_editor = Some(other);
+            }
         }
     }
 
@@ -516,9 +547,96 @@ impl FilesPane {
         }
     }
 
+    /// A phone that is gone: its editors with unsaved bytes, each to save
+    /// on this computer (in the left pane's folder) or to drop - asked
+    /// (review 1 H1, review 2 H2). They come back with the same phone.
+    pub fn kept_editors_ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey) {
+        if self.editors.is_empty() {
+            return;
+        }
+        ui.add_space(super::kit::SPACE[3]);
+        ui.label(super::kit::medium(
+            "Files in the editor, kept for when the phone is back",
+        ));
+        ui.label(
+            RichText::new(format!(
+                "When the same phone comes back, they are in its Files tab again. Or save the bytes on this computer (in {}), or drop them.",
+                self.local_path.display()
+            ))
+            .small(),
+        );
+        let mut save_here = None;
+        let mut drop = None;
+        for e in &mut self.editors {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(e.label());
+                if e.saving() {
+                    ui.label(RichText::new("(being saved)").small());
+                }
+                if ui.button("Save on this computer").clicked() {
+                    save_here = Some(e.id);
+                }
+                if self.drop_ask == Some(e.id) {
+                    ui.label("Drop the changes?");
+                    if ui.button("Keep them").clicked() {
+                        self.drop_ask = None;
+                    }
+                    if super::kit::danger_button(ui, true, "Drop them").clicked() {
+                        drop = Some(e.id);
+                    }
+                } else if ui.button("Drop…").clicked() {
+                    self.drop_ask = Some(e.id);
+                }
+            });
+            if let Some((t, bad)) = &e.note {
+                let c = if *bad {
+                    crate::theme::palette(ui.ctx()).bad
+                } else {
+                    crate::theme::palette(ui.ctx()).ink_2
+                };
+                ui.label(RichText::new(t).small().color(c));
+            }
+        }
+        if let Some(id) = save_here
+            && let Some(e) = self.editors.iter_mut().find(|e| e.id == id)
+        {
+            crate::fileedit::save_here(
+                jobs,
+                key.clone(),
+                id,
+                self.local_path.clone(),
+                files::base_name(&e.path).to_vec(),
+                e.bytes_snapshot(),
+            );
+        }
+        if let Some(id) = drop {
+            self.drop_ask = None;
+            if let Some(e) = self.editors.iter_mut().find(|e| e.id == id) {
+                e.drop_changes();
+            }
+            self.editors.retain(|e| !e.closed);
+            if self.shown_editor == Some(id) {
+                self.shown_editor = None;
+            }
+        }
+    }
+
+    /// The first editor whose bytes are not saved (the quit question's
+    /// "Back to the editor").
+    pub fn show_first_unsaved(&mut self) -> bool {
+        match self.editors.iter_mut().find(|e| e.dirty() || e.saving()) {
+            Some(e) => {
+                e.closing = false;
+                self.shown_editor = Some(e.id);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Opens the phone's file in the editor (shown; one editor a file).
     pub fn open_editor(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, path: Vec<u8>) {
-        if let Some(e) = self.editors.iter().find(|e| e.path == path) {
+        if let Some(e) = self.editors.iter().find(|e| !e.closing && e.shows(&path)) {
             self.shown_editor = Some(e.id);
             return;
         }
@@ -2102,17 +2220,23 @@ impl FilesPane {
             }
         }
         self.editors.retain(|e| !e.closed);
+        // (one closed while its save runs: hidden until the save ends)
         if self
             .shown_editor
-            .is_some_and(|id| !self.editors.iter().any(|e| e.id == id))
+            .is_some_and(|id| !self.editors.iter().any(|e| e.id == id && !e.closing))
         {
             self.shown_editor = None;
         }
-        if self.editors.is_empty() {
+        if self.editors.iter().all(|e| e.closing) {
             return false;
         }
         let labels: Vec<(Option<u64>, String)> = std::iter::once((None, "Panes".to_owned()))
-            .chain(self.editors.iter().map(|e| (Some(e.id), e.label())))
+            .chain(
+                self.editors
+                    .iter()
+                    .filter(|e| !e.closing)
+                    .map(|e| (Some(e.id), e.label())),
+            )
             .collect();
         let choices: Vec<(Option<u64>, &str)> =
             labels.iter().map(|(id, l)| (*id, l.as_str())).collect();

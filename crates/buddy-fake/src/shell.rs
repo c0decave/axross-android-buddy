@@ -474,6 +474,22 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         }
         // (the fake's files have no owners or modes: nothing to change)
         "umask" | "chown" | "chmod" | "restorecon" => Ok(0),
+        // chcon [--] <label> <path>: the label kept (`stat -c %C` says it)
+        "chcon" => {
+            let ops: Vec<Vec<u8>> = args.iter().filter(|a| *a != b"--").cloned().collect();
+            if ops.len() != 2 {
+                sink.err(b"chcon: needs a label and a file\n")?;
+                return Ok(1);
+            }
+            if refused(slot, &ops[1..], sink, "chcon")? {
+                return Ok(1);
+            }
+            let mut p = ph.lock().unwrap();
+            let label = s(&ops[0]);
+            p.chcons.push((label.clone(), ops[1].clone()));
+            p.labels.insert(ops[1].clone(), label);
+            Ok(0)
+        }
         "false" => Ok(1),
         "echo" => {
             let mut line = args.iter().map(|a| s(a)).collect::<Vec<_>>().join(" ");
@@ -1146,7 +1162,21 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                             Node::File { mode, .. } | Node::Dir { mode, .. } => *mode,
                             Node::Symlink { .. } => 0o777,
                         };
+                        let kind = match n {
+                            Node::File { .. } => 0o100000,
+                            Node::Dir { .. } => 0o040000,
+                            Node::Symlink { .. } => 0o120000,
+                        };
+                        let label = p
+                            .labels
+                            .get(&t)
+                            .cloned()
+                            .unwrap_or_else(|| "u:object_r:fake_file:s0".into());
+                        let links = p.nlinks.get(&t).copied().unwrap_or(1);
                         let line = fmt
+                            .replace("%f", &format!("{:x}", kind | mode))
+                            .replace("%C", &label)
+                            .replace("%h", &links.to_string())
                             .replace("%u", uid)
                             .replace("%g", uid)
                             .replace("%a", &format!("{mode:o}"))

@@ -7,7 +7,9 @@ socket, a file, a process or a blocking wait itself.
 Every module of src/ is scanned (buddy review 1, L10). Code that runs on a
 worker is left out:
 
-- the body of a closure handed to `.spawn(` (jobs.spawn, thread::Builder);
+- the body of a closure handed to `.spawn(` (jobs.spawn, thread::Builder)
+  or the first closure handed to `.spawn_or(` (the job; its second, the
+  "aborted" one, only posts an event);
 - the body of a function whose line before `fn` is a comment
   `// gui-worker: <why>` - a reviewer's note that only workers call it;
 - `#[cfg(test)]` items (the tests).
@@ -37,6 +39,12 @@ FORBIDDEN = [
     (r"\.lock\(\)", "lock (a worker may hold it)"),
     (r"\bbuddy_adb::(shell|sync)::|\bSync::open\b|\bAdb::.*\b(devices|version|open)\(", "ADB call"),
     (r"\bbuddy_device::(files|packages|info|logcat|identity)::[a-z_]+\(", "device call"),
+    # (the editor's phone calls, however imported: `edit::save(`,
+    # `files::stat(` after `use buddy_device::files;`, a device's own
+    # commands, a file's hash - review 2 of the editor, M6)
+    (r"\b(edit|files|between)::(open|save|create|create_with|read_page|version_now|has_su|stat|lstat|resolve|sums_on|list)\(", "device call"),
+    (r"\bdev\.(run|run_ok|exec|still_same)\(", "device call"),
+    (r"\bsha256_hex\(", "hash of a file"),
     (r"\bimage::(load|open|ImageReader)\b", "image decode"),
     (r"\.to_socket_addrs\(|\blookup_host\b", "DNS"),
     # (the local cache: SQLite and the OS keyring - docs/CACHE.md)
@@ -84,7 +92,7 @@ def worker_lines(lines: list[str]) -> set[int]:
             # (a noted worker function, or the tests)
             pending = True
             continue
-        if ".spawn(" in line and not stripped.startswith("//"):
+        if (".spawn(" in line or ".spawn_or(" in line) and not stripped.startswith("//"):
             pending = True
         before = depth
         delta = braces(line)
@@ -157,6 +165,21 @@ fn cache_on_the_gui(app: &App) {
         let _ = cache.clear_all();
     });
 }
+
+fn editor_on_the_gui(dev: &Device, jobs: &Jobs) {
+    let _ = edit::version_now(dev, &p, &c);
+    let _ = buddy_device::edit::save(dev, &p, &b, 0, None, How::Shell, &c, &mut |_, _| {});
+    let _ = files::stat(dev, &p, &ctl);
+    let _ = edit::has_su(dev);
+    let _ = dev.run(&Cmd::new("id"), &ctl);
+    let _ = buddy_device::edit::read_page(dev, &p, 1, 0, &c);
+    let _ = edit::sha256_hex(self.buf.bytes());
+    let _ = files::join(&a, &b);
+    let _ = fileedit::save(jobs, k, d, 1, p, b, 2, to, how, c);
+    jobs.spawn_or("e", move |jobs| {
+        let _ = edit::open(&dev, &p, &c, &mut |_, _| {});
+    }, move |jobs| {});
+}
 """
     with tempfile.TemporaryDirectory() as d:
         p = Path(d) / "ops.rs"
@@ -168,7 +191,7 @@ fn cache_on_the_gui(app: &App) {
         finally:
             ROOT = old
     lines = sorted({int(h.split(":")[1]) for h in hits})
-    want = [4, 9, 18, 22, 23]
+    want = [4, 9, 18, 22, 23, 30, 31, 32, 33, 34, 35, 36]
     if lines != want:
         print(f"self-test: hits on lines {lines}, want {want}", file=sys.stderr)
         return 1

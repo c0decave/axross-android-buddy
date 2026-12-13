@@ -78,7 +78,11 @@ before you send it all the same.
 - **Watchdog:** a frame that does not end for 5 s, or, after 5 quiet seconds, a frame asked for that
   does not come within 5 more, writes one such dump by itself and a warning to `buddy.log`, once per
   hang. `AXROSS_DIAG_STALL_SECS=N` changes the 5 s (`0`: off). A stopped program (Ctrl+Z, a
-  debugger) is not a hang; watching ends when the window closes.
+  debugger) is not a hang; watching ends when the window closes. A window at rest is asked for a
+  frame less and less often (after 5, 10, 20, 40, then every 60 s), so an idle window costs next to
+  nothing; on Linux a window thread that is not waiting for events is still asked at once. On macOS
+  and Windows a hang *between two frames of a window at rest* can so be found up to a minute later;
+  a hang inside a frame - the usual one - after 5 s everywhere.
 - **Symbols:** release programs carry none, so a stack shows `axross-android-buddy+0x1a2b3c`. The
   offsets match a build of the same version with `CARGO_PROFILE_RELEASE_STRIP=false`;
   `addr2line -f -C -e <that build> 0x1a2b3c` (Linux) or `atos` (macOS) names the functions.

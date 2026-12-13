@@ -39,6 +39,17 @@ pub const STALL_AFTER: Duration = Duration::from_secs(5);
 pub const STALL_ENV: &str = "AXROSS_DIAG_STALL_SECS";
 /// At most one watchdog dump in this time.
 const STALL_DUMP_EVERY: Duration = Duration::from_secs(600);
+/// An idle window is asked for a frame less and less often, down to this
+/// (never less often than the limit itself, when that is longer).
+const IDLE_PING_MAX: Duration = Duration::from_secs(60);
+/// Up to this many frames begun since the last request are the request's
+/// own (egui draws two for one request, each begun twice where a tool
+/// marks `logic` and `ui`) or a rare one of the window's: no sign of use.
+/// More - input, an animation - and the window is in use again.
+const OWN_FRAMES: u64 = 8;
+/// This many ticks in a row outside its wait for events before an idle GUI
+/// thread is asked for a frame ahead of time.
+const BUSY_TICKS: u32 = 2;
 /// How often the diag thread looks at the GUI thread.
 const TICK_MS: u64 = 250;
 /// Frames kept of one thread.
@@ -494,15 +505,28 @@ static LOCK_NOTED: AtomicBool = AtomicBool::new(false);
 /// guards rotation), and the log says so once.
 // gui-worker: the log writer's, the diag thread's, a panic's and init's (before the window)
 fn lock_file(path: &Path) -> Option<File> {
+    lock_file_within(path, lock_wait(on_gui_thread()))
+}
+
+/// Whether the caller is the GUI thread (the one that called `heartbeat`).
+fn on_gui_thread() -> bool {
+    is_gui(GUI_TID.load(Ordering::Relaxed), os_tid())
+}
+
+fn is_gui(gui: u64, me: u64) -> bool {
+    gui != 0 && gui == me
+}
+
+/// [`LOCK_WAIT`], or nothing on the GUI thread.
+fn lock_wait(gui: bool) -> Duration {
+    if gui { Duration::ZERO } else { LOCK_WAIT }
+}
+
+// gui-worker: lock_file's and append_crash's
+fn lock_file_within(path: &Path, wait: Duration) -> Option<File> {
     let mut s = path.as_os_str().to_os_string();
     s.push(".lock");
     let f = open_private_as(Path::new(&s), true).ok()?;
-    let gui = GUI_TID.load(Ordering::Relaxed);
-    let wait = if gui != 0 && gui == os_tid() {
-        Duration::ZERO
-    } else {
-        LOCK_WAIT
-    };
     let started = Instant::now();
     loop {
         match f.try_lock() {
@@ -802,12 +826,18 @@ impl RotatingFile {
 
 // ---------------------------------------------------------------- crash.log
 
-/// Appends `text` to `path`, first moving it to `path.1` once it passes
-/// `max` - under the lock between processes, so two instances never rotate
-/// one after the other over a full `.1`.
-// gui-worker: the diag thread's, a panic's and init's (before the window)
+/// [`append_capped_within`] with the wait the calling thread gets (tests).
+#[cfg(test)]
 fn append_capped(path: &Path, text: &str, max: u64) {
-    let lock = lock_file(path);
+    append_capped_within(path, text, max, lock_wait(on_gui_thread()));
+}
+
+/// Appends `text` to `path`, first moving it to `path.1` once it passes
+/// `max` - under the lock between processes (waited for `wait` at most), so
+/// two instances never rotate one after the other over a full `.1`.
+// gui-worker: the diag thread's, a panic's and init's (before the window)
+fn append_capped_within(path: &Path, text: &str, max: u64, wait: Duration) {
+    let lock = lock_file_within(path, wait);
     if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > max) {
         rotate(path, 2);
     }
@@ -821,21 +851,38 @@ fn append_capped(path: &Path, text: &str, max: u64) {
 // gui-worker: the diag thread's, a panic's and init's (before the window)
 fn append_crash(text: &str) {
     let Some(st) = STATE.get() else { return };
-    // (a panic in the middle of a dump: waits for it, a while)
+    append_crash_at(&st.crash, text, on_gui_thread());
+}
+
+/// How long `CRASH_LOCK` is waited for: a while elsewhere (a panic in the
+/// middle of a dump waits for it), on the GUI thread briefly only - the dump
+/// holding it may wait [`LOCK_WAIT`] for another process's lock.
+fn crash_lock_wait(gui: bool) -> Duration {
+    if gui {
+        Duration::from_millis(50)
+    } else {
+        Duration::from_secs(2)
+    }
+}
+
+// gui-worker: append_crash's
+fn append_crash_at(path: &Path, text: &str, gui: bool) {
+    let wait = crash_lock_wait(gui);
     let started = Instant::now();
     let _guard = loop {
         match CRASH_LOCK.try_lock() {
             Ok(g) => break Some(g),
             Err(std::sync::TryLockError::Poisoned(e)) => break Some(e.into_inner()),
             Err(std::sync::TryLockError::WouldBlock) => {
-                if started.elapsed() > Duration::from_secs(2) {
+                // (then written anyway: one O_APPEND write)
+                if started.elapsed() >= wait {
                     break None;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
     };
-    append_capped(&st.crash, text, CRASH_FILE_MAX);
+    append_capped_within(path, text, CRASH_FILE_MAX, lock_wait(gui));
 }
 
 fn platform_name() -> String {
@@ -1232,10 +1279,14 @@ struct Gui {
     last_begin: u64,
     last_end: u64,
     waker: bool,
+    /// The GUI thread waits for events in its event loop (the system's
+    /// view, asked only while the requests are spaced out): `Some(false)`
+    /// is a thread that runs or blocks somewhere else, `None` unknown.
+    parked: Option<bool>,
 }
 
 impl Gui {
-    fn read(waker: bool) -> Gui {
+    fn read(waker: bool, probe: bool) -> Gui {
         // (the counters with Acquire before the times they publish)
         let depth = FRAME_DEPTH.load(Ordering::Acquire);
         let begun = FRAMES_BEGUN.load(Ordering::Acquire);
@@ -1250,6 +1301,11 @@ impl Gui {
             last_begin: LAST_BEGIN.load(Ordering::Relaxed),
             last_end: LAST_END.load(Ordering::Relaxed),
             waker,
+            parked: if probe {
+                platform::waits_for_events(GUI_TID.load(Ordering::Relaxed))
+            } else {
+                None
+            },
         }
     }
 }
@@ -1269,6 +1325,18 @@ enum Act {
 struct Watch {
     limit: u64,
     ping: Option<(u64, u64)>,
+    /// A window at rest is asked for a frame this long after its last one:
+    /// the limit while it is in use, doubled by every answered request,
+    /// up to IDLE_PING_MAX.
+    every: u64,
+    /// The frames begun when the window was last asked for one (more than
+    /// OWN_FRAMES since: it is in use).
+    asked: Option<u64>,
+    /// Ticks in a row that found the idle GUI thread outside its wait.
+    busy: u32,
+    /// The last request came ahead of its time (the thread was outside
+    /// its wait): for the log.
+    ahead: bool,
     stalled: Option<(u64, u64)>,
     last_dump: Option<u64>,
     /// The whole process was stopped (Ctrl+Z, a debugger, a paused VM) until
@@ -1281,10 +1349,20 @@ impl Watch {
         Watch {
             limit: limit.as_millis() as u64,
             ping: None,
+            every: limit.as_millis() as u64,
+            asked: None,
+            busy: 0,
+            ahead: false,
             stalled: None,
             last_dump: None,
             resumed_at: 0,
         }
+    }
+
+    /// The requests are spaced out: the tick wants the system's view of
+    /// the GUI thread ([`Gui::parked`]).
+    fn probing(&self) -> bool {
+        self.every > self.limit && self.ping.is_none() && self.stalled.is_none()
     }
 
     /// The process was frozen: the clock went on, the GUI thread did not
@@ -1313,8 +1391,26 @@ impl Watch {
         }
         let begin = g.last_begin.max(self.resumed_at);
         let end = g.last_end.max(self.resumed_at);
+        // (a request answered: the next one comes later)
+        if let Some((_, begun)) = self.ping
+            && g.begun > begun
+        {
+            self.ping = None;
+            self.busy = 0;
+            let most = (IDLE_PING_MAX.as_millis() as u64).max(self.limit);
+            self.every = self.every.saturating_mul(2).min(most);
+        }
+        // (more frames since the last request than a request brings -
+        // input, an animation: in use again)
+        if self
+            .asked
+            .is_none_or(|a| g.begun.saturating_sub(a) > OWN_FRAMES)
+        {
+            self.every = self.limit;
+        }
         if g.depth > 0 {
             self.ping = None;
+            self.busy = 0;
             let open = g.now.saturating_sub(begin);
             if open >= self.limit {
                 return self.stall(
@@ -1328,26 +1424,38 @@ impl Watch {
         // (between frames: a frame is asked for after the limit - not
         // sooner: an idle window's extra frame costs - and one that has not
         // come a limit later is a stall)
-        if let Some((at, begun)) = self.ping {
-            if g.begun > begun {
-                self.ping = None;
-            } else {
-                let quiet = g.now.saturating_sub(end);
-                if g.now.saturating_sub(at) >= self.limit {
-                    return self.stall(
-                        g,
-                        end,
-                        format!(
-                            "no frame for {:.1} s, one asked for was not drawn",
-                            quiet as f64 / 1000.0
-                        ),
-                    );
-                }
-                return Act::Nothing;
+        if let Some((at, _)) = self.ping {
+            let quiet = g.now.saturating_sub(end);
+            if g.now.saturating_sub(at) >= self.limit {
+                return self.stall(
+                    g,
+                    end,
+                    format!(
+                        "no frame for {:.1} s, one asked for was not drawn",
+                        quiet as f64 / 1000.0
+                    ),
+                );
             }
+            return Act::Nothing;
         }
-        if g.waker && g.now.saturating_sub(end) >= self.limit {
+        if !g.waker {
+            return Act::Nothing;
+        }
+        let quiet = g.now.saturating_sub(end);
+        // (a window at rest is asked less often; a GUI thread that is not
+        // in its wait for events all the same - it runs, or blocks in
+        // something else - is asked at once: a hang between frames is
+        // found as soon as in a window in use)
+        if g.parked == Some(false) && quiet >= self.limit {
+            self.busy += 1;
+        } else {
+            self.busy = 0;
+        }
+        if quiet >= self.every || self.busy >= BUSY_TICKS {
+            self.ahead = quiet < self.every;
+            self.busy = 0;
             self.ping = Some((g.now, g.begun));
+            self.asked = Some(g.begun);
             return Act::Poke;
         }
         Act::Nothing
@@ -1423,9 +1531,19 @@ fn diag_thread(stall: Option<Duration>) {
 
 fn watch_tick(w: &mut Watch) {
     let waker = lock(&WAKER).is_some();
-    match w.tick(Gui::read(waker)) {
+    match w.tick(Gui::read(waker, w.probing())) {
         Act::Nothing => {}
         Act::Poke => {
+            log::debug!(
+                target: "diag",
+                "asked the window for a frame ({}; at rest the next one {} s after its last)",
+                if w.ahead {
+                    "its thread is not waiting for events"
+                } else {
+                    "nothing drawn for a while"
+                },
+                w.every / 1000
+            );
             if let Some(tx) = STATE.get().and_then(|s| s.wake.as_ref()) {
                 let _ = tx.try_send(());
             }
@@ -1794,7 +1912,7 @@ mod unix {
 
     pub fn hint(_tool: &str, pid: u32) -> String {
         format!(
-            "(hanging? kill -USR1 {pid} writes every thread here, with the stacks of the program's own)"
+            "(hanging? kill -USR1 {pid} writes every thread here, with the window thread's stack)"
         )
     }
 
@@ -3149,6 +3267,38 @@ mod platform {
         Some(name)
     }
 
+    /// The thread sleeps in a wait for events (poll, select, epoll): the
+    /// place an idle event loop is in. `Some(false)`: it runs or blocks in
+    /// another call. `None`: the kernel does not say (no access, another
+    /// architecture).
+    pub fn waits_for_events(tid: u64) -> Option<bool> {
+        let sc = read(tid, "syscall")?;
+        let first = sc.split_whitespace().next()?;
+        if first == "running" {
+            return Some(false);
+        }
+        let nr = first.parse::<i64>().ok()?;
+        if nr < 0 {
+            // (blocked outside a system call: a page fault, a stop)
+            return Some(false);
+        }
+        if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+            return None;
+        }
+        Some(matches!(
+            syscall_name(nr),
+            Some(
+                "poll"
+                    | "ppoll"
+                    | "select"
+                    | "pselect6"
+                    | "epoll_wait"
+                    | "epoll_pwait"
+                    | "epoll_pwait2"
+            )
+        ))
+    }
+
     /// `S futex (wchan futex_wait_queue)`: the kernel's view of a thread.
     fn kernel_state(tid: u64) -> String {
         let mut out = String::new();
@@ -3453,6 +3603,12 @@ mod platform {
         0
     }
 
+    /// (only Linux says where a thread waits: here an idle window's
+    /// requests are spaced out by time alone)
+    pub fn waits_for_events(_tid: u64) -> Option<bool> {
+        None
+    }
+
     /// Pointer-authentication bits off (arm64e); user addresses are 47 bits.
     fn strip(p: u64) -> u64 {
         p & 0x0000_7fff_ffff_ffff
@@ -3624,6 +3780,12 @@ mod platform {
         0
     }
 
+    /// (only Linux says where a thread waits: here an idle window's
+    /// requests are spaced out by time alone)
+    pub fn waits_for_events(_tid: u64) -> Option<bool> {
+        None
+    }
+
     /// (no list of objects: names come from dladdr per frame)
     #[derive(Clone, Copy, Default)]
     pub struct Mods;
@@ -3773,6 +3935,12 @@ mod platform {
 
     pub fn thread_start(_tid: u64) -> u64 {
         0
+    }
+
+    /// (only Linux says where a thread waits: here an idle window's
+    /// requests are spaced out by time alone)
+    pub fn waits_for_events(_tid: u64) -> Option<bool> {
+        None
     }
 
     /// A new auto-reset event of ours: the usual name, or - when someone
@@ -4027,6 +4195,8 @@ mod tests {
             "fifo" => child_fifo(&dir),
             #[cfg(unix)]
             "flood" => child_flood(&dir),
+            #[cfg(target_os = "linux")]
+            "rest" => child_rest(&dir),
             #[cfg(target_os = "linux")]
             "usr2" => child_usr2(&dir),
             #[cfg(target_os = "linux")]
@@ -4404,8 +4574,10 @@ mod tests {
         let sleeper = std::thread::Builder::new()
             .name("diag-sleeper".into())
             .spawn(move || {
+                // (long sleeps: a dump that read it between two short ones
+                // saw it running, with no system call)
                 while !s2.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(5));
+                    std::thread::sleep(Duration::from_millis(500));
                 }
             })
             .unwrap();
@@ -4497,6 +4669,62 @@ mod tests {
         worker.join().unwrap();
         flush();
         say(&format!("done {frames}"));
+    }
+
+    /// A window at rest whose GUI thread waits in poll() as an event loop
+    /// does, draws only when asked (two frames, as egui), and after 8 s
+    /// hangs between two frames for 5 s. Limit 2 s.
+    #[cfg(target_os = "linux")]
+    fn child_rest(dir: &Path) {
+        init(child_config(dir, Some(Duration::from_secs(2)))).unwrap();
+        let (rd, wr) = unix::nonblocking_pipe().unwrap();
+        set_waker(move || {
+            // SAFETY: one byte into our own pipe.
+            unsafe { libc::write(wr, b"w".as_ptr().cast(), 1) };
+        });
+        let gui = std::thread::Builder::new()
+            .name("diag-gui".into())
+            .spawn(move || {
+                let started = Instant::now();
+                let (mut before, mut after) = (0u32, 0u32);
+                let mut hung = false;
+                drop(heartbeat());
+                while started.elapsed() < Duration::from_secs(15) {
+                    if !hung && started.elapsed() >= Duration::from_secs(8) {
+                        hung = true;
+                        // (outside any frame: only a request shows it)
+                        std::thread::sleep(Duration::from_secs(5));
+                        // (the requests of the hang: read below)
+                    }
+                    let mut p = libc::pollfd {
+                        fd: rd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one pollfd of ours.
+                    if unsafe { libc::poll(&mut p, 1, 1000) } <= 0 {
+                        continue;
+                    }
+                    let mut buf = [0u8; 16];
+                    // SAFETY: our pipe and our buffer.
+                    if unsafe { libc::read(rd, buf.as_mut_ptr().cast(), buf.len()) } <= 0 {
+                        continue;
+                    }
+                    if hung {
+                        after += 1;
+                    } else {
+                        before += 1;
+                    }
+                    drop(heartbeat());
+                    std::thread::sleep(Duration::from_millis(30));
+                    drop(heartbeat());
+                }
+                (before, after)
+            })
+            .unwrap();
+        let (before, after) = gui.join().unwrap();
+        flush();
+        say(&format!("asked {before} {after}"));
     }
 
     fn read_until(out: &mut impl BufRead, prefix: &str) -> String {
@@ -5060,6 +5288,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A dump holds CRASH_LOCK while it waits for another process's lock:
+    /// a GUI-thread panic waits for neither (review L1).
+    #[test]
+    fn a_gui_panic_never_waits_for_a_dump_held_up_by_a_lock() {
+        let dir = temp("crashlock");
+        make_private_dir(&dir).unwrap();
+        let crash = dir.join("crash.log");
+        let mut s = crash.as_os_str().to_os_string();
+        s.push(".lock");
+        let held = open_private_as(Path::new(&s), true).unwrap();
+        held.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let c = crash.clone();
+        let dump = std::thread::spawn(move || {
+            let _g = CRASH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            tx.send(()).unwrap();
+            append_capped(&c, "dump\n", CRASH_FILE_MAX);
+        });
+        rx.recv().unwrap();
+        let c = crash.clone();
+        let took = within(Duration::from_secs(5), move || {
+            let started = Instant::now();
+            append_crash_at(&c, "panic\n", true);
+            started.elapsed()
+        });
+        assert!(took < Duration::from_millis(200), "{took:?}");
+        dump.join().unwrap();
+        let text = fs::read_to_string(&crash).unwrap();
+        assert!(
+            text.contains("panic\n") && text.contains("dump\n"),
+            "{text}"
+        );
+        assert!(is_gui(7, 7) && !is_gui(7, 8) && !is_gui(0, 0));
+        drop(held);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn dumps_asked_for_are_capped() {
         let mut q = Vec::new();
@@ -5176,8 +5441,66 @@ mod tests {
         let (crash, log, frames) = idle.join().unwrap();
         assert!(!crash.contains("thread dump"), "{crash}");
         assert!(!log.contains("stalled"), "{log}");
-        // (asked for one every 5 s: the watchdog's pokes were answered)
-        assert!(frames >= 2, "{frames} frames");
+        // (asked for one after 5 s, and - at rest - again 10 s later: the
+        // watchdog's pokes were answered)
+        assert!(frames >= 1, "{frames} frames");
+    }
+
+    /// Whether this system shows where a thread waits (a /proc without
+    /// `syscall`, or one this process may not read, does not: the tests of
+    /// that view say so and pass - the watchdog then goes by time alone).
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn kernel_says() -> bool {
+        let says = platform::waits_for_events(os_tid()).is_some();
+        if !says {
+            eprintln!("\n*** SKIPPED: /proc/self/task/<tid>/syscall cannot be read here ***\n");
+        }
+        says
+    }
+
+    /// End to end: a window at rest is asked for a frame less and less
+    /// often (2 s, then 4 s, then 8 s after its last one - not every 2 s),
+    /// and a GUI thread that hangs between two frames while the next
+    /// request is 6 s away is still found within the hang.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_window_at_rest_costs_fewer_frames_and_its_hang_is_still_dumped() {
+        if !kernel_says() {
+            return;
+        }
+        let dir = temp("rest");
+        let started = Instant::now();
+        let mut child = spawn_child("rest", &dir);
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        let asked = read_until(&mut out, "asked");
+        assert!(child.wait().unwrap().success());
+        assert!(started.elapsed() < Duration::from_secs(40));
+        let crash = crash_text(&dir);
+        let log = fs::read_to_string(dir.join("diag-test.log")).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+        let (before, after) = asked.split_once(' ').unwrap();
+        // (every 2 s it would be three in the first 8 s)
+        assert_eq!(before, "2", "requests at rest\n{log}");
+        assert_eq!(
+            crash
+                .matches("thread dump (GUI stall: no frame for")
+                .count(),
+            1,
+            "{crash}\n{log}"
+        );
+        assert!(crash.contains("one asked for was not drawn"), "{crash}");
+        assert!(crash.contains("[GUI]"), "{crash}");
+        assert!(
+            log.contains("INFO  diag: the GUI thread answers again"),
+            "{log}"
+        );
+        assert!(after.parse::<u32>().unwrap() >= 1, "{asked}");
     }
 
     #[test]
@@ -5354,6 +5677,7 @@ mod tests {
             last_begin,
             last_end,
             waker: true,
+            parked: None,
         }
     }
 
@@ -5364,11 +5688,13 @@ mod tests {
         assert_eq!(w.tick(gui(1_000, 0, 1, 1, 0, 100)), Act::Nothing);
         assert_eq!(w.tick(gui(5_100, 0, 1, 1, 0, 100)), Act::Poke);
         assert_eq!(w.tick(gui(5_200, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
-        assert_eq!(w.tick(gui(10_200, 0, 2, 2, 5_150, 5_160)), Act::Poke);
+        // (at rest the next one is asked for twice as long after)
+        assert_eq!(w.tick(gui(10_200, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
+        assert_eq!(w.tick(gui(15_200, 0, 2, 2, 5_150, 5_160)), Act::Poke);
         // a poke not answered for the limit: a stall, once
-        assert_eq!(w.tick(gui(15_100, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
+        assert_eq!(w.tick(gui(20_100, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
         assert!(matches!(
-            w.tick(gui(15_300, 0, 2, 2, 5_150, 5_160)),
+            w.tick(gui(20_300, 0, 2, 2, 5_150, 5_160)),
             Act::Stall(_, true)
         ));
         assert_eq!(w.tick(gui(25_300, 0, 2, 2, 5_150, 5_160)), Act::Nothing);
@@ -5400,6 +5726,222 @@ mod tests {
         g.seen = false;
         g.waker = true;
         assert_eq!(w.tick(g), Act::Nothing);
+    }
+
+    /// One answered request: the poke at `at`, then two frames (egui's
+    /// two) right after it. Returns the frames begun after it.
+    fn answer(w: &mut Watch, at: u64, begun: u64, parked: Option<bool>) -> u64 {
+        let mut g = gui(at, 0, begun, begun, 0, 0);
+        g.parked = parked;
+        // (the frame before it ended exactly one pause ago)
+        g.last_end = at - w.every;
+        g.last_begin = g.last_end.saturating_sub(20);
+        assert_eq!(w.tick(g), Act::Poke, "at {at}");
+        let mut g = gui(at + 250, 0, begun + 2, begun + 2, at + 60, at + 80);
+        g.parked = parked;
+        assert_eq!(w.tick(g), Act::Nothing);
+        begun + 2
+    }
+
+    #[test]
+    fn a_window_at_rest_is_asked_less_often_and_one_in_use_as_before() {
+        let mut w = Watch::new(Duration::from_secs(5));
+        assert!(!w.probing());
+        // at rest: 5, 10, 20, 40, 60, 60 s after the last frame
+        let mut at = 5_000;
+        let mut begun = 1;
+        for (every, next) in [(5, 10), (10, 20), (20, 40), (40, 60), (60, 60), (60, 60)] {
+            assert_eq!(w.every, every * 1000);
+            begun = answer(&mut w, at, begun, None);
+            assert_eq!(w.every, next * 1000);
+            assert!(w.probing());
+            let end = at + 80;
+            // (not a tick sooner)
+            let early = gui(end + next * 1000 - 100, 0, begun, begun, at + 60, end);
+            assert_eq!(w.tick(early), Act::Nothing);
+            at = end + next * 1000;
+        }
+        // a request at rest that is not answered: a stall a limit later,
+        // however long the window had been at rest
+        let last = at - 60_000;
+        assert_eq!(w.tick(gui(at, 0, begun, begun, last - 20, last)), Act::Poke);
+        assert_eq!(
+            w.tick(gui(at + 4_900, 0, begun, begun, last - 20, last)),
+            Act::Nothing
+        );
+        assert!(matches!(
+            w.tick(gui(at + 5_000, 0, begun, begun, last - 20, last)),
+            Act::Stall(_, true)
+        ));
+        // the window in use again (more frames than a request brings):
+        // from then on every 5 s again
+        let mut w = Watch::new(Duration::from_secs(5));
+        let begun = answer(&mut w, 5_000, 1, None);
+        let begun = answer(&mut w, 15_080, begun, None);
+        assert_eq!(w.every, 20_000);
+        // (a frame or two of the window's own - a clock, a light - is no use)
+        let own = gui(20_000, 0, begun + 4, begun + 4, 19_900, 19_950);
+        assert_eq!(w.tick(own), Act::Nothing);
+        assert_eq!(w.every, 20_000);
+        assert!(w.probing());
+        let used = gui(21_000, 0, begun + 30, begun + 30, 20_900, 20_950);
+        assert_eq!(w.tick(used), Act::Nothing);
+        assert_eq!(w.every, 5_000);
+        assert!(!w.probing());
+        let g = gui(25_900, 0, begun + 30, begun + 30, 20_900, 20_950);
+        assert_eq!(w.tick(g), Act::Nothing);
+        let g = gui(25_950, 0, begun + 30, begun + 30, 20_900, 20_950);
+        assert_eq!(w.tick(g), Act::Poke);
+        // (... and at rest again after it: twice as long once more)
+        let g = gui(26_200, 0, begun + 32, begun + 32, 26_000, 26_020);
+        assert_eq!(w.tick(g), Act::Nothing);
+        assert_eq!(w.every, 10_000);
+        // a slow renderer that answers a request seconds late, frame by
+        // frame: still the request's frames, still at rest
+        let mut w = Watch::new(Duration::from_secs(5));
+        let begun = answer(&mut w, 5_000, 1, None);
+        let late = gui(9_000, 1, begun + 2, begun + 1, 8_990, 8_000);
+        assert_eq!(w.tick(late), Act::Nothing);
+        assert_eq!(w.every, 10_000);
+        // a limit longer than the longest pause: never spaced out further
+        let mut w = Watch::new(Duration::from_secs(90));
+        answer(&mut w, 90_000, 1, None);
+        assert_eq!(w.every, 90_000);
+        assert!(!w.probing());
+    }
+
+    #[test]
+    fn a_gui_thread_stuck_between_frames_at_rest_is_found_as_soon_as_in_use() {
+        // at rest and in its wait for events: left alone
+        let mut w = Watch::new(Duration::from_secs(5));
+        let mut begun = answer(&mut w, 5_000, 1, Some(true));
+        begun = answer(&mut w, 15_080, begun, Some(true));
+        begun = answer(&mut w, 35_160, begun, Some(true));
+        assert_eq!(w.every, 40_000);
+        let at = |now: u64, parked: Option<bool>| {
+            let mut g = gui(now, 0, begun, begun, 35_220, 35_240);
+            g.parked = parked;
+            g
+        };
+        assert_eq!(w.tick(at(41_000, Some(true))), Act::Nothing);
+        // out of its wait before the limit is over: nothing yet
+        assert_eq!(w.tick(at(40_000, Some(false))), Act::Nothing);
+        assert_eq!(w.tick(at(40_200, Some(false))), Act::Nothing);
+        // out of its wait for one tick only (it handled an event): nothing
+        assert_eq!(w.tick(at(41_250, Some(false))), Act::Nothing);
+        assert_eq!(w.tick(at(41_500, Some(true))), Act::Nothing);
+        assert_eq!(w.tick(at(41_750, Some(false))), Act::Nothing);
+        // ... for a second tick: asked at once, 34 s before its turn
+        assert_eq!(w.tick(at(42_000, Some(false))), Act::Poke);
+        assert_eq!(w.tick(at(46_900, Some(false))), Act::Nothing);
+        let Act::Stall(why, true) = w.tick(at(47_000, Some(false))) else {
+            panic!("no stall");
+        };
+        assert_eq!(why, "no frame for 11.8 s, one asked for was not drawn");
+        // where the system does not say (None), time alone decides
+        let mut w = Watch::new(Duration::from_secs(5));
+        let mut begun = answer(&mut w, 5_000, 1, None);
+        begun = answer(&mut w, 15_080, begun, None);
+        let g = gui(30_000, 0, begun, begun, 15_140, 15_160);
+        assert_eq!(w.tick(g), Act::Nothing);
+        assert_eq!(w.tick(g), Act::Nothing);
+        let g = gui(35_160, 0, begun, begun, 15_140, 15_160);
+        assert_eq!(w.tick(g), Act::Poke);
+    }
+
+    /// The kernel's view tells an idle event loop from a thread that is
+    /// stuck or busy.
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn the_kernel_says_whether_a_thread_waits_for_events() {
+        if !kernel_says() {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel::<u64>();
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: an array of two ints for pipe().
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rd, wr) = (fds[0], fds[1]);
+        let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
+            let tx = tx.clone();
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(move || {
+                    tx.send(os_tid()).unwrap();
+                    f();
+                })
+                .unwrap()
+        };
+        let s = Arc::clone(&stop);
+        let polling = spawn(
+            "poll",
+            Box::new(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let mut p = libc::pollfd {
+                        fd: rd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: one pollfd of ours.
+                    unsafe { libc::poll(&mut p, 1, 200) };
+                }
+            }),
+        );
+        let poll_tid = rx.recv().unwrap();
+        let s = Arc::clone(&stop);
+        let lock = Arc::new(Mutex::new(()));
+        let held = lock.lock().unwrap();
+        let l2 = Arc::clone(&lock);
+        let stuck = spawn(
+            "stuck",
+            Box::new(move || {
+                drop(l2.lock());
+            }),
+        );
+        let stuck_tid = rx.recv().unwrap();
+        let spinning = spawn(
+            "spin",
+            Box::new(move || {
+                while !s.load(Ordering::Relaxed) {
+                    std::hint::spin_loop();
+                }
+            }),
+        );
+        let spin_tid = rx.recv().unwrap();
+        // (each of them a few times: a poll that just timed out is between
+        // two calls for a moment)
+        let seen = |tid: u64, want: bool| {
+            let started = Instant::now();
+            let mut hits = 0;
+            while started.elapsed() < Duration::from_secs(10) && hits < 5 {
+                if platform::waits_for_events(tid) == Some(want) {
+                    hits += 1;
+                } else {
+                    hits = 0;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            hits >= 5
+        };
+        assert!(seen(poll_tid, true), "a thread in poll()");
+        assert!(seen(stuck_tid, false), "a thread waiting for a lock");
+        assert!(seen(spin_tid, false), "a thread in a loop");
+        // (a thread that is gone: unknown)
+        stop.store(true, Ordering::Relaxed);
+        drop(held);
+        for t in [polling, stuck, spinning] {
+            t.join().unwrap();
+        }
+        assert_eq!(platform::waits_for_events(spin_tid), None);
+        // SAFETY: our pipe.
+        unsafe {
+            libc::close(rd);
+            libc::close(wr);
+        }
     }
 
     #[test]

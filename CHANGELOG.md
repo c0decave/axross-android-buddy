@@ -5,10 +5,15 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.3.0 - unreleased
+## 0.3.0 - 2026-12-13
 
 The Shell tab is a real terminal ([SHELL.md](docs/SHELL.md)): interactive
-PTY sessions in tabs, an emulator of its own, root and app shells.
+PTY sessions in tabs, an emulator of its own, root and app shells. Messages,
+contacts and the call log are kept in an encrypted local cache per phone
+([CACHE.md](docs/CACHE.md)). Files on the phone are made and edited in hex,
+ASCII and UTF-8 views, saved without ever leaving a cut file. A hang or a
+crash leaves its trace in `crash.log` (`kill -USR1` dumps the threads).
+Still needs the companion 0.4.1.
 
 ### Shell
 

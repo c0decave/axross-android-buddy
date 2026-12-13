@@ -54,23 +54,29 @@
   </supports>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.2.2/docs/screenshots/screen.png</image>
+      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.3.0/docs/screenshots/screen.png</image>
       <caption>The live screen with remote control</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.2.2/docs/screenshots/files.png</image>
+      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.3.0/docs/screenshots/files.png</image>
       <caption>Files: this computer and the phone side by side</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.2.2/docs/screenshots/messages.png</image>
+      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.3.0/docs/screenshots/messages.png</image>
       <caption>Messages: conversations and a thread</caption>
     </screenshot>
     <screenshot>
-      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.2.2/docs/screenshots/apps.png</image>
+      <image>https://raw.githubusercontent.com/c0decave/axross-android-buddy/v0.3.0/docs/screenshots/apps.png</image>
       <caption>Apps: the installed apps and their actions</caption>
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.3.0" date="2026-12-13">
+      <description>
+        <p>A real terminal for the phone's shell (PTY tabs, root and app shells, its own emulator), an encrypted local cache of messages, contacts and the call log, files edited on the phone in hex, ASCII and UTF-8, and crash.log with thread dumps for hangs.</p>
+      </description>
+      <url type="details">https://github.com/c0decave/axross-android-buddy/releases/tag/v0.3.0</url>
+    </release>
     <release version="0.2.2" date="2026-12-10">
       <description>
         <p>An APK whose app is installed already is compared first and asked about; several apps installed and uninstalled at once; the ADB helpers run from the installed companion; typing into the live view no longer stops on a slow phone.</p>

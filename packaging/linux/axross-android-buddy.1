@@ -55,6 +55,15 @@ Folders used instead of the defaults below.
 .B BUDDY_COMPANION_APK_DIR
 The folder searched for the bundled companion APK, instead of the
 program's folder and \fI../share/axross\-android\-buddy/\fR beside it.
+.TP
+.BI AXROSS_DIAG_STALL_SECS= N
+How long the window may not answer before a thread dump is written to
+\fIcrash.log\fR (default 5; \fB0\fR turns the watchdog off).
+.SH SIGNALS
+.TP
+.B SIGUSR1
+Writes every thread of the program (the window's with its stack) into
+\fIcrash.log\fR; the program goes on.
 .SH FILES
 .TP
 .I ~/.config/axross\-android\-buddy/settings.json
@@ -62,6 +71,16 @@ The settings.
 .TP
 .I ~/.local/state/axross\-android\-buddy/buddy.log
 The log (\fB\-\-help\fR prints its path).
+.TP
+.I ~/.local/state/axross\-android\-buddy/crash.log
+Every start and panic, and the thread dumps (beside the log).
+.TP
+.I ~/.config/axross\-android\-buddy/shell\-history.json
+The shell's per-phone history, only when turned on (never in privacy mode).
+.TP
+.I ~/.local/share/axross\-android\-buddy/cache/
+The local cache of messages, contacts and the call log: one file per phone,
+every row encrypted with a key that only the system's keyring holds.
 .TP
 .I /usr/share/axross\-android\-buddy/
 Where a package may put the companion APK

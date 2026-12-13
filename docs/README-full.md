@@ -138,7 +138,10 @@ The live view with input, messages, the clipboard and notifications need the axr
   notifications or (root) Google Messages, read-only.
 - **Sending** asks first, is written to disk before it goes and is never sent twice.
 - **Privacy mode** hides numbers, names and texts.
-- More: [MESSAGES](MESSAGES.md).
+- **Local cache** (0.3.0): messages, contacts and the call log kept per phone in an encrypted SQLite
+  file (the key only in the OS keyring), synced incrementally; never in privacy mode, one click
+  clears it.
+- More: [MESSAGES](MESSAGES.md), [CACHE](CACHE.md).
 
 ## Files
 
@@ -313,6 +316,7 @@ The details are in [SECURITY.md](../SECURITY.md); in short:
 | Troubleshooting | [TROUBLESHOOTING](TROUBLESHOOTING.md) |
 | Building, the pictures, the workspace | [BUILDING](BUILDING.md) |
 | What goes where - messenger apps, the clipboard, notifications, protected screens, the log, network access, the modem's hard limits, boot and root | [SECURITY](../SECURITY.md) |
+| The local cache: storage, keys, the sync, its lifecycle | [CACHE](CACHE.md) |
 | The architecture, the ADB layer, the companion protocol extension, the security model, freeze safety and the phase plan | [SPEC](SPEC.md) |
 | How a release is made and checked | [RELEASING](RELEASING.md), [CHANGELOG](../CHANGELOG.md) |
 

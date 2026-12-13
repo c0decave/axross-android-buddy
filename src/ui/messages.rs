@@ -123,6 +123,13 @@ pub struct MessagesPane {
     pub outbox_dir: Option<std::path::PathBuf>,
     forget: Option<Forget>,
     pub privacy: bool,
+    /// The program's local cache (App sets it), and why it is not to be
+    /// used now (the setting, privacy mode); what the worker was told.
+    pub cache: Option<buddy_cache::Cache>,
+    pub cache_not_now: Option<String>,
+    cache_told: Option<Option<String>>,
+    /// The worker's word on the cache (docs/CACHE.md).
+    pub cache_view: Option<crate::messages::CacheView>,
     /// The tests' fakes only (BUDDY_COMPANION_UNPINNED): any build.
     pub allow_unpinned: bool,
     /// A development build the user accepted for this phone (this run).
@@ -408,6 +415,10 @@ impl Default for MessagesPane {
             outbox_dir: None,
             forget: None,
             privacy: false,
+            cache: None,
+            cache_not_now: None,
+            cache_told: None,
+            cache_view: None,
             allow_unpinned: buddy_companion::setup::test_unpinned(),
             accept: None,
             untrusted: None,
@@ -488,7 +499,25 @@ impl MessagesPane {
                 allow_debug: false,
                 accept: self.accept,
             };
-            self.handle = Some(messages::start(jobs, key.clone(), dev.clone(), trust));
+            let (cache, not_now) = match &self.cache {
+                Some(c) => (c.clone(), self.cache_not_now.clone()),
+                None => (
+                    buddy_cache::Cache::disabled(
+                        std::path::PathBuf::new(),
+                        "no cache in this window",
+                    ),
+                    Some("no cache in this window".to_owned()),
+                ),
+            };
+            self.cache_told = Some(not_now.clone());
+            self.handle = Some(messages::start(
+                jobs,
+                key.clone(),
+                dev.clone(),
+                trust,
+                cache,
+                not_now,
+            ));
         }
     }
 
@@ -1024,6 +1053,7 @@ impl MessagesPane {
                 }
             }
             MsgEvent::Sims(list) => self.sims = list,
+            MsgEvent::Cache(v) => self.cache_view = Some(v),
             MsgEvent::Caps {
                 thumbnails,
                 part_data,
@@ -1325,6 +1355,9 @@ impl MessagesPane {
             });
             r.on_hover_text("Privacy mode is on (the … menu turns it off)");
         }
+        // (privacy mode switched on here: the cache blocked in this very
+        // frame, not the next - review cache-030, C1)
+        self.block_cache_now();
         out
     }
 
@@ -1376,6 +1409,7 @@ impl MessagesPane {
             }
         }
         privacy_banner(ui, &mut self.privacy);
+        self.cache_strip(ui);
         self.notice_line(ui);
         self.missing_card(ui, jobs, key, dev);
         if !self.corrupt.is_empty() {
@@ -3895,6 +3929,67 @@ impl MessagesPane {
         }
     }
 
+    /// While this pane's privacy switch is on: the cache blocked at once
+    /// (lock-free; the App lifts it when privacy goes off).
+    pub fn block_cache_now(&self) {
+        if self.privacy
+            && let Some(c) = &self.cache
+        {
+            c.block(Some(buddy_cache::Block::Privacy));
+        }
+    }
+
+    /// The worker told when the cache may or may not be used now (the
+    /// setting, privacy mode) - once per change, retried while its queue is
+    /// full; App::sync_privacy calls it for every phone on every frame
+    /// (the cache itself enforces it anyway: buddy_cache::Cache::block).
+    pub fn cache_tell(&mut self) {
+        let now = if self.privacy {
+            crate::cache::why_off(true, true)
+        } else {
+            self.cache_not_now.clone()
+        };
+        if self.cache_told.as_ref() == Some(&now) {
+            return;
+        }
+        if let Some(h) = &self.handle
+            && h.send(MsgCmd::CacheMode(now.clone()))
+        {
+            self.cache_told = Some(now);
+        }
+    }
+
+    /// One line on the cache: what is shown came from it (and when it was
+    /// synced), a sync's progress, or why there is none.
+    pub fn cache_strip(&mut self, ui: &mut Ui) {
+        let Some(v) = self.cache_view.clone() else {
+            return;
+        };
+        let mut text = cache_text(&v, crate::cache::clock_text);
+        // (this conversation: its last read failed - what shows is the
+        // cache's, not the phone's now)
+        if self.selected.is_some_and(|t| v.stale.contains(&t)) && v.off.is_none() {
+            if !text.is_empty() {
+                text.push_str(" · ");
+            }
+            text.push_str("this conversation is from the cache: its last sync failed");
+        }
+        if text.is_empty() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if v.progress.is_some() {
+                ui.spinner();
+            }
+            ui.label(kit::meta(ui, text)).on_hover_text(
+                "buddy keeps this phone's messages, contacts and call log in an encrypted local \
+                 cache, its key in the system's keyring (docs/CACHE.md). Settings → Privacy and \
+                 messages → Local cache: turn it off, clear it, or read everything again.",
+            );
+        });
+        ui.add_space(2.0);
+    }
+
     /// Sends that are not done, and those not sent: never silently gone.
     pub fn outbox_strip(&mut self, ui: &mut Ui) {
         let open: Vec<Entry> = self
@@ -4261,6 +4356,46 @@ fn when(ms: u64) -> String {
         return String::new();
     }
     super::filelist::when(i64::try_from(ms / 1000).unwrap_or(0))
+}
+
+/// The cache strip's words (`clock`: a moment as the computer's time).
+pub fn cache_text(v: &crate::messages::CacheView, clock: fn(u64) -> String) -> String {
+    let when = v
+        .synced_ms
+        .map(|t| format!("last synced {}", clock(t)))
+        .unwrap_or_else(|| "not synced yet".into());
+    if let Some(why) = &v.off {
+        // (said only where it means something: no keyring, locked, privacy)
+        return if why == "not open yet" {
+            String::new()
+        } else {
+            format!("Not cached: {why}")
+        };
+    }
+    let progress = v
+        .progress
+        .map(|(n, of)| format!(" · syncing {n} of {of} conversations"))
+        .unwrap_or_default();
+    let stale = match v.stale.len() {
+        0 => String::new(),
+        1 => " · 1 conversation not synced".into(),
+        n => format!(" · {n} conversations not synced"),
+    };
+    let progress = progress + &stale;
+    let mut text = if v.from_cache || (!stale.is_empty() && v.progress.is_none()) {
+        format!("From cache, {when}{progress}")
+    } else if !progress.is_empty() {
+        format!("Cached, {when}{progress}")
+    } else {
+        format!("Cached · {when}")
+    };
+    // (a list the phone read far shorter than kept: what shows of it is
+    // the cache's - review cache-030, D1)
+    for h in &v.held {
+        text.push_str(" · kept from the cache: ");
+        text.push_str(h);
+    }
+    text
 }
 
 /// "a, b; c" -> ["a", "b", "c"] (the companion normalizes and checks them).

@@ -2,6 +2,7 @@
 //! cleaned for display (no bidi overrides, no controls), capped.
 
 use buddy_adb::text::{clean_line, clean_text};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 fn s(v: &Value, k: &str, max: usize) -> String {
@@ -15,7 +16,10 @@ fn u(v: &Value, k: &str) -> u64 {
     v.get(k).and_then(Value::as_u64).unwrap_or(0)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// (fields added later read as their defaults: a cached row stays readable -
+// review cache-030, L4)
+#[serde(default)]
 pub struct Thread {
     pub id: u64,
     pub date: u64,
@@ -60,7 +64,10 @@ impl Thread {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// (fields added later read as their defaults: a cached row stays readable -
+// review cache-030, L4)
+#[serde(default)]
 pub struct Message {
     pub kind: String,
     pub id: u64,
@@ -83,7 +90,7 @@ pub struct Message {
 }
 
 /// What an MMS carries besides its text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Attachment {
     Picture,
     Video,
@@ -169,7 +176,10 @@ impl Message {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// (fields added later read as their defaults: a cached row stays readable -
+// review cache-030, L4)
+#[serde(default)]
 pub struct Contact {
     pub id: u64,
     pub name: String,

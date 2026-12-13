@@ -440,6 +440,11 @@ pub struct App {
     pub nav: nav::Nav,
     /// Privacy mode for the terminals' recorders (term_session::open_log).
     pub shell_privacy: crate::term_session::PrivacyFlag,
+    /// The local cache (docs/CACHE.md): main gives it the system's
+    /// keyring; a window a test builds has none unless the test sets one.
+    pub cache: buddy_cache::Cache,
+    /// Settings → Privacy and messages → Local cache.
+    pub cache_panel: appearance::CachePanel,
 }
 
 impl App {
@@ -539,6 +544,8 @@ impl App {
             companion_update: Default::default(),
             nav: nav::Nav::default(),
             shell_privacy: Default::default(),
+            cache: crate::cache::none(),
+            cache_panel: appearance::CachePanel::default(),
         }
     }
 
@@ -1018,6 +1025,11 @@ impl App {
                 // (a result is said whoever sent it; a state only from the
                 // worker that runs now)
                 let result = matches!(ev, crate::messages::MsgEvent::Done(..));
+                if let crate::messages::MsgEvent::Cache(v) = &ev
+                    && let Some(id) = v.id.clone()
+                {
+                    wifi::note_cache_id(self, &key, &id);
+                }
                 if let Some(s) = self.sessions.get_mut(&key)
                     && (result || s.messages.handle.as_ref().is_some_and(|h| h.id == worker))
                 {
@@ -1034,6 +1046,7 @@ impl App {
                 }
             }
             Event::Themes(list, notes) => self.appearance.set_custom(list, notes),
+            Event::Cache(ev) => self.cache_panel.event(ev),
             Event::ReduceMotion(m) => self.appearance.os_reduce_motion = m.unwrap_or(false),
             Event::LocalTime => self.ctx.request_repaint(),
             Event::Wifi(ev) => wifi::event(self, ev),
@@ -1399,6 +1412,22 @@ impl App {
     /// The window's content (DESIGN.md 4.1): the sidebar under the phone
     /// switcher, the status bar, the page with its header and banners.
     pub fn ui(&mut self, ui: &mut Ui) {
+        self.ui_before_sync(ui);
+        // (a switch made while drawing: given to every pane and the cache
+        // before this frame ends)
+        self.sync_privacy();
+    }
+
+    /// A frame up to its end-of-frame sync: the cache blocked first if
+    /// the settings say so, then everything drawn (the tests run it alone
+    /// to see what holds without that sync - review cache-030 conf. 2).
+    #[doc(hidden)]
+    pub fn ui_before_sync(&mut self, ui: &mut Ui) {
+        self.tighten_cache();
+        self.draw(ui);
+    }
+
+    fn draw(&mut self, ui: &mut Ui) {
         let pal = crate::theme::palette(ui.ctx());
         egui::Panel::bottom("status")
             .frame(
@@ -1589,6 +1618,32 @@ impl App {
     /// pane (Messages, the Screen tab's strip) - or in the settings - is
     /// taken, and every phone's panes are given it, the selected one and
     /// the others alike.
+    /// Privacy mode on or off from anywhere (Settings, the palette, a
+    /// shortcut): every pane given it and the cache blocked or freed **at
+    /// once**, before anything else of this frame runs - no worker or job
+    /// reads or writes the cache between the click and the next frame
+    /// (review cache-030, C1).
+    pub fn set_privacy(&mut self, on: bool) {
+        self.settings.privacy = on;
+        self.privacy_given = on;
+        self.cache
+            .block(crate::cache::block_of(self.settings.cache, on));
+        for s in self.sessions.values_mut() {
+            s.messages.privacy = on;
+            s.screen.privacy = on;
+            s.apps.privacy = on;
+        }
+    }
+
+    /// The cache blocked now if the settings say so (never freed here):
+    /// what a switch changed in the settings during this frame's drawing
+    /// holds from the next line on.
+    fn tighten_cache(&self) {
+        if let Some(b) = crate::cache::block_of(self.settings.cache, self.settings.privacy) {
+            self.cache.block(Some(b));
+        }
+    }
+
     pub fn sync_privacy(&mut self) {
         let given = self.privacy_given;
         let mut now = self.settings.privacy;
@@ -1609,11 +1664,28 @@ impl App {
         // (the terminals' recorders see it at once, whatever is shown)
         self.shell_privacy
             .store(now, std::sync::atomic::Ordering::Release);
+        // (the cache: never in privacy mode, never while turned off - the
+        // cache itself refuses every read, write and keyring call from this
+        // frame on, whatever tab shows and whichever job runs: review
+        // cache-030, H1. A lock-free store: no wait on the GUI thread)
+        let block = crate::cache::block_of(self.settings.cache, now);
+        self.cache.block(block);
+        if self.settings.cache && !self.cache_panel.was_on {
+            // (turned on again: a phone forgotten this run is kept again)
+            self.cache.unforget_all();
+        }
+        self.cache_panel.was_on = self.settings.cache;
+        let not_now = block.map(|b| b.text().to_owned());
         for s in self.sessions.values_mut() {
             s.messages.privacy = now;
             s.screen.privacy = now;
             s.apps.privacy = now;
             s.shell.privacy = now;
+            s.messages.cache = Some(self.cache.clone());
+            s.messages.cache_not_now = not_now.clone();
+            // (every phone's worker told at once, not only the one shown)
+            s.messages.cache_tell();
+            s.backup.cache = Some(self.cache.clone());
         }
     }
 

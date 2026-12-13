@@ -208,6 +208,13 @@ pub struct FakeCompanion {
     pub restore_ends: u32,
     /// The SMS on the phone a restore skips (address, date, box, body).
     pub restore_have: Vec<(String, u64, String, String)>,
+    // --- buddy 0.3.0: the local cache ---
+    /// Every request after the handshake (method, params), in order - what
+    /// a sync asked of the phone (the newest 20000 kept).
+    pub requests: Vec<(String, Value)>,
+    /// messages.list of these conversations answers `internal` (a read
+    /// that fails: the cache marks the conversation not synced).
+    pub fail_threads: Vec<u64>,
 }
 
 /// A focused field as revision 4's input.focus names it.
@@ -244,6 +251,11 @@ impl FakeField {
 }
 
 impl FakeCompanion {
+    /// How many requests of `method` were made.
+    pub fn asked(&self, method: &str) -> usize {
+        self.requests.iter().filter(|(m, _)| m == method).count()
+    }
+
     /// The switches as hello, status and ping say them.
     pub fn optins(&self) -> Value {
         json!({"screen": self.screen, "control": self.control, "clipboard": self.clipboard_optin,
@@ -379,6 +391,8 @@ impl FakeCompanion {
             restored: Vec::new(),
             restore_ends: 0,
             restore_have: Vec::new(),
+            requests: Vec::new(),
+            fail_threads: Vec::new(),
             // (each companion made has a store of its own, as each install
             // on a phone has)
             store: nonce()[..32].to_owned(),
@@ -651,6 +665,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 .unwrap_or("")
                 .to_owned();
             let params = v.get("params").cloned().unwrap_or(json!({}));
+            if authed && let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                if cc.requests.len() >= 20_000 {
+                    cc.requests.drain(..10_000);
+                }
+                cc.requests.push((method.clone(), params.clone()));
+            }
             let c = companion();
             let reply = match method.as_str() {
                 "hello" => {
@@ -1040,6 +1060,14 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         std::cmp::Reverse(m.get("date").and_then(Value::as_u64).unwrap_or(0))
                     });
                     ok(&id, json!({"messages": hits, "next": null}))
+                }
+                "messages.list"
+                    if params
+                        .get("thread_id")
+                        .and_then(Value::as_u64)
+                        .is_some_and(|t| c.fail_threads.contains(&t)) =>
+                {
+                    err(&id, "internal", Value::Null)
                 }
                 "messages.list" => {
                     let t = params.get("thread_id").and_then(Value::as_u64).unwrap_or(0);

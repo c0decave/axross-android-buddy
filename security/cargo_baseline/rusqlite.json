@@ -1,0 +1,53 @@
+{
+ "name": "rusqlite",
+ "versions": {
+  "0.43.0": {
+   "accepted_findings": [
+    "yara|capability_process_spawn|src/unlock_notify.rs|6e942e0f36e2bd2a"
+   ],
+   "archive": {
+    "build_scripts": {},
+    "files": 75,
+    "links": "",
+    "manifest": "374d7bdf622e17608abeb6dd11dbd99d73739100dc5f1362f0316a63b67c23b8",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba",
+    "vcs": {
+     "git": {
+      "sha1": "43326c07c018323d9c0ed0b7cd68c35f5b9a3c28"
+     },
+     "path_in_vcs": ""
+    }
+   },
+   "crates_io": {
+    "checksum": "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba",
+    "crate_size": 184812,
+    "created_at": "2026-11-15T09:44:41.862693Z",
+    "description": "Ergonomic wrapper for SQLite",
+    "license": "MIT",
+    "published_by": "gwenn",
+    "repository": "https://github.com/rusqlite/rusqlite",
+    "rust_version": "1.89.0"
+   },
+   "name": "rusqlite",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-09",
+    "note": "New for buddy 0.3.0: the SQLite wrapper of the cache crate crates/buddy-cache, used as rusqlite = { 0.43.0, default-features = false, features = [\"bundled\"] }. Enabled features: bundled + modern_sqlite only (-> libsqlite3-sys bundled + bundled_bindings); off: cache/hashlink, ffi-sqlite-wasm-rs (wasm-only target dep anyway), load_extension, functions, hooks, vtab, trace, backup, blob, serialize, session, unlock_notify, all chrono/time/uuid/url/serde_json/csv integrations, rusqlite-macros. Deps then: bitflags, smallvec (both already reviewed), fallible-iterator, fallible-streaming-iterator, libsqlite3-sys. No build script (build = false), no proc macro, no binary. Read the modules compiled with these features (lib, inner_connection, statement, raw_statement, row, column, bind, params, context, busy, config, pragma, transaction, auto_extension, error, version, types/*, util/*; ~13k lines incl. tests): ~220 unsafe uses, all calls into the sqlite3_* C API of libsqlite3-sys (open_v2/prepare_v3/bind/step/column/reset/finalize/close, busy_handler, db_config, auto_extension ...) plus CStr/slice views of pointers SQLite returns; no other extern block, no #[link], no no_mangle/export_name; callbacks wrapped in catch_unwind. No std::net/process, no env reads; the only std::fs use is in #[cfg(test)]; paths go to sqlite3_open_v2 as bytes. The yara capability_process_spawn hit is thread::spawn in src/unlock_notify.rs (feature unlock_notify, not compiled here). Checksum = crates.io's = Cargo.lock's; .cargo_vcs_info sha1 43326c07 = upstream tag v0.43.0 (git ls-remote github.com/rusqlite/rusqlite), and all 72 files of the crate (all but the generated Cargo.toml, Cargo.lock and .cargo_vcs_info.json) are byte-identical to the repo at that tag. Published 2026-11-15 by gwenn (long-time maintainer; crates.io owners thomcc, gwenn), 24 days old; MIT. No RustSec/OSV advisory."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [
+     "yara|capability_process_spawn|src/unlock_notify.rs|6e942e0f36e2bd2a"
+    ],
+    "yara": [
+     "capability_process_spawn:capability_process_spawn src/unlock_notify.rs"
+    ]
+   },
+   "version": "0.43.0"
+  }
+ }
+}

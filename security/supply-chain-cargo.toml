@@ -10,6 +10,7 @@ lock = "../Cargo.lock"
 own = [
     "axross-android-buddy",
     "axross-buddy-adb",
+    "axross-buddy-cache",
     "axross-buddy-cert",
     "axross-buddy-companion",
     "axross-buddy-device",

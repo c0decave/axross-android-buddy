@@ -119,7 +119,7 @@ skopeo inspect --raw docker://docker.io/library/almalinux:9 | sha256sum
 
    ```sh
    git checkout vX.Y.Z
-   scripts/publish_crates.sh --dry-run     # packs and builds all ten, uploads nothing
+   scripts/publish_crates.sh --dry-run     # packs and builds all twelve, uploads nothing
    scripts/publish_crates.sh               # publishes them, leaves first
    ```
 
@@ -148,7 +148,7 @@ READMEs and the tag `v0.2.0-preview.1`. The differences:
 
 `cargo install --locked axross-android-buddy` builds the program from
 crates.io. It needs the workspace's library crates there too, so each
-release publishes eleven crates of one version:
+release publishes twelve crates of one version:
 
 | crate on crates.io | in Rust | folder |
 |---|---|---|
@@ -161,6 +161,7 @@ release publishes eleven crates of one version:
 | `axross-buddy-companion` | `buddy_companion` | `crates/buddy-companion` |
 | `axross-buddy-cert` | `buddy_cert` | `crates/buddy-cert` |
 | `axross-buddy-messages` | `buddy_messages` | `crates/buddy-messages` |
+| `axross-buddy-cache` | `buddy_cache` | `crates/buddy-cache` |
 | `axross-buddy-modem` | `buddy_modem` | `crates/buddy-modem` |
 | `axross-android-buddy` | (the program) | the repository's root |
 
@@ -173,7 +174,7 @@ release publishes eleven crates of one version:
 - **Versions.** The workspace's crates are `[workspace.dependencies]` in
   the root `Cargo.toml`: a path for the workspace and `version =
   "=X.Y.Z"` for crates.io. A new version changes `[workspace.package]`
-  and these nine lines (`tests/release_gate.rs` checks they agree).
+  and these eleven lines (`tests/release_gate.rs` checks they agree).
 - **What a package holds** (`include` in each `Cargo.toml`): the code,
   `README.md` and `LICENSE` (a copy of the root's - a symlink would be a
   text file in a Windows checkout; `tests/release_gate.rs` checks the
@@ -215,7 +216,7 @@ release publishes eleven crates of one version:
   sandbox. It can now, so every crate is verified. Before the first
   publish of a version its crates are not on crates.io yet; the dry run
   is `cargo publish --workspace --dry-run --locked` (cargo 1.90 and
-  later), which packs all ten and builds each against the others'
+  later), which packs all twelve and builds each against the others'
   packed `.crate` files (a local overlay of the registry) - so the dry
   run, too, builds every crate from its package.
 - **In the sandbox** each upload to crates.io needs the host's approval

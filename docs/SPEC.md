@@ -76,6 +76,7 @@ requirement here (section 12).
 | `buddy-messages` | The outbox and the send rules: written before a send, leased per send, "?" for uncertain sends, "not sent" only on proof. | buddy-adb, buddy-companion, ring, serde_json |
 | `buddy-modem` | The modem (4.7): AT links (the phone's `/dev/umts_router` through a shell relay as root, serial ports by termios/Win32), framing, the embedded research catalog and the risk gate, masking, parsers, telephony facts without root, SMS PDUs, USSD, a read-only devinfo report. | buddy-adb, buddy-device, miniz_oxide, serde_json, libc, windows-sys |
 | `buddy-cert` | A minimal DER/X.509 reader for display, PEM, Android's CA file names, the phone's CA stores. | buddy-adb, buddy-device, ring |
+| `buddy-cache` | The local cache (docs/CACHE.md): one SQLite file per phone, every row sealed with ChaCha20-Poly1305 under the phone's key, which only the OS keyring holds; the incremental sync of messages, contacts and calls. | buddy-messages, rusqlite (SQLite compiled in), ring, zbus / windows-sys / core-foundation |
 | `buddy-rt` | The job runtime on std threads: hierarchical cancel and scopes (from buddy-adb), deadlines, the scheduler (classes, per-phone limits, an Interactive reserve, idempotency keys) and its worker pool. | buddy-adb, crossbeam-channel |
 | `buddy-term` | The shell's VT/xterm emulator (0.3.0, docs/SHELL.md): parser, screens, scrollback, selection, search, key/mouse/paste encoders. No I/O. | unicode-width |
 | `axross-android-buddy` | The program: egui shell, Hub, DeviceWorkers, job runtime, settings, all panes. | everything above, eframe |
@@ -1009,7 +1010,7 @@ The same gate as amp: `security/supply-chain-cargo.toml`, a reviewed `cargo_base
 crate, crates at least 14 days old, RustSec and OSV, YARA. Actions are pinned by commit.
 `Cargo.lock` is committed. The gate **blocks** CI (review 1): the baseline is axross-amp's
 reviewed one for exactly the versions in this lock (every one of them was reviewed there); a
-new crate or version fails until it is reviewed. `own` lists all eleven workspace crates.
+new crate or version fails until it is reviewed. `own` lists all thirteen workspace crates.
 Licence lists are made and checked for each platform: `THIRD_PARTY_LICENSES.md` (Linux),
 `-windows.md`, `-macos.md` (the same crates for Apple silicon and Intel).
 

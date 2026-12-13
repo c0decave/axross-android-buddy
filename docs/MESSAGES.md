@@ -5,6 +5,7 @@ Part of the [full README](README-full.md#messages-and-contacts).
 ## Contents
 
 [Messages and contacts](#messages-and-contacts) · [RCS chats](#rcs-chats) · [Sending](#sending) ·
+[The local cache](#the-local-cache) ·
 [Backup](#backup): [Media](#media) · [Messages & contacts export](#messages--contacts-export) ·
 [Call log](#call-log)
 
@@ -42,7 +43,7 @@ Through the companion; every read runs page by page on a worker.
 | Source | What |
 |---|---|
 | **Chat copy (RCS, from notifications)** | with the companion switch "Keep a copy of new chat messages for the computer" (off by default), it keeps what Google and Samsung Messages' notifications show - from then on, at most 5,000 messages and 30 days, encrypted on the phone, deleted when the switch goes off. Shown by title. |
-| **Google Messages (root)** | only on that click and its question, `bugle_db` and its log are copied with `su` into a private folder on the phone, pulled, read and deleted (phone and here, also when stopped; a cut cable's leftover goes at the next connect). RCS, SMS and MMS together, marked `[chat]`, `[SMS]`, `[MMS]`, in memory until the program ends. Only read, never written; attachments named only. |
+| **Google Messages (root)** | only on that click and its question, `bugle_db` and its log are copied with `su` into a private folder on the phone, pulled, read and deleted (phone and here, also when stopped; a cut cable's leftover goes at the next connect). RCS, SMS and MMS together, marked `[chat]`, `[SMS]`, `[MMS]`; what was read is kept only in the encrypted local cache, while that is on (below). Only read, never written; attachments named only. |
 
 ### Sending
 
@@ -54,6 +55,33 @@ Through the companion; every read runs page by page on a worker.
 - "Not sent" only with proof (an error answer, nothing written, or the phone's send store showing it
   was never accepted - no clock involved); only then "Send again", which asks.
 - A process killed mid-send and two windows on one phone are tested.
+
+## The local cache
+
+Since 0.3.0 each phone's messages (SMS, MMS, RCS - the chat copy and Google Messages' root read),
+contacts and call log are kept in a local SQLite file of their own, so the Messages tab shows them at
+once and only what is new is read. The design and threat model: [CACHE](CACHE.md).
+
+- **Encrypted, the key in the keyring:** every row sealed with ChaCha20-Poly1305 under the phone's own
+  random key, held only by the system's keyring (Secret Service on Linux, Credential Manager on
+  Windows, the Keychain on macOS). **No keyring (or a locked one), no cache:** the tab says why; a key
+  is never written to disk.
+- **Incremental:** a conversation is read again only when its date or message count moved, then only
+  until a kept message; a count that does not add up reads it whole. The open conversation's newest
+  50 are read again on every change. Call log until a kept call, chat copy until a kept id; contacts
+  read whole but shown from the cache at once.
+- **Never stale as current:** a failed read is marked ("1 conversation not synced"); a conversation
+  goes only when two listings lack it; a list far shorter than the kept one is taken only when the
+  next read agrees.
+- **Marked:** "From cache, last synced …"; "syncing 12 of 340 conversations" while a sync runs.
+- **Privacy mode:** nothing read from or written to the cache, the keyring not asked - for every
+  phone and every running read.
+- **Settings → Privacy and messages → Local cache:** the switch (on by default), the cached phones,
+  **Forget…** per phone (cache and key), **Clear every phone's cache…**, **Clear and turn the cache
+  off…**, **Full re-check**. Forgetting a Wi-Fi phone forgets its cache too.
+- **Files:** `axross-android-buddy/cache/` in the user's local data folder, 0700/0600 (Windows: a
+  protected ACL for the user and SYSTEM); one window at a time per phone. A damaged, tampered or
+  unopenable file is deleted and the phone read again - a locked keyring never causes that.
 
 ## Backup
 

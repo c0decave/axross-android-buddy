@@ -540,6 +540,7 @@ fn another_phone_at_a_known_address_is_let_go() {
         last_addr: Some("192.168.1.50:5555".into()),
         reconnect: true,
         tcpip: true,
+        cache_id: None,
     };
     g.app.settings.wifi_phones.push(known.clone());
     wifi::connect_known(&mut g.app, &known);

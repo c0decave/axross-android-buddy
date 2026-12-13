@@ -4,12 +4,16 @@
 //! `chats.list`, grouped here into conversations as the tab shows them.
 
 use buddy_adb::text::{clean_line, clean_text};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::model::{Message, Thread};
 
 /// One kept message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+// (fields added later read as their defaults: a cached row stays readable -
+// review cache-030, L4)
+#[serde(default)]
 pub struct ChatMessage {
     pub id: u64,
     pub app: String,

@@ -58,6 +58,9 @@ pub struct KnownPhone {
     pub reconnect: bool,
     /// Reached through `adb tcpip` (no pairing; until the phone restarts).
     pub tcpip: bool,
+    /// Its id in the local cache (a hash: buddy_cache::device_id), once its
+    /// cache was opened - Forget forgets that cache, by this id only.
+    pub cache_id: Option<String>,
 }
 
 impl KnownPhone {
@@ -81,6 +84,9 @@ impl KnownPhone {
                 .as_deref()
                 .is_none_or(|a| buddy_adb::wifi::parse_addr(a).is_some())
             && (self.guid.is_some() || !buddy_adb::devices::placeholder_serial(&self.serial))
+            && self.cache_id.as_deref().is_none_or(|c| {
+                c.len() == 32 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
     }
 }
 
@@ -750,6 +756,7 @@ mod tests {
             last_addr: Some("192.168.1.20:37123".into()),
             reconnect: true,
             tcpip: false,
+            cache_id: None,
         };
         assert!(k.valid());
         assert_eq!(k.id(), "adb-R58M12345-AbCdEf");

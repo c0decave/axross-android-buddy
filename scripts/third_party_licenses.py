@@ -167,6 +167,31 @@ MARKS = {
 }
 
 
+# Code a crate compiles into the program under a licence its Cargo.toml does
+# not name: crate -> (what, its licence, the file in the package whose leading
+# comment carries it). libsqlite3-sys (MIT, the rusqlite developers) compiles
+# the SQLite amalgamation it bundles (rusqlite's "bundled" feature, the cache
+# crate): SQLite is in the public domain, with a blessing in place of a licence.
+BUNDLED = {
+    "libsqlite3-sys": ("SQLite", "public domain (the SQLite blessing)", "sqlite3/sqlite3.h"),
+}
+
+
+def bundled(package):
+    """(the licence column's addition, [(name, text)]) for what a crate bundles."""
+    entry = BUNDLED.get(package["name"])
+    if entry is None:
+        return "", []
+    what, lic, rel = entry
+    path = Path(package["manifest_path"]).parent / rel
+    head = path.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n****", 1)[0]
+    lines = [line.removeprefix("**").removeprefix(" ").rstrip() for line in head.split("\n")[1:]]
+    text = "\n".join(lines).strip() + "\n"
+    if "disclaims copyright" not in text:
+        sys.exit(f"{package['name']} {package['version']}: no SQLite blessing at the top of {rel}")
+    return f"; bundled {what}: {lic}", [(f"{rel}, {what}", text)]
+
+
 def standard(expression, found):
     """The standard texts of the licences named in an SPDX expression that
     the package's own files do not carry."""
@@ -195,9 +220,11 @@ def render(target, packages, meta=None):
     missing = []
     for p in packages:
         lic = p.get("license") or ("see " + p["license_file"] if p.get("license_file") else "?")
-        lines.append(f"| {p['name']} | {p['version']} | {lic} |")
+        extra, extra_texts = bundled(p)
+        lines.append(f"| {p['name']} | {p['version']} | {lic}{extra} |")
         found = texts(p)
         found += standard(p.get("license"), found)
+        found += extra_texts
         if not found:
             missing.append(f"{p['name']} {p['version']} ({lic})")
         for name, text in found:

@@ -1,0 +1,56 @@
+{
+ "name": "libsqlite3-sys",
+ "versions": {
+  "0.40.0": {
+   "accepted_findings": [
+    "rs-fs-write|build.rs|b881a86ff9fe4d86",
+    "rs-fs-write|build.rs|e0c894219b9806ee"
+   ],
+   "archive": {
+    "build_scripts": {
+     "build.rs": "769b31370a41aa722e1d5a530012432c985bb142eab34d095481ffd1a3436e1b"
+    },
+    "files": 22,
+    "links": "sqlite3",
+    "manifest": "a204b1304bba78dffecbb144e0e3061de0722d61619a0e1eae9a13d38d54079d",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {
+     ".": 2,
+     "sqlite3": 4
+    },
+    "proc_macro": false,
+    "sha256": "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215",
+    "vcs": {
+     "git": {
+      "sha1": "812d63147ebea21c9c3de4db9e556f2e4e9f8161"
+     },
+     "path_in_vcs": "libsqlite3-sys"
+    }
+   },
+   "crates_io": {
+    "checksum": "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215",
+    "crate_size": 2759453,
+    "created_at": "2026-11-11T06:46:44.116774Z",
+    "description": "Native bindings to the libsqlite3 library",
+    "lib_links": "sqlite3",
+    "license": "MIT",
+    "published_by": "gwenn",
+    "repository": "https://github.com/rusqlite/rusqlite",
+    "rust_version": "1.88.0"
+   },
+   "name": "libsqlite3-sys",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-09",
+    "note": "New for buddy 0.3.0: rusqlite's FFI crate with SQLite 3.54.1 compiled in (feature bundled, via rusqlite; plus its default min_sqlite_version_3_45_3 -> pkg-config + vcpkg build-deps, which bundled never calls). build.rs (883 lines) read in full. With 'bundled' on linux-gnu, windows-msvc and macOS it: copies the pre-generated sqlite3/bindgen_bundled_version.rs to OUT_DIR/bindgen.rs (no bindgen: buildtime_bindgen off), then cc::Build compiles exactly one file, sqlite3/sqlite3.c, into a static libsqlite3 with -DSQLITE_CORE -DSQLITE_DEFAULT_FOREIGN_KEYS=1 -DSQLITE_ENABLE_API_ARMOR -DSQLITE_ENABLE_COLUMN_METADATA -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_FTS3 -DSQLITE_ENABLE_FTS3_PARENTHESIS -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_JSON1 -DSQLITE_ENABLE_LOAD_EXTENSION=1 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_STAT4 -DSQLITE_SOUNDEX -DSQLITE_THREADSAFE=1 -DSQLITE_USE_URI -DHAVE_USLEEP=1 -DHAVE_ISNAN -D_POSIX_THREAD_SAFE_FUNCTIONS, + -DHAVE_LOCALTIME_R off Windows, static CRT on msvc only with crt-static, SQLITE_TEMP_STORE=3 on Android. wasm32-wasi-vfs.c only for wasm32-wasi + its feature; sqlcipher/ holds only a bindings .rs (the SQLCipher source would come from the sqlcipher-src crate, not in the lock); no network, no downloads, no process other than cc's compiler, no link of a system SQLite/OpenSSL. Env that changes the build: LIBSQLITE3_SYS_USE_PKG_CONFIG non-0 switches to linking a system SQLite (pkg-config/vcpkg) - release builds must not set it; LIBSQLITE3_FLAGS (only -D/-U/SQLITE_* accepted), SQLITE_MAX_VARIABLE_NUMBER/_EXPR_DEPTH/_COLUMN. src/lib.rs+error.rs (236 lines, no_std): include! of the bindings, SQLITE_TRANSIENT transmute, error codes; the bindings file is only extern \"C\" declarations, consts and repr(C) types (no fn bodies, no link_name). SQLite verified: SQLITE_SOURCE_ID 2026-10-16 14:45:20 555e07ef...e6ca76 = FossilOrigin-Name of tag version-3.54.1 in github.com/sqlite/sqlite (sqlite.org itself not reachable from the sandbox); SHA3-256 of that tag's manifest = 555e07ef...e6ca76 and all 959 fetched files match their manifest hashes; rebuilding the amalgamation from that tag with SQLite's own tools (lemon, mkkeywordhash, mkopcodeh/c, mksqlite3h, mkfts5c, mksqlite3c --linemacros=0) gives sqlite3.c and sqlite3.h byte-identical to the crate's except the header's 'changes in files' list and the source-id suffix, both artefacts of my sparse checkout (test/doc/art left out); sqlite3ext.h identical. Checksum = crates.io's = Cargo.lock's; .cargo_vcs_info sha1 812d6314 = upstream tag v0.42.0 (git ls-remote github.com/rusqlite/rusqlite), libsqlite3-sys/ unchanged up to rusqlite's v0.43.0 tag, and all 19 non-generated files byte-identical to the repo (LICENSE/README.md are symlinks there). Published 2026-11-11 by gwenn (owners thomcc, gwenn), 28 days old; crate MIT, the bundled SQLite public domain (blessing). No RustSec/OSV advisory."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "0.40.0"
+  }
+ }
+}

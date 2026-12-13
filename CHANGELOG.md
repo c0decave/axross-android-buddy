@@ -48,6 +48,52 @@ PTY sessions in tabs, an emulator of its own, root and app shells.
   window (work-charged feeding, stepped search); a tab's scrollback holds
   at most 200 000 lines and 64 MiB.
 - **Run command:** the one-shot mode of before.
+### Local cache
+
+- **Messages, contacts and the call log kept on this computer**, per
+  phone, so the Messages tab shows them at once and only what is new is
+  read: a conversation is read again only when its date or message count
+  moved, and then only until a kept message; a delete further back is
+  found by the count and the conversation read whole. RCS too (the chat
+  copy, Google Messages' root read). "From cache, last synced …" says
+  what is shown.
+- **Encrypted, the key in the system's keyring** (Secret Service,
+  Credential Manager, Keychain): every row sealed with ChaCha20-Poly1305
+  under the phone's own key, bound to its phone, table, row and
+  conversation; each conversation's rows covered by a sealed manifest (a
+  row rolled back, deleted or added is told). SQLite hardened (defensive,
+  no triggers, views or extensions), deletes truncated from the log, one
+  process per phone (a lock file). No keyring, no cache.
+- **Privacy mode means no cache at all:** the cache itself refuses every
+  read, write and keyring call from the instant privacy mode is switched
+  on (or the cache is turned off) - for every phone and every running job,
+  whatever tab is shown, even an open waiting for the keyring; Settings
+  then lists the cached phones by their file names only.
+- **The open conversation's newest messages are read again on every
+  change** (a status, read or delivery change shows at once); a
+  conversation whose read failed is marked "not synced", never "synced
+  now".
+- **Safe against glitches:** a conversation missing from one listing is
+  deleted only when a listing 30 s or more later lacks it too; a list
+  read far shorter than the kept one (half or less of its last confirmed
+  length - conversations, contacts, call log, chat copy) is taken only
+  when a read 30 s or more later agrees, and a read of none only on the
+  user's own read (Full re-check, the call log's Read again, Read Google
+  Messages); a list held back says so ("kept from the cache: ..."); a
+  keyring that is locked never makes the cache be wiped (a new key is
+  stored before an old file goes).
+- **Another window holding a phone's cache** (one still quitting): tried
+  again after 1, 2, 4 ... up to 30 s, asking the phone and the keyring
+  nothing meanwhile.
+- **Settings → Privacy and messages → Local cache:** on or off, the
+  phones with a cache, Forget per phone (not kept again until it connects
+  anew), Clear all (filled again while on), Clear and turn off, Full
+  re-check. Forgetting a Wi-Fi phone forgets its cache (by its cache id).
+  Design and threat model: docs/CACHE.md.
+- New crates (reviewed for the supply-chain gate): rusqlite 0.43.0 and
+  libsqlite3-sys 0.40.0 (SQLite 3.54.1 compiled in), fallible-iterator,
+  fallible-streaming-iterator, vcpkg (build time only). A new workspace
+  crate, `axross-buddy-cache`.
 
 ## 0.2.2 - 2026-12-10
 

@@ -1,0 +1,45 @@
+{
+ "name": "vcpkg",
+ "versions": {
+  "0.2.15": {
+   "accepted_findings": [],
+   "archive": {
+    "build_scripts": {},
+    "files": 833,
+    "links": "",
+    "manifest": "0ab0d823568a007ebf27d4c898a5661abf1904c5dda0938436d35e61477e9867",
+    "native": {},
+    "native_profiles": {},
+    "native_sources": {},
+    "proc_macro": false,
+    "sha256": "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
+    "vcs": {
+     "git": {
+      "sha1": "e7d37e095ef2aa85c80242aa3850d442832b7b54"
+     }
+    }
+   },
+   "crates_io": {
+    "checksum": "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426",
+    "crate_size": 228735,
+    "created_at": "2021-06-19T16:35:46.573605Z",
+    "description": "A library to find native dependencies in a vcpkg tree at build\ntime in order to be used in Cargo build scripts.",
+    "license": "MIT/Apache-2.0",
+    "published_by": "waych",
+    "repository": "https://github.com/mcgoo/vcpkg-rs"
+   },
+   "name": "vcpkg",
+   "reviewed": {
+    "by": "claude",
+    "date": "2026-12-09",
+    "note": "New for buddy 0.3.0: build-dependency of libsqlite3-sys (its default feature min_sqlite_version_3_45_3, which rusqlite always enables, pulls in pkg-config + vcpkg). It is compiled into libsqlite3-sys's build script but NOT called in our build: with feature 'bundled' build.rs takes build_bundled (compiles the bundled SQLite) and only build_linked calls vcpkg, and only on an msvc target - reached solely if LIBSQLITE3_SYS_USE_PKG_CONFIG is set non-0 in the build environment (our release builds must not set it). Read src/lib.rs (1946 lines, the only source): zero unsafe, no build script, no proc macro, no dependencies, no process spawning, no network. If it did run: finds a vcpkg tree via Config/VCPKG_ROOT, %LOCALAPPDATA%\\vcpkg\\vcpkg.user.targets, or a vcpkg/.vcpkg-root (created by cargo-vcpkg) above OUT_DIR; parses installed/vcpkg/status and info/*.list; prints cargo:rustc-link-search/-lib lines and may fs::copy DLLs into OUT_DIR; honours VCPKGRS_DISABLE/NO_VCPKG/VCPKGRS_DYNAMIC/VCPKGRS_TRIPLET. The 813 test-data files are text lists/status files and 341 zero-byte .lib/.dll/.a placeholders (no real binaries). Checksum = crates.io's = Cargo.lock's; .cargo_vcs_info sha1 e7d37e09 = upstream tag vcpkg-rs-0.2.15 (git ls-remote), and all 831 files (all but the normalised Cargo.toml and .cargo_vcs_info.json) equal github.com/mcgoo/vcpkg-rs at that tag after CRLF normalisation (published from a Windows checkout). Published 2021-06-19 by waych (Mike Waychison), a crates.io owner (owners: kornelski, pkgw, mcgoo, waych, rust-bus); MIT OR Apache-2.0. No RustSec/OSV advisory."
+   },
+   "scans": {
+    "capa": {},
+    "keys": [],
+    "yara": []
+   },
+   "version": "0.2.15"
+  }
+ }
+}

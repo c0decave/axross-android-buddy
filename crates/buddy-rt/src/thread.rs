@@ -35,8 +35,21 @@ impl Drop for Registered {
     }
 }
 
+static START_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// A function every thread calls first when it registers here (the pool's,
+/// the schedulers', `spawn`'s): the program's own - axross-android-buddy
+/// hands diag's `register_thread`, so that a thread dump may take these
+/// threads' stacks. Set once; later calls are ignored.
+pub fn set_start_hook(f: fn()) {
+    let _ = START_HOOK.set(f);
+}
+
 /// Registers the calling thread under `name` until the guard is dropped.
 pub fn register(name: &str) -> Registered {
+    if let Some(f) = START_HOOK.get() {
+        f();
+    }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     REGISTRY.lock().insert(id, (name.into(), Instant::now()));
     Registered(id)
@@ -266,6 +279,21 @@ impl Child {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_start_hook_runs_in_every_registered_thread() {
+        use std::sync::atomic::AtomicUsize;
+        static N: AtomicUsize = AtomicUsize::new(0);
+        fn bump() {
+            N.fetch_add(1, Ordering::Relaxed);
+        }
+        super::set_start_hook(bump);
+        let before = N.load(Ordering::Relaxed);
+        std::thread::spawn(|| drop(super::register("buddy-rt-test-hook")))
+            .join()
+            .unwrap();
+        assert!(N.load(Ordering::Relaxed) > before);
+    }
 
     fn named(name: &str) -> usize {
         live_threads().iter().filter(|(n, _)| &**n == name).count()

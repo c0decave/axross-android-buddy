@@ -574,6 +574,9 @@ impl App {
 
     /// Everything but drawing: events, streams, debounced work.
     pub fn logic(&mut self, ctx: &egui::Context) {
+        // (the GUI-stall watchdog's heartbeat, also while minimised: src/diag.rs)
+        let _frame = crate::diag::heartbeat();
+        let _phase = crate::diag::phase("logic");
         if !self.marked {
             buddy_adb::guard::mark_gui_thread();
             self.marked = true;
@@ -1412,6 +1415,9 @@ impl App {
     /// The window's content (DESIGN.md 4.1): the sidebar under the phone
     /// switcher, the status bar, the page with its header and banners.
     pub fn ui(&mut self, ui: &mut Ui) {
+        // (the GUI-stall watchdog's heartbeat: src/diag.rs)
+        let _frame = crate::diag::heartbeat();
+        let _phase = crate::diag::phase("ui");
         self.ui_before_sync(ui);
         // (a switch made while drawing: given to every pane and the cache
         // before this frame ends)
@@ -3478,6 +3484,8 @@ impl eframe::App for Window {
     }
 
     fn on_exit(&mut self) {
+        // (the window closes: the stall watchdog stops - src/diag.rs)
+        crate::diag::gui_closed();
         // the window really closes: "Restart now" starts the new program
         // once main is done with this one
         if let Some(exe) = self.app.update.restart.take() {

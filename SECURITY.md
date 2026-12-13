@@ -355,6 +355,13 @@ the companion sessions and the jobs (labels only), never what was in them
 (see above). **Open the log folder** (the `…` menu) opens it; **Debug log** there,
 `--debug`, `--log-level LEVEL` or `BUDDY_LOG=LEVEL` add detail.
 
+`crash.log` beside it (0600, at most two files of 1 MB) holds a line per
+start (version, process id, time, platform - no user or host name), each
+panic's place and stack but never its text, and the thread dumps of
+`kill -USR1 <pid>` and of the GUI-stall watchdog: thread names, the
+program's own step names and code addresses - nothing of a phone's, no
+typed text, no file contents; the home folder is written as `~`.
+
 ## Phone audio
 
 - Off by default, never remembered as on, only while the live view runs;

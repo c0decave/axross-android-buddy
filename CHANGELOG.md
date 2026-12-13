@@ -48,6 +48,7 @@ PTY sessions in tabs, an emulator of its own, root and app shells.
   window (work-charged feeding, stepped search); a tab's scrollback holds
   at most 200 000 lines and 64 MiB.
 - **Run command:** the one-shot mode of before.
+
 ### Local cache
 
 - **Messages, contacts and the call log kept on this computer**, per
@@ -94,6 +95,17 @@ PTY sessions in tabs, an emulator of its own, root and app shells.
   libsqlite3-sys 0.40.0 (SQLite 3.54.1 compiled in), fallible-iterator,
   fallible-streaming-iterator, vcpkg (build time only). A new workspace
   crate, `axross-buddy-cache`.
+
+### Diagnostics
+
+- **crash.log** beside `buddy.log` (0600): a line for every start, every panic with its place
+  and stack (never its text); `kill -USR1 <pid>` (Linux, macOS) writes every thread (its own with stacks)
+  there and the program goes on (Windows: a named event, the threads' names); and when the
+  window stops answering for 5 s, one such dump by itself (docs/TROUBLESHOOTING.md, "Logs and crash
+  reports"). The same module as the other axross Rust tools (axross-shared `diag/diag.rs`, kept
+  by `kit.lock`); the log stays `src/logfile.rs`'s; no new dependency.
+- buddy-rt: `thread::set_start_hook`, a function every registered thread calls first; the program
+  hands diag's `register_thread`, so a thread dump takes the job runtime's stacks too.
 
 ## 0.2.2 - 2026-12-10
 

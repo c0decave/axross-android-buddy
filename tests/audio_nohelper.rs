@@ -73,9 +73,13 @@ fn without_the_helper_it_says_why_and_touches_nothing() {
         let dev = s.device.clone().unwrap();
         s.screen.start(&a.jobs, &key, &dev);
     }
+    let frames = axross_android_buddy::diag::frames();
     for _ in 0..10 {
         h.step();
     }
+    // (each frame - logic and ui - is a heartbeat of the GUI-stall
+    // watchdog: src/diag.rs)
+    assert!(axross_android_buddy::diag::frames() >= frames + 20);
     h.get_by_label("Phone audio here").click();
     step_until(&mut h, "refused", |a| {
         a.sessions[&key].screen.audio.state == AudioState::Failed

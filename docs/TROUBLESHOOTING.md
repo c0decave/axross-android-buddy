@@ -5,7 +5,7 @@ Part of the [full README](README-full.md#troubleshooting).
 ## Contents
 
 [The phone keeps disconnecting](#the-phone-keeps-disconnecting) · [What to look at](#what-to-look-at) ·
-[How to send a log](#how-to-send-a-log)
+[How to send a log](#how-to-send-a-log) · [Logs and crash reports](#logs-and-crash-reports)
 
 ## The phone keeps disconnecting
 
@@ -53,3 +53,33 @@ before you send it all the same.
 - Five files of at most 5 MB, mode 0600.
 - Levels: error, warn, info (default), debug, trace - `--log-level LEVEL`, `BUDDY_LOG=LEVEL`,
   `--debug`; `--log-stderr` also to standard error; `--log-paths` adds file paths at trace level.
+
+## Logs and crash reports
+
+- **`crash.log`** lies beside `buddy.log` (0600, moved to `crash.log.1` at 1 MB): a line for every
+  start (version, process id, time, platform), every panic with its place and stack (never the
+  panic's text), and the thread dumps below. Like the log it holds no message, notification or clipboard
+  text, contact names, numbers, typed text or file contents; the home folder is written as `~`.
+- **The window hangs?** Write every thread into `crash.log`; the program goes on. The window's
+  thread comes with its stack, the others with their names, steps (`phases:`) and what they wait
+  on. Only the window's thread is interrupted (macOS: every thread's stack, read while it is held
+  for a moment).
+
+  ```sh
+  kill -USR1 <pid>        # Linux, macOS; pgrep -f axross-android-buddy lists the pids
+  ```
+
+  Windows (PowerShell; every thread by name, without stacks; the pid is in crash.log's start line):
+
+  ```powershell
+  [System.Threading.EventWaitHandle]::OpenExisting('Local\axross-android-buddy-diag-<pid>').Set()
+  ```
+
+- **Watchdog:** a frame that does not end for 5 s, or, after 5 quiet seconds, a frame asked for that
+  does not come within 5 more, writes one such dump by itself and a warning to `buddy.log`, once per
+  hang. `AXROSS_DIAG_STALL_SECS=N` changes the 5 s (`0`: off). A stopped program (Ctrl+Z, a
+  debugger) is not a hang; watching ends when the window closes.
+- **Symbols:** release programs carry none, so a stack shows `axross-android-buddy+0x1a2b3c`. The
+  offsets match a build of the same version with `CARGO_PROFILE_RELEASE_STRIP=false`;
+  `addr2line -f -C -e <that build> 0x1a2b3c` (Linux) or `atos` (macOS) names the functions.
+- Attach `crash.log` to a bug report about a hang or a crash.

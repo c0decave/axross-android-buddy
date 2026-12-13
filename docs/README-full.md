@@ -280,6 +280,9 @@ The details are in [SECURITY.md](../SECURITY.md); in short:
   programs that open the phone's USB connection, and USB autosuspend.
 - **Connection log…** (the `…` menu) says why each phone was lost.
 - **To send a log:** turn on **Debug log**, let it happen, **Open the log folder**.
+- **A hang or a crash:** `crash.log` beside the log has every panic; `kill -USR1 <pid>` writes every
+  thread's state there, and a window stalled for 5 s writes one by itself
+  ([TROUBLESHOOTING](TROUBLESHOOTING.md#logs-and-crash-reports)).
 - More - the commands to check, the log's paths: [TROUBLESHOOTING](TROUBLESHOOTING.md).
 
 ## Building

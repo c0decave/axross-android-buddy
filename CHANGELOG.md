@@ -5,7 +5,7 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## 0.3.0 - 2026-12-13
+## 0.3.0 - 2026-12-14
 
 The Shell tab is a real terminal ([SHELL.md](docs/SHELL.md)): interactive
 PTY sessions in tabs, an emulator of its own, root and app shells. Messages,

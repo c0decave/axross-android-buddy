@@ -24,6 +24,13 @@ Any phone:
 
 - **The AT terminal needs root** (Magisk, for example - see [Boot and root](BOOT-AND-ROOT.md) - or a
   userdebug build whose adbd runs as root). Without it Connect stays off.
+  Why: Android has no API for raw AT and the modem's node is protected by SELinux. With root the
+  channel opens by itself once when the tab is shown (setting; Magisk may ask on the phone); after
+  a failure or Disconnect only a click connects. Without root, **Serial modems (this computer)**
+  (a USB modem, or a phone's USB modem mode such as Samsung's) needs no root on the phone.
+- Catalog **Run**, **Run the category** and profiles land in this terminal and its history as if
+  typed. Entries without a ready invocation come in as a template with `<placeholders>`; a line
+  with placeholders is never sent.
 - With root, buddy relays the phone's own shell (`su -c`, mksh and toybox `cat`) to
   `/dev/umts_router` for one session: nothing installed; refused when another program has the node
   open.

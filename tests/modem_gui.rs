@@ -715,10 +715,7 @@ mod kittest {
             },
         );
         step(&mut h);
-        assert!(
-            h.query_by_label_contains("Without root: the SIMs")
-                .is_some()
-        );
+        assert!(h.query_by_label_contains("Why AT needs root").is_some());
         assert!(
             h.query_all_by_label_contains("Why AT needs root")
                 .next()

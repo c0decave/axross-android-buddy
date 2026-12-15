@@ -1350,16 +1350,6 @@ impl ModemPane {
 
     fn radio(&mut self, ui: &mut Ui) {
         let pal = crate::theme::palette(ui.ctx());
-        if self.root == Some(RootHint::None) {
-            egui::Frame::new()
-                .fill(pal.cool_soft)
-                .inner_margin(egui::Margin::symmetric(6, 3))
-                .corner_radius(3.0)
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(WITHOUT_ROOT).color(pal.ink));
-                });
-        }
         if let Some(e) = &self.info_error {
             error_label(ui, e);
         }
@@ -2215,13 +2205,12 @@ fn gate_label(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 /// Why Connect is off on a phone without root.
-pub const NO_ROOT: &str = "Why AT needs root: Android has no API for raw AT commands, and the modem's device node is protected by SELinux, so only root (su) can open it. Without root the Radio view works (signal, cells, SIMs, operator). To get root: Magisk - buddy's Bootloader and root tab and docs lead through it.";
+pub const NO_ROOT: &str = "Why AT needs root: Android has no API for raw AT commands and the modem's device is protected by SELinux, so only su can open it. Without root the Radio view works: SIMs, operator, network type, signal and cells from Android (no root, no identifier). Root: Magisk.";
 /// Buddy's docs on rooting.
 pub const ROOT_DOCS: &str =
     "https://github.com/c0decave/axross-android-buddy/blob/main/docs/BOOT-AND-ROOT.md#magisk";
 
 /// The Radio view's note on a phone without root.
-pub const WITHOUT_ROOT: &str = "Without root: the SIMs, the operator, the network type, the signal and the registration come from Android (dumpsys and, where the companion offers it, its telephony.info - no root, no identifier). The AT terminal needs root: see above.";
 
 /// The phone's model, SoC, modem and AT transport, and the Pixel table.
 fn model_panel(ui: &mut Ui, s: &Support) {

@@ -35,6 +35,12 @@ pub fn inflate(resource: &[u8]) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("the catalog does not inflate: {e:?}"))
 }
 
+/// Whether a line still holds a `<placeholder>` of a template: such a
+/// line is never sent.
+pub fn has_placeholders(line: &str) -> bool {
+    line.find('<').is_some_and(|i| line[i..].contains('>'))
+}
+
 /// One command of the catalog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -64,6 +70,39 @@ impl Entry {
     /// Whether a profile or a category run may take it as it is.
     pub fn runnable(&self) -> bool {
         !self.invocation.is_empty() && risk::not_offered(&self.invocation).is_none()
+    }
+
+    /// Why buddy never sends this entry (a hard limit), or None.
+    pub fn refused(&self) -> Option<&'static str> {
+        self.not_offered
+            .or_else(|| risk::not_offered(&self.invocation))
+            .or_else(|| risk::not_offered(&self.name))
+    }
+
+    /// An editable line for an entry that cannot run as it is: the
+    /// parameters as `<placeholders>` (from the catalog's argument text),
+    /// never for a refused entry. Not runnable until they are filled in
+    /// ([`has_placeholders`]).
+    pub fn template(&self) -> Option<String> {
+        if self.refused().is_some() || !self.name.to_ascii_uppercase().starts_with("AT") {
+            return None;
+        }
+        let quoted = self
+            .arguments
+            .split('`')
+            .nth(1)
+            .map(str::trim)
+            .unwrap_or_default();
+        let t = if quoted.starts_with('=') {
+            format!("{}{quoted}", self.name)
+        } else if quoted.to_ascii_uppercase().starts_with(&self.name.to_ascii_uppercase()) {
+            quoted.to_owned()
+        } else {
+            format!("{}=<parameters>", self.name)
+        };
+        // (the first form only: `=?` and `?` follow after a semicolon)
+        let t = t.split("; ").next().unwrap_or(&t).trim().to_owned();
+        risk::not_offered(&t).is_none().then_some(t)
     }
 
     /// The text search looks at (lowercase).

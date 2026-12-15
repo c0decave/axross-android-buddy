@@ -270,6 +270,10 @@ setting turns it off:
   and a TXT/JSON export are offered), never written, and boot modes are
   never switched.
 
+The automatic connect (Modem tab; on by default, once per phone, only with root and a supported
+model) only opens the channel: it sends no command, and every command still passes the gate and
+these limits. Run, "Run the category" and profiles use the same path as typing.
+
 A line is checked command by command after the modem's own reading of it
 (blanks outside quotes dropped, `;`-separated commands, and runs like
 `ATE0+GOOGSETNV=...` split), on the window's side, again on the worker,

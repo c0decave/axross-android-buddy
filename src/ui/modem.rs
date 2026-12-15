@@ -180,6 +180,17 @@ pub struct ModemPane {
     pub privacy: bool,
     detecting: bool,
     pub try_unverified: bool,
+    /// Settings: connect the AT channel by itself when the phone has root
+    /// (the App copies it in and out every frame).
+    pub auto_connect: bool,
+    /// The automatic connect was tried for this phone: it never retries
+    /// (after a failure or a Disconnect only a click connects).
+    auto_tried: bool,
+    /// When the automatic connect started (its 60 s deadline).
+    auto_since: Option<Instant>,
+    /// The user asked for the serial modems of this computer (the App
+    /// opens that page and clears this).
+    pub want_serial: bool,
     pub info: Option<ModemInfo>,
     pub info_error: Option<String>,
     info_cancel: Option<Cancel>,
@@ -252,6 +263,10 @@ impl ModemPane {
             privacy: false,
             detecting: false,
             try_unverified: false,
+            auto_connect: true,
+            auto_tried: false,
+            auto_since: None,
+            want_serial: false,
             info: None,
             info_error: None,
             info_cancel: None,
@@ -529,6 +544,22 @@ impl ModemPane {
                     true,
                 );
                 continue;
+            }
+            if body.is_none() && !ussd && buddy_modem::catalog::has_placeholders(line) {
+                self.note(
+                    format!(
+                        "{}: not sent - it still has <placeholders>: fill them in first",
+                        (self.command_masker())(line)
+                    ),
+                    true,
+                );
+                continue;
+            }
+            // (the one history of the terminal: what a click ran is as if
+            // typed; an SMS or a USSD code stays out of it)
+            if body.is_none() && !ussd && !line.is_empty() && self.history_cmds.last() != Some(line) {
+                self.history_cmds.push(line.clone());
+                self.hist_pos = None;
             }
             let r = cat.risk_of(line);
             let mut gate = risk::gate(r, self.research, risk::not_offered(line));
@@ -934,6 +965,11 @@ impl ModemPane {
     }
 
     /// The history as JSON lines (identifiers masked unless asked).
+    /// The terminal's command history (typed or run from a click).
+    pub fn history_cmds(&self) -> &[String] {
+        &self.history_cmds
+    }
+
     pub fn export_jsonl(&self, unmasked: bool) -> String {
         let mut out = String::new();
         for e in &self.entries {
@@ -996,7 +1032,9 @@ impl ModemPane {
             modem::detect(jobs, key.clone(), dev.clone());
         }
         self.rebuild();
+        self.auto_connect_step(jobs, key, dev);
         self.top_bar(ui, Some(key), Some(dev), jobs);
+        self.no_root_card(ui);
         self.research_bar(ui);
         // (tabs inside the page: DESIGN.md 3)
         crate::ui::kit::tabs(
@@ -1088,6 +1126,62 @@ impl ModemPane {
         self.ask_dialog(ui.ctx(), jobs, None);
     }
 
+    /// The automatic connect: once per phone, when the model is supported
+    /// (or tried anyway) and the phone has root; a deadline of 60 s.
+    fn auto_connect_step(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if let (Some(t), Link::Starting) = (self.auto_since, &self.link)
+            && t.elapsed() > Duration::from_secs(60)
+        {
+            self.auto_since = None;
+            self.disconnect();
+            self.link = Link::Ended("no answer within 60 s (su asks on the phone)".into());
+            return;
+        }
+        if !self.auto_connect || self.auto_tried || self.session.is_some() || self.link != Link::Idle
+        {
+            return;
+        }
+        let allowed = match self.support.as_ref().and_then(|s| s.as_ref().ok()).map(|s| &s.verdict)
+        {
+            Some(Verdict::Supported) => true,
+            Some(Verdict::Unverified(_)) => self.try_unverified,
+            _ => false,
+        };
+        if allowed && matches!(self.root, Some(RootHint::Adbd | RootHint::SuInstalled)) {
+            self.auto_tried = true;
+            self.auto_since = Some(Instant::now());
+            self.connect(jobs, Some(key.clone()), Kind::Phone(dev.clone()));
+        }
+    }
+
+    /// Why AT needs root and what works without (once, on a phone without
+    /// root).
+    fn no_root_card(&mut self, ui: &mut Ui) {
+        if self.side != Side::Phone || self.root != Some(RootHint::None) {
+            return;
+        }
+        let pal = crate::theme::palette(ui.ctx());
+        egui::Frame::new()
+            .fill(pal.cool_soft)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .corner_radius(3.0)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(NO_ROOT).color(pal.ink));
+                ui.horizontal_wrapped(|ui| {
+                    ui.hyperlink_to("Root with Magisk (buddy's docs)", ROOT_DOCS);
+                    ui.label("or");
+                    if ui
+                        .button("Serial modem on this computer")
+                        .on_hover_text("A USB modem, or a phone in a USB modem mode (for example Samsung's), needs no root here")
+                        .clicked()
+                    {
+                        self.want_serial = true;
+                    }
+                });
+            });
+    }
+
     fn load_user_file(&mut self, jobs: &Jobs, key: &Option<DeviceKey>) {
         if let Some(p) = self.pending_user_file.take() {
             modem::load_catalog(jobs, key.clone(), Some(std::path::PathBuf::from(p)));
@@ -1118,17 +1212,32 @@ impl ModemPane {
                     model_panel(ui, s);
                 }
             }
-            if self.root == Some(RootHint::None) {
-                ui.colored_label(pal.cool, NO_ROOT);
-            }
         }
         ui.horizontal_wrapped(|ui| {
             match &self.link {
                 Link::Idle => ui.label("AT channel: not connected"),
-                Link::Starting => ui.label("AT channel: starting… (su may ask on the phone)"),
+                Link::Starting => ui.label(if self.auto_since.is_some() {
+                    "AT channel: connecting by itself (the phone has root; su may ask on the phone)…"
+                } else {
+                    "AT channel: starting… (su may ask on the phone)"
+                }),
                 Link::Ready(w) => ui.colored_label(pal.ok, format!("AT channel: {w}")),
-                Link::Ended(w) => ui.colored_label(pal.warn, format!("AT channel: ended ({w})")),
+                Link::Ended(w) => ui.colored_label(
+                    pal.warn,
+                    if self.auto_tried {
+                        format!("AT channel: ended ({w}) - not retried by itself: click Connect to try again")
+                    } else {
+                        format!("AT channel: ended ({w})")
+                    },
+                ),
             };
+            if self.side == Side::Phone {
+                ui.checkbox(
+                    &mut self.auto_connect,
+                    "Connect the AT channel automatically when the phone has root",
+                )
+                .on_hover_text("Once per phone, when the Modem tab opens. After a failure or Disconnect it waits for your click. The hard limits and the gate stay as they are.");
+            }
             if self.session.is_some() {
                 if ui.button("Disconnect").clicked() {
                     self.disconnect();
@@ -1155,6 +1264,8 @@ impl ModemPane {
                             "This phone's modem is not supported for the AT channel (Model and modem says why): the Radio view works without."
                         });
                     if b.clicked() {
+                        self.auto_tried = true;
+                        self.auto_since = None;
                         self.connect(jobs, Some(key.clone()), Kind::Phone(dev.clone()));
                     }
                 }
@@ -1760,6 +1871,7 @@ impl ModemPane {
                         inv.into_iter().map(|c| (c, None)).collect();
                     let src = format!("category {}", self.query.category);
                     self.submit_many(&lines, &src, twin, false);
+                    self.view = View::Terminal;
                 }
             }
             ui.separator();
@@ -1862,26 +1974,45 @@ impl ModemPane {
                             );
                         });
                     let inv = e.invocation.clone();
-                    let runnable = e.runnable();
+                    let refused = e.refused();
+                    let template = if inv.is_empty() { e.template() } else { None };
+                    let connected = matches!(self.link, Link::Ready(_));
                     ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(
-                                !inv.is_empty() && runnable,
-                                egui::Button::new("Into the terminal"),
-                            )
-                            .clicked()
-                        {
-                            self.input = inv.clone();
+                        let into = ui.add_enabled(
+                            refused.is_none() && (!inv.is_empty() || template.is_some()),
+                            egui::Button::new(if inv.is_empty() {
+                                "Template into the terminal"
+                            } else {
+                                "Into the terminal"
+                            }),
+                        );
+                        let into = match (refused, inv.is_empty() && template.is_none()) {
+                            (Some(why), _) => into.on_disabled_hover_text(format!("Never offered (hard limit): {why}")),
+                            (None, true) => into.on_disabled_hover_text("No form of this command is known."),
+                            _ => into.on_hover_text(if inv.is_empty() {
+                                "Puts an editable line with <placeholders> into the input: fill them in, then Send"
+                            } else {
+                                "Puts the command into the input line"
+                            }),
+                        };
+                        if into.clicked() {
+                            self.input = if inv.is_empty() { template.clone().unwrap_or_default() } else { inv.clone() };
                             self.view = View::Terminal;
                         }
-                        if ui
-                            .add_enabled(
-                                !inv.is_empty() && runnable && matches!(self.link, Link::Ready(_)),
-                                egui::Button::new("Run"),
-                            )
-                            .clicked()
-                        {
+                        let can = refused.is_none() && !inv.is_empty() && connected;
+                        let run = ui.add_enabled(can, egui::Button::new("Run"));
+                        let run = if can {
+                            run.on_hover_text("Runs it through the gate; the command and its answer go into the terminal, as if typed")
+                        } else if let Some(why) = refused {
+                            run.on_disabled_hover_text(format!("Never offered (hard limit): {why}"))
+                        } else if inv.is_empty() {
+                            run.on_disabled_hover_text("It needs parameters (or is a read/test form only): put the template into the terminal, fill in the <placeholders>, then Send")
+                        } else {
+                            run.on_disabled_hover_text("Connect the AT channel first (it needs root)")
+                        };
+                        if run.clicked() {
                             self.submit(&inv, "catalog", twin, false);
+                            self.view = View::Terminal;
                         }
                     });
                 });
@@ -2076,10 +2207,12 @@ fn gate_label(ui: &mut Ui, text: &str) -> egui::Response {
 }
 
 /// Why Connect is off on a phone without root.
-pub const NO_ROOT: &str = "No root on this phone: the AT terminal needs root (Magisk, for example) - root support is on buddy's 0.4.0 roadmap. The Radio view works without root.";
+pub const NO_ROOT: &str = "Why AT needs root: Android has no API for raw AT commands, and the modem's device node is protected by SELinux, so only root (su) can open it. Without root the Radio view works (signal, cells, SIMs, operator). To get root: Magisk - buddy's Bootloader and root tab and docs lead through it.";
+/// Buddy's docs on rooting.
+pub const ROOT_DOCS: &str = "https://github.com/c0decave/axross-android-buddy/blob/main/docs/BOOT-AND-ROOT.md#magisk";
 
 /// The Radio view's note on a phone without root.
-pub const WITHOUT_ROOT: &str = "Without root: the SIMs, the operator, the network type, the signal and the registration come from Android (dumpsys and, where the companion offers it, its telephony.info - no root, no identifier). The AT terminal needs root (Magisk, for example): root support is on buddy's 0.4.0 roadmap.";
+pub const WITHOUT_ROOT: &str = "Without root: the SIMs, the operator, the network type, the signal and the registration come from Android (dumpsys and, where the companion offers it, its telephony.info - no root, no identifier). The AT terminal needs root: see above.";
 
 /// The phone's model, SoC, modem and AT transport, and the Pixel table.
 fn model_panel(ui: &mut Ui, s: &Support) {

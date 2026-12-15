@@ -5,6 +5,21 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased
+
+### Modem
+
+- **Automatic AT connect:** a phone with root and a supported model opens the AT channel by itself
+  once when the Modem tab is shown (setting, on by default); never retried after a failure or
+  Disconnect; 60 s deadline; the gate and the hard limits are unchanged.
+- **One transcript:** Catalog Run, Run the category and profiles land in the AT terminal and its
+  history as if typed (masking kept); the view switches to the terminal.
+- **Templates:** entries without an invocation go into the terminal as an editable line with
+  `<placeholders>`; Run is off for them (tooltip), a line with placeholders is never sent;
+  refused entries name their hard limit in the tooltip.
+- **Without root:** one card says why AT needs root (no Android API, SELinux), what works (Radio),
+  how to get root (Magisk docs) and offers the serial modems of this computer.
+
 ## 0.3.0 - 2026-12-14
 
 The Shell tab is a real terminal ([SHELL.md](docs/SHELL.md)): interactive

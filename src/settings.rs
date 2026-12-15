@@ -115,6 +115,8 @@ pub struct Settings {
     /// known one-to-one conversation goes on Enter without the check -
     /// groups and new numbers always ask (0.2.0).
     pub send_check_known: bool,
+    /// Modem tab: connect the AT channel by itself when the phone has root.
+    pub at_autoconnect: bool,
     /// Messages: Enter sends (after the check); off: Ctrl+Enter sends and
     /// Enter is a new line.
     pub enter_sends_sms: bool,
@@ -297,6 +299,7 @@ impl Default for Settings {
             last_phone: None,
             last_page: None,
             send_check_known: true,
+            at_autoconnect: true,
             enter_sends_sms: true,
             pinned: std::collections::BTreeMap::new(),
             sims: std::collections::BTreeMap::new(),

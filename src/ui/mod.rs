@@ -763,8 +763,10 @@ impl App {
             Event::AdbStart(n) => {
                 use crate::adbstart::Note;
                 if let Note::Started = n {
-                    self.conn_log
-                        .push(None, "Started the ADB server (adb start-server).".to_owned());
+                    self.conn_log.push(
+                        None,
+                        "Started the ADB server (adb start-server).".to_owned(),
+                    );
                 }
                 self.adb_note = match n {
                     Note::Running | Note::Started => None,

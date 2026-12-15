@@ -201,8 +201,16 @@ fn cancel_ends_the_wait_at_once() {
 fn a_failing_adb_says_so_and_a_silent_one_too() {
     let _g = clean_env();
     let f = Fake::new("fail", "fail");
-    let out = adbstart::ensure(&server_on(free_port()), &cfg(Some(&f.adb)), &Cancel::new(), SHORT);
-    assert!(matches!(&out, Outcome::Failed(w) if w.contains("code 1")), "{out:?}");
+    let out = adbstart::ensure(
+        &server_on(free_port()),
+        &cfg(Some(&f.adb)),
+        &Cancel::new(),
+        SHORT,
+    );
+    assert!(
+        matches!(&out, Outcome::Failed(w) if w.contains("code 1")),
+        "{out:?}"
+    );
     let f = Fake::new("silent", "silent");
     let out = adbstart::ensure(
         &server_on(free_port()),
@@ -210,7 +218,10 @@ fn a_failing_adb_says_so_and_a_silent_one_too() {
         &Cancel::new(),
         Duration::from_secs(3),
     );
-    assert!(matches!(&out, Outcome::Failed(w) if w.contains("nothing answers")), "{out:?}");
+    assert!(
+        matches!(&out, Outcome::Failed(w) if w.contains("nothing answers")),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -222,7 +233,12 @@ fn no_adb_found_says_where_it_looked_and_how_to_install() {
     }
     // (a path that is no file is no adb either)
     let gone = std::env::temp_dir().join("buddy-no-such-adb");
-    let out = adbstart::ensure(&server_on(free_port()), &cfg(Some(&gone)), &Cancel::new(), SHORT);
+    let out = adbstart::ensure(
+        &server_on(free_port()),
+        &cfg(Some(&gone)),
+        &Cancel::new(),
+        SHORT,
+    );
     assert_eq!(out, Outcome::NotFound);
     let t = adbstart::not_found_text();
     for w in [
@@ -262,7 +278,10 @@ fn an_older_server_is_used_not_restarted() {
     st.running(0x1f, &mut |n| said.push(n));
     assert_eq!(said, vec![Note::Older(0x1f)], "said once");
     assert!(f.calls().is_empty());
-    assert_eq!(s.requests().iter().filter(|r| r.contains("kill")).count(), 0);
+    assert_eq!(
+        s.requests().iter().filter(|r| r.contains("kill")).count(),
+        0
+    );
 }
 
 #[test]
@@ -276,7 +295,10 @@ fn the_setting_off_starts_nothing() {
     assert!(f.calls().is_empty());
     // the Starter too
     let mut said = Vec::new();
-    let mut st = Starter::new(Shared::new(false, Some(f.adb.clone())), server_on(free_port()));
+    let mut st = Starter::new(
+        Shared::new(false, Some(f.adb.clone())),
+        server_on(free_port()),
+    );
     st.step(&Cancel::new(), &mut |n| said.push(n));
     assert!(said.is_empty() && f.calls().is_empty());
 }
@@ -293,7 +315,10 @@ fn the_starter_says_each_thing_once_and_waits_between_tries() {
         st.step(&Cancel::new(), &mut |n| said.push(n));
     }
     assert_eq!(f.calls().len(), 1, "one try, then quiet");
-    assert!(matches!(said.as_slice(), [Note::Starting, Note::Failed(_)]), "{said:?}");
+    assert!(
+        matches!(said.as_slice(), [Note::Starting, Note::Failed(_)]),
+        "{said:?}"
+    );
     // a new path (a change in the settings) is tried at once
     let g = Fake::new("once2", "");
     shared.set(true, Some(g.adb.clone()));
@@ -325,7 +350,11 @@ fn no_shell_and_nothing_killed() {
     ] {
         assert!(!code.contains(bad), "{bad} in src/adbstart.rs");
     }
-    assert_eq!(code.matches(".arg(").count(), 1, "one argument: start-server");
+    assert_eq!(
+        code.matches(".arg(").count(),
+        1,
+        "one argument: start-server"
+    );
     assert!(code.contains(".arg(\"start-server\")"));
     assert!(code.contains("Stdio::null()"));
 }
@@ -343,7 +372,11 @@ fn the_window_never_waits_for_the_start() {
     let ctx = egui::Context::default();
     let t = Instant::now();
     let mut app = App::new(&ctx, Adb::new(server_on(port)), std::env::temp_dir());
-    assert!(t.elapsed() < Duration::from_millis(1500), "App::new {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_millis(1500),
+        "App::new {:?}",
+        t.elapsed()
+    );
     let raw = || egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -356,10 +389,11 @@ fn the_window_never_waits_for_the_start() {
     let mut saw = false;
     while begin.elapsed() < Duration::from_secs(4) {
         let t = Instant::now();
-        let _ = ctx.run_ui(raw(), |ui| {
+        let mut out = ctx.run_ui(raw(), |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
         });
+        out.textures_delta.clear();
         worst = worst.max(t.elapsed());
         saw |= app.adb_note == Some(Note::Starting);
         std::thread::sleep(Duration::from_millis(20));
@@ -373,7 +407,11 @@ fn the_window_never_waits_for_the_start() {
     assert_eq!(f.calls(), vec![format!("start-server port={port}")]);
     let t = Instant::now();
     drop(app);
-    assert!(t.elapsed() < Duration::from_secs(3), "closing waited {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_secs(3),
+        "closing waited {:?}",
+        t.elapsed()
+    );
 }
 
 #[test]
@@ -391,7 +429,7 @@ fn the_window_connects_after_the_start() {
     let begin = Instant::now();
     while app.server_down.is_some() || !app.have_list {
         assert!(begin.elapsed() < Duration::from_secs(12), "no list");
-        let _ = ctx.run_ui(
+        let mut out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -404,6 +442,7 @@ fn the_window_connects_after_the_start() {
                 app.ui(ui);
             },
         );
+        out.textures_delta.clear();
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(f.calls().len(), 1);
@@ -424,4 +463,32 @@ fn a_window_on_another_address_never_starts_adb() {
     std::thread::sleep(Duration::from_millis(1500));
     assert!(f.calls().is_empty());
     drop(app);
+}
+
+#[test]
+fn the_window_says_where_it_looked_when_no_adb_is_found() {
+    let _g = clean_env();
+    if adbstart::locate(None).is_some() {
+        return;
+    }
+    let port = free_port();
+    // SAFETY: see clean_env
+    unsafe { std::env::set_var("ANDROID_ADB_SERVER_PORT", port.to_string()) };
+    let ctx = egui::Context::default();
+    let mut app = App::new(&ctx, Adb::new(server_on(port)), std::env::temp_dir());
+    let begin = Instant::now();
+    while app.adb_note != Some(Note::NotFound) {
+        assert!(
+            begin.elapsed() < Duration::from_secs(8),
+            "{:?}",
+            app.adb_note
+        );
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(app.server_down.is_some());
 }

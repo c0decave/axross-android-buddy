@@ -34,8 +34,8 @@ fn unknown_option(args: &[String]) -> Option<&str> {
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "-f" | "--foreground" | "--no-adb-autostart" | "--debug" | "--log-stderr" | "--log-paths" | "-V"
-            | "--version" | "-h" | "--help" => {}
+            "-f" | "--foreground" | "--no-adb-autostart" | "--debug" | "--log-stderr"
+            | "--log-paths" | "-V" | "--version" | "-h" | "--help" => {}
             "--log-level" => i += 1,
             a if a.starts_with("--log-level=") || a.starts_with("-psn_") => {}
             a => return Some(a),

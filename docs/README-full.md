@@ -72,6 +72,10 @@ The live view with input, messages, the clipboard and notifications need the axr
 
 ## Several phones
 
+- **The ADB server starts by itself** when none runs (`adb start-server` on the configured port, from
+  platform-tools found in safe places or the path you choose; never touches another tool's server;
+  off with Settings → Advanced or `--no-adb-autostart`) - see [PHONES](PHONES.md#the-adb-server).
+
 - Each phone is kept apart by its ADB transport; two phones with one serial stay two (marked red).
 - Each has a colour and a name: model plus a short hash of its serial (`Pixel 7 · #3fa2`).
 - **Act on N checked phone(s)…** (0.2.0): install, push, screenshot or restart on several at once, a

@@ -4,8 +4,28 @@ Part of the [full README](README-full.md#several-phones).
 
 ## Contents
 
-[Several phones](#several-phones) · [Act on several phones](#act-on-several-phones) ·
+[The ADB server](#the-adb-server) · [Several phones](#several-phones) · [Act on several phones](#act-on-several-phones) ·
 [Wireless](#wireless)
+
+## The ADB server
+
+- Started for you: when no ADB server answers on this computer's adb port (5037, or
+  `ANDROID_ADB_SERVER_PORT` / `ADB_SERVER_SOCKET`), at the start and whenever the connection is lost, the
+  program runs `adb start-server` on that port. The status line says "Starting the ADB server…"; the
+  window never waits for it (a worker, a 10 s deadline, then the error is shown).
+- Only when nothing listens. A server that answers - another tool's, even an older version - is used as
+  it is, never restarted or stopped (`adb kill-server` is never run).
+- `adb` is looked for like `fastboot`: the path chosen in Settings → Advanced → ADB server (or
+  `BUDDY_ADB`), the absolute folders of `PATH`, the Android SDK's `platform-tools`
+  (`ANDROID_HOME`, `ANDROID_SDK_ROOT`), Homebrew's folders (macOS) and `~/Android/Sdk`. Never the current folder.
+- None found: the page says where it looked and how to install it - Debian/Ubuntu `sudo apt install adb`,
+  Fedora `sudo dnf install android-tools`, Arch `sudo pacman -S android-tools`, macOS
+  `brew install android-platform-tools`, Windows `winget install Google.PlatformTools` - and has
+  **Choose adb…** for its path. Nothing is downloaded by itself.
+- Off: Settings → Advanced → **Start the ADB server automatically**, or `--no-adb-autostart` for one run.
+  Then start it yourself (`adb start-server`).
+- Started with no pipes and no shell (on Windows without a console window): its output never reaches
+  the terminal, and it keeps running after the program closes, as adb does.
 
 ## Several phones
 

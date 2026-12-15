@@ -64,13 +64,13 @@ impl Shared {
     }
 
     pub fn get(&self) -> Config {
-        self.0.lock().map(|c| c.clone()).unwrap_or_default()
+        self.0.lock().map(|c| c.clone()).unwrap_or_default() // gui-ok: held for a copy only, by either side
     }
 
     /// Sets the settings' values (a change bumps the generation).
     pub fn set(&self, enabled: bool, path: Option<PathBuf>) {
         let enabled = enabled && !off_for_run();
-        if let Ok(mut c) = self.0.lock()
+        if let Ok(mut c) = self.0.lock() // gui-ok: held for a copy only, by either side
             && (c.enabled != enabled || c.path != path)
         {
             c.enabled = enabled;
@@ -107,6 +107,7 @@ pub enum Probe {
     Nothing,
 }
 
+// gui-worker: only the Hub's thread (and tests) call it
 pub fn probe(server: &Server, cancel: &Cancel) -> Probe {
     match TcpStream::connect_timeout(&server.addr, Duration::from_secs(3)) {
         Ok(c) => drop(c),
@@ -183,8 +184,22 @@ pub fn ensure(server: &Server, cfg: &Config, cancel: &Cancel, deadline: Duration
     run_start(&adb, server, cancel, deadline)
 }
 
+// gui-worker: only the Hub's thread (and tests) call it
 fn command(program: &Path, port: u16) -> Command {
     let mut c = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // (its own group: ^C in the terminal buddy came from is not its)
+        c.process_group(0);
+    }
     // (the one argument, and the port as the server is named - nothing
     // else is passed on)
     c.arg("start-server")
@@ -195,22 +210,10 @@ fn command(program: &Path, port: u16) -> Command {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // (its own group: ^C in the terminal buddy came from is not its)
-        c.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-    }
     c
 }
 
+// gui-worker: only the Hub's thread (and tests) call it
 fn run_start(adb: &Path, server: &Server, cancel: &Cancel, deadline: Duration) -> Outcome {
     let start = Instant::now();
     let mut child = match command(adb, server.addr.port()).spawn() {
@@ -317,10 +320,8 @@ impl Starter {
             return;
         }
         // (the page's line first: the probe and the start take a moment)
-        if let Probe::Nothing = probe(&self.server, cancel) {
-            if locate(cfg.path.as_deref()).is_some() {
-                self.say(Note::Starting, say);
-            }
+        if probe(&self.server, cancel) == Probe::Nothing && locate(cfg.path.as_deref()).is_some() {
+            self.say(Note::Starting, say);
         }
         match ensure(&self.server, &cfg, cancel, DEADLINE) {
             Outcome::Running(v) => self.running(v, say),
@@ -354,4 +355,3 @@ impl Starter {
 pub fn is_configured(server: &Server) -> bool {
     Server::from_env().is_ok_and(|s| s == *server)
 }
-

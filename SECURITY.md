@@ -408,7 +408,15 @@ typed text, no file contents; the home folder is written as `~`.
   127.0.0.1:5037 first, and the program cannot tell whose server answers:
   file transfers and shell output would go through it. The companion's
   sessions stay safe (the token proves both sides). On a shared computer,
-  start your adb server before the program.
+  start your adb server before the program. When none answers, the
+  program starts one itself (docs/PHONES.md): `adb start-server` on the
+  same loopback port, only when nothing listens, never `kill-server`,
+  never a server of another tool restarted. The adb program is taken
+  only from the chosen path or the absolute `PATH` entries, the SDK, the
+  Homebrew and the usual home folders - never the current folder - and
+  run by path, not by a shell, with the one argument `start-server`, the
+  port as its only environment change, stdio on null and a 10 s deadline.
+  `--no-adb-autostart` or the setting turns it off.
 - Over Wi-Fi with legacy `adb tcpip` / `adb connect`, everything - the
   screen, SMS, typed text, the clipboard - crosses the network
   unencrypted (the companion's protocol authenticates, it does not

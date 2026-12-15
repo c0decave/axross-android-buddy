@@ -215,6 +215,20 @@ The live view with input, messages, the clipboard and notifications need the axr
 
 - **Without root:** SIMs, operator, network type, signal with a history, cells.
 - **The AT terminal** (root) on Pixels 6 to 8; Pixel 9 unverified; the model decides.
+- **Why root:** Android has no API for raw AT commands and the modem's device node is protected by
+  SELinux, so only `su` can open it. A phone without root gets one short card saying so, with the
+  way there (Magisk, [BOOT-AND-ROOT](BOOT-AND-ROOT.md#magisk)) and a button to **Serial modems
+  (this computer)**: a USB modem, or a phone's own USB modem mode (Samsung's, for example), needs
+  no root on the phone.
+- **Automatic connect:** with root (and a supported model) the AT channel opens by itself once
+  when the tab is shown (setting "Connect the AT channel automatically when the phone has root",
+  on by default; Magisk may ask on the phone). After a failure or Disconnect it waits for your
+  click; it gives up after 60 s.
+- **One transcript:** Run in the Catalog, "Run the category" and the profiles put each command and
+  its answer into the AT terminal and its history, as if typed (masking unchanged), and switch
+  to it. Entries without a ready invocation come in as an editable template with
+  `<placeholders>` ("Template into the terminal"); a line with placeholders is never sent.
+  Refused entries keep both buttons off, with the hard limit as the tooltip.
 - **The gate:** sensitive answers hidden, risky commands asked; identity and NV writes are never sent.
 - More - the Pixel table, Research Mode: [MODEM](MODEM.md),
   [SECURITY](../SECURITY.md#the-modems-hard-limits).

@@ -2298,6 +2298,7 @@ impl App {
                         accept: s.screen.accept,
                     });
                 s.modem.set_privacy(s.messages.privacy);
+                s.modem.auto_connect = self.settings.at_autoconnect;
                 s.modem.ui(
                     ui,
                     &jobs,
@@ -2307,7 +2308,11 @@ impl App {
                     &s.files.local_path,
                     twin_now,
                     trust,
-                )
+                );
+                self.settings.at_autoconnect = s.modem.auto_connect;
+                if std::mem::take(&mut s.modem.want_serial) {
+                    self.pc_modem_shown = true;
+                }
             }
             Tab::Certs => s.certs.ui(ui, &jobs, &key, &dev, &mut ask),
             Tab::Files => {

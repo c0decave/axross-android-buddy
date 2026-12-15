@@ -629,6 +629,10 @@ mod kittest {
     }
 
     fn harness(addr: std::net::SocketAddr) -> Harness<'static, State> {
+        harness_auto(addr, false)
+    }
+
+    fn harness_auto(addr: std::net::SocketAddr, auto: bool) -> Harness<'static, State> {
         Harness::builder()
             .with_size([1300.0, 900.0])
             .allow_missing_glyphs()
@@ -639,7 +643,10 @@ mod kittest {
                             ui.ctx(),
                             Adb::new(Server::new(addr).unwrap()),
                             std::env::temp_dir(),
-                            Default::default(),
+                            axross_android_buddy::settings::Settings {
+                                at_autoconnect: auto,
+                                ..Default::default()
+                            },
                         )
                     });
                     app.logic(ui.ctx());
@@ -708,12 +715,9 @@ mod kittest {
             },
         );
         step(&mut h);
+        assert!(h.query_by_label_contains("Why AT needs root").is_some());
         assert!(
-            h.query_by_label_contains("Without root: the SIMs")
-                .is_some()
-        );
-        assert!(
-            h.query_all_by_label_contains("0.4.0 roadmap")
+            h.query_all_by_label_contains("Why AT needs root")
                 .next()
                 .is_some()
         );
@@ -802,6 +806,207 @@ mod kittest {
             }
             assert!(t.elapsed() < Duration::from_secs(20), "the catalog listed");
         }
+    }
+    fn modem<'a>(h: &'a Harness<'static, State>) -> &'a ModemPane {
+        &h.state()
+            .as_ref()
+            .unwrap()
+            .sessions
+            .values()
+            .next()
+            .unwrap()
+            .modem
+    }
+
+    fn modem_mut<'a>(h: &'a mut Harness<'static, State>) -> &'a mut ModemPane {
+        &mut h
+            .state_mut()
+            .as_mut()
+            .unwrap()
+            .sessions
+            .values_mut()
+            .next()
+            .unwrap()
+            .modem
+    }
+
+    fn open_modem(f: &FakeServer, auto: bool) -> Harness<'static, State> {
+        state_dir();
+        let mut h = harness_auto(f.addr, auto);
+        until(&mut h, Duration::from_secs(10), "opened", |h| {
+            h.state().as_ref().is_some_and(|a| {
+                a.sessions
+                    .values()
+                    .next()
+                    .is_some_and(|s| s.device.is_some())
+            })
+        });
+        h.get_by_label("Modem/AT").click();
+        h
+    }
+
+    fn connected_auto(f: &FakeServer) -> Harness<'static, State> {
+        f.add_phone("AUTO7", pixel(FakeModem::pixel()));
+        let mut h = open_modem(f, true);
+        until(&mut h, Duration::from_secs(30), "auto-connected", |h| {
+            matches!(modem(h).link, Link::Ready(_)) && modem(h).catalog.is_some()
+        });
+        h
+    }
+
+    fn select(h: &mut Harness<'static, State>, name: &str) {
+        let n = name.to_owned();
+        let i = modem(h)
+            .catalog
+            .as_ref()
+            .unwrap()
+            .entries
+            .iter()
+            .position(|e| e.name == n)
+            .unwrap();
+        let m = modem_mut(h);
+        m.view = View::Catalog;
+        m.selected = Some(i);
+        step(h);
+        step(h);
+    }
+
+    #[test]
+    fn a_rooted_phone_connects_the_at_channel_by_itself() {
+        let f = FakeServer::start();
+        let h = connected_auto(&f);
+        assert!(modem(&h).root.is_some());
+    }
+
+    #[test]
+    fn no_automatic_connect_without_root_or_when_switched_off_or_after_disconnect() {
+        // no root: nothing connects, the card says why, serial is offered
+        let f = FakeServer::start();
+        let mut p = pixel(FakeModem::pixel());
+        p.su = false;
+        f.add_phone("NOROOT2", p);
+        let mut h = open_modem(&f, true);
+        until(&mut h, Duration::from_secs(20), "root hint", |h| {
+            modem(h).root.is_some() && modem(h).catalog.is_some()
+        });
+        for _ in 0..40 {
+            step(&mut h);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(modem(&h).link, Link::Idle);
+        assert!(h.query_by_label_contains("Why AT needs root").is_some());
+        assert!(h.query_by_label_contains("SELinux").is_some());
+        h.get_by_label("Serial modem on this computer").click();
+        step(&mut h);
+        step(&mut h);
+        assert!(h.state().as_ref().unwrap().pc_modem_shown);
+        // switched off: a rooted phone stays idle
+        let f2 = FakeServer::start();
+        f2.add_phone("OFF7", pixel(FakeModem::pixel()));
+        let mut h = open_modem(&f2, false);
+        until(&mut h, Duration::from_secs(20), "root hint", |h| {
+            modem(h).root.is_some() && modem(h).support.is_some()
+        });
+        for _ in 0..40 {
+            step(&mut h);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(modem(&h).link, Link::Idle);
+        // a Disconnect is not undone by itself
+        let f3 = FakeServer::start();
+        let mut h = connected_auto(&f3);
+        modem_mut(&mut h).disconnect();
+        for _ in 0..40 {
+            step(&mut h);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(matches!(modem(&h).link, Link::Ended(_)));
+        assert!(modem(&h).session.is_none());
+    }
+
+    #[test]
+    fn catalog_run_lands_in_the_transcript_and_the_history_masked() {
+        let f = FakeServer::start();
+        let mut h = connected_auto(&f);
+        select(&mut h, "AT+CSQ");
+        h.get_by_label("Run").click();
+        until(&mut h, Duration::from_secs(10), "answer", |h| {
+            modem(h)
+                .entries
+                .iter()
+                .any(|e| e.command == "AT+CSQ" && e.response.is_some())
+        });
+        assert_eq!(modem(&h).view, View::Terminal);
+        assert_eq!(
+            modem(&h).history_cmds().last().map(String::as_str),
+            Some("AT+CSQ")
+        );
+        // a sensitive one: its answer stays masked in the transcript
+        select(&mut h, "AT+CGSN");
+        h.get_by_label("Run").click();
+        until(&mut h, Duration::from_secs(10), "answer", |h| {
+            modem(h)
+                .entries
+                .iter()
+                .any(|e| e.command == "AT+CGSN" && e.response.is_some())
+        });
+        let m = modem(&h);
+        let i = m
+            .entries
+            .iter()
+            .rposition(|e| e.command == "AT+CGSN")
+            .unwrap();
+        assert!(!m.entry_text(i).contains(buddy_fake::modem::IMEI));
+        assert!(m.history_cmds().contains(&"AT+CGSN".to_owned()));
+    }
+
+    #[test]
+    fn a_template_goes_in_with_placeholders_and_is_never_sent_as_it_is() {
+        let f = FakeServer::start();
+        let mut h = connected_auto(&f);
+        select(&mut h, "AT+CGDCONT");
+        assert!(
+            h.get_by_label("Run").accesskit_node().is_disabled(),
+            "no invocation: Run is off"
+        );
+        h.get_by_label("Template into the terminal").click();
+        step(&mut h);
+        step(&mut h);
+        let m = modem(&h);
+        assert_eq!(m.view, View::Terminal);
+        assert!(m.input.starts_with("AT+CGDCONT=<cid>"), "{}", m.input);
+        assert!(buddy_modem::catalog::has_placeholders(&m.input));
+        // sending it as it is: refused with a note, nothing queued
+        let line = m.input.clone();
+        let before = m.entries.len();
+        modem_mut(&mut h).submit(&line, "typed", false, false);
+        let m = modem(&h);
+        assert!(m.entries.len() > before);
+        assert!(m.entries.iter().all(|e| e.job == 0 || e.command != line));
+    }
+
+    #[test]
+    fn refused_entries_stay_refused() {
+        let f = FakeServer::start();
+        let mut h = connected_auto(&f);
+        select(&mut h, "AT+GOOGSETNV");
+        assert!(h.get_by_label("Run").accesskit_node().is_disabled());
+        let b = h
+            .query_all_by_label_contains("into the terminal")
+            .next()
+            .unwrap();
+        assert!(b.accesskit_node().is_disabled());
+        // not by hand either
+        modem_mut(&mut h).submit("AT+GOOGSETNV=1,2", "typed", false, false);
+        for _ in 0..10 {
+            step(&mut h);
+        }
+        assert!(
+            modem(&h)
+                .entries
+                .iter()
+                .all(|e| e.job == 0 || !e.command.contains("GOOGSETNV"))
+        );
     }
 }
 

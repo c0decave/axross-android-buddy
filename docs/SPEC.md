@@ -602,7 +602,7 @@ Shannon modems):
   (MediaTek), the Qualcomm Pixels (QMI) and the Pixel Tablet (no modem): not supported, each with
   its reason. Another phone with the node is "unverified". Android 10-17. Root is looked for
   without asking (`id -u`, `which su`; `su` itself runs only at Connect): without it the tab says
-  the AT terminal needs root (Magisk; on the 0.4.0 roadmap) and the Radio view is what works.
+  the AT terminal needs root (Magisk) and the Radio view is what works.
 - **Serial modems on this computer:** `/dev/ttyACM*`, `/dev/ttyUSB*`, `/dev/cu.*`, `COMn`, raw
   termios / Win32 (libc and windows-sys, already in the lock), exclusive; vendor presets
   (3GPP 27.007/27.005, Quectel, Sierra, Huawei, MediaTek, Google) - reads only.

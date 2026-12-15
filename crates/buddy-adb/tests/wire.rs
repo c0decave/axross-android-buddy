@@ -409,3 +409,39 @@ fn a_stream_timeout_leaves_other_streams_alone() {
         b"still\n"
     );
 }
+
+/// `stat_many` answers as one `stat` each (past one batch of 32; found,
+/// missing, in order), on a v2 and on a v1 phone, and the connection is
+/// still usable after.
+#[test]
+fn stat_many_matches_stat() {
+    let f = FakeServer::start();
+    let id = f.add_phone("S1", Phone::default());
+    let a = adb(&f);
+    let t = transport("S1", id);
+    let mut paths: Vec<Vec<u8>> = Vec::new();
+    for v1 in [false, true] {
+        if v1 {
+            f.phone(id).lock().unwrap().features = "shell_v2".into();
+        }
+        let feats = a.features(&t, &ctl()).unwrap();
+        let mut s = Sync::open(&a, &t, &feats, &ctl()).unwrap();
+        if paths.is_empty() {
+            for i in 0..70 {
+                let p = format!("/sdcard/Download/m{i}").into_bytes();
+                if i % 3 != 0 {
+                    s.send(&p, 0o644, 7, &mut &b"abc"[..], &mut |_| {}).unwrap();
+                }
+                paths.push(p);
+            }
+        }
+        let refs: Vec<&[u8]> = paths.iter().map(|p| p.as_slice()).collect();
+        let many = s.stat_many(&refs).unwrap();
+        assert_eq!(many.len(), 70);
+        for (p, m) in paths.iter().zip(&many) {
+            assert_eq!(&s.stat(p).unwrap(), m, "v1={v1}");
+        }
+        assert!(many[0].is_none() && many[1].is_some());
+        assert!(s.usable());
+    }
+}

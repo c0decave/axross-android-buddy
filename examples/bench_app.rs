@@ -18,6 +18,7 @@ use buddy_fake::{FakeServer, Node, Phone};
 
 const IDLE: Duration = Duration::from_secs(5);
 const BIG: usize = 64 << 20;
+const SMALL: usize = 2000;
 
 fn main() {
     let dir = std::env::temp_dir().join(format!("buddy-bench-app-{}", std::process::id()));
@@ -42,6 +43,13 @@ fn main() {
         .files
         .insert(b"/sdcard/big.bin".to_vec(), Node::file(&big));
     phone.files.insert(b"/sdcard/up".to_vec(), Node::dir());
+    phone.files.insert(b"/sdcard/small".to_vec(), Node::dir());
+    for i in 0..SMALL {
+        phone.files.insert(
+            format!("/sdcard/small/f{i:04}.dat").into_bytes(),
+            Node::file(&vec![i as u8; 4096]),
+        );
+    }
     let phone = phone.with_companion(buddy_fake::FakeCompanion {
         fps: 30,
         ..buddy_fake::FakeCompanion::new()
@@ -161,6 +169,30 @@ fn main() {
     )
     .unwrap();
     let push = BIG as f64 / (1 << 20) as f64 / t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    buddy_device::transfer::pull(
+        &dev,
+        b"/sdcard/small",
+        &into,
+        buddy_device::transfer::Conflict::Overwrite,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let small_pull = SMALL as f64 / t.elapsed().as_secs_f64();
+    let t = Instant::now();
+    buddy_device::transfer::push(
+        &dev,
+        &into.join("small"),
+        b"/sdcard/up",
+        buddy_device::transfer::Conflict::Overwrite,
+        &cancel,
+        &mut |_| {},
+    )
+    .unwrap();
+    let small_push = SMALL as f64 / t.elapsed().as_secs_f64();
+    println!("| pull {SMALL} files of 4 KiB | {small_pull:.0} files/s |");
+    println!("| push {SMALL} files of 4 KiB | {small_push:.0} files/s |");
     println!("| pull 64 MiB | {pull:.0} MiB/s |");
     println!("| push 64 MiB | {push:.0} MiB/s |");
     // the live view running while another tab is shown: what it costs the

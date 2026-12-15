@@ -580,7 +580,14 @@ fn one(
             mtime,
             collided,
         } => {
-            let target = sync.stat(&dst).map_err(sync_err)?;
+            let stamp = mtime.clamp(0, u32::MAX as i64);
+            let part = remote_part(&dst, size, stamp);
+            // (the target and its part file asked in one round trip)
+            let mut both = sync
+                .stat_many(&[dst.as_slice(), part.as_slice()])
+                .map_err(sync_err)?;
+            let part_st = both.pop().flatten();
+            let target = both.pop().flatten();
             if let Some(st) = target
                 && st.is_dir()
             {
@@ -597,12 +604,10 @@ fn one(
                 });
                 return Ok(());
             }
-            let stamp = mtime.clamp(0, u32::MAX as i64);
-            let part = remote_part(&dst, size, stamp);
             // a part of this very file uploaded whole by an earlier run (the
             // cable went before its rename): put in place, not uploaded
             // again (chaos BUG-05)
-            let whole = match sync.stat(&part).map_err(sync_err)? {
+            let whole = match part_st {
                 Some(st) => !st.is_dir() && sync.size_is(st.size, size) && st.mtime == stamp,
                 None => false,
             };
@@ -690,14 +695,21 @@ fn finish_renames(
         *sync = Sync::open(&dev.adb, &dev.t, &dev.features, ctl)?;
     }
     let mut left = Vec::new();
+    // (every target and part file asked together: a few round trips)
+    let paths: Vec<&[u8]> = renames
+        .iter()
+        .flat_map(|p| [p.dst.as_slice(), p.part.as_slice()])
+        .collect();
+    let stats = sync.stat_many(&paths)?;
+    drop(paths);
     for (k, p) in renames.drain(..).enumerate() {
         // (a v1 server's sizes are 32 bits: compared so - 012-correctness F7)
-        let placed = match sync.stat(&p.dst)? {
+        let placed = match &stats[2 * k] {
             Some(st) => sync.size_is(st.size, p.size),
             None => false,
         };
         let mine = said.contains(format!("{mark}-{k}").as_bytes());
-        let done = placed && mine && sync.stat(&p.part)?.is_none();
+        let done = placed && mine && stats[2 * k + 1].is_none();
         if !done {
             let shown = buddy_adb::text::show_bytes(&p.dst, 200);
             if !opts.keep_going {

@@ -199,8 +199,56 @@ impl Sync {
         }))
     }
 
+    /// `stat` of every path, the requests sent a batch at a time and the
+    /// answers read after (one round trip a batch, not one a path). A
+    /// v1 server (whose symlink answer takes a second ask) is asked one
+    /// by one; an error ends the connection's use, as a half-read batch
+    /// cannot be told from its end.
+    pub fn stat_many(&mut self, paths: &[&[u8]]) -> Result<Vec<Option<FileStat>>> {
+        const BATCH: usize = 32;
+        if !self.v2 {
+            return paths.iter().map(|p| self.stat(p)).collect();
+        }
+        let mut out = Vec::with_capacity(paths.len());
+        for chunk in paths.chunks(BATCH) {
+            for p in chunk {
+                check_path(p)?;
+            }
+            let mut msg = Vec::new();
+            for p in chunk {
+                msg.extend_from_slice(b"STA2");
+                msg.extend_from_slice(&(p.len() as u32).to_le_bytes());
+                msg.extend_from_slice(p);
+            }
+            if self.broken {
+                return Err(AdbError::Protocol("the sync connection is broken".into()));
+            }
+            if let Err(e) = self.conn.write_all(&msg) {
+                self.broken = true;
+                return Err(e);
+            }
+            for _ in chunk {
+                let r = self.read_stat_v2(b"STA2");
+                match r {
+                    Ok(st) => out.push(st),
+                    Err(e) => {
+                        // (not clean: later answers may still be coming)
+                        self.clean_error = false;
+                        self.broken = true;
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
     fn stat_v2(&mut self, id: &[u8; 4], path: &[u8]) -> Result<Option<FileStat>> {
         self.request(id, path)?;
+        self.read_stat_v2(id)
+    }
+
+    fn read_stat_v2(&mut self, id: &[u8; 4]) -> Result<Option<FileStat>> {
         // the id and the first word: a FAIL answer (an adbd that does not
         // know STA2/LST2, or refuses) carries its length there, then text
         let mut b = [0u8; 4 + STAT2_LEN];

@@ -443,11 +443,11 @@ fn lane(
                 dev.still_same(cancel)?;
                 sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
                 // (requests asked on the old connection are gone)
-                window.iter_mut().for_each(|s| s.asked = false);
+                window.iter_mut().for_each(|s| s.asked = None);
             }
             if window.is_empty() {
                 match q.recv() {
-                    Ok(item) => window.push_back(Slot { item, asked: false }),
+                    Ok(item) => window.push_back(Slot { item, asked: None }),
                     Err(_) => break,
                 }
             }
@@ -457,28 +457,29 @@ fn lane(
             while window.len() < AHEAD && q.len() > lanes && window.back().is_some_and(small_pull)
             {
                 match q.try_recv() {
-                    Ok(item) => window.push_back(Slot { item, asked: false }),
+                    Ok(item) => window.push_back(Slot { item, asked: None }),
                     Err(_) => break,
                 }
             }
             for s in window.iter_mut() {
-                if s.asked || !small_pull(s) || !sync.usable() {
+                if s.asked.is_some() || !small_pull(s) || !sync.usable() {
                     continue;
                 }
                 let FileItem::Pull { src, dst, mtime, .. } = &s.item else {
                     continue;
                 };
-                if goes(opts.conflict, *mtime, local_mtime(dst)) {
+                let there = local_mtime(dst);
+                if goes(opts.conflict, *mtime, there) {
                     if sync.recv_ask(src).is_err() {
                         break;
                     }
-                    s.asked = true;
+                    s.asked = Some(there);
                 }
             }
             if !sync.usable() {
                 dev.still_same(cancel)?;
                 sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
-                window.iter_mut().for_each(|s| s.asked = false);
+                window.iter_mut().for_each(|s| s.asked = None);
             }
             let Some(Slot { item, asked }) = window.pop_front() else {
                 break;
@@ -536,10 +537,11 @@ const AHEAD: usize = 16;
 /// Pulls up to this size are asked ahead (a big file is a run of its own).
 const SMALL_PULL: u64 = 1 << 20;
 
-/// An item of a lane's window; `asked`: its RECV is sent already.
+/// An item of a lane's window; `asked`: its RECV is sent already (with
+/// the local file's mtime then seen).
 struct Slot {
     item: FileItem,
-    asked: bool,
+    asked: Option<Option<i64>>,
 }
 
 fn small_pull(s: &Slot) -> bool {
@@ -559,7 +561,7 @@ fn one(
     ctl: &Ctl,
     renames: &mut Vec<Pending>,
     sent: &mut u64,
-    asked: bool,
+    asked: Option<Option<i64>>,
 ) -> std::result::Result<(), Stop> {
     let conflict = opts.conflict;
     match item {
@@ -570,9 +572,12 @@ fn one(
             mtime,
             collided,
         } => {
-            let there = local_mtime(&dst);
+            let there = match asked {
+                Some(t) => t,
+                None => local_mtime(&dst),
+            };
             // (asked ahead: decided then, its answer is on the way)
-            if !asked && !goes(conflict, mtime, there) {
+            if asked.is_none() && !goes(conflict, mtime, there) {
                 let _ = m.send(Msg::File {
                     skipped: true,
                     bytes: size,
@@ -584,7 +589,7 @@ fn one(
             let file = match fs::File::create(&part) {
                 Ok(f) => f,
                 Err(e) => {
-                    if asked {
+                    if asked.is_some() {
                         // (its answer is never read)
                         sync.abandon();
                     }
@@ -597,7 +602,7 @@ fn one(
                 let _ = m.send(Msg::Bytes(n - last));
                 last = n;
             };
-            let got = if asked {
+            let got = if asked.is_some() {
                 sync.recv_answer(&mut w, &mut prog)
             } else {
                 sync.recv(&src, &mut w, &mut prog)

@@ -15,6 +15,7 @@ use buddy_adb::{Adb, Server};
 use buddy_fake::{FakeLog, FakeServer, Node, Phone};
 use buddy_messages::{Contact, Message, Thread};
 
+#[cfg(unix)]
 fn thread_cpu() -> Duration {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -23,6 +24,13 @@ fn thread_cpu() -> Duration {
     // SAFETY: a valid timespec, a clock id libc defines
     unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
+}
+
+/// (elsewhere: wall time, which includes a busy machine's waits)
+#[cfg(not(unix))]
+fn thread_cpu() -> Duration {
+    static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed()
 }
 
 fn raw(scroll: f32) -> egui::RawInput {

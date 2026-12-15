@@ -4,6 +4,7 @@
 //!
 //! Beside this program (a test copies it into a folder of its own):
 //! `fake-adb.log` - each call appends its arguments and the port;
+//! `fake-adb.env` - the environment of the last call;
 //! `fake-adb.mode` - `hang` (never ends), `fail` (exit 1), `silent` (ends 0
 //! but starts nothing) or `noisy` (writes to stdout and stderr first);
 //! `fake-adb.stop` - the server it started ends when that file exists (and
@@ -39,6 +40,21 @@ fn main() {
     {
         let _ = writeln!(f, "{} port={port}", args.join(" "));
     }
+    // (the environment it was started with, for the tests: each variable
+    // buddy must not pass on, and the one it sets)
+    let env: String = [
+        "ANDROID_ADB_SERVER_PORT",
+        "ADB_SERVER_SOCKET",
+        "ANDROID_ADB_SERVER_ADDRESS",
+        "ADB_TRACE",
+    ]
+    .iter()
+    .map(|k| match std::env::var(k) {
+        Ok(v) => format!("{k}={v}\n"),
+        Err(_) => format!("{k} unset\n"),
+    })
+    .collect();
+    let _ = std::fs::write(beside("fake-adb.env"), env);
     if args != ["start-server"] {
         eprintln!("fake-adb: only start-server");
         std::process::exit(2);

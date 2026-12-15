@@ -701,4 +701,43 @@ mod tests {
         let back: Settings = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
         assert_eq!(back, s);
     }
+
+    #[test]
+    fn consent_keys_are_salted_long_and_old_entries_are_dropped() {
+        let a = Settings::default();
+        let b = Settings::default();
+        let ka = a.consent_key("SERIAL1").unwrap();
+        assert_eq!(ka.len(), 68, "256 bits as hex plus the prefix");
+        assert!(ka.starts_with("fc1-") && !ka.contains("SERIAL1"));
+        assert_eq!(ka, a.consent_key("SERIAL1").unwrap(), "stable");
+        assert_ne!(ka, a.consent_key("SERIAL2").unwrap());
+        assert_ne!(ka, b.consent_key("SERIAL1").unwrap(), "per install");
+        assert_ne!(ka, a.scoped_key("at-auto", "SERIAL1").unwrap(), "per scope");
+        // the salt survives a round trip; the 32-bit log ids are dropped
+        let txt = serde_json::json!({
+            "consent_salt": a.consent_salt,
+            "fast_phones": ["phone-0badf00d"],
+            "fast_consent": ["phone-0badf00d", ka, "fc1-zz"],
+        });
+        let back: Settings = serde_json::from_value(txt).unwrap();
+        assert_eq!(back.consent_salt, a.consent_salt);
+        assert_eq!(back.fast_consent, vec![ka]);
+        // a bad salt is made new: the old keys no longer fit
+        let bad: Settings = serde_json::from_str(r#"{"consent_salt": "short"}"#).unwrap();
+        assert_eq!(bad.consent_salt.len(), 64);
+        assert_ne!(bad.consent_salt, a.consent_salt);
+    }
+
+    #[test]
+    fn the_at_auto_answer_is_kept_per_phone() {
+        let mut s = Settings::default();
+        assert_eq!(s.at_auto_answer("P1"), None);
+        s.set_at_auto_answer("P1", true);
+        s.set_at_auto_answer("P2", false);
+        assert_eq!(s.at_auto_answer("P1"), Some(true));
+        assert_eq!(s.at_auto_answer("P2"), Some(false));
+        s.set_at_auto_answer("P1", false);
+        assert_eq!(s.at_auto_answer("P1"), Some(false));
+        assert!(!format!("{:?}", (&s.at_auto_yes, &s.at_auto_no)).contains("P1"));
+    }
 }

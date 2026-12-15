@@ -1146,10 +1146,7 @@ impl Supervisor {
                     Outcome::Again(e) => {
                         // (only sustained streaming earns a fresh count: a helper that
                         // dies after one frame must still end in screenshots)
-                        let sustained = self
-                            .fast_streamed_at
-                            .is_some_and(|t| t.elapsed() >= FAST_SUSTAINED);
-                        fails = if sustained { 1 } else { fails + 1 };
+                        fails = next_fails(fails, self.fast_streamed_at.map(|t| t.elapsed()));
                         if fails >= FAST_AUTO_TRIES {
                             log::info!("live view: the fast mode did not start ({e}): screenshots");
                             why_mirror = format!("{why}; the fast mode did not start: {e}");
@@ -3951,6 +3948,18 @@ const MIRROR_LANES: usize = 2;
 
 /// How many times in a row the fast mode may fail to start by itself
 /// before the view goes on with screenshots (said, with the reason).
+/// The count of failed fast-mode starts after one more failure: streamed
+/// for `streamed` before it failed (None: never). Only sustained streaming
+/// starts the count again - a helper that dies after one frame is not
+/// a working one, and ends in screenshots.
+fn next_fails(fails: u32, streamed: Option<Duration>) -> u32 {
+    if streamed.is_some_and(|d| d >= FAST_SUSTAINED) {
+        1
+    } else {
+        fails + 1
+    }
+}
+
 /// How long the fast mode must have streamed before a failure counts as new
 /// (not as one more of the same).
 const FAST_SUSTAINED: Duration = Duration::from_secs(30);
@@ -4407,5 +4416,28 @@ mod credit_tests {
         let k = hold_credit(now, t0 + ms(1), t0, made, &text, Some((t0 + ms(1), true)));
         assert_eq!(k, Duration::ZERO);
         assert_eq!(input_age(now - made, Duration::ZERO, k), ms(800));
+    }
+}
+
+#[cfg(test)]
+mod fast_retry_tests {
+    use super::*;
+
+    #[test]
+    fn one_frame_then_death_does_not_reset_the_count() {
+        let mut fails = 0;
+        let mut rounds = 0;
+        while fails < FAST_AUTO_TRIES {
+            fails = next_fails(fails, Some(Duration::from_millis(40)));
+            rounds += 1;
+            assert!(rounds <= FAST_AUTO_TRIES, "never reaches screenshots");
+        }
+        assert_eq!(rounds, FAST_AUTO_TRIES);
+    }
+
+    #[test]
+    fn sustained_streaming_starts_the_count_again() {
+        assert_eq!(next_fails(2, Some(FAST_SUSTAINED)), 1);
+        assert_eq!(next_fails(2, None), 3);
     }
 }

@@ -20,16 +20,36 @@ use buddy_fake::FakeServer;
 static SERIAL: Mutex<()> = Mutex::new(());
 
 fn fake_adb_binary() -> PathBuf {
-    let exe = std::env::current_exe().unwrap();
-    let name = if cfg!(windows) {
-        "fake-adb.exe"
-    } else {
-        "fake-adb"
-    };
-    exe.ancestors()
-        .map(|a| a.join(name))
-        .find(|p| p.is_file())
-        .expect("the fake adb: run `cargo test --workspace` (it builds buddy-fake's test binary)")
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        // build it here, so `cargo test --test adb_autostart` works alone
+        // (a test binary cannot name another package's binary); cargo says
+        // where the program is
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let mut c = std::process::Command::new(cargo);
+        c.args([
+            "build",
+            "-q",
+            "-p",
+            "buddy-fake",
+            "--bin",
+            "fake-adb",
+            "--message-format=json",
+        ]);
+        let exe = std::env::current_exe().unwrap();
+        if exe.components().any(|p| p.as_os_str() == "release") {
+            c.arg("--release");
+        }
+        let out = c.output().expect("cargo build of the fake adb");
+        assert!(out.status.success(), "building buddy-fake's fake-adb failed");
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter_map(|v| v["executable"].as_str().map(PathBuf::from))
+            .find(|p| p.file_stem().is_some_and(|n| n == "fake-adb"))
+            .expect("cargo did not name the fake adb")
+    })
+    .clone()
 }
 
 /// A folder of its own with a copy of the fake adb in it.
@@ -80,6 +100,8 @@ fn server_on(port: u16) -> Server {
 /// No adb anywhere but where a test puts it; takes the lock.
 fn clean_env() -> std::sync::MutexGuard<'static, ()> {
     let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    // (before PATH is emptied: the build needs the toolchain)
+    let _ = fake_adb_binary();
     let empty = std::env::temp_dir().join(format!("buddy-adbstart-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     // SAFETY: tests of this file run one at a time (the lock above), and
@@ -328,36 +350,129 @@ fn the_starter_says_each_thing_once_and_waits_between_tries() {
     assert_eq!(said.last(), Some(&Note::Started));
 }
 
+/// Spawned through no shell, with one argument, and not with the
+/// environment's server variables.
 #[test]
-fn no_shell_and_nothing_killed() {
-    let src = include_str!("../src/adbstart.rs");
-    // (code only: the comments say what they like)
-    let code: String = src
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    for bad in [
-        "\"sh\"",
-        "\"bash\"",
-        "\"cmd\"",
-        "\"cmd.exe\"",
-        "\"powershell\"",
-        "\"/C\"",
-        "\"-c\"",
-        "kill-server",
-        "kill_server",
-        "reconnect",
-    ] {
-        assert!(!code.contains(bad), "{bad} in src/adbstart.rs");
+fn no_shell_one_argument_and_a_clean_environment() {
+    let _g = clean_env();
+    let f = Fake::new("env2", "");
+    // a name a shell would take apart: it must still be run as one program
+    let weird = f.dir.join("a b;touch pwned");
+    std::fs::create_dir_all(&weird).unwrap();
+    let adb = weird.join(f.adb.file_name().unwrap());
+    std::fs::copy(&f.adb, &adb).unwrap();
+    std::fs::write(weird.join("fake-adb.mode"), "").unwrap();
+    // SAFETY: see clean_env
+    unsafe {
+        std::env::set_var("ADB_SERVER_SOCKET", "tcp:10.9.8.7:1");
+        std::env::set_var("ANDROID_ADB_SERVER_ADDRESS", "10.9.8.7");
+        std::env::set_var("ADB_TRACE", "all");
     }
+    let port = free_port();
+    let out = adbstart::ensure(&server_on(port), &cfg(Some(&adb)), &Cancel::new(), SHORT);
+    assert!(matches!(out, Outcome::Started(_)), "{out:?}");
+    let log = std::fs::read_to_string(weird.join("fake-adb.log")).unwrap();
+    assert_eq!(log.lines().collect::<Vec<_>>(), [format!("start-server port={port}")]);
+    let env = std::fs::read_to_string(weird.join("fake-adb.env")).unwrap();
+    assert!(env.contains(&format!("ANDROID_ADB_SERVER_PORT={port}")), "{env}");
+    for v in ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ADB_TRACE"] {
+        assert!(env.contains(&format!("{v} unset")), "{v} reached adb: {env}");
+    }
+    assert!(!f.dir.join("pwned").exists() && !std::env::current_dir().unwrap().join("pwned").exists());
+    let _ = std::fs::write(weird.join("fake-adb.stop"), "");
+    std::thread::sleep(Duration::from_millis(400));
+}
+
+/// A relative or "." entry of PATH (and of BUDDY_ADB, ANDROID_HOME) never
+/// leads to a program: the current folder is not searched.
+#[test]
+fn relative_entries_never_find_adb() {
+    let _g = clean_env();
+    if adbstart::locate(None).is_some() {
+        eprintln!("an adb is installed in a fixed place of this system: skipped");
+        return;
+    }
+    let f = Fake::new("rel", "");
+    let name = f.adb.file_name().unwrap().to_owned();
+    let old = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&f.dir).unwrap();
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    // SAFETY: see clean_env
+    unsafe {
+        std::env::set_var("PATH", format!(".{sep}{sep}bin{sep}relative/dir"));
+        std::env::set_var("BUDDY_ADB", &name);
+        std::env::set_var("ANDROID_HOME", ".");
+    }
+    let found = adbstart::locate(None);
+    let out = adbstart::ensure(&server_on(free_port()), &cfg(None), &Cancel::new(), SHORT);
+    std::env::set_current_dir(old).unwrap();
+    assert_eq!(found, None);
+    assert_eq!(out, Outcome::NotFound);
+    assert!(f.calls().is_empty());
+}
+
+/// Something that is not an ADB server holds the port: left alone, said
+/// once, and not asked again at once.
+#[test]
+fn a_port_held_by_another_program_is_left_alone_and_quiet() {
+    let _g = clean_env();
+    let f = Fake::new("busy", "");
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    // (accepts and says nothing useful)
+    let h = std::thread::spawn(move || {
+        l.set_nonblocking(true).unwrap();
+        let end = Instant::now() + Duration::from_secs(12);
+        let mut held = Vec::new();
+        while Instant::now() < end {
+            if let Ok((c, _)) = l.accept() {
+                held.push(c);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let mut st = Starter::new(Shared::new(true, Some(f.adb.clone())), server_on(port));
+    let mut said = Vec::new();
+    st.step(&Cancel::new(), &mut |n| said.push(n));
+    let t = Instant::now();
+    st.step(&Cancel::new(), &mut |n| said.push(n));
+    assert!(t.elapsed() < Duration::from_millis(500), "quiet period: {:?}", t.elapsed());
+    assert_eq!(said, vec![Note::PortInUse]);
+    assert!(f.calls().is_empty());
+    drop(h);
+}
+
+/// Another tool's server that comes up between the first look and the
+/// start is used, not restarted by a newer client.
+#[test]
+fn a_server_that_came_up_meanwhile_is_not_restarted() {
+    let _g = clean_env();
+    let f = Fake::new("race", "");
+    let s = FakeServer::start();
+    let server = Server::new(s.addr).unwrap();
+    // (the look found nothing, then the server was there: ensure_at looks again)
+    let out = adbstart::ensure_at(&f.adb, &server, &Cancel::new(), SHORT);
+    assert_eq!(out, Outcome::Running(0x29));
+    assert!(f.calls().is_empty());
+}
+
+/// The look for adb is bounded and honours cancel.
+#[test]
+fn the_look_for_adb_is_bounded_and_cancellable() {
+    let _g = clean_env();
+    let c = Cancel::new();
+    c.cancel();
     assert_eq!(
-        code.matches(".arg(").count(),
-        1,
-        "one argument: start-server"
+        adbstart::locate_bounded(None, &c, Duration::from_secs(2)),
+        adbstart::Located::Cancelled
     );
-    assert!(code.contains(".arg(\"start-server\")"));
-    assert!(code.contains("Stdio::null()"));
+    assert_eq!(
+        adbstart::locate_bounded(None, &Cancel::new(), Duration::from_secs(5)),
+        match adbstart::locate(None) {
+            Some(p) => adbstart::Located::Found(p),
+            None => adbstart::Located::NotFound,
+        }
+    );
 }
 
 #[test]

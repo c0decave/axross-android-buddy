@@ -58,6 +58,7 @@ the pinned key*: don't run the file.
 options → **USB debugging** on; plug it in and allow this computer.
 
 ```sh
+# (the program starts the ADB server by itself when none runs; --no-adb-autostart turns it off)
 adb devices                          # the phone is listed as "device" (Linux "no permissions": install the udev rules)
 axross-android-buddy                 # start; it leaves the terminal - `--foreground` keeps it there
 axross-android-buddy --debug         # start with a debug log, for a bug report

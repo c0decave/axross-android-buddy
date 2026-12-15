@@ -3,6 +3,7 @@
 //! every change is measured against.
 
 pub mod adapt;
+pub mod adbstart;
 pub mod apkinfo;
 pub mod appbatch;
 pub mod audio;

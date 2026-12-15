@@ -955,6 +955,13 @@ pub fn status_bar(app: &mut App, ui: &mut Ui) {
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             match &app.server_down {
+                Some(_) if app.adb_note == Some(crate::adbstart::Note::Starting) => {
+                    ui.label(
+                        RichText::new("Starting the ADB server…")
+                            .small()
+                            .color(p.muted),
+                    );
+                }
                 Some(why) => {
                     ui.label(
                         RichText::new("ADB server not reachable")
@@ -1419,12 +1426,25 @@ pub fn all_phones(app: &mut App, ui: &mut Ui) {
         }
     }
     if n == 0 {
-        let why = if app.server_down.is_some() {
-            "Start the ADB server (adb start-server) and connect a phone with USB debugging on."
+        use crate::adbstart::Note;
+        let auto = app.settings.adb_autostart && !crate::adbstart::off_for_run();
+        let why = if app.server_down.is_none() {
+            "No phone yet. Connect one with USB debugging on, or over Wi-Fi.".to_owned()
         } else {
-            "No phone yet. Connect one with USB debugging on, or over Wi-Fi."
+            match &app.adb_note {
+                Some(Note::Starting) => "Starting the ADB server…".to_owned(),
+                Some(Note::NotFound) => crate::adbstart::not_found_text(),
+                Some(Note::Failed(why)) => format!(
+                    "The ADB server could not be started: {why}. Start it yourself (adb start-server) and connect a phone with USB debugging on."
+                ),
+                _ if !auto => "Start the ADB server (adb start-server) and connect a phone with USB debugging on, or turn on \"Start the ADB server automatically\" in Settings.".to_owned(),
+                _ => "Start the ADB server (adb start-server) and connect a phone with USB debugging on.".to_owned(),
+            }
         };
-        kit::empty_state(ui, Icon::Phones, "No phone connected", why, None);
+        kit::empty_state(ui, Icon::Phones, "No phone connected", &why, None);
+        if app.server_down.is_some() && app.adb_note == Some(Note::NotFound) {
+            ui.vertical_centered(|ui| super::appearance::adb_path_row(ui, app));
+        }
         super::journals(ui, &app.journals);
         return;
     }

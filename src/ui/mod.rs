@@ -368,6 +368,12 @@ pub struct App {
     pub adb: Adb,
     hub_cancel: Cancel,
     pub server_down: Option<String>,
+    /// Starting the ADB server (src/adbstart.rs): the settings the Hub
+    /// reads, whether this server is the one the run is configured for, and
+    /// what was said last (None: nothing to say).
+    pub adb_start: crate::adbstart::Shared,
+    adb_configured: bool,
+    pub adb_note: Option<crate::adbstart::Note>,
     /// Why phones were lost or the server went (memory only).
     pub conn_log: crate::connlog::ConnLog,
     /// The connection log's window is open.
@@ -501,7 +507,14 @@ impl App {
         });
         let hub_cancel = Cancel::new();
         let home_for_multi = home.clone();
-        hub::start(&jobs, adb.clone(), hub_cancel.clone());
+        // (only the server this run is configured for is ever started: a
+        // window on another address - a test's fake server - never runs adb)
+        let adb_configured = crate::adbstart::is_configured(&adb.server);
+        let adb_start = crate::adbstart::Shared::new(
+            settings.adb_autostart && adb_configured,
+            settings.adb.clone().filter(|p| p.is_absolute()),
+        );
+        hub::start(&jobs, adb.clone(), hub_cancel.clone(), adb_start.clone());
         // (the system's word on animations, and the local time zone: read
         // once, on workers - never on the GUI thread)
         crate::motion::start(&jobs);
@@ -514,6 +527,9 @@ impl App {
             adb,
             hub_cancel,
             server_down: None,
+            adb_start,
+            adb_configured,
+            adb_note: None,
             conn_log: Default::default(),
             conn_log_open: false,
             companion_bundle: None,
@@ -743,6 +759,19 @@ impl App {
                 }
                 self.server_down = Some(why);
                 self.devices_changed(Vec::new());
+            }
+            Event::AdbStart(n) => {
+                use crate::adbstart::Note;
+                if let Note::Started = n {
+                    self.conn_log.push(
+                        None,
+                        "Started the ADB server (adb start-server).".to_owned(),
+                    );
+                }
+                self.adb_note = match n {
+                    Note::Running | Note::Started => None,
+                    n => Some(n),
+                };
             }
             Event::ConnNote { serial, text } => self.conn_log.push(serial, text),
             Event::CompanionBundle(p) => self.companion_bundle = p,
@@ -1854,6 +1883,11 @@ impl App {
                 .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
                 .collect();
         }
+        // (the Hub reads these: a change is tried at once)
+        self.adb_start.set(
+            self.settings.adb_autostart && self.adb_configured,
+            self.settings.adb.clone().filter(|p| p.is_absolute()),
+        );
         if self.settings != self.saved {
             if self.save_due.is_none() {
                 self.save_due = Some(Instant::now() + Duration::from_secs(1));

@@ -5,6 +5,25 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased
+
+### ADB server
+
+- **Starts the ADB server when none runs:** at the start, and when the
+  connection to the server is lost, the program looks whether a server
+  answers on its loopback address. If nothing listens, it runs
+  `adb start-server` on that port - found like fastboot (the chosen path,
+  absolute `PATH` entries, the SDK, Homebrew and the usual folders, never
+  the current folder), argv only, no shell, no pipes, a 10 s deadline, on
+  a worker: the window shows "Starting the ADB server…" and never waits.
+- **Another tool's server is never disturbed:** one that answers (any
+  version) or merely listens is used as it is; no `kill-server`, no restart.
+- **No adb found:** the page says where it looked, offers "Choose adb…"
+  (saved in the settings) and the install command per system. Nothing is
+  downloaded.
+- **Settings → Advanced → ADB server:** "Start the ADB server automatically"
+  (on) and the adb path; `--no-adb-autostart` turns it off for one run.
+
 ## 0.3.0 - 2026-12-14
 
 The Shell tab is a real terminal ([SHELL.md](docs/SHELL.md)): interactive

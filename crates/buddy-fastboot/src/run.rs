@@ -52,14 +52,23 @@ fn exe(name: &str) -> String {
 
 /// Where `fastboot` may be (absolute folders only).
 fn candidates(setting: Option<&Path>) -> Vec<PathBuf> {
+    tool_candidates("fastboot", "BUDDY_FASTBOOT", setting)
+}
+
+/// Where the platform-tools program `tool` (`adb`, `fastboot`) may be, in
+/// the order it is looked for: the user's chosen path, the variable
+/// `env_var` names it by, absolute `PATH` entries, the Android SDK, the
+/// Homebrew and the usual home folders. Absolute paths only - never the
+/// current folder - so the one list serves every tool that runs one.
+pub fn tool_candidates(tool: &str, env_var: &str, setting: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(s) = setting {
         out.push(s.to_path_buf());
     }
-    if let Some(p) = std::env::var_os("BUDDY_FASTBOOT") {
+    if let Some(p) = std::env::var_os(env_var) {
         out.push(PathBuf::from(p));
     }
-    let name = exe("fastboot");
+    let name = exe(tool);
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
             // (never "." or a relative entry: the current folder is not
@@ -210,6 +219,13 @@ pub(crate) fn wait(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The first of [`tool_candidates`] that is a file, or None.
+pub fn find_tool(tool: &str, env_var: &str, setting: Option<&Path>) -> Option<PathBuf> {
+    tool_candidates(tool, env_var, setting)
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 impl Fastboot {

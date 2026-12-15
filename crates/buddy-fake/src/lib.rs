@@ -278,7 +278,13 @@ pub struct FakeServer {
 
 impl FakeServer {
     pub fn start() -> FakeServer {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        Self::start_on("127.0.0.1:0")
+    }
+
+    /// As [`FakeServer::start`], on a given loopback address (the fake adb
+    /// program's `start-server`: the port a program asked for).
+    pub fn start_on(addr: &str) -> FakeServer {
+        let listener = TcpListener::bind(addr).expect("bind");
         let addr = listener.local_addr().unwrap();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {

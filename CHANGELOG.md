@@ -23,6 +23,7 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   downloaded.
 - **Settings → Advanced → ADB server:** "Start the ADB server automatically"
   (on) and the adb path; `--no-adb-autostart` turns it off for one run.
+
 ### Modem
 
 - **Automatic AT connect:** a phone with root and a supported model opens the AT channel by itself
@@ -35,6 +36,7 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   refused entries name their hard limit in the tooltip.
 - **Without root:** one card says why AT needs root (no Android API, SELinux), what works (Radio),
   how to get root (Magisk docs) and offers the serial modems of this computer.
+
 ### Live view
 
 - **The fastest way by itself:** companion H.264, companion JPEG, the ADB fast mode (on a phone you

@@ -63,9 +63,9 @@ fn main() {
         modes = MODES.iter().map(|m| (*m).to_owned()).collect();
     }
     println!(
-        "| mode | fps | latency median | latency p95 | tap-to-photon median | process CPU | CPU per picture | GUI CPU/frame | RSS | peak RSS |"
+        "| mode | fps | latency median | latency p95 | tap-to-photon median | process CPU | CPU per picture | GUI CPU/frame | the program's threads, CPU per picture | RSS | peak RSS | RSS above the fake's pictures |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
     for m in &modes {
         let out = Command::new(std::env::current_exe().unwrap())
             .args(["--child", "--secs", &secs.to_string(), m])
@@ -135,6 +135,8 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
         _ => return Err("unknown mode".into()),
     }
     f.add_phone("BENCH1", phone);
+    // (the fake phone's own pictures are in this process: not the program's)
+    let base = memory().0;
     let ctx = egui::Context::default();
     let mut app = App::new(&ctx, Adb::new(Server::new(f.addr).unwrap()), dir.clone());
     let mut frame = Frame::default();
@@ -171,7 +173,7 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     while Instant::now() < warm {
         frame.run(&ctx, &mut app);
     }
-    let (cpu0, wall0) = (process_cpu(), Instant::now());
+    let (cpu0, app0, wall0) = (process_cpu(), app_cpu(), Instant::now());
     let mut shown_seq = app.sessions[&key].screen.shown_seq;
     let mut shown = 0u64;
     let mut lat: Vec<f64> = Vec::new();
@@ -194,6 +196,7 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     }
     let wall = wall0.elapsed().as_secs_f64();
     let cpu = (process_cpu() - cpu0).as_secs_f64();
+    let mine = app_cpu().saturating_sub(app0).as_secs_f64();
     // tap-to-photon: a press and release on the view's middle, until the
     // picture shows the touch (the bench screen marks it)
     let mut taps: Vec<f64> = Vec::new();
@@ -247,7 +250,7 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     let (rss, peak) = memory();
     let _ = std::fs::remove_dir_all(&dir);
     Ok(format!(
-        "| {mode} | {:.1} | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} % | {:.1} ms | {:.2} ms | {} MiB | {} MiB |",
+        "| {mode} | {:.1} | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} % | {:.1} ms | {:.2} ms | {:.1} ms | {} MiB | {} MiB | {} MiB |",
         shown as f64 / wall,
         pct(&lat, 0.5),
         pct(&lat, 0.95),
@@ -255,8 +258,10 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
         cpu / wall * 100.0,
         cpu * 1000.0 / shown.max(1) as f64,
         gui_mean,
+        mine * 1000.0 / shown.max(1) as f64,
         rss / 1024,
-        peak / 1024
+        peak / 1024,
+        rss.saturating_sub(base) / 1024
     ))
 }
 
@@ -337,6 +342,31 @@ fn thread_cpu() -> Duration {
 #[cfg(not(unix))]
 fn process_cpu() -> Duration {
     Duration::ZERO
+}
+
+/// CPU of the program's own threads (the window's, and those named
+/// `buddy-...`: the decoder, the screenshot lanes), not the fake phone's,
+/// from /proc (Linux; ticks of 10 ms: over seconds, not frames).
+fn app_cpu() -> Duration {
+    let mut ticks = 0u64;
+    if let Ok(rd) = std::fs::read_dir("/proc/self/task") {
+        for t in rd.flatten() {
+            let p = t.path();
+            let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+            let main = t.file_name().to_string_lossy() == std::process::id().to_string();
+            if !(main || comm.starts_with("buddy")) {
+                continue;
+            }
+            let stat = std::fs::read_to_string(p.join("stat")).unwrap_or_default();
+            // (after the closing paren of the name: state is field 3)
+            if let Some(rest) = stat.rsplit_once(')').map(|x| x.1) {
+                let f: Vec<&str> = rest.split_whitespace().collect();
+                let n = |i: usize| f.get(i).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+                ticks += n(11) + n(12);
+            }
+        }
+    }
+    Duration::from_millis(ticks * 10)
 }
 
 #[cfg(unix)]

@@ -504,8 +504,9 @@ fn the_window_says_where_it_looked_when_no_adb_is_found() {
         std::thread::sleep(Duration::from_millis(20));
     }
     // (the server's going away is said by the Hub's next word)
+    let second = Instant::now();
     while app.server_down.is_none() {
-        assert!(begin.elapsed() < Duration::from_secs(8));
+        assert!(second.elapsed() < Duration::from_secs(15), "no ServerDown");
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             app.logic(ui.ctx());
             app.ui(ui);

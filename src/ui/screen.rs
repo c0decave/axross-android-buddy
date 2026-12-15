@@ -19,8 +19,8 @@ use egui::{Pos2, Rect, RichText, Sense, Ui, Vec2};
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs, Pane};
 use crate::link::{
-    self, Cmd2, HidCmd, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState, ModeInfo, TouchPhase,
-    Way,
+    self, Cmd2, HidCmd, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState, ModeInfo,
+    TouchPhase, Way,
 };
 use crate::ops;
 
@@ -1139,7 +1139,10 @@ impl ScreenPane {
             ui.label(RichText::new(state).strong());
             let same = shown
                 && (!mirroring
-                    || self.mode.as_ref().is_some_and(|m| self.detail.starts_with(&m.why))
+                    || self
+                        .mode
+                        .as_ref()
+                        .is_some_and(|m| self.detail.starts_with(&m.why))
                         && !self.detail.starts_with("screenshot:"));
             if !self.detail.is_empty() && !same {
                 ui.label(RichText::new(&self.detail).weak());
@@ -1155,7 +1158,7 @@ impl ScreenPane {
                 if ui
                     .button("Mirror with ADB screenshots")
                     .on_hover_text(
-                        "Screenshots over ADB instead (slow, 3 to 8 pictures a second), and taps with `adb shell input`: \
+                        "Screenshots over ADB instead (slow), and taps with `adb shell input`: \
                          the companion's switches do not apply to ADB.",
                     )
                     .clicked()

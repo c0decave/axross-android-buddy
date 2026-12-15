@@ -1060,9 +1060,8 @@ impl Supervisor {
     fn run_link(&mut self) {
         let mut use_companion = self.opts.use_companion;
         if !use_companion {
-            self.no_session = Some(
-                "the live view runs without the companion, as chosen in its settings".into(),
-            );
+            self.no_session =
+                Some("the live view runs without the companion, as chosen in its settings".into());
         }
         while !self.cancel.is_cancelled() {
             let outcome = if self.opts.fast {
@@ -1204,10 +1203,10 @@ impl Supervisor {
                 return Outcome::Mirror(
                     match v {
                         Some(v) => format!(
-                            "the companion {} on the phone is not a release this buddy knows",
+                            "the companion {} on the phone is not a release this buddy knows - update buddy, or accept this build",
                             buddy_adb::text::clean_line(&v, 40)
                         ),
-                        None => "the companion on the phone is not a release this buddy knows"
+                        None => "the companion on the phone is not a release this buddy knows - update buddy, or accept this build"
                             .into(),
                     },
                     Some(Fix::TrustCompanion),
@@ -1344,7 +1343,11 @@ impl Supervisor {
             if h264 { "H.264" } else { "JPEG" }
         );
         self.emit(LinkEvent::Mode(ModeInfo {
-            way: if h264 { Way::CompanionH264 } else { Way::CompanionJpeg },
+            way: if h264 {
+                Way::CompanionH264
+            } else {
+                Way::CompanionJpeg
+            },
             why: String::new(),
             fix: None,
             can_fast: false,

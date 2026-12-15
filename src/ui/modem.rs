@@ -2210,8 +2210,6 @@ pub const NO_ROOT: &str = "Why AT needs root: Android has no API for raw AT comm
 pub const ROOT_DOCS: &str =
     "https://github.com/c0decave/axross-android-buddy/blob/main/docs/BOOT-AND-ROOT.md#magisk";
 
-/// The Radio view's note on a phone without root.
-
 /// The phone's model, SoC, modem and AT transport, and the Pixel table.
 fn model_panel(ui: &mut Ui, s: &Support) {
     egui::CollapsingHeader::new("Model and modem")

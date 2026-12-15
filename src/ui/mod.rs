@@ -1340,7 +1340,7 @@ impl App {
             let settings = &self.settings;
             let s = self.sessions.entry(key.clone()).or_insert_with(|| {
                 let mut s = Session::new(e, generation, &self.home);
-                apply_settings(&mut s, settings);
+                apply_settings(&mut s, settings, &key);
                 s
             });
             if s.generation != generation || !s.present {
@@ -1814,6 +1814,14 @@ impl App {
             st.audio_volume = s.screen.audio.volume;
             st.audio_keep_playing = s.screen.audio.keep_playing;
             st.h264 = s.screen.h264;
+            // (the fast mode's consent, per phone: its hash, never the serial)
+            if let Some(k) = self.selected.as_ref() {
+                let hash = crate::logfile::serial(&k.serial);
+                st.fast_phones.retain(|h| *h != hash);
+                if s.screen.fast_ok {
+                    st.fast_phones.push(hash);
+                }
+            }
             st.screen_off = s.screen.screen_off.auto;
             let folder = std::path::Path::new(s.tools.folder.trim());
             if folder.is_absolute() {
@@ -2249,6 +2257,9 @@ impl App {
                 s.unlock.buttons(ui, &jobs, &key, &dev);
                 s.views.launcher(ui, &jobs, &key, &dev, &s.apps.list);
                 s.screen.ui(ui, &jobs, &key, &dev, &s.files.local_path);
+                if std::mem::take(&mut s.screen.goto_companion) {
+                    s.tab = Tab::Companion;
+                }
                 // (its strip can turn privacy mode off: MR-M4 - taken by
                 // App::sync_privacy for every phone)
             }
@@ -3542,7 +3553,10 @@ fn companion_view<'a>(
 }
 
 /// The settings into a new phone's panes.
-fn apply_settings(s: &mut Session, st: &crate::settings::Settings) {
+fn apply_settings(s: &mut Session, st: &crate::settings::Settings, key: &DeviceKey) {
+    s.screen.fast_ok = st
+        .fast_phones
+        .contains(&crate::logfile::serial(&key.serial));
     s.screen.use_companion = st.use_companion;
     s.screen.enter_sends = st.enter_sends.clone();
     s.screen.right_click_long_press = st.right_click_long_press;

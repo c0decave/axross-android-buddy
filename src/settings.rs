@@ -106,6 +106,12 @@ pub struct Settings {
     /// H.264 through Cisco's OpenH264, once the user downloaded it (the
     /// switch Cisco's licence asks for: on, off, on again).
     pub h264: bool,
+    /// The phones (their hashes, as the log names them - never a serial)
+    /// the user allowed the ADB fast mode on: the live view then uses it
+    /// by itself where the companion cannot stream (docs/PHONES.md). One
+    /// allowed here is withdrawn in the Screen tab.
+    #[serde(deserialize_with = "lenient_phones")]
+    pub fast_phones: Vec<String>,
     /// Where the user left off (the start page): the last phone, as the
     /// log names it (a hash of its serial, never the serial), and its page
     /// ("messages", "files", ... - ui::Tab::id).
@@ -216,6 +222,26 @@ fn lenient_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>
         .unwrap_or_default())
 }
 
+/// The phones' hashes ("phone-" and 8 hex digits; at most 64): anything
+/// else is left out.
+fn lenient_phones<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .filter(|h| {
+                    h.len() == 14
+                        && h.starts_with("phone-")
+                        && h[6..].bytes().all(|b| b.is_ascii_hexdigit())
+                })
+                .take(64)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 /// The known Wi-Fi phones: entries of the wrong kind, or not valid, are
 /// left out - never the whole list or the file.
 fn lenient_known<'de, D: serde::Deserializer<'de>>(
@@ -294,6 +320,7 @@ impl Default for Settings {
             apk_recent_phone: Vec::new(),
             wifi_phones: Vec::new(),
             h264: true,
+            fast_phones: Vec::new(),
             last_phone: None,
             last_page: None,
             send_check_known: true,

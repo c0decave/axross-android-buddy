@@ -111,12 +111,18 @@ pub struct Settings {
     /// H.264 through Cisco's OpenH264, once the user downloaded it (the
     /// switch Cisco's licence asks for: on, off, on again).
     pub h264: bool,
-    /// The phones (their hashes, as the log names them - never a serial)
-    /// the user allowed the ADB fast mode on: the live view then uses it
-    /// by itself where the companion cannot stream (docs/PHONES.md). One
-    /// allowed here is withdrawn in the Screen tab.
+    /// The phones the user allowed the ADB fast mode on, each by a
+    /// consent key (`consent_key`: a salted HMAC-SHA-256, 256 bits - never
+    /// a serial, never the 32-bit log id): the live view then uses it by
+    /// itself where the companion cannot stream (docs/PHONES.md). One
+    /// allowed here is withdrawn in the Screen tab. Entries of the older
+    /// kind (the log id) are dropped when read: no consent, the safe side.
     #[serde(deserialize_with = "lenient_phones")]
-    pub fast_phones: Vec<String>,
+    pub fast_consent: Vec<String>,
+    /// The per-install random salt (64 hex digits) of the consent keys.
+    /// A missing or malformed one is made new: every consent is then gone.
+    #[serde(deserialize_with = "lenient_salt")]
+    pub consent_salt: String,
     /// Where the user left off (the start page): the last phone, as the
     /// log names it (a hash of its serial, never the serial), and its page
     /// ("messages", "files", ... - ui::Tab::id).
@@ -128,6 +134,13 @@ pub struct Settings {
     pub send_check_known: bool,
     /// Modem tab: connect the AT channel by itself when the phone has root.
     pub at_autoconnect: bool,
+    /// Per phone (consent keys, `scoped_key("at-auto", serial)`): the user
+    /// allowed / refused the automatic AT connect (su may ask on the phone)
+    /// after the one-time notice. A phone in neither list is asked.
+    #[serde(deserialize_with = "lenient_phones")]
+    pub at_auto_yes: Vec<String>,
+    #[serde(deserialize_with = "lenient_phones")]
+    pub at_auto_no: Vec<String>,
     /// Messages: Enter sends (after the check); off: Ctrl+Enter sends and
     /// Enter is a new line.
     pub enter_sends_sms: bool,
@@ -229,24 +242,96 @@ fn lenient_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>
         .unwrap_or_default())
 }
 
-/// The phones' hashes ("phone-" and 8 hex digits; at most 64): anything
-/// else is left out.
+/// A consent key: "fc1-" and 64 hex digits; at most 64 of them.
+fn valid_consent(h: &str) -> bool {
+    h.len() == 68 && h.starts_with("fc1-") && h[4..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn lenient_phones<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(v.as_array()
         .map(|a| {
             a.iter()
                 .filter_map(|x| x.as_str())
-                .filter(|h| {
-                    h.len() == 14
-                        && h.starts_with("phone-")
-                        && h[6..].bytes().all(|b| b.is_ascii_hexdigit())
-                })
+                .filter(|h| valid_consent(h))
                 .take(64)
                 .map(str::to_owned)
                 .collect()
         })
         .unwrap_or_default())
+}
+
+/// 32 random bytes as 64 hex digits (all zeros if the system has no
+/// random source: then no key is made, see [`Settings::consent_key`]).
+fn new_salt() -> String {
+    let mut b = [0u8; 32];
+    if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).is_err() {
+        return String::new();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn lenient_salt<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(match v.as_str() {
+        Some(s) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => s.to_owned(),
+        _ => new_salt(),
+    })
+}
+
+impl Settings {
+    /// The answer to the automatic-AT notice for a phone: Some(true/false),
+    /// None when not asked yet.
+    pub fn at_auto_answer(&self, serial: &str) -> Option<bool> {
+        let k = self.scoped_key("at-auto", serial)?;
+        if self.at_auto_no.contains(&k) {
+            Some(false)
+        } else if self.at_auto_yes.contains(&k) {
+            Some(true)
+        } else {
+            None
+        }
+    }
+
+    /// Records the answer (at most 64 phones per list).
+    pub fn set_at_auto_answer(&mut self, serial: &str, yes: bool) {
+        let Some(k) = self.scoped_key("at-auto", serial) else {
+            return;
+        };
+        self.at_auto_yes.retain(|h| *h != k);
+        self.at_auto_no.retain(|h| *h != k);
+        let list = if yes {
+            &mut self.at_auto_yes
+        } else {
+            &mut self.at_auto_no
+        };
+        if list.len() < 64 {
+            list.push(k);
+        }
+    }
+
+    /// The consent key of a phone: HMAC-SHA-256 of its serial under this
+    /// install's salt. `None` with no usable salt (no consent then).
+    pub fn consent_key(&self, serial: &str) -> Option<String> {
+        self.scoped_key("fast-consent", serial)
+    }
+
+    /// The same for another purpose (its own key per scope).
+    pub fn scoped_key(&self, scope: &str, serial: &str) -> Option<String> {
+        let salt: Vec<u8> = (0..self.consent_salt.len() / 2)
+            .map(|i| u8::from_str_radix(self.consent_salt.get(2 * i..2 * i + 2)?, 16).ok())
+            .collect::<Option<_>>()?;
+        if salt.len() != 32 {
+            return None;
+        }
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &salt);
+        let tag = ring::hmac::sign(&key, format!("axross-buddy {scope}:{serial}").as_bytes());
+        let mut out = String::from("fc1-");
+        for b in tag.as_ref() {
+            out.push_str(&format!("{b:02x}"));
+        }
+        Some(out)
+    }
 }
 
 /// The known Wi-Fi phones: entries of the wrong kind, or not valid, are
@@ -329,11 +414,14 @@ impl Default for Settings {
             apk_recent_phone: Vec::new(),
             wifi_phones: Vec::new(),
             h264: true,
-            fast_phones: Vec::new(),
+            fast_consent: Vec::new(),
+            consent_salt: new_salt(),
             last_phone: None,
             last_page: None,
             send_check_known: true,
             at_autoconnect: true,
+            at_auto_yes: Vec::new(),
+            at_auto_no: Vec::new(),
             enter_sends_sms: true,
             pinned: std::collections::BTreeMap::new(),
             sims: std::collections::BTreeMap::new(),

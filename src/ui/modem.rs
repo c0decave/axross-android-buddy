@@ -46,6 +46,8 @@ pub const MAX_ENTRIES: usize = 5000;
 pub const SHOW_LINES: usize = 2000;
 /// Signal samples kept (30 minutes at one each 2 s).
 pub const HISTORY: usize = 900;
+/// The most lines the recall history keeps.
+pub const MAX_HISTORY: usize = 500;
 /// The search waits this long after the last key.
 pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(150);
 
@@ -186,6 +188,9 @@ pub struct ModemPane {
     /// The automatic connect was tried for this phone: it never retries
     /// (after a failure or a Disconnect only a click connects).
     auto_tried: bool,
+    /// The answer to the one-time notice for this phone (the App copies it
+    /// in from the settings and out again): None = not asked yet.
+    pub auto_answer: Option<bool>,
     /// When the automatic connect started (its 60 s deadline).
     auto_since: Option<Instant>,
     /// The user asked for the serial modems of this computer (the App
@@ -266,6 +271,7 @@ impl ModemPane {
             auto_connect: true,
             auto_tried: false,
             auto_since: None,
+            auto_answer: None,
             want_serial: false,
             info: None,
             info_error: None,
@@ -557,10 +563,8 @@ impl ModemPane {
             }
             // (the one history of the terminal: what a click ran is as if
             // typed; an SMS or a USSD code stays out of it)
-            if body.is_none() && !ussd && !line.is_empty() && self.history_cmds.last() != Some(line)
-            {
-                self.history_cmds.push(line.clone());
-                self.hist_pos = None;
+            if body.is_none() && !ussd {
+                self.remember(line);
             }
             let r = cat.risk_of(line);
             let mut gate = risk::gate(r, self.research, risk::not_offered(line));
@@ -768,6 +772,24 @@ impl ModemPane {
             mask::private_line
         } else {
             mask::line
+        }
+    }
+
+    /// Puts a typed or run line into the recall history: not an empty one,
+    /// a repeat, or one the masker changes (it holds an identifier), and at
+    /// most [`MAX_HISTORY`] lines. An SMS or USSD never gets here.
+    pub fn remember(&mut self, line: &str) {
+        self.hist_pos = None;
+        if line.is_empty()
+            || self.history_cmds.last().map(String::as_str) == Some(line)
+            || (self.command_masker())(line) != line
+        {
+            return;
+        }
+        self.history_cmds.push(line.to_owned());
+        let over = self.history_cmds.len().saturating_sub(MAX_HISTORY);
+        if over > 0 {
+            self.history_cmds.drain(..over);
         }
     }
 
@@ -1033,7 +1055,8 @@ impl ModemPane {
             modem::detect(jobs, key.clone(), dev.clone());
         }
         self.rebuild();
-        self.auto_connect_step(jobs, key, dev);
+        self.auto_connect_step(ui.ctx(), jobs, key, dev);
+        self.auto_notice_card(ui);
         self.top_bar(ui, Some(key), Some(dev), jobs);
         self.no_root_card(ui);
         self.research_bar(ui);
@@ -1129,7 +1152,13 @@ impl ModemPane {
 
     /// The automatic connect: once per phone, when the model is supported
     /// (or tried anyway) and the phone has root; a deadline of 60 s.
-    fn auto_connect_step(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+    fn auto_connect_step(
+        &mut self,
+        ctx: &egui::Context,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+    ) {
         if let (Some(t), Link::Starting) = (self.auto_since, &self.link)
             && t.elapsed() > Duration::from_secs(60)
         {
@@ -1138,14 +1167,41 @@ impl ModemPane {
             self.link = Link::Ended("no answer within 60 s (su asks on the phone)".into());
             return;
         }
+        if matches!(self.link, Link::Ready(_) | Link::Ended(_)) {
+            self.auto_since = None;
+        }
+        if self.link == Link::Starting && self.auto_since.is_some() {
+            // (the 60 s deadline is checked in a frame: one is asked for)
+            ctx.request_repaint_after(Duration::from_secs(1));
+        }
         if !self.auto_connect
+            || self.side != Side::Phone
             || self.auto_tried
             || self.session.is_some()
             || self.link != Link::Idle
         {
             return;
         }
-        let allowed = match self
+        let allowed = self.auto_supported();
+        if allowed && matches!(self.root, Some(RootHint::Adbd | RootHint::SuInstalled)) {
+            match self.auto_answer {
+                // (the one-time notice first: su may ask on the phone)
+                None => return,
+                Some(false) => {
+                    self.auto_tried = true;
+                    return;
+                }
+                Some(true) => {}
+            }
+            self.auto_tried = true;
+            self.auto_since = Some(Instant::now());
+            self.connect(jobs, Some(key.clone()), Kind::Phone(dev.clone()));
+        }
+    }
+
+    /// The model is supported (or tried anyway).
+    fn auto_supported(&self) -> bool {
+        match self
             .support
             .as_ref()
             .and_then(|s| s.as_ref().ok())
@@ -1154,12 +1210,35 @@ impl ModemPane {
             Some(Verdict::Supported) => true,
             Some(Verdict::Unverified(_)) => self.try_unverified,
             _ => false,
-        };
-        if allowed && matches!(self.root, Some(RootHint::Adbd | RootHint::SuInstalled)) {
-            self.auto_tried = true;
-            self.auto_since = Some(Instant::now());
-            self.connect(jobs, Some(key.clone()), Kind::Phone(dev.clone()));
         }
+    }
+
+    /// The one-time notice before the first automatic connect of a phone:
+    /// su may ask on the phone. The answer is kept per phone.
+    fn auto_notice_card(&mut self, ui: &mut Ui) {
+        if !self.auto_connect
+            || self.side != Side::Phone
+            || self.auto_tried
+            || self.auto_answer.is_some()
+            || self.session.is_some()
+            || self.link != Link::Idle
+            || !self.auto_supported()
+            || !matches!(self.root, Some(RootHint::Adbd | RootHint::SuInstalled))
+        {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                "This phone has root: the AT channel can connect by itself when this page opens. \
+                 su may then ask for permission on the phone.",
+            );
+            if ui.button("Connect by itself").clicked() {
+                self.auto_answer = Some(true);
+            }
+            if ui.button("Not by itself").clicked() {
+                self.auto_answer = Some(false);
+            }
+        });
     }
 
     /// Why AT needs root and what works without (once, on a phone without
@@ -1653,10 +1732,7 @@ impl ModemPane {
             if send && connected {
                 let line = self.input.trim().to_owned();
                 if !line.is_empty() {
-                    if self.history_cmds.last() != Some(&line) {
-                        self.history_cmds.push(line.clone());
-                    }
-                    self.hist_pos = None;
+                    self.remember(&line);
                     self.input.clear();
                     self.submit(&line, "typed", twin, false);
                 }

@@ -1844,11 +1844,16 @@ impl App {
             st.audio_keep_playing = s.screen.audio.keep_playing;
             st.h264 = s.screen.h264;
             // (the fast mode's consent, per phone: its hash, never the serial)
-            if let Some(k) = self.selected.as_ref() {
-                let hash = crate::logfile::serial(&k.serial);
-                st.fast_phones.retain(|h| *h != hash);
-                if s.screen.fast_ok {
-                    st.fast_phones.push(hash);
+            if let Some(hash) = self
+                .selected
+                .as_ref()
+                .and_then(|k| st.consent_key(&k.serial))
+            {
+                let has = st.fast_consent.contains(&hash);
+                if s.screen.fast_ok && !has && st.fast_consent.len() < 64 {
+                    st.fast_consent.push(hash);
+                } else if !s.screen.fast_ok && has {
+                    st.fast_consent.retain(|h| *h != hash);
                 }
             }
             st.screen_off = s.screen.screen_off.auto;
@@ -2310,6 +2315,7 @@ impl App {
                     });
                 s.modem.set_privacy(s.messages.privacy);
                 s.modem.auto_connect = self.settings.at_autoconnect;
+                s.modem.auto_answer = self.settings.at_auto_answer(&key.serial);
                 s.modem.ui(
                     ui,
                     &jobs,
@@ -2321,6 +2327,11 @@ impl App {
                     trust,
                 );
                 self.settings.at_autoconnect = s.modem.auto_connect;
+                if let Some(a) = s.modem.auto_answer
+                    && self.settings.at_auto_answer(&key.serial) != Some(a)
+                {
+                    self.settings.set_at_auto_answer(&key.serial, a);
+                }
                 if std::mem::take(&mut s.modem.want_serial) {
                     self.pc_modem_shown = true;
                 }
@@ -3594,8 +3605,8 @@ fn companion_view<'a>(
 /// The settings into a new phone's panes.
 fn apply_settings(s: &mut Session, st: &crate::settings::Settings, key: &DeviceKey) {
     s.screen.fast_ok = st
-        .fast_phones
-        .contains(&crate::logfile::serial(&key.serial));
+        .consent_key(&key.serial)
+        .is_some_and(|h| st.fast_consent.contains(&h));
     s.screen.use_companion = st.use_companion;
     s.screen.enter_sends = st.enter_sends.clone();
     s.screen.right_click_long_press = st.right_click_long_press;

@@ -926,22 +926,33 @@ fn files_section(ui: &mut Ui, app: &mut super::App) {
 pub fn adb_path_row(ui: &mut Ui, app: &mut super::App) {
     ui.horizontal(|ui| {
         let l = ui.label("Choose adb…");
-        let mut text = app
-            .settings
-            .adb
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
+        // (a draft of its own: the path is taken on Enter or when the
+        // field loses focus, never per keystroke - a half-typed path that
+        // happens to be a file would be run at once)
+        let id = ui.make_persistent_id("adb_path_draft");
+        let mut text: String = ui.data(|d| d.get_temp::<String>(id)).unwrap_or_else(|| {
+            app.settings
+                .adb
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        });
         let r = ui
             .add(
                 egui::TextEdit::singleline(&mut text)
-                    .hint_text("absolute path of adb (adb.exe)")
+                    .hint_text("absolute path of adb (adb.exe); Enter to apply")
                     .desired_width(360.0),
             )
             .labelled_by(l.id);
-        if r.changed() {
+        if r.lost_focus() {
             let t = text.trim();
-            app.settings.adb = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+            let new = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+            if new != app.settings.adb {
+                app.settings.adb = new;
+            }
+            ui.data_mut(|d| d.remove::<String>(id));
+        } else if r.has_focus() || r.changed() {
+            ui.data_mut(|d| d.insert_temp(id, text));
         }
     });
     if let Some(p) = &app.settings.adb
@@ -973,6 +984,9 @@ fn advanced_section(ui: &mut Ui, app: &mut super::App) {
             match &app.adb_note {
                 Some(crate::adbstart::Note::NotFound) => {
                     ui.label(crate::adbstart::not_found_text());
+                }
+                Some(crate::adbstart::Note::PortInUse) => {
+                    ui.label("The port is held by another program that is not an ADB server.");
                 }
                 Some(crate::adbstart::Note::Failed(why)) => {
                     ui.label(format!("The last start did not work: {why}"));

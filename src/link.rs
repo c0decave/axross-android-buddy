@@ -693,7 +693,7 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             stale: false,
             no_session: None,
             fast_why: None,
-            fast_streamed: false,
+            fast_streamed_at: None,
             own_checked: None,
             front_watch: None,
             held: Vec::new(),
@@ -835,7 +835,8 @@ struct Supervisor {
     /// Why the fast mode runs without the user having asked (the companion
     /// cannot stream), and whether it streamed this round.
     fast_why: Option<String>,
-    fast_streamed: bool,
+    /// When the fast mode first streamed in this round.
+    fast_streamed_at: Option<Instant>,
     /// The companion's own screen was in front (or not) when last looked
     /// at, and when: typing does not ask again per key. With the app seen
     /// then (None: no look answered - the last one known was used).
@@ -1138,12 +1139,17 @@ impl Supervisor {
             let mut fails = 0;
             while !self.cancel.is_cancelled() {
                 self.fast_why = Some(why.to_owned());
-                self.fast_streamed = false;
+                self.fast_streamed_at = None;
                 let o = self.fast_mode();
                 self.fast_why = None;
                 match o {
                     Outcome::Again(e) => {
-                        fails = if self.fast_streamed { 1 } else { fails + 1 };
+                        // (only sustained streaming earns a fresh count: a helper that
+                        // dies after one frame must still end in screenshots)
+                        let sustained = self
+                            .fast_streamed_at
+                            .is_some_and(|t| t.elapsed() >= FAST_SUSTAINED);
+                        fails = if sustained { 1 } else { fails + 1 };
                         if fails >= FAST_AUTO_TRIES {
                             log::info!("live view: the fast mode did not start ({e}): screenshots");
                             why_mirror = format!("{why}; the fast mode did not start: {e}");
@@ -1712,7 +1718,7 @@ impl Supervisor {
         self.adb_input = true;
         let how = format!("fast mode over ADB ({})", fs.way.label());
         self.fast = Some(fs);
-        self.fast_streamed = true;
+        self.fast_streamed_at = Some(Instant::now());
         self.emit(LinkEvent::Mode(ModeInfo {
             way: Way::FastH264,
             why: self.fast_why.clone().unwrap_or_default(),
@@ -3945,6 +3951,10 @@ const MIRROR_LANES: usize = 2;
 
 /// How many times in a row the fast mode may fail to start by itself
 /// before the view goes on with screenshots (said, with the reason).
+/// How long the fast mode must have streamed before a failure counts as new
+/// (not as one more of the same).
+const FAST_SUSTAINED: Duration = Duration::from_secs(30);
+
 const FAST_AUTO_TRIES: u32 = 3;
 
 /// The screenshot lanes' shared state.

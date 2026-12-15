@@ -345,24 +345,24 @@ fn the_consent_is_per_phone_and_revocable() {
     fixture_decoder();
     let f = FakeServer::start();
     f.add_phone("MODE8", phone());
-    let other = axross_android_buddy::logfile::serial("SOME-OTHER-PHONE");
     let mut g = Gui::new(&f);
-    g.app.settings.fast_phones = vec![other.clone()];
+    let other = g.app.settings.consent_key("SOME-OTHER-PHONE").unwrap();
+    g.app.settings.fast_consent = vec![other.clone()];
     let key = start(&mut g, Pre::default());
-    let hash = axross_android_buddy::logfile::serial(&key.serial);
+    let hash = g.app.settings.consent_key(&key.serial).unwrap();
     // (this phone was not allowed: only the other one)
     assert!(!g.app.sessions[&key].screen.fast_ok);
     g.app.sessions.get_mut(&key).unwrap().screen.fast_ok = true;
     g.until(Duration::from_secs(5), "saved to the settings", |a| {
-        a.settings.fast_phones.contains(&hash)
+        a.settings.fast_consent.contains(&hash)
     });
-    assert!(g.app.settings.fast_phones.contains(&other), "kept");
-    assert!(!format!("{:?}", g.app.settings.fast_phones).contains("MODE8"));
+    assert!(g.app.settings.fast_consent.contains(&other), "kept");
+    assert!(!format!("{:?}", g.app.settings.fast_consent).contains("MODE8"));
     g.app.sessions.get_mut(&key).unwrap().screen.fast_ok = false;
     g.until(Duration::from_secs(5), "withdrawn", |a| {
-        !a.settings.fast_phones.contains(&hash)
+        !a.settings.fast_consent.contains(&hash)
     });
-    assert_eq!(g.app.settings.fast_phones, vec![other]);
+    assert_eq!(g.app.settings.fast_consent, vec![other]);
 }
 
 /// A new window reads the consent: this phone's session starts allowed.
@@ -372,7 +372,8 @@ fn the_consent_is_read_back_for_the_phone() {
     let f = FakeServer::start();
     f.add_phone("MODE9", phone());
     let mut g = Gui::new(&f);
-    g.app.settings.fast_phones = vec![axross_android_buddy::logfile::serial("MODE9")];
+    let h = g.app.settings.consent_key("MODE9").unwrap();
+    g.app.settings.fast_consent = vec![h];
     g.until(Duration::from_secs(10), "opened", |a| {
         !a.sessions.is_empty()
     });

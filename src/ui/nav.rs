@@ -1434,6 +1434,7 @@ pub fn all_phones(app: &mut App, ui: &mut Ui) {
             match &app.adb_note {
                 Some(Note::Starting) => "Starting the ADB server…".to_owned(),
                 Some(Note::NotFound) => crate::adbstart::not_found_text(),
+                Some(Note::PortInUse) => "The ADB port is held by another program that is not an ADB server. Stop it, or use another port (ANDROID_ADB_SERVER_PORT).".to_owned(),
                 Some(Note::Failed(why)) => format!(
                     "The ADB server could not be started: {why}. Start it yourself (adb start-server) and connect a phone with USB debugging on."
                 ),

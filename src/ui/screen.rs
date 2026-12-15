@@ -172,7 +172,7 @@ impl Default for ScreenPane {
             fast_ask: false,
             mode: None,
             fast_ok: false,
-            fast_remember: true,
+            fast_remember: false,
             goto_companion: false,
             h264_ask: false,
             fast: false,

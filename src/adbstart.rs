@@ -93,6 +93,8 @@ pub enum Note {
     Older(u32),
     /// No adb program found.
     NotFound,
+    /// The port is held by a program that is not an ADB server.
+    PortInUse,
     /// The start did not work (the text says why).
     Failed(String),
 }
@@ -124,6 +126,51 @@ pub fn probe(server: &Server, cancel: &Cancel) -> Probe {
 /// The adb program, from the chosen path or the safe places.
 pub fn locate(path: Option<&Path>) -> Option<PathBuf> {
     buddy_fastboot::run::find_tool("adb", "BUDDY_ADB", path)
+}
+
+/// What a bounded look for the adb program found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Located {
+    Found(PathBuf),
+    NotFound,
+    Cancelled,
+}
+
+/// How long the look for adb may take (a dead network drive in PATH).
+pub const LOCATE_BUDGET: Duration = Duration::from_secs(2);
+
+/// [`locate`] on a thread of its own, waited for up to `budget`, with the
+/// cancel polled: a PATH entry on a dead share costs this much, never the
+/// Hub. A look that is still stuck is left behind (it only ends by itself)
+/// and counts as not found. Each candidate is asked about once.
+// gui-worker: only the Hub's thread (and tests) call it
+pub fn locate_bounded(path: Option<&Path>, cancel: &Cancel, budget: Duration) -> Located {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let setting = path.map(Path::to_path_buf);
+    let spawned = std::thread::Builder::new()
+        .name("adb-locate".into())
+        .spawn(move || {
+            let _ = tx.send(locate(setting.as_deref()));
+        });
+    if spawned.is_err() {
+        return Located::NotFound;
+    }
+    let until = Instant::now() + budget;
+    loop {
+        if cancel.is_cancelled() {
+            return Located::Cancelled;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Some(p)) => return Located::Found(p),
+            Ok(None) => return Located::NotFound,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Located::NotFound,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if Instant::now() >= until {
+            log::warn!("adb server: looking for adb took more than {budget:?}: given up");
+            return Located::NotFound;
+        }
+    }
 }
 
 /// Where `adb` is looked for, in words (the page says it when none is found).
@@ -178,10 +225,31 @@ pub fn ensure(server: &Server, cfg: &Config, cancel: &Cancel, deadline: Duration
     if !cfg.enabled {
         return Outcome::Disabled;
     }
-    let Some(adb) = locate(cfg.path.as_deref()) else {
-        return Outcome::NotFound;
-    };
-    run_start(&adb, server, cancel, deadline)
+    match locate_bounded(cfg.path.as_deref(), cancel, LOCATE_BUDGET) {
+        Located::Found(adb) => ensure_at(&adb, server, cancel, deadline),
+        Located::NotFound => Outcome::NotFound,
+        Located::Cancelled => Outcome::Cancelled,
+    }
+}
+
+/// [`ensure`] with the adb program already found (the Hub looks once per
+/// step). Nothing listened a moment ago; it is looked at again right
+/// before the start: another tool's server that came up meanwhile is used,
+/// never restarted by a newer adb client.
+pub fn ensure_at(adb: &Path, server: &Server, cancel: &Cancel, deadline: Duration) -> Outcome {
+    // (only on 127.0.0.1: adb starts its server there and nowhere else)
+    if server.addr.ip() != std::net::Ipv4Addr::LOCALHOST {
+        return Outcome::Disabled;
+    }
+    match probe(server, cancel) {
+        Probe::Answers(v) => return Outcome::Running(v),
+        Probe::Silent => return Outcome::Busy,
+        Probe::Nothing => {}
+    }
+    if cancel.is_cancelled() {
+        return Outcome::Cancelled;
+    }
+    run_start(adb, server, cancel, deadline)
 }
 
 // gui-worker: only the Hub's thread (and tests) call it
@@ -205,6 +273,8 @@ fn command(program: &Path, port: u16) -> Command {
     c.arg("start-server")
         .env("ANDROID_ADB_SERVER_PORT", port.to_string())
         .env_remove("ADB_SERVER_SOCKET")
+        .env_remove("ANDROID_ADB_SERVER_ADDRESS")
+        .env_remove("ADB_TRACE")
         // (no pipe of ours: the server it starts must not hold buddy's
         // handles, nor write into its terminal)
         .stdin(Stdio::null())
@@ -275,6 +345,9 @@ pub struct Starter {
     generation: u64,
     quiet_until: Option<Instant>,
     last: Option<Note>,
+    /// The adb found by the last look (until a setting changes or a start
+    /// with it fails).
+    found: Option<PathBuf>,
 }
 
 impl Starter {
@@ -285,6 +358,7 @@ impl Starter {
             server,
             quiet_until: None,
             last: None,
+            found: None,
         }
     }
 
@@ -315,22 +389,72 @@ impl Starter {
         if cfg.generation != self.generation {
             self.generation = cfg.generation;
             self.quiet_until = None;
+            self.found = None;
         }
-        if !cfg.enabled || self.quiet_until.is_some_and(|t| Instant::now() < t) {
+        if !cfg.enabled {
+            // (a note about a failed start does not outlive the switch)
+            if matches!(
+                self.last,
+                Some(Note::NotFound | Note::Failed(_) | Note::PortInUse | Note::Starting)
+            ) {
+                self.last = None;
+                self.say(Note::Running, say);
+            }
             return;
         }
-        // (the page's line first: the probe and the start take a moment)
-        if probe(&self.server, cancel) == Probe::Nothing && locate(cfg.path.as_deref()).is_some() {
+        if self.quiet_until.is_some_and(|t| Instant::now() < t)
+            || self.server.addr.ip() != std::net::Ipv4Addr::LOCALHOST
+        {
+            return;
+        }
+        let first = probe(&self.server, cancel);
+        match first {
+            Probe::Answers(v) => return self.running(v, say),
+            Probe::Silent => {
+                // (not an ADB server: left alone, and not asked again at once)
+                self.quiet_until = Some(Instant::now() + RETRY_AFTER);
+                return self.say(Note::PortInUse, say);
+            }
+            Probe::Nothing => {}
+        }
+        // (one look for adb per step, bounded; kept until a setting changes)
+        let adb = match self.found.clone() {
+            Some(p) => p,
+            None => match locate_bounded(cfg.path.as_deref(), cancel, LOCATE_BUDGET) {
+                Located::Found(p) => {
+                    self.found = Some(p.clone());
+                    p
+                }
+                Located::Cancelled => return,
+                Located::NotFound => {
+                    if self.last != Some(Note::NotFound) {
+                        log::warn!("adb server: not running, and no adb program found");
+                    }
+                    self.quiet_until = Some(Instant::now() + RETRY_AFTER);
+                    return self.say(Note::NotFound, say);
+                }
+            },
+        };
+        // (the page's line first: the start takes a moment)
+        // (not again after a failure: the page does not flicker per retry)
+        if matches!(
+            self.last,
+            None | Some(Note::Running | Note::Started | Note::Older(_))
+        ) {
             self.say(Note::Starting, say);
         }
-        match ensure(&self.server, &cfg, cancel, DEADLINE) {
+        match ensure_at(&adb, &self.server, cancel, DEADLINE) {
             Outcome::Running(v) => self.running(v, say),
+            Outcome::Busy => {
+                self.quiet_until = Some(Instant::now() + RETRY_AFTER);
+                self.say(Note::PortInUse, say);
+            }
             Outcome::Started(v) => {
                 log::info!("adb server: started by this program (protocol {v})");
                 self.quiet_until = None;
                 self.say(Note::Started, say);
             }
-            Outcome::Busy | Outcome::Disabled | Outcome::Cancelled => {}
+            Outcome::Disabled | Outcome::Cancelled => {}
             Outcome::NotFound => {
                 if self.last != Some(Note::NotFound) {
                     log::warn!("adb server: not running, and no adb program found");
@@ -339,6 +463,8 @@ impl Starter {
                 self.say(Note::NotFound, say);
             }
             Outcome::Failed(why) => {
+                // (the program may be gone: looked for again next time)
+                self.found = None;
                 if self.last != Some(Note::Failed(why.clone())) {
                     log::warn!("adb server: could not be started: {why}");
                 }

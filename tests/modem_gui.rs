@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use axross_android_buddy::App;
 use axross_android_buddy::ui::Tab;
-use axross_android_buddy::ui::modem::{Link, ModemPane, View};
+use axross_android_buddy::ui::modem::{Link, ModemPane, Side, View};
 use buddy_adb::{Adb, Server};
 use buddy_fake::{FakeModem, FakeServer, Phone};
 use buddy_modem::support::Verdict;
@@ -848,6 +848,11 @@ mod kittest {
     fn connected_auto(f: &FakeServer) -> Harness<'static, State> {
         f.add_phone("AUTO7", pixel(FakeModem::pixel()));
         let mut h = open_modem(f, true);
+        // (the one-time notice first: su may ask on the phone)
+        until(&mut h, Duration::from_secs(20), "the notice", |h| {
+            h.query_by_label("Connect by itself").is_some()
+        });
+        h.get_by_label("Connect by itself").click();
         until(&mut h, Duration::from_secs(30), "auto-connected", |h| {
             matches!(modem(h).link, Link::Ready(_)) && modem(h).catalog.is_some()
         });
@@ -922,6 +927,121 @@ mod kittest {
         }
         assert!(matches!(modem(&h).link, Link::Ended(_)));
         assert!(modem(&h).session.is_none());
+    }
+
+    #[test]
+    fn the_first_auto_connect_asks_and_a_no_is_honoured() {
+        let f = FakeServer::start();
+        f.add_phone("ASK1", pixel(FakeModem::pixel()));
+        let mut h = open_modem(&f, true);
+        until(&mut h, Duration::from_secs(20), "the notice", |h| {
+            h.query_by_label("Not by itself").is_some()
+        });
+        // asked, not connected, nothing answered yet
+        for _ in 0..30 {
+            step(&mut h);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(modem(&h).link, Link::Idle);
+        let serial = h.state().as_ref().unwrap().selected.clone().unwrap().serial;
+        assert_eq!(
+            h.state().as_ref().unwrap().settings.at_auto_answer(&serial),
+            None
+        );
+        h.get_by_label("Not by itself").click();
+        for _ in 0..30 {
+            step(&mut h);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(modem(&h).link, Link::Idle, "a no is honoured");
+        assert!(h.query_by_label("Not by itself").is_none(), "asked once");
+        let a = h.state().as_ref().unwrap();
+        assert_eq!(a.settings.at_auto_answer(&serial), Some(false));
+        assert!(!format!("{:?}", a.settings.at_auto_no).contains("ASK1"));
+    }
+
+    #[test]
+    fn a_yes_is_kept_per_phone_and_no_auto_connect_on_the_pc_side() {
+        let f = FakeServer::start();
+        f.add_phone("PCSIDE1", pixel(FakeModem::pixel()));
+        let mut h = open_modem(&f, true);
+        until(&mut h, Duration::from_secs(20), "root hint", |h| {
+            modem(h).root.is_some() && modem(h).support.is_some()
+        });
+        let serial = h.state().as_ref().unwrap().selected.clone().unwrap().serial;
+        h.state_mut()
+            .as_mut()
+            .unwrap()
+            .settings
+            .set_at_auto_answer(&serial, true);
+        // (the pane looks at the PC's serial modem: the phone is left alone)
+        modem_mut(&mut h).side = Side::Pc;
+        for _ in 0..40 {
+            step(&mut h);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(modem(&h).link, Link::Idle);
+        assert!(modem(&h).session.is_none());
+    }
+
+    #[test]
+    fn history_is_bounded_masked_and_keeps_refused_lines_gated() {
+        let f = FakeServer::start();
+        let mut h = connected_auto(&f);
+        for i in 0..700 {
+            modem_mut(&mut h).remember(&format!("AT+CSQ{i}"));
+        }
+        assert_eq!(modem(&h).history_cmds().len(), 500);
+        assert_eq!(
+            modem(&h).history_cmds().last().map(String::as_str),
+            Some("AT+CSQ699")
+        );
+        // an identifier in a line keeps it out of the history
+        modem_mut(&mut h).remember("AT+CGSN=352099001761481");
+        assert!(
+            !modem(&h)
+                .history_cmds()
+                .iter()
+                .any(|c| c.contains("352099001761481"))
+        );
+        // a refused line is recalled and refused again: nothing is sent
+        modem_mut(&mut h).submit("AT+GOOGSETNV=1,2", "typed", false, false);
+        let recalled = "AT+GOOGSETNV=1,2".to_owned();
+        modem_mut(&mut h).submit(&recalled, "typed", false, false);
+        for _ in 0..10 {
+            step(&mut h);
+        }
+        assert!(
+            modem(&h)
+                .entries
+                .iter()
+                .all(|e| e.job == 0 || !e.command.contains("GOOGSETNV"))
+        );
+    }
+
+    #[test]
+    fn a_category_run_with_a_template_line_sends_the_rest_only() {
+        let f = FakeServer::start();
+        let mut h = connected_auto(&f);
+        let lines = vec![
+            ("AT+CGDCONT=<cid>,<type>".to_owned(), None),
+            ("AT+CSQ".to_owned(), None),
+        ];
+        modem_mut(&mut h).submit_many(&lines, "category", false, false);
+        until(&mut h, Duration::from_secs(10), "CSQ answered", |h| {
+            modem(h)
+                .entries
+                .iter()
+                .any(|e| e.command == "AT+CSQ" && e.response.is_some())
+        });
+        let m = modem(&h);
+        assert!(
+            m.entries
+                .iter()
+                .all(|e| e.job == 0 || !e.command.contains("<cid>")),
+            "the template line was sent"
+        );
+        assert!(!m.history_cmds().iter().any(|c| c.contains("<cid>")));
     }
 
     #[test]

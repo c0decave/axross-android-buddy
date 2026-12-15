@@ -940,7 +940,10 @@ mod kittest {
                 .any(|e| e.command == "AT+CSQ" && e.response.is_some())
         });
         assert_eq!(modem(&h).view, View::Terminal);
-        assert_eq!(modem(&h).history_cmds().last().map(String::as_str), Some("AT+CSQ"));
+        assert_eq!(
+            modem(&h).history_cmds().last().map(String::as_str),
+            Some("AT+CSQ")
+        );
         // a sensitive one: its answer stays masked in the transcript
         select(&mut h, "AT+CGSN");
         h.get_by_label("Run").click();
@@ -951,7 +954,11 @@ mod kittest {
                 .any(|e| e.command == "AT+CGSN" && e.response.is_some())
         });
         let m = modem(&h);
-        let i = m.entries.iter().rposition(|e| e.command == "AT+CGSN").unwrap();
+        let i = m
+            .entries
+            .iter()
+            .rposition(|e| e.command == "AT+CGSN")
+            .unwrap();
         assert!(!m.entry_text(i).contains(buddy_fake::modem::IMEI));
         assert!(m.history_cmds().contains(&"AT+CGSN".to_owned()));
     }
@@ -997,9 +1004,13 @@ mod kittest {
         for _ in 0..10 {
             step(&mut h);
         }
-        assert!(modem(&h).entries.iter().all(|e| e.job == 0 || !e.command.contains("GOOGSETNV")));
+        assert!(
+            modem(&h)
+                .entries
+                .iter()
+                .all(|e| e.job == 0 || !e.command.contains("GOOGSETNV"))
+        );
     }
-
 }
 
 /// `dumpsys telephony.registry` of an Android 14 Pixel on LTE (AOSP's

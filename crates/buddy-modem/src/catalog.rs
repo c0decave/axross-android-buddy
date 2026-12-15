@@ -95,7 +95,10 @@ impl Entry {
             .unwrap_or_default();
         let t = if quoted.starts_with('=') {
             format!("{}{quoted}", self.name)
-        } else if quoted.to_ascii_uppercase().starts_with(&self.name.to_ascii_uppercase()) {
+        } else if quoted
+            .to_ascii_uppercase()
+            .starts_with(&self.name.to_ascii_uppercase())
+        {
             quoted.to_owned()
         } else {
             format!("{}=<parameters>", self.name)
@@ -450,6 +453,17 @@ mod tests {
         for n in ["AT+SNWRITE", "AT+GOOGSETNV", "AT+GOOGSETFTM"] {
             let e = c.entries.iter().find(|e| e.name == n).unwrap();
             assert!(e.not_offered.is_some(), "{n}");
+        }
+        // templates: placeholders for the open ones, none for the refused,
+        // and no entry's template is itself a refused line
+        let t = c.find("AT+CGDCONT").unwrap().template().unwrap();
+        assert!(t.starts_with("AT+CGDCONT=<cid>") && has_placeholders(&t), "{t}");
+        for e in &c.entries {
+            if e.refused().is_some() {
+                assert!(e.template().is_none(), "{}", e.name);
+            } else if let Some(t) = e.template() {
+                assert!(risk::not_offered(&t).is_none(), "{t}");
+            }
         }
         // (the factory mode's read form may run; the writers have none)
         assert!(c.find("AT+GOOGSETFTM?").unwrap().runnable());

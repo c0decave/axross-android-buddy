@@ -557,7 +557,8 @@ impl ModemPane {
             }
             // (the one history of the terminal: what a click ran is as if
             // typed; an SMS or a USSD code stays out of it)
-            if body.is_none() && !ussd && !line.is_empty() && self.history_cmds.last() != Some(line) {
+            if body.is_none() && !ussd && !line.is_empty() && self.history_cmds.last() != Some(line)
+            {
                 self.history_cmds.push(line.clone());
                 self.hist_pos = None;
             }
@@ -1137,11 +1138,18 @@ impl ModemPane {
             self.link = Link::Ended("no answer within 60 s (su asks on the phone)".into());
             return;
         }
-        if !self.auto_connect || self.auto_tried || self.session.is_some() || self.link != Link::Idle
+        if !self.auto_connect
+            || self.auto_tried
+            || self.session.is_some()
+            || self.link != Link::Idle
         {
             return;
         }
-        let allowed = match self.support.as_ref().and_then(|s| s.as_ref().ok()).map(|s| &s.verdict)
+        let allowed = match self
+            .support
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .map(|s| &s.verdict)
         {
             Some(Verdict::Supported) => true,
             Some(Verdict::Unverified(_)) => self.try_unverified,
@@ -1941,38 +1949,6 @@ impl ModemPane {
                     if let Some(why) = e.not_offered {
                         gate_banner(ui, &format!("Not offered: {why}"));
                     }
-                    let mut field = |k: &str, v: &str, mono: bool| {
-                        if v.is_empty() {
-                            return;
-                        }
-                        ui.label(RichText::new(k).strong());
-                        let rt = RichText::new(v);
-                        ui.add(egui::Label::new(if mono { rt.monospace() } else { rt }).wrap());
-                    };
-                    field("Invocation", &e.invocation, true);
-                    field("Arguments", &e.arguments, false);
-                    field("Firmware syntax", &e.firmware_syntax, true);
-                    field("Description", &e.description, false);
-                    field("Long description", &e.long_description, false);
-                    field("Evidence", &e.evidence, false);
-                    field("Handlers", &e.handlers, true);
-                    let builds: Vec<&str> = catalog::BUILDS
-                        .iter()
-                        .enumerate()
-                        .filter(|(i, _)| e.build_mask & (1 << i) != 0)
-                        .map(|(_, b)| *b)
-                        .collect();
-                    field("Builds", &builds.join(", "), true);
-                    egui::CollapsingHeader::new("Code and dispatch references")
-                        .id_salt("modem-coderef")
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&e.code_reference).monospace().small(),
-                                )
-                                .wrap(),
-                            );
-                        });
                     let inv = e.invocation.clone();
                     let refused = e.refused();
                     let template = if inv.is_empty() { e.template() } else { None };
@@ -2015,6 +1991,38 @@ impl ModemPane {
                             self.view = View::Terminal;
                         }
                     });
+                    let mut field = |k: &str, v: &str, mono: bool| {
+                        if v.is_empty() {
+                            return;
+                        }
+                        ui.label(RichText::new(k).strong());
+                        let rt = RichText::new(v);
+                        ui.add(egui::Label::new(if mono { rt.monospace() } else { rt }).wrap());
+                    };
+                    field("Invocation", &e.invocation, true);
+                    field("Arguments", &e.arguments, false);
+                    field("Firmware syntax", &e.firmware_syntax, true);
+                    field("Description", &e.description, false);
+                    field("Long description", &e.long_description, false);
+                    field("Evidence", &e.evidence, false);
+                    field("Handlers", &e.handlers, true);
+                    let builds: Vec<&str> = catalog::BUILDS
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| e.build_mask & (1 << i) != 0)
+                        .map(|(_, b)| *b)
+                        .collect();
+                    field("Builds", &builds.join(", "), true);
+                    egui::CollapsingHeader::new("Code and dispatch references")
+                        .id_salt("modem-coderef")
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&e.code_reference).monospace().small(),
+                                )
+                                .wrap(),
+                            );
+                        });
                 });
         });
     }
@@ -2209,7 +2217,8 @@ fn gate_label(ui: &mut Ui, text: &str) -> egui::Response {
 /// Why Connect is off on a phone without root.
 pub const NO_ROOT: &str = "Why AT needs root: Android has no API for raw AT commands, and the modem's device node is protected by SELinux, so only root (su) can open it. Without root the Radio view works (signal, cells, SIMs, operator). To get root: Magisk - buddy's Bootloader and root tab and docs lead through it.";
 /// Buddy's docs on rooting.
-pub const ROOT_DOCS: &str = "https://github.com/c0decave/axross-android-buddy/blob/main/docs/BOOT-AND-ROOT.md#magisk";
+pub const ROOT_DOCS: &str =
+    "https://github.com/c0decave/axross-android-buddy/blob/main/docs/BOOT-AND-ROOT.md#magisk";
 
 /// The Radio view's note on a phone without root.
 pub const WITHOUT_ROOT: &str = "Without root: the SIMs, the operator, the network type, the signal and the registration come from Android (dumpsys and, where the companion offers it, its telephony.info - no root, no identifier). The AT terminal needs root: see above.";

@@ -28,6 +28,11 @@ pub struct Settings {
     /// The PC side's folder.
     pub pc_folder: Option<PathBuf>,
     pub fastboot: Option<PathBuf>,
+    /// Start the ADB server when none runs (src/adbstart.rs): on unless
+    /// turned off.
+    pub adb_autostart: bool,
+    /// The user's own adb program (absolute), else it is looked for.
+    pub adb: Option<PathBuf>,
     pub window: Option<[f32; 2]>,
     /// The theme: "system", a built-in id, or "custom:<id>" (crate::theme).
     /// A value of the wrong kind is kept as an invalid one, never a reset
@@ -266,6 +271,8 @@ impl Default for Settings {
             conflict: "skip".into(),
             pc_folder: None,
             fastboot: None,
+            adb_autostart: true,
+            adb: None,
             window: None,
             theme: "system".into(),
             ui_scale: 1.0,

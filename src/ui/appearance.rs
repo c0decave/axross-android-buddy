@@ -921,7 +921,67 @@ fn files_section(ui: &mut Ui, app: &mut super::App) {
     );
 }
 
+/// "Choose adb…": the path of the adb program, saved in the settings (as
+/// fastboot's below; an absolute path only).
+pub fn adb_path_row(ui: &mut Ui, app: &mut super::App) {
+    ui.horizontal(|ui| {
+        let l = ui.label("Choose adb…");
+        let mut text = app
+            .settings
+            .adb
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let r = ui
+            .add(
+                egui::TextEdit::singleline(&mut text)
+                    .hint_text("absolute path of adb (adb.exe)")
+                    .desired_width(360.0),
+            )
+            .labelled_by(l.id);
+        if r.changed() {
+            let t = text.trim();
+            app.settings.adb = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
+        }
+    });
+    if let Some(p) = &app.settings.adb
+        && !p.is_absolute()
+    {
+        ui.label(kit::meta(ui, "Not used: the path must be absolute."));
+    }
+}
+
 fn advanced_section(ui: &mut Ui, app: &mut super::App) {
+    // (the ADB server: started when none runs - src/adbstart.rs)
+    kit::panel(
+        ui,
+        "ADB server",
+        |_| {},
+        |ui| {
+            ui.checkbox(
+                &mut app.settings.adb_autostart,
+                "Start the ADB server automatically",
+            );
+            ui.label(kit::meta(
+                ui,
+                "Only when nothing answers on this computer's adb port; another tool's server is never stopped or restarted.",
+            ));
+            if crate::adbstart::off_for_run() {
+                ui.label(kit::meta(ui, "Off for this run: --no-adb-autostart."));
+            }
+            // (no file lookup here: a frame never waits for a disk)
+            match &app.adb_note {
+                Some(crate::adbstart::Note::NotFound) => {
+                    ui.label(crate::adbstart::not_found_text());
+                }
+                Some(crate::adbstart::Note::Failed(why)) => {
+                    ui.label(format!("The last start did not work: {why}"));
+                }
+                _ => {}
+            }
+            adb_path_row(ui, app);
+        },
+    );
     // (fastboot: where it was found, or why not - and a path of its own, as
     // started from the Finder PATH has no Homebrew: 012-ui L8)
     kit::panel(

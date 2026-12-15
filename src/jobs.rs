@@ -51,6 +51,8 @@ pub enum Event {
     Devices(Vec<DeviceEntry>),
     /// The adb server does not answer (the text says why).
     ServerDown(String),
+    /// The start of the ADB server (src/adbstart.rs).
+    AdbStart(crate::adbstart::Note),
     /// The companion's APK beside the program (checked), or none.
     CompanionBundle(Option<PathBuf>),
     /// The companion installed on a phone, or why not.

@@ -13,8 +13,9 @@ use crate::jobs::{Event, Jobs};
 
 pub const RETRY: Duration = Duration::from_secs(2);
 
-pub fn start(jobs: &Jobs, adb: Adb, cancel: Cancel) {
+pub fn start(jobs: &Jobs, adb: Adb, cancel: Cancel, auto: crate::adbstart::Shared) {
     jobs.spawn("hub", move |jobs| {
+        let mut starter = crate::adbstart::Starter::new(auto, adb.server.clone());
         let mut watch = ServerWatch::default();
         let note = |text: String| jobs.send(Event::ConnNote { serial: None, text }, Some(&cancel));
         while !cancel.is_cancelled() {
@@ -22,9 +23,19 @@ pub fn start(jobs: &Jobs, adb: Adb, cancel: Cancel) {
             // server - the list is asked for all the same)
             match adb.version(&Ctl::timeout(Duration::from_secs(5)).with_cancel(&cancel)) {
                 Err(AdbError::Cancelled) => break,
-                Err(e) => log::debug!("adb server: no version ({e})"),
+                Err(e) => {
+                    log::debug!("adb server: no version ({e})");
+                    // (nothing listens: started when allowed - this thread
+                    // waits for it, never the window; once per outage)
+                    starter.step(&cancel, &mut |n| {
+                        jobs.send(Event::AdbStart(n), Some(&cancel));
+                    });
+                }
                 Ok(v) => {
                     log::info!("adb server: version {v}");
+                    starter.running(v, &mut |n| {
+                        jobs.send(Event::AdbStart(n), Some(&cancel));
+                    });
                     let mut ok = true;
                     for n in watch.answered(v) {
                         log::warn!("{n}");

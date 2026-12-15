@@ -288,6 +288,45 @@ pub const HELPER_STALE_AFTER: Duration = Duration::from_millis(3500);
 pub const STALE_AFTER: Duration =
     Duration::from_millis(buddy_companion::session::PING_AFTER.as_millis() as u64 + 2000);
 
+/// The way the picture comes, as the link says it (the window shows it with
+/// the live numbers): the fastest one available is taken by itself, in this
+/// order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Way {
+    /// The companion's MediaProjection stream, H.264 (OpenH264 here).
+    CompanionH264,
+    /// The companion's stream as JPEG.
+    CompanionJpeg,
+    /// The ADB fast mode's helper (H.264, shell rights; the user allowed it
+    /// for this phone).
+    FastH264,
+    /// `screencap` over ADB: the last resort, and the only slow way.
+    Screenshots,
+}
+
+/// What the user can do about a slower way than the best one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fix {
+    /// The companion app is not on the phone.
+    InstallCompanion,
+    /// The companion is older than the live picture needs.
+    UpdateCompanion,
+    /// The companion is not a release this program knows.
+    TrustCompanion,
+}
+
+/// The way in use, why it is not a faster one, and what can be done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModeInfo {
+    pub way: Way,
+    /// One line: why a faster way is not in use ("" when it is the best).
+    pub why: String,
+    pub fix: Option<Fix>,
+    /// The fast mode over ADB could be started from here (its notice asks
+    /// first; allowed once, it is used by itself next time).
+    pub can_fast: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkState {
     Starting,
@@ -352,6 +391,8 @@ pub struct LinkInfo {
 #[derive(Clone, Debug)]
 pub enum LinkEvent {
     State(LinkState, String),
+    /// The way the picture comes now ([`ModeInfo`]).
+    Mode(ModeInfo),
     Info(LinkInfo),
     Done(String, Result<String, String>),
     Recording(Option<String>),
@@ -538,6 +579,10 @@ pub struct LinkOptions {
     /// H.264 from the companion when a decoder is loaded (the user's
     /// OpenH264 switch); JPEG otherwise.
     pub h264: bool,
+    /// The user allowed the fast mode for this phone (remembered): where
+    /// the companion cannot stream, it starts by itself - never where the
+    /// phone's user said no to the companion.
+    pub fast_ok: bool,
 }
 
 impl Default for LinkOptions {
@@ -551,6 +596,7 @@ impl Default for LinkOptions {
             keep_awake: false,
             fast: false,
             h264: true,
+            fast_ok: false,
         }
     }
 }
@@ -646,6 +692,8 @@ pub fn start(jobs: &Jobs, key: DeviceKey, dev: Device, opts: LinkOptions) -> Lin
             inst: None,
             stale: false,
             no_session: None,
+            fast_why: None,
+            fast_streamed: false,
             own_checked: None,
             front_watch: None,
             held: Vec::new(),
@@ -784,6 +832,10 @@ struct Supervisor {
     /// not installed, ...): said with everything that needs one, never
     /// just "needs the companion" (the user's U1).
     no_session: Option<String>,
+    /// Why the fast mode runs without the user having asked (the companion
+    /// cannot stream), and whether it streamed this round.
+    fast_why: Option<String>,
+    fast_streamed: bool,
     /// The companion's own screen was in front (or not) when last looked
     /// at, and when: typing does not ask again per key. With the app seen
     /// then (None: no look answered - the last one known was used).
@@ -964,11 +1016,11 @@ enum Outcome {
     /// Try again after a pause.
     Again(String),
     /// The companion cannot be used: mirror.
-    Mirror(String),
+    Mirror(String, Option<Fix>),
     /// The companion's session is there, its screen stream is not (a
     /// companion before revision 3): screenshots over ADB, the session
     /// kept for the clipboard, the messages and the rest.
-    Screenshots(String),
+    Screenshots(String, Option<Fix>),
     /// The phone's user said no: stop, and say so.
     Declined(String),
     /// Nothing more (an impostor; cancelled).
@@ -1008,9 +1060,8 @@ impl Supervisor {
     fn run_link(&mut self) {
         let mut use_companion = self.opts.use_companion;
         if !use_companion {
-            self.no_session = Some(
-                "the live view runs with screenshots over ADB, as chosen in its settings".into(),
-            );
+            self.no_session =
+                Some("the live view runs without the companion, as chosen in its settings".into());
         }
         while !self.cancel.is_cancelled() {
             let outcome = if self.opts.fast {
@@ -1018,7 +1069,8 @@ impl Supervisor {
             } else if use_companion {
                 self.companion()
             } else {
-                self.mirror("")
+                let why = self.no_session.clone().unwrap_or_default();
+                self.no_companion(&why, None)
             };
             match outcome {
                 Outcome::End(None) => return,
@@ -1029,22 +1081,22 @@ impl Supervisor {
                     self.idle();
                     return;
                 }
-                Outcome::Mirror(why) => {
+                Outcome::Mirror(why, fix) => {
                     log::info!("live view: no companion session ({why}): screenshots over ADB");
                     use_companion = false;
                     self.control = None;
                     self.no_session = Some(why.clone());
-                    if let Outcome::End(_) = self.mirror(&why) {
+                    if let Outcome::End(_) = self.no_companion(&why, fix) {
                         return;
                     }
                 }
-                Outcome::Screenshots(why) => {
+                Outcome::Screenshots(why, fix) => {
                     // (a trusted companion's session is kept - the trust and
                     // pin checks passed before it was made; only its screen
                     // stream is missing: the user's U1)
                     log::info!("live view: no screen stream ({why}): screenshots over ADB");
                     use_companion = false;
-                    if let Outcome::End(_) = self.mirror(&why) {
+                    if let Outcome::End(_) = self.no_companion(&why, fix) {
                         return;
                     }
                 }
@@ -1073,6 +1125,48 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// The companion cannot stream (`why`): the fast mode over ADB where the
+    /// user allowed it for this phone and a decoder is loaded - by itself,
+    /// never after the phone's user said no to the companion - else, or
+    /// when it fails, screenshots with the reason and what can be done.
+    fn no_companion(&mut self, why: &str, fix: Option<Fix>) -> Outcome {
+        let mut why_mirror = why.to_owned();
+        let mut failed = false;
+        if self.opts.fast_ok && buddy_media::h264_ready() {
+            let mut fails = 0;
+            while !self.cancel.is_cancelled() {
+                self.fast_why = Some(why.to_owned());
+                self.fast_streamed = false;
+                let o = self.fast_mode();
+                self.fast_why = None;
+                match o {
+                    Outcome::Again(e) => {
+                        fails = if self.fast_streamed { 1 } else { fails + 1 };
+                        if fails >= FAST_AUTO_TRIES {
+                            log::info!("live view: the fast mode did not start ({e}): screenshots");
+                            why_mirror = format!("{why}; the fast mode did not start: {e}");
+                            failed = true;
+                            break;
+                        }
+                        let pause = self.backoff.down();
+                        self.state(LinkState::Reconnecting, e);
+                        if !self.wait(pause) {
+                            return Outcome::End(None);
+                        }
+                    }
+                    Outcome::End(Some(e)) => {
+                        log::info!("live view: the fast mode ended ({e}): screenshots");
+                        why_mirror = format!("{why}; the fast mode: {e}");
+                        failed = true;
+                        break;
+                    }
+                    other => return other,
+                }
+            }
+        }
+        self.mirror(&why_mirror, fix, !failed)
     }
 
     /// Waits, taking commands meanwhile; false when cancelled.
@@ -1106,20 +1200,25 @@ impl Supervisor {
                     .ok()
                     .map(|d| d.version_name)
                     .filter(|v| !v.is_empty());
-                return Outcome::Mirror(match v {
-                    Some(v) => format!(
-                        "the companion {} on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion tab)",
-                        buddy_adb::text::clean_line(&v, 40)
-                    ),
-                    None => "the companion on the phone is not a release this buddy knows - update buddy (or install the companion this buddy carries, in the Companion tab)".into(),
-                });
+                return Outcome::Mirror(
+                    match v {
+                        Some(v) => format!(
+                            "the companion {} on the phone is not a release this buddy knows - update buddy, or accept this build",
+                            buddy_adb::text::clean_line(&v, 40)
+                        ),
+                        None => "the companion on the phone is not a release this buddy knows - update buddy, or accept this build"
+                            .into(),
+                    },
+                    Some(Fix::TrustCompanion),
+                );
             }
             Err(SetupError::NotInstalled) => {
                 self.emit(LinkEvent::Companion(Some(
                     "The companion app is not installed".into(),
                 )));
                 return Outcome::Mirror(
-                    "the companion app is not installed - install it in the Companion tab".into(),
+                    "the companion app is not installed".into(),
+                    Some(Fix::InstallCompanion),
                 );
             }
             Err(e) => return Outcome::Again(e.to_string()),
@@ -1180,7 +1279,8 @@ impl Supervisor {
         self.no_session = None;
         if !h.has("screen.jpeg") {
             return Outcome::Screenshots(
-                "the companion is too old for the live picture (revision 3 needed) - update it in the Companion tab; its clipboard and the rest still work".into(),
+                "the companion is too old for the live picture (revision 3 needed); its clipboard and the rest still work".into(),
+                Some(Fix::UpdateCompanion),
             );
         }
         if !h.optins.screen {
@@ -1242,6 +1342,16 @@ impl Supervisor {
             "live view: streaming through the companion ({})",
             if h264 { "H.264" } else { "JPEG" }
         );
+        self.emit(LinkEvent::Mode(ModeInfo {
+            way: if h264 {
+                Way::CompanionH264
+            } else {
+                Way::CompanionJpeg
+            },
+            why: String::new(),
+            fix: None,
+            can_fast: false,
+        }));
         self.state(LinkState::Streaming, "");
         self.backoff.up();
         self.stale = false;
@@ -1466,8 +1576,14 @@ impl Supervisor {
     /// The slow mirror: screenshots over ADB - raw `screencap` (no PNG to
     /// make on the phone), two requests in flight so the phone takes the
     /// next while this one travels, decoded on the decoder thread.
-    fn mirror(&mut self, why: &str) -> Outcome {
+    fn mirror(&mut self, why: &str, fix: Option<Fix>, can_fast: bool) -> Outcome {
         self.adb_input = true;
+        self.emit(LinkEvent::Mode(ModeInfo {
+            way: Way::Screenshots,
+            why: why.to_owned(),
+            fix,
+            can_fast,
+        }));
         self.state(LinkState::Mirroring, why.to_owned());
         if self.display.is_none() {
             self.display = wm_size(&self.dev);
@@ -1596,6 +1712,13 @@ impl Supervisor {
         self.adb_input = true;
         let how = format!("fast mode over ADB ({})", fs.way.label());
         self.fast = Some(fs);
+        self.fast_streamed = true;
+        self.emit(LinkEvent::Mode(ModeInfo {
+            way: Way::FastH264,
+            why: self.fast_why.clone().unwrap_or_default(),
+            fix: None,
+            can_fast: false,
+        }));
         self.touch_down = false;
         self.state(LinkState::Streaming, how.clone());
         self.backoff.up();
@@ -3819,6 +3942,10 @@ pub const CLOCK_EVERY: Duration = Duration::from_secs(5);
 /// Screenshots in flight at once (the phone takes the next while one
 /// travels).
 const MIRROR_LANES: usize = 2;
+
+/// How many times in a row the fast mode may fail to start by itself
+/// before the view goes on with screenshots (said, with the reason).
+const FAST_AUTO_TRIES: u32 = 3;
 
 /// The screenshot lanes' shared state.
 struct Capture {

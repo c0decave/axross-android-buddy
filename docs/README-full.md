@@ -93,8 +93,12 @@ The live view with input, messages, the clipboard and notifications need the axr
 
 ## Screen
 
-- **Three ways:** through the companion (JPEG or H.264, up to 60 pictures a second), **Fast mode over
-  ADB…** (a pinned helper, your choice each time), or screenshots over ADB (needs nothing).
+- **Three ways, the fastest taken by itself:** the companion's H.264, then its JPEG, then **Fast mode
+  over ADB…** (a pinned helper; used by itself only on a phone you allowed it for), and last
+  screenshots over ADB (needs nothing; the only slow way). The status line says which one runs and
+  its numbers - "live – companion H.264, 58 fps", "fast mode (ADB H.264), 60 fps", "screenshots
+  (slow, 3 fps) – because the companion app is not installed" - with **Use fast mode** and
+  **Install/Update the companion** one click away. [Details](SCREEN.md#three-ways-to-see-the-screen).
 - **Views of their own:** the phone's camera, an app in its own window, keyboard and gamepad as HID
   devices.
 - **Input:** click = tap, hold = long press, drag = swipe, wheel = scroll; keys and typing go to the

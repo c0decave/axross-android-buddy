@@ -705,13 +705,19 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "subscribe",
                         "sms.refs",
                         "sms.dropped",
-                        "screen",
-                        "screen.jpeg",
-                        "screen.h264",
-                        "input",
-                        "input.expiry",
-                        "clipboard.set",
                     ];
+                    // (revision 3: the screen, input and the clipboard's set;
+                    // a companion before it has none of them)
+                    if c.revision >= 3 {
+                        caps.extend([
+                            "screen",
+                            "screen.jpeg",
+                            "screen.h264",
+                            "input",
+                            "input.expiry",
+                            "clipboard.set",
+                        ]);
+                    }
                     // (a fixed messages.stats answer; revision 5 below lists
                     // it too - once)
                     if c.stats.is_some() && c.revision < 5 {

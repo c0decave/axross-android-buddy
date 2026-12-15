@@ -35,6 +35,9 @@ Part of the [full README](README-full.md#several-phones).
 - Each phone has a colour (a dot in the device list, panes, job rows and questions; never the only
   sign) and a name: model plus a short hash of its serial (`Pixel 7 · #3fa2`), with its transport
   when two share a serial.
+- The live view's **fast mode consent is per phone**: allowed on one, the others still ask. The
+  settings keep the phone's hash only; **Withdraw** in the Screen tab's side panel takes it back
+  ([SCREEN](SCREEN.md#three-ways-to-see-the-screen)).
 
 ### Act on several phones
 

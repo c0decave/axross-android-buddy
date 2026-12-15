@@ -35,6 +35,16 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   refused entries name their hard limit in the tooltip.
 - **Without root:** one card says why AT needs root (no Android API, SELinux), what works (Radio),
   how to get root (Magisk docs) and offers the serial modems of this computer.
+### Live view
+
+- **The fastest way by itself:** companion H.264, companion JPEG, the ADB fast mode (on a phone you
+  allowed it for), screenshots last. The status says the way and its numbers ("live – companion
+  H.264, 58 fps", "fast mode (ADB H.264), 60 fps", "screenshots (slow, 3 fps) – because ..."); "slow"
+  only where it is true. Screenshots show the reason in the line, with **Use fast mode**, **Install
+  the companion** or **Update the companion** as one click. Before, any of these was a weak
+  "screenshots over ADB (slow)" with the reason in a grey detail.
+- **Fast mode's consent is remembered per phone** (by its hash, in the settings) and withdrawn in the
+  side panel; never used behind a no on the phone.
 
 ## 0.3.0 - 2026-12-14
 

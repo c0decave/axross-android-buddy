@@ -17,6 +17,19 @@ Part of the [full README](README-full.md#screen). Typing into messenger apps: [M
 | **Fast mode over ADB…** | a pinned helper (axross-adb-mirror) with ADB's shell rights, MediaCodec H.264 up to 60 pictures a second, injects input itself | your explicit choice each time; OpenH264 |
 | **Screenshots over ADB** | raw `screencap` (no PNG made on the phone), two in flight, decoded here | nothing |
 
+- **The order is automatic:** companion H.264, companion JPEG (H.264 off or no OpenH264), the fast
+  mode, screenshots. Each step is tried only where the one before cannot be used: no companion, one
+  that is not a release this buddy knows, one before revision 3, or a fast mode that was allowed
+  for this phone. The status line names the way in use and its live numbers; **(slow)** is said of
+  screenshots only, with the reason on the same line and one-click ways out: **Use fast mode**
+  (its notice asks first), **Install the companion** / **Update the companion** (the Companion tab).
+- **The fast mode's consent is per phone:** the notice has "Remember this for this phone" (on by
+  default). Allowed once, the fast mode starts by itself on that phone where the companion cannot
+  stream; **Withdraw** in the side panel takes it back (the settings keep only the phone's hash).
+  It is never started behind a no on the phone: a companion whose screen switch is off or whose
+  capture was refused stays "not allowed on the phone". If the helper does not start three times in
+  a row, or H.264 does not decode, the view goes on with screenshots and says why.
+
 - **H.264:** a lost picture asks for a key frame at once. If H.264 does not decode here (no decoder,
   three failed key frames in a row, or no picture for 8 s) the view goes back to JPEG by itself and
   says so; the phone asks for its screen once more (one consent is one stream).

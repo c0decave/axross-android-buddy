@@ -19,7 +19,8 @@ use egui::{Pos2, Rect, RichText, Sense, Ui, Vec2};
 use super::error_label;
 use crate::jobs::{DeviceKey, Jobs, Pane};
 use crate::link::{
-    self, Cmd2, HidCmd, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState, TouchPhase,
+    self, Cmd2, HidCmd, LinkEvent, LinkHandle, LinkInfo, LinkOptions, LinkState, ModeInfo,
+    TouchPhase, Way,
 };
 use crate::ops;
 
@@ -54,6 +55,15 @@ pub struct ScreenPane {
     pub input_stages: Option<crate::media::InputStages>,
     /// The ADB fast mode's notice is open (it starts only from there).
     fast_ask: bool,
+    /// The way the picture comes now, and why not a faster one.
+    pub mode: Option<ModeInfo>,
+    /// The user allowed the fast mode for this phone (remembered per
+    /// phone in the settings, withdrawn in the side panel).
+    pub fast_ok: bool,
+    /// "Remember it for this phone" in the fast mode's notice.
+    fast_remember: bool,
+    /// The view's button asked for the Companion tab.
+    pub goto_companion: bool,
     /// The OpenH264 notice is open (the download starts only from there).
     h264_ask: bool,
     /// The view runs in the fast mode.
@@ -160,6 +170,10 @@ impl Default for ScreenPane {
             tap_to_photon: None,
             input_stages: None,
             fast_ask: false,
+            mode: None,
+            fast_ok: false,
+            fast_remember: true,
+            goto_companion: false,
             h264_ask: false,
             fast: false,
             h264: true,
@@ -237,6 +251,7 @@ impl ScreenPane {
         opts.use_companion = self.use_companion;
         opts.keep_awake = self.keep_awake;
         opts.fast = self.fast;
+        opts.fast_ok = self.fast_ok;
         opts.h264 = self.h264;
         opts.trust.allow_unpinned |= self.allow_unpinned;
         opts.trust.accept = self.accept;
@@ -256,6 +271,7 @@ impl ScreenPane {
         self.adb_control = false;
         // (the fast mode is chosen anew each time: never kept)
         self.fast = false;
+        self.mode = None;
         self.state = LinkState::Stopped;
         // (the mirror's notifications are memory only: gone with the view)
         self.mirror = false;
@@ -289,6 +305,7 @@ impl ScreenPane {
                 self.state = s;
                 self.detail = d;
             }
+            LinkEvent::Mode(m) => self.mode = Some(m),
             LinkEvent::Info(i) => {
                 // (the switch turned on on the phone: the card goes, and
                 // nothing refused is done now - the user does it again)
@@ -646,7 +663,7 @@ impl ScreenPane {
                     self.start(jobs, key, dev);
                 }
                 ui.checkbox(&mut self.use_companion, "through the companion")
-                    .on_hover_text("Off: screenshots over ADB only (slow, no companion needed)");
+                    .on_hover_text("Off: no companion - the fast mode over ADB where you allowed it for this phone, else screenshots (slow)");
                 if ui
                     .button("Fast mode over ADB…")
                     .on_hover_text(
@@ -802,6 +819,24 @@ impl ScreenPane {
     /// while it runs.
     fn fast_notice(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         let pal = crate::theme::palette(ui.ctx());
+        if self.fast_ok {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(
+                        "Fast mode is allowed on this phone: it starts by itself where the \
+                         companion cannot stream.",
+                    )
+                    .weak(),
+                );
+                if ui
+                    .small_button("Withdraw")
+                    .on_hover_text("From the next start of the view the fast mode asks again")
+                    .clicked()
+                {
+                    self.fast_ok = false;
+                }
+            });
+        }
         if self.info.as_ref().is_some_and(|i| i.fast) && self.link.is_some() {
             ui.label(
                 RichText::new(
@@ -813,7 +848,8 @@ impl ScreenPane {
             self.hid_row(ui, jobs, dev);
             return;
         }
-        if !self.fast_ask || self.link.is_some() {
+        let mirroring = self.state == LinkState::Mirroring;
+        if !self.fast_ask || (self.link.is_some() && !mirroring) {
             return;
         }
         let h264 = crate::openh264_get::status() == crate::openh264_get::Status::Ready && self.h264;
@@ -832,6 +868,11 @@ impl ScreenPane {
                     )
                     .color(pal.ink),
                 );
+                ui.checkbox(
+                    &mut self.fast_remember,
+                    "Remember this for this phone: use the fast mode by itself where the \
+                     companion cannot stream (withdraw it any time)",
+                );
                 if !h264 {
                     ui.label(
                         RichText::new("It needs H.264: turn on OpenH264 below first.")
@@ -847,6 +888,12 @@ impl ScreenPane {
                         .clicked()
                     {
                         self.fast_ask = false;
+                        if self.link.is_some() {
+                            self.stop();
+                        }
+                        if self.fast_remember {
+                            self.fast_ok = true;
+                        }
                         self.fast = true;
                         self.start(jobs, key, dev);
                     }
@@ -1037,28 +1084,71 @@ impl ScreenPane {
         }
     }
 
+    /// Screenshots as the last resort: what can be done about it, one click
+    /// each - the fast mode (its notice asks first), the companion's tab.
+    fn fallback_row(&mut self, ui: &mut Ui) {
+        let Some(m) = self.mode.clone() else { return };
+        if self.state != LinkState::Mirroring || m.way != Way::Screenshots {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            if m.can_fast
+                && ui
+                    .button("Use fast mode")
+                    .on_hover_text(
+                        "Up to 60 pictures a second over ADB alone (a helper with shell rights): \
+                         asks first, and can be remembered for this phone",
+                    )
+                    .clicked()
+            {
+                self.fast_ask = true;
+            }
+            let label = match m.fix {
+                Some(link::Fix::InstallCompanion) => Some("Install the companion"),
+                Some(link::Fix::UpdateCompanion) => Some("Update the companion"),
+                // (the warning below has the accept button: it is read first)
+                Some(link::Fix::TrustCompanion) | None => None,
+            };
+            if let Some(l) = label
+                && ui.button(l).clicked()
+            {
+                self.goto_companion = true;
+            }
+        });
+    }
+
     fn restart(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         self.stop();
         self.start(jobs, key, dev);
     }
 
     fn hints(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
-        let state = match self.state {
-            LinkState::Starting => "connecting…",
-            LinkState::WaitingConsent => "allow the screen capture on the phone…",
-            LinkState::Streaming => "live",
-            LinkState::Mirroring => "screenshots over ADB (slow)",
-            LinkState::Reconnecting => "connecting again…",
-            LinkState::Declined => "not allowed on the phone",
-            LinkState::Stopped => "stopped",
-            LinkState::Failed => "failed",
-        };
+        let stats = self.link.as_ref().map(|l| l.media.stats.get());
+        let state = status_line(
+            self.state,
+            self.mode.as_ref(),
+            stats.as_ref().map_or(0.0, |s| s.fps),
+            stats.as_ref().and_then(|s| s.latency_ms),
+        );
+        // (the way and its reason are in the line: a detail that says the
+        // same is not said twice)
+        let shown = matches!(self.state, LinkState::Streaming | LinkState::Mirroring)
+            && self.mode.is_some();
+        let mirroring = self.state == LinkState::Mirroring;
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(state).strong());
-            if !self.detail.is_empty() {
+            let same = shown
+                && (!mirroring
+                    || self
+                        .mode
+                        .as_ref()
+                        .is_some_and(|m| self.detail.starts_with(&m.why))
+                        && !self.detail.starts_with("screenshot:"));
+            if !self.detail.is_empty() && !same {
                 ui.label(RichText::new(&self.detail).weak());
             }
         });
+        self.fallback_row(ui);
         if self.state == LinkState::Declined {
             // (review 1, M2: no silent fallback - the user chooses)
             ui.horizontal_wrapped(|ui| {
@@ -1589,6 +1679,79 @@ impl ScreenPane {
                     }
                 });
         }
+    }
+}
+
+/// The status line: the way the picture comes and its live numbers -
+/// "live - companion H.264, 58 fps", "fast mode (ADB H.264), 60 fps",
+/// "screenshots (slow, 3 fps) - because ...". "(slow)" is said only of the
+/// screenshots.
+pub fn status_line(
+    state: LinkState,
+    mode: Option<&ModeInfo>,
+    fps: f32,
+    latency_ms: Option<f32>,
+) -> String {
+    let nums = |slow: bool| -> String {
+        let f = if !fps.is_finite() || fps <= 0.0 {
+            String::new()
+        } else if fps < 10.0 {
+            format!("{fps:.1}").trim_end_matches(".0").to_owned()
+        } else {
+            format!("{fps:.0}")
+        };
+        let mut t = String::new();
+        if !f.is_empty() {
+            t.push_str(&format!("{f} fps"));
+        }
+        if let Some(l) = latency_ms.filter(|l| l.is_finite() && *l >= 0.0 && !slow) {
+            if !t.is_empty() {
+                t.push_str(", ");
+            }
+            t.push_str(&format!("{l:.0} ms"));
+        }
+        t
+    };
+    match (state, mode) {
+        (LinkState::Streaming, Some(m)) => {
+            let n = nums(false);
+            let (name, lead) = match m.way {
+                Way::CompanionH264 => ("companion H.264", "live \u{2013} "),
+                Way::CompanionJpeg => ("companion JPEG", "live \u{2013} "),
+                Way::FastH264 => ("fast mode (ADB H.264)", ""),
+                Way::Screenshots => ("screenshots", ""),
+            };
+            if m.way == Way::FastH264 {
+                if n.is_empty() {
+                    "fast mode (ADB H.264)".into()
+                } else {
+                    format!("fast mode (ADB H.264), {n}")
+                }
+            } else if n.is_empty() {
+                format!("{lead}{name}")
+            } else {
+                format!("{lead}{name}, {n}")
+            }
+        }
+        (LinkState::Mirroring, m) => {
+            let n = nums(true);
+            let mut t = if n.is_empty() {
+                "screenshots (slow)".to_owned()
+            } else {
+                format!("screenshots (slow, {n})")
+            };
+            if let Some(m) = m.filter(|m| !m.why.is_empty()) {
+                t.push_str(&format!(" \u{2013} because {}", m.why));
+            }
+            t
+        }
+        (LinkState::Streaming, None) => "live".into(),
+        (LinkState::Starting, _) => "connecting\u{2026}".into(),
+        (LinkState::WaitingConsent, _) => "allow the screen capture on the phone\u{2026}".into(),
+        (LinkState::Reconnecting, _) => "connecting again\u{2026}".into(),
+        (LinkState::Declined, _) => "not allowed on the phone".into(),
+        (LinkState::Stopped, _) => "stopped".into(),
+        (LinkState::Failed, _) => "failed".into(),
     }
 }
 

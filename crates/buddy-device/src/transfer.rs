@@ -14,6 +14,7 @@
 //! - [`Opts::record`] lists every file copied whole (for a move: only those
 //!   sources are deleted, after they are verified).
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -345,7 +346,7 @@ pub(crate) fn run_lanes(
             .map(|_| {
                 let (q, m) = (qrx.clone(), mtx.clone());
                 scope.spawn(move || {
-                    let r = lane(dev, &q, &m, opts, cancel);
+                    let r = lane(dev, &q, &m, opts, cancel, lanes);
                     if r.is_err() {
                         // the first error stops the others
                         cancel.cancel();
@@ -425,6 +426,7 @@ fn lane(
     m: &Sender<Msg>,
     opts: &Opts,
     cancel: &Cancel,
+    lanes: usize,
 ) -> Result<()> {
     let ctl = Ctl::stall(STALL).with_cancel(cancel);
     // (each new connection of a transfer: still this phone? M6)
@@ -432,14 +434,55 @@ fn lane(
     let mut sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
     let mut renames: Vec<Pending> = Vec::new();
     let r = (|| -> Result<()> {
-        while let Ok(item) = q.recv() {
+        let mut window: VecDeque<Slot> = VecDeque::new();
+        loop {
             if cancel.is_cancelled() {
                 return Err(AdbError::Cancelled);
             }
             if !sync.usable() {
                 dev.still_same(cancel)?;
                 sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+                // (requests asked on the old connection are gone)
+                window.iter_mut().for_each(|s| s.asked = false);
             }
+            if window.is_empty() {
+                match q.recv() {
+                    Ok(item) => window.push_back(Slot { item, asked: false }),
+                    Err(_) => break,
+                }
+            }
+            // runs of small pulls: their requests sent ahead, one round
+            // trip for a run (only while the other lanes have work: a
+            // lane does not hoard the queue)
+            while window.len() < AHEAD && q.len() > lanes && window.back().is_some_and(small_pull)
+            {
+                match q.try_recv() {
+                    Ok(item) => window.push_back(Slot { item, asked: false }),
+                    Err(_) => break,
+                }
+            }
+            for s in window.iter_mut() {
+                if s.asked || !small_pull(s) || !sync.usable() {
+                    continue;
+                }
+                let FileItem::Pull { src, dst, mtime, .. } = &s.item else {
+                    continue;
+                };
+                if goes(opts.conflict, *mtime, local_mtime(dst)) {
+                    if sync.recv_ask(src).is_err() {
+                        break;
+                    }
+                    s.asked = true;
+                }
+            }
+            if !sync.usable() {
+                dev.still_same(cancel)?;
+                sync = Sync::open(&dev.adb, &dev.t, &dev.features, &ctl)?;
+                window.iter_mut().for_each(|s| s.asked = false);
+            }
+            let Some(Slot { item, asked }) = window.pop_front() else {
+                break;
+            };
             let (shown, size) = match &item {
                 FileItem::Pull { src, size, .. } => (buddy_adb::text::show_bytes(src, 200), *size),
                 FileItem::Push { src, size, .. } => (src.display().to_string(), *size),
@@ -456,6 +499,7 @@ fn lane(
                 &ctl,
                 &mut renames,
                 &mut sent,
+                asked,
             );
             match r {
                 Ok(()) => {}
@@ -487,6 +531,21 @@ fn lane(
     r
 }
 
+/// How many requests a lane sends ahead.
+const AHEAD: usize = 16;
+/// Pulls up to this size are asked ahead (a big file is a run of its own).
+const SMALL_PULL: u64 = 1 << 20;
+
+/// An item of a lane's window; `asked`: its RECV is sent already.
+struct Slot {
+    item: FileItem,
+    asked: bool,
+}
+
+fn small_pull(s: &Slot) -> bool {
+    matches!(&s.item, FileItem::Pull { size, .. } if *size <= SMALL_PULL)
+}
+
 /// One file of a lane. `sent`: its bytes counted so far (a failed file's
 /// rest is counted by the caller).
 #[allow(clippy::too_many_arguments)]
@@ -500,6 +559,7 @@ fn one(
     ctl: &Ctl,
     renames: &mut Vec<Pending>,
     sent: &mut u64,
+    asked: bool,
 ) -> std::result::Result<(), Stop> {
     let conflict = opts.conflict;
     match item {
@@ -511,7 +571,8 @@ fn one(
             collided,
         } => {
             let there = local_mtime(&dst);
-            if !goes(conflict, mtime, there) {
+            // (asked ahead: decided then, its answer is on the way)
+            if !asked && !goes(conflict, mtime, there) {
                 let _ = m.send(Msg::File {
                     skipped: true,
                     bytes: size,
@@ -520,13 +581,27 @@ fn one(
                 return Ok(());
             }
             let part = part_path(&dst);
-            let file = fs::File::create(&part).map_err(|e| Stop::File(local_err(&part, e)))?;
+            let file = match fs::File::create(&part) {
+                Ok(f) => f,
+                Err(e) => {
+                    if asked {
+                        // (its answer is never read)
+                        sync.abandon();
+                    }
+                    return Err(Stop::File(local_err(&part, e)));
+                }
+            };
             let mut w = BufWriter::new(file);
             let mut last = 0;
-            let got = sync.recv(&src, &mut w, &mut |n| {
+            let mut prog = |n: u64| {
                 let _ = m.send(Msg::Bytes(n - last));
                 last = n;
-            });
+            };
+            let got = if asked {
+                sync.recv_answer(&mut w, &mut prog)
+            } else {
+                sync.recv(&src, &mut w, &mut prog)
+            };
             *sent = last;
             let got = got.map_err(sync_err).and_then(|n| {
                 w.flush().map_err(|e| Stop::File(local_err(&part, e)))?;
@@ -822,10 +897,12 @@ pub fn pull_many(
     let mut items = Vec::new();
     // the target folder's names so far (the sources' top names)
     let mut top_taken = std::collections::HashSet::new();
-    for remote in remotes {
-        let st = s
-            .stat(remote)?
-            .ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(remote, 200)))?;
+    // (every source asked in a few round trips; an error ends the job
+    // cleanly: the connection is not used again)
+    let refs: Vec<&[u8]> = remotes.iter().map(|r| r.as_slice()).collect();
+    let stats = s.stat_many(&refs)?;
+    for (remote, st) in remotes.iter().zip(stats) {
+        let st = st.ok_or_else(|| AdbError::NotFound(buddy_adb::text::show_bytes(remote, 200)))?;
         let (name, renamed) = local_name(base_name(remote));
         // (a name this computer may take as another's: hashed in a move)
         let unsure = Fold::LOCAL.unsure_os(&name);

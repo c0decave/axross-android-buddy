@@ -191,6 +191,26 @@ fn main() {
     )
     .unwrap();
     let small_push = SMALL as f64 / t.elapsed().as_secs_f64();
+    // 500 separate sources (a selection of files, not a folder)
+    let sel: Vec<Vec<u8>> = (0..500)
+        .map(|i| format!("/sdcard/small/f{i:04}.dat").into_bytes())
+        .collect();
+    let into2 = dir.join("pulled2");
+    std::fs::create_dir_all(&into2).unwrap();
+    let t = Instant::now();
+    buddy_device::transfer::pull_many(
+        &dev,
+        &sel,
+        &into2,
+        &buddy_device::transfer::Opts::new(buddy_device::transfer::Conflict::Overwrite),
+        &cancel,
+        &mut |_| {},
+        &mut Default::default(),
+        &mut Vec::new(),
+    )
+    .unwrap();
+    let sel_pull = 500.0 / t.elapsed().as_secs_f64();
+    println!("| pull 500 selected files of 4 KiB | {sel_pull:.0} files/s |");
     println!("| pull {SMALL} files of 4 KiB | {small_pull:.0} files/s |");
     println!("| push {SMALL} files of 4 KiB | {small_push:.0} files/s |");
     println!("| pull 64 MiB | {pull:.0} MiB/s |");

@@ -370,6 +370,33 @@ impl Sync {
         self.guard(r)
     }
 
+    /// Sends a RECV request and leaves its answer to [`Sync::recv_answer`]:
+    /// requests may be sent ahead (adbd takes them one after another), so
+    /// a run of small files pays one round trip, not one each. Answers
+    /// are read in the order asked; until then no other request may be
+    /// made, and an error leaves the connection broken.
+    pub fn recv_ask(&mut self, path: &[u8]) -> Result<()> {
+        check_path(path)?;
+        let r = self.request(b"RECV", path);
+        self.guard(r)
+    }
+
+    /// The answer of the oldest [`Sync::recv_ask`].
+    pub fn recv_answer(
+        &mut self,
+        out: &mut dyn Write,
+        progress: &mut dyn FnMut(u64),
+    ) -> Result<u64> {
+        let r = self.recv_body(out, progress);
+        self.guard(r)
+    }
+
+    /// Ends the connection's use (an answer still due that will not be
+    /// read).
+    pub fn abandon(&mut self) {
+        self.broken = true;
+    }
+
     fn recv_inner(
         &mut self,
         path: &[u8],
@@ -377,6 +404,10 @@ impl Sync {
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64> {
         self.request(b"RECV", path)?;
+        self.recv_body(out, progress)
+    }
+
+    fn recv_body(&mut self, out: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<u64> {
         let mut total = 0u64;
         let mut buf = vec![0u8; MAX_DATA];
         loop {

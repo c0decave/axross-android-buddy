@@ -457,7 +457,10 @@ mod tests {
         // templates: placeholders for the open ones, none for the refused,
         // and no entry's template is itself a refused line
         let t = c.find("AT+CGDCONT").unwrap().template().unwrap();
-        assert!(t.starts_with("AT+CGDCONT=<cid>") && has_placeholders(&t), "{t}");
+        assert!(
+            t.starts_with("AT+CGDCONT=<cid>") && has_placeholders(&t),
+            "{t}"
+        );
         for e in &c.entries {
             if e.refused().is_some() {
                 assert!(e.template().is_none(), "{}", e.name);

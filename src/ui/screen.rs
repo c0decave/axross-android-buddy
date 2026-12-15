@@ -1682,6 +1682,79 @@ impl ScreenPane {
     }
 }
 
+/// The status line: the way the picture comes and its live numbers -
+/// "live - companion H.264, 58 fps", "fast mode (ADB H.264), 60 fps",
+/// "screenshots (slow, 3 fps) - because ...". "(slow)" is said only of the
+/// screenshots.
+pub fn status_line(
+    state: LinkState,
+    mode: Option<&ModeInfo>,
+    fps: f32,
+    latency_ms: Option<f32>,
+) -> String {
+    let nums = |slow: bool| -> String {
+        let f = if !fps.is_finite() || fps <= 0.0 {
+            String::new()
+        } else if fps < 10.0 {
+            format!("{fps:.1}").trim_end_matches(".0").to_owned()
+        } else {
+            format!("{fps:.0}")
+        };
+        let mut t = String::new();
+        if !f.is_empty() {
+            t.push_str(&format!("{f} fps"));
+        }
+        if let Some(l) = latency_ms.filter(|l| l.is_finite() && *l >= 0.0 && !slow) {
+            if !t.is_empty() {
+                t.push_str(", ");
+            }
+            t.push_str(&format!("{l:.0} ms"));
+        }
+        t
+    };
+    match (state, mode) {
+        (LinkState::Streaming, Some(m)) => {
+            let n = nums(false);
+            let (name, lead) = match m.way {
+                Way::CompanionH264 => ("companion H.264", "live \u{2013} "),
+                Way::CompanionJpeg => ("companion JPEG", "live \u{2013} "),
+                Way::FastH264 => ("fast mode (ADB H.264)", ""),
+                Way::Screenshots => ("screenshots", ""),
+            };
+            if m.way == Way::FastH264 {
+                if n.is_empty() {
+                    "fast mode (ADB H.264)".into()
+                } else {
+                    format!("fast mode (ADB H.264), {n}")
+                }
+            } else if n.is_empty() {
+                format!("{lead}{name}")
+            } else {
+                format!("{lead}{name}, {n}")
+            }
+        }
+        (LinkState::Mirroring, m) => {
+            let n = nums(true);
+            let mut t = if n.is_empty() {
+                "screenshots (slow)".to_owned()
+            } else {
+                format!("screenshots (slow, {n})")
+            };
+            if let Some(m) = m.filter(|m| !m.why.is_empty()) {
+                t.push_str(&format!(" \u{2013} because {}", m.why));
+            }
+            t
+        }
+        (LinkState::Streaming, None) => "live".into(),
+        (LinkState::Starting, _) => "connecting\u{2026}".into(),
+        (LinkState::WaitingConsent, _) => "allow the screen capture on the phone\u{2026}".into(),
+        (LinkState::Reconnecting, _) => "connecting again\u{2026}".into(),
+        (LinkState::Declined, _) => "not allowed on the phone".into(),
+        (LinkState::Stopped, _) => "stopped".into(),
+        (LinkState::Failed, _) => "failed".into(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1759,78 +1832,5 @@ mod tests {
         assert_eq!(p.input_waiting(), 1);
         p.stop();
         assert_eq!(p.input_waiting(), 0);
-    }
-}
-
-/// The status line: the way the picture comes and its live numbers -
-/// "live - companion H.264, 58 fps", "fast mode (ADB H.264), 60 fps",
-/// "screenshots (slow, 3 fps) - because ...". "(slow)" is said only of the
-/// screenshots.
-pub fn status_line(
-    state: LinkState,
-    mode: Option<&ModeInfo>,
-    fps: f32,
-    latency_ms: Option<f32>,
-) -> String {
-    let nums = |slow: bool| -> String {
-        let f = if !fps.is_finite() || fps <= 0.0 {
-            String::new()
-        } else if fps < 10.0 {
-            format!("{fps:.1}").trim_end_matches(".0").to_owned()
-        } else {
-            format!("{fps:.0}")
-        };
-        let mut t = String::new();
-        if !f.is_empty() {
-            t.push_str(&format!("{f} fps"));
-        }
-        if let Some(l) = latency_ms.filter(|l| l.is_finite() && *l >= 0.0 && !slow) {
-            if !t.is_empty() {
-                t.push_str(", ");
-            }
-            t.push_str(&format!("{l:.0} ms"));
-        }
-        t
-    };
-    match (state, mode) {
-        (LinkState::Streaming, Some(m)) => {
-            let n = nums(false);
-            let (name, lead) = match m.way {
-                Way::CompanionH264 => ("companion H.264", "live \u{2013} "),
-                Way::CompanionJpeg => ("companion JPEG", "live \u{2013} "),
-                Way::FastH264 => ("fast mode (ADB H.264)", ""),
-                Way::Screenshots => ("screenshots", ""),
-            };
-            if m.way == Way::FastH264 {
-                if n.is_empty() {
-                    "fast mode (ADB H.264)".into()
-                } else {
-                    format!("fast mode (ADB H.264), {n}")
-                }
-            } else if n.is_empty() {
-                format!("{lead}{name}")
-            } else {
-                format!("{lead}{name}, {n}")
-            }
-        }
-        (LinkState::Mirroring, m) => {
-            let n = nums(true);
-            let mut t = if n.is_empty() {
-                "screenshots (slow)".to_owned()
-            } else {
-                format!("screenshots (slow, {n})")
-            };
-            if let Some(m) = m.filter(|m| !m.why.is_empty()) {
-                t.push_str(&format!(" \u{2013} because {}", m.why));
-            }
-            t
-        }
-        (LinkState::Streaming, None) => "live".into(),
-        (LinkState::Starting, _) => "connecting\u{2026}".into(),
-        (LinkState::WaitingConsent, _) => "allow the screen capture on the phone\u{2026}".into(),
-        (LinkState::Reconnecting, _) => "connecting again\u{2026}".into(),
-        (LinkState::Declined, _) => "not allowed on the phone".into(),
-        (LinkState::Stopped, _) => "stopped".into(),
-        (LinkState::Failed, _) => "failed".into(),
     }
 }

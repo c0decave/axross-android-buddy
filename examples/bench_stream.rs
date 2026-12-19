@@ -63,7 +63,7 @@ fn main() {
         modes = MODES.iter().map(|m| (*m).to_owned()).collect();
     }
     println!(
-        "| mode | fps | latency median | latency p95 | tap-to-photon median | process CPU | CPU per picture | GUI CPU/frame | the program's threads, CPU per picture | RSS | peak RSS | RSS above the fake's pictures |"
+        "| mode | fps | latency median | latency p95 | tap-to-photon median | process CPU | CPU per picture | GUI CPU/frame | the program's threads, CPU per picture | RSS | peak RSS | RSS without the fake's cached pictures (they are in this process) |"
     );
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
     for m in &modes {
@@ -135,8 +135,6 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
         _ => return Err("unknown mode".into()),
     }
     f.add_phone("BENCH1", phone);
-    // (the fake phone's own pictures are in this process: not the program's)
-    let base = memory().0;
     let ctx = egui::Context::default();
     let mut app = App::new(&ctx, Adb::new(Server::new(f.addr).unwrap()), dir.clone());
     let mut frame = Frame::default();
@@ -169,9 +167,18 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
             return Err(format!("no picture ({:?}: {})", s.state, s.detail));
         }
     }
-    let warm = Instant::now() + WARMUP;
+    // (long enough for the fake to have made every one of its pictures)
+    let warm = Instant::now() + if mode == "jpeg" { Duration::from_secs(7) } else { WARMUP };
     while Instant::now() < warm {
         frame.run(&ctx, &mut app);
+    }
+    // (the fake phone made its pictures during the warm-up: what its
+    // transient buffers left in the allocator is given back, so the
+    // memory shown is the stream's own working set and retention)
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: no pointers; glibc's malloc_trim only returns free memory
+    unsafe {
+        libc::malloc_trim(0);
     }
     let (cpu0, app0, wall0) = (process_cpu(), app_cpu(), Instant::now());
     let mut shown_seq = app.sessions[&key].screen.shown_seq;
@@ -248,6 +255,9 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
     let gui_mean =
         gui_cpu.iter().sum::<Duration>().as_secs_f64() * 1000.0 / gui_cpu.len().max(1) as f64;
     let (rss, peak) = memory();
+    if std::env::var_os("BENCH_SMAPS").is_some() {
+        smaps();
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(format!(
         "| {mode} | {:.1} | {:.0} ms | {:.0} ms | {:.0} ms | {:.0} % | {:.1} ms | {:.2} ms | {:.1} ms | {} MiB | {} MiB | {} MiB |",
@@ -261,7 +271,7 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
         mine * 1000.0 / shown.max(1) as f64,
         rss / 1024,
         peak / 1024,
-        rss.saturating_sub(base) / 1024
+        (rss.saturating_sub(screen.cached_bytes() as u64 / 1024)) / 1024
     ))
 }
 
@@ -393,4 +403,23 @@ fn memory() -> (u64, u64) {
             .unwrap_or(0)
     };
     (get("VmRSS:"), get("VmHWM:"))
+}
+
+/// The biggest mappings by resident size, to stderr (`BENCH_SMAPS=1`).
+fn smaps() {
+    let s = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
+    let mut maps: Vec<(u64, String)> = Vec::new();
+    let mut cur = String::new();
+    for l in s.lines() {
+        if l.contains('-') && l.split_whitespace().count() >= 5 && !l.contains(':') {
+            cur = l.to_owned();
+        } else if let Some(v) = l.strip_prefix("Rss:") {
+            let kb = v.trim().trim_end_matches(" kB").trim().parse().unwrap_or(0);
+            maps.push((kb, cur.clone()));
+        }
+    }
+    maps.sort_by(|a, b| b.0.cmp(&a.0));
+    for (kb, m) in maps.iter().take(14) {
+        eprintln!("{kb:>8} kB  {m}");
+    }
 }

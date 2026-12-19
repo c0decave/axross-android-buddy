@@ -358,7 +358,7 @@ impl Decoder {
         }
     }
 
-    fn frame(&mut self, m: MediaFrame, want: bool) {
+    fn frame(&mut self, mut m: MediaFrame, want: bool) {
         self.bytes += m.data.len() as u64;
         let standalone = matches!(
             m.kind,
@@ -376,7 +376,7 @@ impl Decoder {
             }
             MediaType::ScreencapRaw => {
                 self.codec = "screenshots";
-                buddy_media::pic::screencap_raw(&m.data).map(Some)
+                buddy_media::pic::screencap_raw_owned(std::mem::take(&mut m.data)).map(Some)
             }
             MediaType::Png => {
                 self.codec = "screenshots (PNG)";

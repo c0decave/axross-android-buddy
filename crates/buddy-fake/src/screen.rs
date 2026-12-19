@@ -62,6 +62,19 @@ impl BenchScreen {
         })
     }
 
+    /// The bytes of the encoded pictures held so far (the fake phone's own
+    /// memory, for a benchmark that runs it in its process).
+    pub fn cached_bytes(&self) -> usize {
+        self.cache
+            .lock()
+            .map(|c| {
+                c.values()
+                    .map(|e| e.iter().map(Vec::len).sum::<usize>())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
     /// The next picture's number (in turn).
     pub fn next_index(&self) -> usize {
         self.next.fetch_add(1, Ordering::Relaxed) % self.count

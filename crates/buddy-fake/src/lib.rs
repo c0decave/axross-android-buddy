@@ -51,7 +51,7 @@ pub fn phone_png() -> &'static [u8] {
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -116,6 +116,8 @@ struct Shared {
     /// Each accepted connection's socket buffers at the minimum (see
     /// [`small_buffers`]).
     small: AtomicBool,
+    lat_us: AtomicU64,
+    bps: AtomicU64,
     /// The connections lately: what each asked for and how long it took
     /// (a hang's diagnosis: [`FakeServer::diagnose`]).
     conns: Mutex<std::collections::VecDeque<ConnRecord>>,
@@ -270,6 +272,13 @@ fn small_from_env() -> bool {
     std::env::var_os("BUDDY_FAKE_SMALL_SOCKBUF").is_some_and(|v| v != "0" && !v.is_empty())
 }
 
+fn env_u64(k: &str) -> u64 {
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 /// A running fake server. Dropping it stops it.
 pub struct FakeServer {
     pub addr: SocketAddr,
@@ -304,6 +313,8 @@ impl FakeServer {
             live: Mutex::new(Vec::new()),
             next_conn: std::sync::atomic::AtomicU64::new(1),
             small: AtomicBool::new(small_from_env()),
+            lat_us: AtomicU64::new(env_u64("BUDDY_FAKE_LATENCY_US")),
+            bps: AtomicU64::new(env_u64("BUDDY_FAKE_BPS")),
             conns: Mutex::new(std::collections::VecDeque::new()),
         });
         let s = shared.clone();
@@ -553,6 +564,16 @@ impl FakeServer {
         self
     }
 
+    /// Every connection accepted from now on behaves like a USB link: this
+    /// round-trip `latency` and at most `bytes_per_s` (0 = no cap).
+    pub fn with_link(self, latency: Duration, bytes_per_s: u64) -> FakeServer {
+        self.shared
+            .lat_us
+            .store(latency.as_micros() as u64, Ordering::SeqCst);
+        self.shared.bps.store(bytes_per_s, Ordering::SeqCst);
+        self
+    }
+
     /// Adds a phone (state "device"); returns its transport id.
     pub fn add_phone(&self, serial: &str, phone: Phone) -> u64 {
         self.add(serial, "device", Arc::new(Mutex::new(phone)))
@@ -725,33 +746,105 @@ impl Drop for FakeServer {
 /// on writes.
 /// A connection's socket, shared with the server's list of open ones (an
 /// unplug shuts it down).
-pub(crate) struct Sock(Arc<TcpStream>);
+pub(crate) struct Sock {
+    s: Arc<TcpStream>,
+    link: LinkModel,
+}
+
+/// A USB-like link on a connection (off by default): one `latency` per
+/// round trip (a burst of pipelined requests pays it once: the answer
+/// waits only when the server's read had to block for the client) and a
+/// `bps` cap on the bytes both ways. Set with [`FakeServer::with_link`]
+/// or `BUDDY_FAKE_LATENCY_US` / `BUDDY_FAKE_BPS`.
+#[derive(Clone, Copy, Default)]
+struct LinkModel {
+    latency: Duration,
+    bps: u64,
+    /// When a read last returned after it blocked (an answer is due
+    /// `latency` later).
+    arrived: Option<Instant>,
+    /// The earliest time the wire is free again.
+    free: Option<Instant>,
+}
+
+impl LinkModel {
+    fn on(&self) -> bool {
+        !self.latency.is_zero() || self.bps > 0
+    }
+    fn wire(&mut self, n: usize) {
+        if self.bps == 0 || n == 0 {
+            return;
+        }
+        let now = Instant::now();
+        let start = self.free.filter(|f| *f > now).unwrap_or(now);
+        let end = start + Duration::from_nanos(n as u64 * 1_000_000_000 / self.bps);
+        self.free = Some(end);
+        // (sleeps only once the backlog is over a millisecond: finer
+        // sleeps are not reliable)
+        if end > now + Duration::from_millis(1) {
+            thread::sleep(end - now);
+        }
+    }
+}
+
+impl Sock {
+    fn new(s: Arc<TcpStream>, shared: &Shared) -> Sock {
+        let link = LinkModel {
+            latency: Duration::from_micros(shared.lat_us.load(Ordering::Relaxed)),
+            bps: shared.bps.load(Ordering::Relaxed),
+            ..LinkModel::default()
+        };
+        Sock { s, link }
+    }
+}
+
+impl From<TcpStream> for Sock {
+    fn from(s: TcpStream) -> Sock {
+        Sock {
+            s: Arc::new(s),
+            link: LinkModel::default(),
+        }
+    }
+}
 
 impl Read for Sock {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        (&*self.0).read(b)
+        if !self.link.on() {
+            return (&*self.s).read(b);
+        }
+        let t0 = Instant::now();
+        let n = (&*self.s).read(b)?;
+        if t0.elapsed() > Duration::from_micros(40) {
+            self.link.arrived = Some(Instant::now());
+        }
+        self.link.wire(n);
+        Ok(n)
     }
 }
 
 impl Write for Sock {
     fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-        (&*self.0).write(b)
+        if self.link.on() {
+            if let Some(a) = self.link.arrived.take() {
+                let due = a + self.link.latency;
+                let now = Instant::now();
+                if due > now {
+                    thread::sleep(due - now);
+                }
+            }
+            self.link.wire(b.len());
+        }
+        (&*self.s).write(b)
     }
     fn flush(&mut self) -> io::Result<()> {
-        (&*self.0).flush()
+        (&*self.s).flush()
     }
 }
 
 impl std::ops::Deref for Sock {
     type Target = TcpStream;
     fn deref(&self) -> &TcpStream {
-        &self.0
-    }
-}
-
-impl From<TcpStream> for Sock {
-    fn from(s: TcpStream) -> Sock {
-        Sock(Arc::new(s))
+        &self.s
     }
 }
 
@@ -822,7 +915,7 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
     stream.set_nodelay(true).ok();
     let mode = shared.state.lock().unwrap().mode;
     let mut peer = Peer {
-        stream: Sock(stream),
+        stream: Sock::new(stream, shared),
         mode,
     };
     match mode {

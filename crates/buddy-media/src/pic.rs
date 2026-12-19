@@ -241,6 +241,58 @@ pub fn screencap_raw(data: &[u8]) -> Result<Pic, String> {
     Ok(pic)
 }
 
+/// As [`screencap_raw`], from the buffer itself: a 4-byte-pixel format
+/// (RGBA, RGBX, BGRA - nearly every phone) becomes the picture in place:
+/// the header cut off and the pixels fixed where they lie, no second
+/// picture-sized buffer and no copy. Other formats are converted as
+/// [`screencap_raw`] does.
+pub fn screencap_raw_owned(mut data: Vec<u8>) -> Result<Pic, String> {
+    if data.len() < 12 {
+        return Err("screencap: no header".into());
+    }
+    let le = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let (w, h, format) = (le(0), le(4), le(8));
+    if !matches!(format, 1 | 2 | 5) {
+        return screencap_raw(&data);
+    }
+    check_size(w, h).map_err(|e| format!("screencap: {e}"))?;
+    let body = w as usize * h as usize * 4;
+    let header = if data.len() == 16 + body {
+        16
+    } else if data.len() == 12 + body {
+        12
+    } else {
+        return Err("screencap: the output's length does not fit its header".into());
+    };
+    data.drain(..header);
+    if format == 5 {
+        for p in data.as_chunks_mut::<4>().0 {
+            *p = [p[2], p[1], p[0], 255];
+        }
+    } else {
+        for p in data.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+    }
+    match bytemuck::allocation::try_cast_vec::<u8, Px>(data) {
+        Ok(px) => Ok(Pic {
+            width: w,
+            height: h,
+            px,
+        }),
+        Err((_, mut data)) => {
+            // (a capacity that is not a multiple of four: one copy)
+            data.shrink_to_fit();
+            let px = data.as_chunks::<4>().0.iter().map(|p| Px(*p)).collect();
+            Ok(Pic {
+                width: w,
+                height: h,
+                px,
+            })
+        }
+    }
+}
+
 /// Whether `data` is `screencap` raw output this module reads (its header
 /// and length agree; the pixels are not looked at).
 pub fn screencap_raw_fits(data: &[u8]) -> bool {
@@ -273,35 +325,83 @@ pub fn fit(pic: Pic, max_side: u32) -> Pic {
     let (w, h) = (w.max(1), h.max(1));
     let mut px = Vec::with_capacity(w * h);
     let (sw, sh) = (pic.width as usize, pic.height as usize);
-    let mut acc = vec![[0u32; 3]; w];
+    let mut acc = vec![[0u32; 4]; w];
     for oy in 0..h {
-        acc.iter_mut().for_each(|a| *a = [0; 3]);
+        if k == 2 && oy * 2 + 1 < sh {
+            // (the usual case, halving: whole 2x2 blocks, no accumulator)
+            let r0 = &pic.px[oy * 2 * sw..oy * 2 * sw + w * 2];
+            let r1 = &pic.px[(oy * 2 + 1) * sw..(oy * 2 + 1) * sw + w * 2];
+            px.extend(
+                r0.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(r1.as_chunks::<2>().0.iter())
+                    .map(|(a, b)| {
+                        let mut o = [0u8, 0, 0, 255];
+                        for c in 0..3 {
+                            let s = a[0].0[c] as u16
+                                + a[1].0[c] as u16
+                                + b[0].0[c] as u16
+                                + b[1].0[c] as u16;
+                            o[c] = ((s + 2) >> 2) as u8;
+                        }
+                        Px(o)
+                    }),
+            );
+            continue;
+        }
+        acc.iter_mut().for_each(|a| *a = [0; 4]);
         // (a picture lower than a block: the rows there are)
         let rows = (oy * k..(oy * k + k).min(sh)).len().max(1);
         let n = (rows * k) as u32;
         for sy in oy * k..(oy * k + k).min(sh) {
             let row = &pic.px[sy * sw..sy * sw + w * k];
-            for (a, block) in acc.iter_mut().zip(row.chunks_exact(k)) {
-                for p in block {
-                    a[0] += p.0[0] as u32;
-                    a[1] += p.0[1] as u32;
-                    a[2] += p.0[2] as u32;
+            // (four lanes a pixel, the block's width fixed for the usual
+            // 2 and 3: the loops the compiler makes vector code of)
+            match k {
+                2 => add_blocks::<2>(&mut acc, row),
+                3 => add_blocks::<3>(&mut acc, row),
+                _ => {
+                    for (a, block) in acc.iter_mut().zip(row.chunks_exact(k)) {
+                        for p in block {
+                            for (l, v) in a.iter_mut().zip(p.0) {
+                                *l += v as u32;
+                            }
+                        }
+                    }
                 }
             }
         }
-        px.extend(acc.iter().map(|a| {
-            Px([
-                ((a[0] + n / 2) / n) as u8,
-                ((a[1] + n / 2) / n) as u8,
-                ((a[2] + n / 2) / n) as u8,
-                255,
-            ])
-        }));
+        // (the rounded mean without a division a channel: a reciprocal,
+        // exact while the sums are small - always for blocks under 64x64)
+        let r = (1u64 << 32).div_ceil(n as u64);
+        let mean = |v: u32| {
+            let x = v + n / 2;
+            if n < 4096 {
+                ((x as u64 * r) >> 32) as u8
+            } else {
+                (x / n) as u8
+            }
+        };
+        px.extend(
+            acc.iter()
+                .map(|a| Px([mean(a[0]), mean(a[1]), mean(a[2]), 255])),
+        );
     }
     Pic {
         width: w as u32,
         height: h as u32,
         px,
+    }
+}
+
+fn add_blocks<const K: usize>(acc: &mut [[u32; 4]], row: &[Px]) {
+    for (a, block) in acc.iter_mut().zip(row.as_chunks::<K>().0.iter()) {
+        for p in block {
+            for (l, v) in a.iter_mut().zip(p.0) {
+                *l += v as u32;
+            }
+        }
     }
 }
 
@@ -408,6 +508,33 @@ mod tests {
             uv_stride: 2,
         };
         assert!(yuv420(&f).is_err());
+    }
+
+    #[test]
+    fn raw_screencap_owned_matches() {
+        for format in [1u32, 2, 5] {
+            for header in [12usize, 16] {
+                let mut d = Vec::new();
+                for v in [3u32, 2, format, 0][..header / 4].iter() {
+                    d.extend_from_slice(&v.to_le_bytes());
+                }
+                d.extend((0..24).map(|i| (i * 9 + 1) as u8));
+                let a = screencap_raw(&d).unwrap();
+                let b = screencap_raw_owned(d).unwrap();
+                assert_eq!(a, b, "format {format} header {header}");
+            }
+        }
+        // a format that is converted, a bad length
+        let mut d = Vec::new();
+        for v in [1u32, 1, 4, 0] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        d.extend_from_slice(&[0, 0xf8]);
+        assert_eq!(
+            screencap_raw_owned(d.clone()).unwrap(),
+            screencap_raw(&d).unwrap()
+        );
+        assert!(screencap_raw_owned(d[..13].to_vec()).is_err());
     }
 
     #[test]

@@ -333,7 +333,7 @@ impl Settings {
 
     /// The same for another purpose (its own key per scope).
     pub fn scoped_key(&self, scope: &str, serial: &str) -> Option<String> {
-        let mut slot = self.salt_key.0.lock().ok()?;
+        let mut slot = self.salt_key.0.lock().ok()?; // gui-ok: no worker takes it; held for one HMAC key
         if slot.as_ref().is_none_or(|(s, _)| *s != self.consent_salt) {
             let salt: Vec<u8> = (0..self.consent_salt.len() / 2)
                 .map(|i| u8::from_str_radix(self.consent_salt.get(2 * i..2 * i + 2)?, 16).ok())

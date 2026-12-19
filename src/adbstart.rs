@@ -155,6 +155,7 @@ type Answer = std::sync::mpsc::Receiver<Option<PathBuf>>;
 /// try for the same setting, never a second thread per retry).
 static IN_FLIGHT: std::sync::Mutex<Option<(Option<PathBuf>, Answer)>> = std::sync::Mutex::new(None);
 
+// gui-worker: as locate_bounded
 fn locate_bounded_with(
     lookup: Lookup,
     path: Option<&Path>,

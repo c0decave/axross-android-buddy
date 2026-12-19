@@ -454,8 +454,7 @@ fn lane(
             // runs of small pulls: their requests sent ahead, one round
             // trip for a run (only while the other lanes have work: a
             // lane does not hoard the queue)
-            while window.len() < AHEAD && q.len() > lanes && window.back().is_some_and(small_pull)
-            {
+            while window.len() < AHEAD && q.len() > lanes && window.back().is_some_and(small_pull) {
                 match q.try_recv() {
                     Ok(item) => window.push_back(Slot { item, asked: None }),
                     Err(_) => break,
@@ -465,7 +464,10 @@ fn lane(
                 if s.asked.is_some() || !small_pull(s) || !sync.usable() {
                     continue;
                 }
-                let FileItem::Pull { src, dst, mtime, .. } = &s.item else {
+                let FileItem::Pull {
+                    src, dst, mtime, ..
+                } = &s.item
+                else {
                     continue;
                 };
                 let there = local_mtime(dst);

@@ -67,7 +67,11 @@ impl BenchScreen {
     pub fn cached_bytes(&self) -> usize {
         self.cache
             .lock()
-            .map(|c| c.values().map(|e| e.iter().map(Vec::len).sum::<usize>()).sum())
+            .map(|c| {
+                c.values()
+                    .map(|e| e.iter().map(Vec::len).sum::<usize>())
+                    .sum()
+            })
             .unwrap_or(0)
     }
 

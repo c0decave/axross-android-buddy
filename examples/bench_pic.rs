@@ -63,7 +63,7 @@ fn main() {
     );
     let a = egui::ColorImage::new([w, h], bytemuck::allocation::cast_vec(pic0.px.clone()));
     let mut b2 = a.clone();
-    b2.pixels[w * 1200 + 5] = egui::Color32::WHITE;
+    bytemuck::cast_slice_mut::<_, u8>(&mut b2.pixels)[(w * 1200 + 5) * 4] ^= 0xff;
     println!(
         "| changed rows, one row differs | {:.2} |",
         med(|| {

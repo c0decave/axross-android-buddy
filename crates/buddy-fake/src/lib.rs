@@ -273,7 +273,10 @@ fn small_from_env() -> bool {
 }
 
 fn env_u64(k: &str) -> u64 {
-    std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+    std::env::var(k)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
 }
 
 /// A running fake server. Dropping it stops it.
@@ -558,7 +561,9 @@ impl FakeServer {
     /// Every connection accepted from now on behaves like a USB link: this
     /// round-trip `latency` and at most `bytes_per_s` (0 = no cap).
     pub fn with_link(self, latency: Duration, bytes_per_s: u64) -> FakeServer {
-        self.shared.lat_us.store(latency.as_micros() as u64, Ordering::SeqCst);
+        self.shared
+            .lat_us
+            .store(latency.as_micros() as u64, Ordering::SeqCst);
         self.shared.bps.store(bytes_per_s, Ordering::SeqCst);
         self
     }

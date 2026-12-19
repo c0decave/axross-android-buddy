@@ -168,7 +168,12 @@ fn run(mode: &str, secs: Duration) -> Result<String, String> {
         }
     }
     // (long enough for the fake to have made every one of its pictures)
-    let warm = Instant::now() + if mode == "jpeg" { Duration::from_secs(7) } else { WARMUP };
+    let warm = Instant::now()
+        + if mode == "jpeg" {
+            Duration::from_secs(7)
+        } else {
+            WARMUP
+        };
     while Instant::now() < warm {
         frame.run(&ctx, &mut app);
     }
@@ -418,7 +423,7 @@ fn smaps() {
             maps.push((kb, cur.clone()));
         }
     }
-    maps.sort_by(|a, b| b.0.cmp(&a.0));
+    maps.sort_by_key(|a| std::cmp::Reverse(a.0));
     for (kb, m) in maps.iter().take(14) {
         eprintln!("{kb:>8} kB  {m}");
     }

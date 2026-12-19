@@ -67,7 +67,10 @@ fn main() {
             out.clear();
         }
     });
-    println!("| logcat parse, 300k entries | {:.0} k entries/s |", 300.0 / s);
+    println!(
+        "| logcat parse, 300k entries | {:.0} k entries/s |",
+        300.0 / s
+    );
     // messages: 20 000 as the companion sends them
     let msgs: Vec<serde_json::Value> = (0..20_000u64)
         .map(|i| {

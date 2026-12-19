@@ -332,12 +332,16 @@ pub fn fit(pic: Pic, max_side: u32) -> Pic {
             let r0 = &pic.px[oy * 2 * sw..oy * 2 * sw + w * 2];
             let r1 = &pic.px[(oy * 2 + 1) * sw..(oy * 2 + 1) * sw + w * 2];
             px.extend(
-                r0.chunks_exact(2)
-                    .zip(r1.chunks_exact(2))
+                r0.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(r1.as_chunks::<2>().0.iter())
                     .map(|(a, b)| {
                         let mut o = [0u8, 0, 0, 255];
                         for c in 0..3 {
-                            let s = a[0].0[c] as u16 + a[1].0[c] as u16 + b[0].0[c] as u16
+                            let s = a[0].0[c] as u16
+                                + a[1].0[c] as u16
+                                + b[0].0[c] as u16
                                 + b[1].0[c] as u16;
                             o[c] = ((s + 2) >> 2) as u8;
                         }
@@ -392,7 +396,7 @@ pub fn fit(pic: Pic, max_side: u32) -> Pic {
 }
 
 fn add_blocks<const K: usize>(acc: &mut [[u32; 4]], row: &[Px]) {
-    for (a, block) in acc.iter_mut().zip(row.chunks_exact(K)) {
+    for (a, block) in acc.iter_mut().zip(row.as_chunks::<K>().0.iter()) {
         for p in block {
             for (l, v) in a.iter_mut().zip(p.0) {
                 *l += v as u32;

@@ -623,3 +623,209 @@ fn a_case_only_rename_cut_between_its_steps_is_finished_at_the_next_listing() {
         close(f);
     });
 }
+
+// --- the pipelined pull (a lane asks for up to 16 small files ahead) ---
+
+const SMALL: usize = 4_000;
+const SMALL_FILES: usize = 20;
+
+fn small_phone(unreadable: &[usize]) -> Phone {
+    let files: Vec<(Vec<u8>, Vec<u8>)> = (0..SMALL_FILES)
+        .map(|i| {
+            (
+                format!("/sdcard/Pics/IMG_{i:04}.jpg").into_bytes(),
+                content(i, SMALL),
+            )
+        })
+        .collect();
+    let refs: Vec<(&[u8], &[u8])> = files
+        .iter()
+        .map(|(a, b)| (a.as_slice(), b.as_slice()))
+        .collect();
+    let mut p = Phone::new("Pixel");
+    p.files = tree(&refs);
+    p.recv_fails = unreadable
+        .iter()
+        .map(|i| format!("/sdcard/Pics/IMG_{i:04}.jpg").into_bytes())
+        .collect();
+    p
+}
+
+fn index_of(name: &str) -> usize {
+    name[4..8].parse().unwrap()
+}
+
+fn assert_whole(got: &[(String, Vec<u8>)]) {
+    for (n, b) in got {
+        assert!(!n.contains("part"), "a part file is left: {n}");
+        assert!(*b == content(index_of(n), SMALL), "{n} is not whole");
+    }
+}
+
+/// The 5th of 20 small files cannot be read: the pull fails cleanly, in
+/// order (the four before it are whole, nothing after it is there), no
+/// part file; with errors kept per file, the other 19 are whole.
+#[test]
+fn a_pipelined_pull_with_one_unreadable_file_fails_cleanly_and_in_order() {
+    chaos(Duration::from_secs(60), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone("AHEAD1", small_phone(&[4]));
+        let dev = device(f.addr, "AHEAD1", id);
+        let into = tmpdir("ahead1");
+        let one = files::Opts {
+            lanes: 1,
+            ..files::Opts::new(Conflict::Skip)
+        };
+        let r = files::pull_with(
+            &dev,
+            b"/sdcard/Pics",
+            &into,
+            &one,
+            &Cancel::new(),
+            &mut |_| {},
+        );
+        assert!(r.is_err(), "an unreadable file did not fail the pull");
+        let got = local_files(&into.join("Pics"));
+        assert_whole(&got);
+        let names: Vec<usize> = got.iter().map(|(n, _)| index_of(n)).collect();
+        assert_eq!(names, vec![0, 1, 2, 3], "not the files before it, in order");
+        // (the fault gone: the same pull completes)
+        f.phone(id).lock().unwrap().recv_fails.clear();
+        let r = files::pull_with(
+            &dev,
+            b"/sdcard/Pics",
+            &into,
+            &one,
+            &Cancel::new(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .0;
+        assert_eq!(r.files + r.skipped, SMALL_FILES as u64);
+        assert_eq!(local_files(&into.join("Pics")).len(), SMALL_FILES);
+        // (errors per file: the others all arrive)
+        f.phone(id).lock().unwrap().recv_fails = vec![b"/sdcard/Pics/IMG_0004.jpg".to_vec()];
+        let into2 = tmpdir("ahead1b");
+        let keep = files::Opts {
+            keep_going: true,
+            ..one
+        };
+        let r = files::pull_with(
+            &dev,
+            b"/sdcard/Pics",
+            &into2,
+            &keep,
+            &Cancel::new(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .0;
+        assert_eq!(r.errors.len(), 1);
+        assert_eq!(r.files, SMALL_FILES as u64 - 1);
+        let got = local_files(&into2.join("Pics"));
+        assert_eq!(got.len(), SMALL_FILES - 1);
+        assert_whole(&got);
+        assert!(got.iter().all(|(n, _)| index_of(n) != 4));
+        let _ = std::fs::remove_dir_all(&into);
+        let _ = std::fs::remove_dir_all(&into2);
+        close(f);
+    });
+}
+
+/// A cancel in the middle of a run of asked-ahead files: Cancelled, only
+/// whole files, no part file, and a rerun completes.
+#[test]
+fn a_cancel_in_a_pipelined_pull_leaves_only_whole_files() {
+    chaos(Duration::from_secs(60), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone("AHEAD2", small_phone(&[]));
+        let dev = device(f.addr, "AHEAD2", id);
+        let into = tmpdir("ahead2");
+        let one = files::Opts {
+            lanes: 1,
+            ..files::Opts::new(Conflict::Skip)
+        };
+        let cancel = Cancel::new();
+        let c2 = cancel.clone();
+        let r = files::pull_with(&dev, b"/sdcard/Pics", &into, &one, &cancel, &mut |p| {
+            if p.files_done >= 7 {
+                c2.cancel();
+            }
+        });
+        assert!(matches!(r, Err(AdbError::Cancelled)), "got {:?}", r.err());
+        let got = local_files(&into.join("Pics"));
+        assert_whole(&got);
+        assert!(got.len() >= 7 && got.len() < SMALL_FILES, "{}", got.len());
+        let r = files::pull_with(
+            &dev,
+            b"/sdcard/Pics",
+            &into,
+            &one,
+            &Cancel::new(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .0;
+        assert_eq!(r.files + r.skipped, SMALL_FILES as u64);
+        let got = local_files(&into.join("Pics"));
+        assert_eq!(got.len(), SMALL_FILES);
+        assert_whole(&got);
+        let _ = std::fs::remove_dir_all(&into);
+        close(f);
+    });
+}
+
+/// Newer-only with files asked ahead: a newer local copy of an asked-ahead
+/// file is kept (its answer is read and dropped, the stream stays in
+/// step), an older one is replaced, the rest arrive.
+#[test]
+fn a_skip_newer_conflict_on_an_asked_ahead_file_keeps_the_stream_in_step() {
+    chaos(Duration::from_secs(60), || {
+        let f = Arc::new(FakeServer::start());
+        let id = f.add_phone("AHEAD3", small_phone(&[]));
+        let dev = device(f.addr, "AHEAD3", id);
+        let into = tmpdir("ahead3");
+        let dir = into.join("Pics");
+        std::fs::create_dir_all(&dir).unwrap();
+        let set = |name: &str, body: &[u8], secs_since_epoch: u64| {
+            let p = dir.join(name);
+            std::fs::write(&p, body).unwrap();
+            let t = std::time::UNIX_EPOCH + Duration::from_secs(secs_since_epoch);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        };
+        // (the phone's files are from 1_700_000_000)
+        set("IMG_0010.jpg", b"LOCAL-NEWER", 1_800_000_000);
+        set("IMG_0012.jpg", b"LOCAL-OLDER", 1_600_000_000);
+        let opts = files::Opts {
+            lanes: 1,
+            ..files::Opts::new(Conflict::Newer)
+        };
+        let r = files::pull_with(
+            &dev,
+            b"/sdcard/Pics",
+            &into,
+            &opts,
+            &Cancel::new(),
+            &mut |_| {},
+        )
+        .unwrap()
+        .0;
+        assert_eq!(r.skipped, 1);
+        assert_eq!(r.files, SMALL_FILES as u64 - 1);
+        assert_eq!(
+            std::fs::read(dir.join("IMG_0010.jpg")).unwrap(),
+            b"LOCAL-NEWER"
+        );
+        let got = local_files(&dir);
+        assert_eq!(got.len(), SMALL_FILES);
+        let rest: Vec<_> = got.into_iter().filter(|(n, _)| index_of(n) != 10).collect();
+        assert_whole(&rest);
+        let _ = std::fs::remove_dir_all(&into);
+        close(f);
+    });
+}

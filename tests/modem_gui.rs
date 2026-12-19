@@ -846,7 +846,11 @@ mod kittest {
     }
 
     fn connected_auto(f: &FakeServer) -> Harness<'static, State> {
-        f.add_phone("AUTO7", pixel(FakeModem::pixel()));
+        connected_auto_with(f, FakeModem::pixel())
+    }
+
+    fn connected_auto_with(f: &FakeServer, m: FakeModem) -> Harness<'static, State> {
+        f.add_phone("AUTO7", pixel(m));
         let mut h = open_modem(f, true);
         // (the one-time notice first: su may ask on the phone)
         until(&mut h, Duration::from_secs(20), "the notice", |h| {
@@ -987,7 +991,8 @@ mod kittest {
     #[test]
     fn history_is_bounded_masked_and_keeps_refused_lines_gated() {
         let f = FakeServer::start();
-        let mut h = connected_auto(&f);
+        let modem_phone = FakeModem::pixel();
+        let mut h = connected_auto_with(&f, modem_phone.clone());
         for i in 0..700 {
             modem_mut(&mut h).remember(&format!("AT+CSQ{i}"));
         }
@@ -1005,6 +1010,7 @@ mod kittest {
                 .any(|c| c.contains("352099001761481"))
         );
         // a refused line is recalled and refused again: nothing is sent
+        let before = modem_phone.got().len();
         modem_mut(&mut h).submit("AT+GOOGSETNV=1,2", "typed", false, false);
         let recalled = "AT+GOOGSETNV=1,2".to_owned();
         modem_mut(&mut h).submit(&recalled, "typed", false, false);
@@ -1016,6 +1022,14 @@ mod kittest {
                 .entries
                 .iter()
                 .all(|e| e.job == 0 || !e.command.contains("GOOGSETNV"))
+        );
+        // nothing reached the modem, and the gate (not a dead link) refused
+        let got = modem_phone.got();
+        assert_eq!(got.len(), before, "a refused line was sent: {got:?}");
+        assert!(!got.iter().any(|c| c.contains("GOOGSETNV")));
+        assert!(
+            matches!(modem(&h).link, Link::Ready(_)),
+            "the link is alive"
         );
     }
 

@@ -191,6 +191,21 @@ pub struct Settings {
     /// macOS: Option is Meta in a terminal (ESC and the key, as Alt on
     /// Linux and Windows); off, Option types its own characters.
     pub shell_option_meta: bool,
+    /// The HMAC key made from the salt, kept (not saved, not compared).
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub salt_key: SaltKey,
+}
+
+/// The consent HMAC key of the salt it was made from: built once per
+/// phone-independent salt, not per frame.
+#[derive(Clone, Debug, Default)]
+pub struct SaltKey(std::sync::Arc<std::sync::Mutex<Option<(String, ring::hmac::Key)>>>);
+
+impl PartialEq for SaltKey {
+    fn eq(&self, _: &SaltKey) -> bool {
+        true
+    }
 }
 
 /// A saved command of the shell.
@@ -318,14 +333,21 @@ impl Settings {
 
     /// The same for another purpose (its own key per scope).
     pub fn scoped_key(&self, scope: &str, serial: &str) -> Option<String> {
-        let salt: Vec<u8> = (0..self.consent_salt.len() / 2)
-            .map(|i| u8::from_str_radix(self.consent_salt.get(2 * i..2 * i + 2)?, 16).ok())
-            .collect::<Option<_>>()?;
-        if salt.len() != 32 {
-            return None;
+        let mut slot = self.salt_key.0.lock().ok()?;
+        if slot.as_ref().is_none_or(|(s, _)| *s != self.consent_salt) {
+            let salt: Vec<u8> = (0..self.consent_salt.len() / 2)
+                .map(|i| u8::from_str_radix(self.consent_salt.get(2 * i..2 * i + 2)?, 16).ok())
+                .collect::<Option<_>>()?;
+            if salt.len() != 32 {
+                return None;
+            }
+            *slot = Some((
+                self.consent_salt.clone(),
+                ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &salt),
+            ));
         }
-        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &salt);
-        let tag = ring::hmac::sign(&key, format!("axross-buddy {scope}:{serial}").as_bytes());
+        let key = &slot.as_ref()?.1;
+        let tag = ring::hmac::sign(key, format!("axross-buddy {scope}:{serial}").as_bytes());
         let mut out = String::from("fc1-");
         for b in tag.as_ref() {
             out.push_str(&format!("{b:02x}"));
@@ -438,6 +460,7 @@ impl Default for Settings {
             shell_history_salt: String::new(),
             shell_ctrl_v_literal: false,
             shell_option_meta: false,
+            salt_key: SaltKey::default(),
         }
     }
 }
@@ -579,6 +602,28 @@ pub fn load_from(p: &std::path::Path) -> Settings {
             }
         },
     }
+}
+
+static SAVE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes the outcome of a save: a failure is logged once (until a save
+/// works again), and [`save_failed`] says so for the pages.
+pub fn note_save(r: &std::io::Result<()>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    match r {
+        Ok(()) => SAVE_FAILED.store(false, SeqCst),
+        Err(e) => {
+            if !SAVE_FAILED.swap(true, SeqCst) {
+                log::warn!("settings could not be saved: {e}");
+            }
+        }
+    }
+}
+
+/// The last save failed (a read-only settings folder): choices such as
+/// the fast mode's consent are not kept for the next start.
+pub fn save_failed() -> bool {
+    SAVE_FAILED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 // gui-worker: the settings saver's thread (ui/mod.rs keep_settings)

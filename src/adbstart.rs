@@ -141,23 +141,57 @@ pub const LOCATE_BUDGET: Duration = Duration::from_secs(2);
 
 /// [`locate`] on a thread of its own, waited for up to `budget`, with the
 /// cancel polled: a PATH entry on a dead share costs this much, never the
-/// Hub. A look that is still stuck is left behind (it only ends by itself)
-/// and counts as not found. Each candidate is asked about once.
+/// Hub. A look that is still stuck counts as not found and is waited
+/// for again by the next try (one thread, never one per retry). Each candidate is asked about once.
 // gui-worker: only the Hub's thread (and tests) call it
 pub fn locate_bounded(path: Option<&Path>, cancel: &Cancel, budget: Duration) -> Located {
-    let (tx, rx) = std::sync::mpsc::channel();
+    locate_bounded_with(locate, path, cancel, budget)
+}
+
+type Lookup = fn(Option<&Path>) -> Option<PathBuf>;
+type Answer = std::sync::mpsc::Receiver<Option<PathBuf>>;
+
+/// The one look that is still running (a stuck one is reused by the next
+/// try for the same setting, never a second thread per retry).
+static IN_FLIGHT: std::sync::Mutex<Option<(Option<PathBuf>, Answer)>> = std::sync::Mutex::new(None);
+
+fn locate_bounded_with(
+    lookup: Lookup,
+    path: Option<&Path>,
+    cancel: &Cancel,
+    budget: Duration,
+) -> Located {
     let setting = path.map(Path::to_path_buf);
-    let spawned = std::thread::Builder::new()
-        .name("adb-locate".into())
-        .spawn(move || {
-            let _ = tx.send(locate(setting.as_deref()));
-        });
-    if spawned.is_err() {
-        return Located::NotFound;
-    }
+    let taken = IN_FLIGHT
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .filter(|(s, _)| *s == setting);
+    let rx = match taken {
+        Some((_, rx)) => rx,
+        None => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let s2 = setting.clone();
+            let spawned = std::thread::Builder::new()
+                .name("adb-locate".into())
+                .spawn(move || {
+                    let _ = tx.send(lookup(s2.as_deref()));
+                });
+            if spawned.is_err() {
+                return Located::NotFound;
+            }
+            rx
+        }
+    };
+    let keep = |rx: Answer| {
+        if let Ok(mut g) = IN_FLIGHT.lock() {
+            *g = Some((setting.clone(), rx));
+        }
+    };
     let until = Instant::now() + budget;
     loop {
         if cancel.is_cancelled() {
+            keep(rx);
             return Located::Cancelled;
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
@@ -168,6 +202,7 @@ pub fn locate_bounded(path: Option<&Path>, cancel: &Cancel, budget: Duration) ->
         }
         if Instant::now() >= until {
             log::warn!("adb server: looking for adb took more than {budget:?}: given up");
+            keep(rx);
             return Located::NotFound;
         }
     }
@@ -480,4 +515,63 @@ impl Starter {
 /// test builds on a fake server's port never starts a real adb.
 pub fn is_configured(server: &Server) -> bool {
     Server::from_env().is_ok_and(|s| s == *server)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static STARTED: AtomicUsize = AtomicUsize::new(0);
+    static RELEASE: AtomicUsize = AtomicUsize::new(0);
+
+    /// A lookup stuck on a dead share until released.
+    fn stuck(_: Option<&Path>) -> Option<PathBuf> {
+        STARTED.fetch_add(1, Ordering::SeqCst);
+        while RELEASE.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Some(PathBuf::from("/x/adb"))
+    }
+
+    /// A stuck lookup exceeds its budget (not found), the next try reuses
+    /// the same thread (no second one), and its answer is taken when it
+    /// comes.
+    #[test]
+    fn a_stuck_look_exceeds_the_budget_and_is_reused() {
+        let setting = PathBuf::from("/nonexistent/stuck-adb");
+        let t = Instant::now();
+        let first = locate_bounded_with(
+            stuck,
+            Some(&setting),
+            &Cancel::new(),
+            Duration::from_millis(150),
+        );
+        assert_eq!(first, Located::NotFound);
+        assert!(t.elapsed() >= Duration::from_millis(150));
+        assert!(t.elapsed() < Duration::from_secs(2));
+        for _ in 0..3 {
+            let again = locate_bounded_with(
+                stuck,
+                Some(&setting),
+                &Cancel::new(),
+                Duration::from_millis(100),
+            );
+            assert_eq!(again, Located::NotFound);
+        }
+        assert_eq!(
+            STARTED.load(Ordering::SeqCst),
+            1,
+            "one thread, not one per try"
+        );
+        RELEASE.store(1, Ordering::SeqCst);
+        let done = locate_bounded_with(
+            stuck,
+            Some(&setting),
+            &Cancel::new(),
+            Duration::from_secs(5),
+        );
+        assert_eq!(done, Located::Found(PathBuf::from("/x/adb")));
+        assert_eq!(STARTED.load(Ordering::SeqCst), 1);
+    }
 }

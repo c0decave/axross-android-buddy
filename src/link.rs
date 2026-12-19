@@ -1136,37 +1136,35 @@ impl Supervisor {
         let mut why_mirror = why.to_owned();
         let mut failed = false;
         if self.opts.fast_ok && buddy_media::h264_ready() {
-            let mut fails = 0;
-            while !self.cancel.is_cancelled() {
-                self.fast_why = Some(why.to_owned());
-                self.fast_streamed_at = None;
-                let o = self.fast_mode();
-                self.fast_why = None;
-                match o {
-                    Outcome::Again(e) => {
-                        // (only sustained streaming earns a fresh count: a helper that
-                        // dies after one frame must still end in screenshots)
-                        fails = next_fails(fails, self.fast_streamed_at.map(|t| t.elapsed()));
-                        if fails >= FAST_AUTO_TRIES {
-                            log::info!("live view: the fast mode did not start ({e}): screenshots");
-                            why_mirror = format!("{why}; the fast mode did not start: {e}");
-                            failed = true;
-                            break;
-                        }
-                        let pause = self.backoff.down();
-                        self.state(LinkState::Reconnecting, e);
-                        if !self.wait(pause) {
-                            return Outcome::End(None);
-                        }
-                    }
-                    Outcome::End(Some(e)) => {
-                        log::info!("live view: the fast mode ended ({e}): screenshots");
-                        why_mirror = format!("{why}; the fast mode: {e}");
-                        failed = true;
-                        break;
-                    }
-                    other => return other,
+            let done = {
+                let cancel = self.cancel.clone();
+                let this = std::cell::RefCell::new(&mut *self);
+                fast_rounds(
+                    || {
+                        let mut me = this.borrow_mut();
+                        me.fast_why = Some(why.to_owned());
+                        me.fast_streamed_at = None;
+                        let o = me.fast_mode();
+                        me.fast_why = None;
+                        (o, me.fast_streamed_at.map(|t| t.elapsed()))
+                    },
+                    |e| {
+                        let mut me = this.borrow_mut();
+                        let pause = me.backoff.down();
+                        me.state(LinkState::Reconnecting, e);
+                        me.wait(pause)
+                    },
+                    || cancel.is_cancelled(),
+                )
+            };
+            match done {
+                FastDone::Failed(w) => {
+                    why_mirror = format!("{why}; {w}");
+                    failed = true;
                 }
+                FastDone::Pass(o) => return o,
+                FastDone::Cancelled => return Outcome::End(None),
+                FastDone::Stopped => {}
             }
         }
         self.mirror(&why_mirror, fix, !failed)
@@ -3960,6 +3958,51 @@ fn next_fails(fails: u32, streamed: Option<Duration>) -> u32 {
     }
 }
 
+enum FastDone {
+    /// Screenshots then, with this reason.
+    Failed(String),
+    /// Another outcome of the helper's run: passed on.
+    Pass(Outcome),
+    /// Cancelled while waiting to try again.
+    Cancelled,
+    /// Cancelled before a run.
+    Stopped,
+}
+
+/// The fast mode's tries: `run` is one run (its outcome, how long it
+/// streamed), `pause` waits before the next (false: cancelled). Three
+/// fails in a row (`next_fails`) end in screenshots.
+fn fast_rounds(
+    mut run: impl FnMut() -> (Outcome, Option<Duration>),
+    mut pause: impl FnMut(String) -> bool,
+    cancelled: impl Fn() -> bool,
+) -> FastDone {
+    let mut fails = 0;
+    while !cancelled() {
+        let (o, streamed) = run();
+        match o {
+            Outcome::Again(e) => {
+                // (only sustained streaming earns a fresh count: a helper that
+                // dies after one frame must still end in screenshots)
+                fails = next_fails(fails, streamed);
+                if fails >= FAST_AUTO_TRIES {
+                    log::info!("live view: the fast mode did not start ({e}): screenshots");
+                    return FastDone::Failed(format!("the fast mode did not start: {e}"));
+                }
+                if !pause(e) {
+                    return FastDone::Cancelled;
+                }
+            }
+            Outcome::End(Some(e)) => {
+                log::info!("live view: the fast mode ended ({e}): screenshots");
+                return FastDone::Failed(format!("the fast mode: {e}"));
+            }
+            other => return FastDone::Pass(other),
+        }
+    }
+    FastDone::Stopped
+}
+
 /// How long the fast mode must have streamed before a failure counts as new
 /// (not as one more of the same).
 const FAST_SUSTAINED: Duration = Duration::from_secs(30);
@@ -4433,6 +4476,55 @@ mod fast_retry_tests {
             assert!(rounds <= FAST_AUTO_TRIES, "never reaches screenshots");
         }
         assert_eq!(rounds, FAST_AUTO_TRIES);
+    }
+
+    fn run_script(script: Vec<Option<Duration>>) -> (FastDone, usize, usize) {
+        let mut runs = 0;
+        let mut pauses = 0;
+        let mut it = script.into_iter();
+        let done = fast_rounds(
+            || {
+                runs += 1;
+                (Outcome::Again("died".into()), it.next().unwrap_or(None))
+            },
+            |_| {
+                pauses += 1;
+                true
+            },
+            || false,
+        );
+        (done, runs, pauses)
+    }
+
+    #[test]
+    fn the_loop_ends_in_screenshots_after_three_short_lives() {
+        let one_frame = Some(Duration::from_millis(40));
+        let (done, runs, pauses) = run_script(vec![one_frame; 10]);
+        assert!(matches!(done, FastDone::Failed(w) if w.contains("did not start: died")));
+        assert_eq!((runs, pauses), (3, 2));
+    }
+
+    #[test]
+    fn the_loop_gives_a_sustained_stream_a_fresh_count() {
+        let long = Some(FAST_SUSTAINED);
+        // two sustained runs do not add up; three short ones after still end
+        let (done, runs, _) = run_script(vec![long, long, None, None, None, None]);
+        assert!(matches!(done, FastDone::Failed(_)));
+        assert_eq!(runs, 4, "long, long (count 1), then two short ones reach 3");
+    }
+
+    #[test]
+    fn the_loop_stops_when_cancelled_and_passes_other_outcomes() {
+        let done = fast_rounds(|| (Outcome::Again("x".into()), None), |_| false, || false);
+        assert!(matches!(done, FastDone::Cancelled));
+        let done = fast_rounds(
+            || (Outcome::Declined("no".into()), None),
+            |_| true,
+            || false,
+        );
+        assert!(matches!(done, FastDone::Pass(Outcome::Declined(_))));
+        let done = fast_rounds(|| unreachable!(), |_| true, || true);
+        assert!(matches!(done, FastDone::Stopped));
     }
 
     #[test]

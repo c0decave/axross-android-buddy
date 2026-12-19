@@ -873,6 +873,15 @@ impl ScreenPane {
                     "Remember this for this phone: use the fast mode by itself where the \
                      companion cannot stream (withdraw it any time)",
                 );
+                if self.fast_remember && crate::settings::save_failed() {
+                    ui.label(
+                        RichText::new(
+                            "The settings folder cannot be written: this choice will not be \
+                             remembered after the program closes.",
+                        )
+                        .color(pal.warn),
+                    );
+                }
                 if !h264 {
                     ui.label(
                         RichText::new("It needs H.264: turn on OpenH264 below first.")
@@ -1758,6 +1767,16 @@ pub fn status_line(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "Remember this" in the fast mode's notice starts unticked, and the
+    /// consent starts off: nothing is allowed by itself.
+    #[test]
+    fn the_fast_mode_consent_defaults_to_off() {
+        let p = ScreenPane::default();
+        assert!(!p.fast_remember);
+        assert!(!p.fast_ok);
+        assert!(!p.fast_ask);
+    }
 
     /// A view whose link's queue holds `cap` commands (nobody takes them
     /// until the test does).

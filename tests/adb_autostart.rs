@@ -406,10 +406,9 @@ fn no_shell_one_argument_and_a_clean_environment() {
 #[test]
 fn relative_entries_never_find_adb() {
     let _g = clean_env();
-    if adbstart::locate(None).is_some() {
-        eprintln!("an adb is installed in a fixed place of this system: skipped");
-        return;
-    }
+    // (PATH and HOME are controlled by clean_env; only a fixed system place,
+    // as on macOS, could still hold an adb: the baseline says)
+    let baseline = adbstart::locate(None);
     let f = Fake::new("rel", "");
     let name = f.adb.file_name().unwrap().to_owned();
     let old = std::env::current_dir().unwrap();
@@ -424,9 +423,15 @@ fn relative_entries_never_find_adb() {
     let found = adbstart::locate(None);
     let out = adbstart::ensure(&server_on(free_port()), &cfg(None), &Cancel::new(), SHORT);
     std::env::set_current_dir(old).unwrap();
-    assert_eq!(found, None);
-    assert_eq!(out, Outcome::NotFound);
-    assert!(f.calls().is_empty());
+    assert_eq!(found, baseline, "the relative entries added nothing");
+    assert_ne!(found.as_deref(), Some(f.adb.as_path()));
+    if baseline.is_none() {
+        assert_eq!(out, Outcome::NotFound);
+    }
+    assert!(
+        f.calls().is_empty(),
+        "the fake in the current folder never ran"
+    );
 }
 
 /// Something that is not an ADB server holds the port: left alone, said

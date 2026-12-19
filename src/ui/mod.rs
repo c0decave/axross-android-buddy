@@ -1914,7 +1914,7 @@ impl App {
                 let s = self.settings.clone();
                 let file = self.settings_file.clone();
                 self.jobs.spawn("settings", move |_| {
-                    let _ = crate::settings::save_to(&file, &s);
+                    crate::settings::note_save(&crate::settings::save_to(&file, &s));
                 });
             }
         }
@@ -1933,7 +1933,7 @@ impl App {
             let spawned = std::thread::Builder::new()
                 .name("settings-save".into())
                 .spawn(move || {
-                    let _ = crate::settings::save_to(&file, &settings);
+                    crate::settings::note_save(&crate::settings::save_to(&file, &settings));
                     let _ = tx.send(());
                 });
             if spawned.is_ok() {

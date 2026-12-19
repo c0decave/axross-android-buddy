@@ -944,7 +944,10 @@ pub fn adb_path_row(ui: &mut Ui, app: &mut super::App) {
                     .desired_width(360.0),
             )
             .labelled_by(l.id);
-        if r.lost_focus() {
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // (Escape: the draft is discarded, the saved path shows again)
+            ui.data_mut(|d| d.remove::<String>(id));
+        } else if r.lost_focus() {
             let t = text.trim();
             let new = (!t.is_empty()).then(|| std::path::PathBuf::from(t));
             if new != app.settings.adb {
@@ -953,6 +956,9 @@ pub fn adb_path_row(ui: &mut Ui, app: &mut super::App) {
             ui.data_mut(|d| d.remove::<String>(id));
         } else if r.has_focus() || r.changed() {
             ui.data_mut(|d| d.insert_temp(id, text));
+        } else {
+            // (not being edited: a draft left from before is not kept)
+            ui.data_mut(|d| d.remove::<String>(id));
         }
     });
     if let Some(p) = &app.settings.adb

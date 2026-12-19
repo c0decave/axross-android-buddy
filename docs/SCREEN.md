@@ -23,8 +23,8 @@ Part of the [full README](README-full.md#screen). Typing into messenger apps: [M
   for this phone. The status line names the way in use and its live numbers; **(slow)** is said of
   screenshots only, with the reason on the same line and one-click ways out: **Use fast mode**
   (its notice asks first), **Install the companion** / **Update the companion** (the Companion tab).
-- **The fast mode's consent is per phone:** the notice has "Remember this for this phone" (on by
-  default). Allowed once, the fast mode starts by itself on that phone where the companion cannot
+- **The fast mode's consent is per phone:** the notice has "Remember this for this phone" (not
+  ticked by itself). Allowed once, the fast mode starts by itself on that phone where the companion cannot
   stream; **Withdraw** in the side panel takes it back (the settings keep only the phone's hash).
   It is never started behind a no on the phone: a companion whose screen switch is off or whose
   capture was refused stays "not allowed on the phone". If the helper does not start three times in

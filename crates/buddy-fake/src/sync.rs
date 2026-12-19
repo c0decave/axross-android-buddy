@@ -151,6 +151,7 @@ fn serve_open(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 let content = {
                     let p = slot.phone.lock().unwrap();
                     match p.resolve(&data) {
+                        Some(_) if p.recv_fails.contains(&data) => Err("Permission denied"),
                         Some((_, Node::File { data, .. })) => Ok(data.clone()),
                         Some(_) => Err("not a file"),
                         None => Err("No such file or directory"),

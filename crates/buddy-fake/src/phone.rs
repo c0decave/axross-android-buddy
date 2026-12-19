@@ -196,6 +196,8 @@ pub struct Phone {
     pub stall_send_at: Option<(usize, u64)>,
     /// A RECV waits this long (ms) once it has sent this many bytes (once).
     pub stall_recv_at: Option<(usize, u64)>,
+    /// A RECV of one of these paths fails (listed, but not readable).
+    pub recv_fails: Vec<Vec<u8>>,
     /// Every `pm install` refused with this reason ("Failure [...]").
     pub install_fails: Option<String>,
     /// The apps the package manager keeps from test APKs (0.2.2,
@@ -556,6 +558,7 @@ impl Phone {
             break_send_at: None,
             stall_send_at: None,
             stall_recv_at: None,
+            recv_fails: Vec::new(),
             install_fails: None,
             apps: BTreeMap::new(),
             app_installs: 0,

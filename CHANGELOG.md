@@ -5,7 +5,11 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## Unreleased
+## 0.4.0 - 2026-12-19
+
+The program starts the ADB server by itself, the Modem tab connects by
+itself on a rooted phone, the live view takes the fastest way it can, and
+file transfers and screenshots are faster. Still needs the companion 0.4.1.
 
 ### ADB server
 
@@ -59,6 +63,25 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   (256 bits, a random salt per install in the settings), no longer the 32-bit log id; consents of the
   older kind are dropped (asked again). A helper that dies after one frame ends in screenshots after
   three tries: only 30 s of streaming counts as a success.
+
+### Performance
+
+- **Pulls ask ahead:** a lane asks for up to 16 small files (1 MiB or less) at once, one round trip
+  for a run; answers are read in order, a file that fails or is skipped never leaves the stream out
+  of step. Pushes check their targets in batches (`stat_many`).
+- **Screenshots over ADB** keep the raw picture in place (no second buffer) and halve it faster.
+- **Benchmarks** for the live view, the GUI and the data paths (`examples/bench_stream`, `bench_gui`,
+  `bench_pic`, `bench_data`) and a fake link with latency and a throughput cap for the tests.
+
+### Review fixes
+
+- A save that fails (a read-only settings folder) is logged once, and the fast mode's notice says the
+  choice will not be remembered. The consent key is made once, not per frame. Escape in the adb path
+  field discards the draft. A look for adb that is stuck (a dead share in `PATH`) is waited for again,
+  never a new thread per retry.
+- Tests: the pipelined pull (a missing file, a cancel, a newer local copy), the fast mode's retry loop,
+  a look for adb that exceeds its budget, a relative `PATH` that does not depend on an installed adb,
+  and that a refused AT line sends nothing to the modem.
 
 ## 0.3.0 - 2026-12-14
 

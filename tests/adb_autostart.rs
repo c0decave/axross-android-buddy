@@ -41,7 +41,10 @@ fn fake_adb_binary() -> PathBuf {
             c.arg("--release");
         }
         let out = c.output().expect("cargo build of the fake adb");
-        assert!(out.status.success(), "building buddy-fake's fake-adb failed");
+        assert!(
+            out.status.success(),
+            "building buddy-fake's fake-adb failed"
+        );
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
@@ -372,13 +375,28 @@ fn no_shell_one_argument_and_a_clean_environment() {
     let out = adbstart::ensure(&server_on(port), &cfg(Some(&adb)), &Cancel::new(), SHORT);
     assert!(matches!(out, Outcome::Started(_)), "{out:?}");
     let log = std::fs::read_to_string(weird.join("fake-adb.log")).unwrap();
-    assert_eq!(log.lines().collect::<Vec<_>>(), [format!("start-server port={port}")]);
+    assert_eq!(
+        log.lines().collect::<Vec<_>>(),
+        [format!("start-server port={port}")]
+    );
     let env = std::fs::read_to_string(weird.join("fake-adb.env")).unwrap();
-    assert!(env.contains(&format!("ANDROID_ADB_SERVER_PORT={port}")), "{env}");
-    for v in ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ADB_TRACE"] {
-        assert!(env.contains(&format!("{v} unset")), "{v} reached adb: {env}");
+    assert!(
+        env.contains(&format!("ANDROID_ADB_SERVER_PORT={port}")),
+        "{env}"
+    );
+    for v in [
+        "ADB_SERVER_SOCKET",
+        "ANDROID_ADB_SERVER_ADDRESS",
+        "ADB_TRACE",
+    ] {
+        assert!(
+            env.contains(&format!("{v} unset")),
+            "{v} reached adb: {env}"
+        );
     }
-    assert!(!f.dir.join("pwned").exists() && !std::env::current_dir().unwrap().join("pwned").exists());
+    assert!(
+        !f.dir.join("pwned").exists() && !std::env::current_dir().unwrap().join("pwned").exists()
+    );
     let _ = std::fs::write(weird.join("fake-adb.stop"), "");
     std::thread::sleep(Duration::from_millis(400));
 }
@@ -436,7 +454,11 @@ fn a_port_held_by_another_program_is_left_alone_and_quiet() {
     st.step(&Cancel::new(), &mut |n| said.push(n));
     let t = Instant::now();
     st.step(&Cancel::new(), &mut |n| said.push(n));
-    assert!(t.elapsed() < Duration::from_millis(500), "quiet period: {:?}", t.elapsed());
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "quiet period: {:?}",
+        t.elapsed()
+    );
     assert_eq!(said, vec![Note::PortInUse]);
     assert!(f.calls().is_empty());
     drop(h);

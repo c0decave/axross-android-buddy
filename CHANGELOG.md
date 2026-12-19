@@ -21,6 +21,12 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 - **No adb found:** the page says where it looked, offers "Choose adb…"
   (saved in the settings) and the install command per system. Nothing is
   downloaded.
+- **Safer start:** adb is looked for on a worker with a 2 s budget (a dead network drive in `PATH`
+  never stops the window; cancel is honoured) and once per step; the port is looked at again right
+  before `start-server` (another tool's server that came up meanwhile is not restarted); a port held by a
+  program that is not an ADB server is left alone, said once, and not asked again for 30 s; the
+  server's environment loses `ANDROID_ADB_SERVER_ADDRESS` and `ADB_TRACE` too; only on 127.0.0.1.
+  The adb path in the settings is taken on Enter or when the field loses focus, not per keystroke.
 - **Settings → Advanced → ADB server:** "Start the ADB server automatically"
   (on) and the adb path; `--no-adb-autostart` turns it off for one run.
 
@@ -29,6 +35,9 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 - **Automatic AT connect:** a phone with root and a supported model opens the AT channel by itself
   once when the Modem tab is shown (setting, on by default); never retried after a failure or
   Disconnect; 60 s deadline; the gate and the hard limits are unchanged.
+- **A notice before the first automatic connect** of each phone (su may ask on the phone); the
+  answer is kept per phone, a no is honoured. Never on the PC modem side. The command history keeps
+  500 lines and leaves out lines with an identifier.
 - **One transcript:** Catalog Run, Run the category and profiles land in the AT terminal and its
   history as if typed (masking kept); the view switches to the terminal.
 - **Templates:** entries without an invocation go into the terminal as an editable line with
@@ -45,8 +54,11 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   only where it is true. Screenshots show the reason in the line, with **Use fast mode**, **Install
   the companion** or **Update the companion** as one click. Before, any of these was a weak
   "screenshots over ADB (slow)" with the reason in a grey detail.
-- **Fast mode's consent is remembered per phone** (by its hash, in the settings) and withdrawn in the
-  side panel; never used behind a no on the phone.
+- **Fast mode's consent is remembered per phone** and withdrawn in the side panel; never used behind a
+  no on the phone. "Remember" is not ticked by itself. The key is a salted HMAC-SHA-256 of the serial
+  (256 bits, a random salt per install in the settings), no longer the 32-bit log id; consents of the
+  older kind are dropped (asked again). A helper that dies after one frame ends in screenshots after
+  three tries: only 30 s of streaming counts as a success.
 
 ## 0.3.0 - 2026-12-14
 

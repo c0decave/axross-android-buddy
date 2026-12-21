@@ -76,7 +76,22 @@ pub fn list(dev: &Device, cancel: &Cancel) -> Result<Vec<Package>> {
         .lit("-f")
         .lit("-U")
         .lit("--show-versioncode");
-    let out = dev.run(&full, &ctl)?;
+    // (`pm` is a Java tool: each start costs the phone ~150 ms, and adbd
+    // serves several shells at once - the three lists are asked together,
+    // the answers used in the order they were asked before: the first
+    // failure is the one reported)
+    let (out, system, disabled) = std::thread::scope(|s| {
+        let sys =
+            s.spawn(|| dev.run_ok(&Cmd::new("pm").lit("list").lit("packages").lit("-s"), &ctl));
+        let dis =
+            s.spawn(|| dev.run_ok(&Cmd::new("pm").lit("list").lit("packages").lit("-d"), &ctl));
+        let out = dev.run(&full, &ctl);
+        let join = |h: std::thread::ScopedJoinHandle<'_, Result<buddy_adb::ShellOutput>>| {
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        };
+        (out, join(sys), join(dis))
+    });
+    let out = out?;
     // (older pm: "Unknown option" - again with fewer flags)
     let text = if out.status == 0 && !out.stdout_text().contains("Unknown option") {
         out.stdout_text()
@@ -84,14 +99,8 @@ pub fn list(dev: &Device, cancel: &Cancel) -> Result<Vec<Package>> {
         dev.run_ok(&Cmd::new("pm").lit("list").lit("packages").lit("-f"), &ctl)?
             .stdout_text()
     };
-    let system = names(
-        &dev.run_ok(&Cmd::new("pm").lit("list").lit("packages").lit("-s"), &ctl)?
-            .stdout_text(),
-    );
-    let disabled = names(
-        &dev.run_ok(&Cmd::new("pm").lit("list").lit("packages").lit("-d"), &ctl)?
-            .stdout_text(),
-    );
+    let system = names(&system?.stdout_text());
+    let disabled = names(&disabled?.stdout_text());
     let mut list: Vec<Package> = text.lines().filter_map(parse_line).collect();
     for p in &mut list {
         p.system = system.contains(&p.name);
@@ -627,7 +636,19 @@ pub fn parse_details(text: &str, package: &str) -> Result<Details> {
 }
 
 pub fn details(dev: &Device, package: &str) -> Result<Details> {
-    details_as(dev, package, current_user(dev).ok())
+    // (`am` and `dumpsys` are Java tools, ~150 ms each to start on the
+    // phone: asked together, not one after the other)
+    let (current, d) = std::thread::scope(|s| {
+        let cur = s.spawn(|| current_user(dev).ok());
+        let d = details_as(dev, package, None);
+        (
+            cur.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            d,
+        )
+    });
+    let mut d = d?;
+    d.current_user = current;
+    Ok(d)
 }
 
 /// [`details`] with the phone's current user read once already (several
@@ -1020,8 +1041,16 @@ pub fn backup(
     cancel: &Cancel,
     on_progress: &mut dyn FnMut(&files::Progress),
 ) -> Result<PathBuf> {
-    let d = details(dev, package).unwrap_or_default();
-    let paths = apk_paths(dev, package)?;
+    // (two Java tools on the phone, asked together)
+    let (d, paths) = std::thread::scope(|s| {
+        let d = s.spawn(|| details(dev, package).unwrap_or_default());
+        let paths = apk_paths(dev, package);
+        (
+            d.join().unwrap_or_else(|e| std::panic::resume_unwind(e)),
+            paths,
+        )
+    });
+    let paths = paths?;
     let stem = format!(
         "{}-{}",
         cmd::package(package)?,

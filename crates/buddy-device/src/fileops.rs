@@ -749,14 +749,32 @@ fn run_batch(
     }
     let said: std::collections::HashSet<&[u8]> = said.split(|&c| c == b'\n').collect();
     let mut left = Vec::new();
-    for (item, part, token) in batch {
-        p.files_done += 1;
-        p.bytes_done += item.size;
-        let placed = match s.stat(&item.dst)? {
+    // (the answers are asked for a batch at a time - one round trip for
+    // many files, not one each: the placed files first, then the part
+    // names of those that are placed and were counted by the command)
+    let dsts: Vec<&[u8]> = batch.iter().map(|(i, _, _)| i.dst.as_slice()).collect();
+    let placed: Vec<bool> = s
+        .stat_many(&dsts)?
+        .into_iter()
+        .zip(&batch)
+        .map(|(st, (item, _, _))| match st {
             Some(st) => s.size_is(st.size, item.size),
             None => false,
-        };
-        let done = placed && said.contains(token.as_bytes()) && s.stat(&part)?.is_none();
+        })
+        .collect();
+    let counted: Vec<usize> = (0..batch.len())
+        .filter(|&k| placed[k] && said.contains(batch[k].2.as_bytes()))
+        .collect();
+    let part_names: Vec<&[u8]> = counted.iter().map(|&k| batch[k].1.as_slice()).collect();
+    let part_stats = s.stat_many(&part_names)?;
+    let mut part_gone = vec![false; batch.len()];
+    for (&k, st) in counted.iter().zip(&part_stats) {
+        part_gone[k] = st.is_none();
+    }
+    for (k, (item, part, _token)) in batch.into_iter().enumerate() {
+        p.files_done += 1;
+        p.bytes_done += item.size;
+        let done = placed[k] && part_gone[k];
         if done {
             report.files += 1;
             report.bytes += item.size;

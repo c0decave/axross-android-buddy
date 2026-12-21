@@ -19,6 +19,12 @@ use crate::text;
 
 /// The longest a single socket read or write blocks.
 pub const SLICE: Duration = Duration::from_millis(250);
+/// The longest a read blocks when the call has no deadline and no stall
+/// limit (the device list followed for hours): nothing is looked at on
+/// waking but the cancel flag, which a cancel's hook shuts the socket down
+/// for anyway - the wake-up is only a net under that hook, and each one
+/// costs the idle program a wake-up (4 a second at [`SLICE`]).
+pub const IDLE_SLICE: Duration = Duration::from_secs(2);
 /// The longest a connect to the server may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The largest host request (the adb server's own limit is near this).
@@ -36,6 +42,8 @@ pub struct Conn {
     answered: Option<SocketAddr>,
     peer: Option<SocketAddr>,
     touched: Option<Instant>,
+    /// The socket's read timeout as set now (SLICE or IDLE_SLICE).
+    read_slice: Duration,
 }
 
 /// Shuts `stream` down when any token of `ctl` is cancelled.
@@ -102,6 +110,7 @@ impl Conn {
             answered: None,
             peer: None,
             touched: None,
+            read_slice: SLICE,
         }
     }
 
@@ -176,6 +185,19 @@ impl Conn {
     pub fn read_some(&mut self, buf: &mut [u8]) -> Result<usize> {
         loop {
             self.check()?;
+            // (a call with a deadline or a stall limit looks at it every
+            // SLICE; one without waits longer: only a cancel ends it)
+            let want = if self.ctl.deadline.is_none() && self.ctl.stall.is_none() {
+                IDLE_SLICE
+            } else {
+                SLICE
+            };
+            if want != self.read_slice {
+                // (a failure keeps the slice that was: the loop wakes as before)
+                if self.stream.set_read_timeout(Some(want)).is_ok() {
+                    self.read_slice = want;
+                }
+            }
             match (&*self.stream).read(buf) {
                 Ok(n) => {
                     if n > 0 {
@@ -376,6 +398,44 @@ mod tests {
         let mut b = [0u8; 1];
         assert_eq!(peer.read(&mut b).unwrap(), 0, "the peer sees the end");
         assert!(t.elapsed() < Duration::from_secs(2));
+    }
+
+    /// A read of a call with no deadline wakes rarely (IDLE_SLICE), and a
+    /// cancel still ends it at once; one with a deadline keeps SLICE.
+    #[test]
+    fn an_idle_read_wakes_rarely_and_a_cancel_is_still_at_once() {
+        let (addr, server) = silent();
+        let cancel = Cancel::new();
+        let mut c = Conn::connect(addr, &Ctl::until_cancelled().with_cancel(&cancel)).unwrap();
+        let _peer = server.join().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            let r = c.read_some(&mut b);
+            (r, c.read_slice)
+        });
+        std::thread::sleep(Duration::from_millis(600));
+        cancel.cancel();
+        let t = Instant::now();
+        let (r, slice) = reader.join().unwrap();
+        assert!(matches!(r, Err(AdbError::Cancelled)));
+        assert_eq!(slice, IDLE_SLICE);
+        assert!(
+            t.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            t.elapsed()
+        );
+        let (addr, server) = silent();
+        let mut c = Conn::connect(addr, &Ctl::timeout(Duration::from_millis(400))).unwrap();
+        let _peer = server.join().unwrap();
+        let t = Instant::now();
+        let mut b = [0u8; 4];
+        assert!(matches!(c.read_some(&mut b), Err(AdbError::Timeout)));
+        assert_eq!(c.read_slice, SLICE);
+        assert!(
+            t.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     /// The job's scope reaches a connection made inside it; a connection

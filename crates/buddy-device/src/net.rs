@@ -175,12 +175,31 @@ pub struct Overview {
 /// The active network, its transports, VPN, Private DNS.
 pub fn overview(dev: &Device) -> Result<Overview> {
     let mut facts = Vec::new();
-    let d = dev
-        .run_ok(
+    let setting = |k: &str| -> String {
+        Cmd::new("settings")
+            .lit("get")
+            .lit("global")
+            .arg(k)
+            .ok()
+            .and_then(|c| dev.run_ok(&c, &Ctl::timeout(SHORT)).ok())
+            .map(|o| clean_line(o.stdout_text().trim(), 120))
+            .unwrap_or_default()
+    };
+    // (three Java tools on the phone - `dumpsys`, `settings` twice - asked
+    // together: the pane waits for the slowest, not the sum)
+    let (d, mode, host) = std::thread::scope(|s| {
+        let mode = s.spawn(|| setting("private_dns_mode"));
+        let host = s.spawn(|| setting("private_dns_specifier"));
+        let d = dev.run_ok(
             &Cmd::new("dumpsys").lit("connectivity"),
             &Ctl::timeout(Duration::from_secs(20)),
-        )?
-        .stdout_text();
+        );
+        let join = |h: std::thread::ScopedJoinHandle<'_, String>| {
+            h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))
+        };
+        (d, join(mode), join(host))
+    });
+    let d = d?.stdout_text();
     for l in d.lines().take(20_000) {
         let t = l.trim();
         if let Some(v) = t.strip_prefix("Active default network:") {
@@ -204,18 +223,6 @@ pub fn overview(dev: &Device) -> Result<Overview> {
             ));
         }
     }
-    let setting = |k: &str| -> String {
-        Cmd::new("settings")
-            .lit("get")
-            .lit("global")
-            .arg(k)
-            .ok()
-            .and_then(|c| dev.run_ok(&c, &Ctl::timeout(SHORT)).ok())
-            .map(|o| clean_line(o.stdout_text().trim(), 120))
-            .unwrap_or_default()
-    };
-    let mode = setting("private_dns_mode");
-    let host = setting("private_dns_specifier");
     facts.push((
         "Private DNS".into(),
         match mode.as_str() {

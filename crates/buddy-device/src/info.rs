@@ -75,101 +75,132 @@ fn field<'a>(text: &'a str, key: &str) -> Option<&'a str> {
 /// Everything the Info pane shows. Each fact is optional: one that fails is
 /// shown as such, the rest still come.
 pub fn read(dev: &Device) -> Result<Info> {
-    let props = props(dev, INFO_PROPS)?;
-    let mut facts = Vec::new();
-    let mut fact = |label: &str, v: Result<String>| {
-        facts.push((
-            label.to_owned(),
-            match v {
-                Ok(v) => clean_line(&v, 300),
-                Err(e) => format!("({e})"),
-            },
-        ));
-    };
-    fact(
+    // (the facts are separate commands - `dumpsys` and `wm` start a
+    // runtime on the phone - asked together: adbd serves several shells
+    // at once, so the pane waits for the slowest, not the sum. The
+    // properties are one command, asked at the same time.)
+    type Fact = Result<String>;
+    let (props, results) = std::thread::scope(|s| {
+        let facts: [std::thread::ScopedJoinHandle<'_, Fact>; 6] = [
+            s.spawn(|| shell_user(dev)),
+            s.spawn(|| battery(dev)),
+            s.spawn(|| storage(dev)),
+            s.spawn(|| memory(dev)),
+            s.spawn(|| display(dev)),
+            s.spawn(|| uptime(dev)),
+        ];
+        let props = props(dev, INFO_PROPS);
+        let results: Vec<Fact> = facts
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect();
+        (props, results)
+    });
+    let props = props?;
+    let labels = [
         "Shell user",
-        dev.text(&Cmd::new("id").lit("-u")).map(|u| match u.trim() {
-            "0" => "root (uid 0)".to_owned(),
-            "2000" => "shell (uid 2000)".to_owned(),
-            u => format!("uid {u}"),
-        }),
-    );
-    match dev.text(&Cmd::new("dumpsys").lit("battery")) {
-        Ok(b) => {
-            let level = field(&b, "level").unwrap_or("?");
-            let temp = field(&b, "temperature")
-                .and_then(|t| t.parse::<f32>().ok())
-                .map(|t| format!(", {:.1} °C", t / 10.0))
-                .unwrap_or_default();
-            let status = match field(&b, "status") {
-                Some("2") => ", charging",
-                Some("3") => ", discharging",
-                Some("4") => ", not charging",
-                Some("5") => ", full",
-                _ => "",
-            };
-            fact("Battery", Ok(format!("{level} %{status}{temp}")));
-        }
-        Err(e) => fact("Battery", Err(e)),
-    }
-    fact(
+        "Battery",
         "Storage (/data)",
-        dev.text(&Cmd::new("df").lit("-k").lit("/data")).map(|t| {
-            t.lines()
-                .nth(1)
-                .map(|l| {
-                    let w: Vec<&str> = l.split_whitespace().collect();
-                    match (
-                        w.get(1).and_then(|t| df_kib(t)),
-                        w.get(3).and_then(|f| df_kib(f)),
-                    ) {
-                        (Some(total), Some(free)) => {
-                            format!("{} free of {}", human_kib(free), human_kib(total))
-                        }
-                        _ => l.to_owned(),
-                    }
-                })
-                .unwrap_or_default()
-        }),
-    );
-    fact(
         "Memory",
-        dev.text(&Cmd::new("cat").lit("/proc/meminfo")).map(|m| {
-            let kib = |k: &str| {
-                field(&m, k)
-                    .and_then(|v| v.trim_end_matches("kB").trim().parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
-            format!(
-                "{} available of {}",
-                human_kib(kib("MemAvailable")),
-                human_kib(kib("MemTotal"))
-            )
-        }),
-    );
-    fact(
         "Display",
-        dev.text(&Cmd::new("wm").lit("size")).and_then(|s| {
-            let d = dev.text(&Cmd::new("wm").lit("density"))?;
-            Ok(format!(
-                "{} px, {} dpi",
-                s.rsplit(':').next().unwrap_or("").trim(),
-                d.rsplit(':').next().unwrap_or("").trim()
-            ))
-        }),
-    );
-    fact(
         "Up for",
-        dev.text(&Cmd::new("cat").lit("/proc/uptime")).map(|u| {
-            let secs = u
-                .split_whitespace()
-                .next()
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0) as u64;
-            format!("{} h {} min", secs / 3600, secs / 60 % 60)
-        }),
-    );
+    ];
+    let facts = labels
+        .iter()
+        .zip(results)
+        .map(|(label, v)| {
+            (
+                (*label).to_owned(),
+                match v {
+                    Ok(v) => clean_line(&v, 300),
+                    Err(e) => format!("({e})"),
+                },
+            )
+        })
+        .collect();
     Ok(Info { props, facts })
+}
+
+fn shell_user(dev: &Device) -> Result<String> {
+    dev.text(&Cmd::new("id").lit("-u")).map(|u| match u.trim() {
+        "0" => "root (uid 0)".to_owned(),
+        "2000" => "shell (uid 2000)".to_owned(),
+        u => format!("uid {u}"),
+    })
+}
+
+fn battery(dev: &Device) -> Result<String> {
+    let b = dev.text(&Cmd::new("dumpsys").lit("battery"))?;
+    let level = field(&b, "level").unwrap_or("?");
+    let temp = field(&b, "temperature")
+        .and_then(|t| t.parse::<f32>().ok())
+        .map(|t| format!(", {:.1} °C", t / 10.0))
+        .unwrap_or_default();
+    let status = match field(&b, "status") {
+        Some("2") => ", charging",
+        Some("3") => ", discharging",
+        Some("4") => ", not charging",
+        Some("5") => ", full",
+        _ => "",
+    };
+    Ok(format!("{level} %{status}{temp}"))
+}
+
+fn storage(dev: &Device) -> Result<String> {
+    dev.text(&Cmd::new("df").lit("-k").lit("/data")).map(|t| {
+        t.lines()
+            .nth(1)
+            .map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                match (
+                    w.get(1).and_then(|t| df_kib(t)),
+                    w.get(3).and_then(|f| df_kib(f)),
+                ) {
+                    (Some(total), Some(free)) => {
+                        format!("{} free of {}", human_kib(free), human_kib(total))
+                    }
+                    _ => l.to_owned(),
+                }
+            })
+            .unwrap_or_default()
+    })
+}
+
+fn memory(dev: &Device) -> Result<String> {
+    dev.text(&Cmd::new("cat").lit("/proc/meminfo")).map(|m| {
+        let kib = |k: &str| {
+            field(&m, k)
+                .and_then(|v| v.trim_end_matches("kB").trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        };
+        format!(
+            "{} available of {}",
+            human_kib(kib("MemAvailable")),
+            human_kib(kib("MemTotal"))
+        )
+    })
+}
+
+fn display(dev: &Device) -> Result<String> {
+    dev.text(&Cmd::new("wm").lit("size")).and_then(|s| {
+        let d = dev.text(&Cmd::new("wm").lit("density"))?;
+        Ok(format!(
+            "{} px, {} dpi",
+            s.rsplit(':').next().unwrap_or("").trim(),
+            d.rsplit(':').next().unwrap_or("").trim()
+        ))
+    })
+}
+
+fn uptime(dev: &Device) -> Result<String> {
+    dev.text(&Cmd::new("cat").lit("/proc/uptime")).map(|u| {
+        let secs = u
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0) as u64;
+        format!("{} h {} min", secs / 3600, secs / 60 % 60)
+    })
 }
 
 pub fn human_kib(kib: u64) -> String {

@@ -122,16 +122,29 @@ fn main() {
             d.frame(&mut app);
             d.wait(settle.saturating_duration_since(Instant::now()));
         }
-        let (f0, c0, w0) = (d.frames, process_cpu(), Instant::now());
+        let (f0, c0, w0, t0s) = (d.frames, process_cpu(), Instant::now(), wakeups());
         while w0.elapsed() < IDLE {
             d.frame(&mut app);
             d.wait(IDLE.saturating_sub(w0.elapsed()));
         }
         let secs = w0.elapsed().as_secs_f64();
+        let t1s = wakeups();
+        let mut per: Vec<(String, u64)> = t1s
+            .iter()
+            .map(|(tid, (n, c))| (n.clone(), c - t0s.get(tid).map_or(0, |x| x.1)))
+            .collect();
+        per.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let total: u64 = per.iter().map(|x| x.1).sum();
         println!(
-            "| idle on {tab:?}: frames a second, CPU | {:.1} /s, {:.1} % |",
+            "| idle on {tab:?}: frames a second, CPU, thread wake-ups a second | {:.1} /s, {:.1} %, {:.1} /s (top: {}) |",
             (d.frames - f0) as f64 / secs,
-            (process_cpu() - c0).as_secs_f64() / secs * 100.0
+            (process_cpu() - c0).as_secs_f64() / secs * 100.0,
+            total as f64 / secs,
+            per.iter()
+                .take(3)
+                .map(|(n, c)| format!("{n} {:.1}", *c as f64 / secs))
+                .collect::<Vec<_>>()
+                .join(", ")
         );
     }
     let dev = app.sessions[&key].device.clone().unwrap();
@@ -344,6 +357,32 @@ fn process_cpu() -> Duration {
 #[cfg(not(unix))]
 fn process_cpu() -> Duration {
     Duration::ZERO
+}
+
+/// Every thread's (name, voluntary context switches: each one a wake-up
+/// after a wait), by thread id (Linux; empty elsewhere).
+fn wakeups() -> std::collections::HashMap<String, (String, u64)> {
+    let mut out = std::collections::HashMap::new();
+    let Ok(rd) = std::fs::read_dir("/proc/self/task") else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let tid = e.file_name().to_string_lossy().into_owned();
+        let st = std::fs::read_to_string(e.path().join("status")).unwrap_or_default();
+        let name = st
+            .lines()
+            .find_map(|l| l.strip_prefix("Name:"))
+            .unwrap_or("?")
+            .trim()
+            .to_owned();
+        let n = st
+            .lines()
+            .find_map(|l| l.strip_prefix("voluntary_ctxt_switches:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        out.insert(tid, (name, n));
+    }
+    out
 }
 
 /// (VmRSS, VmHWM) in KiB (Linux; 0 elsewhere).

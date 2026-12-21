@@ -79,6 +79,8 @@ fn frames(
         let c = thread_cpu();
         let mut out = ctx.run_ui(raw(if k > 2 { scroll } else { 0.0 }), |ui| draw(ui));
         out.textures_delta.clear();
+        // (the real window tessellates every frame: its cost is the frame's)
+        let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         if k > 2 {
             v.push(thread_cpu().saturating_sub(c).as_secs_f64() * 1000.0);
         }
@@ -103,7 +105,7 @@ fn main() {
             Node::file(b"x"),
         );
     }
-    p.log = (0..20_000)
+    p.log = (0..300_000)
         .map(|i| FakeLog {
             prio: [2u8, 3, 4, 5, 6][i % 5],
             tag: format!("Tag{}", i % 40),
@@ -238,12 +240,93 @@ fn main() {
             app.ui(ui);
         });
         out.textures_delta.clear();
+        let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         v.push(thread_cpu().saturating_sub(c).as_secs_f64() * 1000.0);
         std::thread::sleep(Duration::from_millis(16));
     }
-    report("Logcat taking in 20k lines", v);
-    tab!(Tab::Logcat, "Logcat 20k (idle)", 0.0);
-    tab!(Tab::Logcat, "Logcat 20k (scrolling)", 600.0);
+    report("Logcat taking in 300k lines (ring 200k)", v);
+    tab!(Tab::Logcat, "Logcat 200k ring (idle)", 0.0);
+    tab!(Tab::Logcat, "Logcat 200k ring (scrolling)", 600.0);
+    // Terminal under heavy output: the pump's 3 ms of feeding a frame (as the
+    // shell tab does), then the view drawn and tessellated
+    {
+        use axross_android_buddy::term_session::ShellKind;
+        use axross_android_buddy::ui::shell::tab::{Display, TermTab};
+        use axross_android_buddy::ui::shell::{scheme, view};
+        let mut text = Vec::new();
+        let mut i = 0u32;
+        while text.len() < 1 << 20 {
+            let c = 31 + i % 7;
+            text.extend_from_slice(
+                format!(
+                    "\x1b[{c}m{i:08}\x1b[0m I/Tag{}: request {i} took {} ms for /data/app/org.example.app{}/base.apk \x1b[1;{c}mOK\x1b[0m\r\n",
+                    i % 40,
+                    i % 997,
+                    i % 31
+                )
+                .as_bytes(),
+            );
+            i += 1;
+        }
+        let mut tab = TermTab::new(1, ShellKind::Plain, 40, 120, 10_000);
+        let disp = Display {
+            font: "atkinson".into(),
+            size: 14.0,
+            scheme: "default".into(),
+            cursor: "block".into(),
+            blink: false,
+        };
+        let mut feed = Vec::new();
+        let mut draw = Vec::new();
+        let mut all = Vec::new();
+        let mut at = 0usize;
+        let mut bytes = 0usize;
+        for k in 0..123 {
+            let c0 = thread_cpu();
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_millis(3) {
+                let end = (at + (64 << 10)).min(text.len());
+                let mut p = at;
+                while p < end {
+                    p += tab.term.advance_budget(&text[p..end], 32 * 1024).max(1);
+                }
+                bytes += end - at;
+                at = if end == text.len() { 0 } else { end };
+            }
+            let c1 = thread_cpu();
+            let mut out = ctx.run_ui(raw(0.0), |ui| {
+                let pal = axross_android_buddy::theme::palette(ui.ctx());
+                let sch = scheme::scheme(&disp.scheme, &pal);
+                let rect = ui.available_rect_before_wrap();
+                let _ = view::show(
+                    ui,
+                    rect,
+                    &mut tab,
+                    &disp,
+                    &sch,
+                    "bench",
+                    false,
+                    Default::default(),
+                );
+            });
+            out.textures_delta.clear();
+            let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            let c2 = thread_cpu();
+            if k > 2 {
+                let ms = |a: Duration, b: Duration| b.saturating_sub(a).as_secs_f64() * 1000.0;
+                feed.push(ms(c0, c1));
+                draw.push(ms(c1, c2));
+                all.push(ms(c0, c2));
+            }
+        }
+        report("Terminal heavy output: feed (3 ms budget)", feed);
+        report("Terminal heavy output: draw + tessellate", draw);
+        report("Terminal heavy output: whole frame", all);
+        println!(
+            "| (terminal fed {:.0} MiB in 120 frames) | | | | |",
+            bytes as f64 / 1048576.0
+        );
+    }
     // Messages panes
     let mut m = MessagesPane::default();
     m.connected = true;

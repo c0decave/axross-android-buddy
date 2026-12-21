@@ -48,6 +48,18 @@ impl std::fmt::Debug for BenchScreen {
     }
 }
 
+/// The pictures just made were picture-sized buffers: glibc keeps their
+/// pages in the arenas of the threads that made them. A benchmark that runs
+/// the fake phone in its own process would count them as the program's
+/// memory; they go back to the system here.
+fn give_back_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only releases free memory; it takes no pointer
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 impl BenchScreen {
     pub fn new(width: u32, height: u32, count: usize) -> Arc<BenchScreen> {
         let count = count.clamp(2, 1 << BITS);
@@ -135,7 +147,12 @@ impl BenchScreen {
         h: u32,
         enc: impl Fn(&Rgba) -> Vec<u8>,
     ) -> Arc<Vec<Vec<u8>>> {
-        self.encoded_all(kind, w, h, |pics| pics.iter().map(&enc).collect())
+        // (one picture at a time: the raw ones are not all held at once)
+        self.cached(kind, w, h, |t| {
+            (0..self.count)
+                .map(|i| enc(&self.picture_as(i, w, h, t)))
+                .collect()
+        })
     }
 
     /// As [`Self::encoded`], the encoder given all pictures at once (the
@@ -147,15 +164,28 @@ impl BenchScreen {
         h: u32,
         enc: impl Fn(&[Rgba]) -> Vec<Vec<u8>>,
     ) -> Arc<Vec<Vec<u8>>> {
+        self.cached(kind, w, h, |t| {
+            let pics: Vec<Rgba> = (0..self.count)
+                .map(|i| self.picture_as(i, w, h, t))
+                .collect();
+            enc(&pics)
+        })
+    }
+
+    fn cached(
+        &self,
+        kind: u8,
+        w: u32,
+        h: u32,
+        make: impl FnOnce(bool) -> Vec<Vec<u8>>,
+    ) -> Arc<Vec<Vec<u8>>> {
         let t = self.touched();
         let kind = kind | if t { 0x80 } else { 0 };
         if let Some(c) = self.cache.lock().unwrap().get(&(kind, w, h)) {
             return c.clone();
         }
-        let pics: Vec<Rgba> = (0..self.count)
-            .map(|i| self.picture_as(i, w, h, t))
-            .collect();
-        let all = Arc::new(enc(&pics));
+        let all = Arc::new(make(t));
+        give_back_heap();
         self.cache.lock().unwrap().insert((kind, w, h), all.clone());
         all
     }

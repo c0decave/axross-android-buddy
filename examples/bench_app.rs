@@ -50,6 +50,16 @@ fn main() {
             Node::file(&vec![i as u8; 4096]),
         );
     }
+    // BENCH_PHONE_COSTS=1: a real phone's own time for a command - `sh`
+    // forked per shell service (20 ms), the Java tools (`settings`, `pm`,
+    // `am`, `cmd`, `dumpsys`) starting a runtime (150 ms): modelled, not
+    // measured, but it is what a sequence of commands costs on a phone
+    if std::env::var_os("BENCH_PHONE_COSTS").is_some() {
+        phone.shell_delay_ms = 20;
+        for c in ["settings", "pm", "am", "cmd", "dumpsys"] {
+            phone.cmd_delay_ms.insert(c.to_owned(), 150);
+        }
+    }
     let phone = phone.with_companion(buddy_fake::FakeCompanion {
         fps: 30,
         ..buddy_fake::FakeCompanion::new()

@@ -57,9 +57,8 @@ pub fn open_device(jobs: &Jobs, adb: Adb, key: DeviceKey) {
             serial: key.serial.clone(),
             transport_id: key.transport_id,
         };
-        let result = Device::open(&adb, &t, &Ctl::timeout(Duration::from_secs(10)))
-            .and_then(|d| identity::read(&d).map(|i| (d, i)))
-            .map_err(s);
+        let result =
+            Device::open_with_identity(&adb, &t, &Ctl::timeout(Duration::from_secs(10))).map_err(s);
         let dev = result.as_ref().ok().map(|(d, _)| d.clone());
         jobs.send(Event::Opened { key, result }, None);
         // (what a cut cable, a quit or a crash left on this phone, removed

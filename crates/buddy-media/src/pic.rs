@@ -155,25 +155,34 @@ pub fn yuv420(f: &Yuv420<'_>) -> Result<Pic, String> {
     f.check()?;
     let mut pic = Pic::zeroed(f.width, f.height)?;
     let (w, h) = (f.width as usize, f.height as usize);
-    // (the luma term of every value, once)
-    let mut yt = [0i32; 256];
-    for (i, t) in yt.iter_mut().enumerate() {
-        *t = 298 * (i as i32 - 16) + 128;
-    }
+    let cw = w.div_ceil(2);
+    // (the rounding term 128 is in each channel's chroma part; the luma
+    // term is a product, not a table: the loop below is vector code)
     let clamp = |v: i32| (v >> 8).clamp(0, 255) as u8;
     for (row, out) in pic.px.chunks_exact_mut(w).enumerate().take(h) {
         let ys = &f.y[row * f.y_stride..row * f.y_stride + w];
         let cr = (row / 2) * f.uv_stride;
-        let us = &f.u[cr..cr + w.div_ceil(2)];
-        let vs = &f.v[cr..cr + w.div_ceil(2)];
-        for (x, p) in out.iter_mut().enumerate() {
-            let u = us[x / 2] as i32 - 128;
-            let v = vs[x / 2] as i32 - 128;
-            let y = yt[ys[x] as usize];
+        let us = &f.u[cr..cr + cw];
+        let vs = &f.v[cr..cr + cw];
+        // (two pixels share a chroma pair: its terms made once)
+        let (pairs, last) = out.as_chunks_mut::<2>();
+        let (y2, y_last) = ys.as_chunks::<2>();
+        for (((p, y), &u), &v) in pairs.iter_mut().zip(y2).zip(us).zip(vs) {
+            let (u, v) = (u as i32 - 128, v as i32 - 128);
+            let (r, g, b) = (409 * v + 128, -100 * u - 208 * v + 128, 516 * u + 128);
+            for k in 0..2 {
+                let l = 298 * (y[k] as i32 - 16);
+                p[k] = Px([clamp(l + r), clamp(l + g), clamp(l + b), 255]);
+            }
+        }
+        // (an odd width: its last pixel has a chroma pair of its own)
+        if let (Some(p), Some(&y)) = (last.first_mut(), y_last.first()) {
+            let (u, v) = (us[w / 2] as i32 - 128, vs[w / 2] as i32 - 128);
+            let l = 298 * (y as i32 - 16);
             *p = Px([
-                clamp(y + 409 * v),
-                clamp(y - 100 * u - 208 * v),
-                clamp(y + 516 * u),
+                clamp(l + 409 * v + 128),
+                clamp(l - 100 * u - 208 * v + 128),
+                clamp(l + 516 * u + 128),
                 255,
             ]);
         }
@@ -462,6 +471,52 @@ mod tests {
                 .all(|p| p.0[0] > 150 && p.0[1] < 80 && p.0[3] == 255)
         );
         assert!(jpeg(b"not a jpeg").is_err());
+    }
+
+    /// The conversion written plainly, a pixel at a time.
+    fn yuv_plain(f: &Yuv420<'_>) -> Vec<Px> {
+        let clamp = |v: i32| (v >> 8).clamp(0, 255) as u8;
+        let mut out = Vec::new();
+        for row in 0..f.height as usize {
+            for x in 0..f.width as usize {
+                let y = 298 * (f.y[row * f.y_stride + x] as i32 - 16) + 128;
+                let c = (row / 2) * f.uv_stride + x / 2;
+                let (u, v) = (f.u[c] as i32 - 128, f.v[c] as i32 - 128);
+                out.push(Px([
+                    clamp(y + 409 * v),
+                    clamp(y - 100 * u - 208 * v),
+                    clamp(y + 516 * u),
+                    255,
+                ]));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn yuv_same_as_the_plain_conversion_on_odd_sizes_and_strides() {
+        for (w, h, ys, uvs) in [
+            (7u32, 5u32, 9usize, 6usize),
+            (8, 6, 8, 4),
+            (1, 1, 3, 2),
+            (33, 2, 40, 19),
+        ] {
+            let (wu, hu) = (w as usize, h as usize);
+            let y: Vec<u8> = (0..ys * hu).map(|i| (i * 37 + 11) as u8).collect();
+            let n = uvs * hu.div_ceil(2);
+            let u: Vec<u8> = (0..n).map(|i| (i * 53 + 7) as u8).collect();
+            let v: Vec<u8> = (0..n).map(|i| (i * 29 + 200) as u8).collect();
+            let f = Yuv420 {
+                width: w,
+                height: h,
+                y: &y,
+                u: &u,
+                v: &v,
+                y_stride: ys,
+                uv_stride: uvs,
+            };
+            assert_eq!(yuv420(&f).unwrap().px, yuv_plain(&f), "{wu}x{hu}");
+        }
     }
 
     #[test]

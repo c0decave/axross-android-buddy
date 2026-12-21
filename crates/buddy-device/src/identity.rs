@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use buddy_adb::{AdbError, Ctl, Result};
 
-use crate::{Cmd, Device, info};
+use crate::{Cmd, Device};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
@@ -18,17 +18,38 @@ pub struct Identity {
 }
 
 pub fn read(dev: &Device) -> Result<Identity> {
-    let p = info::props(dev, &["ro.serialno", "ro.build.fingerprint"])?;
-    let boot_id = dev
-        .text(&Cmd::new("cat").lit("/proc/sys/kernel/random/boot_id"))?
-        .trim()
-        .to_owned();
+    // one command for all three (a shell started on the phone costs more
+    // than the three reads): the properties each followed by a marker, then
+    // the boot id
+    let mark = format!("BUDDY{}", buddy_adb::shell::marker());
+    let mut c: Option<Cmd> = None;
+    for k in ["ro.serialno", "ro.build.fingerprint"] {
+        let one = Cmd::new("getprop")
+            .arg(k)?
+            .then(Cmd::new("echo").arg(&mark)?);
+        c = Some(match c {
+            None => one,
+            Some(c) => c.then(one),
+        });
+    }
+    let c = c
+        .unwrap()
+        .then(Cmd::new("cat").lit("/proc/sys/kernel/random/boot_id"));
+    let out = dev.text(&c)?;
+    let parts: Vec<&str> = out.split(&format!("{mark}\n")).collect();
+    // one part per property, then the boot id
+    if parts.len() != 3 {
+        return Err(AdbError::Protocol(
+            "the properties did not come back in order".into(),
+        ));
+    }
+    let prop = |v: &str| buddy_adb::text::clean_line(v.trim_end_matches('\n'), 500);
     Ok(Identity {
         serial: dev.t.serial.clone(),
         transport_id: dev.t.transport_id,
-        serialno: p[0].1.clone(),
-        fingerprint: p[1].1.clone(),
-        boot_id,
+        serialno: prop(parts[0]),
+        fingerprint: prop(parts[1]),
+        boot_id: parts[2].trim().to_owned(),
     })
 }
 

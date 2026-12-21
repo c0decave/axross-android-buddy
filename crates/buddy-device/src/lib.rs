@@ -69,6 +69,32 @@ impl Device {
         Ok(d)
     }
 
+    /// As [`Device::open`] and [`identity::read`] together: the android_id
+    /// (a Java tool starting on the phone) and the identity (two quick
+    /// commands) are asked at the same time - adbd serves both at once -
+    /// so the phone is open after the slower of them, not after the sum.
+    pub fn open_with_identity(
+        adb: &Adb,
+        t: &Transport,
+        ctl: &Ctl,
+    ) -> Result<(Device, identity::Identity)> {
+        let features = adb.features(t, ctl)?;
+        let mut d = Device {
+            adb: adb.clone(),
+            t: t.clone(),
+            features,
+            android_id: None,
+        };
+        let (android_id, ident) = std::thread::scope(|s| {
+            let id = s.spawn(|| d.read_android_id());
+            let ident = identity::read(&d);
+            let id = id.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            (id, ident)
+        });
+        d.android_id = android_id;
+        Ok((d, ident?))
+    }
+
     /// `settings get secure android_id`, when the phone says one.
     fn read_android_id(&self) -> Option<String> {
         self.read_android_id_ctl(&Ctl::timeout(SHORT))

@@ -18,6 +18,7 @@ pub mod devices;
 pub mod error;
 pub mod guard;
 pub mod host;
+pub mod link;
 pub mod live;
 pub mod pty;
 pub mod shell;

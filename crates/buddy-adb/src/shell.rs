@@ -106,11 +106,23 @@ pub fn run_streaming(
     ctl: &Ctl,
     on_data: &mut dyn FnMut(StreamKind, &[u8]) -> bool,
 ) -> Result<i32> {
-    if features.shell_v2 {
+    let r = if features.shell_v2 {
         run_v2(adb, t, cmd, ctl, on_data)
     } else {
         run_v1(adb, t, cmd, ctl, on_data)
+    };
+    noted(adb, t, r)
+}
+
+/// A stream that broke or timed out: the phone's link may have changed,
+/// so remembered identity answers for it are void (perf round 5).
+fn noted<T>(adb: &Adb, t: &Transport, r: Result<T>) -> Result<T> {
+    if let Err(e) = &r
+        && (e.is_connection() || *e == AdbError::Timeout)
+    {
+        adb.note_failure(t, e);
     }
+    r
 }
 
 fn run_v2(
@@ -289,7 +301,8 @@ pub fn quote(arg: &[u8]) -> Vec<u8> {
 /// `exec:<cmd>`: binary-clean stdout to its end, at most `max` bytes.
 pub fn exec(adb: &Adb, t: &Transport, cmd: &[u8], ctl: &Ctl, max: usize) -> Result<Vec<u8>> {
     let mut c = open_exec(adb, t, cmd, ctl)?;
-    c.read_to_end(max, "the command's output")
+    let r = c.read_to_end(max, "the command's output");
+    noted(adb, t, r)
 }
 
 /// `exec:<cmd>`, the output handed on as it comes (false: stop).
@@ -303,7 +316,7 @@ pub fn exec_streaming(
     let mut c = open_exec(adb, t, cmd, ctl)?;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = c.read_some(&mut buf)?;
+        let n = noted(adb, t, c.read_some(&mut buf))?;
         if n == 0 {
             return Ok(());
         }

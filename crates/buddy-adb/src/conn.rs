@@ -24,7 +24,15 @@ pub const SLICE: Duration = Duration::from_millis(250);
 /// waking but the cancel flag, which a cancel's hook shuts the socket down
 /// for anyway - the wake-up is only a net under that hook, and each one
 /// costs the idle program a wake-up (4 a second at [`SLICE`]).
+///
+/// Not on Windows: there a `shutdown` from another thread does not wake a
+/// blocked `recv` reliably (CI: a cancel waited 0.56-1.4 s), so the read
+/// timeout is the only thing that ends the wait and stays at [`SLICE`],
+/// exactly as before round 4.
+#[cfg(not(windows))]
 pub const IDLE_SLICE: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+pub const IDLE_SLICE: Duration = SLICE;
 /// The longest a connect to the server may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The largest host request (the adb server's own limit is near this).
@@ -81,11 +89,15 @@ impl Conn {
             Some(left) => left.min(CONNECT_TIMEOUT),
             None => CONNECT_TIMEOUT,
         };
-        let stream = TcpStream::connect_timeout(&addr, limit).map_err(|e| match e.kind() {
-            ErrorKind::TimedOut | ErrorKind::WouldBlock => {
-                AdbError::NoServer(format!("{addr}: no answer"))
+        let stream = TcpStream::connect_timeout(&addr, limit).map_err(|e| {
+            // (a server that is gone may come back as another one)
+            crate::link::note_server(addr);
+            match e.kind() {
+                ErrorKind::TimedOut | ErrorKind::WouldBlock => {
+                    AdbError::NoServer(format!("{addr}: no answer"))
+                }
+                _ => AdbError::NoServer(format!("{addr}: {e}")),
             }
-            _ => AdbError::NoServer(format!("{addr}: {e}")),
         })?;
         stream.set_nodelay(true).ok();
         if let Some(hook) = CONNECT_HOOK.get() {
@@ -419,8 +431,11 @@ mod tests {
         let (r, slice) = reader.join().unwrap();
         assert!(matches!(r, Err(AdbError::Cancelled)));
         assert_eq!(slice, IDLE_SLICE);
+        // (a cancel's hook shuts the socket: at once; where that does not
+        // wake a read, within one SLICE)
+        let limit = if cfg!(windows) { 700 } else { 200 };
         assert!(
-            t.elapsed() < Duration::from_millis(200),
+            t.elapsed() < Duration::from_millis(limit),
             "{:?}",
             t.elapsed()
         );

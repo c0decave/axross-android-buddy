@@ -1575,6 +1575,7 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 "private_dns_specifier" => "dns.example".to_owned(),
                 "android_id" => {
                     let mut p = ph.lock().unwrap();
+                    p.android_id_reads += 1;
                     if p.android_id_glitches > 0 {
                         p.android_id_glitches -= 1;
                         "null".to_owned()

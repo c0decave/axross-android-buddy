@@ -22,7 +22,8 @@ pub mod transfer;
 pub mod twrp;
 pub mod wifi;
 
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use buddy_adb::{Adb, Ctl, Features, Result, ShellOutput, Transport, shell};
 
@@ -53,7 +54,16 @@ pub struct Device {
     /// The phone's android_id as read when it was opened (None where it
     /// can't be read): what tells twins with one serial apart.
     pub android_id: Option<String>,
+    /// When the phone last said its android_id was `android_id`, and the
+    /// link counters then; shared by every clone of this device.
+    identity_seen: Arc<Mutex<Option<(Instant, buddy_adb::link::LinkEpoch)>>>,
 }
+
+/// How long an "it is still the same phone" answer from the phone's own
+/// android_id is trusted (perf round 5). Never past a change of the
+/// device list, a reconnect, a transport change or a server restart for
+/// this phone ([`buddy_adb::link`]): those always read it again.
+pub const IDENTITY_TTL: Duration = Duration::from_secs(2);
 
 impl Device {
     /// Binds to `t` and reads its features.
@@ -64,6 +74,7 @@ impl Device {
             t: t.clone(),
             features,
             android_id: None,
+            identity_seen: Arc::default(),
         };
         d.android_id = d.read_android_id();
         Ok(d)
@@ -84,6 +95,7 @@ impl Device {
             t: t.clone(),
             features,
             android_id: None,
+            identity_seen: Arc::default(),
         };
         let (android_id, ident) = std::thread::scope(|s| {
             let id = s.spawn(|| d.read_android_id());
@@ -206,19 +218,42 @@ impl Device {
     /// its own 15 s deadline on a hung server).
     pub fn still_same(&self, cancel: &buddy_adb::Cancel) -> Result<()> {
         let ctl = Ctl::timeout(SHORT).with_cancel(cancel);
+        // (the cheap check - the server's own answer for this transport -
+        // is made every time; only the slow read on the phone is remembered)
         self.adb.still_same(&self.t, &ctl)?;
         let Some(id) = &self.android_id else {
             return Ok(());
         };
+        // (the counters are read BEFORE the phone is asked: an event during
+        // the read leaves the answer already out of date)
+        let epoch = self.adb.link_epoch(&self.t);
+        let seen = || self.identity_seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, ep)) = *seen()
+            && ep == epoch
+            && at.elapsed() < IDENTITY_TTL
+        {
+            return Ok(());
+        }
+        let asked = Instant::now();
+        let r = self.read_identity(id, cancel, &ctl);
+        // (only a clear "same" is remembered: not a failure, not "could not
+        // be read", not another phone)
+        *seen() = r.is_ok().then_some((asked, epoch));
+        r
+    }
+
+    /// The phone's android_id read and compared with the one it had when
+    /// opened.
+    fn read_identity(&self, id: &str, cancel: &buddy_adb::Cancel, ctl: &Ctl) -> Result<()> {
         // (review 3, N3-L10) a read that fails or says nothing (the phone
         // busy, system_server restarting) is asked once more, and is never
         // called "another phone": only a different id is
-        let mut read = self.read_android_id_ctl(&ctl);
+        let mut read = self.read_android_id_ctl(ctl);
         if !matches!(read, Ok(Some(_))) && !cancel.is_cancelled() {
             read = self.read_android_id_ctl(&Ctl::timeout(SHORT).with_cancel(cancel));
         }
         match read {
-            Ok(Some(now)) if &now == id => Ok(()),
+            Ok(Some(now)) if now == id => Ok(()),
             Ok(Some(_)) => Err(buddy_adb::AdbError::Refused(
                 "the phone's identity changed - another phone on this connection (the adb server restarted) or another user on it: stopped".into(),
             )),

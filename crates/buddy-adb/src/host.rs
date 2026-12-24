@@ -200,7 +200,23 @@ impl Adb {
     pub fn devices(&self, ctl: &Ctl) -> Result<Vec<DeviceEntry>> {
         let mut c = self.host("host:devices-l", ctl)?;
         let b = c.read_hex_block(devices::MAX_LINES * devices::MAX_LINE, "the device list")?;
-        Ok(devices::parse_devices_l(&b).0)
+        let list = devices::parse_devices_l(&b).0;
+        crate::link::note_list(self.server.addr, &list);
+        Ok(list)
+    }
+
+    /// The counters that say whether `t`'s link changed since they were
+    /// last read (see [`crate::link`]).
+    pub fn link_epoch(&self, t: &Transport) -> crate::link::LinkEpoch {
+        crate::link::epoch(self.server.addr, &t.serial)
+    }
+
+    /// A command on `t` failed with `e`: that could mean the link changed
+    /// (not a cancel), so remembered "same phone" answers for `t` are void.
+    pub fn note_failure(&self, t: &Transport, e: &AdbError) {
+        if !matches!(e, AdbError::Cancelled) {
+            crate::link::note_serial(self.server.addr, &t.serial);
+        }
     }
 
     /// Follows the device list: `on_list` is called with every new list and
@@ -221,6 +237,10 @@ impl Adb {
         ctl: &Ctl,
         mut on_list: impl FnMut(Vec<DeviceEntry>) -> bool,
     ) -> Result<()> {
+        let addr = self.server.addr;
+        // (a followed list that starts or ends is a server that may be
+        // another one)
+        crate::link::note_server(addr);
         let mut c = self.host("host:track-devices-l", ctl)?;
         // (from here on only the cancel flag and the watchdog end it: the
         // list may not change for hours). The watchdog cancels a scope of
@@ -304,6 +324,7 @@ impl Adb {
                             };
                             if let Some(why) = why {
                                 log::warn!("adb watchdog: the server is down: {why}");
+                                crate::link::note_server(me.server.addr);
                                 *down.lock().unwrap() = Some(why);
                                 scope.cancel();
                                 return;
@@ -322,6 +343,7 @@ impl Adb {
                 c.read_hex_block_or_end(devices::MAX_LINES * devices::MAX_LINE, "the device list")?
             {
                 let list = devices::parse_devices_l(&b).0;
+                crate::link::note_list(addr, &list);
                 *last.lock().unwrap() = Some(list.clone());
                 if !on_list(list) {
                     break;
@@ -331,6 +353,7 @@ impl Adb {
         })();
         drop(stop_tx);
         let _ = dog.join();
+        crate::link::note_server(addr);
         if let Some(why) = down.lock().unwrap().take() {
             return Err(AdbError::NoServer(why));
         }
@@ -340,15 +363,23 @@ impl Adb {
     /// A connection switched to `t`, the service opened on it.
     pub fn open(&self, t: &Transport, service: &[u8], ctl: &Ctl) -> Result<Conn> {
         devices::check_serial(&t.serial)?;
-        let mut c = Conn::connect(self.server.addr, ctl)?;
-        c.send_request(t.switch_request().as_bytes())?;
-        c.read_status().map_err(|e| match e {
-            AdbError::Fail(m) => AdbError::NotFound(format!("device: {m}")),
-            e => e,
-        })?;
-        c.send_request(service)?;
-        c.read_status()?;
-        Ok(c)
+        let r = (|| {
+            let mut c = Conn::connect(self.server.addr, ctl)?;
+            c.send_request(t.switch_request().as_bytes())?;
+            c.read_status().map_err(|e| match e {
+                AdbError::Fail(m) => AdbError::NotFound(format!("device: {m}")),
+                e => e,
+            })?;
+            c.send_request(service)?;
+            c.read_status()?;
+            Ok(c)
+        })();
+        // (a device that is not found, a server that does not answer: the
+        // link may have changed)
+        if let Err(e) = &r {
+            self.note_failure(t, e);
+        }
+        r
     }
 
     pub fn features(&self, t: &Transport, ctl: &Ctl) -> Result<Features> {

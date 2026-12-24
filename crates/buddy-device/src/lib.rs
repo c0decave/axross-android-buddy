@@ -23,7 +23,7 @@ pub mod twrp;
 pub mod wifi;
 
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use buddy_adb::{Adb, Ctl, Features, Result, ShellOutput, Transport, shell};
 
@@ -56,7 +56,7 @@ pub struct Device {
     pub android_id: Option<String>,
     /// When the phone last said its android_id was `android_id`, and the
     /// link counters then; shared by every clone of this device.
-    identity_seen: Arc<Mutex<Option<(Instant, buddy_adb::link::LinkEpoch)>>>,
+    identity_seen: Arc<Mutex<Option<(Instant, SystemTime, buddy_adb::link::LinkEpoch)>>>,
 }
 
 /// How long an "it is still the same phone" answer from the phone's own
@@ -64,6 +64,16 @@ pub struct Device {
 /// device list, a reconnect, a transport change or a server restart for
 /// this phone ([`buddy_adb::link`]): those always read it again.
 pub const IDENTITY_TTL: Duration = Duration::from_secs(2);
+
+/// Is an answer read at (`at`, `wall`) still young? `Instant` stops while
+/// the machine sleeps, the wall clock does not: a wall clock that went
+/// back, or ran on past the TTL, voids the answer (review F3).
+fn fresh(at: Instant, wall: SystemTime) -> bool {
+    at.elapsed() < IDENTITY_TTL
+        && SystemTime::now()
+            .duration_since(wall)
+            .is_ok_and(|d| d < IDENTITY_TTL)
+}
 
 impl Device {
     /// Binds to `t` and reads its features.
@@ -224,22 +234,35 @@ impl Device {
         let Some(id) = &self.android_id else {
             return Ok(());
         };
+        // (review of rounds 3-5, F1/F2) the answer is remembered only while
+        // the device list of this server is followed (else a server restart
+        // goes unseen) and only for a transport with an id; otherwise the
+        // phone is asked strictly every time, as before round 5
+        if !self.adb.following() || self.t.transport_id.is_none() {
+            *self.seen() = None;
+            return self.read_identity(id, cancel, &ctl);
+        }
         // (the counters are read BEFORE the phone is asked: an event during
         // the read leaves the answer already out of date)
         let epoch = self.adb.link_epoch(&self.t);
-        let seen = || self.identity_seen.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, ep)) = *seen()
+        if let Some((at, wall, ep)) = *self.seen()
             && ep == epoch
-            && at.elapsed() < IDENTITY_TTL
+            && fresh(at, wall)
         {
             return Ok(());
         }
-        let asked = Instant::now();
+        let (asked, asked_wall) = (Instant::now(), SystemTime::now());
         let r = self.read_identity(id, cancel, &ctl);
         // (only a clear "same" is remembered: not a failure, not "could not
         // be read", not another phone)
-        *seen() = r.is_ok().then_some((asked, epoch));
+        *self.seen() = r.is_ok().then_some((asked, asked_wall, epoch));
         r
+    }
+
+    fn seen(
+        &self,
+    ) -> std::sync::MutexGuard<'_, Option<(Instant, SystemTime, buddy_adb::link::LinkEpoch)>> {
+        self.identity_seen.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The phone's android_id read and compared with the one it had when
@@ -299,5 +322,20 @@ impl Device {
             ));
         }
         shell::exec(&self.adb, &self.t, cmd.bytes(), ctl, max)
+    }
+}
+
+#[cfg(test)]
+mod fresh_tests {
+    use super::*;
+
+    #[test]
+    fn a_wall_clock_that_ran_on_or_went_back_voids_the_answer() {
+        let now = Instant::now();
+        assert!(fresh(now, SystemTime::now()));
+        // the machine slept: Instant stood still, the wall clock did not
+        assert!(!fresh(now, SystemTime::now() - Duration::from_secs(60)));
+        // the wall clock went back
+        assert!(!fresh(now, SystemTime::now() + Duration::from_secs(60)));
     }
 }

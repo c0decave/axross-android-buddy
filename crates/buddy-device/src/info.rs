@@ -78,25 +78,24 @@ pub fn read(dev: &Device) -> Result<Info> {
     // (the facts are separate commands - `dumpsys` and `wm` start a
     // runtime on the phone - asked together: adbd serves several shells
     // at once, so the pane waits for the slowest, not the sum. The
-    // properties are one command, asked at the same time.)
+    // properties come first, as one cheap command: a phone that cannot
+    // answer that is not asked six more times (review F8).)
     type Fact = Result<String>;
-    let (props, results) = std::thread::scope(|s| {
+    let props = props(dev, INFO_PROPS)?;
+    let results: Vec<Fact> = std::thread::scope(|s| {
         let facts: [std::thread::ScopedJoinHandle<'_, Fact>; 6] = [
-            s.spawn(|| shell_user(dev)),
-            s.spawn(|| battery(dev)),
-            s.spawn(|| storage(dev)),
-            s.spawn(|| memory(dev)),
-            s.spawn(|| display(dev)),
-            s.spawn(|| uptime(dev)),
+            s.spawn(|| retried(|| shell_user(dev))),
+            s.spawn(|| retried(|| battery(dev))),
+            s.spawn(|| retried(|| storage(dev))),
+            s.spawn(|| retried(|| memory(dev))),
+            s.spawn(|| retried(|| display(dev))),
+            s.spawn(|| retried(|| uptime(dev))),
         ];
-        let props = props(dev, INFO_PROPS);
-        let results: Vec<Fact> = facts
+        facts
             .into_iter()
             .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect();
-        (props, results)
+            .collect()
     });
-    let props = props?;
     let labels = [
         "Shell user",
         "Battery",
@@ -119,6 +118,22 @@ pub fn read(dev: &Device) -> Result<Info> {
         })
         .collect();
     Ok(Info { props, facts })
+}
+
+/// A fact that failed on a busy phone (adbd with too many shells open,
+/// a service restarting) is asked once more; a cancel, a timeout or a lost
+/// connection is not (review F7).
+fn retried(f: impl Fn() -> Result<String>) -> Result<String> {
+    match f() {
+        Err(e)
+            if !e.is_connection()
+                && e != buddy_adb::AdbError::Cancelled
+                && e != buddy_adb::AdbError::Timeout =>
+        {
+            f()
+        }
+        r => r,
+    }
 }
 
 fn shell_user(dev: &Device) -> Result<String> {

@@ -10,6 +10,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ctl::{Ctl, HookGuard};
@@ -50,8 +51,13 @@ pub struct Conn {
     answered: Option<SocketAddr>,
     peer: Option<SocketAddr>,
     touched: Option<Instant>,
-    /// The socket's read timeout as set now (SLICE or IDLE_SLICE).
-    read_slice: Duration,
+    /// The socket's read timeout as set now (SLICE or IDLE_SLICE) in
+    /// milliseconds. The timeout belongs to the socket, so every clone of
+    /// the connection shares this one (review F6).
+    read_slice: Arc<AtomicU64>,
+    /// The serial of the phone this stream leads to: a stream that breaks
+    /// mid-way voids remembered identity answers for it (review F4).
+    noting: Option<String>,
 }
 
 /// Shuts `stream` down when any token of `ctl` is cancelled.
@@ -122,7 +128,8 @@ impl Conn {
             answered: None,
             peer: None,
             touched: None,
-            read_slice: SLICE,
+            read_slice: Arc::new(AtomicU64::new(SLICE.as_millis() as u64)),
+            noting: None,
         }
     }
 
@@ -146,6 +153,8 @@ impl Conn {
         let mut c = Conn::new(stream, ctl);
         c.peer = self.peer;
         c.answered = self.answered;
+        c.read_slice = self.read_slice.clone();
+        c.noting = self.noting.clone();
         Ok(c)
     }
 
@@ -174,8 +183,26 @@ impl Conn {
         if self.ctl.is_cancelled() {
             AdbError::Cancelled
         } else {
+            self.note_broken();
             e
         }
+    }
+
+    /// This stream leads to phone `serial`: if it breaks, the phone's link
+    /// may have changed.
+    pub(crate) fn note_for(&mut self, serial: &str) {
+        self.noting = Some(serial.to_owned());
+    }
+
+    fn note_broken(&self) {
+        if let (Some(addr), Some(serial)) = (self.peer, &self.noting) {
+            crate::link::note_serial(addr, serial);
+        }
+    }
+
+    /// The read timeout this connection's socket has now.
+    pub fn read_slice(&self) -> Duration {
+        Duration::from_millis(self.read_slice.load(Ordering::Relaxed))
     }
 
     fn check(&self) -> Result<()> {
@@ -204,10 +231,11 @@ impl Conn {
             } else {
                 SLICE
             };
-            if want != self.read_slice {
+            if want != self.read_slice() {
                 // (a failure keeps the slice that was: the loop wakes as before)
                 if self.stream.set_read_timeout(Some(want)).is_ok() {
-                    self.read_slice = want;
+                    self.read_slice
+                        .store(want.as_millis() as u64, Ordering::Relaxed);
                 }
             }
             match (&*self.stream).read(buf) {
@@ -238,6 +266,7 @@ impl Conn {
         while off < buf.len() {
             let n = self.read_some(&mut buf[off..])?;
             if n == 0 {
+                self.note_broken();
                 return Err(AdbError::Protocol("the connection ended early".into()));
             }
             off += n;
@@ -423,7 +452,7 @@ mod tests {
         let reader = std::thread::spawn(move || {
             let mut b = [0u8; 4];
             let r = c.read_some(&mut b);
-            (r, c.read_slice)
+            (r, c.read_slice())
         });
         std::thread::sleep(Duration::from_millis(600));
         cancel.cancel();
@@ -445,12 +474,46 @@ mod tests {
         let t = Instant::now();
         let mut b = [0u8; 4];
         assert!(matches!(c.read_some(&mut b), Err(AdbError::Timeout)));
-        assert_eq!(c.read_slice, SLICE);
+        assert_eq!(c.read_slice(), SLICE);
         assert!(
             t.elapsed() < Duration::from_millis(900),
             "{:?}",
             t.elapsed()
         );
+    }
+
+    /// The read timeout belongs to the socket: a clone with a deadline
+    /// still notices it within a SLICE after another clone put the socket
+    /// to IDLE_SLICE (review F6).
+    #[test]
+    fn a_clone_with_a_deadline_is_not_late_after_an_idle_clone() {
+        let (addr, server) = silent();
+        let cancel = Cancel::new();
+        let mut idle = Conn::connect(addr, &Ctl::until_cancelled().with_cancel(&cancel)).unwrap();
+        let _peer = server.join().unwrap();
+        let mut timed = idle
+            .try_clone(Ctl::timeout(Duration::from_millis(400)))
+            .unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut b = [0u8; 4];
+            let r = idle.read_some(&mut b);
+            (r, idle.read_slice())
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        // (the idle clone's read set the socket to IDLE_SLICE; the clone
+        // that shares it sees that)
+        assert_eq!(timed.read_slice(), IDLE_SLICE);
+        let t = Instant::now();
+        let mut b = [0u8; 4];
+        assert!(matches!(timed.read_some(&mut b), Err(AdbError::Timeout)));
+        assert!(
+            t.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(timed.read_slice(), SLICE);
+        cancel.cancel();
+        assert!(matches!(reader.join().unwrap().0, Err(AdbError::Cancelled)));
     }
 
     /// The job's scope reaches a connection made inside it; a connection

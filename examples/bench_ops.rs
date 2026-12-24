@@ -86,8 +86,23 @@ fn main() {
         }
     }
     let id = f.add_phone("BENCHOPS", phone);
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    // The GUI always follows the device list, which is what lets the
+    // identity guard remember "same phone" for 2 s; BENCH_FOLLOW=0 is a
+    // CLI/library user without a follower (every check asks the phone).
+    let follow_cancel = Cancel::new();
+    if std::env::var("BENCH_FOLLOW").as_deref() != Ok("0") {
+        let (a, c) = (adb.clone(), follow_cancel.clone());
+        std::thread::spawn(move || {
+            let _ = a.track_devices(&Ctl::until_cancelled().with_cancel(&c), |_| true);
+        });
+        while !adb.following() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let dev = Device::open(
-        &Adb::new(Server::new(f.addr).unwrap()),
+        &adb,
         &Transport {
             serial: "BENCHOPS".into(),
             transport_id: Some(id),

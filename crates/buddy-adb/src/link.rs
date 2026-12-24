@@ -34,6 +34,43 @@ struct ServerState {
 /// counter bumped (every remembered answer of that server is void).
 const MAX_SERIALS: usize = 2048;
 
+/// Followers of the device list (`track_devices`) per server address.
+static FOLLOWERS: Mutex<Option<HashMap<SocketAddr, usize>>> = Mutex::new(None);
+
+/// Alive while one `track_devices` follows `addr`'s list.
+pub struct Following(SocketAddr);
+
+impl Following {
+    pub fn new(addr: SocketAddr) -> Following {
+        let mut g = FOLLOWERS.lock().unwrap_or_else(|e| e.into_inner());
+        *g.get_or_insert_with(HashMap::new).entry(addr).or_insert(0) += 1;
+        Following(addr)
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        let mut g = FOLLOWERS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = g.as_mut()
+            && let Some(n) = m.get_mut(&self.0)
+        {
+            *n -= 1;
+            if *n == 0 {
+                m.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// Is a device-list follower running for this server now? Only then do
+/// the counters see every change of the server's links; without one a
+/// restart of the server (transport ids anew) goes unseen, so nothing may
+/// be remembered (review of rounds 3-5, F1).
+pub fn following(addr: SocketAddr) -> bool {
+    let g = FOLLOWERS.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|m| m.contains_key(&addr))
+}
+
 static TABLE: Mutex<Option<HashMap<SocketAddr, ServerState>>> = Mutex::new(None);
 
 fn with<R>(addr: SocketAddr, f: impl FnOnce(&mut ServerState) -> R) -> R {

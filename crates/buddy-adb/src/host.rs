@@ -205,6 +205,12 @@ impl Adb {
         Ok(list)
     }
 
+    /// Is the device list of this adb server followed now (see
+    /// [`crate::link::following`])?
+    pub fn following(&self) -> bool {
+        crate::link::following(self.server.addr)
+    }
+
     /// The counters that say whether `t`'s link changed since they were
     /// last read (see [`crate::link`]).
     pub fn link_epoch(&self, t: &Transport) -> crate::link::LinkEpoch {
@@ -241,6 +247,9 @@ impl Adb {
         // (a followed list that starts or ends is a server that may be
         // another one)
         crate::link::note_server(addr);
+        // (counted from before the first connect: the counters are only
+        // trusted while someone sees every change)
+        let _following = crate::link::Following::new(addr);
         let mut c = self.host("host:track-devices-l", ctl)?;
         // (from here on only the cancel flag and the watchdog end it: the
         // list may not change for hours). The watchdog cancels a scope of
@@ -372,6 +381,8 @@ impl Adb {
             })?;
             c.send_request(service)?;
             c.read_status()?;
+            // (what breaks on it from here on is noted, review F4)
+            c.note_for(&t.serial);
             Ok(c)
         })();
         // (a device that is not found, a server that does not answer: the

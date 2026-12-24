@@ -484,7 +484,11 @@ mod tests {
 
     /// The read timeout belongs to the socket: a clone with a deadline
     /// still notices it within a SLICE after another clone put the socket
-    /// to IDLE_SLICE (review F6).
+    /// to IDLE_SLICE (review F6). Not on Windows: there IDLE_SLICE is SLICE,
+    /// so the case cannot arise, and two threads waiting in recv on one
+    /// socket with SO_RCVTIMEO leave it in a state Winsock calls
+    /// indeterminate after a timeout.
+    #[cfg(not(windows))]
     #[test]
     fn a_clone_with_a_deadline_is_not_late_after_an_idle_clone() {
         let (addr, server) = silent();

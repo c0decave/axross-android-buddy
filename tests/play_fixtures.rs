@@ -293,3 +293,31 @@ fn the_price_scan_sees_prices_in_every_script_and_shape() {
         assert!(!playstore::has_price(p), "{p}");
     }
 }
+
+/// The phone's text never leaves buddy's own words: a pressed button is
+/// described by its role and language, an Arabic or Thai label, id or price
+/// appears only as ASCII (U+0600 / U+0E00 written as escapes: this file is
+/// no table).
+#[test]
+fn a_hit_and_a_stop_show_no_text_of_the_phone() {
+    use axross_android_buddy::playstore::{Hit, Stop};
+    let h = Hit {
+        label: "\u{62a}\u{62b}\u{628}\u{64a}\u{62a}".into(),
+        id: "com.android.vending:id/\u{62b}".into(),
+        class: "android.widget.Button".into(),
+        bounds: (1, 2, 3, 4),
+        title: "\u{639}".into(),
+    };
+    let d = h.describe();
+    assert!(d.is_ascii(), "{d}");
+    assert!(d.starts_with("Install button, ar"), "{d}");
+    let other = Hit {
+        label: "\u{e1c}\u{e39}\u{e49}\u{e43}\u{e0a}\u{e49}".into(),
+        ..h
+    };
+    assert!(other.describe().is_ascii() && other.describe().starts_with("a button"));
+    assert!(other.role().is_ascii());
+    let say = Stop::Paid("\u{669}\u{66b}\u{669}\u{669} \u{631}".into()).say();
+    assert!(say.is_ascii(), "{say}");
+    assert!(Stop::Elsewhere("\u{e1c}".into()).say().is_ascii());
+}

@@ -445,3 +445,95 @@ fn the_window_is_labelled_beta_and_offers_remove_for_a_package_the_store_also_in
     assert!(!home.join("fetch-pending.json").exists());
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The phone's own text (the store's labels, a price, in any script) must
+/// never reach the window as tofu or into its log: the job log, the rows,
+/// the summary and the notes of an Arabic and a Thai store page, whether
+/// the flow goes through or stops, hold only characters the program's
+/// fonts have (the glyphs test's mechanism, with no system font).
+#[test]
+fn the_phones_text_never_reaches_the_window_as_tofu() {
+    use buddy_fake::play::Page;
+    let ctx = egui::Context::default();
+    ctx.set_font_providers(Vec::new());
+    axross_android_buddy::fonts::install(&ctx);
+    let mut out = ctx.run_ui(Default::default(), |_| {});
+    out.textures_delta.clear();
+    let drawable = |c: char| {
+        c == '\n'
+            || [
+                egui::FontId::proportional(14.0),
+                egui::FontId::monospace(14.0),
+            ]
+            .iter()
+            .all(|f| ctx.fonts_mut(|x| x.has_glyph(f, c)))
+    };
+    let signer = TestSigner::new("g");
+    let cases: Vec<(&str, Page)> = vec![
+        ("ar", Page::FreeInstall),
+        ("th", Page::FreeInstall),
+        ("ar", Page::Paid("٩٫٩٩ ر.س".into())),
+        ("th", Page::Paid("฿ 99".into())),
+        ("ar", Page::Unknown),
+        ("th", Page::TwoInstalls),
+        ("ar", Page::AgeGate),
+        ("th", Page::SignIn),
+        ("ar", Page::Installed),
+        ("th", Page::Update),
+        ("ar", Page::Incompatible),
+        ("th", Page::Unavailable),
+    ];
+    for (n, (lang, page)) in cases.into_iter().enumerate() {
+        let f = FakeServer::start().with_small_buffers();
+        let app = StoreApp::page(page.clone(), vec![base(PKG, 5, &signer)]);
+        f.add_phone(
+            &format!("FGLY{n}"),
+            Phone::new("Pixel_9").with_play(lang).store(PKG, app),
+        );
+        let home = tmpdir(&format!("glyph{n}"));
+        let mut h = open(&f, home.clone());
+        h.get_by_label("Fetch APK…").click();
+        for _ in 0..6 {
+            h.step();
+        }
+        let dest = home.join("apks");
+        {
+            let a = h.state_mut().as_mut().unwrap();
+            let key = a.selected.clone().unwrap();
+            a.sessions.get_mut(&key).unwrap().apps.fetch.set_fields(
+                PKG,
+                &dest.display().to_string(),
+                false,
+            );
+        }
+        h.step();
+        h.step();
+        h.get_by_label("Fetch").click();
+        until(&mut h, &format!("{lang} {page:?}: the job ended"), |h| {
+            session(h).apps.fetch.run.as_ref().is_some_and(|r| {
+                r.summary.is_some() || !r.installed.is_empty() || r.manual.is_some()
+            })
+        });
+        let r = session(&h).apps.fetch.run.as_ref().unwrap();
+        let mut shown: Vec<String> = r.log.clone();
+        shown.extend(r.summary.clone());
+        shown.extend(r.manual.clone());
+        shown.extend(r.rows.iter().map(|(p, s)| format!("{p} {s:?}")));
+        assert!(!r.log.is_empty(), "{lang} {page:?}: an empty log");
+        for line in &shown {
+            if let Some(c) = line.chars().find(|c| !drawable(*c)) {
+                panic!(
+                    "{lang} {page:?}: {c:?} (U+{:04X}) is not in the fonts, in: {line}",
+                    c as u32
+                );
+            }
+            // (the store's own words are never copied into the window)
+            assert!(
+                line.chars()
+                    .all(|c| !matches!(c as u32, 0x0600..=0x06FF | 0x0E00..=0x0E7F)),
+                "{lang} {page:?}: the phone's text is shown: {line}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

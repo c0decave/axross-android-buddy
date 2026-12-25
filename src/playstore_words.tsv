@@ -1,0 +1,56 @@
+# Play Store matching words: DATA ONLY, never drawn (tests/glyphs.rs scans
+# src/*.rs for characters the fonts must have; this file is not code).
+# Format: 'kind<TAB>word|word|...'; a kind may repeat (the lists add up);
+# '#' lines are comments. Kinds: currency_chars, cjk_units, lenient,
+# capital, upper_only, arabic_codes, money (stems end in *), ad.
+currency_chars	$|€|£|¥|₩|₺|₽|₹|₪|₫|₴|₦|฿|₱|₡|₸|₼|₾|﷼|＄|￥|￡|￦
+cjk_units	円|元|원
+lenient	usd|eur|gbp|chf|pln|sek|nok|dkk|jpy|krw|cny|rub|zł|kr|kč|руб|tl|rs|inr|brl|r$|us$|rp|rm|kn|лв|lei|грн|₫|บาท
+capital	ft|php|ron|sar|cad|aud|aed|thb|idr|mxn|nzd|sgd|hkd|twd|vnd|czk|huf|bgn|uah|ils|zar|egp|qar|kwd|bhd|omr
+upper_only	try|din
+arabic_codes	رس|دإ|جم|رق|دك|ريال|درهم
+# en
+money	trial|subscription|subscribe|per month|per year|a month|a year|/month|/year|monthly|yearly|annual|billed|billing|renews|renewal|premium|play pass|purchase*|price|pay|payment|charged|charge|free for|cancel anytime|then
+# de
+money	testversion|testzeitraum|probeabo|abo|abonnement|abonnieren|pro monat|pro jahr|monatlich|jährlich|abgerechnet|zahlung*|kauf*|preis|kostenlos testen|danach
+# es
+money	prueba|suscripción|suscribirse|al mes|al año|mensual|anual|compra*|precio|después|pago
+# fr
+money	essai|abonnement|abonner|par mois|par an|mensuel|annuel|achat*|prix|ensuite|paiement|facturé
+# it
+money	prova|abbonamento|abbonati|al mese|all'anno|mensile|annuale|acquisto|prezzo|poi|pagamento
+# pt
+money	teste|assinatura|assinar|por mês|por ano|mensal|compra*|preço|depois|pagamento
+# nl
+money	proefperiode|abonnement|abonneren|per maand|per jaar|maandelijks|jaarlijks|aankoop|prijs|daarna|betaling
+# pl
+money	okres próbny|subskrypcj*|subskrybuj|miesięcznie|rocznie|zakup*|cena|ceny|płatność|płatności|następnie
+# sv
+money	provperiod|prenumeration|prenumerera|per månad|per år|köp*|pris|därefter|betalning
+# nb
+money	prøveperiode|abonnement|abonner|per måned|kjøp*|pris|deretter|betaling
+# ru
+money	пробн*|подписк*|в месяц|в год|покупк*|цена|оплат*|затем
+# tr
+money	deneme|abonelik|aylık|yıllık|satın alma|fiyat|ödeme|sonra
+# ja
+money	無料トライアル|トライアル|定期購入|月額|年額|購入|価格|お支払い|料金|その後
+# ko
+money	무료 체험|체험|구독|매월|매년|월간|연간|구매|결제|가격
+# zh
+money	试用|試用|订阅|訂閱|每月|每年|月费|年费|购买|購買|价格|價格|付款|支付|之后|之後
+# id
+money	uji coba|langganan|per bulan|per tahun|pembelian|harga|pembayaran|kemudian
+# vi
+money	dùng thử|đăng ký|mỗi tháng|mỗi năm|mua|giá|thanh toán|sau đó
+# uk
+money	пробн*|підписк*|на місяць|на рік|покупк*|ціна|оплат*|потім
+# cs
+money	zkušební|předplatné|měsíčně|ročně|nákup|cena|platb*|poté
+# th
+money	ทดลองใช้|สมัครสมาชิก|ต่อเดือน|ต่อปี|ซื้อ|ราคา|ชำระเงิน|หลังจากนั้น
+# hi
+money	ट्रायल|सदस्यता|प्रति माह|प्रति वर्ष|खरीद*|कीमत|भुगतान
+# ar
+money	تجريبي|اشتراك|شهريا|سنويا|شراء|السعر|الدفع
+ad	ad|sponsored|anzeige|gesponsert|anuncio|patrocinado|annonce|sponsorisé|annuncio|sponsorizzato|anúncio|advertentie|gesponsord|reklama|sponsrad|annonse|реклама|reklam|広告|광고|广告|廣告|dialog|alert|sheet|positive|button1|modal|popup|which screen is this|installed|update|download running|com.android.systemui|keyguard|keyguard|lockscreen|lock_screen|lockpatternview|bouncer|notification_panel|lock screen|com.android.permissioncontroller|com.google.android.permissioncontroller|com.android.packageinstaller|com.google.android.packageinstaller|android|{w} ·|{w} -|details?

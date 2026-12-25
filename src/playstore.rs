@@ -8,7 +8,7 @@
 //!
 //! No I/O here: text in, a verdict out. The buddy presses the one button
 //! the verdict names - a clickable, enabled node whose whole label is
-//! "Install" in one of 22 languages ([`LANGS`]) in the page's header
+//! "Install" in one of 22 languages ([`langs`]) in the page's header
 //! ([`Layout`]) - and, after it, at most
 //! one "Got it" / "Continue" style confirmation, only when it is the sole
 //! such button on a screen that shows no price, payment, sign-in, age or
@@ -263,141 +263,63 @@ pub struct Lang {
     pub allow: &'static [&'static str],
 }
 
-macro_rules! lang {
-    ($code:expr; $install:expr; $open:expr; $uninstall:expr; $update:expr; $buy:expr; $sign:expr; $confirm:expr; $incompat:expr; $unavail:expr; $age:expr; $pay:expr; $allow:expr) => {
-        Lang {
-            code: $code,
-            install: &$install,
-            open: &$open,
-            uninstall: &$uninstall,
-            update: &$update,
-            buy: &$buy,
-            sign_in: &$sign,
-            confirm: &$confirm,
-            incompatible: &$incompat,
-            unavailable: &$unavail,
-            age: &$age,
-            payment: &$pay,
-            allow: &$allow,
-        }
-    };
-}
-
 /// The 22 languages: en de es fr it pt nl pl sv nb ru tr ja ko zh, and
 /// id vi uk cs th hi ar. Every table here is unverified against a real
 /// phone (docs/APPS.md); a language missing here goes to the manual way.
-pub static LANGS: &[Lang] = &[
-    lang!("en"; ["install"]; ["open"]; ["uninstall"]; ["update"]; ["buy", "subscribe", "pre-register", "rent"];
-        ["sign in", "log in", "add account"]; ["got it", "continue"];
-        ["isn't compatible", "not compatible", "incompatible"]; ["not available in your country", "isn't available in your country", "item not found", "not available for your device"];
-        ["verify your age", "age verification", "parental", "family link", "ask a parent"];
-        ["payment method", "add a card", "add card", "billing"]; ["allow", "while using the app"]),
-    lang!("de"; ["installieren"]; ["öffnen"]; ["deinstallieren"]; ["aktualisieren"]; ["kaufen", "abonnieren", "mieten"];
-        ["anmelden", "einloggen", "konto hinzufügen"]; ["verstanden", "weiter"];
-        ["nicht kompatibel", "inkompatibel"]; ["in deinem land nicht verfügbar", "nicht in deinem land", "element wurde nicht gefunden"];
-        ["alter bestätigen", "bestätige dein alter", "bestätigen sie ihr alter", "altersüberprüfung", "altersprüfung", "eltern*"];
-        ["zahlungsmethode", "karte hinzufügen"]; ["zulassen", "bei verwendung der app"]),
-    lang!("es"; ["instalar"]; ["abrir"]; ["desinstalar"]; ["actualizar"]; ["comprar", "suscribirse", "alquilar"];
-        ["iniciar sesión", "acceder", "añadir cuenta"]; ["entendido", "continuar"];
-        ["no es compatible", "incompatible"]; ["no está disponible en tu país", "no disponible en tu país", "elemento no encontrado"];
-        ["verifica tu edad", "verificación de edad", "control parental", "padre*"];
-        ["forma de pago", "método de pago", "añadir tarjeta"]; ["permitir", "mientras la app esté en uso"]),
-    lang!("fr"; ["installer"]; ["ouvrir"]; ["désinstaller"]; ["mettre à jour"]; ["acheter", "s'abonner", "louer"];
-        ["se connecter", "connexion", "ajouter un compte"]; ["compris", "continuer"];
-        ["n'est pas compatible", "incompatible"]; ["pas disponible dans votre pays", "indisponible dans votre pays", "élément introuvable"];
-        ["vérifiez votre âge", "vérification de l'âge", "contrôle parental", "parent*"];
-        ["mode de paiement", "ajouter une carte"]; ["autoriser", "lorsque l'application est active"]),
-    lang!("it"; ["installa"]; ["apri"]; ["disinstalla"]; ["aggiorna"]; ["acquista", "abbonati", "noleggia", "compra"];
-        ["accedi", "aggiungi account"]; ["ok, capito", "capito", "continua"];
-        ["non è compatibile", "incompatibile"]; ["non è disponibile nel tuo paese", "non disponibile nel tuo paese", "elemento non trovato"];
-        ["verifica la tua età", "verifica dell'età", "controllo genitori", "genitore*"];
-        ["metodo di pagamento", "aggiungi una carta"]; ["consenti", "mentre l'app è in uso"]),
-    lang!("pt"; ["instalar"]; ["abrir"]; ["desinstalar"]; ["atualizar", "actualizar"]; ["comprar", "assinar", "alugar"];
-        ["fazer login", "iniciar sessão", "entrar", "adicionar conta"]; ["entendi", "continuar", "percebi"];
-        ["não é compatível", "incompatível"]; ["não está disponível no seu país", "indisponível no seu país", "item não encontrado"];
-        ["confirme sua idade", "verificação de idade", "controle parental", "controlo parental", "confirme a sua idade"];
-        ["forma de pagamento", "método de pagamento", "adicionar cartão"]; ["permitir", "enquanto o app está em uso"]),
-    lang!("nl"; ["installeren"]; ["openen"]; ["deïnstalleren", "verwijderen"]; ["updaten", "bijwerken"]; ["kopen", "abonneren", "huren"];
-        ["inloggen", "aanmelden", "account toevoegen"]; ["begrepen", "doorgaan"];
-        ["niet compatibel", "incompatibel"]; ["niet beschikbaar in je land", "niet beschikbaar in uw land", "item niet gevonden"];
-        ["verifieer je leeftijd", "leeftijdsverificatie", "ouderlijk toezicht", "ouder*"];
-        ["betaalmethode", "kaart toevoegen"]; ["toestaan", "tijdens gebruik van de app"]),
-    lang!("pl"; ["zainstaluj"]; ["otwórz"]; ["odinstaluj"]; ["zaktualizuj", "aktualizuj"]; ["kup", "subskrybuj", "wypożycz"];
-        ["zaloguj się", "zaloguj", "dodaj konto"]; ["rozumiem", "dalej", "kontynuuj"];
-        ["nie jest zgodn*", "niezgodn*"]; ["niedostępn*", "nie znaleziono"];
-        ["zweryfikuj swój wiek", "weryfikacja wieku", "kontrola rodzicielska", "rodzic*"];
-        ["metodę płatności", "metoda płatności", "dodaj kartę"]; ["zezwól", "podczas korzystania z aplikacji"]),
-    lang!("sv"; ["installera"]; ["öppna"]; ["avinstallera"]; ["uppdatera"]; ["köp", "prenumerera", "hyr"];
-        ["logga in", "lägg till konto"]; ["uppfattat", "fortsätt"];
-        ["inte kompatibel", "inkompatibel"]; ["inte tillgänglig i ditt land", "objektet hittades inte"];
-        ["bekräfta din ålder", "åldersverifiering", "föräldrakontroll", "förälder*"];
-        ["betalningsmetod", "lägg till kort"]; ["tillåt", "när appen används"]),
-    lang!("nb"; ["installer"]; ["åpne"]; ["avinstaller"]; ["oppdater"]; ["kjøp", "abonner", "lei"];
-        ["logg på", "logg inn", "legg til konto"]; ["greit", "fortsett", "forstått"];
-        ["ikke kompatibel", "inkompatibel"]; ["ikke tilgjengelig i landet ditt", "fant ikke elementet"];
-        ["bekreft alderen", "aldersbekreftelse", "foreldrekontroll", "forelder*"];
-        ["betalingsmetode", "legg til kort"]; ["tillat", "når appen er i bruk"]),
-    lang!("ru"; ["установить"]; ["открыть"]; ["удалить"]; ["обновить"]; ["купить", "подписаться", "взять напрокат"];
-        ["войти", "добавить аккаунт"]; ["понятно", "продолжить", "далее"];
-        ["не поддерживается", "несовместим*"]; ["недоступн*", "не найден*"];
-        ["подтвердите возраст", "проверка возраста", "родительск*"];
-        ["способ оплаты", "добавить карту"]; ["разрешить", "при использовании приложения"]),
-    lang!("tr"; ["yükle"]; ["aç"]; ["kaldır"]; ["güncelle"]; ["satın al", "abone ol", "kirala"];
-        ["oturum aç", "giriş yap", "hesap ekle"]; ["anladım", "devam", "tamam, anladım"];
-        ["uyumlu değil", "uyumsuz"]; ["ülkenizde kullanılamıyor", "ülkenizde mevcut değil", "öğe bulunamadı"];
-        ["yaşınızı doğrulayın", "yaş doğrulama", "ebeveyn*"];
-        ["ödeme yöntemi", "kart ekle"]; ["izin ver", "uygulamayı kullanırken"]),
-    lang!("ja"; ["インストール"]; ["開く"]; ["アンインストール"]; ["更新", "アップデート"]; ["購入", "定期購入", "レンタル"];
-        ["ログイン", "ログインする", "アカウントを追加"]; ["了解", "続行", "わかりました"];
-        ["互換性がありません", "対応していません"]; ["お住まいの国では", "見つかりません"];
-        ["年齢確認", "年齢を確認", "保護者"];
-        ["お支払い方法", "カードを追加"]; ["許可", "アプリの使用中のみ"]),
-    lang!("ko"; ["설치"]; ["열기"]; ["삭제"]; ["업데이트"]; ["구매", "구독", "대여"];
-        ["로그인", "계정 추가"]; ["확인했습니다", "계속", "알겠습니다"];
-        ["호환되지 않", "지원되지 않"]; ["국가에서는", "찾을 수 없"];
-        ["연령 확인", "나이 확인", "보호자"];
-        ["결제 수단", "카드 추가"]; ["허용", "앱 사용 중에만"]),
-    lang!("zh"; ["安装", "安裝"]; ["打开", "打開"]; ["卸载", "解除安裝", "卸載"]; ["更新"]; ["购买", "購買", "订阅", "訂閱", "租借"];
-        ["登录", "登入", "添加账号", "新增帳戶"]; ["知道了", "继续", "繼續", "瞭解"];
-        ["不兼容", "不相容", "无法安装"]; ["所在的国家", "所在的國家", "找不到"];
-        ["验证年龄", "年龄验证", "驗證年齡", "家长", "家長"];
-        ["付款方式", "支付方式", "添加银行卡"]; ["允许", "允許", "仅在使用该应用时"]),
-    lang!("id"; ["instal"]; ["buka"]; ["copot pemasangan", "uninstal"]; ["perbarui", "update"]; ["beli", "berlangganan", "sewa"];
-        ["masuk", "login", "tambahkan akun"]; ["mengerti", "lanjutkan", "oke"];
-        ["tidak kompatibel"]; ["tidak tersedia di negara anda", "item tidak ditemukan"];
-        ["verifikasi usia", "kontrol orang tua"];
-        ["metode pembayaran", "tambahkan kartu"]; ["izinkan", "saat aplikasi digunakan"]),
-    lang!("vi"; ["cài đặt"]; ["mở"]; ["gỡ cài đặt"]; ["cập nhật"]; ["mua", "đăng ký", "thuê"];
-        ["đăng nhập", "thêm tài khoản"]; ["đã hiểu", "tiếp tục"];
-        ["không tương thích"]; ["không có sẵn ở quốc gia của bạn", "không tìm thấy mục"];
-        ["xác minh độ tuổi", "phụ huynh"];
-        ["phương thức thanh toán", "thêm thẻ"]; ["cho phép", "khi dùng ứng dụng"]),
-    lang!("uk"; ["установити"]; ["відкрити"]; ["видалити"]; ["оновити"]; ["купити", "підписатися", "взяти напрокат"];
-        ["увійти", "додати обліковий запис"]; ["зрозуміло", "продовжити", "далі"];
-        ["несумісн*"]; ["недоступн*", "не знайдено"];
-        ["підтвердьте вік", "перевірка віку", "батьківськ*"];
-        ["спосіб оплати", "додати картку"]; ["дозволити", "під час використання додатка"]),
-    lang!("cs"; ["instalovat"]; ["otevřít"]; ["odinstalovat"]; ["aktualizovat"]; ["koupit", "předplatit", "půjčit"];
-        ["přihlásit se", "přidat účet"]; ["rozumím", "pokračovat"];
-        ["není kompatibilní", "nekompatibilní"]; ["není ve vaší zemi k dispozici", "položka nenalezena"];
-        ["ověřte svůj věk", "ověření věku", "rodičovská kontrola"];
-        ["způsob platby", "přidat kartu"]; ["povolit", "při používání aplikace"]),
-    lang!("th"; ["ติดตั้ง"]; ["เปิด"]; ["ถอนการติดตั้ง"]; ["อัปเดต"]; ["ซื้อ", "สมัครสมาชิก", "เช่า"];
-        ["ลงชื่อเข้าใช้", "เพิ่มบัญชี"]; ["รับทราบ", "ดำเนินการต่อ"];
-        ["ไม่รองรับ"]; ["ไม่พร้อมใช้งานในประเทศ", "ไม่พบรายการ"];
-        ["ยืนยันอายุ", "ผู้ปกครอง"];
-        ["วิธีการชำระเงิน", "เพิ่มบัตร"]; ["อนุญาต", "ขณะใช้แอป"]),
-    lang!("hi"; ["इंस्टॉल करें", "इंस्टॉल"]; ["खोलें"]; ["अनइंस्टॉल करें", "अनइंस्टॉल"]; ["अपडेट करें", "अपडेट"]; ["खरीदें", "सदस्यता लें", "किराये पर लें"];
-        ["साइन इन करें", "खाता जोड़ें"]; ["ठीक है", "जारी रखें"];
-        ["संगत नहीं"]; ["आपके देश में उपलब्ध नहीं", "आइटम नहीं मिला"];
-        ["उम्र की पुष्टि", "माता-पिता"];
-        ["भुगतान का तरीका", "कार्ड जोड़ें"]; ["अनुमति दें", "ऐप्लिकेशन के इस्तेमाल के दौरान"]),
-    lang!("ar"; ["تثبيت"]; ["فتح"]; ["إلغاء التثبيت"]; ["تحديث"]; ["شراء", "اشتراك", "استئجار"];
-        ["تسجيل الدخول", "إضافة حساب"]; ["حسنًا", "متابعة", "فهمت"];
-        ["غير متوافق"]; ["غير متاح في بلدك", "لم يتم العثور على العنصر"];
-        ["التحقق من العمر", "الرقابة الأبوية"];
-        ["طريقة الدفع", "إضافة بطاقة"]; ["السماح", "أثناء استخدام التطبيق"]),
-];
+pub static LABELS_TSV: &str = include_str!("playstore_labels.tsv");
+
+/// The columns of the table file, in order (after the language code).
+const LABEL_COLUMNS: usize = 12;
+
+fn leak_words(cell: &str) -> &'static [&'static str] {
+    let v: Vec<&'static str> = cell
+        .split('|')
+        .filter(|w| !w.is_empty())
+        .map(|w| &*Box::leak(w.to_owned().into_boxed_str()))
+        .collect();
+    Box::leak(v.into_boxed_slice())
+}
+
+/// Parses the table file (see its header); an error names the line.
+pub fn parse_labels(text: &str) -> Result<Vec<Lang>, String> {
+    let mut out = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let cells: Vec<&str> = line.split('\t').collect();
+        if cells.len() != LABEL_COLUMNS + 1 {
+            return Err(format!("line {}: {} columns", n + 1, cells.len()));
+        }
+        if cells[1..].iter().any(|c| c.split('|').all(str::is_empty)) {
+            return Err(format!("line {}: an empty word list", n + 1));
+        }
+        let code: &'static str = Box::leak(cells[0].to_owned().into_boxed_str());
+        let w = |i: usize| leak_words(cells[i]);
+        out.push(Lang {
+            code,
+            install: w(1),
+            open: w(2),
+            uninstall: w(3),
+            update: w(4),
+            buy: w(5),
+            sign_in: w(6),
+            confirm: w(7),
+            incompatible: w(8),
+            unavailable: w(9),
+            age: w(10),
+            payment: w(11),
+            allow: w(12),
+        });
+    }
+    Ok(out)
+}
+
+/// The languages' tables, parsed once (the file is compiled in).
+pub fn langs() -> &'static [Lang] {
+    static L: std::sync::OnceLock<Vec<Lang>> = std::sync::OnceLock::new();
+    L.get_or_init(|| parse_labels(LABELS_TSV).expect("src/playstore_labels.tsv is malformed"))
+}
 
 /// A label folded for comparison: trimmed, spaces unified, lower case,
 /// a trailing dot or ellipsis dropped.
@@ -474,7 +396,7 @@ fn part_of(text: &str, phrases: &[&str]) -> bool {
 }
 
 fn any_lang(f: impl Fn(&Lang) -> bool) -> bool {
-    LANGS.iter().any(f)
+    langs().iter().any(f)
 }
 
 /// Whether `label` (folded) is exactly the free Install button's.
@@ -482,57 +404,79 @@ pub fn is_install_label(label: &str) -> bool {
     any_lang(|l| label_in(label, l.install))
 }
 
-/// Currency signs: next to a number, before or after it.
-const CURRENCY_CHARS: &[char] = &[
-    '$', '€', '£', '¥', '₩', '₺', '₽', '₹', '₪', '₫', '₴', '₦', '฿', '₱', '₡', '₸', '₼', '₾', '﷼',
-    '＄', '￥', '￡', '￦',
-];
-/// CJK currency units: only straight after the digits (`100元`, `5円`,
-/// `3,000원`), never a lone character in running text (`元気`, `원래`).
-const CJK_UNITS: &[char] = &['円', '元', '원'];
-/// Words and codes that are currencies in any case.
-const LENIENT_WORDS: &[&str] = &[
-    "usd",
-    "eur",
-    "gbp",
-    "chf",
-    "pln",
-    "sek",
-    "nok",
-    "dkk",
-    "jpy",
-    "krw",
-    "cny",
-    "rub",
-    "zł",
-    "kr",
-    "kč",
-    "руб",
-    "tl",
-    "rs",
-    "inr",
-    "brl",
-    "r$",
-    "us$",
-    "rp",
-    "rm",
-    "kn",
-    "лв",
-    "lei",
-    "грн",
-    "₫",
-    "บาท",
-];
-/// Codes that are also words or names: a currency only when written with a
-/// capital ("199 Ft", "PHP 5"), never as plain "ft", "php", "ron".
-const CAPITAL_WORDS: &[&str] = &[
-    "ft", "php", "ron", "sar", "cad", "aud", "aed", "thb", "idr", "mxn", "nzd", "sgd", "hkd",
-    "twd", "vnd", "czk", "huf", "bgn", "uah", "ils", "zar", "egp", "qar", "kwd", "bhd", "omr",
-];
-/// Codes that are ordinary words ("Try", "Din"): only in capitals ("TRY 5").
-const UPPER_ONLY_WORDS: &[&str] = &["try", "din"];
-/// Arabic abbreviations, compared without their dots.
-const ARABIC_CODES: &[&str] = &["رس", "دإ", "جم", "رق", "دك", "ريال", "درهم"];
+/// The matching words that are not one language's button labels (currency
+/// signs and codes, words of money, advertisement markers), read once from
+/// the compiled-in `playstore_words.tsv`. DATA: never drawn.
+pub static WORDS_TSV: &str = include_str!("playstore_words.tsv");
+
+/// See [`WORDS_TSV`].
+#[derive(Default)]
+pub struct Words {
+    /// Currency signs: next to a number, before or after it.
+    pub currency_chars: Vec<char>,
+    /// CJK currency units: only straight after the digits (`100`, `5`,
+    /// `3,000`), never a lone character in running text.
+    pub cjk_units: Vec<char>,
+    /// Words and codes that are currencies in any case.
+    pub lenient: Vec<String>,
+    /// Codes that are also words or names: a currency only when written
+    /// with a capital ("199 Ft", "PHP 5"), never as plain "ft", "php".
+    pub capital: Vec<String>,
+    /// Codes that are ordinary words ("Try", "Din"): only in capitals.
+    pub upper_only: Vec<String>,
+    /// Arabic abbreviations, compared without their dots.
+    pub arabic_codes: Vec<String>,
+    /// Words of money, in all the languages (stems end in `*`): a trial,
+    /// a subscription, a period's price, a purchase. A sheet that shows
+    /// one is never confirmed.
+    pub money: Vec<String>,
+    /// The labels that mark an advertisement (compared whole, folded).
+    pub ad: Vec<String>,
+}
+
+/// Parses the words file (see its header); an error names the line.
+pub fn parse_words(text: &str) -> Result<Words, String> {
+    let mut w = Words::default();
+    for (n, line) in text.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (kind, cell) = line
+            .split_once('\t')
+            .ok_or_else(|| format!("line {}: no tab", n + 1))?;
+        let items = || cell.split('|').filter(|x| !x.is_empty());
+        let strings = || items().map(str::to_owned).collect::<Vec<_>>();
+        let chars = || -> Result<Vec<char>, String> {
+            items()
+                .map(|x| {
+                    let mut c = x.chars();
+                    match (c.next(), c.next()) {
+                        (Some(ch), None) => Ok(ch),
+                        _ => Err(format!("line {}: {x:?} is not one character", n + 1)),
+                    }
+                })
+                .collect()
+        };
+        match kind {
+            "currency_chars" => w.currency_chars.extend(chars()?),
+            "cjk_units" => w.cjk_units.extend(chars()?),
+            "lenient" => w.lenient.extend(strings()),
+            "capital" => w.capital.extend(strings()),
+            "upper_only" => w.upper_only.extend(strings()),
+            "arabic_codes" => w.arabic_codes.extend(strings()),
+            "money" => w.money.extend(strings()),
+            "ad" => w.ad.extend(strings()),
+            other => return Err(format!("line {}: unknown kind {other:?}", n + 1)),
+        }
+    }
+    Ok(w)
+}
+
+/// The words, parsed once.
+pub fn words() -> &'static Words {
+    static W: std::sync::OnceLock<Words> = std::sync::OnceLock::new();
+    W.get_or_init(|| parse_words(WORDS_TSV).expect("src/playstore_words.tsv is malformed"))
+}
 
 fn is_number_char(c: char) -> bool {
     c.is_numeric()
@@ -549,17 +493,17 @@ fn currency_word(tok: &[char]) -> bool {
     let lower = t.to_lowercase();
     let has_upper = t.chars().any(char::is_uppercase);
     let has_lower = t.chars().any(char::is_lowercase);
-    if UPPER_ONLY_WORDS.contains(&lower.as_str()) {
+    if words().upper_only.contains(&lower) {
         return has_upper && !has_lower;
     }
-    if CAPITAL_WORDS.contains(&lower.as_str()) {
+    if words().capital.contains(&lower) {
         return has_upper;
     }
-    if LENIENT_WORDS.contains(&lower.as_str()) {
+    if words().lenient.contains(&lower) {
         return true;
     }
     let bare: String = lower.chars().filter(|c| *c != '.').collect();
-    ARABIC_CODES.contains(&bare.as_str())
+    words().arabic_codes.contains(&bare)
 }
 
 fn token_char(c: char) -> bool {
@@ -576,7 +520,7 @@ fn currency_before(cs: &[char], start: usize) -> bool {
     if k == 0 {
         return false;
     }
-    if CURRENCY_CHARS.contains(&cs[k - 1]) {
+    if words().currency_chars.contains(&cs[k - 1]) {
         return true;
     }
     let mut m = k;
@@ -596,7 +540,7 @@ fn currency_after(cs: &[char], end: usize) -> bool {
     let Some(&c) = cs.get(k) else {
         return false;
     };
-    if CURRENCY_CHARS.contains(&c) || (attached && CJK_UNITS.contains(&c)) {
+    if words().currency_chars.contains(&c) || (attached && words().cjk_units.contains(&c)) {
         return true;
     }
     let mut m = k;
@@ -627,7 +571,7 @@ pub fn has_price(text: &str) -> bool {
         let mut j = i + 1;
         while j < cs.len()
             && (is_number_char(cs[j])
-                || (matches!(cs[j], '.' | ',' | '٫' | '٬' | '\'' | '’')
+                || (matches!(cs[j], '.' | ',' | '\u{66b}' | '\u{66c}' | '\'' | '’')
                     && cs.get(j + 1).copied().is_some_and(is_number_char)))
         {
             j += 1;
@@ -646,270 +590,10 @@ pub fn looks_like_price(label: &str) -> bool {
     !label.is_empty() && label.chars().count() <= 40 && has_price(label)
 }
 
-/// Words of money, in all the languages (stems end in `*`): a trial, a
-/// subscription, a period's price, a purchase. A sheet that shows one is
-/// never confirmed.
-const MONEY_WORDS: &[&str] = &[
-    // en
-    "trial",
-    "subscription",
-    "subscribe",
-    "per month",
-    "per year",
-    "a month",
-    "a year",
-    "/month",
-    "/year",
-    "monthly",
-    "yearly",
-    "annual",
-    "billed",
-    "billing",
-    "renews",
-    "renewal",
-    "premium",
-    "play pass",
-    "purchase*",
-    "price",
-    "pay",
-    "payment",
-    "charged",
-    "charge",
-    "free for",
-    "cancel anytime",
-    "then",
-    // de
-    "testversion",
-    "testzeitraum",
-    "probeabo",
-    "abo",
-    "abonnement",
-    "abonnieren",
-    "pro monat",
-    "pro jahr",
-    "monatlich",
-    "jährlich",
-    "abgerechnet",
-    "zahlung*",
-    "kauf*",
-    "preis",
-    "kostenlos testen",
-    "danach",
-    // es
-    "prueba",
-    "suscripción",
-    "suscribirse",
-    "al mes",
-    "al año",
-    "mensual",
-    "anual",
-    "compra*",
-    "precio",
-    "después",
-    "pago",
-    // fr
-    "essai",
-    "abonnement",
-    "abonner",
-    "par mois",
-    "par an",
-    "mensuel",
-    "annuel",
-    "achat*",
-    "prix",
-    "ensuite",
-    "paiement",
-    "facturé",
-    // it
-    "prova",
-    "abbonamento",
-    "abbonati",
-    "al mese",
-    "all'anno",
-    "mensile",
-    "annuale",
-    "acquisto",
-    "prezzo",
-    "poi",
-    "pagamento",
-    // pt
-    "teste",
-    "assinatura",
-    "assinar",
-    "por mês",
-    "por ano",
-    "mensal",
-    "compra*",
-    "preço",
-    "depois",
-    "pagamento",
-    // nl
-    "proefperiode",
-    "abonnement",
-    "abonneren",
-    "per maand",
-    "per jaar",
-    "maandelijks",
-    "jaarlijks",
-    "aankoop",
-    "prijs",
-    "daarna",
-    "betaling",
-    // pl
-    "okres próbny",
-    "subskrypcj*",
-    "subskrybuj",
-    "miesięcznie",
-    "rocznie",
-    "zakup*",
-    "cena",
-    "ceny",
-    "płatność",
-    "płatności",
-    "następnie",
-    // sv
-    "provperiod",
-    "prenumeration",
-    "prenumerera",
-    "per månad",
-    "per år",
-    "köp*",
-    "pris",
-    "därefter",
-    "betalning",
-    // nb
-    "prøveperiode",
-    "abonnement",
-    "abonner",
-    "per måned",
-    "kjøp*",
-    "pris",
-    "deretter",
-    "betaling",
-    // ru
-    "пробн*",
-    "подписк*",
-    "в месяц",
-    "в год",
-    "покупк*",
-    "цена",
-    "оплат*",
-    "затем",
-    // tr
-    "deneme",
-    "abonelik",
-    "aylık",
-    "yıllık",
-    "satın alma",
-    "fiyat",
-    "ödeme",
-    "sonra",
-    // ja
-    "無料トライアル",
-    "トライアル",
-    "定期購入",
-    "月額",
-    "年額",
-    "購入",
-    "価格",
-    "お支払い",
-    "料金",
-    "その後",
-    // ko
-    "무료 체험",
-    "체험",
-    "구독",
-    "매월",
-    "매년",
-    "월간",
-    "연간",
-    "구매",
-    "결제",
-    "가격",
-    // zh
-    "试用",
-    "試用",
-    "订阅",
-    "訂閱",
-    "每月",
-    "每年",
-    "月费",
-    "年费",
-    "购买",
-    "購買",
-    "价格",
-    "價格",
-    "付款",
-    "支付",
-    "之后",
-    "之後",
-    // id
-    "uji coba",
-    "langganan",
-    "per bulan",
-    "per tahun",
-    "pembelian",
-    "harga",
-    "pembayaran",
-    "kemudian",
-    // vi
-    "dùng thử",
-    "đăng ký",
-    "mỗi tháng",
-    "mỗi năm",
-    "mua",
-    "giá",
-    "thanh toán",
-    "sau đó",
-    // uk
-    "пробн*",
-    "підписк*",
-    "на місяць",
-    "на рік",
-    "покупк*",
-    "ціна",
-    "оплат*",
-    "потім",
-    // cs
-    "zkušební",
-    "předplatné",
-    "měsíčně",
-    "ročně",
-    "nákup",
-    "cena",
-    "platb*",
-    "poté",
-    // th
-    "ทดลองใช้",
-    "สมัครสมาชิก",
-    "ต่อเดือน",
-    "ต่อปี",
-    "ซื้อ",
-    "ราคา",
-    "ชำระเงิน",
-    "หลังจากนั้น",
-    // hi
-    "ट्रायल",
-    "सदस्यता",
-    "प्रति माह",
-    "प्रति वर्ष",
-    "खरीद*",
-    "कीमत",
-    "भुगतान",
-    // ar
-    "تجريبي",
-    "اشتراك",
-    "شهريا",
-    "سنويا",
-    "شراء",
-    "السعر",
-    "الدفع",
-];
-
 /// Whether a (folded) text names money by word: a trial, a subscription,
 /// a price, a purchase, a payment.
 pub fn has_money_word(folded: &str) -> bool {
-    MONEY_WORDS.iter().any(|w| has_phrase(folded, &fold(w)))
+    words().money.iter().any(|w| has_phrase(folded, &fold(w)))
 }
 
 /// A percentage a node shows (the download's progress bar), 0..=100.
@@ -920,6 +604,24 @@ pub fn percent(n: &UiNode) -> Option<u8> {
         let v: u32 = num.parse().ok()?;
         (v <= 100).then_some(v as u8)
     })
+}
+
+/// Text from the phone's screen made safe to show: ASCII only (the
+/// program's fonts draw every ASCII character; the phone's text may be
+/// any script, or personal), anything else a `?`, and short.
+pub fn plain(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() || c == ' ' {
+                c
+            } else {
+                '?'
+            }
+        })
+        .take(60)
+        .collect();
+    if t.is_empty() { "-".to_owned() } else { t }
 }
 
 /// A button the buddy may press.
@@ -949,13 +651,35 @@ impl Hit {
         self.label == o.label && self.id == o.id && self.class == o.class && self.bounds == o.bounds
     }
 
-    /// For the job log: which node was pressed.
+    /// What the button is, by the word tables only: the role and the
+    /// language code ("Install button, en"). The node's own text is
+    /// the phone's arbitrary Unicode (maybe personal): it is never shown,
+    /// so it can neither draw as tofu nor reach a log.
+    pub fn role(&self) -> String {
+        let l = fold(&self.label);
+        type Pick = fn(&Lang) -> &'static [&'static str];
+        let roles: [(&str, Pick); 4] = [
+            ("Install button", |g| g.install),
+            ("Continue button", |g| g.confirm),
+            ("Allow button", |g| g.allow),
+            ("Buy button", |g| g.buy),
+        ];
+        for (role, f) in roles {
+            if let Some(g) = langs().iter().find(|g| label_in(&l, f(g))) {
+                return format!("{role}, {}", g.code);
+            }
+        }
+        "a button".to_owned()
+    }
+
+    /// For the job log: which node was pressed - its role, class, id and
+    /// bounds, never its text (see [`Hit::role`]).
     pub fn describe(&self) -> String {
         format!(
-            "\"{}\" ({}, id {}, bounds [{},{}][{},{}])",
-            self.label,
-            self.class,
-            if self.id.is_empty() { "-" } else { &self.id },
+            "{} ({}, id {}, bounds [{},{}][{},{}])",
+            self.role(),
+            plain(&self.class),
+            plain(&self.id),
             self.bounds.0,
             self.bounds.1,
             self.bounds.2,
@@ -1004,7 +728,7 @@ impl Stop {
     pub fn say(&self) -> String {
         match self {
             Stop::Locked => "The phone is locked: unlock it (buddy never unlocks it for this) and try again.".into(),
-            Stop::Paid(p) => format!("This app is not free (the store asks {p}): buddy never buys anything. Nothing was done."),
+            Stop::Paid(p) => format!("This app is not free (the store asks {}): buddy never buys anything. Nothing was done.", plain(p)),
             Stop::Installed => "The store shows Open or Uninstall: the app is on the phone already. Nothing was done.".into(),
             Stop::Update => "The store offers an Update: the app is on the phone already. Nothing was done.".into(),
             Stop::Incompatible => "The store says the app is not compatible with this phone. Nothing was done.".into(),
@@ -1013,8 +737,8 @@ impl Stop {
             Stop::AgeGate => "The store asks for an age or parental check: buddy never answers it. Nothing was done.".into(),
             Stop::PaymentSheet => "The store shows a payment sheet: buddy never pays. Nothing was done.".into(),
             Stop::PermissionSheet => "A permission or system dialog is on the screen: buddy does not answer it. Nothing more was tapped.".into(),
-            Stop::Elsewhere(p) => format!("Another app ({p}) is on the screen, not the Play Store."),
-            Stop::WrongPage(p) => format!("The store's page on the screen is another app's ({p}), not the one asked for. Nothing was tapped."),
+            Stop::Elsewhere(p) => format!("Another app ({}) is on the screen, not the Play Store.", plain(p)),
+            Stop::WrongPage(p) => format!("The store's page on the screen is another app's ({}), not the one asked for. Nothing was tapped.", plain(p)),
         }
     }
 }
@@ -1038,8 +762,6 @@ pub struct Layout {
     pub max_list_nesting: usize,
     /// Words (whole tokens of a resource id) of lists, carousels and ads.
     pub list_id_words: &'static [&'static str],
-    /// The labels that mark an advertisement (compared whole, folded).
-    pub ad_labels: &'static [&'static str],
     /// How far below the title's bottom edge the primary button may start
     /// (pixels of the screen the dump is of).
     pub header_reach: i32,
@@ -1076,30 +798,6 @@ pub static LAYOUT: Layout = Layout {
         "sponsored",
         "banner",
         "upsell",
-    ],
-    ad_labels: &[
-        "ad",
-        "sponsored",
-        "anzeige",
-        "gesponsert",
-        "anuncio",
-        "patrocinado",
-        "annonce",
-        "sponsorisé",
-        "annuncio",
-        "sponsorizzato",
-        "anúncio",
-        "advertentie",
-        "gesponsord",
-        "reklama",
-        "sponsrad",
-        "annonse",
-        "реклама",
-        "reklam",
-        "広告",
-        "광고",
-        "广告",
-        "廣告",
     ],
     header_reach: 700,
     ad_reach: 120,
@@ -1203,8 +901,8 @@ fn class_tail(c: &str) -> &str {
     c.rsplit('.').next().unwrap_or(c)
 }
 
-fn is_ad_label(l: &str, layout: &Layout) -> bool {
-    layout.ad_labels.iter().any(|w| {
+fn is_ad_label(l: &str) -> bool {
+    words().ad.iter().any(|w| {
         let w = fold(w);
         l == w || l.starts_with(&format!("{w} ·")) || l.starts_with(&format!("{w} -"))
     })
@@ -1231,7 +929,7 @@ fn in_list_or_ad(nodes: &[UiNode], i: usize, layout: &Layout) -> bool {
 fn near_ad(nodes: &[UiNode], i: usize, layout: &Layout) -> bool {
     let b = nodes[i].bounds;
     let anc = ancestors(nodes, i);
-    let marker = |n: &UiNode| texts_of(n).any(|t| is_ad_label(&t, layout));
+    let marker = |n: &UiNode| texts_of(n).any(|t| is_ad_label(&t));
     for (j, n) in nodes.iter().enumerate() {
         if j == i || !marker(n) {
             continue;
@@ -1273,7 +971,7 @@ fn title_index(nodes: &[UiNode], layout: &Layout) -> Option<usize> {
             nodes.iter().position(|n| {
                 let l = fold(&n.text);
                 plain(n)
-                    && !is_ad_label(&l, layout)
+                    && !is_ad_label(&l)
                     && !is_install_label(&l)
                     && !looks_like_price(&n.text)
                     && percent(n).is_none()
@@ -1813,7 +1511,7 @@ pub fn page_proof_for(fg: &Foreground, package: &str, user: Option<u32>) -> Resu
     }
     match fg.resumed.as_deref() {
         Some(VENDING) => {}
-        Some(p) => return Err(format!("another app ({p}) is in front")),
+        Some(p) => return Err(format!("another app ({}) is in front", plain(p))),
         None => return Err("the front activity could not be read".into()),
     }
     if let Some(u) = user
@@ -1825,12 +1523,20 @@ pub fn page_proof_for(fg: &Foreground, package: &str, user: Option<u32>) -> Resu
     }
     match fg.intent_id.as_deref() {
         Some(id) if id == package => {}
-        Some(id) => return Err(format!("the store shows another app's page ({id})")),
+        Some(id) => {
+            return Err(format!(
+                "the store shows another app's page ({})",
+                plain(id)
+            ));
+        }
         None => return Err("the page's package could not be read from the store's intent".into()),
     }
     match fg.focus.as_deref() {
         Some(VENDING) => Ok(()),
-        Some(p) => Err(format!("the focused window is {p}'s, not the store's")),
+        Some(p) => Err(format!(
+            "the focused window is {}'s, not the store's",
+            plain(p)
+        )),
         None => Err("the focused window could not be read".into()),
     }
 }
@@ -1877,8 +1583,8 @@ fn known_label(text: &str) -> bool {
     if percent(&n).is_some() {
         return true;
     }
-    let same = |w: &&str| fold(w.trim_end_matches('*')) == f;
-    LAYOUT.ad_labels.iter().any(same)
+    let same = |w: &str| fold(w.trim_end_matches('*')) == f;
+    words().ad.iter().any(|w| same(w))
         || any_lang(|g| {
             [
                 g.install,
@@ -1895,7 +1601,7 @@ fn known_label(text: &str) -> bool {
                 g.allow,
             ]
             .iter()
-            .any(|t| t.iter().any(same))
+            .any(|t| t.iter().any(|w| same(w)))
         })
 }
 
@@ -2461,7 +2167,10 @@ mod tests {
         assert!(has_phrase("kontrola rodzicielska", "rodzic*"));
         assert!(!has_phrase("narodzic", "rodzic*"));
         // (scripts without spaces: substrings)
-        assert!(has_phrase("年齢確認が必要です", "年齢確認"));
+        assert!(has_phrase(
+            "\u{5e74}\u{9f62}\u{78ba}\u{8a8d}\u{304c}\u{5fc5}\u{8981}\u{3067}\u{3059}",
+            "\u{5e74}\u{9f62}\u{78ba}\u{8a8d}"
+        ));
         // (the tables: a page that only talks of transparency is no age gate)
         let desc = n("A transparent theme with a clean design", false);
         let desc2 = n("Apparent beauty, billingual menus", false);
@@ -2494,7 +2203,7 @@ mod tests {
             "Start your 7-day trial, then billed monthly",
             "Subscription renews every year",
             "Jetzt abonnieren: Testzeitraum",
-            "无料トライアル",
+            "\u{65e0}\u{6599}\u{30c8}\u{30e9}\u{30a4}\u{30a2}\u{30eb}",
             "Try it free, cancel anytime",
         ] {
             let mut msg = n(text, false);
@@ -2606,5 +2315,61 @@ mod tests {
         let mut q = n("", false);
         q.desc = "370%".into();
         assert_eq!(progress(&[q]), None);
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn the_label_file_parses_and_every_language_has_every_list() {
+        let l = parse_labels(LABELS_TSV).unwrap();
+        assert_eq!(l.len(), 22);
+        let codes: Vec<&str> = l.iter().map(|g| g.code).collect();
+        for c in [
+            "en", "de", "es", "fr", "it", "pt", "nl", "pl", "sv", "nb", "ru", "tr", "ja", "ko",
+            "zh", "id", "vi", "uk", "cs", "th", "hi", "ar",
+        ] {
+            assert!(codes.contains(&c), "{c}");
+        }
+        for g in l.iter() {
+            for (k, w) in [
+                ("install", g.install),
+                ("open", g.open),
+                ("uninstall", g.uninstall),
+                ("update", g.update),
+                ("buy", g.buy),
+                ("sign_in", g.sign_in),
+                ("confirm", g.confirm),
+                ("incompatible", g.incompatible),
+                ("unavailable", g.unavailable),
+                ("age", g.age),
+                ("payment", g.payment),
+                ("allow", g.allow),
+            ] {
+                assert!(
+                    !w.is_empty() && w.iter().all(|x| !x.trim().is_empty()),
+                    "{} {k}",
+                    g.code
+                );
+            }
+        }
+        assert!(parse_labels("en\tonly").is_err());
+        let w = parse_words(WORDS_TSV).unwrap();
+        assert!(w.currency_chars.contains(&'$') && w.cjk_units.len() == 3);
+        for (k, n) in [
+            ("lenient", w.lenient.len()),
+            ("capital", w.capital.len()),
+            ("upper_only", w.upper_only.len()),
+            ("arabic_codes", w.arabic_codes.len()),
+            ("money", w.money.len()),
+            ("ad", w.ad.len()),
+        ] {
+            assert!(n > 0, "{k}");
+        }
+        assert!(parse_words("nonsense\tx").is_err());
+        assert!(parse_words("currency_chars\tab").is_err());
+        assert_eq!(langs().len(), 22);
     }
 }

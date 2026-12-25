@@ -1391,14 +1391,15 @@ impl Flow<'_> {
             match (playstore::classify(nodes, &ctx), &mode) {
                 (Screen::Install(h), Mode::First | Mode::Same(_) | Mode::Retry(_)) => Ok(h),
                 (Screen::Confirm(h), Mode::Confirm(_)) => Ok(h),
-                (Screen::Stop(Stop::Elsewhere(p)), _) => {
-                    Err(Proof::Not(format!("another app ({p}) is on the screen")))
-                }
+                (Screen::Stop(Stop::Elsewhere(p)), _) => Err(Proof::Not(format!(
+                    "another app ({}) is on the screen",
+                    playstore::plain(&p)
+                ))),
                 (Screen::Stop(s), _) => Err(Proof::Stop(s)),
                 (Screen::Unclear(w), _) => Err(Proof::Not(w)),
                 (Screen::Install(h), _) | (Screen::Confirm(h), _) => Err(Proof::Not(format!(
                     "{} is on the screen, not what is looked for",
-                    h.label
+                    h.role()
                 ))),
             }
         };

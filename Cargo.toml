@@ -18,6 +18,9 @@ rust-version.workspace = true
 # include_str!s is in this list)
 include = [
     "/src/**/*.rs",
+    # (the Play Store word tables: src/playstore.rs include_str!s them)
+    "/src/playstore_labels.tsv",
+    "/src/playstore_words.tsv",
     # (the Windows program's icon: build.rs links it in)
     "/build.rs",
     "/packaging/windows/res.rs",

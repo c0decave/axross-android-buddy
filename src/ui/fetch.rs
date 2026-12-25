@@ -59,6 +59,9 @@ pub struct FetchPane {
     pub leftover_note: Option<(String, bool)>,
     /// Leftover questions being answered (a worker is on them).
     busy: Vec<String>,
+    /// Leftovers the phone says look like a different install (package ->
+    /// why): removing them takes the second, separate question.
+    different: Vec<(String, String)>,
 }
 
 /// The packages the field names, or the first line's problem.
@@ -145,7 +148,10 @@ impl FetchPane {
         }
     }
 
-    pub fn leftovers_found(&mut self, found: Vec<Pending>) {
+    pub fn leftovers_found(&mut self, found: Vec<Pending>, warning: Option<String>) {
+        if let Some(w) = warning {
+            self.leftover_note = Some((w, true));
+        }
         for p in found {
             if !self.leftovers.iter().any(|q| {
                 q.package == p.package && q.serial == p.serial && q.android_id == p.android_id
@@ -157,8 +163,13 @@ impl FetchPane {
 
     pub fn leftover_done(&mut self, package: &str, result: Result<String, String>) {
         self.busy.retain(|b| b != package);
+        self.different.retain(|(p, _)| p != package);
         if result.is_ok() {
             self.leftovers.retain(|p| p.package != package);
+        } else if let Err(e) = &result
+            && e.starts_with(fetchapk::DIFFERENT_INSTALL)
+        {
+            self.different.push((package.to_owned(), e.clone()));
         }
         self.leftover_note = Some(match result {
             Ok(t) => (t, false),
@@ -294,7 +305,7 @@ impl FetchPane {
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut self.zip, "Also one .apks file (a ZIP of all parts)"));
                 ui.add_enabled(
                     !busy,
-                    egui::Checkbox::new(&mut self.debug, "Debug: save the screen dumps (names and addresses removed) in the folder, to send with a bug report"),
+                    egui::Checkbox::new(&mut self.debug, "Debug: save the structure of the store's screens in the folder (every text is replaced by <redacted>, except the store's button words; the home screen is never saved) - read the files before sending them"),
                 );
                 let dest_ok = !self.dest.trim().is_empty() && Path::new(self.dest.trim()).is_absolute();
                 if !dest_ok && !self.dest.trim().is_empty() {
@@ -415,7 +426,7 @@ impl FetchPane {
             return;
         }
         let pal = crate::theme::palette(ctx);
-        let mut act: Option<(Pending, bool)> = None;
+        let mut act: Option<(Pending, fetchapk::Settle)> = None;
         let mut close_note = false;
         egui::Window::new("Fetch APK: left on the phone")
             .id(egui::Id::unique("fetch-leftover"))
@@ -436,25 +447,55 @@ impl FetchPane {
                     );
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Remove it only if you did not install it yourself since. Nothing else is touched.")
+                            RichText::new("Buddy removes it only if it is the app its own tap installed (installed by the store after that tap, on this phone). Nothing else is touched.")
                                 .small()
                                 .color(pal.muted),
                         )
                         .wrap(),
                     );
                     let busy = self.busy.contains(&p.package);
+                    let different = self
+                        .different
+                        .iter()
+                        .find(|(q, _)| *q == p.package)
+                        .map(|(_, why)| why.clone());
+                    if let Some(why) = &different {
+                        // (the second, separate question)
+                        ui.add(
+                            egui::Label::new(RichText::new(why).color(pal.bad)).wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Only if you are sure this app is not one you installed yourself, and you want it gone anyway:")
+                                    .small()
+                                    .color(pal.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
                     ui.horizontal(|ui| {
-                        if ui
+                        if different.is_some() {
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new("Remove it anyway - it is not mine"),
+                                )
+                                .clicked()
+                            {
+                                act = Some((p.clone(), fetchapk::Settle::RemoveEvenIfDifferent));
+                            }
+                        } else if ui
                             .add_enabled(!busy, egui::Button::new("Remove it from the phone"))
+                            .on_hover_text("Buddy checks first that it is the app its own tap installed")
                             .clicked()
                         {
-                            act = Some((p.clone(), true));
+                            act = Some((p.clone(), fetchapk::Settle::Remove));
                         }
                         if ui
                             .add_enabled(!busy, egui::Button::new("Keep it (forget this note)"))
                             .clicked()
                         {
-                            act = Some((p.clone(), false));
+                            act = Some((p.clone(), fetchapk::Settle::Forget));
                         }
                     });
                     ui.separator();
@@ -471,9 +512,9 @@ impl FetchPane {
         if close_note {
             self.leftover_note = None;
         }
-        if let (Some((p, remove)), Some(journal)) = (act, self.journal.clone()) {
+        if let (Some((p, how)), Some(journal)) = (act, self.journal.clone()) {
             self.busy.push(p.package.clone());
-            fetchapk::start_leftover(jobs, key.clone(), dev.clone(), journal, p, remove);
+            fetchapk::start_leftover(jobs, key.clone(), dev.clone(), journal, p, how);
         }
     }
 }

@@ -153,6 +153,8 @@ pub enum Event {
     FetchLeftovers {
         key: DeviceKey,
         found: Vec<crate::fetchapk::Pending>,
+        /// The pending file was damaged and set aside, or unreadable.
+        warning: Option<String>,
     },
     /// A leftover settled (removed, or forgotten), or why not.
     FetchLeftover {

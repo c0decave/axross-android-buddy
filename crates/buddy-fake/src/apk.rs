@@ -481,6 +481,8 @@ impl Phone {
                 p.version_name = m.version_name.clone();
             }
             None => {
+                self.install_times
+                    .insert(name.clone(), crate::phone::local_now_text());
                 let uid = 10_500 + self.app_installs;
                 self.packages.push(crate::phone::FakePackage {
                     name: name.clone(),

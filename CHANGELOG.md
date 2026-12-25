@@ -11,19 +11,27 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 - **Fetch APK…:** an app that is not on the phone, by package name or Play link, is installed through
   the Play Store on the connected phone, its APKs (base and splits) are pulled and checked, and the app
-  is uninstalled again. Buddy never launches the app ([docs](docs/APPS.md#fetch-apk)). It taps Install
-  only when it can PROVE the screen is the requested app's details page (the store's resumed activity
-  and its intent name the package, the store's window has the focus, two looks a moment apart show the
-  same button, in the page's header, in no list or carousel, near no ad marker); it presses at most one
-  "Got it" sheet, proved the same way, and re-taps only the same button. A price, an installed app, an
-  update, "not compatible", a sign-in, an age or parental check, a payment or permission sheet, a
-  locked screen, another app or another app's page stop it with nothing pressed - and the window
-  offers "Continue anyway - I tap Install myself" (buddy taps nothing). If the page is not proved it
-  asks you to tap Install yourself and goes on. The screen tables are UNVERIFIED against real phones
-  (22 languages; fixtures are hand-written): a debug option saves the screen dumps, redacted, for a
-  bug report.
-- Only an install buddy's own tap started, and the store made, is uninstalled; an app that appears by
-  another way is left alone. A lock of the screen during the download does not stop the job. The
+  is uninstalled again. Buddy never launches the app ([docs](docs/APPS.md#fetch-apk)). Before a tap it
+  checks the store was sent to the package (the resumed activity's intent, one resumed activity, the
+  phone's current user), that the store's window has the focus (read again right before and right after
+  the tap), that two looks a moment apart show the same free Install in the page's header, and that the
+  app is still not installed. That is **not** a reading of the page's identity from the screen: after
+  the tap buddy watches for any new package, and one the store installs that is not the requested app
+  is journaled, uninstalled, reported ("WRONG APP") and never exported as the requested app; the pulled
+  base APK must name the requested package. It presses at most one "Got it" sheet under the same
+  proof, refused when ANY text of the screen has a price, currency, trial, subscription or payment
+  word, and re-taps only the same button. A price, an installed app, an update, "not compatible", a
+  sign-in, an age or parental check (phrases are whole words), a payment or permission sheet, a locked
+  screen, another app or another app's page stop it with nothing pressed - and the window offers
+  "Continue anyway - I tap Install myself" (buddy taps nothing). If the page is not proved it asks you
+  to tap Install yourself and goes on. The screen tables and the `dumpsys` shapes are UNVERIFIED
+  against real phones (22 languages; fixtures are hand-written): a debug option saves the structure of
+  the store's screens only, with every text replaced unless it is one of buddy's own labels.
+- Only an install buddy's own tap started, and the store made, is uninstalled: the installer is the
+  store AND the install time is not before the phone's clock read right before the tap (a manual Play
+  install of the same app while buddy waits can not be told apart and counts as buddy's). A leftover
+  note's "Remove it" applies the same checks and otherwise says "This looks like a different install"
+  and asks a second question. A damaged pending file is kept as `.corrupt`, never written over. A lock of the screen during the download does not stop the job. The
   pending note names the phone by serial and Android ID and is updated under a lock. The UI dump file
   is deleted from the phone and never logged. Names of long packages and Windows device names are
   handled, and a ZIP that can't be made (4 GiB) is a note, not a lost export. Cancel or an error

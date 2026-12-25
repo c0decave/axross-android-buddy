@@ -977,9 +977,13 @@ impl App {
                     s.apps.fetch.event(id, ev);
                 }
             }
-            Event::FetchLeftovers { key, found } => {
+            Event::FetchLeftovers {
+                key,
+                found,
+                warning,
+            } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    s.apps.fetch.leftovers_found(found);
+                    s.apps.fetch.leftovers_found(found, warning);
                 }
             }
             Event::FetchLeftover {

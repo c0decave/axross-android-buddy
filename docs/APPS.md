@@ -85,13 +85,18 @@ Install on the phone yourself (below).
 > **The screen tables are unverified.** The button words (22 languages), the resource ids and the
 > layout rules in `src/playstore.rs` (`LANGS`, `LAYOUT`) were written without a real Play Store to
 > check against, and the test fixtures (`tests/fixtures/play/`) are hand-written to the shape of
-> `uiautomator dump`, not captured from a device. Expect that on some phones buddy does not
-> recognise the page and asks you to tap Install (it then taps nothing). To fix a table: turn on
-> **Debug: save the screen dumps** in the Fetch window, run one fetch, open the saved
-> `buddy-fetch-debug/dumps-…/*.xml` files, check that no name or address is left in them (buddy cuts
-> out the account's avatar, "Account" labels and everything with an `@`, but look), and send them with
-> the phone model, Android version, Play Store version and language in a bug report. Do not send a
-> dump you have not read.
+> `uiautomator dump`, not captured from a device. The same goes for the `dumpsys` shapes of Android
+> 10 to 15 that the page proof reads (hand-written fixtures). Expect that on some phones buddy does
+> not recognise the page and asks you to tap Install (it then taps nothing). To fix a table: turn on
+> **Debug: save the structure of the store's screens** in the Fetch window, run one fetch, open the
+> saved `buddy-fetch-debug/dumps-…/*.xml` files and send them with the phone model, Android version,
+> Play Store version and language in a bug report. The saved file keeps the nesting, classes,
+> packages, resource ids, bounds and flags of the **store's** screens only; **every text and
+> description is replaced by `<redacted>` unless it is exactly one of buddy's own labels** (Install,
+> Open, and so on, in the table languages), and the home screen, the lock screen and other apps'
+> screens are never saved. It is still the shape of a screen, with the package names on it: read it
+> before you send it. (So a label in a language the table does not have can not be seen in it: say
+> the button's words in the report.)
 
 **What buddy does on the phone**
 
@@ -103,23 +108,43 @@ Install on the phone yourself (below).
 2. Starts clean: Home, then the store's page in a new task: `am start -a
    android.intent.action.VIEW -d market://details?id=PKG -p com.android.vending
    --activity-clear-task --activity-new-task`.
-3. **Proves the page before any tap.** The store's activity is the resumed one, its intent names
-   exactly this package (`dumpsys activity activities`), the store's window has the focus (`dumpsys
-   window windows`), and the page's title is not the previous app's (so, in a batch, a page of an
-   earlier app that is still drawn is never read). Then two looks (`uiautomator dump`) a moment apart,
-   each inside the same proof, must show the same free Install button: a clickable, enabled node of
-   the store whose whole label is "Install", in the **header** of the page (below the title and
-   close to it), in no list or carousel inside the page's own, and near no "Sponsored" / "Ad" marker.
-   Two such buttons are not decided by a guess: only one with the store's primary id is taken. Right
-   before the tap buddy checks again that the app is still not installed and looks once more at the
-   same button. Every tap is in the job log with the node (label, class, resource id, bounds).
+3. **Checks the page before any tap - and what that proof is.** The proof is five things: (1) the
+   **launch intent**: the store's activity is the resumed one and its intent names exactly this package
+   (`dumpsys activity activities`; exactly one resumed activity, running as the phone's current user -
+   several displays or windows, a work profile's store or an unreadable shape are no proof); (2) the
+   **focus**: the store's window has it (`dumpsys window windows`), read once more right before the
+   tap and once more right after it (a focus that moved ends the job); (3) a **stable button**: two
+   looks (`uiautomator dump`) a moment apart, each inside the same proof, show the same free Install
+   button - a clickable, enabled node of the store whose whole label is "Install", in the **header** of
+   the page (below the title and close to it), in no list or carousel inside the page's own, near no
+   "Sponsored" / "Ad" marker, and the title is not the previous app's; (4) a **not-installed
+   re-check** right before the tap (and a phone's clock and package list taken then); (5) a
+   **post-install check**: after the tap buddy watches for ANY new package, and the pulled base APK's
+   own manifest must name the requested package.
+   - **What this is not:** it is not a reading of the page's identity from the screen. The intent says
+     where the store was *sent*; nothing compares the drawn page with the requested app (the app's
+     name is only known after the install, and buddy does not read app labels). A store that redirects
+     the link to a successor app, or a page changed by a tap or an interstitial after the launch, can
+     still show a free Install of **another** app. That is why (5) exists: a package that the store
+     installed after buddy's tap and that is not the requested one is **journaled, uninstalled again,
+     never exported as the requested app, and reported** ("WRONG APP"); if it can not be removed the
+     message says it is still on the phone and the note stays. A different package that was **not**
+     installed by the store is left alone and logged. A human using the phone in the moment between
+     the last look and the tap can still race it; the focus checks and (5) are the net.
+   - Two such buttons are not decided by a guess: only one with the store's primary id is taken. Every
+     tap is in the job log with the node (label, class, resource id, bounds).
    - **Never pressed, and the job stops with nothing done:** a price (a paid app, not owned: buddy
      never buys), Open/Uninstall, Update, "not compatible", "not available in your country", a
      sign-in prompt, an age or parental check, a payment sheet, a permission or system dialog, the
-     lock screen, another app on top, another app's page.
+     lock screen, another app on top, another app's page. Phrases are matched as **whole words**
+     (an app that says "transparent" is not a parental check).
    - After the tap **one** confirmation sheet may be answered - a lone "Got it" / "Continue" button
-     in a dialog or sheet of the store, proved like the Install, on a screen that shows no price,
-     payment, sign-in, age or permission text. A second sheet, or anything else: stop.
+     in a dialog or sheet of the store, under the same proof as the Install (the store's record must
+     still name this package: a missing intent is a refusal), on a screen that shows no price, payment,
+     sign-in, age or permission text. **Every** text of the screen, clickable or not, is scanned: a
+     digit with a currency sign or code, or a word of a trial, subscription, price, billing or
+     purchase (all the table languages) anywhere on the screen or in the sheet means **refuse, never
+     tap**. A second sheet, or anything else: stop.
    - If the Install button is still shown after the tap, only **that same button** is pressed
      again (up to 3 taps), after the same proof. Any other Install on the screen (a sponsored one,
      "similar apps") is never pressed.
@@ -130,10 +155,14 @@ Install on the phone yourself (below).
    download or update the store is running at that moment), looks once more for a late arrival and
    uninstalls it.
 5. Pulls all APKs (base and splits), each checked against the phone's SHA-256, then **uninstalls**
-   the app for every user that has it - only if buddy's own tap (or the one it asked you for) started
-   the install and Android names the Play Store as the app's installer - checks it is gone and returns
-   to the home screen. An app that appeared in a way buddy did not cause (you or something else
-   installed it meanwhile) is exported if it is there, and left on the phone.
+   the app for every user that has it - only if (a) buddy tapped (or asked you to), (b) Android names
+   the Play Store as the app's installer, and (c) the app's install time (`firstInstallTime`, the
+   phone's own clock) is **not before the phone's clock as buddy read it right before the tap** - checks
+   it is gone and returns to the home screen. An app that does not pass (installed by something else, or
+   before the tap) is exported if it is there, and left on the phone with a note. **What this can not
+   tell apart:** if you install the same app through the Play Store by hand while buddy waits, it
+   looks exactly like buddy's own install and is treated as buddy's (buddy asked for an install of
+   that app; the check that it was not on the phone runs right before the tap, not after).
 
 **If buddy would not press anything:** the job ends with the reason. Below the rows the window offers
 **Continue anyway - I tap Install myself**: buddy opens the store's page, taps nothing at all, waits
@@ -162,12 +191,18 @@ you are responsible for complying with them (and with the app's licence).
 - **A pending note** (`fetch-pending.json` beside the settings) is written *before* the first tap and
   cleared after the verified uninstall. It names the phone by its serial **and** its Android ID, so
   two phones with the same serial do not mix up notes (buddy never clears another phone's note), and
-  it is updated under a lock, so two phones or two buddy windows lose no entry. If buddy dies in
-  between, the next time that phone connects it asks: **Remove it from the phone** or **Keep it** (you
-  may have installed it since).
+  it is updated under a lock, so two phones or two buddy windows lose no entry. It also holds the
+  phone's clock at the tap and the installed version. A damaged file is never read as empty and
+  written over: it is kept as `fetch-pending.json.corrupt` (the first free `.corrupt.N`), you are told,
+  and notes that can not be read are never dropped without a word. If buddy dies in between, the next
+  time that phone connects it asks: **Remove it from the phone** or **Keep it**. **Remove** applies the
+  same checks as the job: the same phone (Android ID), installed by the Play Store, not before the
+  recorded tap, the recorded version. If any fails it says **"This looks like a different install"**,
+  removes nothing, and offers a second, separate button (**Remove it anyway - it is not mine**).
 - The screen dump file on the phone (`/data/local/tmp/buddy-fetch-ui.xml`) is deleted after each read
   and at the job's start and end, and buddy never writes the dump's text to its log (it can hold your
-  account's name or address).
+  account's name or address). `info.json` is written whole (a temporary file renamed); a hidden
+  `.buddy-fetch-…` staging folder left by an earlier run is named in the log and never deleted.
 - A quit while a fetch runs asks first.
 - Never: purchases, lock bypass, credentials, a Play protocol. The tap is the only thing that makes
   the store install.

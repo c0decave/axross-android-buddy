@@ -13,8 +13,8 @@
 use std::path::PathBuf;
 
 use axross_android_buddy::playstore::{
-    self, Ctx, Foreground, Screen, Stop, classify, page_proof, parse_dump, parse_focus,
-    parse_resumed, redact,
+    self, Ctx, Foreground, Screen, Stop, classify, page_proof, page_proof_for, parse_dump,
+    parse_focus, parse_focus_full, parse_resumed, parse_resumed_full, redact,
 };
 
 const PKG: &str = "com.example.app";
@@ -105,6 +105,7 @@ fn fg(name: &str) -> Foreground {
         focus: parse_focus(
             "  mCurrentFocus=Window{9f u0 com.android.vending/com.google.android.finsky.activities.MainActivity}\n",
         ),
+        ..Default::default()
     }
 }
 
@@ -138,13 +139,82 @@ fn a_redacted_dump_has_no_name_and_no_address() {
     for secret in ["Jane", "Doe", "jane", "@example", "example.com"] {
         assert!(!r.contains(secret), "{secret} survived: {r}");
     }
-    // (the rest is intact: still a dump the classifier reads the same)
-    assert_eq!(parse_dump(&r).len(), parse_dump(&raw).len());
-    assert_eq!(
-        classify(&parse_dump(&r), &Ctx::new(PKG, false)),
-        classify(&parse_dump(&raw), &Ctx::new(PKG, false))
-    );
+    // (the structure is intact: the same nodes, ids and bounds)
+    let (a, b) = (parse_dump(&raw), parse_dump(&r));
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!((&x.id, &x.class, x.bounds), (&y.id, &y.class, y.bounds));
+    }
+    // (and the allow-list kept buddy's own words: the Install button)
+    assert!(r.contains("text=\"Install\""), "{r}");
     let _ = playstore::LAYOUT.header_reach;
+}
+
+// ---- dumpsys of Android 10 to 15 (hand-written shapes)
+
+fn user_fg(act: &str, win: &str) -> Foreground {
+    let mut fg = Foreground::default();
+    match parse_resumed_full(&fixture(act)) {
+        Ok(r) => {
+            fg.resumed = Some(r.pkg);
+            fg.resumed_user = r.user;
+            fg.intent_id = r.intent_id;
+        }
+        Err(e) => fg.unreadable = Some(e),
+    }
+    match parse_focus_full(&fixture(win)) {
+        Ok((u, p)) => {
+            fg.focus_user = u;
+            fg.focus = Some(p);
+        }
+        Err(e) => {
+            fg.unreadable.get_or_insert(e);
+        }
+    }
+    fg
+}
+
+#[test]
+fn every_android_version_shape_proves_the_page_for_the_current_user() {
+    for (act, win) in [
+        ("activities_a10.txt", "windows_a10.txt"),
+        ("activities_a13.txt", "windows_a15.txt"),
+        ("activities_a15.txt", "windows_a15.txt"),
+    ] {
+        let fg = user_fg(act, win);
+        assert!(page_proof_for(&fg, PKG, Some(0)).is_ok(), "{act}: {fg:?}");
+        assert!(page_proof_for(&fg, "com.example.other", Some(0)).is_err());
+        // (the same screen for another current user: no proof)
+        assert!(page_proof_for(&fg, PKG, Some(10)).is_err(), "{act}");
+    }
+}
+
+#[test]
+fn a_work_profile_store_is_no_proof_for_user_0() {
+    let fg = user_fg("activities_workprofile.txt", "windows_workprofile.txt");
+    assert_eq!((fg.resumed_user, fg.focus_user), (Some(10), Some(10)));
+    assert!(page_proof_for(&fg, PKG, Some(0)).is_err());
+    assert!(page_proof_for(&fg, PKG, Some(10)).is_ok());
+}
+
+#[test]
+fn several_displays_or_unknown_windows_are_no_proof() {
+    let e = parse_resumed_full(&fixture("activities_multidisplay.txt")).unwrap_err();
+    assert!(e.contains("several"), "{e}");
+    let e = parse_focus_full(&fixture("windows_multidisplay.txt")).unwrap_err();
+    assert!(e.contains("several"), "{e}");
+    // (one of them alone proves nothing: the other half is unreadable)
+    let fg = user_fg("activities_multidisplay.txt", "windows_a15.txt");
+    assert!(page_proof_for(&fg, PKG, Some(0)).is_err());
+    let fg = user_fg("activities_a13.txt", "windows_multidisplay.txt");
+    assert!(page_proof_for(&fg, PKG, Some(0)).is_err());
+    // (the notification shade has the focus: not the store)
+    let fg = user_fg("activities_a13.txt", "windows_shade.txt");
+    let e = page_proof_for(&fg, PKG, Some(0)).unwrap_err();
+    assert!(e.contains("NotificationShade"), "{e}");
+    // (nothing parseable at all)
+    assert!(parse_resumed_full("Can't find service: activity\n").is_err());
+    assert!(parse_focus_full("Can't find service: window\n").is_err());
 }
 
 #[test]
@@ -159,6 +229,13 @@ fn every_fixture_says_it_is_not_from_a_device() {
         "search_one_result.xml",
         "wrong_app.xml",
         "with_account.xml",
+        "activities_a10.txt",
+        "activities_a13.txt",
+        "activities_a15.txt",
+        "activities_multidisplay.txt",
+        "windows_a10.txt",
+        "windows_a15.txt",
+        "windows_multidisplay.txt",
     ] {
         assert!(fixture(n).contains("NOT captured from a device"), "{n}");
     }

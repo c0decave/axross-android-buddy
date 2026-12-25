@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 
 use axross_android_buddy::appbatch::RowState;
 use axross_android_buddy::fetchapk::{
-    self, Exported, FetchError, FetchEv, Pending, Request, Timing, export_installed, iso_utc,
+    self, Exported, FetchError, FetchEv, Pending, Request, Settle, Timing, export_installed,
+    iso_utc,
 };
 use buddy_adb::{Adb, Cancel, Ctl, Server, Transport};
 use buddy_device::Device;
@@ -939,7 +940,7 @@ fn leftovers_are_offered_and_settled() {
     assert_eq!(left[0].package, APP);
     assert_eq!(left[0].buddy, env!("CARGO_PKG_VERSION"));
     // "keep": the app stays, the note goes
-    let msg = fetchapk::resolve_leftover(&t.dev, &journal, &left[0], false).unwrap();
+    let msg = fetchapk::resolve_leftover(&t.dev, &journal, &left[0], Settle::Forget).unwrap();
     assert!(msg.contains("stays"), "{msg}");
     assert!(t.installed(APP));
     assert!(fetchapk::leftovers(&journal, "x", "").is_empty());
@@ -948,17 +949,25 @@ fn leftovers_are_offered_and_settled() {
         1,
         "another phone's note is not touched"
     );
-    // "remove"
-    fetchapk::journal_add(&journal, "x", "", APP).unwrap();
-    let p = fetchapk::leftovers(&journal, "x", "").remove(0);
-    let msg = fetchapk::resolve_leftover(&t.dev, &journal, &p, true).unwrap();
+    // "remove": the note says what buddy's tap was (the phone's clock before
+    // it) and the phone says the store installed it after that
+    let id = t.with_phone(|p| p.android_id.clone());
+    t.with_phone(|p| {
+        p.installers
+            .insert(APP.into(), "com.android.vending".into());
+    });
+    fetchapk::journal_add(&journal, "x", &id, APP).unwrap();
+    fetchapk::journal_tapped(&journal, "x", &id, APP, "2020-06-01 12:00:00").unwrap();
+    let p = fetchapk::leftovers(&journal, "x", &id).remove(0);
+    assert_eq!(p.tapped_at.as_deref(), Some("2020-06-01 12:00:00"));
+    let msg = fetchapk::resolve_leftover(&t.dev, &journal, &p, Settle::Remove).unwrap();
     assert!(msg.contains("removed"), "{msg}");
     assert!(!t.installed(APP));
     assert!(fetchapk::leftovers(&journal, "x", "").is_empty());
     // not on the phone any more: the note just goes
     fetchapk::journal_add(&journal, "x", "", APP).unwrap();
     let p = fetchapk::leftovers(&journal, "x", "").remove(0);
-    let msg = fetchapk::resolve_leftover(&t.dev, &journal, &p, true).unwrap();
+    let msg = fetchapk::resolve_leftover(&t.dev, &journal, &p, Settle::Remove).unwrap();
     assert!(msg.contains("not on the phone"), "{msg}");
     assert!(fetchapk::leftovers(&journal, "x", "").is_empty());
 }
@@ -1409,7 +1418,7 @@ fn twin_phones_have_their_own_notes() {
     assert!(u.iter().all(|p| !p.surely("SAME", "")));
     // (B's note about an app on THIS phone is not settled by this phone)
     let theirs = fetchapk::leftovers(&j, "SAME", "id-b").remove(0);
-    let r = fetchapk::resolve_leftover(&t.dev, &j, &theirs, true);
+    let r = fetchapk::resolve_leftover(&t.dev, &j, &theirs, Settle::RemoveEvenIfDifferent);
     assert!(r.is_err(), "{r:?}");
     assert_eq!(
         fetchapk::leftovers(&j, "SAME", "id-b").len(),
@@ -1711,4 +1720,541 @@ fn the_zip_limits_are_checked_with_the_headers() {
             .unwrap_err()
             .contains("name")
     );
+}
+
+// ======================================================================
+// The confirmation review's findings (N-1 ... N-13), one test each.
+
+const SUCCESSOR: &str = "org.example.successor";
+
+fn dest_is_empty(t: &T) -> bool {
+    std::fs::read_dir(t.dir.join("out"))
+        .map(|d| d.count() == 0)
+        .unwrap_or(true)
+}
+
+// ---- N-1: the page was not the requested app's
+
+#[test]
+fn a_redirect_to_a_successor_app_is_removed_reported_and_not_exported() {
+    let t = setup("FETCHN1A", store_phone("en"));
+    // (the page looks like APP's, its Install lands another app)
+    put(&t, APP, StoreApp::free(vec![]));
+    let lands = t.apks(SUCCESSOR, 9, &[]);
+    t.play(|p| {
+        p.redirects.insert(APP.into(), (SUCCESSOR.into(), lands));
+    });
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    let e = r[0].as_ref().unwrap_err().to_string();
+    assert!(
+        e.contains("WRONG APP") && e.contains(SUCCESSOR) && e.contains("removed"),
+        "{e}"
+    );
+    assert!(e.contains("nothing was exported"), "{e}");
+    // (removed again, never exported, nothing of it left, the note gone)
+    assert!(!t.installed(SUCCESSOR) && !t.installed(APP));
+    t.play(|p| assert_eq!(p.uninstalled, [SUCCESSOR]));
+    assert!(dest_is_empty(&t), "nothing exported as the requested app");
+    assert!(journal_empty(&t));
+    assert!(logs(&evs).contains("WRONG APP"), "{}", logs(&evs));
+    assert_safe(&t, APP);
+}
+
+#[test]
+fn a_wrong_app_that_cannot_be_removed_stays_in_the_journal_and_is_said() {
+    let t = setup("FETCHN1B", store_phone("en"));
+    put(&t, APP, StoreApp::free(vec![]));
+    let lands = t.apks(SUCCESSOR, 9, &[]);
+    t.play(|p| {
+        p.redirects.insert(APP.into(), (SUCCESSOR.into(), lands));
+    });
+    t.with_phone(|p| {
+        p.uninstall_fails.insert(SUCCESSOR.into());
+    });
+    let e = t.one(&t.req(&[APP])).unwrap_err().to_string();
+    assert!(
+        e.contains("STILL ON THE PHONE") && e.contains(SUCCESSOR),
+        "{e}"
+    );
+    assert!(
+        !e.contains(&format!("remove {APP} from the phone yourself")),
+        "{e}"
+    );
+    assert!(t.installed(SUCCESSOR));
+    // (never an unjournaled install: the note names it, with the tap's time)
+    let id = t.with_phone(|p| p.android_id.clone());
+    let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", &id);
+    let n = left
+        .iter()
+        .find(|p| p.package == SUCCESSOR)
+        .expect("a note");
+    assert!(n.tapped_at.is_some(), "{n:?}");
+    assert!(dest_is_empty(&t));
+}
+
+#[test]
+fn another_package_that_the_store_did_not_install_is_left_alone() {
+    let t = setup("FETCHN1C", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 60;
+    put(&t, APP, app);
+    put(&t, SUCCESSOR, StoreApp::free(t.apks(SUCCESSOR, 2, &[])));
+    // (an adb install of another app while the download runs: no installer)
+    t.play(|p| p.foreign_install = Some((5, SUCCESSOR.into())));
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    assert!(r[0].is_ok(), "{}", say(&r[0]));
+    assert!(t.installed(SUCCESSOR), "not buddy's: left");
+    t.play(|p| assert_eq!(p.uninstalled, [APP]));
+    assert!(
+        logs(&evs).contains("did not install") && logs(&evs).contains(SUCCESSOR),
+        "{}",
+        logs(&evs)
+    );
+    assert!(journal_empty(&t));
+}
+
+// ---- N-3: the focus right before and right after the tap
+
+#[test]
+fn a_focus_that_moves_just_before_the_tap_stops_it() {
+    let t = setup("FETCHN3A", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    // (every read of the focus from the fifth on: another window - the
+    // first four are the two looks of the proof and of the last look)
+    t.play(|p| p.focus_steal_at = Some(5));
+    let r = t.one(&t.req(&[APP]));
+    assert!(
+        matches!(&r, Err(FetchError::Refused(m)) if m.contains("focus moved")),
+        "{}",
+        say(&r)
+    );
+    t.play(|p| assert!(p.taps.is_empty(), "{:?}", p.taps));
+    assert!(!t.installed(APP));
+    assert!(journal_empty(&t));
+}
+
+#[test]
+fn a_focus_that_leaves_the_store_right_after_the_tap_ends_the_job_clean() {
+    let t = setup("FETCHN3B", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 1_000_000;
+    put(&t, APP, app);
+    t.play(|p| p.focus_steal_at = Some(6));
+    let r = t.one(&t.req(&[APP]));
+    assert!(
+        matches!(&r, Err(FetchError::Failed(m)) if m.contains("right after the tap")),
+        "{}",
+        say(&r)
+    );
+    t.play(|p| {
+        assert_eq!(p.taps.len(), 1, "no second tap");
+        assert!(p.force_stops >= 1, "the store's download was ended");
+    });
+    assert!(!t.installed(APP));
+    assert!(journal_empty(&t));
+}
+
+// ---- N-4: the confirm sheet
+
+#[test]
+fn a_confirm_sheet_with_price_text_that_is_not_a_button_is_never_confirmed() {
+    for (n, text) in [
+        ("FETCHN4A", "US$4.99/month after the free trial"),
+        ("FETCHN4B", "Start your free trial, then billed monthly"),
+        ("FETCHN4C", "Jetzt abonnieren"),
+    ] {
+        let t = setup(n, store_phone("en"));
+        let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+        app.sheet = Some(Sheet::GotItWith(text.into()));
+        put(&t, APP, app);
+        let r = t.one(&t.req(&[APP]));
+        assert!(
+            matches!(&r, Err(FetchError::Refused(m)) if m.contains("not free") || m.contains("asks")),
+            "{text}: {}",
+            say(&r)
+        );
+        t.play(|p| {
+            assert_eq!(p.taps.len(), 1, "{text}: only the Install: {:?}", p.taps);
+            assert_eq!(p.purchases, 0);
+        });
+        assert!(!t.installed(APP), "{text}");
+        assert!(journal_empty(&t), "{text}");
+        assert_safe(&t, APP);
+    }
+}
+
+#[test]
+fn a_plain_got_it_sheet_is_still_answered_once() {
+    let t = setup("FETCHN4D", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.sheet = Some(Sheet::GotItWith("Your download starts now".into()));
+    put(&t, APP, app);
+    let r = t.one(&t.req(&[APP]));
+    assert!(r.is_ok(), "{}", say(&r));
+    t.play(|p| assert_eq!(p.taps.len(), 2));
+}
+
+// ---- N-5: only an install after the tap is buddy's
+
+#[test]
+fn an_install_older_than_the_tap_is_not_buddys_to_remove() {
+    let t = setup("FETCHN5A", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    // (the store's delivery shows an install time before the tap: an
+    // update of a copy that was there, a restore)
+    t.play(|p| p.install_time_override = Some("2020-01-01 00:00:00".into()));
+    let r = t.one(&t.req(&[APP]));
+    let x = r.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        x.notes.iter().any(|n| n.contains("not provably buddy's")),
+        "{:?}",
+        x.notes
+    );
+    assert!(x.dir.join("base.apk").exists(), "exported all the same");
+    assert!(t.installed(APP), "left on the phone");
+    t.play(|p| assert!(p.uninstalled.is_empty()));
+    assert!(journal_empty(&t));
+}
+
+#[test]
+fn the_note_carries_the_phones_clock_at_the_tap() {
+    let t = setup("FETCHN5B", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 1_000_000;
+    put(&t, APP, app);
+    t.with_phone(|p| {
+        p.uninstall_fails.insert(APP.into());
+    });
+    // (the install lands late, the uninstall fails: the note stays)
+    let h = when_tapped(&t, 1, {
+        let phone = t.f.phone(t.id);
+        move || {
+            let mut p = phone.lock().unwrap();
+            p.play.as_mut().unwrap().pending.as_mut().unwrap().1 = 1;
+        }
+    });
+    let _ = t.one(&t.req(&[APP]));
+    h.join().unwrap();
+    let id = t.with_phone(|p| p.android_id.clone());
+    let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", &id);
+    let at = left[0].tapped_at.clone().expect("the tap's time");
+    assert!(at.len() == 19 && at.starts_with("20"), "{at}");
+    assert_eq!(left[0].version_code, Some(3));
+}
+
+// ---- N-6: the leftover path has the same checks
+
+#[test]
+fn a_leftover_of_a_foreign_install_is_not_removed_without_a_second_step() {
+    let t = setup("FETCHN6", store_phone("en"));
+    let journal = t.dir.join("fetch-pending.json");
+    let id = t.with_phone(|p| p.android_id.clone());
+    let apks = t.apks(APP, 4, &[]);
+    t.with_phone(|p| p.install_now(apks).unwrap());
+    let remove = |p: &Pending| fetchapk::resolve_leftover(&t.dev, &journal, p, Settle::Remove);
+    let note = |tap: Option<&str>, ver: Option<u64>| -> Pending {
+        fetchapk::journal_add(&journal, "x", &id, APP).unwrap();
+        if let Some(t) = tap {
+            fetchapk::journal_tapped(&journal, "x", &id, APP, t).unwrap();
+        }
+        let mut p = fetchapk::leftovers(&journal, "x", &id)
+            .into_iter()
+            .find(|p| p.android_id == id)
+            .unwrap();
+        p.version_code = ver;
+        p
+    };
+    // 1. the user's own adb install (no installer): different
+    let p = note(Some("2020-01-01 00:00:00"), None);
+    let e = remove(&p).unwrap_err();
+    assert!(
+        e.starts_with(fetchapk::DIFFERENT_INSTALL) && e.contains("not by the Play Store"),
+        "{e}"
+    );
+    assert!(t.installed(APP), "nothing removed");
+    assert_eq!(
+        fetchapk::leftovers(&journal, "x", &id).len(),
+        1,
+        "the note stays"
+    );
+    // 2. the store's, but before the tap the note names: different
+    t.with_phone(|p| {
+        p.installers
+            .insert(APP.into(), "com.android.vending".into());
+    });
+    let p = note(Some("2199-01-01 00:00:00"), None);
+    let e = remove(&p).unwrap_err();
+    assert!(
+        e.starts_with(fetchapk::DIFFERENT_INSTALL) && e.contains("before buddy's tap"),
+        "{e}"
+    );
+    assert!(t.installed(APP));
+    // 3. a note that never reached the tap: different
+    let p = note(None, None);
+    let e = remove(&p).unwrap_err();
+    assert!(e.contains("never got as far as the tap"), "{e}");
+    assert!(t.installed(APP));
+    // 4. the version is not the recorded one: different
+    let p = note(Some("2020-01-01 00:00:00"), Some(99));
+    let e = remove(&p).unwrap_err();
+    assert!(e.contains("version"), "{e}");
+    assert!(t.installed(APP));
+    // 5. a note without the phone's identity: different
+    fetchapk::journal_add(&journal, "x", "", APP).unwrap();
+    fetchapk::journal_tapped(&journal, "x", "", APP, "2020-01-01 00:00:00").unwrap();
+    let p = fetchapk::leftovers(&journal, "x", "")
+        .into_iter()
+        .find(|p| p.android_id.is_empty())
+        .unwrap();
+    let e = remove(&p).unwrap_err();
+    assert!(e.contains("identity"), "{e}");
+    assert!(t.installed(APP));
+    // the second, explicit step removes it
+    let p = note(None, None);
+    let m =
+        fetchapk::resolve_leftover(&t.dev, &journal, &p, Settle::RemoveEvenIfDifferent).unwrap();
+    assert!(m.contains("removed"), "{m}");
+    assert!(!t.installed(APP));
+    // and the matching one goes in the first
+    let apks = t.apks(APP, 4, &[]);
+    t.with_phone(|p| p.install_now(apks).unwrap());
+    let p = note(Some("2020-01-01 00:00:00"), Some(4));
+    let m = remove(&p).unwrap();
+    assert!(m.contains("removed"), "{m}");
+    assert!(!t.installed(APP));
+}
+
+// ---- N-9: the debug dumps
+
+#[test]
+fn the_debug_dumps_keep_no_home_screen_and_no_text_but_buddys_labels() {
+    let t = setup("FETCHN9", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.sheet = Some(Sheet::GotItWith("Your download starts now".into()));
+    put(&t, APP, app);
+    t.play(|p| p.account = Some(("Jane Doe".into(), "jane.doe@example.com".into())));
+    let mut req = t.req(&[APP]);
+    req.debug_dumps = Some(t.dir.join("dbg"));
+    let r = t.one(&req);
+    assert!(r.is_ok(), "{}", say(&r));
+    let mut seen = 0;
+    for d in std::fs::read_dir(t.dir.join("dbg")).unwrap() {
+        for f in std::fs::read_dir(d.unwrap().path()).unwrap() {
+            let f = f.unwrap();
+            let name = f.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains("before"),
+                "the home screen's dump was saved: {name}"
+            );
+            let text = std::fs::read_to_string(f.path()).unwrap();
+            seen += 1;
+            assert!(!text.contains("launcher"), "another app's screen in {name}");
+            for secret in ["Jane", "Doe", "jane.doe", "@example", "download starts"] {
+                assert!(!text.contains(secret), "{secret} in {name}");
+            }
+        }
+    }
+    assert!(seen >= 3, "dumps were saved: {seen}");
+}
+
+#[test]
+fn a_payment_sheet_is_not_written_into_a_debug_dump() {
+    let t = setup("FETCHN9B", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.sheet = Some(Sheet::Payment);
+    put(&t, APP, app);
+    let mut req = t.req(&[APP]);
+    req.debug_dumps = Some(t.dir.join("dbg"));
+    let r = t.one(&req);
+    assert!(r.is_err());
+    let pay = play::labels("en").payment;
+    let mut files = 0;
+    for d in std::fs::read_dir(t.dir.join("dbg")).unwrap() {
+        for f in std::fs::read_dir(d.unwrap().path()).unwrap() {
+            let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            files += 1;
+            assert!(!text.contains(pay), "the payment text was saved: {text}");
+        }
+    }
+    assert!(files > 0);
+}
+
+// ---- N-11: a note that cannot be cleared
+
+#[test]
+fn a_note_that_cannot_be_cleared_is_a_note_not_a_leftover_app() {
+    let t = setup("FETCHN11", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 1_000_000;
+    put(&t, APP, app);
+    let lock = t.dir.join("fetch-pending.json.lock");
+    let phone = t.f.phone(t.id);
+    // (the download ends a moment after the tap; before it, the lock file
+    // becomes a directory: the journal can no longer be locked, so the
+    // note can no longer be cleared)
+    let h = when_tapped(&t, 1, move || {
+        let _ = std::fs::remove_file(&lock);
+        let _ = std::fs::create_dir(&lock);
+        phone
+            .lock()
+            .unwrap()
+            .play
+            .as_mut()
+            .unwrap()
+            .pending
+            .as_mut()
+            .unwrap()
+            .1 = 1;
+    });
+    let r = t.one(&t.req(&[APP]));
+    h.join().unwrap();
+    let x = r.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        x.notes.iter().any(|n| n.contains("could not be cleared")),
+        "{:?}",
+        x.notes
+    );
+    assert!(
+        !t.installed(APP),
+        "the app is gone, and it is not said to be still there"
+    );
+    assert!(x.dir.join("base.apk").exists());
+}
+
+// ---- N-12: a damaged journal
+
+#[test]
+fn a_damaged_journal_is_kept_and_other_notes_are_not_dropped_silently() {
+    let d = std::env::temp_dir().join(format!("buddy-fetch-corrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let j = d.join("fetch-pending.json");
+    // 1. not JSON: set aside whole, a warning, a fresh note written
+    std::fs::write(&j, b"{ this is not json").unwrap();
+    let (l, w) = fetchapk::leftovers_checked(&j, "s", "");
+    assert!(
+        l.is_empty() && w.as_deref().is_some_and(|w| w.contains(".corrupt")),
+        "{w:?}"
+    );
+    assert_eq!(
+        std::fs::read(d.join("fetch-pending.json.corrupt")).unwrap(),
+        b"{ this is not json"
+    );
+    assert!(!j.exists());
+    // 2. one good note and one unreadable: both kept in a copy, the good
+    // one carried on, a warning
+    std::fs::write(
+        &j,
+        br#"[{"serial":"s","package":"org.example.good","started":5},{"serial":"s","package":"../bad","started":5}]"#,
+    )
+    .unwrap();
+    let w = fetchapk::journal_add(&j, "s", "", APP).unwrap();
+    assert!(w.is_some_and(|w| w.contains("could not be read")));
+    let now = fetchapk::leftovers(&j, "s", "");
+    assert_eq!(now.len(), 2, "{now:?}");
+    assert!(
+        d.join("fetch-pending.json.corrupt.1").exists(),
+        "the first .corrupt is never overwritten"
+    );
+    assert!(
+        std::fs::read_to_string(d.join("fetch-pending.json.corrupt.1"))
+            .unwrap()
+            .contains("../bad")
+    );
+    // 3. a full journal refuses a new note instead of dropping an old one
+    let _ = std::fs::remove_file(&j);
+    for k in 0..64 {
+        fetchapk::journal_add(&j, "s", "", &format!("org.example.p{k}")).unwrap();
+    }
+    assert!(fetchapk::journal_add(&j, "s", "", APP).is_err());
+    assert_eq!(fetchapk::leftovers(&j, "s", "").len(), 64);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- N-13: the export's files
+
+#[test]
+fn info_json_is_written_whole_and_stale_staging_is_said() {
+    let t = setup("FETCHN13", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    let req = t.req(&[APP]);
+    std::fs::create_dir_all(req.dest.join(".buddy-fetch-old-run")).unwrap();
+    let (r, evs) = t.run(&req, &Cancel::new());
+    let x = r[0].as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(x.dir.join("info.json").is_file());
+    assert!(!x.dir.join("info.json.tmp").exists());
+    assert!(
+        logs(&evs).contains(".buddy-fetch-old-run"),
+        "{}",
+        logs(&evs)
+    );
+    assert!(
+        req.dest.join(".buddy-fetch-old-run").exists(),
+        "never deleted"
+    );
+}
+
+// ---- N-2 / N-8: what the phone's own words say
+
+#[test]
+fn package_facts_read_android_10_to_15_and_nothing_else() {
+    let dump = |first: &str, extra: &str| {
+        format!(
+            "Activity Resolver Table:\n  Non-Data Actions:\n      android.intent.action.MAIN:\n        1 org.example.other/.Main\n\nPackages:\n  Package [org.example.other] (1111):\n    userId=10001\n    versionCode=1 minSdk=26 targetSdk=33\n    firstInstallTime=2019-01-01 00:00:00\n    lastUpdateTime=2019-01-01 00:00:00\n    installerPackageName=com.other.store\n  Package [{APP}] (aaaa):\n    userId=10200\n    versionCode=12 minSdk=26 targetSdk=34\n    versionName=1.2\n    firstInstallTime={first}\n    lastUpdateTime={first}\n    installerPackageName=com.android.vending\n    User 0: ceDataInode=5 installed=true\n      firstInstallTime=2001-01-01 00:00:00\n{extra}\nHidden system packages:\n  Package [{APP}] (bbbb):\n    versionCode=1\n    firstInstallTime=2018-01-01 00:00:00\n"
+        )
+    };
+    let f = fetchapk::parse_package_facts(&dump("2026-12-25 10:30:05", ""), APP).unwrap();
+    assert_eq!(f.version_code, Some(12));
+    assert_eq!(f.installer.as_deref(), Some("com.android.vending"));
+    assert_eq!(
+        f.first_install,
+        fetchapk::parse_phone_time("2026-12-25 10:30:05")
+    );
+    assert_eq!(f.first_install, f.installed_at());
+    // (a fraction of a second, and the ISO form of some builds)
+    let f = fetchapk::parse_package_facts(&dump("2026-12-25 10:30:05.123", ""), APP).unwrap();
+    assert!(f.first_install.is_some());
+    let f = fetchapk::parse_package_facts(&dump("2026-12-25T10:30:05", ""), APP).unwrap();
+    assert!(f.first_install.is_some());
+    // (a time that does not parse is no time: no proof)
+    let f = fetchapk::parse_package_facts(&dump("yesterday", ""), APP).unwrap();
+    assert_eq!(f.first_install, None);
+    // (a package that is not there)
+    assert!(fetchapk::parse_package_facts("Unable to find package: x\n", APP).is_none());
+    assert!(
+        fetchapk::parse_package_facts(&dump("2026-12-25 10:30:05", ""), "org.example.nope")
+            .is_none()
+    );
+    // (the other package's lines are never read as this one's)
+    let f = fetchapk::parse_package_facts(&dump("2026-12-25 10:30:05", ""), "org.example.other")
+        .unwrap();
+    assert_eq!(f.installer.as_deref(), Some("com.other.store"));
+    assert_eq!(f.version_code, Some(1));
+}
+
+#[test]
+fn phone_times_compare_in_the_phones_own_clock() {
+    let a = fetchapk::parse_phone_time("2026-12-25 10:30:05").unwrap();
+    let b = fetchapk::parse_phone_time("2026-12-25 10:30:06").unwrap();
+    assert_eq!(b - a, 1);
+    assert_eq!(fetchapk::fmt_phone_time(a), "2026-12-25 10:30:05");
+    assert_eq!(fetchapk::parse_phone_time("1970-01-01 00:00:00"), Some(0));
+    for bad in [
+        "",
+        "2026-12-25",
+        "2026-13-25 10:00:00",
+        "2026-12-25 25:00:00",
+        "x y",
+        "2026-12-25 10:00",
+    ] {
+        assert_eq!(fetchapk::parse_phone_time(bad), None, "{bad}");
+    }
+    // (the package list: with and without the installer column)
+    let m = fetchapk::parse_packages_i(
+        "package:org.example.a  installer=com.android.vending\npackage:org.example.b  installer=null\npackage:org.example.c\ngarbage\npackage:../x  installer=y\n",
+    );
+    assert_eq!(m.len(), 3);
+    assert_eq!(m["org.example.a"].as_deref(), Some("com.android.vending"));
+    assert_eq!(m["org.example.b"], None);
+    assert_eq!(m["org.example.c"], None);
 }

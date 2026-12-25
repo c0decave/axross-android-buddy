@@ -826,6 +826,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             sink.out(format!("{now}\n").as_bytes())?;
             Ok(0)
         }
+        "date" if args.first().map(|a| a.as_slice()) == Some(b"+%Y-%m-%d %H:%M:%S") => {
+            sink.out(format!("{}\n", crate::phone::local_now_text()).as_bytes())?;
+            Ok(0)
+        }
         "screenrecord" => {
             let path = operands(args).into_iter().last();
             std::thread::sleep(Duration::from_millis(300));
@@ -1248,11 +1252,21 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 .get(&name)
                 .map(|a| a.users.clone())
                 .unwrap_or_else(|| vec![0]);
+            let first = p
+                .install_times
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| "2020-01-01 00:00:00".into());
+            let installer = p.installers.get(&name).cloned();
             drop(p);
             let mut t = format!(
-                "Packages:\n  Package [{}] (fake):\n    userId={}\n    versionCode={} minSdk=26 targetSdk=35\n    versionName={}\n    requested permissions:\n",
+                "Packages:\n  Package [{}] (fake):\n    userId={}\n    versionCode={} minSdk=26 targetSdk=35\n    versionName={}\n    firstInstallTime={first}\n    lastUpdateTime={first}\n",
                 pkg.name, pkg.uid, pkg.version_code, pkg.version_name
             );
+            if let Some(i) = installer {
+                t.push_str(&format!("    installerPackageName={i}\n"));
+            }
+            t.push_str("    requested permissions:\n");
             for (n, _) in &pkg.runtime {
                 t.push_str(&format!("      {n}\n"));
             }

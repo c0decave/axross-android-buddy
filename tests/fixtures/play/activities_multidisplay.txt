@@ -1,0 +1,12 @@
+# hand-written to the shape of Android 13 (two displays)'s dumpsys, NOT captured from a device
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  * Task{b1 #12 type=standard A=10100:com.android.vending U=0 visible=true}
+    * Hist  #0: ActivityRecord{1a2b3c u0 com.android.vending/com.google.android.finsky.activities.MainActivity t12}
+        intent={act=android.intent.action.VIEW dat=market://details?id=com.example.app flg=0x14000000 pkg=com.android.vending cmp=com.android.vending/com.google.android.finsky.activities.MainActivity}
+  ResumedActivity: ActivityRecord{1a2b3c u0 com.android.vending/com.google.android.finsky.activities.MainActivity t12}
+Display #2 (activities from top to bottom):
+  * Task{c2 #20 type=standard A=10200:com.other.player U=0 visible=true}
+    * Hist  #0: ActivityRecord{77ff u0 com.other.player/.PlayerActivity t20}
+        intent={act=android.intent.action.MAIN cmp=com.other.player/.PlayerActivity}
+  ResumedActivity: ActivityRecord{77ff u0 com.other.player/.PlayerActivity t20}

@@ -1,0 +1,3 @@
+# hand-written to the shape of Android 13's dumpsys, NOT captured from a device
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  mCurrentFocus=Window{c0 u0 NotificationShade}

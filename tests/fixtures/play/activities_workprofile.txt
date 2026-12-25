@@ -1,0 +1,18 @@
+# hand-written to the shape of Android 13's dumpsys, NOT captured from a device
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+Display #0 (activities from top to bottom):
+  * Task{b1 #12 type=standard A=10100:com.android.vending U=10 visible=true mode=fullscreen translucent=false sz=2}
+    mLastNonFullscreenBounds=null
+    * Hist  #1: ActivityRecord{1a2b3c u10 com.android.vending/com.google.android.finsky.activities.MainActivity t12}
+        packageName=com.android.vending processName=com.android.vending
+        launchedFromUid=2000 launchedFromPackage=com.android.shell userId=0
+        intent={act=android.intent.action.VIEW dat=market://details?id=com.example.app flg=0x14000000 pkg=com.android.vending cmp=com.android.vending/com.google.android.finsky.activities.MainActivity}
+        frontOfTask=true taskAffinity=com.android.vending
+    * Hist  #0: ActivityRecord{44aa u0 com.android.launcher3/.Launcher t1}
+        packageName=com.android.launcher3 processName=com.android.launcher3
+        intent={act=android.intent.action.MAIN cat=[android.intent.category.HOME] cmp=com.android.launcher3/.Launcher}
+  ResumedActivity: ActivityRecord{1a2b3c u10 com.android.vending/com.google.android.finsky.activities.MainActivity t12}
+  mLastPausedActivity: ActivityRecord{44aa u0 com.android.launcher3/.Launcher t1}
+
+ mFocusedApp=ActivityRecord{1a2b3c u10 com.android.vending/com.google.android.finsky.activities.MainActivity t12}
+  topResumedActivity=ActivityRecord{1a2b3c u10 com.android.vending/com.google.android.finsky.activities.MainActivity t12}

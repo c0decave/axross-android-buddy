@@ -295,22 +295,22 @@ pub static LANGS: &[Lang] = &[
     lang!("de"; ["installieren"]; ["öffnen"]; ["deinstallieren"]; ["aktualisieren"]; ["kaufen", "abonnieren", "mieten"];
         ["anmelden", "einloggen", "konto hinzufügen"]; ["verstanden", "weiter"];
         ["nicht kompatibel", "inkompatibel"]; ["in deinem land nicht verfügbar", "nicht in deinem land", "element wurde nicht gefunden"];
-        ["alter bestätigen", "bestätige dein alter", "bestätigen sie ihr alter", "altersüberprüfung", "altersprüfung", "eltern"];
+        ["alter bestätigen", "bestätige dein alter", "bestätigen sie ihr alter", "altersüberprüfung", "altersprüfung", "eltern*"];
         ["zahlungsmethode", "karte hinzufügen"]; ["zulassen", "bei verwendung der app"]),
     lang!("es"; ["instalar"]; ["abrir"]; ["desinstalar"]; ["actualizar"]; ["comprar", "suscribirse", "alquilar"];
         ["iniciar sesión", "acceder", "añadir cuenta"]; ["entendido", "continuar"];
         ["no es compatible", "incompatible"]; ["no está disponible en tu país", "no disponible en tu país", "elemento no encontrado"];
-        ["verifica tu edad", "verificación de edad", "control parental", "padre"];
+        ["verifica tu edad", "verificación de edad", "control parental", "padre*"];
         ["forma de pago", "método de pago", "añadir tarjeta"]; ["permitir", "mientras la app esté en uso"]),
     lang!("fr"; ["installer"]; ["ouvrir"]; ["désinstaller"]; ["mettre à jour"]; ["acheter", "s'abonner", "louer"];
         ["se connecter", "connexion", "ajouter un compte"]; ["compris", "continuer"];
         ["n'est pas compatible", "incompatible"]; ["pas disponible dans votre pays", "indisponible dans votre pays", "élément introuvable"];
-        ["vérifiez votre âge", "vérification de l'âge", "contrôle parental", "parent"];
+        ["vérifiez votre âge", "vérification de l'âge", "contrôle parental", "parent*"];
         ["mode de paiement", "ajouter une carte"]; ["autoriser", "lorsque l'application est active"]),
     lang!("it"; ["installa"]; ["apri"]; ["disinstalla"]; ["aggiorna"]; ["acquista", "abbonati", "noleggia", "compra"];
         ["accedi", "aggiungi account"]; ["ok, capito", "capito", "continua"];
         ["non è compatibile", "incompatibile"]; ["non è disponibile nel tuo paese", "non disponibile nel tuo paese", "elemento non trovato"];
-        ["verifica la tua età", "verifica dell'età", "controllo genitori", "genitore"];
+        ["verifica la tua età", "verifica dell'età", "controllo genitori", "genitore*"];
         ["metodo di pagamento", "aggiungi una carta"]; ["consenti", "mentre l'app è in uso"]),
     lang!("pt"; ["instalar"]; ["abrir"]; ["desinstalar"]; ["atualizar", "actualizar"]; ["comprar", "assinar", "alugar"];
         ["fazer login", "iniciar sessão", "entrar", "adicionar conta"]; ["entendi", "continuar", "percebi"];
@@ -320,32 +320,32 @@ pub static LANGS: &[Lang] = &[
     lang!("nl"; ["installeren"]; ["openen"]; ["deïnstalleren", "verwijderen"]; ["updaten", "bijwerken"]; ["kopen", "abonneren", "huren"];
         ["inloggen", "aanmelden", "account toevoegen"]; ["begrepen", "doorgaan"];
         ["niet compatibel", "incompatibel"]; ["niet beschikbaar in je land", "niet beschikbaar in uw land", "item niet gevonden"];
-        ["verifieer je leeftijd", "leeftijdsverificatie", "ouderlijk toezicht", "ouder"];
+        ["verifieer je leeftijd", "leeftijdsverificatie", "ouderlijk toezicht", "ouder*"];
         ["betaalmethode", "kaart toevoegen"]; ["toestaan", "tijdens gebruik van de app"]),
     lang!("pl"; ["zainstaluj"]; ["otwórz"]; ["odinstaluj"]; ["zaktualizuj", "aktualizuj"]; ["kup", "subskrybuj", "wypożycz"];
         ["zaloguj się", "zaloguj", "dodaj konto"]; ["rozumiem", "dalej", "kontynuuj"];
-        ["nie jest zgodn", "niezgodn"]; ["niedostępn", "nie znaleziono"];
-        ["zweryfikuj swój wiek", "weryfikacja wieku", "kontrola rodzicielska", "rodzic"];
+        ["nie jest zgodn*", "niezgodn*"]; ["niedostępn*", "nie znaleziono"];
+        ["zweryfikuj swój wiek", "weryfikacja wieku", "kontrola rodzicielska", "rodzic*"];
         ["metodę płatności", "metoda płatności", "dodaj kartę"]; ["zezwól", "podczas korzystania z aplikacji"]),
     lang!("sv"; ["installera"]; ["öppna"]; ["avinstallera"]; ["uppdatera"]; ["köp", "prenumerera", "hyr"];
         ["logga in", "lägg till konto"]; ["uppfattat", "fortsätt"];
         ["inte kompatibel", "inkompatibel"]; ["inte tillgänglig i ditt land", "objektet hittades inte"];
-        ["bekräfta din ålder", "åldersverifiering", "föräldrakontroll", "förälder"];
+        ["bekräfta din ålder", "åldersverifiering", "föräldrakontroll", "förälder*"];
         ["betalningsmetod", "lägg till kort"]; ["tillåt", "när appen används"]),
     lang!("nb"; ["installer"]; ["åpne"]; ["avinstaller"]; ["oppdater"]; ["kjøp", "abonner", "lei"];
         ["logg på", "logg inn", "legg til konto"]; ["greit", "fortsett", "forstått"];
         ["ikke kompatibel", "inkompatibel"]; ["ikke tilgjengelig i landet ditt", "fant ikke elementet"];
-        ["bekreft alderen", "aldersbekreftelse", "foreldrekontroll", "forelder"];
+        ["bekreft alderen", "aldersbekreftelse", "foreldrekontroll", "forelder*"];
         ["betalingsmetode", "legg til kort"]; ["tillat", "når appen er i bruk"]),
     lang!("ru"; ["установить"]; ["открыть"]; ["удалить"]; ["обновить"]; ["купить", "подписаться", "взять напрокат"];
         ["войти", "добавить аккаунт"]; ["понятно", "продолжить", "далее"];
-        ["не поддерживается", "несовместим"]; ["недоступн", "не найден"];
-        ["подтвердите возраст", "проверка возраста", "родительск"];
+        ["не поддерживается", "несовместим*"]; ["недоступн*", "не найден*"];
+        ["подтвердите возраст", "проверка возраста", "родительск*"];
         ["способ оплаты", "добавить карту"]; ["разрешить", "при использовании приложения"]),
     lang!("tr"; ["yükle"]; ["aç"]; ["kaldır"]; ["güncelle"]; ["satın al", "abone ol", "kirala"];
         ["oturum aç", "giriş yap", "hesap ekle"]; ["anladım", "devam", "tamam, anladım"];
         ["uyumlu değil", "uyumsuz"]; ["ülkenizde kullanılamıyor", "ülkenizde mevcut değil", "öğe bulunamadı"];
-        ["yaşınızı doğrulayın", "yaş doğrulama", "ebeveyn"];
+        ["yaşınızı doğrulayın", "yaş doğrulama", "ebeveyn*"];
         ["ödeme yöntemi", "kart ekle"]; ["izin ver", "uygulamayı kullanırken"]),
     lang!("ja"; ["インストール"]; ["開く"]; ["アンインストール"]; ["更新", "アップデート"]; ["購入", "定期購入", "レンタル"];
         ["ログイン", "ログインする", "アカウントを追加"]; ["了解", "続行", "わかりました"];
@@ -374,8 +374,8 @@ pub static LANGS: &[Lang] = &[
         ["phương thức thanh toán", "thêm thẻ"]; ["cho phép", "khi dùng ứng dụng"]),
     lang!("uk"; ["установити"]; ["відкрити"]; ["видалити"]; ["оновити"]; ["купити", "підписатися", "взяти напрокат"];
         ["увійти", "додати обліковий запис"]; ["зрозуміло", "продовжити", "далі"];
-        ["несумісн"]; ["недоступн", "не знайдено"];
-        ["підтвердьте вік", "перевірка віку", "батьківськ"];
+        ["несумісн*"]; ["недоступн*", "не знайдено"];
+        ["підтвердьте вік", "перевірка віку", "батьківськ*"];
         ["спосіб оплати", "додати картку"]; ["дозволити", "під час використання додатка"]),
     lang!("cs"; ["instalovat"]; ["otevřít"]; ["odinstalovat"]; ["aktualizovat"]; ["koupit", "předplatit", "půjčit"];
         ["přihlásit se", "přidat účet"]; ["rozumím", "pokračovat"];
@@ -420,8 +420,57 @@ fn label_in(label: &str, words: &[&str]) -> bool {
     !label.is_empty() && words.iter().any(|w| fold(w) == label)
 }
 
+/// A character that is part of a word (letters, digits, the combining
+/// marks of the scripts that use them).
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric()
+        || matches!(c as u32, 0x0300..=0x036F | 0x064B..=0x065F | 0x0670 | 0x0900..=0x0DFF)
+}
+
+/// Scripts written without spaces between words (a phrase in them is a
+/// plain substring).
+fn unspaced(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(c as u32,
+            0x0E00..=0x0E7F | 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF | 0xFF00..=0xFFEF)
+    })
+}
+
+/// Whether the folded `text` holds the folded `phrase` as WHOLE WORDS: no
+/// letter right before it, none right after it ("parent" is not in
+/// "Transparent" or "Apparently"). A phrase ending in `*` is a stem: it
+/// must start a word but may go on ("rodzic*" is in "rodzicielska").
+/// Phrases in scripts without spaces are plain substrings.
+pub fn has_phrase(text: &str, phrase: &str) -> bool {
+    let (core, stem) = match phrase.strip_suffix('*') {
+        Some(c) => (c, true),
+        None => (phrase, false),
+    };
+    if core.is_empty() {
+        return false;
+    }
+    let loose = unspaced(core);
+    let mut from = 0;
+    while let Some(i) = text[from..].find(core) {
+        let at = from + i;
+        let end = at + core.len();
+        let before = loose
+            || text[..at]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !is_word_char(c));
+        let after = loose || stem || text[end..].chars().next().is_none_or(|c| !is_word_char(c));
+        if before && after {
+            return true;
+        }
+        from = at + core.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
 fn part_of(text: &str, phrases: &[&str]) -> bool {
-    phrases.iter().any(|p| text.contains(&fold(p)))
+    phrases.iter().any(|p| has_phrase(text, &fold(p)))
 }
 
 fn any_lang(f: impl Fn(&Lang) -> bool) -> bool {
@@ -473,18 +522,289 @@ const CURRENCY_WORDS: &[&str] = &[
     "บาท",
 ];
 
-/// A label that asks for money: short, with a digit and a currency sign or
-/// code (or a buy word).
-pub fn looks_like_price(label: &str) -> bool {
-    if label.is_empty() || label.chars().count() > 40 || !label.chars().any(|c| c.is_ascii_digit())
-    {
+/// A text with a digit and a currency sign, code or buy word, of any
+/// length ("US$4.99/month after the free trial").
+pub fn has_price(text: &str) -> bool {
+    if !text.chars().any(|c| c.is_ascii_digit()) {
         return false;
     }
-    let l = fold(label);
+    let l = fold(text);
     l.contains(CURRENCY_CHARS)
         || l.split(|c: char| !c.is_alphanumeric() && c != '$')
             .any(|w| CURRENCY_WORDS.contains(&w))
-        || any_lang(|g| g.buy.iter().any(|b| l.contains(&fold(b))))
+        || any_lang(|g| g.buy.iter().any(|b| has_phrase(&l, &fold(b))))
+}
+
+/// A label that asks for money: short, with a digit and a currency sign or
+/// code (or a buy word).
+pub fn looks_like_price(label: &str) -> bool {
+    !label.is_empty() && label.chars().count() <= 40 && has_price(label)
+}
+
+/// Words of money, in all the languages (stems end in `*`): a trial, a
+/// subscription, a period's price, a purchase. A sheet that shows one is
+/// never confirmed.
+const MONEY_WORDS: &[&str] = &[
+    // en
+    "trial",
+    "subscription",
+    "subscribe",
+    "per month",
+    "per year",
+    "a month",
+    "a year",
+    "/month",
+    "/year",
+    "monthly",
+    "yearly",
+    "annual",
+    "billed",
+    "billing",
+    "renews",
+    "renewal",
+    "premium",
+    "play pass",
+    "purchase*",
+    "price",
+    "pay",
+    "payment",
+    "charged",
+    "charge",
+    "free for",
+    "cancel anytime",
+    "then",
+    // de
+    "testversion",
+    "testzeitraum",
+    "probeabo",
+    "abo",
+    "abonnement",
+    "abonnieren",
+    "pro monat",
+    "pro jahr",
+    "monatlich",
+    "jährlich",
+    "abgerechnet",
+    "zahlung*",
+    "kauf*",
+    "preis",
+    "kostenlos testen",
+    "danach",
+    // es
+    "prueba",
+    "suscripción",
+    "suscribirse",
+    "al mes",
+    "al año",
+    "mensual",
+    "anual",
+    "compra*",
+    "precio",
+    "después",
+    "pago",
+    // fr
+    "essai",
+    "abonnement",
+    "abonner",
+    "par mois",
+    "par an",
+    "mensuel",
+    "annuel",
+    "achat*",
+    "prix",
+    "ensuite",
+    "paiement",
+    "facturé",
+    // it
+    "prova",
+    "abbonamento",
+    "abbonati",
+    "al mese",
+    "all'anno",
+    "mensile",
+    "annuale",
+    "acquisto",
+    "prezzo",
+    "poi",
+    "pagamento",
+    // pt
+    "teste",
+    "assinatura",
+    "assinar",
+    "por mês",
+    "por ano",
+    "mensal",
+    "compra*",
+    "preço",
+    "depois",
+    "pagamento",
+    // nl
+    "proefperiode",
+    "abonnement",
+    "abonneren",
+    "per maand",
+    "per jaar",
+    "maandelijks",
+    "jaarlijks",
+    "aankoop",
+    "prijs",
+    "daarna",
+    "betaling",
+    // pl
+    "okres próbny",
+    "subskrypcj*",
+    "subskrybuj",
+    "miesięcznie",
+    "rocznie",
+    "zakup*",
+    "cena",
+    "ceny",
+    "płatność",
+    "płatności",
+    "następnie",
+    // sv
+    "provperiod",
+    "prenumeration",
+    "prenumerera",
+    "per månad",
+    "per år",
+    "köp*",
+    "pris",
+    "därefter",
+    "betalning",
+    // nb
+    "prøveperiode",
+    "abonnement",
+    "abonner",
+    "per måned",
+    "kjøp*",
+    "pris",
+    "deretter",
+    "betaling",
+    // ru
+    "пробн*",
+    "подписк*",
+    "в месяц",
+    "в год",
+    "покупк*",
+    "цена",
+    "оплат*",
+    "затем",
+    // tr
+    "deneme",
+    "abonelik",
+    "aylık",
+    "yıllık",
+    "satın alma",
+    "fiyat",
+    "ödeme",
+    "sonra",
+    // ja
+    "無料トライアル",
+    "トライアル",
+    "定期購入",
+    "月額",
+    "年額",
+    "購入",
+    "価格",
+    "お支払い",
+    "料金",
+    "その後",
+    // ko
+    "무료 체험",
+    "체험",
+    "구독",
+    "매월",
+    "매년",
+    "월간",
+    "연간",
+    "구매",
+    "결제",
+    "가격",
+    // zh
+    "试用",
+    "試用",
+    "订阅",
+    "訂閱",
+    "每月",
+    "每年",
+    "月费",
+    "年费",
+    "购买",
+    "購買",
+    "价格",
+    "價格",
+    "付款",
+    "支付",
+    "之后",
+    "之後",
+    // id
+    "uji coba",
+    "langganan",
+    "per bulan",
+    "per tahun",
+    "pembelian",
+    "harga",
+    "pembayaran",
+    "kemudian",
+    // vi
+    "dùng thử",
+    "đăng ký",
+    "mỗi tháng",
+    "mỗi năm",
+    "mua",
+    "giá",
+    "thanh toán",
+    "sau đó",
+    // uk
+    "пробн*",
+    "підписк*",
+    "на місяць",
+    "на рік",
+    "покупк*",
+    "ціна",
+    "оплат*",
+    "потім",
+    // cs
+    "zkušební",
+    "předplatné",
+    "měsíčně",
+    "ročně",
+    "nákup",
+    "cena",
+    "platb*",
+    "poté",
+    // th
+    "ทดลองใช้",
+    "สมัครสมาชิก",
+    "ต่อเดือน",
+    "ต่อปี",
+    "ซื้อ",
+    "ราคา",
+    "ชำระเงิน",
+    "หลังจากนั้น",
+    // hi
+    "ट्रायल",
+    "सदस्यता",
+    "प्रति माह",
+    "प्रति वर्ष",
+    "खरीद*",
+    "कीमत",
+    "भुगतान",
+    // ar
+    "تجريبي",
+    "اشتراك",
+    "شهريا",
+    "سنويا",
+    "شراء",
+    "السعر",
+    "الدفع",
+];
+
+/// Whether a (folded) text names money by word: a trial, a subscription,
+/// a price, a purchase, a payment.
+pub fn has_money_word(folded: &str) -> bool {
+    MONEY_WORDS.iter().any(|w| has_phrase(folded, &fold(w)))
 }
 
 /// A percentage a node shows (the download's progress bar), 0..=100.
@@ -622,9 +942,6 @@ pub struct Layout {
     pub ad_reach: i32,
     /// Words (tokens of a resource id) of a dialog or sheet.
     pub dialog_id_words: &'static [&'static str],
-    /// Words (in a lower-cased text, description or id) of an account's
-    /// name or address: those values are cut out of a saved dump.
-    pub account_words: &'static [&'static str],
 }
 
 /// The built-in tables.
@@ -683,27 +1000,6 @@ pub static LAYOUT: Layout = Layout {
     ad_reach: 120,
     dialog_id_words: &[
         "dialog", "alert", "sheet", "positive", "button1", "modal", "popup",
-    ],
-    account_words: &[
-        "account",
-        "avatar",
-        "profile",
-        "email",
-        "e-mail",
-        "signed in",
-        "konto",
-        "compte",
-        "cuenta",
-        "conta",
-        "profil",
-        "profilo",
-        "аккаунт",
-        "账号",
-        "帐号",
-        "帳戶",
-        "アカウント",
-        "계정",
-        "hesap",
     ],
 };
 
@@ -1048,6 +1344,20 @@ pub fn classify(nodes: &[UiNode], ctx: &Ctx) -> Screen {
             {
                 return Screen::Unclear("the page changed since the tap".into());
             }
+            // (money, in any text of the screen - clickable or not - or in
+            // a word of a trial, subscription or price on the sheet itself:
+            // a sheet that is not a plain "Got it" is never confirmed)
+            if nodes.iter().any(|n| texts_of(n).any(|t| has_price(&t))) {
+                return Screen::Stop(Stop::Paid("a price on the screen".into()));
+            }
+            if sheet_scope(nodes, *i, layout)
+                .into_iter()
+                .any(|k| texts_of(&nodes[k]).any(|t| has_money_word(&t)))
+            {
+                return Screen::Stop(Stop::Paid(
+                    "a trial, a subscription or a price on the sheet".into(),
+                ));
+            }
             return Screen::Confirm(hit(n, l, title_text.as_deref().unwrap_or("")));
         }
         if conf.len() > 1 {
@@ -1140,6 +1450,28 @@ pub fn classify(nodes: &[UiNode], ctx: &Ctx) -> Screen {
     Screen::Install(hit(n, l, title_text.as_deref().unwrap_or("")))
 }
 
+/// The nodes that make the sheet around the button `i`: the descendants of
+/// its dialog container when the dump nests (all the texts in it, clickable
+/// or not), else (a flat dump) the store's nodes in a band of the screen
+/// around the button.
+fn sheet_scope(nodes: &[UiNode], i: usize, layout: &Layout) -> Vec<usize> {
+    let root = ancestors(nodes, i)
+        .into_iter()
+        .rfind(|a| has_word(&nodes[*a].id, layout.dialog_id_words));
+    if let Some(r) = root {
+        return (0..nodes.len())
+            .filter(|k| *k == r || ancestors(nodes, *k).contains(&r))
+            .collect();
+    }
+    let b = nodes[i].bounds;
+    (0..nodes.len())
+        .filter(|k| {
+            let n = &nodes[*k];
+            n.package == VENDING && n.bounds.3 >= b.1 - 500 && n.bounds.1 <= b.3 + 200
+        })
+        .collect()
+}
+
 fn hit(n: &UiNode, label: &str, title: &str) -> Hit {
     let _ = label;
     Hit {
@@ -1170,88 +1502,221 @@ pub fn progress(nodes: &[UiNode]) -> Option<u8> {
 pub struct Foreground {
     /// The resumed activity's package.
     pub resumed: Option<String>,
+    /// The Android user the resumed activity runs as.
+    pub resumed_user: Option<u32>,
     /// The package `details?id=` of the resumed activity's intent.
     pub intent_id: Option<String>,
     /// The package of the window that has the focus.
     pub focus: Option<String>,
+    /// The Android user of the focused window.
+    pub focus_user: Option<u32>,
+    /// Why something could not be read (an ambiguous or unknown format):
+    /// then there is no proof.
+    pub unreadable: Option<String>,
 }
 
-fn record_of(line: &str) -> Option<(String, String)> {
+/// One `ActivityRecord{hash u0 pkg/.Activity t12}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Rec {
+    hash: String,
+    user: Option<u32>,
+    pkg: String,
+}
+
+/// The `uN` token of a record or window: the user id.
+fn user_token(w: &str) -> Option<u32> {
+    w.strip_prefix('u')
+        .filter(|d| !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()))
+        .and_then(|d| d.parse().ok())
+}
+
+fn record_of(line: &str) -> Option<Rec> {
     let at = line.find("ActivityRecord{")? + "ActivityRecord{".len();
     let inner = &line[at..line[at..].find('}').map(|e| at + e)?];
     let mut w = inner.split_whitespace();
-    let hash = w.next()?;
-    let comp = w.find(|x| x.contains('/'))?;
-    Some((hash.to_owned(), comp.split('/').next()?.to_owned()))
+    let hash = w.next()?.to_owned();
+    let rest: Vec<&str> = w.collect();
+    let user = rest.iter().find_map(|x| user_token(x));
+    let comp = rest.iter().find(|x| x.contains('/'))?;
+    Some(Rec {
+        hash,
+        user,
+        pkg: comp.split('/').next()?.to_owned(),
+    })
 }
 
-/// The resumed activity of `dumpsys activity activities`, and the package
-/// of the `details?id=` its intent carries.
-pub fn parse_resumed(text: &str) -> (Option<String>, Option<String>) {
+/// What `dumpsys activity activities` says of the front.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resumed {
+    pub pkg: String,
+    pub user: Option<u32>,
+    /// The package of the `details?id=` in the record's intent.
+    pub intent_id: Option<String>,
+}
+
+/// The package a `dat=` of an intent names (market:// or https Play
+/// link), None for anything else.
+fn dat_id(intent: &str) -> Option<String> {
+    let dat = intent
+        .split(|c: char| c.is_whitespace())
+        .find_map(|w| w.strip_prefix("dat="))?;
+    id_in_link(dat.trim_end_matches(['}', ',']))
+}
+
+/// The resumed activity of `dumpsys activity activities` (Android 10 to 15
+/// shapes: `mResumedActivity:`, `topResumedActivity=`, `ResumedActivity:`
+/// per display) and the package its intent names. Err: why it can not be
+/// said - more than one resumed activity (several displays, split screen)
+/// or none, conflicting intents. Never a guess: Err means no proof.
+pub fn parse_resumed_full(text: &str) -> Result<Resumed, String> {
     let lines: Vec<&str> = text.lines().collect();
-    let resumed = |l: &str| {
-        let t = l.trim_start();
-        t.starts_with("mResumedActivity")
-            || t.starts_with("topResumedActivity")
-            || t.starts_with("ResumedActivity")
-    };
-    let pick = lines
+    let starts = |l: &str, p: &str| l.trim_start().starts_with(p);
+    let tops: Vec<Rec> = lines
         .iter()
-        .filter(|l| l.trim_start().starts_with("topResumedActivity"))
-        .find_map(|l| record_of(l))
-        .or_else(|| {
-            lines
-                .iter()
-                .filter(|l| resumed(l))
-                .find_map(|l| record_of(l))
-        });
-    let Some((hash, pkg)) = pick else {
-        return (None, None);
+        .filter(|l| starts(l, "topResumedActivity"))
+        .filter_map(|l| record_of(l))
+        .collect();
+    let others: Vec<Rec> = lines
+        .iter()
+        .filter(|l| starts(l, "mResumedActivity") || starts(l, "ResumedActivity"))
+        .filter_map(|l| record_of(l))
+        .collect();
+    let distinct = |v: &[Rec]| {
+        let mut h: Vec<&str> = v.iter().map(|r| r.hash.as_str()).collect();
+        h.sort_unstable();
+        h.dedup();
+        h.len()
     };
-    let marker = format!("ActivityRecord{{{hash} ");
-    let mut id = None;
+    let pick = match (distinct(&tops), distinct(&others)) {
+        (1, _) => tops[0].clone(),
+        (0, 1) => others[0].clone(),
+        (0, 0) => return Err("no resumed activity in the dump".into()),
+        (0, _) => {
+            return Err("several resumed activities (more than one display or window)".into());
+        }
+        _ => return Err("several top resumed activities".into()),
+    };
+    // (a record's own block: the lines after its mention, up to the next
+    // record; the summary lines of the resumed activity are no block)
+    let marker = format!("ActivityRecord{{{} ", pick.hash);
+    let mut ids: Vec<Option<String>> = Vec::new();
     for (n, l) in lines.iter().enumerate() {
-        if !l.contains(&marker) || resumed(l) {
+        if !l.contains(&marker)
+            || starts(l, "topResumedActivity")
+            || starts(l, "mResumedActivity")
+            || starts(l, "ResumedActivity")
+            || starts(l, "mFocusedApp")
+            || starts(l, "mLastPaused")
+        {
             continue;
         }
-        // (the record's own block: up to the next record)
-        for b in lines[n + 1..].iter().take(60) {
+        for b in lines[n + 1..].iter().take(80) {
             if b.contains("ActivityRecord{") {
                 break;
             }
-            if let Some(at) = b.find("intent={") {
-                let intent = &b[at..];
-                let dat = intent
-                    .split_whitespace()
-                    .find_map(|w| w.strip_prefix("dat="))
-                    .unwrap_or("");
-                id = id_in_link(dat);
+            if let Some(at) = b.find("intent=") {
+                ids.push(dat_id(&b[at..]));
                 break;
             }
         }
-        break;
     }
-    (Some(pkg), id)
+    ids.sort();
+    ids.dedup();
+    let intent_id = match ids.as_slice() {
+        [] => None,
+        [one] => one.clone(),
+        _ => return Err("the resumed record shows conflicting intents".into()),
+    };
+    Ok(Resumed {
+        pkg: pick.pkg,
+        user: pick.user,
+        intent_id,
+    })
 }
 
-/// The package of the focused window (`mCurrentFocus=Window{… u0 pkg/act}`).
+/// [`parse_resumed_full`] as (package, intent's package); (None, None) when
+/// it can not be said.
+pub fn parse_resumed(text: &str) -> (Option<String>, Option<String>) {
+    match parse_resumed_full(text) {
+        Ok(r) => (Some(r.pkg), r.intent_id),
+        Err(_) => (None, None),
+    }
+}
+
+/// The focused window of `dumpsys window windows` (`mCurrentFocus=Window{…
+/// u0 pkg/act}`): (user, package). Every non-null `mCurrentFocus` line must
+/// name the same window (several displays with different focus: Err).
+pub fn parse_focus_full(text: &str) -> Result<(Option<u32>, String), String> {
+    let mut found: Vec<(Option<u32>, String, String)> = Vec::new();
+    for l in text.lines() {
+        let t = l.trim_start();
+        let Some(rest) = t.strip_prefix("mCurrentFocus=") else {
+            continue;
+        };
+        let Some(open) = rest.find("Window{") else {
+            continue; // (null)
+        };
+        let inner = &rest[open + 7..];
+        let Some(end) = inner.rfind('}') else {
+            return Err("a focus line that can not be read".into());
+        };
+        let words: Vec<&str> = inner[..end].split_whitespace().skip(1).collect();
+        let user = words.iter().find_map(|w| user_token(w));
+        let name: Vec<&str> = words
+            .iter()
+            .copied()
+            .filter(|w| user_token(w).is_none())
+            .collect();
+        let comp = name
+            .iter()
+            .find(|w| w.contains('/'))
+            .copied()
+            .or_else(|| name.last().copied());
+        let Some(comp) = comp else {
+            return Err("a focus line without a window name".into());
+        };
+        let pkg = comp.split('/').next().unwrap_or(comp).to_owned();
+        found.push((user, pkg, comp.to_owned()));
+    }
+    found.sort();
+    found.dedup();
+    match found.as_slice() {
+        [] => Err("no focused window".into()),
+        [(u, p, _)] => Ok((*u, p.clone())),
+        _ => Err("several windows have the focus (more than one display)".into()),
+    }
+}
+
+/// [`parse_focus_full`]'s package.
 pub fn parse_focus(text: &str) -> Option<String> {
-    let l = text
-        .lines()
-        .find(|l| l.trim_start().starts_with("mCurrentFocus="))?;
-    let inner = &l[l.find("Window{")? + 7..l.rfind('}')?];
-    let comp = inner.split_whitespace().find(|w| w.contains('/'))?;
-    Some(comp.split('/').next()?.to_owned())
+    parse_focus_full(text).ok().map(|(_, p)| p)
 }
 
 /// Whether the screen is provably the details page of `package` in the
 /// store: the store's activity resumed, its intent naming this package,
 /// and the store's window focused. Err: what is missing.
 pub fn page_proof(fg: &Foreground, package: &str) -> Result<(), String> {
+    page_proof_for(fg, package, None)
+}
+
+/// [`page_proof`] for the phone's current user: the activity and the
+/// window must run as this user (a work profile's store is not the one
+/// whose screen is dumped and whose install lands in the user's list).
+pub fn page_proof_for(fg: &Foreground, package: &str, user: Option<u32>) -> Result<(), String> {
+    if let Some(why) = &fg.unreadable {
+        return Err(why.clone());
+    }
     match fg.resumed.as_deref() {
         Some(VENDING) => {}
         Some(p) => return Err(format!("another app ({p}) is in front")),
         None => return Err("the front activity could not be read".into()),
+    }
+    if let Some(u) = user
+        && (fg.resumed_user != Some(u) || fg.focus_user != Some(u))
+    {
+        return Err(format!(
+            "the store in front does not run as the phone's current user {u}"
+        ));
     }
     match fg.intent_id.as_deref() {
         Some(id) if id == package => {}
@@ -1267,17 +1732,83 @@ pub fn page_proof(fg: &Foreground, package: &str) -> Result<(), String> {
 
 // --------------------------------------------------------------- redaction
 
-/// A dump with what could name the account cut out, for a bug report:
-/// every text or description with an `@`, and every text, description or
-/// id of a node the tables call an account's (an avatar, "Google Account:
-/// …"), is replaced by `<redacted>`. Best effort: look at it before it is
-/// sent. Structure, classes, ids, bounds and labels stay.
+/// The attributes of a node a saved dump keeps: structure, class, ids,
+/// bounds and flags. Everything else (text, content-desc, hint, tooltip,
+/// any attribute not named here) is dropped.
+const KEEP_ATTRS: &[&str] = &[
+    "index",
+    "resource-id",
+    "class",
+    "package",
+    "checkable",
+    "checked",
+    "clickable",
+    "enabled",
+    "focusable",
+    "focused",
+    "scrollable",
+    "long-clickable",
+    "password",
+    "selected",
+    "bounds",
+    "drawing-order",
+    "visible-to-user",
+    "important",
+    "display-id",
+];
+
+/// Whether a text is exactly one of buddy's own labels (a button word, a
+/// sheet phrase, an ad marker of any table language) or a progress
+/// percentage: the only texts a saved dump keeps.
+fn known_label(text: &str) -> bool {
+    let f = fold(text);
+    if f.is_empty() {
+        return false;
+    }
+    let n = UiNode {
+        text: text.to_owned(),
+        ..Default::default()
+    };
+    if percent(&n).is_some() {
+        return true;
+    }
+    let same = |w: &&str| fold(w.trim_end_matches('*')) == f;
+    LAYOUT.ad_labels.iter().any(same)
+        || any_lang(|g| {
+            [
+                g.install,
+                g.open,
+                g.uninstall,
+                g.update,
+                g.buy,
+                g.sign_in,
+                g.confirm,
+                g.incompatible,
+                g.unavailable,
+                g.age,
+                g.payment,
+                g.allow,
+            ]
+            .iter()
+            .any(|t| t.iter().any(same))
+        })
+}
+
+/// A dump made safe to keep and send in a bug report, by allow-list: the
+/// structure (nesting, class, package, resource id, bounds, flags) stays;
+/// EVERY text and content-description is replaced by `<redacted>` unless
+/// it is exactly one of buddy's own labels (Install, Open, ... of the
+/// tables) or a progress percentage; every attribute the list does not
+/// name is dropped, and so is everything outside the nodes. Nothing of an
+/// account, a payment sheet, a notification or a widget can stay, because
+/// nothing is kept that is not on the list. It is still the SHAPE of a
+/// screen (and the package names of what is on it): read it before it is
+/// sent.
 pub fn redact(xml: &str) -> String {
-    let layout = &LAYOUT;
-    let mut out = String::with_capacity(xml.len());
+    let mut out = String::with_capacity(xml.len() / 2);
+    out.push_str("<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n");
     let mut rest = xml;
-    while let Some(i) = rest.find("<node") {
-        out.push_str(&rest[..i]);
+    while let Some(i) = rest.find('<') {
         let tail = &rest[i..];
         // (the tag's end: the first `>` outside a quoted value)
         let mut end = tail.len();
@@ -1293,18 +1824,39 @@ pub fn redact(xml: &str) -> String {
                 _ => {}
             }
         }
-        out.push_str(&redact_tag(&tail[..end], layout));
+        let tag = &tail[..end];
+        if tag.starts_with("<node") && tag[5..].starts_with([' ', '\t', '\n', '/', '>']) {
+            out.push_str(&redact_tag(tag));
+            out.push('\n');
+        } else if tag.starts_with("</node") {
+            out.push_str("</node>\n");
+        } else if tag.starts_with("<hierarchy") {
+            let rot = attrs_of(tag)
+                .into_iter()
+                .find(|(k, _)| k == "rotation")
+                .map(|(_, v)| v)
+                .filter(|v| v.len() <= 2 && v.bytes().all(|c| c.is_ascii_digit()));
+            match rot {
+                Some(r) => out.push_str(&format!("<hierarchy rotation=\"{r}\">\n")),
+                None => out.push_str("<hierarchy>\n"),
+            }
+        } else if tag.starts_with("</hierarchy") {
+            out.push_str("</hierarchy>\n");
+        }
         rest = &tail[end..];
     }
-    out.push_str(rest);
     out
 }
 
-fn redact_tag(tag: &str, layout: &Layout) -> String {
-    // (the attributes, read as parse_dump does)
-    let mut vals: Vec<(String, std::ops::Range<usize>)> = Vec::new();
+/// The attributes of a tag, unescaped, in order.
+fn attrs_of(tag: &str) -> Vec<(String, String)> {
     let b = tag.as_bytes();
-    let mut p = 5;
+    let mut vals = Vec::new();
+    let mut p = 1;
+    // (past the tag's name)
+    while p < b.len() && !b[p].is_ascii_whitespace() && b[p] != b'/' && b[p] != b'>' {
+        p += 1;
+    }
     while p < b.len() {
         while p < b.len() && (b[p].is_ascii_whitespace() || b[p] == b'/' || b[p] == b'>') {
             p += 1;
@@ -1326,41 +1878,48 @@ fn redact_tag(tag: &str, layout: &Layout) -> String {
         while p < b.len() && b[p] != q {
             p += 1;
         }
-        vals.push((key, vs..p.min(b.len())));
+        vals.push((key, unescape(&tag[vs..p.min(b.len())])));
         p += 1;
     }
-    let get = |k: &str| {
-        vals.iter()
-            .find(|(n, _)| n == k)
-            .map(|(_, r)| unescape(&tag[r.clone()]))
-            .unwrap_or_default()
-    };
-    let lower = |s: &str| s.to_lowercase();
-    let account_node = {
-        let all = format!(
-            "{} {} {}",
-            lower(&get("resource-id")),
-            lower(&get("text")),
-            lower(&get("content-desc"))
-        );
-        layout.account_words.iter().any(|w| all.contains(w))
-    };
-    let mut out = String::with_capacity(tag.len());
-    let mut at = 0;
-    for (k, r) in &vals {
-        if k != "text" && k != "content-desc" {
-            continue;
-        }
-        let v = unescape(&tag[r.clone()]);
-        if account_node || v.contains('@') {
-            out.push_str(&tag[at..r.start]);
-            if !v.is_empty() {
-                out.push_str("&lt;redacted&gt;");
-            }
-            at = r.end;
+    vals
+}
+
+fn xml_escape(v: &str) -> String {
+    let mut o = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            c if c.is_control() => {}
+            c => o.push(c),
         }
     }
-    out.push_str(&tag[at..]);
+    o
+}
+
+fn redact_tag(tag: &str) -> String {
+    let mut out = String::from("<node");
+    for (k, v) in attrs_of(tag) {
+        let shown = if k == "text" || k == "content-desc" {
+            if v.is_empty() || known_label(&v) {
+                v
+            } else {
+                "<redacted>".to_owned()
+            }
+        } else if KEEP_ATTRS.contains(&k.as_str()) {
+            v
+        } else {
+            continue;
+        };
+        out.push_str(&format!(" {k}=\"{}\"", xml_escape(&shown)));
+    }
+    out.push_str(if tag.trim_end().ends_with("/>") {
+        " />"
+    } else {
+        ">"
+    });
     out
 }
 
@@ -1700,6 +2259,7 @@ mod tests {
             resumed: pkg,
             intent_id: id,
             focus,
+            ..Default::default()
         };
         assert!(page_proof(&fg, PKG).is_ok());
         assert!(page_proof(&fg, "com.example.app2").is_err());
@@ -1713,17 +2273,224 @@ mod tests {
         assert_eq!(parse_focus("mCurrentFocus=null\n"), None);
     }
 
+    /// A dump with an account, a payment sheet, a notification and a widget.
+    const BUSY_DUMP: &str = "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n<hierarchy rotation=\"0\">\n\
+<node index=\"0\" text=\"\" resource-id=\"\" class=\"android.widget.FrameLayout\" package=\"com.android.systemui\" content-desc=\"\" clickable=\"false\" enabled=\"true\" bounds=\"[0,0][1080,2400]\">\n\
+<node index=\"0\" text=\"New message from Bob: the safe code is 4711\" resource-id=\"com.android.systemui:id/notification_text\" class=\"android.widget.TextView\" package=\"com.android.systemui\" content-desc=\"\" bounds=\"[0,100][1080,200]\" />\n\
+</node>\n\
+<node index=\"1\" text=\"Meeting with Alice at 10:00, room 7\" resource-id=\"com.android.launcher3:id/widget_calendar\" class=\"android.widget.TextView\" package=\"com.android.launcher3\" content-desc=\"Calendar widget: dentist 15:30\" clickable=\"true\" bounds=\"[0,300][1080,400]\" />\n\
+<node index=\"2\" text=\"\" resource-id=\"com.android.vending:id/avatar\" class=\"android.widget.ImageView\" package=\"com.android.vending\" content-desc=\"Google Account: Jane Doe (jane.doe@example.com)\" bounds=\"[900,60][1040,200]\" />\n\
+<node index=\"3\" text=\"Jane Doe\" resource-id=\"com.android.vending:id/name\" class=\"android.widget.TextView\" package=\"com.android.vending\" content-desc=\"\" bounds=\"[100,60][800,120]\" />\n\
+<node index=\"4\" text=\"Visa **** 4242 - Jane Doe\" resource-id=\"com.android.vending:id/payment_row\" class=\"android.widget.TextView\" package=\"com.android.vending\" content-desc=\"\" bounds=\"[100,700][900,780]\" />\n\
+<node index=\"5\" text=\"Billing address: 12 Main Street, Springfield\" resource-id=\"\" class=\"android.widget.TextView\" package=\"com.android.vending\" content-desc=\"\" bounds=\"[100,800][900,880]\" />\n\
+<node index=\"6\" text=\"Gift card balance 25,00 EUR\" resource-id=\"\" class=\"android.widget.TextView\" package=\"com.android.vending\" content-desc=\"\" bounds=\"[100,900][900,980]\" />\n\
+<node index=\"7\" text=\"Install\" resource-id=\"com.android.vending:id/right_button\" class=\"android.widget.Button\" package=\"com.android.vending\" content-desc=\"\" clickable=\"true\" enabled=\"true\" bounds=\"[60,420][1020,540]\" hint=\"Jane's hint\" />\n\
+<node index=\"8\" text=\"Installieren\" resource-id=\"\" class=\"android.widget.Button\" package=\"com.android.vending\" content-desc=\"\" clickable=\"true\" bounds=\"[1,2][3,4]\" />\n\
+<node index=\"9\" text=\"37%\" resource-id=\"\" class=\"android.widget.TextView\" package=\"com.android.vending\" content-desc=\"\" bounds=\"[1,2][3,4]\" />\n\
+</hierarchy>";
+
     #[test]
-    fn redaction_cuts_account_names_and_addresses() {
-        let xml = "<hierarchy><node text=\"\" content-desc=\"Google Account: Jane Doe (jane.doe@example.com)\" resource-id=\"x:id/avatar\" bounds=\"[1,2][3,4]\" /><node text=\"Write to jane@x.org\" content-desc=\"\" resource-id=\"x:id/t\" bounds=\"[1,2][3,4]\" /><node text=\"Install\" resource-id=\"x:id/right_button\" clickable=\"true\" bounds=\"[1,2][30,40]\" /></hierarchy>";
-        let r = redact(xml);
+    fn redaction_keeps_only_buddys_own_labels() {
+        let r = redact(BUSY_DUMP);
+        for secret in [
+            "Bob",
+            "4711",
+            "Alice",
+            "dentist",
+            "Jane",
+            "Doe",
+            "jane",
+            "@example",
+            "Visa",
+            "4242",
+            "Main Street",
+            "Springfield",
+            "Gift card",
+            "25,00",
+            "hint",
+            "Meeting",
+            "message",
+        ] {
+            assert!(!r.contains(secret), "{secret} survived: {r}");
+        }
+        // (the structure, ids, classes, packages, bounds and flags stay)
+        for kept in [
+            "com.android.vending:id/right_button",
+            "android.widget.Button",
+            "bounds=\"[60,420][1020,540]\"",
+            "clickable=\"true\"",
+            "package=\"com.android.launcher3\"",
+            "resource-id=\"com.android.systemui:id/notification_text\"",
+        ] {
+            assert!(r.contains(kept), "{kept} lost: {r}");
+        }
+        // (buddy's own labels - English and German here - and a percentage)
+        assert!(r.contains("text=\"Install\"") && r.contains("text=\"Installieren\""));
+        assert!(r.contains("text=\"37%\""));
+        // (every other text is the placeholder)
+        assert!(r.contains("text=\"&lt;redacted&gt;\""));
+        // (still a dump the parser reads, with the same nodes)
+        let (a, b) = (parse_dump(BUSY_DUMP), parse_dump(&r));
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(
+                (&x.id, &x.class, x.bounds, x.clickable),
+                (&y.id, &y.class, y.bounds, y.clickable)
+            );
+        }
+        // (a text of the buttons' words inside a longer sentence is not kept)
+        let long = "<node text=\"Install this to see Jane's photos\" bounds=\"[1,2][3,4]\" />";
+        assert!(!redact(long).contains("Jane"));
+        // (junk outside the nodes is dropped)
+        let junk = "secret outside<!-- Jane --><node text=\"x\" bounds=\"[1,2][3,4]\"/>tail Jane";
+        assert!(!redact(junk).contains("Jane") && !redact(junk).contains("secret"));
+    }
+
+    #[test]
+    fn phrases_are_whole_words() {
+        assert!(!has_phrase("transparent background", "parent"));
+        assert!(!has_phrase("apparently fine", "parent"));
+        assert!(has_phrase("ask a parent", "parent"));
+        assert!(has_phrase("ask a parent.", "parent"));
+        // (a stem starts a word and goes on)
+        assert!(has_phrase("kontrola rodzicielska", "rodzic*"));
+        assert!(!has_phrase("narodzic", "rodzic*"));
+        // (scripts without spaces: substrings)
+        assert!(has_phrase("年齢確認が必要です", "年齢確認"));
+        // (the tables: a page that only talks of transparency is no age gate)
+        let desc = n("A transparent theme with a clean design", false);
+        let desc2 = n("Apparent beauty, billingual menus", false);
+        let r = cl(&[desc, desc2, n("Install", true)], false);
+        assert!(matches!(r, Screen::Install(_)), "{r:?}");
+        // (but the real phrases still stop)
+        let gate = n("Ask a parent to verify your age", false);
+        assert!(matches!(
+            cl(&[gate, n("Install", true)], false),
+            Screen::Stop(Stop::AgeGate)
+        ));
+        // (a buy word with a digit: whole word only)
+        assert!(!looks_like_price("Current 3"));
+        assert!(looks_like_price("Rent 3,99"));
+    }
+
+    #[test]
+    fn a_confirm_sheet_with_price_text_that_is_not_a_button_is_refused() {
+        let mut msg = n("US$4.99/month after the free trial", false);
+        msg.id = "com.android.vending:id/message".into();
+        msg.bounds = (100, 1100, 980, 1240);
+        let sheet = [msg, dlg("Continue")];
         assert!(
-            !r.contains("Jane") && !r.contains('@') && !r.contains("jane"),
-            "{r}"
+            matches!(cl(&sheet, true), Screen::Stop(Stop::Paid(_))),
+            "{:?}",
+            cl(&sheet, true)
         );
-        assert!(r.contains("text=\"Install\"") && r.contains("right_button"));
-        // (still a dump the parser reads)
-        assert_eq!(parse_dump(&r).len(), 3);
+        // (a trial or subscription in words, no currency sign)
+        for text in [
+            "Start your 7-day trial, then billed monthly",
+            "Subscription renews every year",
+            "Jetzt abonnieren: Testzeitraum",
+            "无料トライアル",
+            "Try it free, cancel anytime",
+        ] {
+            let mut msg = n(text, false);
+            msg.id = "com.android.vending:id/message".into();
+            msg.bounds = (100, 1100, 980, 1240);
+            let r = cl(&[msg, dlg("Continue")], true);
+            assert!(matches!(r, Screen::Stop(Stop::Paid(_))), "{text}: {r:?}");
+        }
+        // (the same words in a nested sheet: a descendant of the dialog)
+        let mut dialog = n("", false);
+        dialog.id = "com.android.vending:id/dialog_container".into();
+        dialog.bounds = (0, 900, 1080, 1500);
+        let mut text = n("Premium for 3 months free", false);
+        text.parent = Some(1);
+        text.bounds = (100, 950, 900, 1000);
+        let mut button = dlg("Got it");
+        button.parent = Some(1);
+        let mut v = vec![title(), dialog, text, button];
+        v[2].package = VENDING.into();
+        let r = classify(&v, &Ctx::new(PKG, true));
+        assert!(matches!(r, Screen::Stop(Stop::Paid(_))), "{r:?}");
+        // (a plain sheet still confirms)
+        let mut msg = n("Your download starts now", false);
+        msg.id = "com.android.vending:id/message".into();
+        msg.bounds = (100, 1100, 980, 1240);
+        assert!(matches!(
+            cl(&[msg, dlg("Got it")], true),
+            Screen::Confirm(_)
+        ));
+    }
+
+    #[test]
+    fn dumpsys_shapes_of_android_10_to_15() {
+        let rec = "com.android.vending/com.google.android.finsky.activities.MainActivity";
+        let intent = "intent={act=android.intent.action.VIEW dat=market://details?id=com.example.app flg=0x14000000 pkg=com.android.vending cmp=com.android.vending/.A}";
+        // Android 10: mResumedActivity only
+        let a10 = format!(
+            "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n  Stack #1: type=standard mode=fullscreen\n    * TaskRecord{{aa #5 A=com.android.vending U=0 StackId=1 sz=1}}\n      * Hist #0: ActivityRecord{{1a2b3c u0 {rec} t5}}\n          packageName=com.android.vending processName=com.android.vending\n          {intent}\n  mResumedActivity: ActivityRecord{{1a2b3c u0 {rec} t5}}\n"
+        );
+        let r = parse_resumed_full(&a10).unwrap();
+        assert_eq!(
+            (r.pkg.as_str(), r.user, r.intent_id.as_deref()),
+            (VENDING, Some(0), Some(PKG))
+        );
+        // Android 12-14: topResumedActivity and ResumedActivity per display
+        let a13 = format!(
+            "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\nDisplay #0 (activities from top to bottom):\n  * Task{{b1 #12 type=standard A=10100:com.android.vending U=0 visible=true}}\n    * Hist  #0: ActivityRecord{{1a2b3c u0 {rec} t12}}\n        packageName=com.android.vending processName=com.android.vending\n        {intent}\n  ResumedActivity: ActivityRecord{{1a2b3c u0 {rec} t12}}\n\n  topResumedActivity=ActivityRecord{{1a2b3c u0 {rec} t12}}\n"
+        );
+        let r = parse_resumed_full(&a13).unwrap();
+        assert_eq!(r.intent_id.as_deref(), Some(PKG));
+        // Android 15: the record line carries more tokens
+        let a15 = a13.replace(" t12}", " t12 f}");
+        assert_eq!(parse_resumed_full(&a15).unwrap().pkg, VENDING);
+        // two displays, each with its own resumed activity and no top one:
+        // no proof
+        let multi =
+            format!("{a10}  mResumedActivity: ActivityRecord{{9e9e9e u0 com.other/.Main t7}}\n");
+        assert!(parse_resumed_full(&multi).is_err());
+        // two top resumed activities: no proof
+        let two_top =
+            format!("{a13}  topResumedActivity=ActivityRecord{{abc u0 com.other/.Main t7}}\n");
+        assert!(parse_resumed_full(&two_top).is_err());
+        // a work profile's store: user 10
+        let work = a13.replace("1a2b3c u0", "1a2b3c u10");
+        let r = parse_resumed_full(&work).unwrap();
+        assert_eq!(r.user, Some(10));
+        let fg = Foreground {
+            resumed: Some(r.pkg),
+            resumed_user: r.user,
+            intent_id: r.intent_id,
+            focus: Some(VENDING.into()),
+            focus_user: Some(10),
+            unreadable: None,
+        };
+        assert!(page_proof_for(&fg, PKG, Some(0)).is_err());
+        assert!(page_proof_for(&fg, PKG, Some(10)).is_ok());
+        // conflicting intents of one record: no proof
+        let conflict = format!(
+            "{a10}      * Hist #1: ActivityRecord{{1a2b3c u0 {rec} t5}}\n          intent={{act=VIEW dat=market://details?id=com.other.app}}\n"
+        );
+        assert!(parse_resumed_full(&conflict).is_err());
+        // nothing readable
+        assert!(parse_resumed_full("Permission Denial: can't dump").is_err());
+        assert!(parse_resumed_full("").is_err());
+        // focus: Android 10-15
+        let w = "  mCurrentFocus=Window{9f u0 com.android.vending/com.google.android.finsky.activities.MainActivity}\n  mFocusedApp=ActivityRecord{1a2b3c u0 com.android.vending/.Main t12}\n";
+        assert_eq!(parse_focus_full(w).unwrap(), (Some(0), VENDING.to_owned()));
+        let w15 = "Display: mDisplayId=0\n  mCurrentFocus=Window{9f u0 com.android.vending/com.google.android.finsky.activities.MainActivity EXITING}\nDisplay: mDisplayId=1\n  mCurrentFocus=null\n";
+        assert_eq!(parse_focus_full(w15).unwrap().1, VENDING);
+        // two displays, two focused windows: no proof
+        let w2 = "  mCurrentFocus=Window{9f u0 com.android.vending/.Main}\n  mCurrentFocus=Window{a0 u0 com.other/.Main}\n";
+        assert!(parse_focus_full(w2).is_err());
+        // a window with no component (the notification shade)
+        let w3 = "  mCurrentFocus=Window{9f u0 NotificationShade}\n";
+        assert_eq!(parse_focus_full(w3).unwrap().1, "NotificationShade");
+        assert!(parse_focus_full("mCurrentFocus=null\n").is_err());
+        assert!(parse_focus_full("garbage").is_err());
+        // an unreadable focus is no proof
+        let mut bad = fg.clone();
+        bad.unreadable = Some("several windows have the focus".into());
+        assert!(page_proof_for(&bad, PKG, Some(10)).is_err());
     }
 
     #[test]

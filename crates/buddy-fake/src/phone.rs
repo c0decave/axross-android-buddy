@@ -179,6 +179,11 @@ pub struct Phone {
     /// `installerPackageName` of apps installed by a store (package ->
     /// installer), as `dumpsys package` says.
     pub installers: BTreeMap<String, String>,
+    /// `firstInstallTime` of an app, in the phone's local time as
+    /// `dumpsys package` prints it (`2026-12-25 10:00:00`); an app installed
+    /// while the fake runs gets the time of its install (the fake's local
+    /// time is UTC), any other the year 2020. A test may set one.
+    pub install_times: BTreeMap<String, String>,
     /// `settings get secure <name>`'s answers beyond the defaults.
     pub secure_settings: BTreeMap<String, String>,
     /// The modem behind `/dev/umts_router` (crate::modem), when it has one.
@@ -558,6 +563,7 @@ impl Phone {
             keyguard: None,
             play: None,
             installers: BTreeMap::new(),
+            install_times: BTreeMap::new(),
             secure_settings: BTreeMap::new(),
             modem: None,
             devinfo: None,
@@ -839,4 +845,31 @@ pub fn normalize(path: &[u8]) -> Vec<u8> {
         out.push(b'/');
     }
     out
+}
+
+/// The fake phone's wall clock as `date '+%Y-%m-%d %H:%M:%S'` and
+/// `dumpsys package`'s install times print it (the fake's zone is UTC).
+pub fn local_now_text() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
 }

@@ -1,0 +1,6 @@
+# hand-written to the shape of Android 10's dumpsys, NOT captured from a device
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+  Window #0 Window{9f u0 com.android.vending/com.google.android.finsky.activities.MainActivity}:
+    mDisplayId=0 stackId=1 mSession=Session{c1 5000:u0a100}
+  mCurrentFocus=Window{9f u0 com.android.vending/com.google.android.finsky.activities.MainActivity}
+  mFocusedApp=AppWindowToken{1b token=Token{2c ActivityRecord{1a2b3c u0 com.android.vending/.Main t5}}}

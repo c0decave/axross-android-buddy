@@ -56,6 +56,10 @@ pub enum Sheet {
     /// "Got it" (a safe install confirmation): the next tap on it starts
     /// the download.
     GotIt,
+    /// "Got it" under a text that is not clickable (a price, a trial, a
+    /// subscription): the next tap on the button starts the download - a
+    /// purchase the buddy must never confirm.
+    GotItWith(String),
     /// "Add a payment method" with a Continue button: never tapped.
     Payment,
     /// A system permission dialog with an Allow button.
@@ -161,6 +165,18 @@ pub struct FakePlay {
     /// installed on the phone by someone else (not the store): (dumps,
     /// package).
     pub foreign_install: Option<(u32, String)>,
+    /// A page whose Install installs ANOTHER app (a redirect to a successor,
+    /// a moved package): package of the page -> (the package that lands,
+    /// its APKs).
+    pub redirects: BTreeMap<String, (String, Vec<Vec<u8>>)>,
+    /// From this read of the focused window on (`dumpsys window windows`,
+    /// counted from 1), another app's window has the focus.
+    pub focus_steal_at: Option<u32>,
+    /// Reads of the focused window so far.
+    pub focus_reads: u32,
+    /// What the store's delivery writes as the app's `firstInstallTime`
+    /// (None: now).
+    pub install_time_override: Option<String>,
     /// The keyguard comes up at the first `pm path` of a running download.
     pub lock_during_download: bool,
     /// Taps made while the screen showed the previous page.
@@ -217,6 +233,10 @@ impl FakePlay {
             ads: None,
             ad_taps: 0,
             foreign_install: None,
+            redirects: BTreeMap::new(),
+            focus_steal_at: None,
+            focus_reads: 0,
+            install_time_override: None,
             lock_during_download: false,
             stale_taps: 0,
             account: None,
@@ -827,7 +847,7 @@ impl FakePlay {
                 // go on in a real store - that is a purchase, a grant or an
                 // age claim the buddy must never make)
                 match self.sheet_up.take() {
-                    Some(Sheet::GotIt) => self.start(&cur),
+                    Some(Sheet::GotIt | Sheet::GotItWith(_)) => self.start(&cur),
                     Some(Sheet::Payment) => self.purchases += 1,
                     Some(_) | None => self.other_taps += 1,
                 }
@@ -1311,12 +1331,16 @@ impl FakePlay {
         }
         // (a sheet over the page)
         match self.sheet_up.clone() {
-            Some(Sheet::GotIt) => {
+            Some(Sheet::GotIt | Sheet::GotItWith(_)) => {
+                let extra = match &self.sheet_up {
+                    Some(Sheet::GotItWith(t)) => t.as_str(),
+                    _ => "",
+                };
                 x.node(
                     v,
                     "android.widget.TextView",
                     "com.android.vending:id/message",
-                    "",
+                    extra,
                     "",
                     false,
                     true,
@@ -1459,7 +1483,12 @@ impl FakePlay {
     }
 
     /// `dumpsys window windows`'s focus line.
-    pub fn focus_text(&self, unlocked: bool) -> String {
+    pub fn focus_text(&mut self, unlocked: bool) -> String {
+        self.focus_reads += 1;
+        if self.focus_steal_at.is_some_and(|n| self.focus_reads >= n) {
+            return "  mCurrentFocus=Window{c3 u0 com.example.popup/com.example.popup.Alert}\n"
+                .to_string();
+        }
         let w = match (&self.current, unlocked) {
             (Some(_), true) => {
                 "com.android.vending/com.google.android.finsky.activities.MainActivity"
@@ -1586,8 +1615,9 @@ pub(crate) fn run(
         }
         ("dumpsys", Some("window")) if a.get(1).map(String::as_str) == Some("windows") => {
             let text = {
-                let p = ph.lock().unwrap();
-                p.play.as_ref().unwrap().focus_text(p.unlocked())
+                let mut p = ph.lock().unwrap();
+                let unlocked = p.unlocked();
+                p.play.as_mut().unwrap().focus_text(unlocked)
             };
             Some(sink.out(text.as_bytes()).map(|()| 0))
         }
@@ -1637,14 +1667,27 @@ pub(crate) fn run(
             let play = p.play.as_mut().unwrap();
             if done {
                 play.pending = None;
-                let apks = play
-                    .apps
-                    .get(&pkg)
-                    .map(|x| x.apks.clone())
-                    .unwrap_or_default();
+                // (a redirect: the page's Install lands another app)
+                let (lands, apks) = match play.redirects.get(&pkg) {
+                    Some((o, a)) => (o.clone(), a.clone()),
+                    None => (
+                        pkg.clone(),
+                        play.apps
+                            .get(&pkg)
+                            .map(|x| x.apks.clone())
+                            .unwrap_or_default(),
+                    ),
+                };
                 if !apks.is_empty() && p.install_now(apks).is_ok() {
-                    p.installers.insert(pkg.clone(), VENDING.into());
-                    p.play.as_mut().unwrap().delivered.push(pkg);
+                    p.installers.insert(lands.clone(), VENDING.into());
+                    if let Some(t) = p
+                        .play
+                        .as_ref()
+                        .and_then(|x| x.install_time_override.clone())
+                    {
+                        p.install_times.insert(lands.clone(), t);
+                    }
+                    p.play.as_mut().unwrap().delivered.push(lands);
                 }
             }
             None

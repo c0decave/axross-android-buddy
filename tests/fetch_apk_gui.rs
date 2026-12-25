@@ -277,7 +277,19 @@ fn a_note_of_a_run_that_never_ended_is_asked_about() {
         "org.example.gone",
     )
     .unwrap();
+    // (buddy's own tap installed it through the store, after the clock the
+    // note holds)
+    fetchapk::journal_tapped(
+        &home.join("fetch-pending.json"),
+        "FGUI3",
+        &aid,
+        PKG,
+        "2020-01-01 00:00:00",
+    )
+    .unwrap();
     ph.install_now(vec![base(PKG, 5, &signer)]).unwrap();
+    ph.installers
+        .insert(PKG.into(), "com.android.vending".into());
     let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone("FGUI3", ph);
     let mut h = harness(f.addr, home.clone());
@@ -305,5 +317,47 @@ fn a_note_of_a_run_that_never_ended_is_asked_about() {
             .any(|p| p.name == PKG)
     );
     assert!(fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI3", &aid).is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_note_of_a_different_install_asks_a_second_question() {
+    let signer = TestSigner::new("g");
+    let home = tmpdir("leftover-different");
+    let mut ph = phone(&signer, 1);
+    let aid = ph.android_id.clone();
+    // (a note that never reached the tap, and an app the user installed)
+    fetchapk::journal_add(&home.join("fetch-pending.json"), "FGUI4", &aid, PKG).unwrap();
+    ph.install_now(vec![base(PKG, 5, &signer)]).unwrap();
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone("FGUI4", ph);
+    let mut h = harness(f.addr, home.clone());
+    until(&mut h, "the question", |h| {
+        h.state().as_ref().is_some_and(|a| {
+            a.sessions
+                .values()
+                .any(|s| !s.apps.fetch.leftovers.is_empty())
+        })
+    });
+    h.get_by_label("Remove it from the phone").click();
+    until(&mut h, "the second question", |h| {
+        h.query_by_label("Remove it anyway - it is not mine")
+            .is_some()
+    });
+    let has = |f: &FakeServer| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .packages
+            .iter()
+            .any(|p| p.name == PKG)
+    };
+    assert!(has(&f), "nothing removed by the first answer");
+    assert!(h.query_by_label("Remove it from the phone").is_none());
+    h.get_by_label("Remove it anyway - it is not mine").click();
+    until(&mut h, "removed", |h| {
+        session(h).apps.fetch.leftovers.is_empty()
+    });
+    assert!(!has(&f));
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -1,0 +1,8 @@
+# hand-written to the shape of Android 15's dumpsys, NOT captured from a device
+WINDOW MANAGER WINDOWS (dumpsys window windows)
+Display: mDisplayId=0
+  init=1080x2400 440dpi cur=1080x2400 app=1080x2400
+  mCurrentFocus=Window{9f u10 com.android.vending/com.google.android.finsky.activities.MainActivity}
+  mFocusedApp=ActivityRecord{1a2b3c u0 com.android.vending/.Main t12}
+Display: mDisplayId=2
+  mCurrentFocus=null

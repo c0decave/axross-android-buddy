@@ -89,6 +89,8 @@ pub struct AppsPane {
     /// Privacy mode (App::sync_privacy): the recent folders are neither
     /// shown nor kept (review 0.2.1 L5).
     pub privacy: bool,
+    /// "Fetch APK…" (src/fetchapk.rs): its window and the leftover question.
+    pub fetch: super::fetch::FetchPane,
 }
 
 /// A job on several apps, as the Apps tab shows it: a row per app.
@@ -1303,6 +1305,7 @@ impl AppsPane {
             self.load(jobs, key, dev);
         }
         self.picker_ui(&ui.ctx().clone(), jobs, key, dev);
+        self.fetch.ui(&ui.ctx().clone(), jobs, key, dev);
         if let Some(a) = self.pending_ask.take() {
             *ask = Some(a);
         }
@@ -1327,6 +1330,13 @@ impl AppsPane {
                 .clicked()
             {
                 self.open_picker(pc_folder);
+            }
+            if ui
+                .button("Fetch APK…")
+                .on_hover_text("Take an app that is not installed from Google Play through this phone and save its APK files here - the app is not started and does not stay on the phone")
+                .clicked()
+            {
+                self.fetch.open(pc_folder);
             }
             let l = ui.label("or its path:");
             ui.add(

@@ -1,0 +1,447 @@
+//! Apps tab, "Fetch APK…": the window of src/fetchapk.rs - a package name
+//! or Play link per line (validated as typed), the folder the export goes
+//! to, the `.apks` option, what will happen on the phone, the job's rows,
+//! its log, Cancel - and, at the start of a phone's session, the question
+//! about what an interrupted earlier run left on it.
+//!
+//! Everything that touches the phone or a file runs on a worker
+//! (fetchapk::start*); this file draws and keeps the events.
+
+use std::path::{Path, PathBuf};
+
+use buddy_adb::Cancel;
+use buddy_device::Device;
+use egui::RichText;
+
+use crate::appbatch::RowState;
+use crate::fetchapk::{self, FetchEv, Pending, Request, Timing};
+use crate::jobs::{DeviceKey, Jobs};
+use crate::playstore;
+
+/// A job as the window shows it.
+pub struct Run {
+    pub id: u64,
+    pub rows: Vec<(String, RowState)>,
+    pub log: Vec<String>,
+    pub progress: Option<u8>,
+    pub cancel: Cancel,
+    pub summary: Option<String>,
+    /// The user is asked to tap Install on the phone (why).
+    pub manual: Option<String>,
+    /// Apps that are on the phone already: "Export APK" is offered.
+    pub installed: Vec<String>,
+    pub export_only: bool,
+}
+
+impl Run {
+    pub fn running(&self) -> bool {
+        self.summary.is_none()
+    }
+}
+
+#[derive(Default)]
+pub struct FetchPane {
+    /// The pending journal's file (set when the phone opens).
+    pub journal: Option<PathBuf>,
+    pub open: bool,
+    input: String,
+    dest: String,
+    zip: bool,
+    pub run: Option<Run>,
+    /// What an earlier run left on this phone.
+    pub leftovers: Vec<Pending>,
+    /// The answer to the last leftover question: (text, is an error).
+    pub leftover_note: Option<(String, bool)>,
+    /// Leftover questions being answered (a worker is on them).
+    busy: Vec<String>,
+}
+
+/// The packages the field names, or the first line's problem.
+pub fn parse_input(text: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for (n, l) in text.lines().enumerate() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let p = playstore::parse_target(l).map_err(|e| format!("Line {}: {e}", n + 1))?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+        if out.len() > 50 {
+            return Err("At most 50 apps at once.".into());
+        }
+    }
+    if out.is_empty() {
+        return Err("Enter a package name (com.example.app) or a Play Store link.".into());
+    }
+    Ok(out)
+}
+
+impl FetchPane {
+    /// Opens the window (the folder it exports to: `folder` at first).
+    pub fn open(&mut self, folder: &Path) {
+        if self.dest.is_empty() {
+            self.dest = folder.display().to_string();
+        }
+        self.open = true;
+    }
+
+    /// The fields as typed (the tests).
+    pub fn set_fields(&mut self, input: &str, dest: &str, zip: bool) {
+        self.input = input.to_owned();
+        self.dest = dest.to_owned();
+        self.zip = zip;
+    }
+
+    /// A job's event.
+    pub fn event(&mut self, id: u64, ev: FetchEv) {
+        let Some(r) = self.run.as_mut().filter(|r| r.id == id) else {
+            return;
+        };
+        match ev {
+            FetchEv::Rows(names) => {
+                r.rows = names.into_iter().map(|n| (n, RowState::Waiting)).collect();
+            }
+            FetchEv::Row(i, st) => {
+                if let Some(x) = r.rows.get_mut(i) {
+                    x.1 = st;
+                }
+                // (the user's own tap is over once the row moves on)
+                if r.rows
+                    .iter()
+                    .all(|x| !matches!(&x.1, RowState::Running(w) if w.contains("your tap")))
+                {
+                    r.manual = None;
+                }
+            }
+            FetchEv::Log(l) => {
+                if r.log.len() >= 500 {
+                    r.log.remove(0);
+                }
+                r.log.push(l);
+            }
+            FetchEv::Progress(p) => r.progress = p,
+            FetchEv::Manual(why) => r.manual = Some(why),
+            FetchEv::Installed(p) => {
+                if !r.installed.contains(&p) {
+                    r.installed.push(p);
+                }
+            }
+            FetchEv::Done(s) => {
+                r.summary = Some(s);
+                r.manual = None;
+                r.progress = None;
+            }
+        }
+    }
+
+    pub fn leftovers_found(&mut self, found: Vec<Pending>) {
+        for p in found {
+            if !self
+                .leftovers
+                .iter()
+                .any(|q| q.package == p.package && q.serial == p.serial)
+            {
+                self.leftovers.push(p);
+            }
+        }
+    }
+
+    pub fn leftover_done(&mut self, package: &str, result: Result<String, String>) {
+        self.busy.retain(|b| b != package);
+        if result.is_ok() {
+            self.leftovers.retain(|p| p.package != package);
+        }
+        self.leftover_note = Some(match result {
+            Ok(t) => (t, false),
+            Err(e) => (e, true),
+        });
+    }
+
+    /// Stops a running job (the window's Cancel; the tests).
+    pub fn cancel(&self) {
+        if let Some(r) = self.run.as_ref().filter(|r| r.running()) {
+            r.cancel.cancel();
+        }
+    }
+
+    fn start(
+        &mut self,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        pkgs: Vec<String>,
+        export_only: bool,
+    ) {
+        let Some(journal) = self.journal.clone() else {
+            return;
+        };
+        let id = crate::jobs::worker_id();
+        let cancel = Cancel::new();
+        self.run = Some(Run {
+            id,
+            rows: pkgs
+                .iter()
+                .map(|p| (p.clone(), RowState::Waiting))
+                .collect(),
+            log: Vec::new(),
+            progress: None,
+            cancel: cancel.clone(),
+            summary: None,
+            manual: None,
+            installed: Vec::new(),
+            export_only,
+        });
+        let req = Request {
+            serial: key.serial.clone(),
+            packages: pkgs,
+            dest: PathBuf::from(self.dest.trim()),
+            zip: self.zip,
+            journal,
+            timing: Timing::default(),
+            manual_fallback: true,
+        };
+        fetchapk::start(jobs, key.clone(), dev.clone(), id, req, cancel, export_only);
+    }
+
+    /// The window, and the leftover question.
+    pub fn ui(&mut self, ctx: &egui::Context, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
+        if !self.open {
+            return;
+        }
+        let pal = crate::theme::palette(ctx);
+        let mut open = true;
+        let mut go: Option<(Vec<String>, bool)> = None;
+        egui::Window::new("Fetch APK")
+            .id(egui::Id::unique("fetch-apk"))
+            .open(&mut open)
+            .default_size([640.0, 560.0])
+            .collapsible(false)
+            .show(ctx, |ui| {
+                let busy = self.run.as_ref().is_some_and(Run::running);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Takes an app that is NOT on the phone from Google Play through the connected phone and saves its APK files on this computer. The app is never started and does not stay on the phone.",
+                        )
+                        .color(pal.ink_2),
+                    )
+                    .wrap(),
+                );
+                egui::CollapsingHeader::new("What happens on the phone")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        for l in [
+                            "1. Buddy checks that the phone is unlocked (it never unlocks it), the Play Store is there and the app is not installed.",
+                            "2. The Play Store opens on the app's page; buddy presses its free Install button - only that one (never a price, update, sign-in, age or payment button).",
+                            "3. The download is waited for; no tap on the phone is needed. If the page is not recognised you tap Install yourself and buddy goes on.",
+                            "4. The APKs (base and splits) are copied here and checked, then the app is uninstalled and the phone goes back to the home screen.",
+                            "The app is never launched: a freshly installed app is \"stopped\" and runs no code until its first start. Free or already-owned apps only; you are responsible for the store's terms.",
+                        ] {
+                            ui.add(egui::Label::new(RichText::new(l).small().color(pal.muted)).wrap());
+                        }
+                    });
+                ui.add_space(4.0);
+                let l = ui.label("Package names or Play links (one per line):");
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::multiline(&mut self.input)
+                        .hint_text("com.example.app\nhttps://play.google.com/store/apps/details?id=com.example.other")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(l.id);
+                let parsed = parse_input(&self.input);
+                match (&parsed, self.input.trim().is_empty()) {
+                    (Err(e), false) => super::error_label(ui, e),
+                    (Ok(p), _) => {
+                        ui.label(
+                            RichText::new(if p.len() == 1 {
+                                format!("Will fetch {}", p[0])
+                            } else {
+                                format!("Will fetch {} apps, one after another", p.len())
+                            })
+                            .small()
+                            .color(pal.ok),
+                        );
+                    }
+                    _ => {}
+                }
+                ui.horizontal(|ui| {
+                    let l = ui.label("Save to folder:");
+                    ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut self.dest).desired_width(360.0),
+                    )
+                    .labelled_by(l.id);
+                });
+                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.zip, "Also one .apks file (a ZIP of all parts)"));
+                let dest_ok = !self.dest.trim().is_empty() && Path::new(self.dest.trim()).is_absolute();
+                if !dest_ok && !self.dest.trim().is_empty() {
+                    super::error_label(ui, "The folder must be a full path.");
+                }
+                ui.horizontal(|ui| {
+                    let ready = parsed.is_ok() && dest_ok && !busy && self.journal.is_some();
+                    if ui
+                        .add_enabled(ready, egui::Button::new("Fetch"))
+                        .on_hover_text("Install through the Play Store on the phone, copy the APKs here, uninstall")
+                        .clicked()
+                        && let Ok(p) = &parsed
+                    {
+                        go = Some((p.clone(), false));
+                    }
+                    if busy {
+                        let stopping = self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled());
+                        if ui
+                            .add_enabled(!stopping, egui::Button::new("Cancel"))
+                            .on_hover_text("Stops, presses back to the home screen and removes the app if it got installed")
+                            .clicked()
+                        {
+                            self.cancel();
+                        }
+                        if stopping {
+                            ui.label(RichText::new("cancelling - cleaning up the phone…").small().color(pal.muted));
+                        }
+                    }
+                });
+                if let Some(r) = &self.run {
+                    ui.separator();
+                    if let Some(why) = &r.manual {
+                        super::kit::group_frame(ui).show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "Please tap Install on the phone yourself: {why}. Buddy taps nothing now and goes on when the app appears."
+                                    ))
+                                    .color(pal.warn),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                    for (name, st) in &r.rows {
+                        let (word, c) = match st {
+                            RowState::Waiting => ("waiting".to_owned(), pal.muted),
+                            RowState::Running(w) => (format!("{w}…"), pal.ink_2),
+                            RowState::Done(t) => (t.clone(), pal.ok),
+                            RowState::Asked => ("installed already: Export APK is offered".to_owned(), pal.warn),
+                            RowState::Failed(t) => (format!("failed: {t}"), pal.bad),
+                            RowState::Skipped(t) => (t.clone(), pal.muted),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new(name).color(pal.ink));
+                            ui.label(RichText::new(word).small().color(c));
+                        });
+                    }
+                    if let Some(p) = r.progress {
+                        ui.add(egui::ProgressBar::new(f32::from(p) / 100.0).text(format!("download {p}%")));
+                    }
+                    for p in r.installed.clone() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("{p} is on the phone already."));
+                            if ui
+                                .add_enabled(!busy && dest_ok, egui::Button::new("Export APK"))
+                                .on_hover_text("A plain copy of its APKs: nothing is installed or uninstalled")
+                                .clicked()
+                            {
+                                go = Some((vec![p.clone()], true));
+                            }
+                        });
+                    }
+                    if let Some(s) = &r.summary {
+                        ui.add(egui::Label::new(RichText::new(s).color(pal.ink)).wrap());
+                    }
+                    ui.label(RichText::new("Job log").small().color(pal.muted));
+                    egui::ScrollArea::vertical()
+                        .id_salt("fetch-log")
+                        .max_height(180.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            for l in &r.log {
+                                ui.add(egui::Label::new(RichText::new(l).small().monospace().color(pal.ink_2)).wrap());
+                            }
+                        });
+                }
+            });
+        if let Some((p, export)) = go {
+            self.start(jobs, key, dev, p, export);
+        }
+        if !open && !self.run.as_ref().is_some_and(Run::running) {
+            self.open = false;
+        }
+    }
+
+    /// The question about a run that never ended (any tab).
+    pub fn leftovers_ui(
+        &mut self,
+        ctx: &egui::Context,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+    ) {
+        if self.leftovers.is_empty() && self.leftover_note.is_none() {
+            return;
+        }
+        let pal = crate::theme::palette(ctx);
+        let mut act: Option<(Pending, bool)> = None;
+        let mut close_note = false;
+        egui::Window::new("Fetch APK: left on the phone")
+            .id(egui::Id::unique("fetch-leftover"))
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                for p in &self.leftovers {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "A fetch of {} on this phone began {} and did not end: the app may still be installed.",
+                                p.package,
+                                fetchapk::iso_utc(p.started)
+                            ))
+                            .color(pal.ink),
+                        )
+                        .wrap(),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Remove it only if you did not install it yourself since. Nothing else is touched.")
+                                .small()
+                                .color(pal.muted),
+                        )
+                        .wrap(),
+                    );
+                    let busy = self.busy.contains(&p.package);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Remove it from the phone"))
+                            .clicked()
+                        {
+                            act = Some((p.clone(), true));
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new("Keep it (forget this note)"))
+                            .clicked()
+                        {
+                            act = Some((p.clone(), false));
+                        }
+                    });
+                    ui.separator();
+                }
+                if let Some((t, bad)) = &self.leftover_note {
+                    ui.add(
+                        egui::Label::new(RichText::new(t).color(if *bad { pal.bad } else { pal.ok })).wrap(),
+                    );
+                    if self.leftovers.is_empty() && ui.button("Close").clicked() {
+                        close_note = true;
+                    }
+                }
+            });
+        if close_note {
+            self.leftover_note = None;
+        }
+        if let (Some((p, remove)), Some(journal)) = (act, self.journal.clone()) {
+            self.busy.push(p.package.clone());
+            fetchapk::start_leftover(jobs, key.clone(), dev.clone(), journal, p, remove);
+        }
+    }
+}

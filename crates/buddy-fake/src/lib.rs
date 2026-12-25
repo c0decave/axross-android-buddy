@@ -24,6 +24,7 @@ pub mod keyguard;
 pub mod mirror;
 pub mod modem;
 mod phone;
+pub mod play;
 pub mod pty;
 pub mod screen;
 mod shell;

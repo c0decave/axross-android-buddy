@@ -174,6 +174,11 @@ pub struct Phone {
     pub rssi: Option<i32>,
     /// The lock screen (None: `input` is only recorded, as before).
     pub keyguard: Option<crate::FakeKeyguard>,
+    /// The Play Store's screen and downloads (crate::play), when faked.
+    pub play: Option<crate::play::FakePlay>,
+    /// `installerPackageName` of apps installed by a store (package ->
+    /// installer), as `dumpsys package` says.
+    pub installers: BTreeMap<String, String>,
     /// `settings get secure <name>`'s answers beyond the defaults.
     pub secure_settings: BTreeMap<String, String>,
     /// The modem behind `/dev/umts_router` (crate::modem), when it has one.
@@ -551,6 +556,8 @@ impl Phone {
             sync_open: 0,
             sync_peak: 0,
             keyguard: None,
+            play: None,
+            installers: BTreeMap::new(),
             secure_settings: BTreeMap::new(),
             modem: None,
             devinfo: None,

@@ -430,6 +430,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
     if let Some(ms) = delay.filter(|ms| *ms > 0) {
         thread::sleep(Duration::from_millis(ms));
     }
+    // (the Play Store's page, taps and downloads: crate::play)
+    if let Some(r) = crate::play::run(slot, &name, args, sink) {
+        return r;
+    }
     // (the switches, the screen-off helper, bug reports: crate::tools)
     if let Some(r) = crate::tools::run(slot, &name, args, sink) {
         return r;
@@ -780,13 +784,17 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         "uiautomator" if args.first().map(|a| a.as_slice()) == Some(b"dump") => {
-            let dump = ph
-                .lock()
-                .unwrap()
-                .keyguard
-                .as_ref()
-                .map(|k| k.ui_dump())
-                .unwrap_or_else(|| Some("<hierarchy/>".into()));
+            let dump = {
+                let mut p = ph.lock().unwrap();
+                match crate::play::ui_dump(&mut p) {
+                    Some(d) => d,
+                    None => p
+                        .keyguard
+                        .as_ref()
+                        .map(|k| k.ui_dump())
+                        .unwrap_or_else(|| Some("<hierarchy/>".into())),
+                }
+            };
             let Some(xml) = dump else {
                 sink.err(b"ERROR: null root node returned by UiTestAutomationBridge.\n")?;
                 return Ok(1);
@@ -1781,6 +1789,12 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 }
                 if has(b"-U") {
                     out.push_str(&format!(" uid:{}", pkg.uid));
+                }
+                if has(b"-i") {
+                    out.push_str(&format!(
+                        "  installer={}",
+                        p.installers.get(&pkg.name).map_or("null", String::as_str)
+                    ));
                 }
                 out.push('\n');
             }

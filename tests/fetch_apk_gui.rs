@@ -1,0 +1,306 @@
+//! Fetch APK in the real window (egui_kittest): the Apps tab's "Fetch
+//! APK…" - the field validates as typed, Fetch runs the job on a worker
+//! (no step of the window waits for it), the rows and the log fill in,
+//! Cancel cleans the phone up, and a note left by a run that never
+//! ended is asked about when the phone connects.
+#![cfg(unix)]
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use axross_android_buddy::App;
+use axross_android_buddy::fetchapk;
+use axross_android_buddy::ui::Tab;
+use buddy_adb::{Adb, Server};
+use buddy_fake::apk::base;
+use buddy_fake::play::StoreApp;
+use buddy_fake::zipw::TestSigner;
+use buddy_fake::{FakeServer, Phone};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+
+type State = Option<App>;
+
+const WAIT_SLACK: u32 = 4;
+const PKG: &str = "org.example.fetched";
+
+fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
+    buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
+    Harness::builder()
+        .with_size([1400.0, 900.0])
+        .with_step_dt(1.0 / 60.0)
+        .allow_missing_glyphs()
+        .build_ui_state(
+            move |ui, app: &mut State| {
+                let app = app.get_or_insert_with(|| {
+                    let mut a = App::with_settings(
+                        ui.ctx(),
+                        Adb::new(Server::new(addr).unwrap()),
+                        home.clone(),
+                        Default::default(),
+                    );
+                    a.settings_file = home.join(".buddy-settings.json");
+                    a
+                });
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            None,
+        )
+}
+
+fn app<'a>(h: &'a Harness<'_, State>) -> &'a App {
+    h.state().as_ref().unwrap()
+}
+
+fn session<'a>(h: &'a Harness<'_, State>) -> &'a axross_android_buddy::ui::Session {
+    let a = app(h);
+    &a.sessions[a.selected.as_ref().unwrap()]
+}
+
+fn until(
+    h: &mut Harness<'_, State>,
+    what: &str,
+    mut done: impl FnMut(&Harness<'_, State>) -> bool,
+) {
+    let t = Instant::now();
+    while !done(h) {
+        assert!(
+            t.elapsed() < Duration::from_secs(10) * WAIT_SLACK,
+            "not within {:?}: {what}",
+            Duration::from_secs(10) * WAIT_SLACK
+        );
+        let s = Instant::now();
+        h.step();
+        // (the job runs on a worker: a frame never waits for the phone)
+        assert!(
+            s.elapsed() < Duration::from_millis(750) * WAIT_SLACK,
+            "a step took {:?} while: {what}",
+            s.elapsed()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..2 {
+        h.step();
+    }
+}
+
+fn tmpdir(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("buddy-fgui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn open(f: &FakeServer, home: PathBuf) -> Harness<'static, State> {
+    let mut h = harness(f.addr, home);
+    until(&mut h, "opened", |h| {
+        h.state()
+            .as_ref()
+            .is_some_and(|a| a.sessions.values().any(|s| s.device.is_some()))
+    });
+    let key = app(&h).selected.clone().unwrap();
+    app_tab(&mut h, &key);
+    until(&mut h, "listed", |h| !session(h).apps.list.is_empty());
+    h
+}
+
+fn app_tab(h: &mut Harness<'_, State>, key: &axross_android_buddy::jobs::DeviceKey) {
+    h.state_mut()
+        .as_mut()
+        .unwrap()
+        .sessions
+        .get_mut(key)
+        .unwrap()
+        .tab = Tab::Apps;
+}
+
+fn phone(signer: &TestSigner, polls: u32) -> Phone {
+    let mut app = StoreApp::free(vec![base(PKG, 5, signer)]);
+    app.polls = polls;
+    Phone::new("Pixel_9").with_play("en").store(PKG, app)
+}
+
+#[test]
+fn the_window_fetches_validates_and_never_waits() {
+    let signer = TestSigner::new("g");
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone("FGUI1", phone(&signer, 1));
+    let home = tmpdir("fetch");
+    let mut h = open(&f, home.clone());
+    h.get_by_label("Fetch APK…").click();
+    // (a window sizes itself over a few frames)
+    for _ in 0..6 {
+        h.step();
+    }
+    // (the validation as typed)
+    assert!(session(&h).apps.fetch.open, "the pane is open");
+    h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .click();
+    h.step();
+    h.step();
+    h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .type_text("nonsense");
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(
+        h.query_by_label_contains("neither a package name")
+            .is_some(),
+        "the error is shown"
+    );
+    assert!(h.query_by_label("Fetch").is_some());
+    // the Play link, and where it goes
+    let out = home.join("apks");
+    {
+        let a = h.state_mut().as_mut().unwrap();
+        let key = a.selected.clone().unwrap();
+        a.sessions.get_mut(&key).unwrap().apps.fetch.set_fields(
+            &format!("https://play.google.com/store/apps/details?id={PKG}&hl=de"),
+            &out.display().to_string(),
+            true,
+        );
+    }
+    h.step();
+    h.step();
+    assert!(
+        h.query_by_label_contains(&format!("Will fetch {PKG}"))
+            .is_some()
+    );
+    h.get_by_label("Fetch").click();
+    until(&mut h, "the job ended", |h| {
+        session(h)
+            .apps
+            .fetch
+            .run
+            .as_ref()
+            .is_some_and(|r| r.summary.is_some())
+    });
+    let r = session(&h).apps.fetch.run.as_ref().unwrap();
+    assert!(
+        r.summary.as_deref().unwrap().starts_with("Fetched"),
+        "{:?} {:?}",
+        r.summary,
+        r.log
+    );
+    assert!(r.log.iter().any(|l| l.contains("tap Install")));
+    let dir = out.join(format!("{PKG}-1.5-5"));
+    assert!(dir.join("base.apk").is_file() && dir.join("info.json").is_file());
+    assert!(dir.join(format!("{PKG}-1.5-5.apks")).is_file());
+    let p = f.phone(id);
+    let p = p.lock().unwrap();
+    assert!(!p.packages.iter().any(|x| x.name == PKG), "off the phone");
+    assert!(p.play.as_ref().unwrap().taps.len() == 1);
+    assert_eq!(p.play.as_ref().unwrap().opened, 0);
+    drop(p);
+    assert!(!home.join("fetch-pending.json").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cancel_in_the_window_cleans_the_phone() {
+    let signer = TestSigner::new("g");
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone("FGUI2", phone(&signer, 1_000_000));
+    let home = tmpdir("cancel");
+    let mut h = open(&f, home.clone());
+    h.get_by_label("Fetch APK…").click();
+    for _ in 0..6 {
+        h.step();
+    }
+    {
+        let a = h.state_mut().as_mut().unwrap();
+        let key = a.selected.clone().unwrap();
+        a.sessions.get_mut(&key).unwrap().apps.fetch.set_fields(
+            PKG,
+            &home.join("apks").display().to_string(),
+            false,
+        );
+    }
+    h.step();
+    h.step();
+    h.get_by_label("Fetch").click();
+    let p = f.phone(id);
+    until(&mut h, "the tap", |_| {
+        p.lock().unwrap().play.as_ref().unwrap().taps.len() == 1
+    });
+    // (the journal is there while the download runs)
+    assert_eq!(
+        fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI2").len(),
+        1
+    );
+    until(&mut h, "Cancel shown", |h| {
+        h.query_by_label("Cancel").is_some()
+    });
+    h.get_by_label("Cancel").click();
+    until(&mut h, "the job ended", |h| {
+        session(h)
+            .apps
+            .fetch
+            .run
+            .as_ref()
+            .is_some_and(|r| r.summary.is_some())
+    });
+    let s = session(&h)
+        .apps
+        .fetch
+        .run
+        .as_ref()
+        .unwrap()
+        .summary
+        .clone()
+        .unwrap();
+    assert!(s.contains("cancelled") || s.contains("Cancelled"), "{s}");
+    {
+        let p = p.lock().unwrap();
+        assert!(p.play.as_ref().unwrap().pending.is_none());
+        assert_eq!(p.play.as_ref().unwrap().force_stops, 1);
+    }
+    assert!(fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI2").is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_note_of_a_run_that_never_ended_is_asked_about() {
+    let signer = TestSigner::new("g");
+    let home = tmpdir("leftover");
+    // (what a crash after the install leaves: the note, and the app)
+    fetchapk::journal_add(&home.join("fetch-pending.json"), "FGUI3", PKG).unwrap();
+    // (and a note for an app that is gone: dropped without a question)
+    fetchapk::journal_add(
+        &home.join("fetch-pending.json"),
+        "FGUI3",
+        "org.example.gone",
+    )
+    .unwrap();
+    let mut ph = phone(&signer, 1);
+    ph.install_now(vec![base(PKG, 5, &signer)]).unwrap();
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone("FGUI3", ph);
+    let mut h = harness(f.addr, home.clone());
+    until(&mut h, "the question", |h| {
+        h.state().as_ref().is_some_and(|a| {
+            a.sessions
+                .values()
+                .any(|s| !s.apps.fetch.leftovers.is_empty())
+        })
+    });
+    let left = &session(&h).apps.fetch.leftovers;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].package, PKG);
+    assert!(h.query_by_label("Remove it from the phone").is_some());
+    h.get_by_label("Remove it from the phone").click();
+    until(&mut h, "removed", |h| {
+        session(h).apps.fetch.leftovers.is_empty()
+    });
+    assert!(
+        !f.phone(id)
+            .lock()
+            .unwrap()
+            .packages
+            .iter()
+            .any(|p| p.name == PKG)
+    );
+    assert!(fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI3").is_empty());
+    let _ = std::fs::remove_dir_all(&home);
+}

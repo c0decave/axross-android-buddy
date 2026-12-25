@@ -143,6 +143,23 @@ pub enum Event {
     },
     /// The selected apps read for the question before an uninstall of
     /// several (`seq`: that read's own number).
+    /// Fetch APK's job (crate::fetchapk): its rows, log and end.
+    Fetch {
+        key: DeviceKey,
+        id: u64,
+        ev: crate::fetchapk::FetchEv,
+    },
+    /// Fetch APK's leftovers of an earlier run on this phone.
+    FetchLeftovers {
+        key: DeviceKey,
+        found: Vec<crate::fetchapk::Pending>,
+    },
+    /// A leftover settled (removed, or forgotten), or why not.
+    FetchLeftover {
+        key: DeviceKey,
+        package: String,
+        result: Result<String, String>,
+    },
     UninstallPlan {
         key: DeviceKey,
         seq: u64,

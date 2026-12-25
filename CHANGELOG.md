@@ -5,6 +5,26 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
+## Unreleased
+
+### Apps
+
+- **Fetch APK…:** an app that is not on the phone, by package name or Play link, is installed through
+  the Play Store on the connected phone, its APKs (base and splits) are pulled and checked, and the app
+  is uninstalled again - fully automatic, no tap on the phone, and the app is never started
+  ([docs](docs/APPS.md#fetch-apk)). Buddy presses only the free Install button (found with
+  `uiautomator dump`, labels in 15 languages) and at most one "Got it" sheet; a price, an installed
+  app, an update, "not compatible", a sign-in, an age or parental check, a payment or permission
+  sheet, a locked screen or another app stop it with nothing pressed. If Play's page is not
+  recognised it asks you to tap Install yourself and goes on.
+- Writes `PKG-VERSIONNAME-VERSIONCODE/` with the APKs, `info.json` (SHA-256 of each file, the signing
+  certificate's SHA-256 from the v2/v3 block, installer, the phone's model, ABI, density and locale,
+  times) and optionally one `.apks` file. An app that is installed already is only exported
+  ("Export APK"): nothing is installed or uninstalled.
+- Safe by construction: cleanup (uninstall, home screen, the store's download stopped) in every
+  error path and on Cancel; a pending note written before the first tap and cleared after the
+  verified uninstall - after a crash the next start asks to remove the leftover.
+
 ## 0.4.0 - 2026-12-19
 
 The program starts the ADB server by itself, the Modem tab connects by

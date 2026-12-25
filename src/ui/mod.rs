@@ -15,6 +15,7 @@ pub mod companion_update;
 pub mod devices;
 pub mod editor;
 pub mod fastboot;
+pub mod fetch;
 pub mod filelist;
 pub mod files;
 pub mod health;
@@ -817,6 +818,15 @@ impl App {
                             self.adopt_editors(&key);
                             let s = self.sessions.get_mut(&key).unwrap();
                             s.files.start(&self.jobs, &key, s.device.as_ref().unwrap());
+                            // (Fetch APK: what an interrupted run left here)
+                            let journal = self.settings_file.with_file_name("fetch-pending.json");
+                            s.apps.fetch.journal = Some(journal.clone());
+                            crate::fetchapk::start_leftover_check(
+                                &self.jobs,
+                                key.clone(),
+                                s.device.clone().unwrap(),
+                                journal,
+                            );
                             // (its backup settings read; a run on connect
                             // where the user turned it on)
                             let serialno = s.identity.as_ref().map(|i| i.serialno.clone());
@@ -960,6 +970,25 @@ impl App {
             Event::AppsBatch { key, id, ev } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.apps.batch_event(id, ev);
+                }
+            }
+            Event::Fetch { key, id, ev } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.apps.fetch.event(id, ev);
+                }
+            }
+            Event::FetchLeftovers { key, found } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.apps.fetch.leftovers_found(found);
+                }
+            }
+            Event::FetchLeftover {
+                key,
+                package,
+                result,
+            } => {
+                if let Some(s) = self.sessions.get_mut(&key) {
+                    s.apps.fetch.leftover_done(&package, result);
                 }
             }
             Event::UninstallPlan { key, seq, result } => self.uninstall_plan_read(key, seq, result),
@@ -2291,6 +2320,9 @@ impl App {
             s.modem.pause();
         }
         let twin_now = buddy_adb::devices::duplicate_serials(&self.devices).contains(&key.serial);
+        // (Fetch APK: what an interrupted run left on the phone is asked
+        // about on whatever tab is open)
+        s.apps.fetch.leftovers_ui(ui.ctx(), &jobs, &key, &dev);
         match s.tab {
             Tab::Screen => {
                 s.unlock.buttons(ui, &jobs, &key, &dev);

@@ -74,6 +74,9 @@ the phone read in place with `dd`) are compared with the installed app.
 
 ## Fetch APK
 
+> **Beta.** The Play Store page rules are unverified on real phones, and buddy asks you to tap
+> Install yourself whenever it is unsure. The window says **Fetch APK (Beta)**.
+
 **Fetch APK…** (Apps tab) takes an app that is **not on the phone** from Google Play, *through the
 connected phone*, and saves its APK files on this computer for later analysis. Buddy never launches
 the app, and it does not stay on the phone. Enter a package name (`com.example.app`) or a Play link
@@ -120,16 +123,29 @@ Install on the phone yourself (below).
    "Sponsored" / "Ad" marker, and the title is not the previous app's; (4) a **not-installed
    re-check** right before the tap (and a phone's clock and package list taken then); (5) a
    **post-install check**: after the tap buddy watches for ANY new package, and the pulled base APK's
-   own manifest must name the requested package.
+   own manifest is read and must name the requested package (if it can not be read, the files are
+   exported into a folder named `UNVERIFIED-...` with a warning, `info.json` says
+   `"package_verified": false` and does not call them the requested package; the uninstall still
+   follows the normal rules below).
    - **What this is not:** it is not a reading of the page's identity from the screen. The intent says
      where the store was *sent*; nothing compares the drawn page with the requested app (the app's
      name is only known after the install, and buddy does not read app labels). A store that redirects
      the link to a successor app, or a page changed by a tap or an interstitial after the launch, can
      still show a free Install of **another** app. That is why (5) exists: a package that the store
-     installed after buddy's tap and that is not the requested one is **journaled, uninstalled again,
-     never exported as the requested app, and reported** ("WRONG APP"); if it can not be removed the
-     message says it is still on the phone and the note stays. A different package that was **not**
-     installed by the store is left alone and logged. A human using the phone in the moment between
+     installed after buddy's tap and that is not the requested one is **reported** in the result and
+     the job log as "also installed during this fetch: PKG (installer, time)", **journaled and KEPT on
+     the phone** - buddy does not remove it. It can be a dependency the store installs together with
+     the app, a download you queued, a restore, or the result of a redirect: buddy can not tell which.
+     Only the **requested** package is ever removed by the job. The result window offers **Remove**
+     and **Keep** for each such package; Remove applies the same checks as a leftover (the store is
+     the installer, the install is at or after the tap, this phone's identity) and removes for the
+     current user only. If the requested package **never appears** and exactly one other package
+     appeared right after the tap (a likely redirect), the job says **LIKELY REDIRECT** and asks the
+     same way; it never removes it silently and never exports it as the requested app. The package
+     list taken before the tap is trusted only when `pm` ended with status 0 and two reads agree; an
+     empty, failed, cut-off or unstable list means there is **no snapshot**, the log says so, and no
+     conclusion about other packages is drawn at all (the requested package's own logic still runs).
+     A package that was **not** installed by the store is left alone and logged. A human using the phone in the moment between
      the last look and the tap can still race it; the focus checks and (5) are the net.
    - Two such buttons are not decided by a guess: only one with the store's primary id is taken. Every
      tap is in the job log with the node (label, class, resource id, bounds).
@@ -155,11 +171,16 @@ Install on the phone yourself (below).
    download or update the store is running at that moment), looks once more for a late arrival and
    uninstalls it.
 5. Pulls all APKs (base and splits), each checked against the phone's SHA-256, then **uninstalls**
-   the app for every user that has it - only if (a) buddy tapped (or asked you to), (b) Android names
+   the app for the phone's **current (foreground) user only** (`pm uninstall --user N`) - copies of
+   other users and work profiles are never touched: the result names them ("also exists for
+   user/profile 10: left alone") - only if (a) buddy tapped (or asked you to), (b) Android names
    the Play Store as the app's installer, and (c) the app's install time (`firstInstallTime`, the
    phone's own clock) is **not before the phone's clock as buddy read it right before the tap** - checks
    it is gone and returns to the home screen. An app that does not pass (installed by something else, or
-   before the tap) is exported if it is there, and left on the phone with a note. **What this can not
+   before the tap) is exported if it is there, and left on the phone with a warning. When the
+   refusal is about the time (the install looks older than the tap - which a phone clock that was set
+   back also causes - or the time can not be read), the pending note **stays** and the next connect
+   asks; a note is never cleared while buddy's own install can not be excluded. **What this can not
    tell apart:** if you install the same app through the Play Store by hand while buddy waits, it
    looks exactly like buddy's own install and is treated as buddy's (buddy asked for an install of
    that app; the check that it was not on the phone runs right before the tap, not after).
@@ -193,12 +214,17 @@ you are responsible for complying with them (and with the app's licence).
   two phones with the same serial do not mix up notes (buddy never clears another phone's note), and
   it is updated under a lock, so two phones or two buddy windows lose no entry. It also holds the
   phone's clock at the tap and the installed version. A damaged file is never read as empty and
-  written over: it is kept as `fetch-pending.json.corrupt` (the first free `.corrupt.N`), you are told,
-  and notes that can not be read are never dropped without a word. If buddy dies in between, the next
+  silently replaced: it is moved to `fetch-pending.json.corrupt` (the first free `.corrupt.N`) and you
+  are told; if it can **not** be moved aside, it is not written over at all and **no fetch starts**
+  until you move or fix it. Unreadable entries in an otherwise good file are copied whole to a
+  `.corrupt.N` once, right before they are dropped from the file, never without a word. If buddy dies in between, the next
   time that phone connects it asks: **Remove it from the phone** or **Keep it**. **Remove** applies the
   same checks as the job: the same phone (Android ID), installed by the Play Store, not before the
   recorded tap, the recorded version. If any fails it says **"This looks like a different install"**,
   removes nothing, and offers a second, separate button (**Remove it anyway - it is not mine**).
+  That button needs the phone's identity (Android ID) to be known on both sides and equal; if it is
+  not, nothing is removed and a **third**, explicit button names the uncertainty (**I understand the
+  phone's identity is unconfirmed - remove it anyway**). Every removal is for the current user only.
 - The screen dump file on the phone (`/data/local/tmp/buddy-fetch-ui.xml`) is deleted after each read
   and at the job's start and end, and buddy never writes the dump's text to its log (it can hold your
   account's name or address). `info.json` is written whole (a temporary file renamed); a hidden

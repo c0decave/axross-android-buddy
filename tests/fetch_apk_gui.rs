@@ -361,3 +361,87 @@ fn a_note_of_a_different_install_asks_a_second_question() {
     assert!(!has(&f));
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+fn the_window_is_labelled_beta_and_offers_remove_for_a_package_the_store_also_installed() {
+    const DEP: &str = "org.example.dependency";
+    let signer = TestSigner::new("g");
+    let home = tmpdir("stray");
+    let mut ph = phone(&signer, 1);
+    ph.play
+        .as_mut()
+        .unwrap()
+        .with_app
+        .insert(PKG.into(), vec![(DEP.into(), vec![base(DEP, 2, &signer)])]);
+    let f = FakeServer::start().with_small_buffers();
+    let id = f.add_phone("FGUI6", ph);
+    let mut h = open(&f, home.clone());
+    h.get_by_label("Fetch APK…").click();
+    for _ in 0..6 {
+        h.step();
+    }
+    // (a visible Beta label with the one sentence)
+    assert!(h.query_by_label_contains("BETA:").is_some());
+    assert!(
+        h.query_by_label_contains("unverified on real phones")
+            .is_some()
+    );
+    {
+        let a = h.state_mut().as_mut().unwrap();
+        let key = a.selected.clone().unwrap();
+        a.sessions.get_mut(&key).unwrap().apps.fetch.set_fields(
+            PKG,
+            &home.join("apks").display().to_string(),
+            false,
+        );
+    }
+    h.step();
+    h.step();
+    h.get_by_label("Fetch").click();
+    until(&mut h, "the job ended", |h| {
+        session(h)
+            .apps
+            .fetch
+            .run
+            .as_ref()
+            .is_some_and(|r| r.summary.is_some())
+    });
+    let has = |f: &FakeServer, n: &str| {
+        f.phone(id)
+            .lock()
+            .unwrap()
+            .packages
+            .iter()
+            .any(|p| p.name == n)
+    };
+    // (the app is gone, the dependency is reported and KEPT)
+    assert!(!has(&f, PKG) && has(&f, DEP));
+    assert!(
+        h.query_all_by_label_contains("Also installed during this fetch")
+            .count()
+            >= 1
+    );
+    // (the per-package Remove: the user's click, never the job's; the
+    // window scrolls, the row may be below the fold)
+    h.get_by_label("Remove it from the phone").scroll_to_me();
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Remove it from the phone").click();
+    until(&mut h, "removed", |h| {
+        if let Some((t, true)) = &session(h).apps.fetch.leftover_note {
+            panic!("{t}");
+        }
+        !has(&f, DEP)
+    });
+    until(&mut h, "the row is gone", |h| {
+        session(h)
+            .apps
+            .fetch
+            .run
+            .as_ref()
+            .is_some_and(|r| r.strays.is_empty())
+    });
+    assert!(!home.join("fetch-pending.json").exists());
+    let _ = std::fs::remove_dir_all(&home);
+}

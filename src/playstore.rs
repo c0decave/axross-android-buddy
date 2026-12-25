@@ -482,11 +482,16 @@ pub fn is_install_label(label: &str) -> bool {
     any_lang(|l| label_in(label, l.install))
 }
 
+/// Currency signs: next to a number, before or after it.
 const CURRENCY_CHARS: &[char] = &[
-    '$', '€', '£', '¥', '₩', '₺', '₽', '₹', '₪', '₫', '₴', '₦', '円', '元', '원', '฿', '₱', '₡',
-    '₸', '₼', '₾',
+    '$', '€', '£', '¥', '₩', '₺', '₽', '₹', '₪', '₫', '₴', '₦', '฿', '₱', '₡', '₸', '₼', '₾', '﷼',
+    '＄', '￥', '￡', '￦',
 ];
-const CURRENCY_WORDS: &[&str] = &[
+/// CJK currency units: only straight after the digits (`100元`, `5円`,
+/// `3,000원`), never a lone character in running text (`元気`, `원래`).
+const CJK_UNITS: &[char] = &['円', '元', '원'];
+/// Words and codes that are currencies in any case.
+const LENIENT_WORDS: &[&str] = &[
     "usd",
     "eur",
     "gbp",
@@ -495,7 +500,6 @@ const CURRENCY_WORDS: &[&str] = &[
     "sek",
     "nok",
     "dkk",
-    "try",
     "jpy",
     "krw",
     "cny",
@@ -512,27 +516,128 @@ const CURRENCY_WORDS: &[&str] = &[
     "us$",
     "rp",
     "rm",
-    "ft",
     "kn",
     "лв",
     "lei",
-    "din",
     "грн",
     "₫",
     "บาท",
 ];
+/// Codes that are also words or names: a currency only when written with a
+/// capital ("199 Ft", "PHP 5"), never as plain "ft", "php", "ron".
+const CAPITAL_WORDS: &[&str] = &[
+    "ft", "php", "ron", "sar", "cad", "aud", "aed", "thb", "idr", "mxn", "nzd", "sgd", "hkd",
+    "twd", "vnd", "czk", "huf", "bgn", "uah", "ils", "zar", "egp", "qar", "kwd", "bhd", "omr",
+];
+/// Codes that are ordinary words ("Try", "Din"): only in capitals ("TRY 5").
+const UPPER_ONLY_WORDS: &[&str] = &["try", "din"];
+/// Arabic abbreviations, compared without their dots.
+const ARABIC_CODES: &[&str] = &["رس", "دإ", "جم", "رق", "دك", "ريال", "درهم"];
 
-/// A text with a digit and a currency sign, code or buy word, of any
-/// length ("US$4.99/month after the free trial").
+fn is_number_char(c: char) -> bool {
+    c.is_numeric()
+}
+
+/// A word the text writes next to a number is a currency's name or code.
+/// `tok` is the run of letters (and `$`, `.`) beside the number.
+fn currency_word(tok: &[char]) -> bool {
+    let raw: String = tok.iter().collect();
+    let t = raw.trim_matches('.');
+    if t.is_empty() {
+        return false;
+    }
+    let lower = t.to_lowercase();
+    let has_upper = t.chars().any(char::is_uppercase);
+    let has_lower = t.chars().any(char::is_lowercase);
+    if UPPER_ONLY_WORDS.contains(&lower.as_str()) {
+        return has_upper && !has_lower;
+    }
+    if CAPITAL_WORDS.contains(&lower.as_str()) {
+        return has_upper;
+    }
+    if LENIENT_WORDS.contains(&lower.as_str()) {
+        return true;
+    }
+    let bare: String = lower.chars().filter(|c| *c != '.').collect();
+    ARABIC_CODES.contains(&bare.as_str())
+}
+
+fn token_char(c: char) -> bool {
+    c.is_alphabetic() || c == '$' || c == '.'
+}
+
+/// A currency sign or word right before the number that starts at `start`
+/// (any white space between, no-break ones too).
+fn currency_before(cs: &[char], start: usize) -> bool {
+    let mut k = start;
+    while k > 0 && cs[k - 1].is_whitespace() {
+        k -= 1;
+    }
+    if k == 0 {
+        return false;
+    }
+    if CURRENCY_CHARS.contains(&cs[k - 1]) {
+        return true;
+    }
+    let mut m = k;
+    while m > 0 && token_char(cs[m - 1]) {
+        m -= 1;
+    }
+    currency_word(&cs[m..k])
+}
+
+/// A currency sign or word right after the number that ends before `end`.
+fn currency_after(cs: &[char], end: usize) -> bool {
+    let mut k = end;
+    while k < cs.len() && cs[k].is_whitespace() {
+        k += 1;
+    }
+    let attached = k == end;
+    let Some(&c) = cs.get(k) else {
+        return false;
+    };
+    if CURRENCY_CHARS.contains(&c) || (attached && CJK_UNITS.contains(&c)) {
+        return true;
+    }
+    let mut m = k;
+    while m < cs.len() && token_char(cs[m]) {
+        m += 1;
+    }
+    currency_word(&cs[k..m])
+}
+
+/// A text with a number and a currency sign or code beside it (before or
+/// after, with or without spaces, no-break ones too; digits of any script),
+/// or a buy word and a digit ("US$4.99/month after the free trial").
 pub fn has_price(text: &str) -> bool {
-    if !text.chars().any(|c| c.is_ascii_digit()) {
+    let cs: Vec<char> = text.chars().collect();
+    if !cs.iter().copied().any(is_number_char) {
         return false;
     }
     let l = fold(text);
-    l.contains(CURRENCY_CHARS)
-        || l.split(|c: char| !c.is_alphanumeric() && c != '$')
-            .any(|w| CURRENCY_WORDS.contains(&w))
-        || any_lang(|g| g.buy.iter().any(|b| has_phrase(&l, &fold(b))))
+    if any_lang(|g| g.buy.iter().any(|b| has_phrase(&l, &fold(b)))) {
+        return true;
+    }
+    let mut i = 0;
+    while i < cs.len() {
+        if !is_number_char(cs[i]) {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < cs.len()
+            && (is_number_char(cs[j])
+                || (matches!(cs[j], '.' | ',' | '٫' | '٬' | '\'' | '’')
+                    && cs.get(j + 1).copied().is_some_and(is_number_char)))
+        {
+            j += 1;
+        }
+        if currency_before(&cs, i) || currency_after(&cs, j) {
+            return true;
+        }
+        i = j;
+    }
+    false
 }
 
 /// A label that asks for money: short, with a digit and a currency sign or

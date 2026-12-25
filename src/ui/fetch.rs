@@ -18,6 +18,12 @@ use crate::fetchapk::{self, FetchEv, Pending, Request, Timing};
 use crate::jobs::{DeviceKey, Jobs};
 use crate::playstore;
 
+/// The window's title: a visible Beta label.
+pub const TITLE: &str = "Fetch APK (Beta)";
+
+/// The one sentence under the title.
+pub const BETA_NOTE: &str = "BETA: the Play Store page rules are unverified on real phones; buddy asks you to tap Install yourself whenever it is unsure.";
+
 /// A job as the window shows it.
 pub struct Run {
     pub id: u64,
@@ -33,6 +39,9 @@ pub struct Run {
     /// Apps whose job ended on a screen buddy would not press: "continue
     /// anyway, I tap myself" is offered (buddy taps nothing then).
     pub can_continue: Vec<String>,
+    /// Packages the store installed during the fetch besides the requested
+    /// one: kept on the phone; Remove / Keep is offered for each.
+    pub strays: Vec<Pending>,
     pub export_only: bool,
 }
 
@@ -140,6 +149,11 @@ impl FetchPane {
                     r.can_continue.push(p);
                 }
             }
+            FetchEv::Stray(p) => {
+                if !r.strays.iter().any(|q| q.package == p.package) {
+                    r.strays.push(p);
+                }
+            }
             FetchEv::Done(s) => {
                 r.summary = Some(s);
                 r.manual = None;
@@ -166,8 +180,12 @@ impl FetchPane {
         self.different.retain(|(p, _)| p != package);
         if result.is_ok() {
             self.leftovers.retain(|p| p.package != package);
+            if let Some(r) = self.run.as_mut() {
+                r.strays.retain(|p| p.package != package);
+            }
         } else if let Err(e) = &result
-            && e.starts_with(fetchapk::DIFFERENT_INSTALL)
+            && (e.starts_with(fetchapk::DIFFERENT_INSTALL)
+                || e.starts_with(fetchapk::IDENTITY_UNCONFIRMED))
         {
             self.different.push((package.to_owned(), e.clone()));
         }
@@ -211,6 +229,7 @@ impl FetchPane {
             manual: None,
             installed: Vec::new(),
             can_continue: Vec::new(),
+            strays: Vec::new(),
             export_only,
         });
         let req = Request {
@@ -237,13 +256,21 @@ impl FetchPane {
         let pal = crate::theme::palette(ctx);
         let mut open = true;
         let mut go: Option<(Vec<String>, bool, bool)> = None;
-        egui::Window::new("Fetch APK")
+        let mut settle: Option<(Pending, fetchapk::Settle)> = None;
+        egui::Window::new(TITLE)
             .id(egui::Id::unique("fetch-apk"))
             .open(&mut open)
             .default_size([640.0, 560.0])
             .collapsible(false)
             .show(ctx, |ui| {
+              egui::ScrollArea::vertical().id_salt("fetch-window").auto_shrink([false, true]).show(ui, |ui| {
                 let busy = self.run.as_ref().is_some_and(Run::running);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(BETA_NOTE).small().strong().color(pal.warn),
+                    )
+                    .wrap(),
+                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(
@@ -253,8 +280,10 @@ impl FetchPane {
                     )
                     .wrap(),
                 );
-                egui::CollapsingHeader::new("What happens on the phone")
-                    .default_open(true)
+                // (closed: the results below must stay in view; the Beta note and
+                // the one-line description above are always shown)
+                egui::CollapsingHeader::new("What happens on the phone (read this first)")
+                    .default_open(false)
                     .show(ui, |ui| {
                         for l in [
                             "1. Buddy checks that the phone is unlocked (it never unlocks it), the Play Store is there and the app is not installed.",
@@ -394,6 +423,29 @@ impl FetchPane {
                     if let Some(s) = &r.summary {
                         ui.add(egui::Label::new(RichText::new(s).color(pal.ink)).wrap());
                     }
+                    for p in &r.strays {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "Also installed during this fetch: {} (installed by the Play Store). Buddy kept it on the phone: it may be a dependency of the app or a download you queued.",
+                                    p.package
+                                ))
+                                .color(pal.warn),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(how) = settle_buttons(
+                            ui,
+                            &pal,
+                            p,
+                            &self.different,
+                            self.busy.contains(&p.package),
+                            "Remove it from the phone",
+                        ) {
+                            settle = Some((p.clone(), how));
+                        }
+                        ui.separator();
+                    }
                     ui.label(RichText::new("Job log").small().color(pal.muted));
                     egui::ScrollArea::vertical()
                         .id_salt("fetch-log")
@@ -405,9 +457,14 @@ impl FetchPane {
                             }
                         });
                 }
+              });
             });
         if let Some((p, export, manual)) = go {
             self.start(jobs, key, dev, p, export, manual);
+        }
+        if let (Some((p, how)), Some(journal)) = (settle, self.journal.clone()) {
+            self.busy.push(p.package.clone());
+            fetchapk::start_leftover(jobs, key.clone(), dev.clone(), journal, p, how);
         }
         if !open && !self.run.as_ref().is_some_and(Run::running) {
             self.open = false;
@@ -453,51 +510,16 @@ impl FetchPane {
                         )
                         .wrap(),
                     );
-                    let busy = self.busy.contains(&p.package);
-                    let different = self
-                        .different
-                        .iter()
-                        .find(|(q, _)| *q == p.package)
-                        .map(|(_, why)| why.clone());
-                    if let Some(why) = &different {
-                        // (the second, separate question)
-                        ui.add(
-                            egui::Label::new(RichText::new(why).color(pal.bad)).wrap(),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new("Only if you are sure this app is not one you installed yourself, and you want it gone anyway:")
-                                    .small()
-                                    .color(pal.muted),
-                            )
-                            .wrap(),
-                        );
+                    if let Some(how) = settle_buttons(
+                        ui,
+                        &pal,
+                        p,
+                        &self.different,
+                        self.busy.contains(&p.package),
+                        "Remove it from the phone",
+                    ) {
+                        act = Some((p.clone(), how));
                     }
-                    ui.horizontal(|ui| {
-                        if different.is_some() {
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new("Remove it anyway - it is not mine"),
-                                )
-                                .clicked()
-                            {
-                                act = Some((p.clone(), fetchapk::Settle::RemoveEvenIfDifferent));
-                            }
-                        } else if ui
-                            .add_enabled(!busy, egui::Button::new("Remove it from the phone"))
-                            .on_hover_text("Buddy checks first that it is the app its own tap installed")
-                            .clicked()
-                        {
-                            act = Some((p.clone(), fetchapk::Settle::Remove));
-                        }
-                        if ui
-                            .add_enabled(!busy, egui::Button::new("Keep it (forget this note)"))
-                            .clicked()
-                        {
-                            act = Some((p.clone(), fetchapk::Settle::Forget));
-                        }
-                    });
                     ui.separator();
                 }
                 if let Some((t, bad)) = &self.leftover_note {
@@ -517,4 +539,70 @@ impl FetchPane {
             fetchapk::start_leftover(jobs, key.clone(), dev.clone(), journal, p, how);
         }
     }
+}
+
+/// The Remove / Keep buttons of one package the phone may still have - and,
+/// after a refusal, the reasons and the second (different install) or third
+/// (phone identity unconfirmed) question.
+fn settle_buttons(
+    ui: &mut egui::Ui,
+    pal: &crate::theme::Palette,
+    p: &Pending,
+    different: &[(String, String)],
+    busy: bool,
+    remove_label: &str,
+) -> Option<fetchapk::Settle> {
+    use fetchapk::Settle;
+    let why = different
+        .iter()
+        .find(|(q, _)| *q == p.package)
+        .map(|(_, why)| why.clone());
+    let third = why
+        .as_deref()
+        .is_some_and(|w| w.starts_with(fetchapk::IDENTITY_UNCONFIRMED));
+    if let Some(why) = &why {
+        ui.add(egui::Label::new(RichText::new(why).color(pal.bad)).wrap());
+        ui.add(
+            egui::Label::new(
+                RichText::new(if third {
+                    "The phone's identity is NOT confirmed: buddy cannot tell this is the phone the note was made on. Only if you are sure, remove it anyway:"
+                } else {
+                    "Only if you are sure this app is not one you installed yourself, and you want it gone anyway:"
+                })
+                .small()
+                .color(pal.muted),
+            )
+            .wrap(),
+        );
+    }
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let (label, how) = if third {
+            (
+                "I understand the phone's identity is unconfirmed - remove it anyway",
+                Settle::RemoveUnconfirmedPhone,
+            )
+        } else if why.is_some() {
+            (
+                "Remove it anyway - it is not mine",
+                Settle::RemoveEvenIfDifferent,
+            )
+        } else {
+            (remove_label, Settle::Remove)
+        };
+        let mut b = ui.add_enabled(!busy, egui::Button::new(label));
+        if why.is_none() {
+            b = b.on_hover_text("Buddy checks first that it is the app its own tap installed");
+        }
+        if b.clicked() {
+            out = Some(how);
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Keep it (forget this note)"))
+            .clicked()
+        {
+            out = Some(Settle::Forget);
+        }
+    });
+    out
 }

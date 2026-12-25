@@ -226,6 +226,12 @@ pub struct Phone {
     /// `pm uninstall` of these packages answers a failure (and changes
     /// nothing): an uninstall that fails, in a batch of several.
     pub uninstall_fails: BTreeSet<String>,
+    /// The next this many `pm list packages -3 -i` reads end with status 1
+    /// and a cut-off list.
+    pub list_fails: u32,
+    /// The next this many `pm list packages -3 -i` reads answer with status
+    /// 0 and only the first line (a list cut short).
+    pub list_cuts: u32,
     /// Each `pm uninstall` takes this long (ms): a batch cancelled while
     /// it runs.
     pub uninstall_delay_ms: u64,
@@ -582,6 +588,8 @@ impl Phone {
             downgrade_refused: false,
             uninstalls: Vec::new(),
             uninstall_fails: BTreeSet::new(),
+            list_fails: 0,
+            list_cuts: 0,
             uninstall_delay_ms: 0,
             uninstall_lost: false,
             input_fails: false,

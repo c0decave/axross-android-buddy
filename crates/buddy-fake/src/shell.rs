@@ -1784,7 +1784,7 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
             Ok(0)
         }
         "list" => {
-            let p = ph.lock().unwrap();
+            let mut p = ph.lock().unwrap();
             let mut out = String::new();
             let user: Option<u32> = args
                 .iter()
@@ -1821,9 +1821,21 @@ fn pm(slot: &Slot, args: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i32> {
                 }
                 out.push('\n');
             }
+            let mut status = 0;
+            if has(b"-3") && has(b"-i") {
+                if p.list_fails > 0 {
+                    p.list_fails -= 1;
+                    let keep = out.lines().next().unwrap_or("").to_owned();
+                    out = format!("{keep}\npackage:org.cut.o");
+                    status = 1;
+                } else if p.list_cuts > 0 {
+                    p.list_cuts -= 1;
+                    out = format!("{}\n", out.lines().next().unwrap_or(""));
+                }
+            }
             drop(p);
             sink.out(out.as_bytes())?;
-            Ok(0)
+            Ok(status)
         }
         "resolve-activity" => {
             let name = args.last().map(|a| s(a)).unwrap_or_default();

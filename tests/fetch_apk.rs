@@ -1733,10 +1733,27 @@ fn dest_is_empty(t: &T) -> bool {
         .unwrap_or(true)
 }
 
-// ---- N-1: the page was not the requested app's
+// ---- N-1 / F-1: the page was not the requested app's, or the store
+// installed more than the app: reported, kept, never removed by the job
+
+const DEP: &str = "org.example.dependency";
+const FAR_FUTURE: &str = "2199-01-01 00:00:00";
+
+fn stray_events(evs: &[FetchEv]) -> Vec<Pending> {
+    evs.iter()
+        .filter_map(|e| match e {
+            FetchEv::Stray(p) => Some(p.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn remove_with(t: &T, p: &Pending) -> Result<String, String> {
+    fetchapk::resolve_leftover(&t.dev, &t.dir.join("fetch-pending.json"), p, Settle::Remove)
+}
 
 #[test]
-fn a_redirect_to_a_successor_app_is_removed_reported_and_not_exported() {
+fn a_redirect_to_a_successor_app_is_reported_asked_and_neither_removed_nor_exported() {
     let t = setup("FETCHN1A", store_phone("en"));
     // (the page looks like APP's, its Install lands another app)
     put(&t, APP, StoreApp::free(vec![]));
@@ -1744,52 +1761,114 @@ fn a_redirect_to_a_successor_app_is_removed_reported_and_not_exported() {
     t.play(|p| {
         p.redirects.insert(APP.into(), (SUCCESSOR.into(), lands));
     });
-    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    let mut req = t.req(&[APP]);
+    req.timing.install_wait = Duration::from_millis(700);
+    let (r, evs) = t.run(&req, &Cancel::new());
     let e = r[0].as_ref().unwrap_err().to_string();
     assert!(
-        e.contains("WRONG APP") && e.contains(SUCCESSOR) && e.contains("removed"),
+        e.contains("LIKELY REDIRECT") && e.contains(SUCCESSOR) && e.contains("NOT removed"),
         "{e}"
     );
-    assert!(e.contains("nothing was exported"), "{e}");
-    // (removed again, never exported, nothing of it left, the note gone)
-    assert!(!t.installed(SUCCESSOR) && !t.installed(APP));
-    t.play(|p| assert_eq!(p.uninstalled, [SUCCESSOR]));
+    assert!(e.contains("NOT exported"), "{e}");
+    // (kept: never removed silently; nothing exported as APP)
+    assert!(t.installed(SUCCESSOR) && !t.installed(APP));
+    t.play(|p| assert!(p.uninstalled.is_empty(), "{:?}", p.uninstalled));
     assert!(dest_is_empty(&t), "nothing exported as the requested app");
-    assert!(journal_empty(&t));
-    assert!(logs(&evs).contains("WRONG APP"), "{}", logs(&evs));
-    assert_safe(&t, APP);
-}
-
-#[test]
-fn a_wrong_app_that_cannot_be_removed_stays_in_the_journal_and_is_said() {
-    let t = setup("FETCHN1B", store_phone("en"));
-    put(&t, APP, StoreApp::free(vec![]));
-    let lands = t.apks(SUCCESSOR, 9, &[]);
-    t.play(|p| {
-        p.redirects.insert(APP.into(), (SUCCESSOR.into(), lands));
-    });
-    t.with_phone(|p| {
-        p.uninstall_fails.insert(SUCCESSOR.into());
-    });
-    let e = t.one(&t.req(&[APP])).unwrap_err().to_string();
     assert!(
-        e.contains("STILL ON THE PHONE") && e.contains(SUCCESSOR),
-        "{e}"
+        logs(&evs).contains("Also installed during this fetch"),
+        "{}",
+        logs(&evs)
     );
-    assert!(
-        !e.contains(&format!("remove {APP} from the phone yourself")),
-        "{e}"
-    );
-    assert!(t.installed(SUCCESSOR));
-    // (never an unjournaled install: the note names it, with the tap's time)
+    // (the window is told, with the note: the tap's time on it)
+    let st = stray_events(&evs);
+    assert_eq!(st.len(), 1, "{st:?}");
+    assert_eq!(st[0].package, SUCCESSOR);
     let id = t.with_phone(|p| p.android_id.clone());
     let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", &id);
     let n = left
         .iter()
         .find(|p| p.package == SUCCESSOR)
-        .expect("a note");
+        .expect("the note stays");
     assert!(n.tapped_at.is_some(), "{n:?}");
-    assert!(dest_is_empty(&t));
+    assert!(
+        left.iter().all(|p| p.package != APP),
+        "APP's own note is gone"
+    );
+    // (the user's Remove: the same checks as a leftover - the store's
+    // install, after the tap, this phone)
+    let m = remove_with(&t, &st[0]).unwrap();
+    assert!(m.contains("removed"), "{m}");
+    assert!(!t.installed(SUCCESSOR));
+    assert!(journal_empty(&t));
+    assert_safe(&t, APP);
+}
+
+#[test]
+fn a_dependency_that_installs_with_the_app_is_reported_and_kept() {
+    let t = setup("FETCHF1A", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    let dep = t.apks(DEP, 2, &[]);
+    t.play(|p| {
+        p.with_app.insert(APP.into(), vec![(DEP.into(), dep)]);
+    });
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    let x = r[0].as_ref().unwrap_or_else(|e| panic!("{e}"));
+    // (the right app is exported and removed; the dependency is the store's
+    // and the user's to decide)
+    assert!(x.dir.join("base.apk").exists());
+    assert_eq!(x.package, APP);
+    assert!(
+        x.notes
+            .iter()
+            .any(|n| n.contains("also installed during this fetch") && n.contains(DEP)),
+        "{:?}",
+        x.notes
+    );
+    assert!(t.installed(DEP), "the dependency stays");
+    assert!(!t.installed(APP));
+    t.play(|p| assert_eq!(p.uninstalled, [APP]));
+    assert_eq!(stray_events(&evs).len(), 1);
+    // (its note stays for the next connect; APP's is gone)
+    let id = t.with_phone(|p| p.android_id.clone());
+    let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", &id);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].package, DEP);
+    // (Keep: only the note goes)
+    let m = fetchapk::resolve_leftover(
+        &t.dev,
+        &t.dir.join("fetch-pending.json"),
+        &left[0],
+        Settle::Forget,
+    )
+    .unwrap();
+    assert!(m.contains("stays on the phone"), "{m}");
+    assert!(t.installed(DEP) && journal_empty(&t));
+    assert_safe(&t, APP);
+}
+
+#[test]
+fn a_download_the_user_queued_is_kept() {
+    let t = setup("FETCHF1B", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 60;
+    put(&t, APP, app);
+    put(&t, SUCCESSOR, StoreApp::free(t.apks(SUCCESSOR, 2, &[])));
+    // (the user's own queued download lands in the wait, by the store)
+    t.play(|p| {
+        p.foreign_install = Some((5, SUCCESSOR.into()));
+        p.foreign_by_store = true;
+    });
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    let x = r[0].as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        x.notes.iter().any(|n| n.contains(SUCCESSOR)),
+        "{:?}",
+        x.notes
+    );
+    assert!(t.installed(SUCCESSOR), "the user's download is kept");
+    t.play(|p| assert_eq!(p.uninstalled, [APP]));
+    assert!(logs(&evs).contains("Also installed during this fetch"));
+    assert_eq!(stray_events(&evs)[0].package, SUCCESSOR);
 }
 
 #[test]
@@ -1913,7 +1992,17 @@ fn an_install_older_than_the_tap_is_not_buddys_to_remove() {
     assert!(x.dir.join("base.apk").exists(), "exported all the same");
     assert!(t.installed(APP), "left on the phone");
     t.play(|p| assert!(p.uninstalled.is_empty()));
-    assert!(journal_empty(&t));
+    // (a clock that went back looks the same: the note STAYS while the app
+    // is on the phone, the next connect asks)
+    assert!(
+        x.notes.iter().any(|n| n.contains("note about it stays")),
+        "{:?}",
+        x.notes
+    );
+    let id = t.with_phone(|p| p.android_id.clone());
+    let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", &id);
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert_eq!(left[0].package, APP);
 }
 
 #[test]
@@ -2257,4 +2346,237 @@ fn phone_times_compare_in_the_phones_own_clock() {
     assert_eq!(m["org.example.a"].as_deref(), Some("com.android.vending"));
     assert_eq!(m["org.example.b"], None);
     assert_eq!(m["org.example.c"], None);
+}
+
+// ---- F-2: the package snapshot must be trustworthy
+
+#[test]
+fn a_package_list_that_cannot_be_trusted_gives_no_stray_conclusion() {
+    let t = setup("FETCHF2A", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 60;
+    put(&t, APP, app);
+    put(&t, SUCCESSOR, StoreApp::free(t.apks(SUCCESSOR, 2, &[])));
+    t.play(|p| {
+        p.foreign_install = Some((5, SUCCESSOR.into()));
+        p.foreign_by_store = true;
+    });
+    // (every read of the list ends with status 1 and a cut-off line)
+    t.with_phone(|p| p.list_fails = 1000);
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    let x = r[0].as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(logs(&evs).contains("NO snapshot"), "{}", logs(&evs));
+    assert!(stray_events(&evs).is_empty(), "no stray action");
+    assert!(
+        !x.notes.iter().any(|n| n.contains("also installed")),
+        "{:?}",
+        x.notes
+    );
+    // (the requested app's own logic still ran)
+    t.play(|p| assert_eq!(p.uninstalled, [APP]));
+    assert!(t.installed(SUCCESSOR));
+    assert!(journal_empty(&t));
+}
+
+#[test]
+fn a_list_cut_short_once_is_read_again_and_old_apps_are_no_strays() {
+    let t = setup("FETCHF2B", store_phone("en"));
+    // (two apps that were there already, by the store, with install times
+    // that would pass for "after the tap" - only the snapshot keeps them out)
+    for (name, code) in [(DEP, 2u64), (SUCCESSOR, 3)] {
+        let apks = t.apks(name, code, &[]);
+        t.with_phone(|p| {
+            p.install_now(apks).unwrap();
+            p.installers
+                .insert(name.into(), "com.android.vending".into());
+            p.install_times.insert(name.into(), FAR_FUTURE.into());
+        });
+    }
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    t.with_phone(|p| p.list_cuts = 1);
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    assert!(r[0].is_ok(), "{}", say(&r[0]));
+    assert!(stray_events(&evs).is_empty(), "{:?}", stray_events(&evs));
+    assert!(!logs(&evs).contains("NO snapshot"), "{}", logs(&evs));
+    assert!(t.installed(DEP) && t.installed(SUCCESSOR));
+}
+
+// ---- F-3: only the current user's copy is ever removed
+
+#[test]
+fn a_copy_for_another_profile_is_kept() {
+    let t = setup("FETCHF3A", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    // (the store puts the app into the work profile as well)
+    t.play(|p| {
+        p.also_users.insert(APP.into(), vec![10]);
+    });
+    let r = t.one(&t.req(&[APP]));
+    let x = r.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        x.notes
+            .iter()
+            .any(|n| n.contains("user/profile 10") && n.contains("left those copies alone")),
+        "{:?}",
+        x.notes
+    );
+    // (the current user's copy is gone, the profile's is there)
+    let users = t.with_phone(|p| p.apps.get(APP).map(|a| a.users.clone()));
+    assert_eq!(users, Some(vec![10]));
+    assert!(
+        t.commands()
+            .iter()
+            .all(|c| !c.starts_with("pm uninstall ") || c.contains("--user 0")),
+        "{:?}",
+        t.commands()
+    );
+    assert!(journal_empty(&t));
+}
+
+#[test]
+fn a_leftover_is_removed_for_the_current_user_only() {
+    let t = setup("FETCHF3B", store_phone("en"));
+    let journal = t.dir.join("fetch-pending.json");
+    let id = t.with_phone(|p| p.android_id.clone());
+    let apks = t.apks(APP, 4, &[]);
+    t.with_phone(|p| {
+        p.install_now(apks).unwrap();
+        p.installers
+            .insert(APP.into(), "com.android.vending".into());
+        p.apps.get_mut(APP).unwrap().users.push(10);
+    });
+    fetchapk::journal_add(&journal, "x", &id, APP).unwrap();
+    fetchapk::journal_tapped(&journal, "x", &id, APP, "2020-01-01 00:00:00").unwrap();
+    let p = fetchapk::leftovers(&journal, "x", &id).remove(0);
+    let m = fetchapk::resolve_leftover(&t.dev, &journal, &p, Settle::Remove).unwrap();
+    assert!(m.contains("removed") && m.contains("profile 10"), "{m}");
+    let users = t.with_phone(|p| p.apps.get(APP).map(|a| a.users.clone()));
+    assert_eq!(users, Some(vec![10]), "the other profile keeps its copy");
+}
+
+// ---- F-8: a damaged journal that cannot be moved aside is never overwritten
+
+#[test]
+fn a_journal_that_cannot_be_moved_aside_is_not_written_over_and_no_fetch_starts() {
+    let t = setup("FETCHL1", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    let j = t.dir.join("fetch-pending.json");
+    std::fs::write(&j, b"{ damaged, with notes that may matter").unwrap();
+    // (no free .corrupt name: it can not be set aside)
+    std::fs::write(t.dir.join("fetch-pending.json.corrupt"), b"x").unwrap();
+    for n in 1..100 {
+        std::fs::write(t.dir.join(format!("fetch-pending.json.corrupt.{n}")), b"x").unwrap();
+    }
+    let r = t.one(&t.req(&[APP]));
+    let e = r.unwrap_err().to_string();
+    assert!(
+        e.contains("pending note could not be written") && e.contains("NOT written over"),
+        "{e}"
+    );
+    assert_eq!(
+        std::fs::read(&j).unwrap(),
+        b"{ damaged, with notes that may matter",
+        "the damaged file is untouched"
+    );
+    t.play(|p| assert!(p.taps.is_empty(), "nothing was tapped"));
+    assert!(!t.installed(APP));
+    assert!(fetchapk::journal_add(&j, "x", "", APP).is_err());
+    assert!(fetchapk::journal_clear(&j, "x", "", APP).is_ok());
+    assert_eq!(
+        std::fs::read(&j).unwrap(),
+        b"{ damaged, with notes that may matter"
+    );
+}
+
+#[test]
+fn unreadable_entries_are_copied_aside_once() {
+    let d = std::env::temp_dir().join(format!("buddy-fetch-once-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let j = d.join("fetch-pending.json");
+    std::fs::write(
+        &j,
+        br#"[{"serial":"s","package":"org.example.good","started":5},{"serial":"s","package":"../bad","started":5}]"#,
+    )
+    .unwrap();
+    // (reads - the leftover check at every connect - copy nothing)
+    for _ in 0..5 {
+        let (l, w) = fetchapk::leftovers_checked(&j, "s", "");
+        assert_eq!(l.len(), 1);
+        assert!(w.is_some());
+    }
+    let copies = |d: &Path| {
+        std::fs::read_dir(d)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".corrupt")
+            })
+            .count()
+    };
+    assert_eq!(copies(&d), 0, "no copy without a write");
+    fetchapk::journal_add(&j, "s", "", APP).unwrap();
+    assert_eq!(copies(&d), 1);
+    fetchapk::journal_add(&j, "s", "", "org.example.more").unwrap();
+    let _ = fetchapk::journal_clear(&j, "s", "", APP);
+    assert_eq!(copies(&d), 1, "one copy, not one per write");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- F-9: a pulled APK whose manifest can not be read
+
+#[test]
+fn a_pulled_apk_without_a_readable_manifest_is_exported_as_unverified() {
+    let t = setup("FETCHL2", store_phone("en"));
+    let mut apk = t.apks(APP, 3, &[]).remove(0);
+    // (the end of the ZIP is broken: the fake phone still knows the app by
+    // its marker, buddy's manifest reader does not)
+    let at = apk
+        .windows(4)
+        .rposition(|w| w == b"PK\x05\x06")
+        .expect("an end record");
+    apk[at..at + 4].copy_from_slice(b"XXXX");
+    put(&t, APP, StoreApp::free(vec![apk]));
+    let r = t.one(&t.req(&[APP]));
+    let x = r.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(!x.verified);
+    let name = x.dir.file_name().unwrap().to_string_lossy().to_string();
+    assert!(name.starts_with("UNVERIFIED-"), "{name}");
+    assert!(
+        x.notes.iter().any(|n| n.contains("UNVERIFIED")),
+        "{:?}",
+        x.notes
+    );
+    let info = info_json(x);
+    assert!(info["package"].is_null(), "{info}");
+    assert_eq!(info["requested_package"], APP);
+    assert_eq!(info["package_verified"], false);
+    // (the uninstall followed the normal rules)
+    assert!(!t.installed(APP));
+    t.play(|p| assert_eq!(p.uninstalled, [APP]));
+}
+
+// ---- "Remove it anyway" needs the phone's identity
+
+#[test]
+fn remove_it_anyway_needs_a_known_matching_identity_or_a_third_step() {
+    let t = setup("FETCHL3", store_phone("en"));
+    let journal = t.dir.join("fetch-pending.json");
+    let apks = t.apks(APP, 4, &[]);
+    t.with_phone(|p| p.install_now(apks).unwrap());
+    // (a note without the phone's identity)
+    fetchapk::journal_add(&journal, "x", "", APP).unwrap();
+    let p = fetchapk::leftovers(&journal, "x", "").remove(0);
+    let e = fetchapk::resolve_leftover(&t.dev, &journal, &p, Settle::RemoveEvenIfDifferent)
+        .unwrap_err();
+    assert!(e.starts_with(fetchapk::IDENTITY_UNCONFIRMED), "{e}");
+    assert!(t.installed(APP), "nothing removed on the second step");
+    // (the third, explicit step names the uncertainty and removes)
+    let m =
+        fetchapk::resolve_leftover(&t.dev, &journal, &p, Settle::RemoveUnconfirmedPhone).unwrap();
+    assert!(m.contains("removed"), "{m}");
+    assert!(!t.installed(APP));
 }

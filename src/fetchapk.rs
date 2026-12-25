@@ -23,10 +23,16 @@
 //!    button in the page's header - not in a list or carousel, not near an
 //!    advertisement's marker. That is the store being SENT to the package;
 //!    it is not the drawn page being read as the package's (a redirect to
-//!    a successor app can look the same). So the package list and the
+//!    a successor app can look the same). So the package list (trusted
+//!    only when `pm` ended with status 0 and two reads agree; else there is
+//!    no snapshot and no conclusion about other packages at all) and the
 //!    phone's clock are taken right before the tap ([`Flow::arm`]), and
-//!    afterwards ANY new package the store installed is journaled, removed
-//!    and reported, never exported ([`Flow::wrong_app`]). Only the button is
+//!    afterwards any new package the store installed besides the requested
+//!    one is REPORTED ("also installed during this fetch"), journaled and
+//!    offered for a per-package Remove - never removed by buddy and never
+//!    exported as the requested app ([`Flow::strays`]; a dependency, a
+//!    queued download of the user's, a redirect all look the same).
+//!    Only the REQUESTED package is ever removed by the job. Only the button is
 //!    pressed (`input tap` at its centre; the node is logged), then at
 //!    most one safely identified "Got it" / "Continue" sheet under the same
 //!    proof, refused when any text of the screen has a price, a currency, a
@@ -43,8 +49,9 @@
 //! 5. `pm path` until the app is there - no screen needed, a lock during
 //!    the download changes nothing; the APKs (base and splits) pulled and
 //!    verified against the phone's SHA-256 ([`packages::backup`]).
-//! 6. `pm uninstall` for every user that has it, verified, the phone back
-//!    to the home screen - only if buddy's own tap (or the one it asked
+//! 6. `pm uninstall --user N` for the phone's current (foreground) user
+//!    ONLY, verified (copies of other users and profiles are left alone and
+//!    said), the phone back to the home screen - only if buddy's own tap (or the one it asked
 //!    the user for) started the install, the package manager names the
 //!    store as its installer and its install time is not before the phone's
 //!    clock read right before the tap (the user's own manual Play install
@@ -170,6 +177,10 @@ pub enum FetchEv {
     CanContinue(String),
     /// This app is on the phone already: "Export APK" is offered.
     Installed(String),
+    /// A package the store installed during this fetch besides the
+    /// requested one (a dependency, a queued download, a redirect): kept on
+    /// the phone, journaled; the window offers Remove / Keep for it.
+    Stray(Pending),
     /// The end, and its summary.
     Done(String),
 }
@@ -217,6 +228,10 @@ pub struct Exported {
     pub cert: Option<String>,
     /// What the user should know (no ZIP made, the app left on the phone).
     pub notes: Vec<String>,
+    /// The base APK's own manifest names the requested package. False: it
+    /// could not be read - the folder is named UNVERIFIED-... and
+    /// `info.json` does not say it is the requested package.
+    pub verified: bool,
 }
 
 // ---------------------------------------------------------------- journal
@@ -275,6 +290,11 @@ struct Loaded {
     list: Vec<Pending>,
     /// What the user must be told (a damaged file was set aside).
     warning: Option<String>,
+    /// The damaged file could not be moved aside: it is never written over.
+    blocked: bool,
+    /// Entries of the file that could not be read: the whole file is kept
+    /// as a copy once, right before a write drops them.
+    dropped: usize,
 }
 
 /// The first free `<name>.corrupt`, `.corrupt.1` ... beside the journal.
@@ -303,11 +323,17 @@ fn set_aside(path: &Path) -> Result<PathBuf, std::io::Error> {
 
 // gui-worker: the journal's reads and writes
 fn journal_load(path: &Path) -> Loaded {
+    let blocked = Cell::new(false);
     let bad = |why: &str| {
         // (kept, never overwritten: the notes in it may still matter)
         let kept = match set_aside(path) {
             Ok(to) => format!("It was kept as {}.", to.display()),
-            Err(e) => format!("It could not be moved aside ({e})."),
+            Err(e) => {
+                blocked.set(true);
+                format!(
+                    "It could not be moved aside ({e}), so it is NOT written over and no new fetch starts until you move or fix it."
+                )
+            }
         };
         format!(
             "The file of pending Fetch APK notes ({}) {why}. {kept} Notes in it are not asked about: check it by hand for an app buddy may have left on a phone.",
@@ -317,6 +343,8 @@ fn journal_load(path: &Path) -> Loaded {
     let none = |warning| Loaded {
         list: Vec::new(),
         warning,
+        blocked: blocked.get(),
+        dropped: 0,
     };
     let b = match crate::settings::read_regular(path, MAX_JOURNAL as usize) {
         Ok(Some(b)) => b,
@@ -358,20 +386,58 @@ fn journal_load(path: &Path) -> Loaded {
             None => dropped += 1,
         }
     }
-    // (some entries unreadable: the original is kept whole, and the ones
-    // that read are carried on - none is dropped without a word)
+    // (some entries unreadable: the original is copied whole - once, right
+    // before a write drops them - and the ones that read are carried on)
     let warning = (dropped > 0).then(|| {
-        let kept = match aside_name(path).map(|to| fs::copy(path, to)) {
-            Some(Ok(_)) => "The whole file was kept as .corrupt.".to_owned(),
-            Some(Err(e)) => format!("It could not be copied aside ({e})."),
-            None => "It could not be copied aside (too many .corrupt files).".to_owned(),
-        };
         format!(
-            "{dropped} note(s) in the pending Fetch APK file ({}) could not be read and are dropped from it. {kept} Check it by hand for an app buddy may have left on a phone.",
+            "{dropped} note(s) in the pending Fetch APK file ({}) could not be read. The whole file is kept as a .corrupt copy when the file is next written. Check it by hand for an app buddy may have left on a phone.",
             path.display()
         )
     });
-    Loaded { list, warning }
+    Loaded {
+        list,
+        warning,
+        blocked: false,
+        dropped,
+    }
+}
+
+/// Writes the journal after a change - never over a file that could not be
+/// set aside, and never before the entries it drops are copied.
+// gui-worker: the journal's reads and writes
+fn journal_save(path: &Path, loaded: &Loaded, list: &[Pending]) -> std::io::Result<Option<String>> {
+    if loaded.blocked {
+        return Err(std::io::Error::other(
+            loaded.warning.clone().unwrap_or_else(|| {
+                format!(
+                    "the damaged file of pending notes ({}) could not be moved aside",
+                    path.display()
+                )
+            }),
+        ));
+    }
+    let mut warning = loaded.warning.clone();
+    if loaded.dropped > 0 {
+        let to = aside_name(path).ok_or_else(|| {
+            std::io::Error::other(format!(
+                "the pending notes ({}) hold unreadable entries and too many .corrupt copies exist: the file is not written over",
+                path.display()
+            ))
+        })?;
+        fs::copy(path, &to).map_err(|e| {
+            std::io::Error::other(format!(
+                "the pending notes ({}) hold unreadable entries that could not be copied aside ({e}): the file is not written over",
+                path.display()
+            ))
+        })?;
+        warning = Some(format!(
+            "{} note(s) in the pending Fetch APK file could not be read and are dropped from it; the whole file was kept as {}. Check it by hand for an app buddy may have left on a phone.",
+            loaded.dropped,
+            to.display()
+        ));
+    }
+    journal_write(path, list)?;
+    Ok(warning)
 }
 
 // gui-worker: the journal's reads and writes
@@ -438,7 +504,8 @@ pub fn journal_add(
     package: &str,
 ) -> std::io::Result<Option<String>> {
     journal_locked(path, || {
-        let Loaded { mut list, warning } = journal_load(path);
+        let loaded = journal_load(path);
+        let mut list = loaded.list.clone();
         list.retain(|p| !p.is(serial, android_id, package));
         if list.len() >= MAX_ENTRIES {
             return Err(std::io::Error::other(format!(
@@ -455,8 +522,7 @@ pub fn journal_add(
             tapped_at: None,
             version_code: None,
         });
-        journal_write(path, &list)?;
-        Ok(warning)
+        journal_save(path, &loaded, &list)
     })
 }
 
@@ -470,12 +536,13 @@ fn journal_update(
     f: impl FnOnce(&mut Pending),
 ) -> std::io::Result<()> {
     journal_locked(path, || {
-        let Loaded { mut list, .. } = journal_load(path);
+        let loaded = journal_load(path);
+        let mut list = loaded.list.clone();
         match list.iter_mut().find(|p| p.is(serial, android_id, package)) {
             Some(p) => f(p),
             None => return Err(std::io::Error::other("the pending note is gone")),
         }
-        journal_write(path, &list)
+        journal_save(path, &loaded, &list).map(|_| ())
     })
 }
 
@@ -508,13 +575,14 @@ pub fn journal_clear(
         return Ok(None);
     }
     journal_locked(path, || {
-        let Loaded { mut list, warning } = journal_load(path);
+        let loaded = journal_load(path);
+        let mut list = loaded.list.clone();
         let n = list.len();
         list.retain(|p| !p.is(serial, android_id, package));
         if list.len() != n {
-            journal_write(path, &list)?;
+            return journal_save(path, &loaded, &list);
         }
-        Ok(warning)
+        Ok(loaded.warning.clone())
     })
 }
 
@@ -562,13 +630,21 @@ pub enum Settle {
     /// Remove the app, if it is provably what buddy's own tap installed.
     Remove,
     /// Remove the app although it is not provably buddy's: only after the
-    /// user read why and said so in a second, separate step.
+    /// user read why and said so in a second, separate step - and only when
+    /// the phone's identity is known and matches the note's.
     RemoveEvenIfDifferent,
+    /// The third step: the phone's identity (android_id) could not be
+    /// confirmed, the user was told so and confirmed once more.
+    RemoveUnconfirmedPhone,
 }
 
 /// The start of the message that says a leftover looks like a different
 /// install (the window then asks the second question).
 pub const DIFFERENT_INSTALL: &str = "This looks like a different install";
+
+/// The start of the message that says the phone's identity is not known or
+/// does not match the note's (the window then asks a third question).
+pub const IDENTITY_UNCONFIRMED: &str = "The phone's identity could not be confirmed";
 
 /// Settles a leftover. `Settle::Remove` uninstalls the app only when the
 /// same checks hold as in a job's own cleanup: this phone (the android_id
@@ -597,6 +673,23 @@ pub fn resolve_leftover(
             " The note could not be cleared ({e}): the question may come again; the phone is as described."
         ),
     };
+    if how == Settle::RemoveEvenIfDifferent
+        && (p.android_id.is_empty() || mine.is_empty() || p.android_id != mine)
+    {
+        return Err(format!(
+            "{IDENTITY_UNCONFIRMED}: the note has {} and the phone says {}. Nothing was removed. Only if you are sure this is the right phone and the right app, confirm a third time.",
+            if p.android_id.is_empty() {
+                "no android_id"
+            } else {
+                "an android_id"
+            },
+            if mine.is_empty() {
+                "no android_id"
+            } else {
+                "an android_id"
+            },
+        ));
+    }
     if how != Settle::Forget {
         dev.still_same(&Cancel::new()).map_err(|e| e.to_string())?;
         if !installed_for_any(dev, &p.package)? {
@@ -649,17 +742,26 @@ pub fn resolve_leftover(
                 ));
             }
         }
-        uninstall_everywhere(dev, &p.package)?;
+        let gone = uninstall_current(dev, &p.package)?;
+        let c = cleared(p);
+        let others = gone.others_text(&p.package);
+        return Ok(if gone.had {
+            format!(
+                "{} was removed from the phone for user {}.{others}{c}",
+                p.package, gone.user
+            )
+        } else {
+            format!(
+                "{} is not installed for the phone's current user {}: nothing was removed.{others}{c}",
+                p.package, gone.user
+            )
+        });
     }
     let c = cleared(p);
-    Ok(if how == Settle::Forget {
-        format!(
-            "{} stays on the phone; the note about it is gone.{c}",
-            p.package
-        )
-    } else {
-        format!("{} was removed from the phone.{c}", p.package)
-    })
+    Ok(format!(
+        "{} stays on the phone; the note about it is gone.{c}",
+        p.package
+    ))
 }
 
 /// The package is installed for any user of the phone.
@@ -858,13 +960,15 @@ pub fn parse_packages_i(text: &str) -> std::collections::BTreeMap<String, Option
     m
 }
 
-/// The third-party packages of the phone's user and their installers.
+/// The third-party packages of the phone's user and their installers, as
+/// ONE read - None when it can not be trusted: `pm` ended with a status
+/// other than 0, the list is empty, or its last line is cut off.
 // gui-worker: the fetch job
-fn third_party(
+fn third_party_once(
     dev: &Device,
     user: u32,
     cancel: &Cancel,
-) -> Result<std::collections::BTreeMap<String, Option<String>>, AdbError> {
+) -> Result<Option<std::collections::BTreeMap<String, Option<String>>>, AdbError> {
     let c = Cmd::new("pm")
         .lit("list")
         .lit("packages")
@@ -877,14 +981,42 @@ fn third_party(
         &Ctl::timeout(Duration::from_secs(15)).with_cancel(cancel),
     )?;
     let m = parse_packages_i(&o.stdout_text());
-    if m.is_empty() && o.status != 0 {
-        return Err(AdbError::Fail(format!(
-            "pm list packages ended with status {}",
-            o.status
-        )));
-    }
-    Ok(m)
+    let whole = o.stdout.last().is_none_or(|b| *b == b'\n');
+    Ok((o.status == 0 && !m.is_empty() && whole).then_some(m))
 }
+
+/// The packages of the snapshot: two reads in a row must be trusted AND
+/// equal (three tries); anything else is no snapshot (None) - then nothing
+/// is concluded about other new packages.
+// gui-worker: the fetch job
+fn snapshot(
+    dev: &Device,
+    user: u32,
+    cancel: &Cancel,
+) -> Result<Option<std::collections::BTreeMap<String, Option<String>>>, AdbError> {
+    let mut prev: Option<std::collections::BTreeMap<String, Option<String>>> = None;
+    for attempt in 0..3 {
+        match third_party_once(dev, user, cancel) {
+            Ok(Some(m)) => {
+                if prev.as_ref().is_some_and(|p| *p == m) {
+                    return Ok(Some(m));
+                }
+                prev = Some(m);
+            }
+            Ok(None) => prev = None,
+            Err(AdbError::Cancelled) => return Err(AdbError::Cancelled),
+            Err(_) => prev = None,
+        }
+        if attempt < 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    Ok(None)
+}
+
+/// More new third-party packages than this since the snapshot: the
+/// snapshot was probably cut short, nothing is concluded.
+const MAX_NEW_PACKAGES: usize = 5;
 
 fn now_unix() -> u64 {
     SystemTime::now()
@@ -1386,40 +1518,84 @@ fn paths_of(dev: &Device, pkg: &str) -> Result<Vec<Vec<u8>>, AdbError> {
     )))
 }
 
-/// Uninstalls `pkg` for every user that has it and checks it is gone:
-/// Ok(true) it was there and is gone, Ok(false) it was not there.
+/// What [`uninstall_current`] found.
+struct Gone {
+    /// It was there for the current user and is gone for them.
+    had: bool,
+    /// The user buddy operated on (the current foreground user).
+    user: u32,
+    /// Other users or profiles that still have the package: not touched.
+    others: Vec<u32>,
+}
+
+impl Gone {
+    fn others_text(&self, pkg: &str) -> String {
+        if self.others.is_empty() {
+            return String::new();
+        }
+        let list: Vec<String> = self.others.iter().map(u32::to_string).collect();
+        format!(
+            " {pkg} also exists for user/profile {}: buddy left those copies alone (it removes only for the current user, {}).",
+            list.join(", "),
+            self.user
+        )
+    }
+}
+
+/// Uninstalls `pkg` for the phone's CURRENT user only (`pm uninstall --user
+/// N`) and checks it is gone for them. Other users and profiles keep their
+/// copies - never touched, only named.
 // gui-worker: the fetch job
-fn uninstall_everywhere(dev: &Device, pkg: &str) -> Result<bool, String> {
+fn uninstall_current(dev: &Device, pkg: &str) -> Result<Gone, String> {
+    let user = packages::current_user(dev).map_err(|e| e.to_string())?;
     let mut had = false;
     // (a second round: a download that lands between the two looks)
     for round in 0..2 {
-        let users = packages::users(dev).map_err(|e| e.to_string())?;
-        let mut users = if users.is_empty() {
-            vec![packages::current_user(dev).map_err(|e| e.to_string())?]
-        } else {
-            users
-        };
-        users.sort_unstable();
-        for u in &users {
-            if packages::installed_for(dev, pkg, *u).map_err(|e| e.to_string())? {
-                had = true;
-                packages::uninstall(dev, pkg, *u)
-                    .map_err(|e| format!("{pkg} could not be uninstalled for user {u}: {e}"))?;
-            }
+        if packages::installed_for(dev, pkg, user).map_err(|e| e.to_string())? {
+            had = true;
+            packages::uninstall(dev, pkg, user)
+                .map_err(|e| format!("{pkg} could not be uninstalled for user {user}: {e}"))?;
         }
-        for u in &users {
-            if packages::installed_for(dev, pkg, *u).map_err(|e| e.to_string())? {
-                return Err(format!("{pkg} is still installed for user {u}"));
-            }
+        if !packages::installed_for(dev, pkg, user).map_err(|e| e.to_string())? {
+            break;
         }
-        match paths_of(dev, pkg) {
-            Ok(v) if v.is_empty() => return Ok(had),
-            Ok(_) if round == 0 => {}
-            Ok(_) => return Err(format!("{pkg} is still on the phone (pm path)")),
-            Err(e) => return Err(e.to_string()),
+        if round == 1 {
+            return Err(format!("{pkg} is still installed for user {user}"));
         }
     }
-    Err(format!("{pkg} is still on the phone"))
+    let mut others = Vec::new();
+    for u in packages::users(dev).unwrap_or_default() {
+        if u != user && packages::installed_for(dev, pkg, u).map_err(|e| e.to_string())? {
+            others.push(u);
+        }
+    }
+    others.sort_unstable();
+    Ok(Gone { had, user, others })
+}
+
+/// A package the store installed during the fetch besides the requested
+/// one.
+#[derive(Clone, Debug)]
+struct Also {
+    name: String,
+    installer: String,
+    /// Its install time on the phone's clock (text), where readable.
+    at: Option<String>,
+}
+
+impl Also {
+    fn text(&self) -> String {
+        format!(
+            "{} (installer {}, {})",
+            self.name,
+            self.installer,
+            self.at
+                .as_deref()
+                .map_or("install time unreadable".to_owned(), |t| format!(
+                    "installed {t}"
+                ))
+        )
+    }
 }
 
 /// What to do when a package's job ends.
@@ -1432,16 +1608,20 @@ struct Mark {
     /// The store's page was opened.
     opened: bool,
     /// The third-party packages (with their installers) just before the
-    /// tap: whatever is new afterwards, installed by the store, came of
-    /// buddy's tap.
+    /// tap: whatever is new afterwards, installed by the store, is reported
+    /// ("also installed during this fetch"). None: no trusted snapshot, no
+    /// conclusion about other packages.
     snapshot: Option<std::collections::BTreeMap<String, Option<String>>>,
     /// The phone's clock right before the tap (text, value).
     tap_clock: Option<(String, i64)>,
-    /// New packages the store installed that are not the one asked for
-    /// (removed again).
-    strays: Vec<String>,
-    /// New packages of another installer, said once.
-    other_seen: std::collections::BTreeSet<String>,
+    /// The requested package was seen on the phone.
+    requested_seen: bool,
+    /// New packages the store installed that are not the one asked for:
+    /// reported, journaled, kept.
+    also: Vec<Also>,
+    /// Packages said once (another installer, a list that can not be
+    /// trusted, an install before the tap).
+    said: std::collections::BTreeSet<String>,
 }
 
 impl Mark {
@@ -1452,8 +1632,9 @@ impl Mark {
             opened: false,
             snapshot: None,
             tap_clock: None,
-            strays: Vec::new(),
-            other_seen: std::collections::BTreeSet::new(),
+            requested_seen: false,
+            also: Vec::new(),
+            said: std::collections::BTreeSet::new(),
         }
     }
 }
@@ -1461,18 +1642,19 @@ impl Mark {
 impl Flow<'_> {
     /// Right before the tap (or the moment the user is asked to tap): the
     /// packages that are there, the phone's own clock, and the clock in
-    /// the note. An error here means nothing is tapped.
+    /// the note. An error here means nothing is tapped - except the
+    /// package list: when it can not be trusted there is no snapshot and
+    /// no conclusion about other packages, the job goes on.
     // gui-worker: the fetch job
     fn arm(&mut self, pkg: &str, mark: &mut Mark) -> Result<(), FetchError> {
         let user = self.user.ok_or_else(|| {
             FetchError::Failed("the phone's current user is unknown: nothing was tapped".into())
         })?;
-        let snap = third_party(self.dev, user, self.cancel).map_err(|e| match e {
-            AdbError::Cancelled => FetchError::Cancelled,
-            e => FetchError::Failed(format!(
-                "the phone's package list could not be read ({e}): nothing was tapped"
-            )),
-        })?;
+        let snap = match snapshot(self.dev, user, self.cancel) {
+            Ok(m) => m,
+            Err(AdbError::Cancelled) => return Err(FetchError::Cancelled),
+            Err(_) => None,
+        };
         let (text, value) = phone_clock(self.dev, self.cancel).ok_or_else(|| {
             FetchError::Failed("the phone's clock could not be read: nothing was tapped".into())
         })?;
@@ -1484,98 +1666,120 @@ impl Flow<'_> {
                 ))
             },
         )?;
-        self.log(format!(
-            "Before the tap: the phone's clock reads {text}; {} third-party packages are there.",
-            snap.len()
-        ));
-        mark.snapshot = Some(snap);
+        match &snap {
+            Some(m) => self.log(format!(
+                "Before the tap: the phone's clock reads {text}; {} third-party packages are there.",
+                m.len()
+            )),
+            None => self.log(format!(
+                "Before the tap: the phone's clock reads {text}. The package list could not be trusted (pm did not end with status 0, the list was empty or cut off, or two reads differed): NO snapshot - buddy draws no conclusion about other new packages."
+            )),
+        }
+        mark.snapshot = snap;
         mark.tap_clock = Some((text, value));
         Ok(())
     }
 
     /// Packages that are new since [`Flow::arm`] and that the store
-    /// installed, other than `pkg`: the page was not `pkg`'s (or the store
-    /// redirected it) and buddy's tap installed something else.
+    /// installed, other than `pkg`: they are REPORTED (a log line, a
+    /// journal note, [`FetchEv::Stray`]) and kept - a dependency of the
+    /// app, a download the user queued, a redirect all look like this.
+    /// Nothing is removed here.
     // gui-worker: the fetch job
-    fn strays(&mut self, pkg: &str, mark: &mut Mark) -> Result<Vec<String>, FetchError> {
+    fn strays(&mut self, pkg: &str, mark: &mut Mark) -> Result<(), FetchError> {
         let (Some(snap), Some(user)) = (mark.snapshot.clone(), self.user) else {
-            return Ok(Vec::new());
+            return Ok(());
         };
-        let now = match third_party(self.dev, user, self.cancel) {
-            Ok(m) => m,
-            Err(AdbError::Cancelled) => return Err(FetchError::Cancelled),
-            Err(e) => {
-                if mark.other_seen.insert("(list)".into()) {
+        let now = match third_party_once(self.dev, user, self.cancel) {
+            Ok(Some(m)) => m,
+            Ok(None) | Err(_) if self.cancel.is_cancelled() => return Err(FetchError::Cancelled),
+            other => {
+                if mark.said.insert("(list)".into()) {
+                    let why = match other {
+                        Err(e) => e.to_string(),
+                        _ => "status other than 0, empty or cut off".into(),
+                    };
                     self.log(format!(
-                        "(the package list could not be read to look for other new apps: {e})"
+                        "(the package list could not be trusted just now ({why}): no conclusion about other new apps)"
                     ));
                 }
-                return Ok(Vec::new());
+                return Ok(());
             }
         };
-        let mut out = Vec::new();
-        for (name, installer) in now {
-            if name == pkg || snap.contains_key(&name) || mark.strays.contains(&name) {
+        let new: Vec<(String, Option<String>)> = now
+            .into_iter()
+            .filter(|(n, _)| n != pkg && !snap.contains_key(n))
+            .collect();
+        if new.len() > MAX_NEW_PACKAGES {
+            if mark.said.insert("(many)".into()) {
+                self.log(format!(
+                    "({} new third-party packages since the snapshot: it was probably cut short - no conclusion about other new apps)",
+                    new.len()
+                ));
+            }
+            return Ok(());
+        }
+        let phone_id = self.dev.android_id.clone().unwrap_or_default();
+        for (name, installer) in new {
+            if mark.also.iter().any(|a| a.name == name) || mark.said.contains(&name) {
                 continue;
             }
-            if installer.as_deref() == Some(playstore::VENDING) {
-                out.push(name);
-            } else if mark.other_seen.insert(name.clone()) {
+            if installer.as_deref() != Some(playstore::VENDING) {
+                mark.said.insert(name.clone());
                 self.log(format!(
                     "A new package appeared that the store did not install: {name} (installer {}). It is not buddy's: left alone.",
                     installer.as_deref().unwrap_or("none")
                 ));
-            }
-        }
-        Ok(out)
-    }
-
-    /// Takes the wrong apps off the phone, each journaled first (a note
-    /// that stays when the removal fails), and says it: the error text of
-    /// the job. Nothing is exported as the requested app.
-    // gui-worker: the fetch job
-    fn wrong_app(&mut self, pkg: &str, mark: &mut Mark, strays: &[String]) -> FetchError {
-        // (handled here, once: the cleanup does not find them again)
-        mark.strays.extend(strays.iter().cloned());
-        let phone_id = self.dev.android_id.clone().unwrap_or_default();
-        let at = mark.tap_clock.as_ref().map(|(t, _)| t.clone());
-        let mut gone: Vec<String> = Vec::new();
-        let mut stuck = Vec::new();
-        for st in strays {
-            self.log(format!(
-                "WRONG APP: {st} was installed by the store after buddy's tap, and it is not {pkg}."
-            ));
-            if let Err(e) = journal_add(&self.req.journal, &self.req.serial, &phone_id, st)
-                .map(|_| ())
-                .and_then(|()| match &at {
-                    Some(t) => {
-                        journal_tapped(&self.req.journal, &self.req.serial, &phone_id, st, t)
-                    }
-                    None => Ok(()),
-                })
-            {
-                stuck.push(format!("{st} (no note could be written: {e})"));
                 continue;
             }
-            match uninstall_everywhere(self.dev, st) {
-                Ok(_) => {
-                    let _ = journal_clear(&self.req.journal, &self.req.serial, &phone_id, st);
-                    gone.push(st.clone());
-                }
-                Err(e) => stuck.push(format!("{st} ({e})")),
+            let at = package_facts(self.dev, &name).and_then(|x| x.installed_at());
+            if let (Some(a), Some((_, tap))) = (at, mark.tap_clock.as_ref())
+                && a < *tap
+            {
+                mark.said.insert(name.clone());
+                self.log(format!(
+                    "{name} is new in the package list but its install time ({}) is before buddy's tap: not from this fetch, left alone.",
+                    fmt_phone_time(a)
+                ));
+                continue;
             }
+            let also = Also {
+                name: name.clone(),
+                installer: playstore::VENDING.to_owned(),
+                at: at.map(fmt_phone_time),
+            };
+            // (the note stays: a later connect asks about it, and the
+            // result window offers Remove / Keep now)
+            let tapped = mark.tap_clock.as_ref().map(|(t, _)| t.clone());
+            let noted = journal_add(&self.req.journal, &self.req.serial, &phone_id, &name)
+                .map(|_| ())
+                .and_then(|()| match &tapped {
+                    Some(t) => {
+                        journal_tapped(&self.req.journal, &self.req.serial, &phone_id, &name, t)
+                    }
+                    None => Ok(()),
+                });
+            self.log(format!(
+                "Also installed during this fetch: {} - it is not {pkg}. Buddy keeps it on the phone (only {pkg} is removed by the job); Remove is offered in the result.",
+                also.text()
+            ));
+            if let Err(e) = &noted {
+                self.log(format!(
+                    "(no pending note could be written for {name}: {e})"
+                ));
+            }
+            (self.emit)(FetchEv::Stray(Pending {
+                serial: self.req.serial.clone(),
+                android_id: phone_id.clone(),
+                package: name,
+                started: now_unix(),
+                buddy: env!("CARGO_PKG_VERSION").to_owned(),
+                tapped_at: tapped,
+                version_code: None,
+            }));
+            mark.also.push(also);
         }
-        let list = strays.join(", ");
-        if stuck.is_empty() {
-            FetchError::Failed(format!(
-                "WRONG APP: the Play Store installed {list} instead of {pkg} after buddy's tap (the page was not {pkg}'s, or the store redirected it). Buddy removed {list} again; nothing was exported."
-            ))
-        } else {
-            FetchError::Failed(format!(
-                "WRONG APP: the Play Store installed {list} instead of {pkg} after buddy's tap, and {} STILL ON THE PHONE: uninstall it in the Apps tab. Nothing was exported.",
-                stuck.join("; ")
-            ))
-        }
+        Ok(())
     }
 }
 
@@ -1613,10 +1817,15 @@ pub fn run(
         }
         let row = match &r {
             Ok(x) => RowState::Done(format!(
-                "exported to {} ({} file{})",
+                "exported to {} ({} file{}){}",
                 x.dir.display(),
                 x.files,
-                if x.files == 1 { "" } else { "s" }
+                if x.files == 1 { "" } else { "s" },
+                if x.verified {
+                    ""
+                } else {
+                    " - UNVERIFIED: the manifest could not be read"
+                }
             )),
             Err(FetchError::Installed) => {
                 emit(FetchEv::Installed(pkg.clone()));
@@ -1680,29 +1889,64 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
     // 6. back to the home screen and the app off the phone, whatever
     // happened above
     let cleaned = restore(f, pkg, &mut mark, r.is_ok());
+    // (what the store installed besides the app: in the log, the notes and
+    // - for a lone package while the app never appeared - the error)
+    let also: Option<String> = (!mark.also.is_empty()).then(|| {
+        format!(
+            "also installed during this fetch: {} - kept on the phone, not removed by buddy (it is not {pkg}); Remove it in the result window if you did not want it.",
+            mark.also.iter().map(Also::text).collect::<Vec<_>>().join("; ")
+        )
+    });
+    if let Some(a) = &also {
+        f.log(a.clone());
+    }
+    let redirect = !mark.requested_seen && mark.also.len() == 1;
+    let tail = |e: &FetchError| -> String {
+        match (&also, e) {
+            (Some(a), FetchError::Cancelled) => format!("cancelled; {a}"),
+            (Some(_), e) if redirect => format!(
+                "LIKELY REDIRECT: {pkg} did not appear, but the Play Store installed {} right after buddy's tap (the page may not have been {pkg}'s, or the store redirected it). It was NOT removed and NOT exported: use Remove in this window if it is not what you wanted. ({e})",
+                mark.also[0].text()
+            ),
+            (Some(a), e) => format!("{e}; {a}"),
+            (None, e) => e.to_string(),
+        }
+    };
     let mut notes: Vec<String> = Vec::new();
     let got = match (r, cleaned) {
         (Ok(staged), Ok(n)) => {
             notes.extend(n);
+            notes.extend(also.clone());
             staged
         }
         (Ok(staged), Err(why)) => {
             // (the APKs are safe on this computer; the phone still has it)
             let dir = write_export_for(f, pkg, staged, started);
             return Err(FetchError::Failed(format!(
-                "{why} - the APKs were pulled{}, but {pkg} is STILL ON THE PHONE: uninstall it in the Apps tab",
+                "{why} - the APKs were pulled{}, but {pkg} is STILL ON THE PHONE: uninstall it in the Apps tab{}",
                 match dir {
                     Ok(x) => format!(" and exported to {}", x.dir.display()),
                     Err(_) => String::new(),
-                }
+                },
+                also.as_ref().map(|a| format!("; {a}")).unwrap_or_default()
             )));
         }
-        (Err(FetchError::Cancelled), Ok(_)) => return Err(FetchError::Cancelled),
-        // (what the cleanup found is part of the answer: a wrong app
-        // removed, a note that stayed)
-        (Err(e), Ok(n)) if n.is_empty() => return Err(e),
+        (Err(FetchError::Cancelled), Ok(_)) if also.is_none() => {
+            return Err(FetchError::Cancelled);
+        }
+        // (what the cleanup found is part of the answer: a note that
+        // stayed, a package the store also installed)
         (Err(e), Ok(n)) => {
-            return Err(FetchError::Failed(format!("{e}; {}", n.join("; "))));
+            let head = tail(&e);
+            return Err(if n.is_empty() {
+                if also.is_none() {
+                    e
+                } else {
+                    FetchError::Failed(head)
+                }
+            } else {
+                FetchError::Failed(format!("{head}; {}", n.join("; ")))
+            });
         }
         (Err(e), Err(why)) => {
             return Err(match e {
@@ -1710,7 +1954,8 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
                     "cancelled, but {why}: remove {pkg} from the phone yourself"
                 )),
                 e => FetchError::Failed(format!(
-                    "{e}; and {why}: remove {pkg} from the phone yourself"
+                    "{}; and {why}: remove {pkg} from the phone yourself",
+                    tail(&e)
                 )),
             });
         }
@@ -1730,6 +1975,8 @@ struct Staged {
     props: Vec<(String, String)>,
     density: String,
     installed_at: u64,
+    /// The base APK's manifest names the requested package.
+    verified: bool,
 }
 
 /// Steps 2 to 5: the page, the proof, the tap, the wait, the pull.
@@ -1906,13 +2153,11 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
     let mut said_other = false;
     loop {
         f.check()?;
-        // (anything the store installed that is not the app asked for: the
-        // page was not the app's - removed, said, nothing exported)
-        let st = f.strays(pkg, mark)?;
-        if !st.is_empty() {
-            return Err(f.wrong_app(pkg, mark, &st));
-        }
+        // (anything else the store installed meanwhile is reported and
+        // kept, never removed and never exported as the requested app)
+        f.strays(pkg, mark)?;
         if f.appeared(pkg)? {
+            mark.requested_seen = true;
             break;
         }
         if manual.is_some() && manual_started.is_none() {
@@ -2057,12 +2302,9 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
             return Err(FetchError::Cancelled);
         }
     }
-    // (the last look for a wrong app, now that the right one is there too:
-    // both may have landed)
-    let st = f.strays(pkg, mark)?;
-    if !st.is_empty() {
-        return Err(f.wrong_app(pkg, mark, &st));
-    }
+    // (the last look for other packages, now that the right one is there
+    // too: a dependency may land with it)
+    f.strays(pkg, mark)?;
     let installed_at = now_unix();
     f.log("The app is on the phone; buddy did not start it.");
     (f.emit)(FetchEv::Progress(None));
@@ -2115,6 +2357,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
     });
     // (what was pulled must be the app asked for: the base APK's own
     // manifest names its package)
+    let mut verified = true;
     let r = r.and_then(|dir| match pulled_package(&dir) {
         Some(got) if got != pkg => {
             let _ = fs::remove_dir_all(&staging);
@@ -2122,10 +2365,19 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                 "the pulled base APK is the package {got}, not {pkg}: nothing was exported"
             )))
         }
-        _ => Ok(dir),
+        Some(_) => Ok(dir),
+        None => {
+            verified = false;
+            Ok(dir)
+        }
     });
     match r {
         Ok(dir) => {
+            if !verified {
+                f.log(format!(
+                    "WARNING: the pulled base APK's manifest could not be read, so it is NOT proved to be {pkg}. It is exported into an UNVERIFIED-... folder and is not labelled as {pkg}."
+                ));
+            }
             f.log(format!(
                 "{} APK file(s) pulled and checked against the phone's SHA-256.",
                 count_apks(&dir)
@@ -2138,6 +2390,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                 props,
                 density,
                 installed_at,
+                verified,
             })
         }
         Err(e) => {
@@ -2175,58 +2428,75 @@ fn count_apks(dir: &Path) -> usize {
 
 /// What the guarded uninstall found.
 enum Removal {
-    Removed,
-    Absent,
+    /// Removed for the current user (other users' copies: named, left).
+    Removed(Vec<u32>),
+    /// Not installed for the current user (only other users have it:
+    /// named, left).
+    Absent(Vec<u32>),
     /// On the phone, but not provably what buddy's tap installed (why):
-    /// not buddy's to remove.
-    NotBuddys(String),
+    /// not buddy's to remove. `keep_note`: buddy's own install can not be
+    /// excluded (the clock or the time is unclear): the note stays, the
+    /// next connect asks.
+    NotBuddys { why: String, keep_note: bool },
 }
 
-/// Removes `pkg` only if it is provably what buddy's own tap (or the tap
-/// it asked the user for) installed: the package manager names the store
-/// as its installer, AND its install time on the phone's clock is not
-/// before the clock read right before the tap. What this cannot tell
-/// apart: the user installing the same app through the store by hand
-/// during the wait - that is taken as buddy's install, because buddy
-/// asked for it (the not-installed check right before the tap is what
-/// guards the time before it).
+/// Removes `pkg` for the current user only, and only if it is provably what
+/// buddy's own tap (or the tap it asked the user for) installed: the
+/// package manager names the store as its installer, AND its install time
+/// on the phone's clock is not before the clock read right before the tap.
+/// What this cannot tell apart: the user installing the same app through
+/// the store by hand during the wait - that is taken as buddy's install,
+/// because buddy asked for it (the not-installed check right before the
+/// tap is what guards the time before it).
 // gui-worker: the fetch job
 fn guarded_uninstall(f: &Flow<'_>, pkg: &str, mark: &Mark) -> Result<Removal, String> {
     if !f.installed_anywhere(pkg).map_err(|e| e.to_string())? {
-        return Ok(Removal::Absent);
+        return Ok(Removal::Absent(Vec::new()));
+    }
+    let user = packages::current_user(f.dev).map_err(|e| e.to_string())?;
+    if !packages::installed_for(f.dev, pkg, user).map_err(|e| e.to_string())? {
+        let others = uninstall_current(f.dev, pkg)?.others;
+        return Ok(Removal::Absent(others));
     }
     let by = installer_of(f.dev, pkg);
     if by.as_deref() != Some(playstore::VENDING) {
-        return Ok(Removal::NotBuddys(format!(
-            "installed by {}, not by the Play Store",
-            by.as_deref().unwrap_or("an unknown installer")
-        )));
+        return Ok(Removal::NotBuddys {
+            why: format!(
+                "installed by {}, not by the Play Store",
+                by.as_deref().unwrap_or("an unknown installer")
+            ),
+            keep_note: false,
+        });
     }
     let Some((tap_text, tap)) = mark.tap_clock.clone() else {
-        return Ok(Removal::NotBuddys(
-            "the phone's clock at the tap was never read".into(),
-        ));
+        return Ok(Removal::NotBuddys {
+            why: "the phone's clock at the tap was never read".into(),
+            keep_note: true,
+        });
     };
     match package_facts(f.dev, pkg).and_then(|x| x.installed_at()) {
         None => {
-            return Ok(Removal::NotBuddys(
-                "its install time could not be read from the phone".into(),
-            ));
+            return Ok(Removal::NotBuddys {
+                why: "its install time could not be read from the phone".into(),
+                keep_note: true,
+            });
         }
         Some(at) if at < tap => {
-            return Ok(Removal::NotBuddys(format!(
-                "installed at {} (the phone's clock), before buddy's tap at {tap_text}",
-                fmt_phone_time(at)
-            )));
+            return Ok(Removal::NotBuddys {
+                why: format!(
+                    "installed at {} (the phone's clock), before buddy's tap at {tap_text} - or the phone's clock went back meanwhile",
+                    fmt_phone_time(at)
+                ),
+                keep_note: true,
+            });
         }
         Some(_) => {}
     }
-    uninstall_everywhere(f.dev, pkg).map(|had| {
-        if had {
-            Removal::Removed
-        } else {
-            Removal::Absent
-        }
+    let gone = uninstall_current(f.dev, pkg)?;
+    Ok(if gone.had {
+        Removal::Removed(gone.others)
+    } else {
+        Removal::Absent(gone.others)
     })
 }
 
@@ -2305,20 +2575,45 @@ fn restore(
     // (a download that finished just now: looked for during the grace)
     let grace_end = Instant::now() + if !fetched { t.grace } else { Duration::ZERO };
     let mut was_there = false;
+    let mut keep_note = false;
     loop {
+        let others_note = |f: &mut Flow<'_>, notes: &mut Vec<String>, others: &[u32]| {
+            if !others.is_empty() {
+                let list: Vec<String> = others.iter().map(u32::to_string).collect();
+                let n = format!(
+                    "{pkg} also exists for user/profile {}: buddy removes only for the current user and left those copies alone.",
+                    list.join(", ")
+                );
+                f.log(n.clone());
+                notes.push(n);
+            }
+        };
         match guarded_uninstall(f, pkg, mark) {
-            Ok(Removal::Removed) => {
+            Ok(Removal::Removed(others)) => {
                 was_there = true;
                 f.log(format!(
-                    "{pkg} was uninstalled and the phone confirms it is gone."
+                    "{pkg} was uninstalled for the current user and the phone confirms it is gone."
                 ));
+                others_note(f, &mut notes, &others);
                 break;
             }
-            Ok(Removal::Absent) => {}
-            Ok(Removal::NotBuddys(why)) => {
+            Ok(Removal::Absent(others)) => {
+                if !others.is_empty() {
+                    was_there = true;
+                    others_note(f, &mut notes, &others);
+                    break;
+                }
+            }
+            Ok(Removal::NotBuddys { why, keep_note: k }) => {
                 was_there = true;
+                keep_note = k;
                 let n = format!(
-                    "{pkg} is on the phone, {why}: it is not provably buddy's install, so it was left on the phone."
+                    "{pkg} is on the phone, {why}: it is not provably buddy's install, so it was left on the phone.{}",
+                    if k {
+                        " The note about it stays: the next connect asks what to do."
+                    } else {
+                        ""
+                    }
                 );
                 f.log(n.clone());
                 notes.push(n);
@@ -2334,18 +2629,14 @@ fn restore(
     if !was_there {
         f.log(format!("{pkg} is not on the phone."));
     }
-    // (anything else the store installed because of the tap: the last look)
+    // (anything else the store installed because of the tap: the last look;
+    // reported and kept, never removed here)
     if mark.snapshot.is_some() {
-        match f.strays(pkg, mark) {
-            Ok(st) if !st.is_empty() => match f.wrong_app(pkg, mark, &st) {
-                FetchError::Failed(m) if m.contains("STILL ON THE PHONE") => return Err(m),
-                FetchError::Failed(m) => notes.push(m),
-                _ => {}
-            },
-            _ => {}
-        }
+        let _ = f.strays(pkg, mark);
     }
-    if stopped_store {
+    // (never a note cleared while the app is still on the phone and may be
+    // buddy's: a clock that went back, an install time that can't be read)
+    if stopped_store && !keep_note {
         clear(f, &mut notes);
     }
     Ok(notes)
@@ -2560,7 +2851,18 @@ fn write_export_for(
 // gui-worker: the fetch job
 fn write_export(req: &Request, pkg: &str, s: &Staged, started: u64) -> std::io::Result<Exported> {
     let d = &s.details;
-    let stem = export_stem(pkg, &d.version_name, d.version_code, &req.dest);
+    // (a pulled APK whose manifest could not be read is never filed as the
+    // requested package)
+    let stem = if s.verified {
+        export_stem(pkg, &d.version_name, d.version_code, &req.dest)
+    } else {
+        export_stem(
+            &format!("UNVERIFIED-{pkg}"),
+            &d.version_name,
+            d.version_code,
+            &req.dest,
+        )
+    };
     let dir = unique_dir(&req.dest, &stem)?;
     let r = write_into(req, pkg, s, started, &dir, &stem);
     if r.is_err() {
@@ -2639,8 +2941,20 @@ fn write_into(
     } else {
         (None, serde_json::Value::Null)
     };
+    if !s.verified {
+        notes.push(format!(
+            "UNVERIFIED: the base APK's manifest could not be read, so these files are NOT proved to be {pkg}. They are in a folder named UNVERIFIED-...; check them before you rely on them."
+        ));
+    }
     let info = serde_json::json!({
-        "package": pkg,
+        "package": if s.verified { serde_json::json!(pkg) } else { serde_json::Value::Null },
+        "requested_package": pkg,
+        "package_verified": s.verified,
+        "warning": if s.verified {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!("UNVERIFIED: the base APK's manifest could not be read; these files are not proved to be the requested package")
+        },
         "version_name": s.details.version_name,
         "version_code": s.details.version_code,
         "apks": files,
@@ -2686,6 +3000,7 @@ fn write_into(
         files: names.len(),
         cert: cert_current,
         notes,
+        verified: s.verified,
     })
 }
 
@@ -2833,6 +3148,16 @@ pub fn export_installed(
             return Err(e.into());
         }
     };
+    let verified = match pulled_package(&dir) {
+        Some(got) if got != pkg => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(FetchError::Failed(format!(
+                "the pulled base APK is the package {got}, not {pkg}: nothing was exported"
+            )));
+        }
+        Some(_) => true,
+        None => false,
+    };
     let staged = Staged {
         dir,
         staging,
@@ -2841,6 +3166,7 @@ pub fn export_installed(
         props,
         density,
         installed_at: started,
+        verified,
     };
     write_export_for(&mut f, pkg, staged, started)
 }

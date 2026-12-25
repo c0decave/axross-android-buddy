@@ -240,3 +240,56 @@ fn every_fixture_says_it_is_not_from_a_device() {
         assert!(fixture(n).contains("NOT captured from a device"), "{n}");
     }
 }
+
+// ---- the price scan (F-6)
+
+#[test]
+fn the_price_scan_sees_prices_in_every_script_and_shape() {
+    for p in [
+        // digits of other scripts
+        "٤٫٩٩ ر.س",
+        "٤٫٩٩ SAR",
+        "४९९ ₹",
+        "４９９円",
+        "￥４９９",
+        // a currency attached to the number, before or after
+        "49zł",
+        "9,99kr",
+        "5.99USD",
+        "10TL",
+        "US$4.99/month",
+        "RM4.90",
+        "199Ft",
+        "100元",
+        "3,000원",
+        // with plain and no-break spaces
+        "4,99\u{a0}€",
+        "4,99\u{202f}€",
+        "$\u{a0}4.99",
+        "PHP\u{a0}5",
+        "12 kr",
+        "199 Ft",
+        "TRY 5",
+        "5 AED",
+    ] {
+        assert!(playstore::has_price(p), "{p}");
+    }
+    for p in [
+        // lone CJK characters and words that are also currency codes
+        "元気です 4.5 stars",
+        "원래 3 times",
+        "円 3",
+        "3 元気",
+        "Try 3 new things",
+        "try the app 5 times",
+        "Din 5",
+        "5 ft tall",
+        "php 7 code",
+        "Version 4.5",
+        "12 MB",
+        "10M+ downloads",
+        "Install",
+    ] {
+        assert!(!playstore::has_price(p), "{p}");
+    }
+}

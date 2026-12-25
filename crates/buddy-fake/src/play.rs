@@ -165,6 +165,15 @@ pub struct FakePlay {
     /// installed on the phone by someone else (not the store): (dumps,
     /// package).
     pub foreign_install: Option<(u32, String)>,
+    /// The foreign install is made BY THE STORE (installer
+    /// com.android.vending): a download the user queued, a restore.
+    pub foreign_by_store: bool,
+    /// Packages the store installs together with a page's app (a
+    /// dependency): package of the page -> (package, its APKs) each.
+    pub with_app: BTreeMap<String, Vec<Companion>>,
+    /// Other users that get the page's app too when it lands (a work
+    /// profile): package of the page -> users.
+    pub also_users: BTreeMap<String, Vec<u32>>,
     /// A page whose Install installs ANOTHER app (a redirect to a successor,
     /// a moved package): package of the page -> (the package that lands,
     /// its APKs).
@@ -187,6 +196,9 @@ pub struct FakePlay {
     /// still changing under the buddy's eyes).
     pub flicker: bool,
 }
+
+/// A package the store installs with a page's app: (name, its APKs).
+pub type Companion = (String, Vec<Vec<u8>>);
 
 /// Where an advertisement's Install button is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -233,6 +245,9 @@ impl FakePlay {
             ads: None,
             ad_taps: 0,
             foreign_install: None,
+            foreign_by_store: false,
+            with_app: BTreeMap::new(),
+            also_users: BTreeMap::new(),
             redirects: BTreeMap::new(),
             focus_steal_at: None,
             focus_reads: 0,
@@ -1687,7 +1702,32 @@ pub(crate) fn run(
                     {
                         p.install_times.insert(lands.clone(), t);
                     }
+                    if let Some(us) = p
+                        .play
+                        .as_ref()
+                        .and_then(|x| x.also_users.get(&pkg))
+                        .cloned()
+                        && let Some(a) = p.apps.get_mut(&lands)
+                    {
+                        for u in us {
+                            if !a.users.contains(&u) {
+                                a.users.push(u);
+                            }
+                        }
+                    }
                     p.play.as_mut().unwrap().delivered.push(lands);
+                    let deps = p
+                        .play
+                        .as_ref()
+                        .and_then(|x| x.with_app.get(&pkg))
+                        .cloned()
+                        .unwrap_or_default();
+                    for (name, dep) in deps {
+                        if p.install_now(dep).is_ok() {
+                            p.installers.insert(name.clone(), VENDING.into());
+                            p.play.as_mut().unwrap().delivered.push(name);
+                        }
+                    }
                 }
             }
             None
@@ -1722,7 +1762,10 @@ pub(crate) fn ui_dump(phone: &mut Phone) -> Option<Option<String>> {
             .get(&pkg)
             .map(|a| a.apks.clone())
             .unwrap_or_default();
-        let _ = phone.install_now(apks);
+        let by_store = phone.play.as_ref().is_some_and(|p| p.foreign_by_store);
+        if phone.install_now(apks).is_ok() && by_store {
+            phone.installers.insert(pkg.clone(), VENDING.into());
+        }
     }
     Some(out)
 }

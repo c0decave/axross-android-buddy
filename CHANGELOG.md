@@ -17,8 +17,10 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   the tap), that two looks a moment apart show the same free Install in the page's header, and that the
   app is still not installed. That is **not** a reading of the page's identity from the screen: after
   the tap buddy watches for any new package, and one the store installs that is not the requested app
-  is journaled, uninstalled, reported ("WRONG APP") and never exported as the requested app; the pulled
-  base APK must name the requested package. It presses at most one "Got it" sheet under the same
+  is reported ("also installed during this fetch"), journaled and kept - never removed by the job, never
+  exported as the requested app, with Remove / Keep in the result window; the pulled base APK must name
+  the requested package (a manifest that can not be read is exported as UNVERIFIED-...). Removal is for
+  the phone's current user only. The window is labelled Beta. It presses at most one "Got it" sheet under the same
   proof, refused when ANY text of the screen has a price, currency, trial, subscription or payment
   word, and re-taps only the same button. A price, an installed app, an update, "not compatible", a
   sign-in, an age or parental check (phrases are whole words), a payment or permission sheet, a locked
@@ -30,8 +32,8 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 - Only an install buddy's own tap started, and the store made, is uninstalled: the installer is the
   store AND the install time is not before the phone's clock read right before the tap (a manual Play
   install of the same app while buddy waits can not be told apart and counts as buddy's). A leftover
-  note's "Remove it" applies the same checks and otherwise says "This looks like a different install"
-  and asks a second question. A damaged pending file is kept as `.corrupt`, never written over. A lock of the screen during the download does not stop the job. The
+  note's "Remove it" (current user only) applies the same checks and otherwise says "This looks like a different install"
+  and asks a second question. A damaged pending file is moved to `.corrupt`; if it can not be moved aside it is not written over and no fetch starts. A note stays while the app may still be buddy's and is on the phone (a clock set back). A lock of the screen during the download does not stop the job. The
   pending note names the phone by serial and Android ID and is updated under a lock. The UI dump file
   is deleted from the phone and never logged. Names of long packages and Windows device names are
   handled, and a ZIP that can't be made (4 GiB) is a note, not a lost export. Cancel or an error

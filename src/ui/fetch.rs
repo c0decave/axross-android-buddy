@@ -30,6 +30,9 @@ pub struct Run {
     pub manual: Option<String>,
     /// Apps that are on the phone already: "Export APK" is offered.
     pub installed: Vec<String>,
+    /// Apps whose job ended on a screen buddy would not press: "continue
+    /// anyway, I tap myself" is offered (buddy taps nothing then).
+    pub can_continue: Vec<String>,
     pub export_only: bool,
 }
 
@@ -47,6 +50,8 @@ pub struct FetchPane {
     input: String,
     dest: String,
     zip: bool,
+    /// Debug: save the screen dumps, redacted, below the export folder.
+    debug: bool,
     pub run: Option<Run>,
     /// What an earlier run left on this phone.
     pub leftovers: Vec<Pending>,
@@ -127,6 +132,11 @@ impl FetchPane {
                     r.installed.push(p);
                 }
             }
+            FetchEv::CanContinue(p) => {
+                if !r.can_continue.contains(&p) {
+                    r.can_continue.push(p);
+                }
+            }
             FetchEv::Done(s) => {
                 r.summary = Some(s);
                 r.manual = None;
@@ -137,11 +147,9 @@ impl FetchPane {
 
     pub fn leftovers_found(&mut self, found: Vec<Pending>) {
         for p in found {
-            if !self
-                .leftovers
-                .iter()
-                .any(|q| q.package == p.package && q.serial == p.serial)
-            {
+            if !self.leftovers.iter().any(|q| {
+                q.package == p.package && q.serial == p.serial && q.android_id == p.android_id
+            }) {
                 self.leftovers.push(p);
             }
         }
@@ -172,6 +180,7 @@ impl FetchPane {
         dev: &Device,
         pkgs: Vec<String>,
         export_only: bool,
+        manual_only: bool,
     ) {
         let Some(journal) = self.journal.clone() else {
             return;
@@ -190,6 +199,7 @@ impl FetchPane {
             summary: None,
             manual: None,
             installed: Vec::new(),
+            can_continue: Vec::new(),
             export_only,
         });
         let req = Request {
@@ -200,6 +210,10 @@ impl FetchPane {
             journal,
             timing: Timing::default(),
             manual_fallback: true,
+            manual_only,
+            debug_dumps: self
+                .debug
+                .then(|| PathBuf::from(self.dest.trim()).join("buddy-fetch-debug")),
         };
         fetchapk::start(jobs, key.clone(), dev.clone(), id, req, cancel, export_only);
     }
@@ -211,7 +225,7 @@ impl FetchPane {
         }
         let pal = crate::theme::palette(ctx);
         let mut open = true;
-        let mut go: Option<(Vec<String>, bool)> = None;
+        let mut go: Option<(Vec<String>, bool, bool)> = None;
         egui::Window::new("Fetch APK")
             .id(egui::Id::unique("fetch-apk"))
             .open(&mut open)
@@ -233,10 +247,12 @@ impl FetchPane {
                     .show(ui, |ui| {
                         for l in [
                             "1. Buddy checks that the phone is unlocked (it never unlocks it), the Play Store is there and the app is not installed.",
-                            "2. The Play Store opens on the app's page; buddy presses its free Install button - only that one (never a price, update, sign-in, age or payment button).",
-                            "3. The download is waited for; no tap on the phone is needed. If the page is not recognised you tap Install yourself and buddy goes on.",
+                            "2. The Play Store opens on the app's page; buddy proves it is that app's page and presses its free Install button, only when it can prove it - never a price, update, sign-in, age or payment button.",
+                            "3. The download is waited for, even if the screen locks meanwhile. If the page is not recognised you tap Install yourself and buddy goes on.",
                             "4. The APKs (base and splits) are copied here and checked, then the app is uninstalled and the phone goes back to the home screen.",
-                            "The app is never launched: a freshly installed app is \"stopped\" and runs no code until its first start. Free or already-owned apps only; you are responsible for the store's terms.",
+                            "Buddy never launches the app (Android keeps a freshly installed app in the stopped state until something starts it). Free or already-owned apps only.",
+                            "On your Google account the install shows up in the library and the install history, and Play Protect may scan the app. If you Cancel, or something goes wrong, buddy force-stops the Play Store - that also ends any other download or update running in it. You are responsible for the store's terms.",
+                            "The screen tables (button words, ids) are NOT verified against real phones yet. Buddy taps only a button it can prove is the requested app's own Install; whenever it cannot, it taps nothing and asks you to tap Install yourself.",
                         ] {
                             ui.add(egui::Label::new(RichText::new(l).small().color(pal.muted)).wrap());
                         }
@@ -276,6 +292,10 @@ impl FetchPane {
                     .labelled_by(l.id);
                 });
                 ui.add_enabled(!busy, egui::Checkbox::new(&mut self.zip, "Also one .apks file (a ZIP of all parts)"));
+                ui.add_enabled(
+                    !busy,
+                    egui::Checkbox::new(&mut self.debug, "Debug: save the screen dumps (names and addresses removed) in the folder, to send with a bug report"),
+                );
                 let dest_ok = !self.dest.trim().is_empty() && Path::new(self.dest.trim()).is_absolute();
                 if !dest_ok && !self.dest.trim().is_empty() {
                     super::error_label(ui, "The folder must be a full path.");
@@ -288,7 +308,7 @@ impl FetchPane {
                         .clicked()
                         && let Ok(p) = &parsed
                     {
-                        go = Some((p.clone(), false));
+                        go = Some((p.clone(), false, false));
                     }
                     if busy {
                         let stopping = self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled());
@@ -344,7 +364,19 @@ impl FetchPane {
                                 .on_hover_text("A plain copy of its APKs: nothing is installed or uninstalled")
                                 .clicked()
                             {
-                                go = Some((vec![p.clone()], true));
+                                go = Some((vec![p.clone()], true, false));
+                            }
+                        });
+                    }
+                    for p in r.can_continue.clone() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!("{p}: buddy would not press anything on this screen."));
+                            if ui
+                                .add_enabled(!busy && dest_ok, egui::Button::new("Continue anyway - I tap Install myself"))
+                                .on_hover_text("Buddy opens the page and taps nothing; you tap Install on the phone. If the app costs money, do not. Buddy goes on when the app appears, copies its APKs and removes it.")
+                                .clicked()
+                            {
+                                go = Some((vec![p.clone()], false, true));
                             }
                         });
                     }
@@ -363,8 +395,8 @@ impl FetchPane {
                         });
                 }
             });
-        if let Some((p, export)) = go {
-            self.start(jobs, key, dev, p, export);
+        if let Some((p, export, manual)) = go {
+            self.start(jobs, key, dev, p, export, manual);
         }
         if !open && !self.run.as_ref().is_some_and(Run::running) {
             self.open = false;

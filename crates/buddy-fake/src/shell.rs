@@ -784,6 +784,15 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         "uiautomator" if args.first().map(|a| a.as_slice()) == Some(b"dump") => {
+            let idle = ph.lock().unwrap().play.as_mut().is_some_and(|pl| {
+                let f = pl.idle_fails > 0;
+                pl.idle_fails = pl.idle_fails.saturating_sub(1);
+                f
+            });
+            if idle {
+                sink.err(b"ERROR: could not get idle state.\n")?;
+                return Ok(1);
+            }
             let dump = {
                 let mut p = ph.lock().unwrap();
                 match crate::play::ui_dump(&mut p) {

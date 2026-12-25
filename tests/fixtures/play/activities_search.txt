@@ -1,0 +1,6 @@
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+  mResumedActivity: ActivityRecord{1a2b3c u0 com.android.vending/com.google.android.finsky.activities.MainActivity t12}
+  * Task{ab #12 type=standard A=10100:com.android.vending}
+    * Hist #0: ActivityRecord{1a2b3c u0 com.android.vending/com.google.android.finsky.activities.MainActivity t12}
+        packageName=com.android.vending processName=com.android.vending
+        intent={act=android.intent.action.VIEW dat=market://search?q=example flg=0x14000000 pkg=com.android.vending cmp=com.android.vending/com.google.android.finsky.activities.MainActivity}

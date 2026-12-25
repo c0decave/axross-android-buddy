@@ -11,19 +11,28 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 - **Fetch APK…:** an app that is not on the phone, by package name or Play link, is installed through
   the Play Store on the connected phone, its APKs (base and splits) are pulled and checked, and the app
-  is uninstalled again - fully automatic, no tap on the phone, and the app is never started
-  ([docs](docs/APPS.md#fetch-apk)). Buddy presses only the free Install button (found with
-  `uiautomator dump`, labels in 15 languages) and at most one "Got it" sheet; a price, an installed
-  app, an update, "not compatible", a sign-in, an age or parental check, a payment or permission
-  sheet, a locked screen or another app stop it with nothing pressed. If Play's page is not
-  recognised it asks you to tap Install yourself and goes on.
+  is uninstalled again. Buddy never launches the app ([docs](docs/APPS.md#fetch-apk)). It taps Install
+  only when it can PROVE the screen is the requested app's details page (the store's resumed activity
+  and its intent name the package, the store's window has the focus, two looks a moment apart show the
+  same button, in the page's header, in no list or carousel, near no ad marker); it presses at most one
+  "Got it" sheet, proved the same way, and re-taps only the same button. A price, an installed app, an
+  update, "not compatible", a sign-in, an age or parental check, a payment or permission sheet, a
+  locked screen, another app or another app's page stop it with nothing pressed - and the window
+  offers "Continue anyway - I tap Install myself" (buddy taps nothing). If the page is not proved it
+  asks you to tap Install yourself and goes on. The screen tables are UNVERIFIED against real phones
+  (22 languages; fixtures are hand-written): a debug option saves the screen dumps, redacted, for a
+  bug report.
+- Only an install buddy's own tap started, and the store made, is uninstalled; an app that appears by
+  another way is left alone. A lock of the screen during the download does not stop the job. The
+  pending note names the phone by serial and Android ID and is updated under a lock. The UI dump file
+  is deleted from the phone and never logged. Names of long packages and Windows device names are
+  handled, and a ZIP that can't be made (4 GiB) is a note, not a lost export. Cancel or an error
+  force-stops the Play Store (ending its other downloads too); the install shows in the Google
+  account's library and history.
 - Writes `PKG-VERSIONNAME-VERSIONCODE/` with the APKs, `info.json` (SHA-256 of each file, the signing
   certificate's SHA-256 from the v2/v3 block, installer, the phone's model, ABI, density and locale,
   times) and optionally one `.apks` file. An app that is installed already is only exported
   ("Export APK"): nothing is installed or uninstalled.
-- Safe by construction: cleanup (uninstall, home screen, the store's download stopped) in every
-  error path and on Cancel; a pending note written before the first tap and cleared after the
-  verified uninstall - after a crash the next start asks to remove the leftover.
 
 ## 0.4.0 - 2026-12-19
 

@@ -169,8 +169,9 @@ The live view with input, messages, the clipboard and notifications need the axr
   and nothing is uninstalled unless the new APK checks out.
 - Several apps or APKs at once, one job with a row per app.
 - **Fetch APK…** takes an app that is not on the phone from Google Play through the phone and saves
-  its APKs here (never started, never left on the phone): free apps, the phone unlocked, the Install
-  button pressed by buddy - or by you when Play's page is not recognised. [Details and limits](APPS.md#fetch-apk).
+  its APKs here (never launched by buddy, not left on the phone): free apps, the phone unlocked, the
+  Install button pressed by buddy only when it can prove the page - else by you. The screen tables
+  are unverified against real phones. [Details and limits](APPS.md#fetch-apk).
 - More: [APPS](APPS.md).
 
 ## Backup

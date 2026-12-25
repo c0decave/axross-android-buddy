@@ -1,0 +1,4 @@
+ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)
+  mResumedActivity: ActivityRecord{77 u0 com.android.launcher3/.Launcher t1}
+    * Hist #0: ActivityRecord{77 u0 com.android.launcher3/.Launcher t1}
+        intent={act=android.intent.action.MAIN cat=[android.intent.category.HOME] cmp=com.android.launcher3/.Launcher}

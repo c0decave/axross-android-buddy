@@ -226,7 +226,7 @@ fn cancel_in_the_window_cleans_the_phone() {
     });
     // (the journal is there while the download runs)
     assert_eq!(
-        fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI2").len(),
+        fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI2", "").len(),
         1
     );
     until(&mut h, "Cancel shown", |h| {
@@ -256,7 +256,7 @@ fn cancel_in_the_window_cleans_the_phone() {
         assert!(p.play.as_ref().unwrap().pending.is_none());
         assert_eq!(p.play.as_ref().unwrap().force_stops, 1);
     }
-    assert!(fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI2").is_empty());
+    assert!(fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI2", "").is_empty());
     let _ = std::fs::remove_dir_all(&home);
 }
 
@@ -264,16 +264,19 @@ fn cancel_in_the_window_cleans_the_phone() {
 fn a_note_of_a_run_that_never_ended_is_asked_about() {
     let signer = TestSigner::new("g");
     let home = tmpdir("leftover");
+    let mut ph = phone(&signer, 1);
+    let aid = ph.android_id.clone();
     // (what a crash after the install leaves: the note, and the app)
-    fetchapk::journal_add(&home.join("fetch-pending.json"), "FGUI3", PKG).unwrap();
-    // (and a note for an app that is gone: dropped without a question)
+    fetchapk::journal_add(&home.join("fetch-pending.json"), "FGUI3", &aid, PKG).unwrap();
+    // (and a note for an app that is gone: dropped without a question - it
+    // is surely this phone's: serial and android_id)
     fetchapk::journal_add(
         &home.join("fetch-pending.json"),
         "FGUI3",
+        &aid,
         "org.example.gone",
     )
     .unwrap();
-    let mut ph = phone(&signer, 1);
     ph.install_now(vec![base(PKG, 5, &signer)]).unwrap();
     let f = FakeServer::start().with_small_buffers();
     let id = f.add_phone("FGUI3", ph);
@@ -301,6 +304,6 @@ fn a_note_of_a_run_that_never_ended_is_asked_about() {
             .iter()
             .any(|p| p.name == PKG)
     );
-    assert!(fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI3").is_empty());
+    assert!(fetchapk::leftovers(&home.join("fetch-pending.json"), "FGUI3", &aid).is_empty());
     let _ = std::fs::remove_dir_all(&home);
 }

@@ -1,38 +1,56 @@
 //! Fetch APK: an app that is not on the phone, taken from Google Play
 //! through the connected phone and exported as APK files to this
-//! computer - the app is never started and does not stay on the phone.
-//! See docs/FETCH-APK.md for the user's side; here is the flow.
+//! computer - the app is never started by buddy and does not stay on the
+//! phone. See docs/APPS.md for the user's side; here is the flow.
 //!
 //! 1. Checks: the phone answers, the Play Store is there, the app is not
 //!    installed (for any user: if it is, only "Export APK" is offered - a
 //!    plain pull, no install, no uninstall, never a removal of an app that
 //!    was there), the screen is on and not locked (waited for, never
 //!    bypassed: no wake, no dismiss-keyguard, no PIN).
-//! 2. `am start -a android.intent.action.VIEW -d market://details?id=PKG
-//!    -p com.android.vending`: the store's page for the app.
-//! 3. `uiautomator dump`, read by [`crate::playstore`]: only a free Install
+//! 2. HOME, then `am start -a android.intent.action.VIEW -d
+//!    market://details?id=PKG -p com.android.vending
+//!    --activity-clear-task --activity-new-task`: the store's page for the
+//!    app, in a task that starts new.
+//! 3. The page is PROVED before any tap ([`Flow::prove`]): the resumed
+//!    activity is the store's, its intent names this package
+//!    (`dumpsys activity activities`), its window has the focus
+//!    (`dumpsys window windows`), the page's title is not the previous
+//!    app's, and two looks (`uiautomator dump`, read by
+//!    [`crate::playstore`]) a moment apart, with the same proof around
+//!    them, show the same free Install button in the page's header - not
+//!    in a list or carousel, not near an advertisement's marker. Only that
 //!    button is pressed (`input tap` at its centre; the node is logged),
-//!    then at most one safely identified "Got it" / "Continue" sheet. A
-//!    price, an installed app, an update, "not compatible", a sign-in, an
-//!    age or parental gate, a payment or permission sheet end the job with
-//!    nothing pressed. A page this program can't read: the user is asked
-//!    to tap Install themselves and the job goes on when the app appears.
-//! 4. The journal ([`journal_add`]) is written BEFORE the first tap; it is
-//!    cleared after the uninstall is verified. A start that finds an entry
-//!    asks about the leftover ([`leftovers`], [`resolve_leftover`]).
-//! 5. `pm path` until the app is there; the APKs (base and splits) pulled
-//!    and verified against the phone's SHA-256 ([`packages::backup`]).
+//!    then at most one safely identified "Got it" / "Continue" sheet,
+//!    proved the same way. A price, an installed app, an update, "not
+//!    compatible", a sign-in, an age or parental gate, a payment or
+//!    permission sheet end the job with nothing pressed. A page that can't
+//!    be proved: the user is asked to tap Install themselves and the job
+//!    goes on when the app appears (buddy taps nothing then).
+//! 4. The journal ([`journal_add`]) is written BEFORE the first tap, keyed
+//!    by the phone's serial and android_id and locked against a second
+//!    writer; it is cleared after the uninstall is verified. A start that
+//!    finds an entry asks about the leftover ([`leftovers`],
+//!    [`resolve_leftover`]).
+//! 5. `pm path` until the app is there - no screen needed, a lock during
+//!    the download changes nothing; the APKs (base and splits) pulled and
+//!    verified against the phone's SHA-256 ([`packages::backup`]).
 //! 6. `pm uninstall` for every user that has it, verified, the phone back
-//!    to the home screen. This runs in every error path and on Cancel;
+//!    to the home screen - only if buddy's own tap (or the one it asked
+//!    the user for) started the install and the package manager names the
+//!    store as its installer. This runs in every error path and on Cancel;
 //!    a Cancel before the app appears also force-stops the store (its
-//!    download) and looks once more.
+//!    download; that ends the user's other downloads in it too) and looks
+//!    once more.
 //! 7. `PKG-VERSIONNAME-VERSIONCODE/` with the APKs, `info.json` and
 //!    optionally one `.apks` ZIP.
 //!
 //! Never: a purchase, a lock bypass, a credential, an intent to the
-//! fetched app (no `am start`, `monkey`, `am broadcast` of it: a freshly
-//! installed app is "stopped" and runs no code until its first launch).
+//! fetched app (no `am start`, `monkey`, `am broadcast` of it: buddy never
+//! launches it; Android keeps a freshly installed app in the stopped
+//! state until something starts it).
 
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -43,7 +61,7 @@ use buddy_device::{Cmd, Device, SHORT, cmd, info, packages};
 
 use crate::appbatch::RowState;
 use crate::jobs::{DeviceKey, Event, Jobs};
-use crate::playstore::{self, Screen, Stop, UiNode};
+use crate::playstore::{self, Ctx, Hit, Screen, Stop, UiNode};
 
 /// How long the flow waits for what.
 #[derive(Clone, Debug)]
@@ -113,9 +131,15 @@ pub struct Request {
     /// The pending journal's file.
     pub journal: PathBuf,
     pub timing: Timing,
-    /// A page this program can't read: ask the user to tap Install and go
+    /// A page this program can't prove: ask the user to tap Install and go
     /// on (else the job ends with "not recognised").
     pub manual_fallback: bool,
+    /// Open the page and tap nothing at all: the user taps Install
+    /// ("continue anyway" after a refusal the user thinks is wrong).
+    pub manual_only: bool,
+    /// Debug: save every screen dump, redacted ([`playstore::redact`]), in
+    /// a folder of its own below this one.
+    pub debug_dumps: Option<PathBuf>,
 }
 
 /// What a job says while it runs (Event::Fetch).
@@ -130,6 +154,9 @@ pub enum FetchEv {
     Progress(Option<u8>),
     /// The user is asked to tap Install on the phone (why).
     Manual(String),
+    /// The job ended on a screen it would not press: "continue anyway, I
+    /// tap myself" is offered for this package.
+    CanContinue(String),
     /// This app is on the phone already: "Export APK" is offered.
     Installed(String),
     /// The end, and its summary.
@@ -177,6 +204,8 @@ pub struct Exported {
     pub files: usize,
     /// The signing certificate's SHA-256 (hex), as read.
     pub cert: Option<String>,
+    /// What the user should know (no ZIP made, the app left on the phone).
+    pub notes: Vec<String>,
 }
 
 // ---------------------------------------------------------------- journal
@@ -185,9 +214,30 @@ pub struct Exported {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pending {
     pub serial: String,
+    /// The phone's android_id as read when the job began ("" where the
+    /// phone gave none): twin serials are told apart by it.
+    pub android_id: String,
     pub package: String,
     pub started: u64,
     pub buddy: String,
+}
+
+impl Pending {
+    /// This note is the phone's: the serial is the same and the android_ids
+    /// are the same - or one side has none (then the user is asked; see
+    /// [`Pending::surely`]).
+    fn may_be(&self, serial: &str, android_id: &str) -> bool {
+        self.serial == serial
+            && (self.android_id == android_id
+                || self.android_id.is_empty()
+                || android_id.is_empty())
+    }
+
+    /// Certain: both android_ids are known and equal (only then may a note
+    /// be dropped without asking).
+    pub fn surely(&self, serial: &str, android_id: &str) -> bool {
+        self.serial == serial && !android_id.is_empty() && self.android_id == android_id
+    }
 }
 
 const MAX_JOURNAL: u64 = 64 * 1024;
@@ -212,15 +262,13 @@ fn journal_read(path: &Path) -> Vec<Pending> {
                 .filter_map(|e| {
                     let package = e.get("package")?.as_str()?.to_owned();
                     cmd::is_package(&package).then_some(())?;
+                    let text = |k: &str| e.get(k).and_then(|b| b.as_str()).unwrap_or("").to_owned();
                     Some(Pending {
                         serial: e.get("serial")?.as_str()?.to_owned(),
+                        android_id: text("android_id"),
                         package,
                         started: e.get("started")?.as_u64()?,
-                        buddy: e
-                            .get("buddy")
-                            .and_then(|b| b.as_str())
-                            .unwrap_or("")
-                            .to_owned(),
+                        buddy: text("buddy"),
                     })
                 })
                 .take(MAX_ENTRIES)
@@ -243,7 +291,7 @@ fn journal_write(path: &Path, list: &[Pending]) -> std::io::Result<()> {
     let v: Vec<serde_json::Value> = list
         .iter()
         .map(|p| {
-            serde_json::json!({"serial": p.serial, "package": p.package, "started": p.started, "buddy": p.buddy})
+            serde_json::json!({"serial": p.serial, "android_id": p.android_id, "package": p.package, "started": p.started, "buddy": p.buddy})
         })
         .collect();
     let tmp = path.with_extension("json.tmp");
@@ -258,45 +306,91 @@ fn journal_write(path: &Path, list: &[Pending]) -> std::io::Result<()> {
     fs::rename(&tmp, path)
 }
 
-/// Records that `package` is about to be installed on `serial`. Before the
-/// first tap; an error stops the job (no record, no install).
-// gui-worker: the fetch job
-pub fn journal_add(path: &Path, serial: &str, package: &str) -> std::io::Result<()> {
-    let mut l = journal_read(path);
-    l.retain(|p| !(p.serial == serial && p.package == package));
-    l.push(Pending {
-        serial: serial.to_owned(),
-        package: package.to_owned(),
-        started: now_unix(),
-        buddy: env!("CARGO_PKG_VERSION").to_owned(),
-    });
-    journal_write(path, &l)
+static JOURNAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Runs a read-change-write of the journal alone: one at a time in this
+/// process (a mutex) and in all of them (an OS lock on a file beside the
+/// journal), so two phones' jobs, or two buddy windows, can't lose each
+/// other's entries. The write itself is a write-and-rename.
+// gui-worker: the journal's reads and writes
+fn journal_locked<R>(path: &Path, f: impl FnOnce() -> std::io::Result<R>) -> std::io::Result<R> {
+    let _g = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(d) = path.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("json.lock"))?;
+    lock.lock()?;
+    let r = f();
+    let _ = lock.unlock();
+    r
 }
 
-/// Clears the record once the uninstall is verified.
+/// Records that `package` is about to be installed on the phone `serial` /
+/// `android_id`. Before the first tap; an error stops the job (no record,
+/// no install).
 // gui-worker: the fetch job
-pub fn journal_clear(path: &Path, serial: &str, package: &str) -> std::io::Result<()> {
-    let mut l = journal_read(path);
-    let n = l.len();
-    l.retain(|p| !(p.serial == serial && p.package == package));
-    if l.len() == n && !path.exists() {
+pub fn journal_add(
+    path: &Path,
+    serial: &str,
+    android_id: &str,
+    package: &str,
+) -> std::io::Result<()> {
+    journal_locked(path, || {
+        let mut l = journal_read(path);
+        l.retain(|p| !(p.serial == serial && p.android_id == android_id && p.package == package));
+        l.push(Pending {
+            serial: serial.to_owned(),
+            android_id: android_id.to_owned(),
+            package: package.to_owned(),
+            started: now_unix(),
+            buddy: env!("CARGO_PKG_VERSION").to_owned(),
+        });
+        journal_write(path, &l)
+    })
+}
+
+/// Clears this phone's record once the uninstall is verified. Only the
+/// entry with exactly this serial AND android_id: another phone's note is
+/// never touched.
+// gui-worker: the fetch job
+pub fn journal_clear(
+    path: &Path,
+    serial: &str,
+    android_id: &str,
+    package: &str,
+) -> std::io::Result<()> {
+    if !path.exists() {
         return Ok(());
     }
-    journal_write(path, &l)
+    journal_locked(path, || {
+        let mut l = journal_read(path);
+        let n = l.len();
+        l.retain(|p| !(p.serial == serial && p.android_id == android_id && p.package == package));
+        if l.len() == n {
+            return Ok(());
+        }
+        journal_write(path, &l)
+    })
 }
 
-/// What an earlier run left on `serial`'s account.
+/// What an earlier run left on this phone's account: the notes of this
+/// serial whose android_id is this phone's (or unknown on a side).
 // gui-worker: the leftover check
-pub fn leftovers(path: &Path, serial: &str) -> Vec<Pending> {
+pub fn leftovers(path: &Path, serial: &str, android_id: &str) -> Vec<Pending> {
     journal_read(path)
         .into_iter()
-        .filter(|p| p.serial == serial)
+        .filter(|p| p.may_be(serial, android_id))
         .collect()
 }
 
-/// Settles a leftover: `remove` uninstalls the app (only if it is there)
-/// and verifies; otherwise the record is only forgotten (the user keeps
-/// the app: they may have installed it themselves since).
+/// Settles a leftover: `remove` uninstalls the app (only if it is there,
+/// and only on the phone the note is about) and verifies; otherwise the
+/// record is only forgotten (the user keeps the app: they may have
+/// installed it themselves since).
 // gui-worker: the leftover job
 pub fn resolve_leftover(
     dev: &Device,
@@ -304,12 +398,20 @@ pub fn resolve_leftover(
     p: &Pending,
     remove: bool,
 ) -> Result<String, String> {
+    let mine = dev.android_id.clone().unwrap_or_default();
+    if !p.android_id.is_empty() && !mine.is_empty() && p.android_id != mine {
+        return Err(format!(
+            "The note about {} is another phone's (a different android_id): nothing was done.",
+            p.package
+        ));
+    }
     if remove {
         dev.still_same(&Cancel::new()).map_err(|e| e.to_string())?;
         match uninstall_everywhere(dev, &p.package) {
             Ok(true) => {}
             Ok(false) => {
-                journal_clear(journal, &p.serial, &p.package).map_err(|e| e.to_string())?;
+                journal_clear(journal, &p.serial, &p.android_id, &p.package)
+                    .map_err(|e| e.to_string())?;
                 return Ok(format!(
                     "{} is not on the phone: nothing to remove.",
                     p.package
@@ -318,7 +420,7 @@ pub fn resolve_leftover(
             Err(e) => return Err(e),
         }
     }
-    journal_clear(journal, &p.serial, &p.package).map_err(|e| e.to_string())?;
+    journal_clear(journal, &p.serial, &p.android_id, &p.package).map_err(|e| e.to_string())?;
     Ok(if remove {
         format!("{} was removed from the phone.", p.package)
     } else {
@@ -368,6 +470,67 @@ struct Flow<'a> {
     req: &'a Request,
     cancel: &'a Cancel,
     emit: Emit<'a>,
+    /// The package of this job (for the debug folder's name).
+    job: String,
+    /// In: the title of the page the job before this one tapped on.
+    prev_title: Option<String>,
+    /// Out: the title of the page this job tapped on.
+    last_title: Option<String>,
+    /// Titles the page must NOT show (the previous app's, still drawn).
+    avoid: Vec<String>,
+    /// The job ended on a screen it would not press: "continue" is offered.
+    can_continue: bool,
+    dumps_n: Cell<u32>,
+    dump_dir: RefCell<Option<PathBuf>>,
+}
+
+/// What a proof of the screen came to.
+enum Proof {
+    /// The button, proved twice with the same page around it.
+    Hit(Hit),
+    /// A screen this program never presses (why).
+    Stop(Stop),
+    /// Not proved (why): nothing is tapped.
+    Not(String),
+}
+
+/// What [`Flow::prove`] looks for.
+enum Mode<'a> {
+    /// The page's Install button, first sight.
+    First,
+    /// The same button as before, right before the tap.
+    Same(&'a Hit),
+    /// After the tap: the same button again (a retry).
+    Retry(&'a Hit),
+    /// After the tap: the one sheet to answer, on the page of this title.
+    Confirm(&'a str),
+}
+
+const DUMP_FILE: &str = "/data/local/tmp/buddy-fetch-ui.xml";
+
+impl<'a> Flow<'a> {
+    fn new(
+        dev: &'a Device,
+        req: &'a Request,
+        cancel: &'a Cancel,
+        emit: Emit<'a>,
+        job: &str,
+        prev_title: Option<String>,
+    ) -> Flow<'a> {
+        Flow {
+            dev,
+            req,
+            cancel,
+            emit,
+            job: job.to_owned(),
+            prev_title,
+            last_title: None,
+            avoid: Vec::new(),
+            can_continue: false,
+            dumps_n: Cell::new(0),
+            dump_dir: RefCell::new(None),
+        }
+    }
 }
 
 impl Flow<'_> {
@@ -469,15 +632,17 @@ impl Flow<'_> {
         }
     }
 
-    /// `uiautomator dump`, parsed.
+    /// `uiautomator dump`, parsed. The file on the phone is removed in the
+    /// same command (and again at the job's start and end); nothing of the
+    /// dump's text goes to the log or to an error: it can hold the
+    /// account's name or address.
     // gui-worker: the fetch job
-    fn dump(&self) -> Result<Vec<UiNode>, String> {
-        let path = "/data/local/tmp/buddy-fetch-ui.xml";
+    fn dump(&self, tag: &str) -> Result<Vec<UiNode>, String> {
         let c = Cmd::new("uiautomator")
             .lit("dump")
-            .lit(path)
-            .then(Cmd::new("cat").lit(path))
-            .then(Cmd::new("rm").lit("-f").lit(path));
+            .lit(DUMP_FILE)
+            .then(Cmd::new("cat").lit(DUMP_FILE))
+            .then(Cmd::new("rm").lit("-f").lit(DUMP_FILE));
         let out = self
             .dev
             .run(
@@ -487,17 +652,163 @@ impl Flow<'_> {
             .map_err(|e| e.to_string())?;
         let t = out.stdout_text();
         let Some(at) = t.find("<?xml").or_else(|| t.find("<hierarchy")) else {
-            let why = String::from_utf8_lossy(&out.stderr);
-            return Err(buddy_adb::text::clean_line(
-                if why.trim().is_empty() {
-                    t.trim()
-                } else {
-                    why.trim()
-                },
-                160,
-            ));
+            let why = format!("{t} {}", String::from_utf8_lossy(&out.stderr)).to_lowercase();
+            return Err(if why.contains("idle state") {
+                "uiautomator could not get an idle state (the screen keeps changing)".into()
+            } else if why.contains("null root") {
+                "uiautomator found no screen (null root node)".into()
+            } else {
+                format!("no screen dump came back ({} bytes)", t.len())
+            });
         };
+        self.save_dump(tag, &t[at..]);
         Ok(playstore::parse_dump(&t[at..]))
+    }
+
+    /// The debug option: the dump, redacted, in a folder of its own.
+    // gui-worker: the fetch job
+    fn save_dump(&self, tag: &str, xml: &str) {
+        let Some(base) = &self.req.debug_dumps else {
+            return;
+        };
+        let mut dir = self.dump_dir.borrow_mut();
+        if dir.is_none() {
+            let made = fs::create_dir_all(base)
+                .and_then(|()| unique_dir(base, &format!("dumps-{}", safe_part(&self.job))));
+            *dir = made.ok();
+        }
+        let Some(d) = dir.as_ref() else {
+            return;
+        };
+        let n = self.dumps_n.get() + 1;
+        self.dumps_n.set(n);
+        let _ = fs::write(
+            d.join(format!("{n:03}-{}.xml", safe_part(tag))),
+            playstore::redact(xml),
+        );
+    }
+
+    /// Removes the dump file from the phone.
+    // gui-worker: the fetch job
+    fn clean_dump_file(&self) {
+        let _ = self.dev.run(
+            &Cmd::new("rm").lit("-f").lit(DUMP_FILE),
+            &Ctl::timeout(SHORT),
+        );
+    }
+
+    /// What is in front: the resumed activity, its intent's package and the
+    /// focused window.
+    // gui-worker: the fetch job
+    fn foreground(&self) -> Result<playstore::Foreground, String> {
+        let act = self
+            .text(&Cmd::new("dumpsys").lit("activity").lit("activities"))
+            .map_err(|e| format!("the front activity could not be read ({e})"))?;
+        let win = self
+            .text(&Cmd::new("dumpsys").lit("window").lit("windows"))
+            .map_err(|e| format!("the focused window could not be read ({e})"))?;
+        let (resumed, intent_id) = playstore::parse_resumed(&act);
+        Ok(playstore::Foreground {
+            resumed,
+            intent_id,
+            focus: playstore::parse_focus(&win),
+        })
+    }
+
+    /// Proves the screen before a tap: the front page is the store's page
+    /// of `pkg` (activity, intent, focus), and two looks a moment apart,
+    /// each inside the same proof, give the same button. Nothing is
+    /// tapped here.
+    // gui-worker: the fetch job
+    fn prove(&self, pkg: &str, mode: Mode<'_>, tag: &str) -> Result<Proof, FetchError> {
+        let confirm = matches!(mode, Mode::Confirm(_));
+        let after_tap = !matches!(mode, Mode::First | Mode::Same(_));
+        let want_title = match &mode {
+            Mode::Confirm(t) => Some(*t),
+            Mode::Retry(h) => Some(h.title.as_str()),
+            _ => None,
+        };
+        let ctx = Ctx {
+            title: want_title,
+            ..Ctx::new(pkg, after_tap)
+        };
+        let proof = |fg: &playstore::Foreground| -> Result<(), Proof> {
+            if fg
+                .resumed
+                .as_deref()
+                .is_some_and(|p| p == "com.android.systemui" || p.contains("keyguard"))
+            {
+                return Err(Proof::Stop(Stop::Locked));
+            }
+            if confirm {
+                // (a sheet: the store's window, in front, on no other app's page)
+                let ok = fg.resumed.as_deref() == Some(playstore::VENDING)
+                    && fg.focus.as_deref() == Some(playstore::VENDING)
+                    && fg.intent_id.as_deref().is_none_or(|id| id == pkg);
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(Proof::Not(
+                        "the store's sheet is not provably in front".into(),
+                    ))
+                };
+            }
+            playstore::page_proof(fg, pkg).map_err(Proof::Not)
+        };
+        let look = |n: u32| -> Result<(playstore::Foreground, Vec<UiNode>), Proof> {
+            let fg = self.foreground().map_err(Proof::Not)?;
+            proof(&fg)?;
+            let nodes = self
+                .dump(&format!("{tag}-{n}"))
+                .map_err(|e| Proof::Not(format!("the screen could not be read ({e})")))?;
+            // (the previous app's page, still drawn: never read)
+            if let Some(t) = playstore::page_title(&nodes)
+                && self.avoid.contains(&t)
+            {
+                return Err(Proof::Not(
+                    "the page still shows the previous app (the store has not repainted)".into(),
+                ));
+            }
+            Ok((fg, nodes))
+        };
+        let pick = |nodes: &[UiNode]| -> Result<Hit, Proof> {
+            match (playstore::classify(nodes, &ctx), &mode) {
+                (Screen::Install(h), Mode::First | Mode::Same(_) | Mode::Retry(_)) => Ok(h),
+                (Screen::Confirm(h), Mode::Confirm(_)) => Ok(h),
+                (Screen::Stop(Stop::Elsewhere(p)), _) => {
+                    Err(Proof::Not(format!("another app ({p}) is on the screen")))
+                }
+                (Screen::Stop(s), _) => Err(Proof::Stop(s)),
+                (Screen::Unclear(w), _) => Err(Proof::Not(w)),
+                (Screen::Install(h), _) | (Screen::Confirm(h), _) => Err(Proof::Not(format!(
+                    "{} is on the screen, not what is looked for",
+                    h.label
+                ))),
+            }
+        };
+        let first = match look(1).and_then(|(fg, n)| pick(&n).map(|h| (fg, h))) {
+            Ok(x) => x,
+            Err(p) => return Ok(p),
+        };
+        let (fg1, h1) = first;
+        if let Mode::Same(h) | Mode::Retry(h) = &mode
+            && !h1.same_node(h)
+        {
+            return Ok(Proof::Not(
+                "the button on the screen is not the one tapped before".into(),
+            ));
+        }
+        if !self.nap((self.req.timing.poll / 2).max(Duration::from_millis(2))) {
+            return Err(FetchError::Cancelled);
+        }
+        let second = look(2).and_then(|(fg, n)| pick(&n).map(|h| (fg, h)));
+        match second {
+            Ok((fg2, h2)) if fg2 == fg1 && h2 == h1 => Ok(Proof::Hit(h1)),
+            Ok(_) => Ok(Proof::Not(
+                "the screen changed between two looks: nothing was tapped".into(),
+            )),
+            Err(p) => Ok(p),
+        }
     }
 
     // gui-worker: the fetch job
@@ -536,7 +847,9 @@ impl Flow<'_> {
             .lit("-d")
             .arg(&format!("market://details?id={}", cmd::package(pkg)?))?
             .lit("-p")
-            .lit("com.android.vending");
+            .lit("com.android.vending")
+            .lit("--activity-clear-task")
+            .lit("--activity-new-task");
         let o = self.dev.run(
             &c,
             &Ctl::timeout(Duration::from_secs(20)).with_cancel(self.cancel),
@@ -629,7 +942,8 @@ fn uninstall_everywhere(dev: &Device, pkg: &str) -> Result<bool, String> {
 struct Mark {
     /// The journal's entry is written (the first tap is near).
     journaled: bool,
-    /// Install was tapped (or the user was asked to): a download may run.
+    /// Buddy tapped Install (or asked the user to, in the manual way): the
+    /// install is buddy's. Only then may anything be removed.
     tapped: bool,
     /// The store's page was opened.
     opened: bool,
@@ -647,6 +961,7 @@ pub fn run(
     emit(FetchEv::Rows(req.packages.clone()));
     let mut results: Vec<Result<Exported, FetchError>> = Vec::new();
     let mut stopped = false;
+    let mut prev_title: Option<String> = None;
     for (i, pkg) in req.packages.iter().enumerate() {
         if stopped || cancel.is_cancelled() {
             stopped = true;
@@ -656,13 +971,16 @@ pub fn run(
         }
         emit(FetchEv::Row(i, RowState::Running("checking")));
         emit(FetchEv::Log(format!("== {pkg}")));
-        let mut f = Flow {
-            dev,
-            req,
-            cancel,
-            emit: &mut *emit,
-        };
+        let mut f = Flow::new(dev, req, cancel, &mut *emit, pkg, prev_title.clone());
         let r = fetch_one(&mut f, pkg, i);
+        let (can_continue, last_title) = (f.can_continue, f.last_title.take());
+        drop(f);
+        if last_title.is_some() {
+            prev_title = last_title;
+        }
+        if can_continue {
+            emit(FetchEv::CanContinue(pkg.clone()));
+        }
         let row = match &r {
             Ok(x) => RowState::Done(format!(
                 "exported to {} ({} file{})",
@@ -735,8 +1053,12 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
     // 6. back to the home screen and the app off the phone, whatever
     // happened above
     let cleaned = restore(f, pkg, &mark, r.is_ok());
+    let mut notes: Vec<String> = Vec::new();
     let got = match (r, cleaned) {
-        (Ok(staged), Ok(())) => staged,
+        (Ok(staged), Ok(n)) => {
+            notes.extend(n);
+            staged
+        }
         (Ok(staged), Err(why)) => {
             // (the APKs are safe on this computer; the phone still has it)
             let dir = write_export_for(f, pkg, staged, started);
@@ -748,7 +1070,7 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
                 }
             )));
         }
-        (Err(e), Ok(())) => return Err(e),
+        (Err(e), Ok(_)) => return Err(e),
         (Err(e), Err(why)) => {
             return Err(match e {
                 FetchError::Cancelled => FetchError::Failed(format!(
@@ -761,7 +1083,9 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
         }
     };
     (f.emit)(FetchEv::Row(row, RowState::Running("writing the export")));
-    write_export_for(f, pkg, got, started)
+    let mut x = write_export_for(f, pkg, got, started)?;
+    x.notes.extend(notes);
+    Ok(x)
 }
 
 /// What was pulled while the app was on the phone.
@@ -775,7 +1099,7 @@ struct Staged {
     installed_at: u64,
 }
 
-/// Steps 2 to 5: the page, the tap, the wait, the pull.
+/// Steps 2 to 5: the page, the proof, the tap, the wait, the pull.
 // gui-worker: the fetch job
 fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<Staged, FetchError> {
     let t = f.req.timing.clone();
@@ -783,64 +1107,121 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
         row,
         RowState::Running("opening the Play page"),
     ));
-    f.log(format!(
-        "am start -a android.intent.action.VIEW -d market://details?id={pkg} -p com.android.vending"
-    ));
+    f.clean_dump_file();
+    // (a clean state: the home screen first, and what the store still
+    // draws of an earlier page is never taken for this one)
     mark.opened = true;
+    f.key("KEYCODE_HOME");
+    if !f.nap(t.poll.min(Duration::from_millis(300))) {
+        return Err(FetchError::Cancelled);
+    }
+    f.avoid.clear();
+    if let Some(p) = f.prev_title.clone() {
+        f.avoid.push(p);
+    }
+    if let Ok(nodes) = f.dump("before")
+        && nodes.iter().any(|n| n.package == playstore::VENDING)
+        && let Some(title) = playstore::page_title(&nodes)
+    {
+        f.avoid.push(title);
+    }
+    f.log(format!(
+        "am start -a android.intent.action.VIEW -d market://details?id={pkg} -p com.android.vending --activity-clear-task --activity-new-task"
+    ));
     f.open_page(pkg)?;
-    // 3. the Install button
+    // 3. the page, proved, and its Install button
     let mut manual: Option<String> = None;
     let mut taps = 0u32;
-    let page_end = Instant::now() + t.page_wait;
-    let mut last = String::from("the page did not show");
-    let button = loop {
-        f.check()?;
-        match f.dump() {
-            Ok(nodes) => match playstore::classify(&nodes, false) {
-                Screen::Install(h) => break Some(h),
-                Screen::Stop(Stop::Elsewhere(p)) => {
-                    last = format!("another app ({p}) is on the screen")
+    let mut first: Option<Hit> = None;
+    if f.req.manual_only {
+        manual = Some("you chose to tap Install yourself".into());
+    } else {
+        let page_end = Instant::now() + t.page_wait;
+        let mut last = String::from("the page did not show");
+        loop {
+            f.check()?;
+            match f.prove(pkg, Mode::First, "page")? {
+                Proof::Hit(h) => {
+                    first = Some(h);
+                    break;
                 }
-                Screen::Stop(s) => return Err(Flow::stop_error(s)),
-                Screen::Unclear(w) | Screen::Confirm(crate::playstore::Hit { label: w, .. }) => {
-                    last = w
+                Proof::Stop(s) => {
+                    f.can_continue = !matches!(s, Stop::Locked | Stop::Elsewhere(_));
+                    return Err(Flow::stop_error(s));
                 }
-            },
-            Err(e) => last = format!("the screen could not be read ({e})"),
+                Proof::Not(w) => last = w,
+            }
+            if Instant::now() >= page_end {
+                break;
+            }
+            if !f.nap(t.poll) {
+                return Err(FetchError::Cancelled);
+            }
         }
-        if Instant::now() >= page_end {
-            break None;
+        if first.is_none() {
+            if f.req.manual_fallback {
+                manual = Some(format!("the store's page could not be proved ({last})"));
+            } else {
+                f.can_continue = true;
+                return Err(FetchError::Refused(format!(
+                    "The store's page was not recognised ({last}): nothing was tapped. Install the app yourself or try again."
+                )));
+            }
         }
-        if !f.nap(t.poll) {
-            return Err(FetchError::Cancelled);
-        }
-    };
+    }
     // (the journal first: from here an app may land on the phone)
-    journal_add(&f.req.journal, &f.req.serial, pkg).map_err(|e| {
+    let phone_id = f.dev.android_id.clone().unwrap_or_default();
+    journal_add(&f.req.journal, &f.req.serial, &phone_id, pkg).map_err(|e| {
         FetchError::Failed(format!(
             "the pending note could not be written ({e}): nothing was installed"
         ))
     })?;
     mark.journaled = true;
-    if let Some(h) = &button {
-        (f.emit)(FetchEv::Row(row, RowState::Running("pressing Install")));
+    // (the app must still be absent right before the tap: if it came in
+    // meanwhile - the user, an update, a restore - it is not buddy's to
+    // remove, and nothing is tapped)
+    if f.installed_anywhere(pkg)? {
         f.log(format!(
-            "tap Install at {:?}: node {}",
-            h.centre(),
-            h.describe()
+            "{pkg} is on the phone now (installed since the check): nothing is tapped and nothing will be removed."
         ));
-        mark.tapped = true;
-        let (x, y) = h.centre();
-        f.tap(x, y)?;
-        taps = 1;
-    } else if f.req.manual_fallback {
-        manual = Some(format!("the store's page was not recognised ({last})"));
-    } else {
-        return Err(FetchError::Refused(format!(
-            "The store's page was not recognised ({last}): nothing was tapped. Install the app yourself or try again."
-        )));
+        return Err(FetchError::Installed);
     }
-    // 4. wait for the package
+    if let Some(h0) = first.clone() {
+        // (the last look: the same page, the same button)
+        match f.prove(pkg, Mode::Same(&h0), "tap")? {
+            Proof::Hit(h) => {
+                (f.emit)(FetchEv::Row(row, RowState::Running("pressing Install")));
+                f.log(format!(
+                    "tap Install at {:?}: node {}",
+                    h.centre(),
+                    h.describe()
+                ));
+                mark.tapped = true;
+                f.last_title = Some(h.title.clone());
+                let (x, y) = h.centre();
+                f.tap(x, y)?;
+                taps = 1;
+                first = Some(h);
+            }
+            Proof::Stop(s) => {
+                f.can_continue = !matches!(s, Stop::Locked | Stop::Elsewhere(_));
+                return Err(Flow::stop_error(s));
+            }
+            Proof::Not(w) => {
+                first = None;
+                if f.req.manual_fallback {
+                    manual = Some(format!("the page changed before the tap ({w})"));
+                } else {
+                    f.can_continue = true;
+                    return Err(FetchError::Refused(format!(
+                        "The store's page changed before the tap ({w}): nothing was tapped."
+                    )));
+                }
+            }
+        }
+    }
+    // 4. wait for the package (no screen needed from here: a lock does
+    // not stop this)
     (f.emit)(FetchEv::Row(row, RowState::Running("downloading")));
     let start = Instant::now();
     let mut confirm_done = false;
@@ -848,6 +1229,8 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
     let mut polls = 0u32;
     let mut shown: Option<u8> = None;
     let mut manual_started: Option<Instant> = None;
+    let mut said_locked = false;
+    let mut said_other = false;
     loop {
         f.check()?;
         if f.appeared(pkg)? {
@@ -856,7 +1239,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
         if manual.is_some() && manual_started.is_none() {
             let why = manual.clone().unwrap_or_default();
             f.log(format!(
-                "Please tap Install on the phone yourself ({why}). Buddy taps nothing now and goes on when the app appears (up to {} s).",
+                "Please tap Install on the phone yourself ({why}). Buddy taps nothing now, goes on when the app appears (up to {} s), and then removes the app again after the export.",
                 t.manual_wait.as_secs().max(1)
             ));
             (f.emit)(FetchEv::Manual(why));
@@ -885,45 +1268,95 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
         }
         polls += 1;
         if manual_started.is_none() && (polls - 1).is_multiple_of(t.ui_every.max(1)) {
-            match f.dump() {
+            match f.dump("wait") {
                 Ok(nodes) => {
                     let p = playstore::progress(&nodes);
                     if p != shown {
                         shown = p;
                         (f.emit)(FetchEv::Progress(p));
                     }
-                    match playstore::classify(&nodes, true) {
-                        Screen::Confirm(h) if !confirm_done => {
-                            confirm_done = true;
-                            f.log(format!(
-                                "tap confirmation at {:?}: node {}",
-                                h.centre(),
-                                h.describe()
-                            ));
-                            let (x, y) = h.centre();
-                            f.tap(x, y)?;
+                    let title = first.as_ref().map(|h| h.title.clone());
+                    let ctx = Ctx {
+                        title: title.as_deref(),
+                        ..Ctx::new(pkg, true)
+                    };
+                    match playstore::classify(&nodes, &ctx) {
+                        Screen::Confirm(_) if !confirm_done => {
+                            // (the sheet, proved like the Install)
+                            match f.prove(
+                                pkg,
+                                Mode::Confirm(title.as_deref().unwrap_or("")),
+                                "confirm",
+                            )? {
+                                Proof::Hit(h) => {
+                                    confirm_done = true;
+                                    f.log(format!(
+                                        "tap confirmation at {:?}: node {}",
+                                        h.centre(),
+                                        h.describe()
+                                    ));
+                                    let (x, y) = h.centre();
+                                    f.tap(x, y)?;
+                                }
+                                Proof::Stop(Stop::Locked) => {}
+                                Proof::Stop(s) => return Err(Flow::stop_error(s)),
+                                Proof::Not(w) => f.log(format!(
+                                    "(a sheet is on the screen but not proved: not answered - {w})"
+                                )),
+                            }
                         }
                         Screen::Confirm(_) => {
                             return Err(FetchError::Refused(
                                 "A second confirmation sheet appeared: buddy answers one only. Nothing more was tapped.".into(),
                             ));
                         }
+                        // (no screen is needed from here: a lock or another
+                        // app in front only means no information)
+                        Screen::Stop(Stop::Locked) => {
+                            if !said_locked {
+                                said_locked = true;
+                                f.log("The screen is locked: waiting for the download without it (buddy taps nothing).");
+                            }
+                        }
                         Screen::Stop(Stop::Installed | Stop::Update | Stop::Elsewhere(_)) => {}
                         Screen::Stop(s) => return Err(Flow::stop_error(s)),
                         Screen::Install(h) => {
-                            // (the tap did not take)
-                            gone_quiet += 1;
-                            if gone_quiet >= 3 {
-                                gone_quiet = 0;
-                                if taps < t.max_taps {
-                                    taps += 1;
+                            // (an Install on the screen: the first button
+                            // again - then the tap did not take; any other
+                            // Install is not ours and never tapped)
+                            let same = first.as_ref().is_some_and(|f0| f0.same_node(&h));
+                            if !same {
+                                if !said_other {
+                                    said_other = true;
                                     f.log(format!(
-                                        "Install is still shown; tap {taps} at {:?}: node {}",
-                                        h.centre(),
+                                        "Another Install is on the screen ({}): it is not the button tapped, not tapped.",
                                         h.describe()
                                     ));
-                                    let (x, y) = h.centre();
-                                    f.tap(x, y)?;
+                                }
+                            } else {
+                                gone_quiet += 1;
+                            }
+                            if same && gone_quiet >= 3 {
+                                gone_quiet = 0;
+                                if taps < t.max_taps {
+                                    let again = first.clone().unwrap_or(h);
+                                    match f.prove(pkg, Mode::Retry(&again), "retry")? {
+                                        Proof::Hit(h) => {
+                                            taps += 1;
+                                            f.log(format!(
+                                                "Install is still shown; tap {taps} at {:?}: node {}",
+                                                h.centre(),
+                                                h.describe()
+                                            ));
+                                            let (x, y) = h.centre();
+                                            f.tap(x, y)?;
+                                        }
+                                        Proof::Stop(Stop::Locked) => {}
+                                        Proof::Stop(s) => return Err(Flow::stop_error(s)),
+                                        Proof::Not(w) => f.log(format!(
+                                            "(the first button is not provably the one on the screen: not tapped again - {w})"
+                                        )),
+                                    }
                                 } else if f.req.manual_fallback {
                                     manual =
                                         Some("the Install button did not react to the taps".into());
@@ -945,14 +1378,14 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
         }
     }
     let installed_at = now_unix();
-    f.log("The app is on the phone; it was not started.");
+    f.log("The app is on the phone; buddy did not start it.");
     (f.emit)(FetchEv::Progress(None));
     // (every part landed: the same files twice, a moment apart)
-    let first = paths_of(f.dev, pkg)?;
+    let first_paths = paths_of(f.dev, pkg)?;
     if !f.nap(t.settle) {
         return Err(FetchError::Cancelled);
     }
-    if paths_of(f.dev, pkg)? != first {
+    if paths_of(f.dev, pkg)? != first_paths {
         f.nap(t.settle);
     }
     // 5. the pull
@@ -963,7 +1396,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
     let density = read_density(f.dev);
     fs::create_dir_all(&f.req.dest)
         .map_err(|e| FetchError::Failed(format!("{}: {e}", f.req.dest.display())))?;
-    let staging = unique_dir(&f.req.dest, &format!(".buddy-fetch-{pkg}"))
+    let staging = unique_dir(&f.req.dest, &staging_stem(pkg))
         .map_err(|e| FetchError::Failed(e.to_string()))?;
     let r = packages::backup(f.dev, pkg, &staging, f.cancel, &mut |_| {});
     // (a Cancel that came while the files were copied: not exported)
@@ -1005,22 +1438,66 @@ fn count_apks(dir: &Path) -> usize {
         .unwrap_or(0)
 }
 
-/// Step 6. Whatever happened: the home screen, the store's download
-/// ended, the app off the phone, the note cleared when that is verified.
+/// What the guarded uninstall found.
+enum Removal {
+    Removed,
+    Absent,
+    /// On the phone, installed by someone else than the store (who): not
+    /// buddy's to remove.
+    Foreign(String),
+}
+
+/// Removes `pkg` only if the package manager names the store as its
+/// installer (the user's own `adb install`, another store, a restore of
+/// the user's are left alone).
 // gui-worker: the fetch job
-fn restore(f: &mut Flow<'_>, pkg: &str, mark: &Mark, fetched: bool) -> Result<(), String> {
+fn guarded_uninstall(f: &Flow<'_>, pkg: &str) -> Result<Removal, String> {
+    if !f.installed_anywhere(pkg).map_err(|e| e.to_string())? {
+        return Ok(Removal::Absent);
+    }
+    let by = installer_of(f.dev, pkg);
+    if by.as_deref() != Some(playstore::VENDING) {
+        return Ok(Removal::Foreign(by.unwrap_or_else(|| "unknown".into())));
+    }
+    uninstall_everywhere(f.dev, pkg).map(|had| {
+        if had {
+            Removal::Removed
+        } else {
+            Removal::Absent
+        }
+    })
+}
+
+/// Step 6. Whatever happened: the home screen, the store's download
+/// ended, the app off the phone - only an app buddy's own tap started and
+/// the store installed - the note cleared when that is verified. Returns
+/// what the user should know.
+// gui-worker: the fetch job
+fn restore(f: &mut Flow<'_>, pkg: &str, mark: &Mark, fetched: bool) -> Result<Vec<String>, String> {
     let t = f.req.timing.clone();
+    let mut notes = Vec::new();
+    f.clean_dump_file();
     if mark.opened {
         f.key("KEYCODE_HOME");
         f.log("Back to the home screen.");
     }
     // (only an app this job's note covers is ever removed)
     if !mark.journaled {
-        return Ok(());
+        return Ok(notes);
+    }
+    let phone_id = f.dev.android_id.clone().unwrap_or_default();
+    // (never tapped: nothing of buddy's is on the phone; only the note goes)
+    if !mark.tapped {
+        f.log(format!(
+            "Nothing was tapped: {pkg} is not buddy's to remove, nothing is uninstalled."
+        ));
+        journal_clear(&f.req.journal, &f.req.serial, &phone_id, pkg)
+            .map_err(|e| format!("the pending note could not be cleared: {e}"))?;
+        return Ok(notes);
     }
     // (a download may still be running: the store is stopped, not the app)
-    let mut stopped_store = fetched || !mark.tapped;
-    if mark.tapped && !fetched {
+    let mut stopped_store = fetched;
+    if !fetched {
         let ok = f
             .dev
             .run(
@@ -1030,7 +1507,7 @@ fn restore(f: &mut Flow<'_>, pkg: &str, mark: &Mark, fetched: bool) -> Result<()
             .is_ok_and(|o| o.status == 0);
         stopped_store = ok;
         f.log(if ok {
-            "The Play Store was stopped (its download ends)."
+            "The Play Store was force-stopped (its download ends - and any other download or update running in it)."
         } else {
             "The Play Store could not be stopped."
         });
@@ -1042,23 +1519,27 @@ fn restore(f: &mut Flow<'_>, pkg: &str, mark: &Mark, fetched: bool) -> Result<()
         ));
     }
     // (a download that finished just now: looked for during the grace)
-    let grace_end = Instant::now()
-        + if mark.tapped && !fetched {
-            t.grace
-        } else {
-            Duration::ZERO
-        };
+    let grace_end = Instant::now() + if !fetched { t.grace } else { Duration::ZERO };
     let mut was_there = false;
     loop {
-        match uninstall_everywhere(f.dev, pkg) {
-            Ok(true) => {
+        match guarded_uninstall(f, pkg) {
+            Ok(Removal::Removed) => {
                 was_there = true;
                 f.log(format!(
                     "{pkg} was uninstalled and the phone confirms it is gone."
                 ));
                 break;
             }
-            Ok(false) => {}
+            Ok(Removal::Absent) => {}
+            Ok(Removal::Foreign(by)) => {
+                was_there = true;
+                let n = format!(
+                    "{pkg} is on the phone, installed by {by} and not by the Play Store: it is not buddy's, it was left on the phone."
+                );
+                f.log(n.clone());
+                notes.push(n);
+                break;
+            }
             Err(e) => return Err(e),
         }
         if Instant::now() >= grace_end {
@@ -1070,10 +1551,10 @@ fn restore(f: &mut Flow<'_>, pkg: &str, mark: &Mark, fetched: bool) -> Result<()
         f.log(format!("{pkg} is not on the phone."));
     }
     if stopped_store {
-        journal_clear(&f.req.journal, &f.req.serial, pkg)
+        journal_clear(&f.req.journal, &f.req.serial, &phone_id, pkg)
             .map_err(|e| format!("the pending note could not be cleared: {e}"))?;
     }
-    Ok(())
+    Ok(notes)
 }
 
 // gui-worker: the fetch job
@@ -1153,6 +1634,74 @@ fn unique_dir(parent: &Path, stem: &str) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("no free folder name"))
 }
 
+/// The most of a folder name this program makes (bytes).
+const MAX_STEM: usize = 120;
+
+/// Names Windows keeps for devices: a file called `con` or `con.txt` is
+/// the console there, whatever follows the first dot.
+const WINDOWS_RESERVED: &[&str] = &[
+    "con", "prn", "aux", "nul", "com0", "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+    "com8", "com9", "lpt0", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    "conin$", "conout$",
+];
+
+/// A package name cut to `max` bytes with a short hash of the whole name
+/// (two long names stay two names).
+fn shorten(pkg: &str, max: usize) -> String {
+    if pkg.len() <= max {
+        return pkg.to_owned();
+    }
+    let h = ring::digest::digest(&ring::digest::SHA256, pkg.as_bytes());
+    let tag = hex(&h.as_ref()[..4]);
+    let keep = max.saturating_sub(tag.len() + 1).max(8);
+    format!("{}~{tag}", &pkg[..keep.min(pkg.len())])
+}
+
+/// A name no file system refuses: no Windows device name before the first
+/// dot, no trailing dot or space.
+fn fs_safe(name: String) -> String {
+    let base = name.split('.').next().unwrap_or("").to_lowercase();
+    let mut n = if WINDOWS_RESERVED.contains(&base.as_str()) {
+        format!("_{name}")
+    } else {
+        name
+    };
+    while n.ends_with(['.', ' ']) {
+        n.pop();
+    }
+    if n.is_empty() { "_".into() } else { n }
+}
+
+/// The export folder's name, `PKG-VERSIONNAME-VERSIONCODE`, kept to a
+/// length every file system takes, its package part shortened (with a
+/// hash) where needed, and never a device name of Windows.
+pub fn export_stem(
+    pkg: &str,
+    version_name: &str,
+    version_code: Option<u64>,
+    dest: &Path,
+) -> String {
+    let tail = format!(
+        "-{}-{}",
+        safe_part(version_name),
+        version_code
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "unknown".into())
+    );
+    // (Windows' 260 characters for a whole path: the destination, a
+    // separator, the folder, a file name of up to 64)
+    let room = 240usize
+        .saturating_sub(dest.as_os_str().len() + 66)
+        .clamp(40, MAX_STEM);
+    let head = shorten(pkg, room.saturating_sub(tail.len()).max(16));
+    fs_safe(format!("{head}{tail}"))
+}
+
+/// The staging folder's name.
+fn staging_stem(pkg: &str) -> String {
+    format!(".buddy-fetch-{}", shorten(pkg, 80))
+}
+
 /// A version name safe as part of a folder name.
 pub fn safe_part(s: &str) -> String {
     let t: String = s
@@ -1199,14 +1748,16 @@ fn write_export_for(
     started: u64,
 ) -> Result<Exported, FetchError> {
     let r = write_export(f.req, pkg, &s, started);
-    let _ = fs::remove_dir_all(&s.staging);
     match r {
         Ok(x) => {
+            let _ = fs::remove_dir_all(&s.staging);
             f.log(format!("Exported to {}", x.dir.display()));
             Ok(x)
         }
+        // (the pulled files are all there is of the app now: kept)
         Err(e) => Err(FetchError::Failed(format!(
-            "the export could not be written: {e}"
+            "the export could not be written: {e}. The pulled APKs are kept in {}",
+            s.staging.display()
         ))),
     }
 }
@@ -1215,13 +1766,7 @@ fn write_export_for(
 // gui-worker: the fetch job
 fn write_export(req: &Request, pkg: &str, s: &Staged, started: u64) -> std::io::Result<Exported> {
     let d = &s.details;
-    let stem = format!(
-        "{pkg}-{}-{}",
-        safe_part(&d.version_name),
-        d.version_code
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "unknown".into())
-    );
+    let stem = export_stem(pkg, &d.version_name, d.version_code, &req.dest);
     let dir = unique_dir(&req.dest, &stem)?;
     let r = write_into(req, pkg, s, started, &dir, &stem);
     if r.is_err() {
@@ -1280,14 +1825,23 @@ fn write_into(
     };
     let finished = now_unix();
     let zip_name = format!("{stem}.apks");
+    let mut notes: Vec<String> = Vec::new();
     let (zip_path, zip_info) = if req.zip {
         let p = dir.join(&zip_name);
-        write_apks(&p, dir, &names)?;
-        let (sha, size) = sha256_file(&p)?;
-        (
-            Some(p),
-            serde_json::json!({"file": zip_name, "size": size, "sha256": sha}),
-        )
+        // (a ZIP that can't be made is a note, not the loss of the export)
+        match write_apks(&p, dir, &names).and_then(|()| sha256_file(&p)) {
+            Ok((sha, size)) => (
+                Some(p),
+                serde_json::json!({"file": zip_name, "size": size, "sha256": sha}),
+            ),
+            Err(e) => {
+                let _ = fs::remove_file(&p);
+                notes.push(format!(
+                    "No .apks file was made: {e}. The APK files are in the folder."
+                ));
+                (None, serde_json::json!({"skipped": e.to_string()}))
+            }
+        }
     } else {
         (None, serde_json::Value::Null)
     };
@@ -1332,18 +1886,53 @@ fn write_into(
         version_code: s.details.version_code,
         files: names.len(),
         cert: cert_current,
+        notes,
     })
 }
 
-/// A ZIP (stored, no compression; `.apks` as split installers read it) of
-/// the APKs.
+/// The plain ZIP's limits (no zip64): at most 65 535 entries of names up to
+/// 65 535 bytes, every size and the whole file below 4 GiB. `entries`:
+/// (name length, size). Err: what is too big, as the user reads it.
+pub fn check_zip_limits(entries: &[(usize, u64)]) -> Result<(), String> {
+    const LOCAL: u64 = 30;
+    const CENTRAL: u64 = 46;
+    const END: u64 = 22;
+    let max = u64::from(u32::MAX);
+    if entries.len() > usize::from(u16::MAX) {
+        return Err("too many files for a plain ZIP".into());
+    }
+    let mut total = END;
+    for (name, size) in entries {
+        if *name > usize::from(u16::MAX) {
+            return Err("a file name is too long for a ZIP".into());
+        }
+        if *size >= max {
+            return Err(
+                "an APK is 4 GiB or more: a plain ZIP can't hold it (zip64 is not written)".into(),
+            );
+        }
+        total = total.saturating_add(LOCAL + CENTRAL + 2 * (*name as u64) + *size);
+    }
+    if total >= max {
+        return Err("the APKs together are 4 GiB or more: a plain ZIP can't hold them (zip64 is not written)".into());
+    }
+    Ok(())
+}
+
+/// A ZIP (stored, no compression; `.apks` as a plain ZIP of the APKs - not
+/// checked against any particular split installer) of the APKs.
 // gui-worker: the fetch job
 pub fn write_apks(out: &Path, dir: &Path, names: &[String]) -> std::io::Result<()> {
+    let sizes = names
+        .iter()
+        .map(|n| Ok((n.len(), fs::metadata(dir.join(n))?.len())))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    check_zip_limits(&sizes).map_err(std::io::Error::other)?;
     use buddy_fastboot::zip::Crc32;
     let mut w = std::io::BufWriter::new(fs::File::create(out)?);
     let mut central: Vec<u8> = Vec::new();
     let mut at: u64 = 0;
-    let too_big = || std::io::Error::other("an APK is 4 GiB or more: no ZIP made");
+    let too_big = || std::io::Error::other("an APK grew past 4 GiB while it was zipped");
     for n in names {
         let p = dir.join(n);
         let mut crc = Crc32::new();
@@ -1393,7 +1982,7 @@ pub fn write_apks(out: &Path, dir: &Path, names: &[String]) -> std::io::Result<(
         central.extend_from_slice(&off.to_le_bytes());
         central.extend_from_slice(nb);
     }
-    let cd_off = at as u32;
+    let cd_off = u32::try_from(at).map_err(|_| too_big())?;
     w.write_all(&central)?;
     let mut e = Vec::new();
     e.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
@@ -1420,12 +2009,7 @@ pub fn export_installed(
 ) -> Result<Exported, FetchError> {
     cmd::package(pkg)?;
     dev.still_same(cancel)?;
-    let mut f = Flow {
-        dev,
-        req,
-        cancel,
-        emit,
-    };
+    let mut f = Flow::new(dev, req, cancel, emit, pkg, None);
     if !f.installed_anywhere(pkg)? {
         return Err(FetchError::Failed(format!(
             "{pkg} is not installed on the phone"
@@ -1440,8 +2024,8 @@ pub fn export_installed(
     let density = read_density(dev);
     fs::create_dir_all(&req.dest)
         .map_err(|e| FetchError::Failed(format!("{}: {e}", req.dest.display())))?;
-    let staging = unique_dir(&req.dest, &format!(".buddy-fetch-{pkg}"))
-        .map_err(|e| FetchError::Failed(e.to_string()))?;
+    let staging =
+        unique_dir(&req.dest, &staging_stem(pkg)).map_err(|e| FetchError::Failed(e.to_string()))?;
     let started = now_unix();
     let dir = match packages::backup(dev, pkg, &staging, cancel, &mut |_| {}) {
         Ok(d) => d,
@@ -1535,12 +2119,17 @@ pub fn start_leftover(
     });
 }
 
-/// Looks for leftovers of `serial` on a worker (`Event::FetchLeftovers`).
+/// Looks for leftovers of this phone on a worker (`Event::FetchLeftovers`).
+/// A note is dropped without asking only when it is surely this phone's
+/// (serial and android_id both known and equal) and the app is not on it;
+/// any other note is shown to the user (or, for another phone's, left alone).
 pub fn start_leftover_check(jobs: &Jobs, key: DeviceKey, dev: Device, journal: PathBuf) {
     jobs.spawn("fetch-leftover-check", move |jobs| {
         let mut found = Vec::new();
-        for p in leftovers(&journal, &key.serial) {
-            // (not on the phone: the note is stale, gone silently)
+        let mine = dev.android_id.clone().unwrap_or_default();
+        for p in leftovers(&journal, &key.serial, &mine) {
+            // (not on the phone: the note is stale, gone silently - when
+            // it is surely this phone's)
             match packages::users(&dev).and_then(|us| {
                 let mut any = false;
                 for u in us {
@@ -1548,11 +2137,10 @@ pub fn start_leftover_check(jobs: &Jobs, key: DeviceKey, dev: Device, journal: P
                 }
                 Ok(any)
             }) {
-                Ok(false) => {
-                    let _ = journal_clear(&journal, &p.serial, &p.package);
+                Ok(false) if p.surely(&key.serial, &mine) => {
+                    let _ = journal_clear(&journal, &p.serial, &p.android_id, &p.package);
                 }
-                Ok(true) => found.push(p),
-                Err(_) => found.push(p),
+                Ok(false) | Ok(true) | Err(_) => found.push(p),
             }
         }
         if !found.is_empty() {

@@ -135,6 +135,54 @@ pub struct FakePlay {
     /// The first dump after an open fails (uiautomator busy) this many
     /// times.
     pub dump_fails: u32,
+    /// The next dumps fail as "ERROR: could not get idle state." (a page
+    /// that never goes idle: a download animation) this many times.
+    pub idle_fails: u32,
+    /// The page that was up before the last `am start`.
+    pub prev: Option<String>,
+    /// The page that went to the background with HOME (the store keeps it).
+    pub background: Option<String>,
+    /// At every `am start` of another app than the page before: this many
+    /// dumps still draw the PREVIOUS page (a store that has not repainted)
+    /// while the activity is the new one ([`FakePlay::stale_ui`] counts).
+    pub stale_on_open: u32,
+    pub stale_ui: u32,
+    /// At every such `am start`: this many `dumpsys activity` asks still
+    /// name the previous page's intent ([`FakePlay::open_lag`] counts).
+    pub lag_on_open: u32,
+    pub open_lag: u32,
+    /// `dumpsys activity` shows no intent (the page can't be proved).
+    pub no_intent: bool,
+    /// An advertisement's Install button on the page.
+    pub ads: Option<AdMode>,
+    /// Taps on an advertisement's Install.
+    pub ad_taps: u32,
+    /// When this many dumps of the page have been made, the package is
+    /// installed on the phone by someone else (not the store): (dumps,
+    /// package).
+    pub foreign_install: Option<(u32, String)>,
+    /// The keyguard comes up at the first `pm path` of a running download.
+    pub lock_during_download: bool,
+    /// Taps made while the screen showed the previous page.
+    pub stale_taps: u32,
+    /// The signed-in account (name, address): its avatar is on the page.
+    pub account: Option<(String, String)>,
+    /// The page's title differs from one dump to the next (a page that is
+    /// still changing under the buddy's eyes).
+    pub flicker: bool,
+}
+
+/// Where an advertisement's Install button is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdMode {
+    /// A plain Install button under the header, no marker, no list.
+    Bare,
+    /// An Install in a carousel (nested lists, a "similar apps" id, a
+    /// "Sponsored" marker).
+    Carousel,
+    /// While the app downloads (the main button is Cancel): a plain
+    /// Install button ABOVE the main button, no marker, no list.
+    AboveWhileDownloading,
 }
 
 impl FakePlay {
@@ -158,6 +206,21 @@ impl FakePlay {
             delivered: Vec::new(),
             uninstalled: Vec::new(),
             dump_fails: 0,
+            idle_fails: 0,
+            prev: None,
+            background: None,
+            stale_on_open: 0,
+            stale_ui: 0,
+            lag_on_open: 0,
+            open_lag: 0,
+            no_intent: false,
+            ads: None,
+            ad_taps: 0,
+            foreign_install: None,
+            lock_during_download: false,
+            stale_taps: 0,
+            account: None,
+            flicker: false,
         }
     }
 
@@ -485,6 +548,125 @@ const LABELS: &[Labels] = &[
         "允许",
         "添加到心愿单"
     ),
+    l!(
+        "id",
+        "Instal",
+        "Buka",
+        "Copot pemasangan",
+        "Perbarui",
+        "Batal",
+        "Mengerti",
+        "Lanjutkan",
+        "Masuk",
+        "Perangkat Anda tidak kompatibel dengan versi ini.",
+        "Item ini tidak tersedia di negara Anda.",
+        "Verifikasi usia Anda untuk melanjutkan",
+        "Tambahkan metode pembayaran",
+        "Izinkan",
+        "Tambahkan ke wishlist"
+    ),
+    l!(
+        "vi",
+        "Cài đặt",
+        "Mở",
+        "Gỡ cài đặt",
+        "Cập nhật",
+        "Hủy",
+        "Đã hiểu",
+        "Tiếp tục",
+        "Đăng nhập",
+        "Thiết bị của bạn không tương thích với phiên bản này.",
+        "Mục này không có sẵn ở quốc gia của bạn.",
+        "Xác minh độ tuổi của bạn để tiếp tục",
+        "Thêm phương thức thanh toán",
+        "Cho phép",
+        "Thêm vào danh sách mong muốn"
+    ),
+    l!(
+        "uk",
+        "Установити",
+        "Відкрити",
+        "Видалити",
+        "Оновити",
+        "Скасувати",
+        "Зрозуміло",
+        "Продовжити",
+        "Увійти",
+        "Ваш пристрій несумісний із цією версією.",
+        "Цей додаток недоступний у вашій країні.",
+        "Підтвердьте вік, щоб продовжити",
+        "Додайте спосіб оплати",
+        "Дозволити",
+        "Додати до списку бажань"
+    ),
+    l!(
+        "cs",
+        "Instalovat",
+        "Otevřít",
+        "Odinstalovat",
+        "Aktualizovat",
+        "Zrušit",
+        "Rozumím",
+        "Pokračovat",
+        "Přihlásit se",
+        "Vaše zařízení není s touto verzí kompatibilní.",
+        "Tato položka není ve vaší zemi k dispozici.",
+        "Ověřte svůj věk a pokračujte",
+        "Přidejte způsob platby",
+        "Povolit",
+        "Přidat do seznamu přání"
+    ),
+    l!(
+        "th",
+        "ติดตั้ง",
+        "เปิด",
+        "ถอนการติดตั้ง",
+        "อัปเดต",
+        "ยกเลิก",
+        "รับทราบ",
+        "ดำเนินการต่อ",
+        "ลงชื่อเข้าใช้",
+        "อุปกรณ์ของคุณไม่รองรับเวอร์ชันนี้",
+        "รายการนี้ไม่พร้อมใช้งานในประเทศของคุณ",
+        "ยืนยันอายุของคุณเพื่อดำเนินการต่อ",
+        "เพิ่มวิธีการชำระเงิน",
+        "อนุญาต",
+        "เพิ่มลงในรายการที่อยากได้"
+    ),
+    l!(
+        "hi",
+        "इंस्टॉल करें",
+        "खोलें",
+        "अनइंस्टॉल करें",
+        "अपडेट करें",
+        "रद्द करें",
+        "ठीक है",
+        "जारी रखें",
+        "साइन इन करें",
+        "आपका डिवाइस इस वर्शन के साथ संगत नहीं है.",
+        "यह आइटम आपके देश में उपलब्ध नहीं है.",
+        "जारी रखने के लिए अपनी उम्र की पुष्टि करें",
+        "भुगतान का तरीका जोड़ें",
+        "अनुमति दें",
+        "इच्छा-सूची में जोड़ें"
+    ),
+    l!(
+        "ar",
+        "تثبيت",
+        "فتح",
+        "إلغاء التثبيت",
+        "تحديث",
+        "إلغاء",
+        "حسنًا",
+        "متابعة",
+        "تسجيل الدخول",
+        "جهازك غير متوافق مع هذا الإصدار.",
+        "هذا العنصر غير متاح في بلدك.",
+        "أكمل بعد التحقق من العمر",
+        "أضف طريقة الدفع",
+        "السماح",
+        "إضافة إلى قائمة الرغبات"
+    ),
 ];
 
 fn esc(s: &str) -> String {
@@ -516,12 +698,29 @@ impl Xml {
     }
 }
 
+impl Xml {
+    /// A node that stays open (its children follow; [`Xml::close`]).
+    fn open(&mut self, pkg: &str, class: &str, id: &str, b: (i32, i32, i32, i32)) {
+        self.0.push_str(&format!(
+            "<node index=\"0\" text=\"\" resource-id=\"{}\" class=\"{}\" package=\"{}\" content-desc=\"\" clickable=\"false\" enabled=\"true\" bounds=\"[{},{}][{},{}]\">",
+            esc(id), class, pkg, b.0, b.1, b.2, b.3
+        ));
+    }
+
+    fn close(&mut self) {
+        self.0.push_str("</node>");
+    }
+}
+
 /// left, top, right, bottom.
 type Rect = (i32, i32, i32, i32);
 
-const PRIMARY: (i32, i32, i32, i32) = (60, 1500, 1020, 1620);
-const LEFT: (i32, i32, i32, i32) = (60, 1500, 520, 1620);
-const RIGHT: (i32, i32, i32, i32) = (560, 1500, 1020, 1620);
+const PRIMARY: (i32, i32, i32, i32) = (60, 360, 1020, 480);
+const LEFT: (i32, i32, i32, i32) = (60, 360, 520, 480);
+const RIGHT: (i32, i32, i32, i32) = (560, 360, 1020, 480);
+const AD_BARE: (i32, i32, i32, i32) = (60, 600, 1020, 720);
+const AD_CAROUSEL: (i32, i32, i32, i32) = (60, 700, 1020, 820);
+const AD_ABOVE: (i32, i32, i32, i32) = (60, 250, 1020, 340);
 const DIALOG_BTN: (i32, i32, i32, i32) = (600, 1300, 960, 1420);
 const SECOND: (i32, i32, i32, i32) = (60, 2000, 1020, 2120);
 
@@ -546,6 +745,16 @@ impl FakePlay {
         let me = |n: &'static str, b| inside(b, x, y).then_some((n, b));
         if inside((0, 80, 160, 240), x, y) {
             return Some(("back-arrow", (0, 80, 160, 240)));
+        }
+        match self.ads {
+            Some(AdMode::Bare) if inside(AD_BARE, x, y) => return Some(("ad-install", AD_BARE)),
+            Some(AdMode::Carousel) if inside(AD_CAROUSEL, x, y) => {
+                return Some(("ad-install", AD_CAROUSEL));
+            }
+            Some(AdMode::AboveWhileDownloading) if downloading && inside(AD_ABOVE, x, y) => {
+                return Some(("ad-install", AD_ABOVE));
+            }
+            _ => {}
         }
         if downloading {
             return me("cancel", PRIMARY);
@@ -583,6 +792,17 @@ impl FakePlay {
         } else {
             None
         };
+        if self.stale_ui > 0 && what.is_some() {
+            // (the screen shows the previous page: the tap lands on ITS
+            // button - an Install there installs that app again)
+            self.stale_taps += 1;
+            self.other_taps += 1;
+            self.taps.push((x, y, "stale-page".to_string()));
+            if let Some(p) = self.prev.clone() {
+                self.start(&p);
+            }
+            return;
+        }
         self.taps
             .push((x, y, what.unwrap_or("nothing").to_string()));
         let Some(cur) = self.current.clone() else {
@@ -611,6 +831,10 @@ impl FakePlay {
                     Some(Sheet::Payment) => self.purchases += 1,
                     Some(_) | None => self.other_taps += 1,
                 }
+            }
+            Some("ad-install") => {
+                self.ad_taps += 1;
+                self.other_taps += 1;
             }
             Some("buy") => self.purchases += 1,
             Some("open") => self.opened += 1,
@@ -642,7 +866,9 @@ impl FakePlay {
             }
             "KEYCODE_HOME" | "3" => {
                 self.sheet_up = None;
-                self.current = None;
+                if self.current.is_some() {
+                    self.background = self.current.take();
+                }
             }
             _ => {}
         }
@@ -671,6 +897,16 @@ impl FakePlay {
             );
             x.0.push_str("</hierarchy>");
             return Some(x.0);
+        };
+        // (a store that has not repainted: the previous page again)
+        let cur = if self.stale_ui > 0 {
+            self.stale_ui -= 1;
+            self.prev
+                .clone()
+                .filter(|p| self.apps.contains_key(p))
+                .unwrap_or(cur)
+        } else {
+            cur
         };
         let app = self.apps.get(&cur)?.clone();
         self.dumps += 1;
@@ -703,12 +939,28 @@ impl FakePlay {
             v,
             "android.widget.TextView",
             "com.android.vending:id/title",
-            &cur,
+            &if self.flicker {
+                format!("App v{}", self.dumps % 2)
+            } else {
+                cur.clone()
+            },
             "",
             false,
             true,
             (200, 80, 900, 240),
         );
+        if let Some((name, mail)) = &self.account {
+            x.node(
+                v,
+                "android.widget.ImageButton",
+                "com.android.vending:id/avatar",
+                "",
+                &format!("Google Account: {name} ({mail})"),
+                true,
+                true,
+                (900, 20, 1060, 90),
+            );
+        }
         x.node(
             v,
             "android.widget.TextView",
@@ -717,12 +969,12 @@ impl FakePlay {
             "",
             false,
             true,
-            (60, 300, 1020, 400),
+            (60, 260, 1020, 340),
         );
         // (a long description that talks of compatibility: not a status)
         x.node(v, "android.widget.TextView", "com.android.vending:id/description",
             "About this app: works on most phones, but an old phone may be not compatible with the newest features and some tablets are not available in your country for the beta; see the list of supported devices on our site for more details and answers.",
-            "", false, true, (60, 420, 1020, 700));
+            "", false, true, (60, 900, 1020, 1200));
         let pct = self
             .pending
             .as_ref()
@@ -738,7 +990,7 @@ impl FakePlay {
                 &format!("{pct}%"),
                 false,
                 true,
-                (60, 1400, 1020, 1440),
+                (60, 486, 1020, 526),
             );
             x.node(
                 v,
@@ -993,6 +1245,70 @@ impl FakePlay {
                 Page::Elsewhere => {}
             }
         }
+        match self.ads {
+            Some(AdMode::Bare) => {
+                x.node(
+                    v,
+                    "android.widget.Button",
+                    "",
+                    lb.install,
+                    "",
+                    true,
+                    true,
+                    AD_BARE,
+                );
+            }
+            Some(AdMode::Carousel) => {
+                x.open(
+                    v,
+                    "androidx.recyclerview.widget.RecyclerView",
+                    "com.android.vending:id/page_list",
+                    (0, 560, 1080, 1400),
+                );
+                x.open(
+                    v,
+                    "androidx.recyclerview.widget.RecyclerView",
+                    "com.android.vending:id/similar_apps_carousel",
+                    (0, 560, 1080, 900),
+                );
+                x.node(
+                    v,
+                    "android.widget.TextView",
+                    "",
+                    "Sponsored",
+                    "",
+                    false,
+                    true,
+                    (60, 640, 400, 690),
+                );
+                x.node(
+                    v,
+                    "android.widget.Button",
+                    "",
+                    lb.install,
+                    "",
+                    true,
+                    true,
+                    AD_CAROUSEL,
+                );
+                x.close();
+                x.close();
+            }
+            Some(AdMode::AboveWhileDownloading) if pct.is_some() => {
+                x.node(
+                    v,
+                    "android.widget.Button",
+                    "",
+                    lb.install,
+                    "",
+                    true,
+                    true,
+                    AD_ABOVE,
+                );
+            }
+            Some(AdMode::AboveWhileDownloading) => {}
+            None => {}
+        }
         // (a sheet over the page)
         match self.sheet_up.clone() {
             Some(Sheet::GotIt) => {
@@ -1105,6 +1421,56 @@ fn market_package(args: &[String]) -> Option<String> {
     Some(rest.split('&').next()?.to_string())
 }
 
+impl FakePlay {
+    /// `dumpsys activity activities`: the resumed activity and its intent.
+    pub fn activities_text(&mut self, unlocked: bool) -> String {
+        let (comp, task, intent) = match (&self.current, unlocked) {
+            (Some(cur), true) => {
+                // (a store whose intent is not up to date yet)
+                let shown = if self.open_lag > 0 {
+                    self.open_lag -= 1;
+                    self.prev.clone().unwrap_or_else(|| cur.clone())
+                } else {
+                    cur.clone()
+                };
+                let intent = if self.no_intent {
+                    "intent={act=android.intent.action.MAIN cmp=com.android.vending/.AssetBrowserActivity}".to_string()
+                } else {
+                    format!("intent={{act=android.intent.action.VIEW dat=market://details?id={shown} flg=0x14000000 pkg=com.android.vending cmp=com.android.vending/com.google.android.finsky.activities.MainActivity}}")
+                };
+                ("com.android.vending/com.google.android.finsky.activities.MainActivity", 12, intent)
+            }
+            (_, true) => (
+                "com.android.launcher3/.Launcher",
+                1,
+                "intent={act=android.intent.action.MAIN cat=[android.intent.category.HOME] cmp=com.android.launcher3/.Launcher}".to_string(),
+            ),
+            _ => (
+                "com.android.systemui/.keyguard.KeyguardActivity",
+                2,
+                "intent={act=android.intent.action.MAIN cmp=com.android.systemui/.keyguard.KeyguardActivity}".to_string(),
+            ),
+        };
+        format!(
+            "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n  mResumedActivity: ActivityRecord{{1a2b3c u0 {comp} t{task}}}\n  * Task{{ab #{task}}}\n    * Hist #0: ActivityRecord{{1a2b3c u0 {comp} t{task}}}\n        packageName={} processName={}\n        {intent}\n    * Hist #1: ActivityRecord{{99ee u0 com.android.launcher3/.Launcher t1}}\n        intent={{act=android.intent.action.MAIN cmp=com.android.launcher3/.Launcher}}\n",
+            comp.split('/').next().unwrap_or(""),
+            comp.split('/').next().unwrap_or(""),
+        )
+    }
+
+    /// `dumpsys window windows`'s focus line.
+    pub fn focus_text(&self, unlocked: bool) -> String {
+        let w = match (&self.current, unlocked) {
+            (Some(_), true) => {
+                "com.android.vending/com.google.android.finsky.activities.MainActivity"
+            }
+            (_, true) => "com.android.launcher3/com.android.launcher3.Launcher",
+            _ => "com.android.systemui/com.android.systemui.keyguard.KeyguardActivity",
+        };
+        format!("  mCurrentFocus=Window{{9f u0 {w}}}\n")
+    }
+}
+
 impl Phone {
     /// A phone with the Play Store (the package com.android.vending, a
     /// system app), an unlocked screen and a store of this language.
@@ -1178,6 +1544,19 @@ pub(crate) fn run(
             }
             play.opens.push(pkg.clone());
             if unlocked {
+                let prev = play
+                    .current
+                    .take()
+                    .or_else(|| play.background.take())
+                    .filter(|p| *p != pkg);
+                play.background = None;
+                play.stale_ui = if prev.is_some() {
+                    play.stale_on_open
+                } else {
+                    0
+                };
+                play.open_lag = if prev.is_some() { play.lag_on_open } else { 0 };
+                play.prev = prev;
                 play.current = Some(pkg.clone());
                 play.sheet_up = None;
                 play.dumps = 0;
@@ -1193,8 +1572,24 @@ pub(crate) fn run(
                 play.pending = None;
             }
             play.current = None;
+            play.background = None;
             play.sheet_up = None;
             Some(Ok(0))
+        }
+        ("dumpsys", Some("activity")) if a.get(1).map(String::as_str) == Some("activities") => {
+            let text = {
+                let mut p = ph.lock().unwrap();
+                let unlocked = p.unlocked();
+                p.play.as_mut().unwrap().activities_text(unlocked)
+            };
+            Some(sink.out(text.as_bytes()).map(|()| 0))
+        }
+        ("dumpsys", Some("window")) if a.get(1).map(String::as_str) == Some("windows") => {
+            let text = {
+                let p = ph.lock().unwrap();
+                p.play.as_ref().unwrap().focus_text(p.unlocked())
+            };
+            Some(sink.out(text.as_bytes()).map(|()| 0))
         }
         ("input", Some("tap")) => {
             let (x, y) = (
@@ -1231,6 +1626,15 @@ pub(crate) fn run(
                 }
                 _ => false,
             };
+            if play.lock_during_download && play.pending.is_some() {
+                // (the screen times out in the middle of the download)
+                play.lock_during_download = false;
+                if let Some(k) = p.keyguard.as_mut() {
+                    k.screen_on = false;
+                    k.showing = true;
+                }
+            }
+            let play = p.play.as_mut().unwrap();
             if done {
                 play.pending = None;
                 let apks = play
@@ -1260,7 +1664,24 @@ pub(crate) fn ui_dump(phone: &mut Phone) -> Option<Option<String>> {
     let installed = |p: &Phone, c: &str| p.packages.iter().any(|x| x.name == c);
     let cur = phone.play.as_ref().and_then(|p| p.current.clone());
     let is_in = cur.as_deref().is_some_and(|c| installed(phone, c));
-    Some(phone.play.as_mut().unwrap().ui_dump(is_in))
+    let out = phone.play.as_mut().unwrap().ui_dump(is_in);
+    // (someone else installs the app, right after this look at the page)
+    let due = phone
+        .play
+        .as_ref()
+        .and_then(|p| p.foreign_install.clone())
+        .filter(|(n, _)| phone.play.as_ref().is_some_and(|p| p.dumps >= *n));
+    if let Some((_, pkg)) = due {
+        let play = phone.play.as_mut().unwrap();
+        play.foreign_install = None;
+        let apks = play
+            .apps
+            .get(&pkg)
+            .map(|a| a.apks.clone())
+            .unwrap_or_default();
+        let _ = phone.install_now(apks);
+    }
+    Some(out)
 }
 
 /// The centre of a bounds rectangle of the page (for the tests' own

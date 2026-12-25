@@ -105,6 +105,8 @@ impl T {
             journal: self.dir.join("fetch-pending.json"),
             timing: Timing::fast(),
             manual_fallback: false,
+            manual_only: false,
+            debug_dumps: None,
         }
     }
 
@@ -155,7 +157,7 @@ fn assert_safe(t: &T, pkg: &str) {
         if w[0] == "am" {
             let ok = c
                 .starts_with("am start -a android.intent.action.VIEW -d market://details?id=")
-                && c.ends_with(" -p com.android.vending")
+                && c.ends_with(" -p com.android.vending --activity-clear-task --activity-new-task")
                 || c == "am force-stop com.android.vending"
                 || c == "am get-current-user";
             assert!(ok, "an am command that is not the store's page: {c}");
@@ -212,7 +214,7 @@ fn info_json(e: &Exported) -> serde_json::Value {
 }
 
 fn journal_empty(t: &T) -> bool {
-    fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x").is_empty()
+    fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", "").is_empty()
 }
 
 fn say(r: &Result<Exported, FetchError>) -> String {
@@ -336,7 +338,7 @@ fn the_whole_flow_with_splits() {
 }
 
 #[test]
-fn fifteen_languages() {
+fn twenty_two_languages() {
     let t = setup("FETCHLANG", store_phone("en"));
     let apks = t.apks(APP, 3, &[]);
     t.with_phone(|p| {
@@ -347,7 +349,7 @@ fn fifteen_languages() {
             .insert(APP.into(), StoreApp::free(apks))
     });
     let codes = play::language_codes();
-    assert_eq!(codes.len(), 15);
+    assert_eq!(codes.len(), 22);
     for code in codes {
         t.play(|p| {
             p.lang = code.into();
@@ -737,7 +739,7 @@ fn cancel_during_the_download_stops_the_store_and_cleans_up() {
     let (c2, s2, j2) = (c.clone(), seen.clone(), journal.clone());
     // (the note is on disk by the time of the tap)
     let h = when_tapped(&t, 1, move || {
-        *s2.lock().unwrap() = fetchapk::leftovers(&j2, "x").len() == 1;
+        *s2.lock().unwrap() = fetchapk::leftovers(&j2, "x", "").len() == 1;
         c2.cancel();
     });
     let (r, _) = t.run(&t.req(&[APP]), &c);
@@ -894,7 +896,7 @@ fn an_uninstall_that_fails_is_said_loudly_and_the_note_stays() {
     // (the APKs were pulled and exported all the same)
     assert!(m.contains("exported to"), "{m}");
     assert!(t.installed(APP));
-    let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x");
+    let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", "");
     assert_eq!(left.len(), 1, "the note stays for the next start");
     assert_eq!(left[0].package, APP);
     assert_safe(&t, APP);
@@ -928,11 +930,11 @@ fn leftovers_are_offered_and_settled() {
     let t = setup("FETCHJ", store_phone("en"));
     let journal = t.dir.join("fetch-pending.json");
     // a crash after the install: the note and the app
-    fetchapk::journal_add(&journal, "x", APP).unwrap();
-    fetchapk::journal_add(&journal, "other-phone", "org.example.other").unwrap();
+    fetchapk::journal_add(&journal, "x", "", APP).unwrap();
+    fetchapk::journal_add(&journal, "other-phone", "", "org.example.other").unwrap();
     let apks = t.apks(APP, 4, &[]);
     t.with_phone(|p| p.install_now(apks).unwrap());
-    let left = fetchapk::leftovers(&journal, "x");
+    let left = fetchapk::leftovers(&journal, "x", "");
     assert_eq!(left.len(), 1, "only this phone's");
     assert_eq!(left[0].package, APP);
     assert_eq!(left[0].buddy, env!("CARGO_PKG_VERSION"));
@@ -940,25 +942,25 @@ fn leftovers_are_offered_and_settled() {
     let msg = fetchapk::resolve_leftover(&t.dev, &journal, &left[0], false).unwrap();
     assert!(msg.contains("stays"), "{msg}");
     assert!(t.installed(APP));
-    assert!(fetchapk::leftovers(&journal, "x").is_empty());
+    assert!(fetchapk::leftovers(&journal, "x", "").is_empty());
     assert_eq!(
-        fetchapk::leftovers(&journal, "other-phone").len(),
+        fetchapk::leftovers(&journal, "other-phone", "").len(),
         1,
         "another phone's note is not touched"
     );
     // "remove"
-    fetchapk::journal_add(&journal, "x", APP).unwrap();
-    let p = fetchapk::leftovers(&journal, "x").remove(0);
+    fetchapk::journal_add(&journal, "x", "", APP).unwrap();
+    let p = fetchapk::leftovers(&journal, "x", "").remove(0);
     let msg = fetchapk::resolve_leftover(&t.dev, &journal, &p, true).unwrap();
     assert!(msg.contains("removed"), "{msg}");
     assert!(!t.installed(APP));
-    assert!(fetchapk::leftovers(&journal, "x").is_empty());
+    assert!(fetchapk::leftovers(&journal, "x", "").is_empty());
     // not on the phone any more: the note just goes
-    fetchapk::journal_add(&journal, "x", APP).unwrap();
-    let p = fetchapk::leftovers(&journal, "x").remove(0);
+    fetchapk::journal_add(&journal, "x", "", APP).unwrap();
+    let p = fetchapk::leftovers(&journal, "x", "").remove(0);
     let msg = fetchapk::resolve_leftover(&t.dev, &journal, &p, true).unwrap();
     assert!(msg.contains("not on the phone"), "{msg}");
-    assert!(fetchapk::leftovers(&journal, "x").is_empty());
+    assert!(fetchapk::leftovers(&journal, "x", "").is_empty());
 }
 
 #[test]
@@ -973,17 +975,17 @@ fn the_journal_survives_garbage() {
         b"",
     ] {
         std::fs::write(&j, junk).unwrap();
-        assert!(fetchapk::leftovers(&j, "s").is_empty());
-        fetchapk::journal_add(&j, "s", APP).unwrap();
-        assert_eq!(fetchapk::leftovers(&j, "s").len(), 1);
+        assert!(fetchapk::leftovers(&j, "s", "").is_empty());
+        fetchapk::journal_add(&j, "s", "", APP).unwrap();
+        assert_eq!(fetchapk::leftovers(&j, "s", "").len(), 1);
     }
-    fetchapk::journal_clear(&j, "s", APP).unwrap();
+    fetchapk::journal_clear(&j, "s", "", APP).unwrap();
     assert!(!j.exists(), "an empty journal is no file");
     // clearing what is not there is fine
-    fetchapk::journal_clear(&j, "s", APP).unwrap();
+    fetchapk::journal_clear(&j, "s", "", APP).unwrap();
     let _: Pending = {
-        fetchapk::journal_add(&j, "s", APP).unwrap();
-        fetchapk::leftovers(&j, "s").remove(0)
+        fetchapk::journal_add(&j, "s", "", APP).unwrap();
+        fetchapk::leftovers(&j, "s", "").remove(0)
     };
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -1191,4 +1193,522 @@ fn zip_of_one_apk_and_names() {
     assert_eq!(z.read_small(&e, 100).unwrap(), b"PK-one");
     let _ = std::fs::remove_dir_all(&d);
     let _ = Path::new("");
+}
+
+// ============================================================ the review
+
+// What the review of the first version found, one test each.
+
+fn put(t: &T, name: &str, app: StoreApp) {
+    t.with_phone(|p| p.play.as_mut().unwrap().apps.insert(name.into(), app));
+}
+
+fn logs(evs: &[FetchEv]) -> String {
+    evs.iter()
+        .filter_map(|e| match e {
+            FetchEv::Log(l) => Some(l.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// ---- H-1: the page is proved before the tap
+
+#[test]
+fn a_batch_never_reads_or_taps_the_previous_apps_page() {
+    // (the store keeps drawing app one's page for three dumps after the
+    // second page is started, and its activity still names app one for two
+    // asks: a second Install there would install app one again)
+    let t = setup("FETCHSTALE", store_phone("en"));
+    let (a, b) = ("org.example.one", "org.example.two");
+    put(&t, a, StoreApp::free(t.apks(a, 1, &[])));
+    put(&t, b, StoreApp::free(t.apks(b, 2, &[])));
+    t.play(|p| {
+        p.stale_on_open = 3;
+        p.lag_on_open = 2;
+    });
+    let (r, evs) = t.run(&t.req(&[a, b]), &Cancel::new());
+    assert!(
+        r[0].is_ok() && r[1].is_ok(),
+        "{} / {}",
+        say(&r[0]),
+        say(&r[1])
+    );
+    t.play(|p| {
+        assert_eq!(p.stale_taps, 0, "a tap landed on the previous page");
+        assert_eq!(p.taps.len(), 2, "one Install per app: {:?}", p.taps);
+        assert_eq!(p.uninstalled, [a, b], "each app removed once, no third");
+    });
+    assert!(!t.installed(a) && !t.installed(b));
+    // (it waited: the log says what it saw)
+    let log = logs(&evs);
+    assert!(log.contains("am start"), "{log}");
+    assert_safe(&t, a);
+    assert_safe(&t, b);
+}
+
+#[test]
+fn a_page_that_cannot_be_proved_is_never_tapped() {
+    // (the store's intent names no package: the page is not provably the
+    // app's - no tap, the manual way)
+    let t = setup("FETCHNOPROOF", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    t.play(|p| p.no_intent = true);
+    let r = t.one(&t.req(&[APP]));
+    assert!(
+        matches!(&r, Err(FetchError::Refused(m)) if m.contains("not recognised")),
+        "{}",
+        say(&r)
+    );
+    t.play(|p| assert!(p.taps.is_empty(), "{:?}", p.taps));
+    // with the manual way: the user taps, buddy taps nothing
+    let h = user_taps_when(&t, Duration::from_millis(1000), |p| p.opens.len() >= 2);
+    let mut req = t.req(&[APP]);
+    req.manual_fallback = true;
+    let (r, evs) = t.run(&req, &Cancel::new());
+    h.join().unwrap();
+    assert!(r[0].is_ok(), "{}", say(&r[0]));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, FetchEv::Manual(m) if m.contains("proved")))
+    );
+    t.play(|p| assert!(p.taps.is_empty(), "{:?}", p.taps));
+    assert_safe(&t, APP);
+}
+
+#[test]
+fn a_page_whose_own_button_is_not_install_never_hands_the_tap_to_an_ad() {
+    for mode in [play::AdMode::Bare, play::AdMode::Carousel] {
+        let t = setup("FETCHADS", store_phone("en"));
+        put(&t, APP, StoreApp::page(Page::Unknown, t.apks(APP, 3, &[])));
+        t.play(|p| p.ads = Some(mode));
+        let r = t.one(&t.req(&[APP]));
+        assert!(
+            matches!(&r, Err(FetchError::Refused(m)) if m.contains("not recognised")),
+            "{mode:?}: {}",
+            say(&r)
+        );
+        t.play(|p| {
+            assert!(p.taps.is_empty(), "{mode:?}: {:?}", p.taps);
+            assert_eq!(p.ad_taps, 0);
+        });
+        assert!(!t.installed(APP));
+        assert_safe(&t, APP);
+    }
+}
+
+#[test]
+fn an_ad_install_beside_the_real_one_is_not_the_one_tapped() {
+    for mode in [play::AdMode::Bare, play::AdMode::Carousel] {
+        let t = setup("FETCHADS2", store_phone("en"));
+        put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+        t.play(|p| p.ads = Some(mode));
+        let r = t.one(&t.req(&[APP]));
+        assert!(r.is_ok(), "{mode:?}: {}", say(&r));
+        t.play(|p| {
+            assert_eq!(p.taps.len(), 1);
+            assert_eq!(p.taps[0].2, "install");
+            assert_eq!(p.ad_taps, 0);
+        });
+        assert_safe(&t, APP);
+    }
+}
+
+#[test]
+fn a_page_that_changes_between_the_two_looks_is_not_tapped() {
+    let t = setup("FETCHFLICKER", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    t.play(|p| p.flicker = true);
+    let r = t.one(&t.req(&[APP]));
+    assert!(matches!(&r, Err(FetchError::Refused(_))), "{}", say(&r));
+    t.play(|p| assert!(p.taps.is_empty(), "{:?}", p.taps));
+    assert_safe(&t, APP);
+}
+
+// ---- H-2: a retry presses the same button only
+
+#[test]
+fn a_sponsored_install_after_progress_is_never_tapped() {
+    // (the main button turns into Cancel; a plain Install appears above it:
+    // the old retry pressed it up to 3 times)
+    let t = setup("FETCHH2", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 1_000_000;
+    put(&t, APP, app);
+    t.play(|p| p.ads = Some(play::AdMode::AboveWhileDownloading));
+    let mut req = t.req(&[APP]);
+    req.timing.install_wait = Duration::from_millis(900);
+    let (r, evs) = t.run(&req, &Cancel::new());
+    assert!(
+        matches!(&r[0], Err(FetchError::Failed(m)) if m.contains("did not finish")),
+        "{}",
+        say(&r[0])
+    );
+    t.play(|p| {
+        assert_eq!(
+            p.ad_taps, 0,
+            "the sponsored Install was tapped: {:?}",
+            p.taps
+        );
+        assert_eq!(p.taps.len(), 1, "only the first tap: {:?}", p.taps);
+        assert_eq!(p.taps[0].2, "install");
+    });
+    assert!(
+        logs(&evs).contains("not the button tapped"),
+        "{}",
+        logs(&evs)
+    );
+    assert!(!t.installed(APP));
+    assert_safe(&t, APP);
+}
+
+#[test]
+fn only_the_same_button_is_tapped_again() {
+    // (the existing "ignores the taps" case, said exactly: 3 taps, all at
+    // the first button's place, none elsewhere)
+    let t = setup("FETCHH2B", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 4, &[])));
+    t.play(|p| p.ignore_taps = true);
+    let mut req = t.req(&[APP]);
+    req.timing.install_wait = Duration::from_millis(900);
+    let r = t.one(&req);
+    assert!(r.is_err());
+    t.play(|p| {
+        assert_eq!(p.taps.len(), 3);
+        assert!(
+            p.taps
+                .iter()
+                .all(|x| (x.0, x.1) == play::install_button_centre())
+        );
+    });
+}
+
+// ---- M-1: the journal is the phone's, and locked
+
+#[test]
+fn twin_phones_have_their_own_notes() {
+    let t = setup("FETCHTWIN", store_phone("en"));
+    let j = t.dir.join("twin.json");
+    // two phones with one serial, told apart by their android_id
+    fetchapk::journal_add(&j, "SAME", "id-a", APP).unwrap();
+    fetchapk::journal_add(&j, "SAME", "id-b", APP).unwrap();
+    fetchapk::journal_add(&j, "SAME", "id-b", "org.example.b").unwrap();
+    let a = fetchapk::leftovers(&j, "SAME", "id-a");
+    let b = fetchapk::leftovers(&j, "SAME", "id-b");
+    assert_eq!(a.len(), 1, "{a:?}");
+    assert_eq!(b.len(), 2, "{b:?}");
+    assert!(a[0].surely("SAME", "id-a") && !a[0].surely("SAME", "id-b"));
+    // (clearing A's note touches nothing of B's)
+    fetchapk::journal_clear(&j, "SAME", "id-a", APP).unwrap();
+    assert!(fetchapk::leftovers(&j, "SAME", "id-a").is_empty());
+    assert_eq!(fetchapk::leftovers(&j, "SAME", "id-b").len(), 2);
+    // (an unknown android_id on one side: shown, never "surely")
+    let u = fetchapk::leftovers(&j, "SAME", "");
+    assert_eq!(u.len(), 2);
+    assert!(u.iter().all(|p| !p.surely("SAME", "")));
+    // (B's note about an app on THIS phone is not settled by this phone)
+    let theirs = fetchapk::leftovers(&j, "SAME", "id-b").remove(0);
+    let r = fetchapk::resolve_leftover(&t.dev, &j, &theirs, true);
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(
+        fetchapk::leftovers(&j, "SAME", "id-b").len(),
+        2,
+        "the note stays"
+    );
+    assert!(t.with_phone(|p| p.uninstalls.is_empty()));
+}
+
+#[test]
+fn a_job_writes_the_phones_android_id_into_its_note() {
+    let t = setup("FETCHID", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    // (an uninstall that fails leaves the note: the existing way to see it)
+    t.with_phone(|p| {
+        p.uninstall_fails.insert(APP.into());
+    });
+    let r = t.one(&t.req(&[APP]));
+    assert!(r.is_err());
+    let want = t.with_phone(|p| p.android_id.clone());
+    let left = fetchapk::leftovers(&t.dir.join("fetch-pending.json"), "x", &want);
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].android_id, want);
+    assert!(!want.is_empty());
+}
+
+#[test]
+fn journal_updates_are_locked_two_phones_lose_nothing() {
+    let d = std::env::temp_dir().join(format!("buddy-fetch-lock-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let j = d.join("fetch-pending.json");
+    let mut hs = Vec::new();
+    for (serial, id) in [("PH1", "a1"), ("PH2", "a2"), ("PH3", "a3"), ("PH4", "a4")] {
+        let j = j.clone();
+        hs.push(std::thread::spawn(move || {
+            for k in 0..12 {
+                let pkg = format!("org.example.{}.p{k}", id);
+                fetchapk::journal_add(&j, serial, id, &pkg).unwrap();
+                if k % 3 == 2 {
+                    fetchapk::journal_clear(&j, serial, id, &pkg).unwrap();
+                }
+            }
+        }));
+    }
+    for h in hs {
+        h.join().unwrap();
+    }
+    // (12 added, 4 cleared by each: 8 left per phone, 32 in all)
+    for (serial, id) in [("PH1", "a1"), ("PH2", "a2"), ("PH3", "a3"), ("PH4", "a4")] {
+        assert_eq!(fetchapk::leftovers(&j, serial, id).len(), 8, "{serial}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// ---- M-2: only what buddy's own tap caused is removed
+
+#[test]
+fn an_app_that_appears_before_the_tap_is_not_buddys_to_remove() {
+    let t = setup("FETCHM2A", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    // (someone installs it right after the page was proved, before the tap)
+    t.play(|p| p.foreign_install = Some((2, APP.into())));
+    let r = t.one(&t.req(&[APP]));
+    assert_eq!(
+        r.as_ref().unwrap_err(),
+        &FetchError::Installed,
+        "{}",
+        say(&r)
+    );
+    assert!(t.installed(APP), "the app is still there");
+    t.play(|p| {
+        assert!(p.taps.is_empty(), "{:?}", p.taps);
+        assert!(p.uninstalled.is_empty());
+    });
+    assert!(!t.commands().iter().any(|c| c.contains("uninstall")));
+    assert!(journal_empty(&t));
+}
+
+#[test]
+fn an_app_someone_else_installs_during_the_wait_is_exported_and_left() {
+    let t = setup("FETCHM2B", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 1_000_000;
+    put(&t, APP, app);
+    // (after buddy's tap, while its download runs: an install by adb)
+    t.play(|p| p.foreign_install = Some((6, APP.into())));
+    let r = t.one(&t.req(&[APP]));
+    let x = r.as_ref().unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        x.notes.iter().any(|n| n.contains("not by the Play Store")),
+        "{:?}",
+        x.notes
+    );
+    assert!(x.dir.join("base.apk").exists(), "exported all the same");
+    assert!(t.installed(APP), "not buddy's: left on the phone");
+    t.play(|p| assert!(p.uninstalled.is_empty(), "{:?}", p.uninstalled));
+    assert!(journal_empty(&t));
+}
+
+#[test]
+fn nothing_tapped_nothing_uninstalled() {
+    // (a page that is refused after the note was written)
+    let t = setup("FETCHM2C", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    t.play(|p| p.flicker = true);
+    let mut req = t.req(&[APP]);
+    req.manual_fallback = true;
+    req.timing.manual_wait = Duration::from_millis(200);
+    // (the user taps by hand at a moment buddy asked: that is buddy's ask)
+    let _ = t.one(&req);
+    // (and with no tap by anyone: the phone never had it)
+    assert!(!t.installed(APP));
+    assert!(!t.commands().iter().any(|c| c.starts_with("pm uninstall")));
+    assert!(journal_empty(&t));
+}
+
+// ---- M-3: a lock during the download does not stop it
+
+#[test]
+fn a_lock_during_the_download_changes_nothing() {
+    let t = setup("FETCHLOCKDL", store_phone("en"));
+    let mut app = StoreApp::free(t.apks(APP, 3, &[]));
+    app.polls = 8;
+    put(&t, APP, app);
+    t.play(|p| p.lock_during_download = true);
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    assert!(r[0].is_ok(), "{}", say(&r[0]));
+    assert!(logs(&evs).contains("screen is locked"), "{}", logs(&evs));
+    t.play(|p| {
+        assert_eq!(p.force_stops, 0, "the store was left alone");
+        assert_eq!(p.taps.len(), 1);
+        assert_eq!(p.uninstalled, [APP]);
+    });
+    assert!(!t.installed(APP));
+    assert!(journal_empty(&t));
+}
+
+// ---- M-4 and the redacted dump
+
+#[test]
+fn idle_state_failures_are_waited_out_and_never_quoted() {
+    let t = setup("FETCHIDLE", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    t.play(|p| p.idle_fails = 4);
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    assert!(r[0].is_ok(), "{}", say(&r[0]));
+    assert!(!logs(&evs).contains("could not get idle state"));
+    // (a dump that never works: the manual way, with the reason)
+    drop(t);
+    let t = setup("FETCHIDLE2", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    t.play(|p| p.idle_fails = u32::MAX);
+    let r = t.one(&t.req(&[APP]));
+    assert!(
+        matches!(&r, Err(FetchError::Refused(m)) if m.contains("idle state")),
+        "{}",
+        say(&r)
+    );
+    t.play(|p| assert!(p.taps.is_empty()));
+}
+
+#[test]
+fn the_debug_dumps_are_redacted_and_the_log_has_no_account() {
+    let t = setup("FETCHDBG", store_phone("en"));
+    put(&t, APP, StoreApp::free(t.apks(APP, 3, &[])));
+    t.play(|p| p.account = Some(("Jane Doe".into(), "jane.doe@example.com".into())));
+    let mut req = t.req(&[APP]);
+    req.debug_dumps = Some(t.dir.join("dbg"));
+    let (r, evs) = t.run(&req, &Cancel::new());
+    assert!(r[0].is_ok(), "{}", say(&r[0]));
+    let mut seen = 0;
+    for d in std::fs::read_dir(t.dir.join("dbg")).unwrap() {
+        for f in std::fs::read_dir(d.unwrap().path()).unwrap() {
+            let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+            seen += 1;
+            assert!(text.contains("<hierarchy"), "a dump");
+            for secret in ["Jane", "Doe", "jane.doe", "@example"] {
+                assert!(!text.contains(secret), "{secret} in a saved dump");
+            }
+        }
+    }
+    assert!(seen >= 3, "dumps were saved: {seen}");
+    let log = logs(&evs);
+    assert!(!log.contains("Jane") && !log.contains("@example"), "{log}");
+    // (without the option nothing is saved)
+    drop(t);
+    let t2 = setup("FETCHDBG2", store_phone("en"));
+    put(&t2, APP, StoreApp::free(t2.apks(APP, 3, &[])));
+    assert!(t2.one(&t2.req(&[APP])).is_ok());
+    assert!(!t2.dir.join("dbg").exists());
+}
+
+#[test]
+fn the_ui_dump_file_is_deleted_from_the_phone() {
+    let t = setup("FETCHRM", store_phone("en"));
+    put(&t, APP, StoreApp::page(Page::Paid("€1.00".into()), vec![]));
+    let _ = t.one(&t.req(&[APP]));
+    let cmds = t.commands();
+    assert!(
+        cmds.first().is_some_and(|_| cmds
+            .iter()
+            .any(|c| c == "rm -f /data/local/tmp/buddy-fetch-ui.xml")),
+        "{cmds:?}"
+    );
+    assert!(
+        !t.with_phone(|p| p
+            .files
+            .keys()
+            .any(|k| String::from_utf8_lossy(k).contains("buddy-fetch-ui"))),
+        "the dump file is still on the phone"
+    );
+}
+
+// ---- L-4: continue anyway (the user taps, buddy taps nothing)
+
+#[test]
+fn continue_anyway_after_a_refusal_taps_nothing() {
+    let t = setup("FETCHCONT", store_phone("en"));
+    // (a page buddy reads as a price: the user knows it is free)
+    put(
+        &t,
+        APP,
+        StoreApp::page(Page::Paid("€4.99".into()), t.apks(APP, 3, &[])),
+    );
+    let (r, evs) = t.run(&t.req(&[APP]), &Cancel::new());
+    assert!(matches!(&r[0], Err(FetchError::Refused(_))));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, FetchEv::CanContinue(p) if p == APP))
+    );
+    t.play(|p| assert!(p.taps.is_empty()));
+    // (the second run: manual only)
+    let h = user_taps_when(&t, Duration::from_millis(400), |p| p.opens.len() >= 2);
+    let mut req = t.req(&[APP]);
+    req.manual_only = true;
+    let (r, evs) = t.run(&req, &Cancel::new());
+    h.join().unwrap();
+    assert!(r[0].is_ok(), "{}", say(&r[0]));
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, FetchEv::Manual(m) if m.contains("yourself")))
+    );
+    t.play(|p| {
+        assert!(p.taps.is_empty(), "buddy tapped nothing: {:?}", p.taps);
+        assert_eq!(p.purchases, 0);
+    });
+    assert!(!t.installed(APP));
+}
+
+// ---- L-6: names and the ZIP
+
+#[test]
+fn export_names_fit_every_file_system() {
+    let d = Path::new("/tmp/out");
+    let long = format!("com.{}.app", "x".repeat(240));
+    let a = fetchapk::export_stem(&long, "1.0", Some(7), d);
+    let b = fetchapk::export_stem(&format!("{long}2"), "1.0", Some(7), d);
+    assert!(a.len() <= 120 && a.ends_with("-1.0-7"), "{a}");
+    assert_ne!(a, b, "two long names stay two names");
+    // (a Windows device name before the first dot)
+    for n in ["con.example.app", "NUL.x.y", "com1.a.b", "aux.a.b"] {
+        let s = fetchapk::export_stem(n, "1", Some(1), d);
+        assert!(s.starts_with('_'), "{s}");
+    }
+    assert_eq!(
+        fetchapk::export_stem("org.example.app", "1", None, d),
+        "org.example.app-1-unknown"
+    );
+    // (a deep destination leaves less room)
+    let deep = Path::new("/tmp/").join("d".repeat(150));
+    assert!(fetchapk::export_stem(&long, "1.0", Some(7), &deep).len() < a.len());
+    // (no trailing dots or spaces)
+    assert!(!fetchapk::export_stem("a.b.", "1.", Some(1), d).ends_with(['.', ' ']));
+}
+
+#[test]
+fn the_zip_limits_are_checked_with_the_headers() {
+    let max = u64::from(u32::MAX);
+    assert!(fetchapk::check_zip_limits(&[(8, 1000), (30, 5)]).is_ok());
+    assert!(
+        fetchapk::check_zip_limits(&[(8, max)])
+            .unwrap_err()
+            .contains("4 GiB")
+    );
+    // (each file fits, the sum with its headers does not)
+    let e = fetchapk::check_zip_limits(&[(8, max - 150), (8, 100)]).unwrap_err();
+    assert!(e.contains("together"), "{e}");
+    assert!(
+        fetchapk::check_zip_limits(&[(8, max - 100)]).is_err(),
+        "the headers count"
+    );
+    assert!(
+        fetchapk::check_zip_limits(&vec![(1, 1); 70_000])
+            .unwrap_err()
+            .contains("too many")
+    );
+    assert!(
+        fetchapk::check_zip_limits(&[(70_000, 1)])
+            .unwrap_err()
+            .contains("name")
+    );
 }

@@ -529,8 +529,8 @@ wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
     fn an_iphone_hotspot_and_a_random_ten_net() {
         let ios = "\
 Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
-wlan0\t00000000\t01140AAC\t0003\t0\t0\t600\t00000000\t0\t0\t0
-wlan0\t00140AAC\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
+wlan0\t00000000\t010A14AC\t0003\t0\t0\t600\t00000000\t0\t0\t0
+wlan0\t000A14AC\t00000000\t0001\t0\t0\t600\tF0FFFFFF\t0\t0\t0
 ";
         let d = analyze(&linux(ios, vec![iface("wlan0", IfaceKind::Wifi)]));
         assert_eq!(d.candidates[0].kind, LinkKind::Hotspot);

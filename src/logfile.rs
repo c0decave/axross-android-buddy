@@ -726,7 +726,7 @@ mod tests {
     #[test]
     fn serials_are_hashed() {
         let a = serial("R58M12345XYZ");
-        assert!(a.starts_with("phone-") && a.len() == 14 && !a.contains("R58M"));
+        assert!(a.starts_with("phone-") && a.len() == 18 && !a.contains("R58M"));
         assert_eq!(a, serial("R58M12345XYZ"));
         assert_ne!(a, serial("R58M12345XYW"));
     }

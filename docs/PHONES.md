@@ -74,15 +74,25 @@ connections): the program puts nothing on the network itself, and all of it runs
   time), no answer in 45 s, adb too old (platform-tools 30+ needed).
 - **Once paired** the server connects (mDNS), or the program looks the phone up; without mDNS it asks
   for the *IP address & port* of the Wireless debugging screen (not the pairing dialog's).
-- **`adb tcpip`, careful:** the phone then takes ADB connections on port 5555 from the whole network
-  until it restarts - allow only your own computer, use trusted networks.
+- **`adb tcpip`, careful:** the connection is **not encrypted** and the phone does not prove itself to
+  this computer: a device on the network can read everything sent (files, typed text, an unlock PIN -
+  the unlock dialog asks first) and can pretend to be the phone or take the connection over. The phone
+  also takes ADB connections on port 5555 from the whole network until it restarts - allow only your
+  own computer, use trusted networks, prefer Wireless debugging (encrypted).
 - **Known phones** are remembered in `settings.json` by wireless-debugging ID (`adb-<serial>-<random>`)
   or, for `adb tcpip`, by serial - never by address alone, never with a code or password.
-  - **Connect** finds it by ID via mDNS (`_adb-tls-connect._tcp`), else at its last address, where it
-    must have the remembered serial ("another phone answers at this address").
+  - **Connect** finds it by ID via mDNS (`_adb-tls-connect._tcp`), else at its last address. What
+    answers must give the remembered serial (an empty answer is another phone) **and** the hash of the
+    Android ID taken at the first connect (`proof` in `settings.json`: a hash, never the ID), and must
+    accept this computer's key ("unauthorized" is never the known phone). That is a consistency check
+    against a look-alike, **not an authentication**: the serial is public (it is in the mDNS name), and
+    the adb server shows nothing of the phone's TLS certificate to pin, so a device that copied an
+    observed session would pass.
   - **Disconnect** (`host:disconnect:`), **Forget**. Unknown phones on the network are listed too.
-- **Drops:** a known phone is reconnected while the window is open (unless its "Reconnect when it
-  drops" is off): pauses from 0.5 s growing to 15 s.
+- **Drops:** a known phone is reconnected while buddy is open (unless its "Reconnect when it
+  drops" is off): pauses from 0.5 s growing to 15 s, twenty tries, then it is left to you. An address
+  remembered from another network is never tried by itself - only where this computer is on that network
+  (its interface and route tables say; src/hostnet.rs); elsewhere **Connect** is yours to press.
   - A new address (DHCP) is found by ID via mDNS.
   - The selected phone is followed; its identity (serial, build, android_id) decides whether the view
     state carries over.
@@ -95,7 +105,11 @@ connections): the program puts nothing on the network itself, and all of it runs
   is on. Undo under **Wireless debugging → Paired devices**. Wireless debugging switches itself off
   when the phone leaves that network.
 - **Privacy:** pairing codes and QR passwords are never logged or saved, and are overwritten in memory
-  once used. Addresses are hashed in the log like serials.
+  once used. Addresses are hashed in the log like serials: with a random salt of this installation
+  (`log-salt` beside the settings, 0600, never in the log folder) and 48 bits. A QR code is replaced after
+  three minutes; a pairing service announced from a public address is not paired with.
+- **No shared Wi-Fi?** The window's last tab connects through the phone's own network (Bluetooth
+  tethering or its hotspot): [PHONE-NETWORK](PHONE-NETWORK.md).
 - **mDNS** is the adb server's own (`adb mdns check` tells). If missing, update platform-tools (an
   older Linux adb may need `ADB_MDNS_OPENSCREEN=1` before its server starts) and check `ADB_MDNS` is
   not `0`. Without it the QR code can't be used; the pairing code and a typed address work.

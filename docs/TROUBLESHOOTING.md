@@ -5,7 +5,8 @@ Part of the [full README](README-full.md#troubleshooting).
 ## Contents
 
 [The phone keeps disconnecting](#the-phone-keeps-disconnecting) · [What to look at](#what-to-look-at) ·
-[How to send a log](#how-to-send-a-log) · [Logs and crash reports](#logs-and-crash-reports)
+[How to send a log](#how-to-send-a-log) · [Logs and crash reports](#logs-and-crash-reports) ·
+[No shared Wi-Fi: Bluetooth tethering and the hotspot](#no-shared-wi-fi-bluetooth-tethering-and-the-hotspot)
 
 ## The phone keeps disconnecting
 
@@ -87,3 +88,27 @@ before you send it all the same.
   offsets match a build of the same version with `CARGO_PROFILE_RELEASE_STRIP=false`;
   `addr2line -f -C -e <that build> 0x1a2b3c` (Linux) or `atos` (macOS) names the functions.
 - Attach `crash.log` to a bug report about a hang or a crash.
+
+## No shared Wi-Fi: Bluetooth tethering and the hotspot
+
+*Connect over Wi-Fi… → No shared Wi-Fi?* ([PHONE-NETWORK](PHONE-NETWORK.md) has the steps per system).
+
+1. **"No phone network found."** Join the phone's network first (Bluetooth: pair, then connect to its
+   network - the interface is `bnep0` on Linux, "Bluetooth Network Connection" on Windows, "Bluetooth PAN"
+   on macOS; hotspot: join its Wi-Fi), then **Detect phone network** again. A Bluetooth adapter with no
+   address means the phone's Bluetooth tethering is off, or the network was not joined.
+2. **"No route to …".** The computer is not (or no longer) on that network; the address would go through
+   the ordinary network. Join it again and detect.
+3. **"Nothing listens at that port … Wireless debugging is off."** The phone answered but not there:
+   switch Wireless debugging on, and use the port **its screen shows now** (it changes each time; the
+   pairing port is another). For an older phone, `adb tcpip` is gone after a restart.
+4. **"Nothing answered."** A timeout: wrong address (Detect again), Wireless debugging off, a hotspot
+   that keeps its devices apart (client isolation) or a phone whose Wireless debugging does not run while
+   its hotspot is on or without a Wi-Fi network. Then use `adb tcpip` once over the cable (Older phones),
+   or the phone's normal Wi-Fi. Over Bluetooth the link may just have dropped - it is slow, and a connect
+   is tried twice.
+5. **Slow.** Bluetooth tethering is about 1-3 Mbit/s: the live view starts small (*full quality anyway*
+   overrides), large transfers ask first, every call is allowed three times as long. A hotspot is as fast
+   as Wi-Fi.
+6. **"Needs a USB cable."** Restarting into the bootloader, fastbootd, recovery or sideload, and
+   fastboot itself, have no network: connect the phone by cable for those.

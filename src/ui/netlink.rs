@@ -285,6 +285,13 @@ pub fn logic(app: &mut App) {
         crate::switches::set_bluetooth_links(bt.clone());
         app.netlink.bt_serials = bt;
     }
+    // the time every call is allowed grows while a phone is on a slow link
+    // (a command that is quick on a cable takes its seconds there)
+    let slow = app.devices.iter().any(|e| {
+        crate::wifi::is_wireless(&e.serial)
+            && note(app, &DeviceKey::of(e)).is_some_and(|n| n.slow())
+    });
+    buddy_adb::ctl::set_time_factor(if slow { netlink::SLOW_TIME_FACTOR } else { 1 });
     // the selected phone's link, for the panes that only warn (backup, bug
     // report, install, the views' launcher): in the frame's memory
     let sel = app.selected.as_ref().and_then(|k| note(app, k));

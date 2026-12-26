@@ -90,6 +90,8 @@ The live view with input, messages, the clipboard and notifications need the axr
 - Known phones are remembered by ID, reconnected after drops; your **Disconnect** is never undone.
 - Pairing codes and passwords are never logged or saved.
 - More: [PHONES: wireless](PHONES.md#wireless).
+- **No shared Wi-Fi?** ADB through the phone's own network - Bluetooth tethering or its Wi-Fi hotspot -
+  with the link in the phone's header and a slow-link mode: [PHONE-NETWORK](PHONE-NETWORK.md).
 
 ## Screen
 
@@ -335,7 +337,7 @@ The details are in [SECURITY.md](../SECURITY.md); in short:
 |---|---|
 | Install, updates, starting from a terminal | [INSTALL](INSTALL.md) |
 | The companion app and its tab | [COMPANION](COMPANION.md) |
-| Several phones, wireless | [PHONES](PHONES.md) |
+| Several phones, wireless | [PHONES](PHONES.md), [PHONE-NETWORK](PHONE-NETWORK.md) |
 | Screen, phone audio, screen off, unlocking | [SCREEN](SCREEN.md) |
 | Messenger apps | [MESSENGERS](MESSENGERS.md) |
 | Messages, contacts, backup | [MESSAGES](MESSAGES.md) |

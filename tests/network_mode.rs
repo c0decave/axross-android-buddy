@@ -94,7 +94,10 @@ fn open_measured(g: &mut Gui) -> DeviceKey {
     });
     let key = g.app.selected.clone().unwrap();
     g.until(Duration::from_secs(60), "the link measured", |a| {
-        a.sessions[&key].screen.net.is_some_and(|n| n.quality.is_some())
+        a.sessions[&key]
+            .screen
+            .net
+            .is_some_and(|n| n.quality.is_some())
     });
     assert!(
         g.app.sessions[&key].screen.net.unwrap().slow(),
@@ -258,7 +261,12 @@ fn a_camera_view_over_the_network_asks_for_little() {
     let p = p.lock().unwrap();
     let r = p.mirror.running();
     assert_eq!(r.len(), 1);
-    let n = |k: &str| r[0].args.get(k).and_then(|v| v.parse::<u32>().ok()).unwrap();
+    let n = |k: &str| {
+        r[0].args
+            .get(k)
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap()
+    };
     assert!(n("bit_rate") <= 600_000, "{:?}", r[0].args);
     assert!(n("max_fps") <= 10, "{:?}", r[0].args);
     assert!(n("max_size") <= 720, "{:?}", r[0].args);
@@ -316,4 +324,68 @@ fn the_usb_only_modes_say_a_cable_is_needed() {
             .as_ref()
             .is_none_or(|n| !n.0.starts_with("Needs a USB cable"))
     );
+}
+
+/// The shell's PTY over the network: a prompt, a typed command, its answer
+/// (each turn costs the link's round trip) - the same session as over a
+/// cable.
+#[test]
+fn the_terminal_works_over_the_network() {
+    use std::sync::mpsc;
+    use std::time::Instant;
+    let _net = on_bluetooth();
+    let f = bt_server();
+    f.add_phone(PHONE, Phone::default());
+    let adb = buddy_adb::Adb::new(buddy_adb::Server::new(f.addr).unwrap());
+    std::thread::spawn(move || {
+        let e = adb
+            .devices(&buddy_adb::Ctl::timeout(Duration::from_secs(5)))
+            .unwrap()
+            .into_iter()
+            .find(|e| e.serial == PHONE)
+            .unwrap();
+        let dev = buddy_device::Device::open(
+            &adb,
+            &e.transport(),
+            &buddy_adb::Ctl::timeout(Duration::from_secs(20)),
+        )
+        .unwrap();
+        let req = buddy_adb::pty::PtyRequest::new(b"", 24, 80);
+        let s = buddy_adb::pty::open(
+            &dev.adb,
+            &dev.t,
+            &dev.features,
+            &req,
+            &buddy_adb::Ctl::timeout(Duration::from_secs(20)),
+        )
+        .expect("a session over the network");
+        let (mut r, mut w) = s
+            .split(
+                buddy_adb::Ctl::until_cancelled(),
+                buddy_adb::Ctl::until_cancelled(),
+            )
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = r.run(&mut |d| tx.send(d.to_vec()).is_ok());
+        });
+        let t = Instant::now();
+        let mut seen = String::new();
+        let mut typed = false;
+        while !seen.contains("hello-bt") {
+            assert!(
+                t.elapsed() < Duration::from_secs(40),
+                "no answer over the network: {seen:?}"
+            );
+            if let Ok(d) = rx.recv_timeout(Duration::from_millis(50)) {
+                seen.push_str(&String::from_utf8_lossy(&d));
+            }
+            if !typed && seen.contains("fake:/ $") {
+                w.input(b"echo hello-bt\r").unwrap();
+                typed = true;
+            }
+        }
+    })
+    .join()
+    .unwrap();
 }

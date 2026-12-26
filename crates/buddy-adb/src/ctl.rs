@@ -269,6 +269,34 @@ pub fn current_scope() -> Option<Scope> {
     SCOPE.with(|s| s.borrow().clone())
 }
 
+/// The times calls are allowed are multiplied by this (1: as written).
+/// Raised by the program while a phone is on a slow link (Bluetooth
+/// tethering), where a command that is quick on a cable can take its
+/// seconds; never below 1, never above [`MAX_TIME_FACTOR`].
+static TIME_FACTOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+pub const MAX_TIME_FACTOR: u32 = 6;
+
+pub fn set_time_factor(f: u32) {
+    TIME_FACTOR.store(
+        f.clamp(1, MAX_TIME_FACTOR),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+pub fn time_factor() -> u32 {
+    TIME_FACTOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn stretched(d: Duration) -> Duration {
+    stretch(d, time_factor())
+}
+
+/// `d` times `factor` (at least 1, at most [`MAX_TIME_FACTOR`]).
+pub fn stretch(d: Duration, factor: u32) -> Duration {
+    d.saturating_mul(factor.clamp(1, MAX_TIME_FACTOR))
+}
+
 /// How long a call may take: a wall-clock deadline (for commands), a stall
 /// limit (for transfers and streams: so long without a byte moving), or
 /// neither (a stream that ends only by cancel) - and always a cancel flag.
@@ -300,14 +328,16 @@ impl Ctl {
         }
     }
 
-    /// A command that must be done within `timeout`, wall clock.
+    /// A command that must be done within `timeout`, wall clock (times
+    /// the process's [`time_factor`]: longer while a slow link is in use).
     pub fn timeout(timeout: Duration) -> Self {
-        Self::ambient(Some(Instant::now() + timeout), None)
+        Self::ambient(Some(Instant::now() + stretched(timeout)), None)
     }
 
-    /// A transfer: fails when no byte moved for `stall`.
+    /// A transfer: fails when no byte moved for `stall` (times the
+    /// [`time_factor`]).
     pub fn stall(stall: Duration) -> Self {
-        Self::ambient(None, Some(stall))
+        Self::ambient(None, Some(stretched(stall)))
     }
 
     /// A stream that ends only when cancelled (or the peer ends it).
@@ -359,6 +389,15 @@ impl Ctl {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn times_stretch_on_a_slow_link_within_bounds() {
+        let s = Duration::from_secs(10);
+        assert_eq!(stretch(s, 1), s);
+        assert_eq!(stretch(s, 3), Duration::from_secs(30));
+        assert_eq!(stretch(s, 0), s, "never shorter");
+        assert_eq!(stretch(s, 99), s * MAX_TIME_FACTOR, "never endless");
+    }
 
     #[test]
     fn a_child_follows_its_parent_not_the_other_way() {

@@ -322,8 +322,9 @@ fn the_slow_link_is_measured_and_switches_the_view_and_the_transfers() {
         l.contains("Bluetooth network") && l.contains("slow link"),
         "{l}"
     );
-    // the panes were told
+    // the panes were told, and every call is allowed longer meanwhile
     g.frame();
+    assert_eq!(buddy_adb::ctl::time_factor(), 3);
     let s = g.app.sessions.get(&key).unwrap();
     assert!(s.screen.net.is_some_and(|n| n.slow()));
     // the live view starts small, unless the user wants it whole
@@ -389,6 +390,7 @@ fn a_fast_link_is_not_slow() {
     assert!(!q.slow(), "{q:?}");
     assert_eq!(netui::label(&g.app, &key.serial), "Wi-Fi");
     g.frame();
+    assert_eq!(buddy_adb::ctl::time_factor(), 1);
     let s = g.app.sessions.get(&key).unwrap();
     let defaults = axross_android_buddy::link::LinkOptions::default();
     assert_eq!(s.screen.for_link(defaults), defaults);

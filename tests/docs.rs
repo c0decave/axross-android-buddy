@@ -6,10 +6,11 @@
 const FULL: &str = "docs/README-full.md";
 
 /// The topic files the long README links: every feature's details.
-const TOPICS: [&str; 15] = [
+const TOPICS: [&str; 16] = [
     "docs/INSTALL.md",
     "docs/COMPANION.md",
     "docs/PHONES.md",
+    "docs/PHONE-NETWORK.md",
     "docs/SCREEN.md",
     "docs/MESSENGERS.md",
     "docs/MESSAGES.md",

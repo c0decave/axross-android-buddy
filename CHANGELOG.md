@@ -7,6 +7,51 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### No shared Wi-Fi: the phone's own network
+
+- **Connect over Wi-Fi… → No shared Wi-Fi?:** ADB through the phone's **Bluetooth tethering** (PAN) or its
+  **Wi-Fi hotspot**, for when there is no cable and no shared Wi-Fi ([docs](docs/PHONE-NETWORK.md)). Buddy
+  *offers*, you act: **Detect phone network** reads this computer's interface and route tables (Linux
+  `/proc/net/route` and sysfs, Windows `ipconfig /all` and `route print -4` in any language, macOS
+  `netstat` and `networksetup`; read-only, no new dependency, on a worker) and names a Bluetooth network
+  or a hotspot as "probably" or "maybe" the phone's, with the reasons; **Connect** checks the route, then
+  connects at the phone's address (the gateway) with the Wi-Fi code's identity checks. Buddy never
+  switches tethering on, joins a network or changes a route; the tab has the steps per system.
+- **`adb tcpip` over the phone's network:** switch from the cable once, then connect at the phone's
+  address - for phones without Wireless debugging, or whose Wireless debugging does not run on a tethered
+  network.
+- **The link in the phone's header:** *USB*, *Wi-Fi*, *Bluetooth network*, *Phone hotspot*, measured
+  once through ADB (round trip, throughput).
+- **Slow link** (Bluetooth, or measured under 8 Mbit/s or over 150 ms): the live view starts small
+  (720 px, 10 pictures a second, 0.6 Mbit/s; *full quality anyway* overrides) and the ADB fast mode warns;
+  the camera and app views ask for little; large file jobs ask first with an estimate; backup, bug report
+  and install show a line; every call is allowed three times as long; Bluetooth and airplane mode are
+  locked on a Bluetooth network.
+- **Network mode, every feature:** what has no network - restarts into the bootloader, fastbootd,
+  recovery or sideload, and fastboot - says "Needs a USB cable" and asks nothing
+  ([the matrix](docs/PHONE-NETWORK.md#every-feature-on-every-link)).
+- **Clear errors:** no route, nothing listening (Wireless debugging off), a timeout (client isolation, a
+  dropped link), another phone at the address.
+
+### Wireless debugging: an independent review's findings
+
+- **Identity (F1, F2, F4):** an empty serial is another phone; the Android ID's hash (kept at the first
+  connect) must come back; "unauthorized" is never the known phone and keeps no address; after a pairing
+  the mDNS connect is checked against the serial in the GUID too. A remembered address is tried by itself
+  only where this computer is on that network. The docs say plainly this is a consistency check, not an
+  authentication.
+- **State and jobs (F3, F8, F9, F10):** what was learnt of a connection expires with it (a reused
+  `ip:port` is not the old phone, nor its cache); two network transports of a phone are marked; every
+  wifi job ends its window's wait when it panics, closing the window cancels them, the `adb tcpip` loop is
+  cancellable with a deadline per try; a Cancel button for the pairing.
+- **Reconnect and secrets (F6, F11, F12):** twenty tries at most; the QR code expires after three minutes;
+  a pairing service from a public address is not paired with; the log names a phone or address by a salted
+  48-bit hash.
+- **IPv6 (F7):** `[fe80::1]:5555` transports are listed and connect; `ip:+5` and a bare IPv6 with a port
+  are refused; `host:connect` gets an address in its normal form only.
+- **Honest warnings (F5):** `adb tcpip` is not encrypted and the phone does not prove itself; the unlock
+  dialog asks before a PIN goes over it.
+
 ### Apps
 
 - **Fetch APK…:** an app that is not on the phone, by package name or Play link, is installed through

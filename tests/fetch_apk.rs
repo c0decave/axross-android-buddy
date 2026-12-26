@@ -158,7 +158,7 @@ fn assert_safe(t: &T, pkg: &str) {
         if w[0] == "am" {
             let ok = c
                 .starts_with("am start -a android.intent.action.VIEW -d market://details?id=")
-                && c.ends_with(" -p com.android.vending --activity-clear-task --activity-new-task")
+                && c.ends_with(" -p com.android.vending --activity-clear-task")
                 || c == "am force-stop com.android.vending"
                 || c == "am get-current-user";
             assert!(ok, "an am command that is not the store's page: {c}");

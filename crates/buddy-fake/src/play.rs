@@ -1447,6 +1447,67 @@ impl FakePlay {
     }
 }
 
+/// The `--` options `am start` knows (AOSP Intent.parseCommandArgs and
+/// ActivityManagerShellCommand); anything else is refused, as on a phone.
+const AM_START_OPTIONS: &[&str] = &[
+    "--activity-brought-to-front",
+    "--activity-clear-top",
+    "--activity-clear-when-task-reset",
+    "--activity-exclude-from-recents",
+    "--activity-launched-from-history",
+    "--activity-multiple-task",
+    "--activity-no-animation",
+    "--activity-no-history",
+    "--activity-no-user-action",
+    "--activity-previous-is-top",
+    "--activity-reorder-to-front",
+    "--activity-reset-task-if-needed",
+    "--activity-single-top",
+    "--activity-clear-task",
+    "--activity-task-on-home",
+    "--activity-match-external",
+    "--receiver-registered-only",
+    "--receiver-replace-pending",
+    "--receiver-foreground",
+    "--receiver-no-abort",
+    "--receiver-include-background",
+    "--selector",
+    "--user",
+    "--windowingMode",
+    "--activityType",
+    "--display",
+    "--task",
+    "--task-overlay",
+    "--lock-task",
+    "--allow-background-activity-starts",
+    "--es",
+    "--esn",
+    "--ez",
+    "--ei",
+    "--el",
+    "--ef",
+    "--eu",
+    "--ecn",
+    "--eia",
+    "--ela",
+    "--efa",
+    "--esa",
+    "--grant-read-uri-permission",
+    "--grant-write-uri-permission",
+    "--grant-persistable-uri-permission",
+    "--grant-prefix-uri-permission",
+    "--debug-log-resolution",
+    "--exclude-stopped-packages",
+    "--include-stopped-packages",
+    "--attach-agent",
+    "--attach-agent-bind",
+    "--streaming",
+    "--start-profiler",
+    "--sampling",
+    "--splashscreen-show-icon",
+    "--dismiss-keyguard-if-insecure",
+];
+
 /// Parses `market://details?id=PKG` (or an https Play link) from
 /// `am start`'s words.
 fn market_package(args: &[String]) -> Option<String> {
@@ -1573,6 +1634,18 @@ pub(crate) fn run(
         .collect();
     match (name, a.first().map(String::as_str)) {
         ("am", Some("start")) => {
+            // (a real phone's Intent.parseCommandArgs refuses an option it
+            // does not know, e.g. `--activity-new-task`: so does this one)
+            if let Some(bad) = a
+                .iter()
+                .skip(1)
+                .find(|o| o.starts_with("--") && !AM_START_OPTIONS.contains(&o.as_str()))
+            {
+                let msg = format!(
+                    "Exception occurred while executing 'start':\njava.lang.IllegalArgumentException: Unknown option: {bad}\n"
+                );
+                return Some(sink.err(msg.as_bytes()).map(|()| 255));
+            }
             let mut p = ph.lock().unwrap();
             let unlocked = p.unlocked();
             let has_store = p.packages.iter().any(|x| x.name == VENDING);

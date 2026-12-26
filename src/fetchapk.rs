@@ -10,7 +10,7 @@
 //!    bypassed: no wake, no dismiss-keyguard, no PIN).
 //! 2. HOME, then `am start -a android.intent.action.VIEW -d
 //!    market://details?id=PKG -p com.android.vending
-//!    --activity-clear-task --activity-new-task`: the store's page for the
+//!    --activity-clear-task`: the store's page for the
 //!    app, in a task that starts new.
 //! 3. The page is CHECKED before any tap ([`Flow::prove`]) - what that
 //!    proves, and what it does not: the resumed activity is the store's
@@ -1530,8 +1530,9 @@ impl Flow<'_> {
             .arg(&format!("market://details?id={}", cmd::package(pkg)?))?
             .lit("-p")
             .lit("com.android.vending")
-            .lit("--activity-clear-task")
-            .lit("--activity-new-task");
+            // (`am start` adds FLAG_ACTIVITY_NEW_TASK itself; it has no
+            // `--activity-new-task` option - a real phone refuses it)
+            .lit("--activity-clear-task");
         let o = self.dev.run(
             &c,
             &Ctl::timeout(Duration::from_secs(20)).with_cancel(self.cancel),
@@ -2080,7 +2081,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
         f.avoid.push(title);
     }
     f.log(format!(
-        "am start -a android.intent.action.VIEW -d market://details?id={pkg} -p com.android.vending --activity-clear-task --activity-new-task"
+        "am start -a android.intent.action.VIEW -d market://details?id={pkg} -p com.android.vending --activity-clear-task"
     ));
     f.open_page(pkg)?;
     // 3. the page, proved, and its Install button

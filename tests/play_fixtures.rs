@@ -72,6 +72,27 @@ fn a_compose_like_page_with_little_text_is_unknown() {
 }
 
 #[test]
+fn a_page_with_obfuscated_ids_is_found_by_its_label() {
+    // (the store's ids can be `0_resource_name_obfuscated`: the button is
+    // found by its label and its place under the title, never by an id)
+    let Screen::Install(h) = screen("details_obfuscated_ids.xml") else {
+        panic!("{:?}", screen("details_obfuscated_ids.xml"));
+    };
+    assert_eq!(
+        h.bounds.1, 420,
+        "the header's button, not the similar apps'"
+    );
+}
+
+#[test]
+fn a_compose_button_with_its_label_as_content_desc_only_is_found() {
+    let Screen::Install(h) = screen("details_compose_desc_only.xml") else {
+        panic!("{:?}", screen("details_compose_desc_only.xml"));
+    };
+    assert_eq!(h.bounds.1, 420);
+}
+
+#[test]
 fn a_failed_dump_is_nothing_to_read() {
     // ("could not get idle state": the text is no XML at all)
     let nodes = parse_dump(&fixture("idle_failure.txt"));
@@ -224,6 +245,8 @@ fn every_fixture_says_it_is_not_from_a_device() {
         "details_with_carousel_ad.xml",
         "ad_install_only.xml",
         "compose_unknown.xml",
+        "details_obfuscated_ids.xml",
+        "details_compose_desc_only.xml",
         "compose_label_on_child.xml",
         "search_results.xml",
         "search_one_result.xml",

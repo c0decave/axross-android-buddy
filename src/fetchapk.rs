@@ -798,7 +798,7 @@ pub fn resolve_leftover(
 /// The package is installed for any user of the phone.
 // gui-worker: the leftover job
 fn installed_for_any(dev: &Device, pkg: &str) -> Result<bool, String> {
-    if !paths_of(dev, pkg).map_err(|e| e.to_string())?.is_empty() {
+    if !paths_of(dev, pkg, 0).map_err(|e| e.to_string())?.is_empty() {
         return Ok(true);
     }
     for u in packages::users(dev).unwrap_or_default() {
@@ -926,7 +926,10 @@ pub fn parse_package_facts(text: &str, pkg: &str) -> Option<PackageFacts> {
             && let Some(rest) = t.strip_prefix("firstInstallTime=")
         {
             seen[0] = true;
-            f.first_install = parse_phone_time(rest);
+            // (Android 14 prints it per user, under `User N:`; the first
+            // user's block of an app that is not installed for them reads
+            // 1970-01-01 - a time before the year 2000 is no time)
+            f.first_install = parse_phone_time(rest).filter(|t| *t >= 946_684_800);
         } else if !seen[1]
             && let Some(rest) = t.strip_prefix("lastUpdateTime=")
         {
@@ -1196,7 +1199,7 @@ impl Flow<'_> {
     /// The package is installed for any user.
     // gui-worker: the fetch job
     fn installed_anywhere(&self, pkg: &str) -> Result<bool, FetchError> {
-        if !paths_of(self.dev, pkg)?.is_empty() {
+        if !paths_of(self.dev, pkg, self.user.unwrap_or(0))?.is_empty() {
             return Ok(true);
         }
         // (`pm path` says the current user's; the others' by their lists)
@@ -1291,6 +1294,12 @@ impl Flow<'_> {
                 "uiautomator could not get an idle state (the screen keeps changing)".into()
             } else if why.contains("null root") {
                 "uiautomator found no screen (null root node)".into()
+            } else if why.contains("already registered") || why.contains("not connected") {
+                "another tool is using the phone's accessibility / UI Automator service (close it: uiautomator, Appium, a test runner, a screen reader helper) - the screen can not be read".into()
+            } else if why.contains("securityexception") || why.contains("permission denied") {
+                "the phone does not let USB debugging read the screen (on Xiaomi: Developer options > USB debugging (Security settings); on Oppo / Realme / OnePlus: turn off Disable permission monitoring)".into()
+            } else if why.contains("not found") || why.contains("inaccessible") {
+                "this phone has no uiautomator tool (the screen can not be read): tap Install yourself".into()
             } else {
                 format!("no screen dump came back ({} bytes)", t.len())
             }));
@@ -1493,12 +1502,26 @@ impl Flow<'_> {
         }
     }
 
+    /// A key press. Err: the phone refused to inject it (see
+    /// [`input_refusal`]); a lost connection or a cancel is no refusal.
     // gui-worker: the fetch job
-    fn key(&self, k: &'static str) {
-        let _ = self.dev.run(
+    fn key(&self, k: &'static str) -> Result<(), FetchError> {
+        match self.dev.run(
             &Cmd::new("input").lit("keyevent").lit(k),
-            &Ctl::timeout(SHORT),
-        );
+            &Ctl::timeout(SHORT).with_cancel(self.cancel),
+        ) {
+            Ok(o) => match input_refusal(o.status, &o.stderr, &o.stdout) {
+                Some(why) => Err(FetchError::Refused(format!(
+                    "the key {k} was refused: {why}"
+                ))),
+                None => Ok(()),
+            },
+            Err(AdbError::Cancelled) => Err(FetchError::Cancelled),
+            Err(e) if e.is_connection() => Err(FetchError::Failed(format!(
+                "The connection to the phone was lost ({e})."
+            ))),
+            Err(_) => Ok(()),
+        }
     }
 
     // gui-worker: the fetch job
@@ -1510,11 +1533,8 @@ impl Flow<'_> {
         let o = self
             .dev
             .run(&c, &Ctl::timeout(SHORT).with_cancel(self.cancel))?;
-        if o.status != 0 {
-            return Err(FetchError::Failed(format!(
-                "the tap was refused by the phone: {}",
-                buddy_adb::text::clean_line(String::from_utf8_lossy(&o.stderr).trim(), 160)
-            )));
+        if let Some(why) = input_refusal(o.status, &o.stderr, &o.stdout) {
+            return Err(FetchError::Refused(format!("the tap was refused: {why}")));
         }
         Ok(())
     }
@@ -1538,11 +1558,18 @@ impl Flow<'_> {
             &Ctl::timeout(Duration::from_secs(20)).with_cancel(self.cancel),
         )?;
         let all = format!("{}{}", o.stdout_text(), String::from_utf8_lossy(&o.stderr));
-        if o.status != 0 || all.contains("Error") {
-            return Err(FetchError::Failed(format!(
-                "the Play Store's page did not open: {}",
-                buddy_adb::text::clean_line(all.trim(), 200)
-            )));
+        // (what `am start` prints on a failure: a line of its own that
+        // begins with `Error` - never the echoed intent, which carries the
+        // package's name, and a package may well be called "...error..."; or
+        // the shell command's `Exception occurred while executing 'start':`)
+        let failed = all.lines().any(|l| {
+            let l = l.trim_start();
+            l.starts_with("Error")
+                || l.starts_with("Exception occurred")
+                || l.starts_with("java.lang.")
+        });
+        if o.status != 0 || failed {
+            return Err(FetchError::Failed(open_page_failure(&all)));
         }
         Ok(())
     }
@@ -1554,17 +1581,84 @@ impl Flow<'_> {
     /// The app is there for the current user (`pm path`: one cheap ask).
     // gui-worker: the fetch job
     fn appeared(&self, pkg: &str) -> Result<bool, FetchError> {
-        Ok(!paths_of(self.dev, pkg)?.is_empty())
+        Ok(!paths_of(self.dev, pkg, self.user.unwrap_or(0))?.is_empty())
     }
+}
+
+/// What a failed `am start` of the store's page means, and what to do
+/// (the texts are the ones ActivityManagerShellCommand prints, Android 10
+/// to 15).
+fn open_page_failure(all: &str) -> String {
+    let said = buddy_adb::text::clean_line(all.trim(), 200);
+    let low = all.to_lowercase();
+    let next = if low.contains("unable to resolve") || low.contains("does not exist") {
+        " The Play Store is disabled or cannot open store links: enable it (Settings > Apps > Google Play Store > Enable) and try again."
+    } else if low.contains("permission") || low.contains("securityexception") {
+        " The phone refused the start: check the phone's screen for a USB-debugging prompt, and on Xiaomi / Redmi / POCO turn on Developer options > USB debugging (Security settings)."
+    } else if low.contains("unknown option") {
+        " This is a bug in buddy (a command option the phone does not know): please report it with this text."
+    } else {
+        ""
+    };
+    format!("the Play Store's page did not open: {said}.{next}")
+}
+
+/// Whether the phone's answer to `input` says Android refused to inject
+/// the event, and the concrete next step. `input` ends with status 1 and a
+/// Java stack trace for a SecurityException, but status 0 with a usage
+/// text and `Error: ...` for a bad argument (BaseCommand.run), so the text
+/// is read as well as the status.
+fn input_refusal(status: i32, stderr: &[u8], stdout: &[u8]) -> Option<String> {
+    let text = format!(
+        "{} {}",
+        String::from_utf8_lossy(stderr),
+        String::from_utf8_lossy(stdout)
+    );
+    let low = text.to_lowercase();
+    let denied = low.contains("securityexception")
+        || low.contains("inject_events")
+        || low.contains("injecting to another application")
+        || low.contains("injecting input events");
+    let bad = text
+        .lines()
+        .any(|l| l.trim_start().starts_with("Error:") || l.contains("Exception"));
+    if !denied && !bad && status == 0 {
+        return None;
+    }
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let said = buddy_adb::text::clean_line(first, 160);
+    Some(if denied {
+        format!(
+            "the phone refuses taps and keys sent over USB debugging ({said}). \
+             On Xiaomi / Redmi / POCO (MIUI, HyperOS): Settings > Additional settings > Developer options > turn on \"USB debugging (Security settings)\" \
+             (it asks for a Mi account and a SIM or mobile data once), then reconnect the phone. \
+             On Oppo / Realme / OnePlus (ColorOS): Developer options > turn off \"Disable permission monitoring\" (\"Permission control\"). \
+             On any phone: unplug and plug in again and accept the USB-debugging prompt. Or tap Install yourself - buddy offers that"
+        )
+    } else {
+        format!("the phone did not take the input command ({said}; status {status})")
+    })
 }
 
 /// The APK files `pm path` names for the current user; none when the
 /// package is not there (`pm path` says nothing and ends with status 1).
 /// Any other failure is an error: never taken for "not installed".
 // gui-worker: the fetch job
-fn paths_of(dev: &Device, pkg: &str) -> Result<Vec<Vec<u8>>, AdbError> {
+fn paths_of(dev: &Device, pkg: &str, user: u32) -> Result<Vec<Vec<u8>>, AdbError> {
+    // (`pm path` without --user asks for user 0 - USER_SYSTEM in
+    // PackageManagerShellCommand.runPath, Android 10 to 15 - not for the
+    // phone's current user: a second user or a headless-system-user phone
+    // would be asked the wrong question)
     let o = dev.run(
-        &Cmd::new("pm").lit("path").arg(cmd::package(pkg)?)?,
+        &Cmd::new("pm")
+            .lit("path")
+            .lit("--user")
+            .arg(&user.to_string())?
+            .arg(cmd::package(pkg)?)?,
         &Ctl::timeout(SHORT),
     )?;
     let v: Vec<Vec<u8>> = o
@@ -1935,18 +2029,18 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
     // 1. the checks
     cmd::package(pkg)?;
     f.dev.still_same(f.cancel)?;
-    if paths_of(f.dev, playstore::VENDING)?.is_empty() {
+    let user = packages::current_user(f.dev).map_err(|_| {
+        FetchError::Failed("The phone did not say its current user: nothing was done.".into())
+    })?;
+    f.user = Some(user);
+    if paths_of(f.dev, playstore::VENDING, user)?.is_empty() {
         return Err(FetchError::Refused(
-            "The Play Store (com.android.vending) is not on this phone.".into(),
+            "The Play Store (com.android.vending) is not on this phone (or is disabled for the current user: Settings > Apps > Google Play Store).".into(),
         ));
     }
     if f.installed_anywhere(pkg)? {
         return Err(FetchError::Installed);
     }
-    let user = packages::current_user(f.dev).map_err(|_| {
-        FetchError::Failed("The phone did not say its current user: nothing was done.".into())
-    })?;
-    f.user = Some(user);
     (f.emit)(FetchEv::Row(
         row,
         RowState::Running("waiting for the unlocked screen"),
@@ -2064,7 +2158,18 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
     // (a clean state: the home screen first, and what the store still
     // draws of an earlier page is never taken for this one)
     mark.opened = true;
-    f.key("KEYCODE_HOME");
+    // (a phone that refuses injected input - MIUI without "USB debugging
+    // (Security settings)" - is told right here, with the next step; the
+    // manual way needs no input from buddy and stays open)
+    let mut input_denied: Option<String> = None;
+    match f.key("KEYCODE_HOME") {
+        Ok(()) => {}
+        Err(FetchError::Refused(why)) => {
+            f.log(format!("(input is refused: {why})"));
+            input_denied = Some(why);
+        }
+        Err(e) => return Err(e),
+    }
     if !f.nap(t.poll.min(Duration::from_millis(300))) {
         return Err(FetchError::Cancelled);
     }
@@ -2090,6 +2195,13 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
     let mut first: Option<Hit> = None;
     if f.req.manual_only {
         manual = Some("you chose to tap Install yourself".into());
+    } else if let Some(why) = input_denied.clone() {
+        if f.req.manual_fallback {
+            manual = Some(why);
+        } else {
+            f.can_continue = true;
+            return Err(FetchError::Refused(why));
+        }
     } else {
         let page_end = Instant::now() + t.page_wait;
         let mut last = String::from("the page did not show");
@@ -2181,31 +2293,45 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                 mark.tapped = true;
                 f.last_title = Some(h.title.clone());
                 let (x, y) = h.centre();
-                f.tap(x, y)?;
-                taps = 1;
+                let mut taken = true;
+                match f.tap(x, y) {
+                    Ok(()) => {}
+                    // (the phone refused the injected tap: nothing was
+                    // pressed; the user presses Install themselves)
+                    Err(FetchError::Refused(why)) if f.req.manual_fallback => {
+                        f.log(format!("(the tap was not taken: {why})"));
+                        manual = Some(why);
+                        first = None;
+                        taken = false;
+                    }
+                    Err(e) => return Err(e),
+                }
+                taps = u32::from(taken);
                 // (and right after it: if the focus left the store, the tap
                 // may have hit something else - nothing more is tapped, the
                 // job ends and cleans up; the package check is the net)
-                match f.focus_now() {
-                    Ok((u, p)) if p == playstore::VENDING && u == f.user => {}
-                    other => {
-                        let now = match other {
-                            Ok((_, p)) => p,
-                            Err(e) => {
-                                // (a cancel or a lost connection is no
-                                // evidence of where the focus is)
-                                if let Some(a) = f.read_abort(&e) {
-                                    return Err(a);
+                if taken {
+                    match f.focus_now() {
+                        Ok((u, p)) if p == playstore::VENDING && u == f.user => {}
+                        other => {
+                            let now = match other {
+                                Ok((_, p)) => p,
+                                Err(e) => {
+                                    // (a cancel or a lost connection is no
+                                    // evidence of where the focus is)
+                                    if let Some(a) = f.read_abort(&e) {
+                                        return Err(a);
+                                    }
+                                    format!("unreadable ({e})")
                                 }
-                                format!("unreadable ({e})")
-                            }
-                        };
-                        return Err(FetchError::Failed(format!(
-                            "The focus left the store right after the tap (now: {now}): the tap may have landed on something else. Buddy stopped and cleans up."
-                        )));
+                            };
+                            return Err(FetchError::Failed(format!(
+                                "The focus left the store right after the tap (now: {now}): the tap may have landed on something else. Buddy stopped and cleans up."
+                            )));
+                        }
                     }
+                    first = Some(h);
                 }
-                first = Some(h);
             }
             Proof::Stop(s) => {
                 f.can_continue = !matches!(s, Stop::Locked | Stop::Elsewhere(_));
@@ -2401,11 +2527,11 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
     f.log("The app is on the phone; buddy did not start it.");
     (f.emit)(FetchEv::Progress(None));
     // (every part landed: the same files twice, a moment apart)
-    let first_paths = paths_of(f.dev, pkg)?;
+    let first_paths = paths_of(f.dev, pkg, f.user.unwrap_or(0))?;
     if !f.nap(t.settle) {
         return Err(FetchError::Cancelled);
     }
-    if paths_of(f.dev, pkg)? != first_paths {
+    if paths_of(f.dev, pkg, f.user.unwrap_or(0))? != first_paths {
         f.nap(t.settle);
     }
     // 5. the pull
@@ -2608,7 +2734,7 @@ fn restore(
     let mut notes = Vec::new();
     f.clean_dump_file();
     if mark.opened {
-        f.key("KEYCODE_HOME");
+        let _ = f.key("KEYCODE_HOME");
         f.log("Back to the home screen.");
     }
     // (only an app this job's note covers is ever removed)
@@ -2647,13 +2773,24 @@ fn restore(
         let ok = f
             .dev
             .run(
-                &Cmd::new("am").lit("force-stop").lit(playstore::VENDING),
+                // (for the current user only: `am force-stop` without
+                // --user stops the package for ALL users, USER_ALL in
+                // ActivityManagerShellCommand.runForceStop)
+                &match f.user {
+                    Some(u) => Cmd::new("am")
+                        .lit("force-stop")
+                        .lit("--user")
+                        .arg(&u.to_string())
+                        .map_err(|e| e.to_string())?
+                        .lit(playstore::VENDING),
+                    None => Cmd::new("am").lit("force-stop").lit(playstore::VENDING),
+                },
                 &Ctl::timeout(SHORT),
             )
             .is_ok_and(|o| o.status == 0);
         stopped_store = ok;
         f.log(if ok {
-            "The Play Store was force-stopped (its download ends - and any other download or update running in it)."
+            "The Play Store was force-stopped for the current user (its download ends - and any other download or update running in it)."
         } else {
             "The Play Store could not be stopped."
         });

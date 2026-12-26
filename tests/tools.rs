@@ -145,10 +145,14 @@ impl Gui {
     }
 
     fn shown(&mut self, key: &DeviceKey, id: &str) -> String {
-        // (the read after a change: give it the frames it needs)
-        for _ in 0..30 {
+        // (the read after a change: as long as it takes - on a slow link
+        // that is seconds, not a number of frames)
+        for _ in 0..5 {
             self.frame();
         }
+        self.until(Duration::from_secs(120), "the read after a change", |a| {
+            !a.sessions[key].tools.is_reading()
+        });
         let s = self.app.sessions[key].tools.snapshot.clone().unwrap();
         s.values[id].clone().unwrap().raw
     }
@@ -888,4 +892,55 @@ mod kittest_ui {
         assert!(h.query_by_label_contains("readable by you only").is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ------------------------------------------------- over the phone's own network
+
+/// The Tools tab over a Bluetooth-like link (a network transport, one shared
+/// wire, 40 ms, 300 kB/s; review net-1): every switch read within a bound
+/// (they are read several at a time, the latency paid together), a change
+/// read back, a bug report of a megabyte through the same wire - the
+/// frames stay within their budgets all the while.
+#[test]
+fn the_switches_and_a_bug_report_work_over_a_bluetooth_link() {
+    let f = FakeServer::start()
+        .with_link(Duration::from_millis(40), 300_000)
+        .with_shared_link();
+    let mut p = Phone::new("Pixel_9");
+    p.tools.bugreport.steps = 6;
+    p.tools.bugreport.step_ms = 60;
+    p.tools.bugreport.zip_size = 1_000_000;
+    f.add_phone("192.168.44.1:5555", p);
+    let dir = temp("btbug");
+    let mut g = Gui::new(&f, &dir);
+    let rep = dir.join("reports");
+    std::fs::create_dir_all(&rep).unwrap();
+    let t = Instant::now();
+    let key = g.tools();
+    // twenty-odd round trips in series would be many seconds at this link
+    assert!(
+        t.elapsed() < Duration::from_secs(9),
+        "the switches took {:?}",
+        t.elapsed()
+    );
+    // a change and its read back
+    g.change(&key, "stay_awake", "7").unwrap();
+    assert!(switches::took(
+        "stay_awake",
+        "7",
+        &g.shown(&key, "stay_awake")
+    ));
+    // the bug report: gathered, pulled through the shared wire, whole
+    start_bug(&mut g, &key, &rep);
+    let r = bug_until_end(&mut g, &key, Duration::from_secs(60));
+    let BugEvent::Done { path, size, note } = r else {
+        panic!("{r:?}")
+    };
+    assert_eq!(size, 1_000_000);
+    assert!(note.is_none(), "{note:?}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        buddy_fake::tools::fake_zip(1_000_000)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -520,3 +520,49 @@ fn parsing_keeps_full_texts() {
     let m = export::ExMessage::parse(&json!({"kind": "sms", "id": 1, "body": long})).unwrap();
     assert_eq!(m.body.len(), 20_000, "not cut as the conversation view is");
 }
+
+/// A large SMS restore over the phone's own network (review net-1): an
+/// `ip:port` transport on a Bluetooth-like link, one shared wire, the
+/// companion's session with the link's times - 2,000 messages go through
+/// whole, the session never closes on the way, and nothing is written twice.
+#[test]
+fn a_large_sms_restore_over_a_bluetooth_link() {
+    let serial = "192.168.44.1:5555";
+    buddy_adb::ctl::set_link_factor(serial, 3);
+    let f = FakeServer::start()
+        .with_link(Duration::from_millis(40), 300_000)
+        .with_shared_link();
+    let tid = f.add_phone(serial, Phone::new("Pixel_8").with_companion(companion()));
+    let dev = device(&f, serial, tid);
+    let mut file = String::from(
+        "<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>\n<smses count=\"2000\">\n",
+    );
+    for k in 0..2000u64 {
+        file.push_str(&format!(
+            "<sms protocol=\"0\" address=\"+15550001\" date=\"{}\" type=\"{}\" subject=\"null\" body=\"message number {k} with some text to make the line longer than a few bytes\" read=\"1\" />\n",
+            1_600_000_000_000u64 + k * 1000,
+            if k % 2 == 0 { 1 } else { 2 }
+        ));
+    }
+    file.push_str("</smses>\n");
+    let rf = export::read_restore_file(&file).unwrap();
+    assert_eq!(rf.sms.len(), 2000);
+    let t = std::time::Instant::now();
+    let r = export::restore(&dev, TRUST, &rf.sms, &Cancel::new(), &mut |_| {}).unwrap();
+    assert_eq!((r.inserted, r.skipped), (2000, 0), "{r:?}");
+    eprintln!(
+        "a 2,000-message restore over the link took {:?}",
+        t.elapsed()
+    );
+    let written = f
+        .phone(tid)
+        .lock()
+        .unwrap()
+        .companion
+        .as_ref()
+        .unwrap()
+        .restored
+        .len();
+    assert_eq!(written, 2000);
+    buddy_adb::ctl::set_link_factor(serial, 1);
+}

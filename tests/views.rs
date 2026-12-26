@@ -173,14 +173,14 @@ fn a_camera_view_streams_switches_and_ends_with_its_window() {
 
 /// Two app windows: each its own display (7, 8) with its app, input to
 /// each goes to its own display, closing one leaves the other.
-#[test]
-fn app_windows_route_input_to_their_own_display() {
+/// The app windows' body, on a cable or over a Bluetooth-like link.
+fn app_run(f: FakeServer, serial: &str, patience: u32) {
     fixture_decoder();
     helper();
-    let f = FakeServer::start();
-    let id = f.add_phone("APP", slow(Phone::new("Pixel_9")));
+    let id = f.add_phone(serial, slow(Phone::new("Pixel_9")));
     let mut g = Gui::new(&f);
     let key = open(&mut g);
+    g.app.wifi.plain_ack.insert(key.serial.clone());
     let a = start(
         &mut g,
         &key,
@@ -199,15 +199,19 @@ fn app_windows_route_input_to_their_own_display() {
             dpi: None,
         },
     );
-    g.until(Duration::from_secs(15), "both apps' pictures", |app| {
-        app.sessions[&key]
-            .views
-            .windows
-            .iter()
-            .filter(|w| w.has_picture() && w.info.source.is_some())
-            .count()
-            == 2
-    });
+    g.until(
+        Duration::from_secs(15) * patience,
+        "both apps' pictures",
+        |app| {
+            app.sessions[&key]
+                .views
+                .windows
+                .iter()
+                .filter(|w| w.has_picture() && w.info.source.is_some())
+                .count()
+                == 2
+        },
+    );
     let display = |g: &Gui, w: u64| window(g, &key, w).unwrap().info.source.clone().unwrap();
     let (da, db) = (display(&g, a), display(&g, b));
     assert_eq!(da.kind, axross_android_buddy::fastmode::wire::SOURCE_APP);
@@ -256,24 +260,28 @@ fn app_windows_route_input_to_their_own_display() {
     g.frame();
     // Back in window b: a key on b's display
     send(&g, &key, b, ViewCmd::Key(4));
-    g.until(Duration::from_secs(5), "the input at the helpers", |_| {
-        let p = f.phone(id);
-        let p = p.lock().unwrap();
-        let touches: Vec<(u8, u32)> = p
-            .mirror
-            .sessions
-            .iter()
-            .flat_map(|s| s.touches.iter().map(|t| (t.0, t.3)))
-            .collect();
-        let keys: Vec<(bool, u32, u32)> = p
-            .mirror
-            .sessions
-            .iter()
-            .flat_map(|s| s.keys.iter().copied())
-            .collect();
-        touches == [(0, da.display), (1, da.display)]
-            && keys == [(true, 4, db.display), (false, 4, db.display)]
-    });
+    g.until(
+        Duration::from_secs(5) * patience,
+        "the input at the helpers",
+        |_| {
+            let p = f.phone(id);
+            let p = p.lock().unwrap();
+            let touches: Vec<(u8, u32)> = p
+                .mirror
+                .sessions
+                .iter()
+                .flat_map(|s| s.touches.iter().map(|t| (t.0, t.3)))
+                .collect();
+            let keys: Vec<(bool, u32, u32)> = p
+                .mirror
+                .sessions
+                .iter()
+                .flat_map(|s| s.keys.iter().copied())
+                .collect();
+            touches == [(0, da.display), (1, da.display)]
+                && keys == [(true, 4, db.display), (false, 4, db.display)]
+        },
+    );
     // the touch at the picture's middle is the display's middle
     {
         let p = f.phone(id);
@@ -292,12 +300,17 @@ fn app_windows_route_input_to_their_own_display() {
     }
     // window a closed: its helper ends, b's goes on
     close(&mut g, &key, a);
-    g.until(Duration::from_secs(10), "a's helper's end", |_| {
-        let p = f.phone(id);
-        let p = p.lock().unwrap();
-        let r = p.mirror.running();
-        r.len() == 1 && r[0].args.get("start_app").map(String::as_str) == Some("org.example.maps")
-    });
+    g.until(
+        Duration::from_secs(10) * patience,
+        "a's helper's end",
+        |_| {
+            let p = f.phone(id);
+            let p = p.lock().unwrap();
+            let r = p.mirror.running();
+            r.len() == 1
+                && r[0].args.get("start_app").map(String::as_str) == Some("org.example.maps")
+        },
+    );
     let shown = window(&g, &key, b).unwrap().frames_shown;
     g.for_time(Duration::from_millis(400));
     assert!(
@@ -307,18 +320,36 @@ fn app_windows_route_input_to_their_own_display() {
     close(&mut g, &key, b);
 }
 
+#[test]
+fn app_windows_route_input_to_their_own_display() {
+    app_run(FakeServer::start(), "APP", 1);
+}
+
+/// Two app windows over the phone's own network: the helper's streams and
+/// the input of both on one shared wire (review net-1).
+#[test]
+fn app_windows_over_a_bluetooth_link() {
+    let f = FakeServer::start()
+        .with_link(Duration::from_millis(40), 600_000)
+        .with_shared_link();
+    app_run(f, "192.168.44.1:5555", 4);
+}
+
 /// The HID keyboard: opened on the phone (the UHID sink), keys as usage
 /// IDs with their modifiers, a release when the focus goes; text is not
 /// sent while it is on. The gamepad: opened as its own device, its neutral
 /// report when it is turned off, then closed.
-#[test]
-fn hid_keyboard_and_gamepad_reports() {
+/// The HID test's body: on a cable and over a Bluetooth-like link (a
+/// network transport, one shared wire, a long round trip) - `patience`
+/// scales its waits.
+fn hid_run(f: FakeServer, serial: &str, patience: u32) {
     fixture_decoder();
     helper();
-    let f = FakeServer::start();
-    let id = f.add_phone("HID", slow(Phone::new("Pixel_9")));
+    let id = f.add_phone(serial, slow(Phone::new("Pixel_9")));
     let mut g = Gui::new(&f);
     let key = open(&mut g);
+    // (a plaintext transport asks first: the user's word, this session)
+    g.app.wifi.plain_ack.insert(key.serial.clone());
     let v = start(
         &mut g,
         &key,
@@ -328,17 +359,21 @@ fn hid_keyboard_and_gamepad_reports() {
             dpi: None,
         },
     );
-    g.until(Duration::from_secs(15), "the app's picture", |a| {
-        a.sessions[&key]
-            .views
-            .windows
-            .iter()
-            .any(|w| w.has_picture() && w.info.has(axross_android_buddy::fastmode::wire::CAP_UHID))
-    });
+    g.until(
+        Duration::from_secs(15) * patience,
+        "the app's picture",
+        |a| {
+            a.sessions[&key].views.windows.iter().any(|w| {
+                w.has_picture() && w.info.has(axross_android_buddy::fastmode::wire::CAP_UHID)
+            })
+        },
+    );
     g.app.sessions.get_mut(&key).unwrap().views.windows[0].set_keyboard(true);
-    g.until(Duration::from_secs(5), "the keyboard on the phone", |a| {
-        a.sessions[&key].views.windows[0].info.keyboard
-    });
+    g.until(
+        Duration::from_secs(5) * patience,
+        "the keyboard on the phone",
+        |a| a.sessions[&key].views.windows[0].info.keyboard,
+    );
     // the picture gets the focus with a click, then Shift+A, a typed "A"
     let c = window(&g, &key, v).unwrap().view_rect.unwrap().center();
     g.events = vec![
@@ -390,7 +425,7 @@ fn hid_keyboard_and_gamepad_reports() {
     g.frame();
     g.app.sessions.get_mut(&key).unwrap().views.windows[0].set_keyboard(false);
     g.until(
-        Duration::from_secs(5),
+        Duration::from_secs(5) * patience,
         "the reports at the helper, then the close",
         |_| {
             let p = f.phone(id);
@@ -424,19 +459,27 @@ fn hid_keyboard_and_gamepad_reports() {
     }
     // the gamepad: its own device; off - a neutral report, then closed
     send(&g, &key, v, ViewCmd::Gamepad(true));
-    g.until(Duration::from_secs(5), "the gamepad made", |_| {
-        f.phone(id).lock().unwrap().mirror.sessions[0]
-            .hid_made
-            .contains(&(2, 2))
-    });
+    g.until(
+        Duration::from_secs(5) * patience,
+        "the gamepad made",
+        |_| {
+            f.phone(id).lock().unwrap().mirror.sessions[0]
+                .hid_made
+                .contains(&(2, 2))
+        },
+    );
     g.for_time(Duration::from_millis(200));
     send(&g, &key, v, ViewCmd::Gamepad(false));
-    g.until(Duration::from_secs(5), "the gamepad closed", |_| {
-        let p = f.phone(id);
-        let p = p.lock().unwrap();
-        let s = &p.mirror.sessions[0];
-        !s.hid_open.contains_key(&2)
-    });
+    g.until(
+        Duration::from_secs(5) * patience,
+        "the gamepad closed",
+        |_| {
+            let p = f.phone(id);
+            let p = p.lock().unwrap();
+            let s = &p.mirror.sessions[0];
+            !s.hid_open.contains_key(&2)
+        },
+    );
     {
         let p = f.phone(id);
         let p = p.lock().unwrap();
@@ -451,7 +494,7 @@ fn hid_keyboard_and_gamepad_reports() {
     }
     close(&mut g, &key, v);
     g.until(
-        Duration::from_secs(10),
+        Duration::from_secs(10) * patience,
         "the helper's end: its devices gone",
         |_| {
             let p = f.phone(id);
@@ -459,6 +502,22 @@ fn hid_keyboard_and_gamepad_reports() {
             p.mirror.sessions[0].ended && p.mirror.sessions[0].hid_open.is_empty()
         },
     );
+}
+
+#[test]
+fn hid_keyboard_and_gamepad_reports() {
+    hid_run(FakeServer::start(), "HID", 1);
+}
+
+/// The same over the phone's own network: an `ip:port` transport and a
+/// Bluetooth-like link, every connection of the phone on one wire (review
+/// net-1: HID over the network, one-way reports behind a long round trip).
+#[test]
+fn hid_reports_over_a_bluetooth_link() {
+    let f = FakeServer::start()
+        .with_link(Duration::from_millis(40), 300_000)
+        .with_shared_link();
+    hid_run(f, "192.168.44.1:5555", 4);
 }
 
 /// A camera needs Android 12, an app's display Android 10: on an older

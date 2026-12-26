@@ -44,9 +44,18 @@ impl Drop for T {
 }
 
 fn setup(name: &str, phone: Phone) -> T {
+    setup_on(name, phone, None)
+}
+
+/// [`setup`], with the phone's connections on a link (latency, bytes per
+/// second) shared by all of them, as over the phone's own network.
+fn setup_on(name: &str, phone: Phone, link: Option<(Duration, u64)>) -> T {
     let turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
-    let f = FakeServer::start().with_small_buffers();
+    let mut f = FakeServer::start().with_small_buffers();
+    if let Some((lat, bps)) = link {
+        f = f.with_link(lat, bps).with_shared_link();
+    }
     let id = f.add_phone(name, phone);
     let dev = Device::open(
         &Adb::new(Server::new(f.addr).unwrap()),
@@ -2602,4 +2611,39 @@ fn remove_it_anyway_needs_a_known_matching_identity_or_a_third_step() {
         fetchapk::resolve_leftover(&t.dev, &journal, &p, Settle::RemoveUnconfirmedPhone).unwrap();
     assert!(m.contains("removed"), "{m}");
     assert!(!t.installed(APP));
+}
+
+/// Fetch APK over the phone's own network, with the program's real times
+/// (what the Fetch tab starts with, stretched for the link as it is for a
+/// Bluetooth phone): every look at the store's page is a UI dump and a pull
+/// through a 40 ms, 300 kB/s wire. Nothing of the flow times out on the
+/// link's account, and the rule of the feature holds.
+#[test]
+fn the_whole_flow_over_a_bluetooth_link_with_the_production_times() {
+    let serial = "192.168.44.1:5555";
+    buddy_adb::ctl::set_link_factor(serial, 3);
+    let t = setup_on(
+        serial,
+        store_phone("en"),
+        Some((Duration::from_millis(40), 300_000)),
+    );
+    let apks = t.apks(APP, 7, &["config.arm64_v8a"]);
+    t.with_phone(|p| {
+        p.play
+            .as_mut()
+            .unwrap()
+            .apps
+            .insert(APP.into(), StoreApp::free(apks))
+    });
+    let mut req = t.req(&[APP]);
+    req.timing = Timing::default().for_link(buddy_adb::ctl::link_factor(serial));
+    // (the production page wait is 25 s, stretched: the fake's page is there at once)
+    assert!(req.timing.page_wait >= Duration::from_secs(75));
+    let started = std::time::Instant::now();
+    let e = t.one(&req).unwrap_or_else(|e| panic!("over the link: {e}"));
+    eprintln!("Fetch APK over the link took {:?}", started.elapsed());
+    assert_eq!(e.files, 2);
+    assert_safe(&t, APP);
+    assert!(journal_empty(&t));
+    buddy_adb::ctl::set_link_factor(serial, 1);
 }

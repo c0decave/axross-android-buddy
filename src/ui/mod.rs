@@ -2728,10 +2728,22 @@ impl App {
             self.multi.note = Some("No phone is checked: check them in the list.".into());
             return;
         }
+        // (a phone on a connection that is not encrypted has not been
+        // accepted for this session: what is installed, copied or shown from
+        // it would cross the network in the clear - review net-1 N3)
+        let plain: std::collections::HashSet<String> = picked
+            .iter()
+            .filter(|t| wifi::needs_plain_ack(self, &t.key.serial))
+            .map(|t| t.key.serial.clone())
+            .collect();
         // (the rows that do not run, and why)
         let refused = |t: &phones::PhoneTag| -> Option<String> {
             if t.dev.is_none() {
                 Some("not ready: nothing was done".into())
+            } else if plain.contains(&t.key.serial)
+                && !matches!(act, crate::multi::MultiAct::Reboot(_))
+            {
+                Some("its connection is not encrypted: open its page and continue there first - nothing was done".into())
             } else if t.twin && act.loses_data() {
                 Some("same serial twice: nothing that loses data runs on it (twin rules)".into())
             } else {

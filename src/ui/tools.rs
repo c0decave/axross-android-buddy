@@ -66,6 +66,13 @@ pub struct ToolsPane {
     pub bug_result: Option<BugEvent>,
 }
 
+impl ToolsPane {
+    /// The switches are being read now (a read after a change included).
+    pub fn is_reading(&self) -> bool {
+        self.reading.is_some()
+    }
+}
+
 impl Default for ToolsPane {
     fn default() -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();

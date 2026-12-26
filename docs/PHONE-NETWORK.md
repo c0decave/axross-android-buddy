@@ -80,21 +80,45 @@ What it says:
   (taken over the cable) must come back.
 - **Identity** is the Wi-Fi code's: remembered by ID/serial, never by address; a phone at a remembered
   address must have the remembered serial *and* the remembered Android ID (a hash is kept, never the ID);
-  "unauthorized" is never the known phone; an address remembered from another network is never tried by
-  itself. This is a consistency check against a look-alike, not an authentication: see
-  [PHONES](PHONES.md#wireless).
-- **Encryption:** Wireless debugging (TLS) is encrypted. `adb tcpip` is **not**: everything sent over it
-  (files, typed text, an unlock PIN) can be read on the network and the phone does not prove itself.
-  Bluetooth tethering is a link between your computer and the phone only; a hotspot is shared with
-  whoever has its password. The unlock dialog asks before a PIN goes over `adb tcpip`.
+  "unauthorized" is never the known phone. A typed address, or one a name announced on the network gave, is
+  **not verified**: it never changes a remembered phone and is not taken for one (the header and the list
+  say "not verified"); a remembered phone without an Android ID hash asks you ("Is this your phone?", with
+  what answered) before it takes any. This is a consistency check against a look-alike, not an
+  authentication: see [PHONES](PHONES.md#wireless). What authenticates is the companion's pinned key
+  ([COMPANION](COMPANION.md#authenticated-channel)).
+- **Which network it is** is told by the gateway's link-layer address, the Wi-Fi's name and the prefix
+  (kept as hashes): a remembered address is tried by itself only on a network the phone was reached on -
+  the same numbers in a café or on another phone's hotspot (every Android hotspot is 192.168.43.0/24) are
+  not it. A click on *Connect* can override. **On a Bluetooth network the phone's Bluetooth address**
+  (the neighbour table's, which the Bluetooth pairing authenticates) is kept and held to.
+- **Encryption:** the connection is called Wireless debugging (TLS) only when something proves it - the
+  server's service name, or its mDNS announcing that address as a connect service - and **plaintext
+  otherwise** (the adb server's list does not tell `adb tcpip`'s `ip:port` from Wireless debugging's). A
+  plaintext connection says "not encrypted" in every header and list, and the tabs that carry private
+  data - the screen and typing, Messages, Files, Backup, Apps and installs, the shell, Logcat, the modem,
+  Companion - ask once per phone and session before they open (Messages go through the companion's
+  sealed channel without asking once its key is paired). Everything sent over it (files, typed text, an
+  unlock PIN) can be read on the network. Bluetooth tethering is a link between your computer and the
+  phone only; a hotspot is shared with whoever has its password. The unlock dialog asks before a PIN goes
+  over it. TLS hides the traffic and keeps a stranger out; it does not prove the other end is your phone.
 
 ## A slow link
 
 Bluetooth tethering manages about 1-3 Mbit/s.
 
 - **Measured** once the phone is open, through ADB itself (nothing of buddy's own on the network): the
-  median round trip of five small commands and the throughput of a 48 KB stream. "Slow" is under
-  8 Mbit/s or over 150 ms - and a Bluetooth network is slow by its nature, measured or not.
+  median round trip of five small commands and the best of up to three 256 KB streams. "Slow" is under
+  8 Mbit/s or over 150 ms - and a Bluetooth network is slow by its nature, measured or not. One look is
+  never a verdict: a first one is provisional and is repeated after twenty seconds, a verdict changes
+  only when two looks in a row say so, a settled one is looked at again every five minutes while the
+  phone is the one in use, a failed measuring is tried again, older samples decay, and a changed link
+  measures anew. **Measure again** and **treat as fast** (not for a Bluetooth network) are on the phone's
+  row in the Wi-Fi window.
+- **Times** are the phone's own: a slow phone's calls are allowed three times as long (more under 1 Mbit/s),
+  never anybody else's - not another phone's, not the adb server's own probes - and never twice over. The
+  companion's heartbeat, its input expiry, the live view's staleness, the Fetch APK waits stretch the same
+  way, and a big transfer on the same wire does not close the companion's session: a late answer while
+  other streams of the phone move bytes is a busy link, not a dead one.
 - **The header** says how the phone is connected: *USB*, *Wi-Fi*, *Bluetooth network*, *Phone hotspot*,
   with ", slow link" where it is.
 - **The live view** starts small (720 pixels, up to 10 pictures a second, 0.6 Mbit/s; screenshots no
@@ -132,22 +156,23 @@ link yet.**
 |---|---|---|---|---|---|
 | Files: list, pull, push, move, edit | works | works | works | slow: big jobs asked first | yes (push, pull) |
 | Phone to phone (through this computer) | works | works | works | slow: both legs; asked first | by reading |
-| Backup and restore, exports, call log | works | works | works | slow: a line before | by reading |
-| Apps: list, uninstall, install, Fetch APK | works | works | works | slow: a line before install | by reading |
+| Backup and restore, exports, call log | works | works | works | slow: a line before | yes (a 2,000-message restore) |
+| Apps: list, uninstall, install, Fetch APK | works | works | works | slow: a line before install | yes (Fetch APK with the real times) |
 | Terminal (PTY), shell, App shell | works | works | works | works (each key a round trip) | yes (PTY) |
 | Logcat, Device info, Network, Certificates, Health | works | works | works | works (large dumps slow) | yes (info, shell) |
 | Messages, messengers, calls, contacts (companion) | works | works | works | works (small calls) | by reading |
 | Screen: companion live view (JPEG, H.264) | works | works | works | slow: starts small | yes |
 | Screen: ADB fast mode (60 fps helper) | works | works | works | not suited: warns, adapts down | by reading |
-| Camera mirror, app window | works | works | works | slow: asks for little | yes (camera) |
-| HID keyboard and gamepad (uhid) | works | works | works | works (reports are small) | by reading |
+| Camera mirror, app window | works | works | works | slow: asks for little | yes (camera, two app windows) |
+| HID keyboard and gamepad (uhid) | works | works | works | works (reports are small) | yes |
 | Modem/AT tab (the phone's modem through its shell) | works | works | works | works | by reading |
 | Local cache, several phones | works | works | works | works | by reading |
-| Quick switches, screen off, wake/unlock | works | works | works | works; Bluetooth/airplane locked | yes (the lock) |
-| Bug report | works | works | works | slow: a line before | by reading |
+| Quick switches, screen off, wake/unlock | works | works | works | works; Bluetooth/airplane locked; read several at a time | yes (the lock, the switches) |
+| Bug report | works | works | works | slow: a line before | yes (1 MB through the shared wire) |
 | Companion install and update | works | works | works | slow | by reading |
 | Restart (system) | works | works | works | works: the phone leaves; Wireless debugging is off after a restart | by reading |
 | Restart into bootloader, fastbootd, recovery, sideload | works | **USB only** | **USB only** | **USB only** | yes |
+| The boot and root wizards (Boot and root tab) | works | **USB only** (said at the top) | **USB only** | **USB only** | yes (the banner) |
 | Fastboot tab, bootloader unlock/flash, the root wizard's fastboot steps | works | **USB only** | **USB only** | **USB only** | by reading |
 
 "USB only" is said in words ("Needs a USB cable: this phone is connected over the network…"): those modes

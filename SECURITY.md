@@ -421,11 +421,54 @@ typed text, no file contents; the home folder is written as `~`.
   run by path, not by a shell, with the one argument `start-server`, the
   port as its only environment change, stdio on null and a 10 s deadline.
   `--no-adb-autostart` or the setting turns it off.
-- Over Wi-Fi with legacy `adb tcpip` / `adb connect`, everything - the
-  screen, SMS, typed text, the clipboard - crosses the network
-  unencrypted (the companion's protocol authenticates, it does not
-  encrypt). Wireless debugging with pairing (Android 11+) is TLS; USB
-  never leaves the cable.
+- **What kind of connection it is.** The adb server does not say: a
+  wireless-debugging phone it connected itself is listed as
+  `adb-<serial>-<random>._adb-tls-connect._tcp` (TLS), but `adb connect
+  ip:port` lists `ip:port` whether the port is wireless debugging's (TLS,
+  upgraded inside the transport, invisible in the list) or `adb tcpip`'s
+  (plaintext). The program calls a network transport TLS only when
+  something proves it - the service name, or the server's mDNS announcing
+  that very address as `_adb-tls-connect` - and **plaintext otherwise**
+  (src/linksec.rs). A plaintext connection shows "not encrypted" in every
+  phone's header and list, and each tab that carries private data (the
+  screen, typing and the PIN, Messages, Files, backup, installs, the shell)
+  asks once per phone and session before it opens.
+- **What TLS does and does not give.** Wireless debugging encrypts, and
+  the phone checks this computer's certificate (pinned at pairing). The
+  adb server does not pin the phone's: a TLS transport hides the traffic
+  and keeps a stranger from using the phone, but it does not prove to this
+  computer that the other end is its phone (docs/PHONES.md; this could
+  not be re-checked against platform-tools where this was written - the
+  documentation and the adb source are the evidence). A serial number is
+  public and the hash of an Android ID is something any host that ever
+  had a session with the phone knows: they are a consistency check
+  against a look-alike, **not an authentication**, and a relay on the
+  path (an ARP spoof on a hotspot, a rogue router) passes them. A
+  transport that has not passed even that - a typed address, a first
+  contact - is shown "not verified" and never changes, or is taken for, a
+  remembered phone.
+- **The companion's own key** is the authentication that works on any
+  transport. The phone's companion holds an ECDSA key in the Android
+  Keystore; this program holds one per installation; at a pairing over a
+  cable or TLS a six-digit number is shown on both screens and confirmed
+  on both, and each side pins the other's public key. Every later session
+  runs an authenticated ECDH exchange signed by both keys over the whole
+  transcript, and everything after it is AES-256-GCM sealed (docs/
+  COMPANION.md, "Authenticated channel"). The companion's token alone
+  proves nothing on a plaintext connection - `am startservice --es token`
+  crosses it in the clear - which is why the older sentence "the
+  companion's protocol authenticates" was wrong for `adb tcpip`: without a
+  pinned key it authenticates the token, not the phone. A phone with a
+  pinned key whose companion does not prove it is never talked to.
+  Not covered yet: ADB itself (files, the shell, installs, the PIN dialog's
+  `input`), and the helper jars of the fast mode and the views, which keep
+  their own sockets - they stay readable on a plaintext connection.
+- Over a Bluetooth network the phone's link-layer address (its Bluetooth
+  address, shown by the neighbour table) is kept and held to; on any
+  network the gateway's, the Wi-Fi's name and the prefix are kept as
+  hashes, and a remembered address is tried by itself only there.
+  Wireless debugging with pairing (Android 11+) is TLS; USB never leaves
+  the cable.
 - An APK installed from the phone's shared storage is checked by its
   size, then read by Android's installer: an app with storage access
   could swap the file in between. Android's signature rules limit what a

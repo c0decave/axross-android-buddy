@@ -1044,10 +1044,21 @@ pub fn back_to_usb(jobs: &Jobs, adb: Adb, key: DeviceKey) {
 
 /// A Wi-Fi phone's signal (opened phones only).
 pub fn signal(jobs: &Jobs, key: DeviceKey, dev: Device) {
-    jobs.spawn("wifi-signal", move |jobs| {
-        let rssi = buddy_device::wifi::rssi(&dev).ok().flatten();
-        send(jobs, WifiEvent::Signal { key, rssi }, None);
-    });
+    let aborted = key.clone();
+    jobs.spawn_or(
+        "wifi-signal",
+        move |jobs| {
+            let rssi = buddy_device::wifi::rssi(&dev).ok().flatten();
+            send(jobs, WifiEvent::Signal { key, rssi }, None);
+        },
+        // (a read that panicked or never ran: the next may start)
+        move |jobs| {
+            jobs.post(Event::Wifi(WifiEvent::Signal {
+                key: aborted,
+                rssi: None,
+            }));
+        },
+    );
 }
 
 /// Whether a transport is a network one.
@@ -1202,6 +1213,55 @@ mod tests {
         for no in ["8.8.8.8", "93.184.216.34", "100.128.0.1", "2001:db8::1"] {
             assert!(!plausible_peer(no.parse().unwrap()), "{no}");
         }
+    }
+
+    /// N5: a try gets what is left of the time and no more, whatever the
+    /// link's factor stretches its calls to.
+    #[test]
+    fn a_try_is_over_when_the_time_is_even_on_a_slow_link() {
+        buddy_adb::ctl::set_link_factor("192.168.44.1:5555", 6);
+        let factor = buddy_adb::ctl::link_factor("192.168.44.1:5555");
+        let end = Instant::now() + Duration::from_secs(2);
+        let left = within_scope(&Cancel::new(), end, || {
+            Ctl::timeout(Duration::from_secs(20))
+                .for_link(factor)
+                .remaining()
+                .unwrap()
+        });
+        assert!(left <= Duration::from_secs(2), "{left:?}");
+        // outside the scope the same call is the stretched one
+        let free = Ctl::timeout(Duration::from_secs(20))
+            .for_link(factor)
+            .remaining()
+            .unwrap();
+        assert!(free > Duration::from_secs(100), "{free:?}");
+        buddy_adb::ctl::set_link_factor("192.168.44.1:5555", 1);
+    }
+
+    #[test]
+    fn known_phones_keep_networks_as_hashes_and_a_bluetooth_address() {
+        let mut k = KnownPhone {
+            serial: "R58M12345".into(),
+            nets: vec!["a".repeat(64)],
+            bt_addr: Some("a4:c3:f0:11:22:33".into()),
+            ..Default::default()
+        };
+        assert!(k.valid());
+        k.nets = vec!["not a hash".into()];
+        assert!(!k.valid());
+        k.nets = vec!["b".repeat(64); MAX_NETS + 1];
+        assert!(!k.valid());
+        k.nets = Vec::new();
+        k.bt_addr = Some("A4-C3-F0-11-22-33".into());
+        assert!(!k.valid(), "only the clean form is kept");
+        // what a click is held to, and what an automatic try is held to
+        let k = KnownPhone {
+            serial: "R58M12345".into(),
+            nets: vec!["c".repeat(64)],
+            ..Default::default()
+        };
+        assert!(k.expect(true).nets.is_empty());
+        assert_eq!(k.expect(false).nets.len(), 1);
     }
 
     #[test]

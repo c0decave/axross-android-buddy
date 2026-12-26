@@ -81,6 +81,12 @@ connections): the program puts nothing on the network itself, and all of it runs
   own computer, use trusted networks, prefer Wireless debugging (encrypted).
 - **Known phones** are remembered in `settings.json` by wireless-debugging ID (`adb-<serial>-<random>`)
   or, for `adb tcpip`, by serial - never by address alone, never with a code or password.
+  - A phone is **verified** when it passed that check against what was remembered, or you brought it
+    here with a cable or a pairing code. A typed address and a first contact are **not verified**
+    (shown so): they never change, or are taken for, a remembered phone - not its address, not its
+    `adb tcpip` mark. A remembered phone without an Android ID hash asks you before it takes the first
+    claimant's. What authenticates a phone for real is the companion's pinned key
+    ([COMPANION](COMPANION.md#authenticated-channel)).
   - **Connect** finds it by ID via mDNS (`_adb-tls-connect._tcp`), else at its last address. What
     answers must give the remembered serial (an empty answer is another phone) **and** the hash of the
     Android ID taken at the first connect (`proof` in `settings.json`: a hash, never the ID), and must

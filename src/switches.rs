@@ -245,7 +245,8 @@ pub struct Change {
 /// The phone's connection runs over the network (wireless debugging):
 /// Wi-Fi and airplane mode would cut it.
 pub fn over_network(serial: &str) -> bool {
-    serial.contains(':') || serial.contains("._adb-tls-")
+    // (a serial with a colon that is no address is a USB serial)
+    buddy_adb::wifi::is_wireless_serial(serial)
 }
 
 /// The transports that run over the phone's Bluetooth tethering (set by
@@ -693,6 +694,9 @@ pub fn locked(sw: &Switch, sdk: u32, serial: &str) -> Option<String> {
     None
 }
 
+/// How many switches are read at once.
+const READ_PARALLEL: usize = 5;
+
 /// Every switch read (each on its own: one that fails is said, the others
 /// shown), the journal's entries for this phone too.
 // gui-worker: the switches' worker
@@ -703,13 +707,42 @@ pub fn read_all(dev: &Device, serial: &str, journal: &Path) -> Result<Snapshot, 
         ..Default::default()
     };
     snap.density_physical = read_density(dev).ok().map(|(p, _)| p);
-    for sw in SWITCHES {
-        let v = read_raw(dev, sw.id).map(|raw| {
-            let mut c = current(sw.id, &raw);
-            c.locked = locked(sw, sdk, serial);
-            c
-        });
-        snap.values.insert(sw.id, v);
+    // (each switch is a round trip to the phone: about twenty in a row were
+    // seconds on a Bluetooth link. They are independent, so several go at
+    // once - the latency is paid together, not one after another - review
+    // net-1, the Tools tab over a slow link)
+    let scope = buddy_adb::ctl::current_scope();
+    let results: Vec<(&'static str, Result<Current, String>)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..READ_PARALLEL)
+            .map(|lane| {
+                let scope = scope.clone();
+                sc.spawn(move || {
+                    let mut out = Vec::new();
+                    let mut work = || {
+                        for sw in SWITCHES.iter().skip(lane).step_by(READ_PARALLEL) {
+                            let v = read_raw(dev, sw.id).map(|raw| {
+                                let mut c = current(sw.id, &raw);
+                                c.locked = locked(sw, sdk, serial);
+                                c
+                            });
+                            out.push((sw.id, v));
+                        }
+                    };
+                    match scope {
+                        Some(s) => buddy_adb::ctl::with_scope(s, work),
+                        None => work(),
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    for (id, v) in results {
+        snap.values.insert(id, v);
     }
     match Journal::load(journal) {
         Ok(j) => {

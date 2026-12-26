@@ -48,6 +48,14 @@ pub struct NetPanel {
     /// A phone's measured link (None: the measurement did not work).
     pub quality: HashMap<DeviceKey, Option<Quality>>,
     measuring: HashSet<DeviceKey>,
+    /// What was measured of each phone, with the verdict and when to look
+    /// again (review net-1 N7).
+    stats: HashMap<DeviceKey, netlink::Stats>,
+    /// The kind of link each phone was measured on: a change measures anew.
+    measured_on: HashMap<DeviceKey, LinkKind>,
+    /// Phones the user said are fast ("Treat as fast"): never slow by a
+    /// measurement - except a Bluetooth network, which is slow by nature.
+    fast_anyway: HashSet<String>,
     /// Network transports a reading was asked for.
     seen: HashSet<String>,
     auto_done: bool,
@@ -103,10 +111,16 @@ pub fn note(app: &App, key: &DeviceKey) -> Option<LinkNote> {
     if !crate::wifi::is_wireless(&key.serial) {
         return None;
     }
-    Some(LinkNote {
-        kind: kind_of(app, &key.serial),
-        quality: app.netlink.quality.get(key).copied().flatten(),
-    })
+    let kind = kind_of(app, &key.serial);
+    let mut quality = app.netlink.quality.get(key).copied().flatten();
+    // (the user's word that this link is fine - not for a Bluetooth network)
+    if kind != LinkKind::BluetoothNet && app.netlink.fast_anyway.contains(&key.serial) {
+        quality = Some(Quality {
+            verdict: Some(false),
+            ..quality.unwrap_or(Quality::sample(0, None))
+        });
+    }
+    Some(LinkNote { kind, quality })
 }
 
 /// The link as the phone's header says it: "USB", "Wi-Fi", "Bluetooth
@@ -140,6 +154,29 @@ pub fn label(app: &App, serial: &str) -> String {
         t.push_str(", not verified");
     }
     t
+}
+
+/// "Measure again": the link of this phone looked at anew now.
+pub fn remeasure(app: &mut App, key: &DeviceKey) {
+    if let Some(st) = app.netlink.stats.get_mut(key) {
+        st.again(Instant::now());
+    }
+    app.netlink.quality.remove(key);
+}
+
+/// "Treat as fast" (or not): the user's word over the measuring, for a link
+/// that is not a Bluetooth network.
+pub fn treat_as_fast(app: &mut App, serial: &str, on: bool) {
+    if on {
+        app.netlink.fast_anyway.insert(serial.to_owned());
+    } else {
+        app.netlink.fast_anyway.remove(serial);
+    }
+}
+
+/// Whether the user said this phone's link is fine.
+pub fn is_fast_anyway(app: &App, serial: &str) -> bool {
+    app.netlink.fast_anyway.contains(serial)
 }
 
 /// Starts a reading of this computer's network (on a worker).
@@ -185,8 +222,23 @@ pub fn event(app: &mut App, ev: NetEvent) {
         }
         NetEvent::Measured { key, result } => {
             app.netlink.measuring.remove(&key);
-            // (a failed measurement is not asked for again)
-            app.netlink.quality.insert(key, result.ok());
+            let now = Instant::now();
+            let st = app
+                .netlink
+                .stats
+                .entry(key.clone())
+                .or_insert_with(|| netlink::Stats::new(now));
+            match result {
+                Ok(q) => {
+                    // (one sample is no verdict: several, and two looks in a
+                    // row to change one)
+                    let smoothed = st.add(now, q);
+                    app.netlink.quality.insert(key, Some(smoothed));
+                }
+                // (a failed measuring says nothing about the link: what was
+                // known stands, and it is tried again later)
+                Err(_) => st.failed(now),
+            }
         }
         NetEvent::Connected { seq, link, result } => connected(app, seq, link, result, false),
         NetEvent::Tcpip { seq, link, result } => connected(app, seq, link, result, true),
@@ -272,13 +324,34 @@ pub fn logic(app: &mut App) {
         let listed: HashSet<&String> = app.devices.iter().map(|e| &e.serial).collect();
         app.netlink.seen.retain(|s| listed.contains(s));
     }
-    // measure opened network phones once
+    // measure opened network phones: at first, again after a provisional
+    // verdict, now and then while the phone is the one in use, after a
+    // failure, and when its kind of link changed (review net-1 N7)
+    let now = Instant::now();
     let mut start = Vec::new();
-    for s in app.sessions.values() {
-        if !crate::wifi::is_wireless(&s.key.serial)
-            || app.netlink.quality.contains_key(&s.key)
-            || app.netlink.measuring.contains(&s.key)
+    let keys: Vec<DeviceKey> = app.sessions.keys().cloned().collect();
+    for k in &keys {
+        let kind = kind_of(app, &k.serial);
+        if app.netlink.measured_on.get(k).is_some_and(|m| *m != kind)
+            && let Some(st) = app.netlink.stats.get_mut(k)
         {
+            st.again(now);
+        }
+        app.netlink.measured_on.insert(k.clone(), kind);
+    }
+    for s in app.sessions.values() {
+        if !crate::wifi::is_wireless(&s.key.serial) || app.netlink.measuring.contains(&s.key) {
+            continue;
+        }
+        let first = !app.netlink.stats.contains_key(&s.key);
+        let due = app.netlink.stats.get(&s.key).is_none_or(|st| st.due(now));
+        // (a settled one is looked at again only while it is the phone in use)
+        let settled = app
+            .netlink
+            .stats
+            .get(&s.key)
+            .is_some_and(|st| st.verdict.is_some_and(|(_, ok)| ok));
+        if !due || (settled && !first && app.selected.as_ref() != Some(&s.key)) {
             continue;
         }
         if let Some(d) = s.ready() {
@@ -288,6 +361,19 @@ pub fn logic(app: &mut App) {
     for (k, d) in start {
         app.netlink.measuring.insert(k.clone());
         netlink::measure(&app.jobs, k, d);
+    }
+    // (a phone that left takes its measuring with it)
+    if app.netlink.stats.len() > 64 {
+        let live: HashSet<&DeviceKey> = app.sessions.keys().collect();
+        app.netlink.stats.retain(|k, _| live.contains(k));
+        app.netlink.measured_on.retain(|k, _| live.contains(k));
+        app.netlink.quality.retain(|k, _| live.contains(k));
+    }
+    if let Some(next) = app.netlink.stats.values().map(|s| s.next_at).min() {
+        app.ctx.request_repaint_after(
+            next.saturating_duration_since(now)
+                .max(Duration::from_secs(1)),
+        );
     }
     // the phones on a Bluetooth network: their switches for Bluetooth and
     // airplane mode would cut the link

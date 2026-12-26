@@ -665,6 +665,15 @@ impl BootUi {
         pc_dir: &Path,
         ask: &mut AskOut,
     ) {
+        // (said up front, before a step is taken: every wizard here ends in
+        // a restart into a mode with no network - review net-1, wizards)
+        if let Some(why) = crate::netlink::usb_only(
+            &key.serial,
+            "the bootloader, fastboot, recovery, sideload and root wizards",
+        ) {
+            crate::ui::kit::banner(ui, crate::ui::kit::Banner::Warn, &why, &[], false);
+            ui.add_space(4.0);
+        }
         if self.wizard.as_ref().is_none_or(|w| w.serial != key.serial) {
             if let Some(w) = &self.wizard {
                 ui.label(format!(

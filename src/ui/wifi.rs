@@ -1306,6 +1306,10 @@ fn signal_tick(app: &mut App, now: Instant) {
 pub enum RowAction {
     Disconnect(String),
     BackToUsb(DeviceKey),
+    /// Look at this phone's link again (review net-1 N7).
+    Measure(DeviceKey),
+    /// Take this phone's link for fast (or not).
+    TreatFast(String, bool),
 }
 
 pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
@@ -1354,6 +1358,23 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
             {
                 act = Some(RowAction::Disconnect(e.serial.clone()));
             }
+            if e.state.usable() {
+                if ui
+                    .button(RichText::new("Measure again").small())
+                    .on_hover_text("Looks at this phone's link (round trip and speed) anew: a link that was judged slow by one unlucky look is judged again")
+                    .clicked()
+                {
+                    act = Some(RowAction::Measure(key.clone()));
+                }
+                let mut fast = super::netlink::is_fast_anyway(app, &e.serial);
+                if ui
+                    .checkbox(&mut fast, RichText::new("treat as fast").small())
+                    .on_hover_text("Your word over the measuring: the live view and transfers are not slowed. Not for a Bluetooth network, which is slow by its nature.")
+                    .changed()
+                {
+                    act = Some(RowAction::TreatFast(e.serial.clone(), fast));
+                }
+            }
             if tcpip
                 && e.state.usable()
                 && ui
@@ -1398,8 +1419,10 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
 /// Applies a row's action.
 pub fn row_action(app: &mut App, a: RowAction) {
     // (a reconnect in flight must not bring back what the user lets go)
-    app.wifi.reconnect_cancel.cancel();
-    app.wifi.reconnect_cancel = Cancel::new();
+    if matches!(a, RowAction::Disconnect(_) | RowAction::BackToUsb(_)) {
+        app.wifi.reconnect_cancel.cancel();
+        app.wifi.reconnect_cancel = Cancel::new();
+    }
     match a {
         RowAction::Disconnect(serial) => {
             let entry = app.devices.iter().find(|e| e.serial == serial).cloned();
@@ -1417,6 +1440,8 @@ pub fn row_action(app: &mut App, a: RowAction) {
             app.wifi.disconnecting.insert(serial.clone());
             wifi::disconnect(&app.jobs, app.adb.clone(), serial);
         }
+        RowAction::Measure(key) => super::netlink::remeasure(app, &key),
+        RowAction::TreatFast(serial, on) => super::netlink::treat_as_fast(app, &serial, on),
         RowAction::BackToUsb(key) => {
             // (it stops listening on the network: nothing to reconnect)
             if let Some(id) = app

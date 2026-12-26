@@ -7,6 +7,36 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Network mode, review round 1 (identity, encryption, authentication, time)
+
+- **Identity (N1, N2, N9, N12, N13):** a typed or announced address that claims a known phone's serial no
+  longer changes the known phone (address, model, `adb tcpip` mark) and is not taken for it; it is "not
+  verified" in the header and the list. A legacy entry without an Android ID hash asks "Is this your
+  phone?" with what answered. Twins, the selection's follow and "same phone" need verified transports.
+  Something else at a remembered address stops the automatic reconnect there.
+- **Encryption is told by its proof (N3):** a network transport is TLS only when its service name or the
+  server's mDNS says so, and **plaintext otherwise**; every phone's header says "not encrypted" and the tabs
+  with private data ask once per phone and session. Hostile or unknown means plaintext.
+- **Authentication (N4):** the companion's pinned key - Keystore ECDSA on the phone, one key per
+  installation here, a number on both screens at pairing over a cable or TLS - an authenticated ECDH
+  exchange and AES-256-GCM sealed frames on every later session; a pinned phone that does not prove it is
+  never talked to. The phone's side is written (companion branch `net1-secure-channel`) but **not compiled
+  or run**. A Bluetooth peer's address is held to. SECURITY.md no longer says the companion's protocol
+  authenticates on `adb tcpip`.
+- **Time (N5):** the factor is per transport - a slow phone stretches its own calls only, once, never the
+  server's probes - the tcpip loops end at one deadline, the companion's ping, input expiry, the live view's
+  heartbeat and the Fetch APK waits scale with the phone's link, a big transfer does not close the
+  companion's session.
+- **Networks (N6, N11):** told by the gateway's link-layer address, the Wi-Fi's name and the prefix (hashes);
+  a connect reads the network anew.
+- **Link measuring (N7):** 256 KB, best of three, several looks, hysteresis, decay, re-measuring, "Measure
+  again" and "treat as fast".
+- **Windows (N8, N10):** read from PowerShell's cmdlets as JSON (no label, no language); the old reading only
+  as a fallback; an adapter is never kinded by what DHCP says; every system tool by absolute path.
+- **Features (N14 and the matrix):** the Tools tab reads its switches several at a time; the boot and root
+  wizards say "USB only" at the top; Cancel on every busy line; tests over an `ip:port` Bluetooth-like
+  link with one wire per phone for HID, app windows, the bug report, a 2,000-message restore and Fetch APK.
+
 ### No shared Wi-Fi: the phone's own network
 
 - **Connect over Wi-Fi… → No shared Wi-Fi?:** ADB through the phone's **Bluetooth tethering** (PAN) or its

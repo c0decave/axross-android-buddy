@@ -6,7 +6,8 @@ clipboard and notifications need the axross companion app (0.4.1) on the phone.
 ## Contents
 
 [Getting it on the phone](#getting-it-on-the-phone) · [Turning it on](#turning-it-on) ·
-[Companion updates](#companion-updates) · [The Companion tab](#the-companion-tab)
+[Companion updates](#companion-updates) · [The Companion tab](#the-companion-tab) ·
+[Authenticated channel](#authenticated-channel)
 
 ## Getting it on the phone
 
@@ -87,3 +88,37 @@ action runs on a worker.
 | Android permissions | READ_SMS, SEND_SMS, RECEIVE_SMS, READ_CONTACTS, READ_PHONE_STATE, POST_NOTIFICATIONS as `dumpsys package` reads them, with **Grant over ADB** (on that click) and, on Android 13+, the "Allow restricted settings" hint (an install from this tab is not restricted) |
 | Services | accessibility service (for remote control), notification listener, battery-optimisation exemption, default SMS app - each with **Open the settings page on the phone** (Accessibility; Notification access from 4.3; Battery optimisation from 6.0; Default apps from 7.0, Wireless & networks on 4.4-6.0) |
 | Diagnostics | **Test the connection** (start with a new token, handshake, `hello`, close), the open sessions, **Copy diagnostics** (versions, revision, capabilities, switches, permissions, services - no serial, number, name or other app) |
+
+## Authenticated channel
+
+Over a connection that is not encrypted (`adb tcpip`, or an `ip:port` nothing shows to be Wireless
+debugging) the companion's token is handed over in the clear - `am startservice --es token` crosses the
+adb connection - so the handshake proves only that a peer saw the token: a relay or a fake adbd can play
+the companion, and what is typed or shown through it is readable. A key pair on each side fixes that,
+once it is paired:
+
+- **The phone's key** lives in the Android Keystore (ECDSA P-256; StrongBox where the phone has it) and
+  never leaves it. **This program's key** is one per installation, `companion-key.pk8` beside the settings
+  (0600, like ADB's own key). Only public keys are exchanged and kept.
+- **Pairing** (Companion tab → *Authenticated channel* → *Pair the companion's key*), once, over a cable or
+  Wireless debugging - it is refused on a plaintext connection: the phone shows a six-digit number and so
+  does this window; you compare them, say *They match* here and on the phone's notification. Each side then
+  keeps the other's public key (this program: `companion_pins` in the settings; the phone: its private
+  preferences). A relay in the middle would have to give each side a key of its own, so the numbers would
+  differ. Three pairings that end in no or silence lock the phone's door for ten minutes.
+- **Every session** of a phone that has a pinned key then runs an authenticated key exchange (ECDH P-256,
+  signed by both keys over the whole transcript: both handshake nonces, both ephemeral keys, a fresh
+  challenge, both public keys) and every later frame is AES-256-GCM sealed under a counter nonce. A
+  listener sees lengths; a relay cannot sign; a replayed or changed frame ends the session. Nothing else
+  changes for you: Messages, the live view through the companion and what you type through it go over it
+  unchanged.
+- **No downgrade.** A phone whose key is pinned is never talked to without the proof - not when its
+  companion stops offering the exchange, not when another key answers. Reinstalled companion: pair again.
+- **A transport whose companion proved the pinned key is verified**: the one thing here that is an
+  authentication of the phone, not a consistency check (serial and Android ID are, [PHONES](PHONES.md#wireless)).
+  Messages then open without the "not encrypted" question.
+- **Not covered yet:** ADB's own traffic (files, the shell, installs, the PIN dialog's `input`) stays
+  readable on a plaintext connection, and so do the fast mode's and the views' helper jars, which run on
+  sockets of their own: those tabs keep asking first. Needs a companion with the exchange (companion
+  branch `net1-secure-channel`, not released; Android 8+). Written from `protocol/fixtures/secure.json`,
+  which both programs compute.

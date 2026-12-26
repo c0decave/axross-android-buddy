@@ -39,8 +39,26 @@ pub const SLOW_KBIT_S: u32 = 8_000;
 pub const SLOW_RTT_MS: u32 = 150;
 /// A transfer of at least this many bytes is asked about on a slow link.
 pub const LARGE_TRANSFER: u64 = 20 << 20;
-/// What the throughput probe reads from the phone.
-pub const PROBE_BYTES: usize = 48 * 1024;
+/// What the throughput probe reads from the phone: enough that a fast link
+/// still takes longer than its own jitter (a shell's start-up is tens of
+/// milliseconds; 48 KB at 8 Mbit/s was 48 ms of signal - review net-1 N7).
+pub const PROBE_BYTES: usize = 256 * 1024;
+/// How many times the probe runs (the best is the link's: a slow start or a
+/// busy moment only ever lowers a sample). A first sample far above the slow
+/// mark ends the measuring early.
+pub const PROBE_SAMPLES: usize = 3;
+/// A sample this fast settles it (kbit/s): no second look.
+pub const CLEARLY_FAST_KBIT_S: u32 = 4 * SLOW_KBIT_S;
+/// A verdict is provisional until it was seen twice: looked at again after
+/// this long.
+pub const REMEASURE_PROVISIONAL: Duration = Duration::from_secs(20);
+/// A settled verdict is looked at again this often while the phone is used.
+pub const REMEASURE_EVERY: Duration = Duration::from_secs(300);
+/// A failed measurement is tried again after this long (doubling, to the
+/// settled interval).
+pub const REMEASURE_AFTER_FAILURE: Duration = Duration::from_secs(30);
+/// A sample older than this no longer counts.
+pub const SAMPLE_LIFETIME: Duration = Duration::from_secs(900);
 /// What a Bluetooth link is taken to manage until it was measured (B/s).
 pub const BT_GUESS_BYTES_S: u64 = 150_000;
 /// Time allowed is multiplied by this on a slow link.
@@ -54,11 +72,30 @@ pub struct Quality {
     /// The throughput of a shell stream in kbit/s (None: the probe did not
     /// run on this phone).
     pub kbit_s: Option<u32>,
+    /// What several samples came to, with a hysteresis (a link turns slow
+    /// or fast only when two looks in a row say so): None for one raw
+    /// sample.
+    pub verdict: Option<bool>,
 }
 
 impl Quality {
-    pub fn slow(&self) -> bool {
+    /// A raw sample.
+    pub fn sample(rtt_ms: u32, kbit_s: Option<u32>) -> Quality {
+        Quality {
+            rtt_ms,
+            kbit_s,
+            verdict: None,
+        }
+    }
+
+    /// What this one sample's numbers say.
+    pub fn slow_by_numbers(&self) -> bool {
         self.rtt_ms > SLOW_RTT_MS || self.kbit_s.is_some_and(|k| k < SLOW_KBIT_S)
+    }
+
+    /// The verdict where there is one, else the numbers'.
+    pub fn slow(&self) -> bool {
+        self.verdict.unwrap_or_else(|| self.slow_by_numbers())
     }
 
     /// "about 1.4 Mbit/s, 120 ms".
@@ -289,8 +326,10 @@ pub fn detect(jobs: &Jobs, seq: u64) {
 // --- measuring ----------------------------------------------------------------------------------
 
 /// The round trip and throughput through the phone's own shell: five small
-/// commands, then a stream of [`PROBE_BYTES`] zeros. Cheap (about 50 KB),
-/// and nothing of buddy's own on the network.
+/// commands (the median), then up to [`PROBE_SAMPLES`] streams of
+/// [`PROBE_BYTES`] zeros (the best). About 256-768 KB, nothing of buddy's
+/// own on the network. One sample is never a verdict: the window keeps
+/// several ([`Stats`]).
 // gui-worker: called from the net-measure job only
 pub fn measure_now(dev: &Device, cancel: &Cancel) -> Result<Quality, String> {
     let mut rtts = Vec::new();
@@ -306,31 +345,137 @@ pub fn measure_now(dev: &Device, cancel: &Cancel) -> Result<Quality, String> {
     }
     rtts.sort();
     let rtt = rtts[rtts.len() / 2];
-    let ctl = Ctl::timeout(Duration::from_secs(60)).with_cancel(cancel);
     let probe = Cmd::new("head")
         .lit("-c")
         .arg(&PROBE_BYTES.to_string())
         .map_err(|e| e.to_string())?
         .lit("/dev/zero");
-    let t = Instant::now();
-    let got = dev.exec(&probe, &ctl, PROBE_BYTES + 4096);
-    let took = t.elapsed();
-    let kbit_s = match got {
-        Ok(b) if b.len() == PROBE_BYTES => {
-            // (what the stream cost beyond one round trip)
-            let secs = took.saturating_sub(rtt).as_secs_f64().max(0.001);
-            Some(
-                ((PROBE_BYTES as f64 * 8.0 / 1000.0) / secs)
-                    .round()
-                    .min(u32::MAX as f64) as u32,
-            )
+    let mut best: Option<u32> = None;
+    for _ in 0..PROBE_SAMPLES {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
         }
-        _ => None,
-    };
-    Ok(Quality {
-        rtt_ms: rtt.as_millis().min(u32::MAX as u128) as u32,
-        kbit_s,
-    })
+        let ctl = Ctl::timeout(Duration::from_secs(90)).with_cancel(cancel);
+        let t = Instant::now();
+        let got = dev.exec(&probe, &ctl, PROBE_BYTES + 4096);
+        let took = t.elapsed();
+        match got {
+            Ok(b) if b.len() == PROBE_BYTES => {
+                // (what the stream cost beyond one round trip)
+                let secs = took.saturating_sub(rtt).as_secs_f64().max(0.001);
+                let k = ((PROBE_BYTES as f64 * 8.0 / 1000.0) / secs)
+                    .round()
+                    .min(u32::MAX as f64) as u32;
+                best = Some(best.map_or(k, |b| b.max(k)));
+                if best.is_some_and(|b| b >= CLEARLY_FAST_KBIT_S) {
+                    break;
+                }
+            }
+            // (a probe that did not run on this phone: no more tries)
+            _ => break,
+        }
+    }
+    Ok(Quality::sample(
+        rtt.as_millis().min(u32::MAX as u128) as u32,
+        best,
+    ))
+}
+
+/// What the window keeps of one phone's measuring (review net-1 N7): the
+/// recent samples, the verdict they came to and when to look again. A
+/// single sample sets a verdict only provisionally, and nothing is
+/// permanent: a slow phone is looked at again, a failed measuring is tried
+/// again, old samples are let go.
+#[derive(Clone, Debug)]
+pub struct Stats {
+    /// (when, the sample), oldest first, at most [`Stats::KEEP`].
+    pub samples: std::collections::VecDeque<(Instant, Quality)>,
+    /// The verdict: slow or not, and whether a second look agreed.
+    pub verdict: Option<(bool, bool)>,
+    pub next_at: Instant,
+    pub failures: u32,
+}
+
+impl Stats {
+    pub const KEEP: usize = 5;
+
+    pub fn new(now: Instant) -> Stats {
+        Stats {
+            samples: std::collections::VecDeque::new(),
+            verdict: None,
+            next_at: now,
+            failures: 0,
+        }
+    }
+
+    /// A sample came. Returns what the panes are to be told.
+    pub fn add(&mut self, now: Instant, q: Quality) -> Quality {
+        self.failures = 0;
+        // (old samples decay)
+        self.samples
+            .retain(|(t, _)| now.saturating_duration_since(*t) < SAMPLE_LIFETIME);
+        let slow_now = q.slow_by_numbers();
+        let previous = self.samples.back().map(|(_, p)| p.slow_by_numbers());
+        self.samples.push_back((now, q));
+        while self.samples.len() > Stats::KEEP {
+            self.samples.pop_front();
+        }
+        self.verdict = Some(match (self.verdict, previous) {
+            // the first look: provisional
+            (None, _) => (slow_now, false),
+            // a second look that agrees settles it
+            (Some((v, _)), _) if v == slow_now => (v, true),
+            // a verdict that was one look's is overturned by the next
+            (Some((_, false)), _) if self.samples.len() <= 2 => (slow_now, false),
+            // a change of verdict needs two looks in a row
+            (Some(_), Some(p)) if p == slow_now => (slow_now, true),
+            // one look that disagrees: the verdict stands, unsettled
+            (Some((v, _)), _) => (v, false),
+        });
+        self.next_at = now
+            + if self.verdict.is_some_and(|(_, settled)| settled) {
+                REMEASURE_EVERY
+            } else {
+                REMEASURE_PROVISIONAL
+            };
+        self.quality().expect("a sample was just added")
+    }
+
+    /// A measuring failed: not a verdict of any kind; tried again, later
+    /// each time.
+    pub fn failed(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        let wait = REMEASURE_AFTER_FAILURE * 2u32.saturating_pow(self.failures.min(4) - 1);
+        self.next_at = now + wait.min(REMEASURE_EVERY);
+    }
+
+    /// Look again now (the user's "Measure again", a changed link).
+    pub fn again(&mut self, now: Instant) {
+        self.samples.clear();
+        self.verdict = None;
+        self.failures = 0;
+        self.next_at = now;
+    }
+
+    pub fn due(&self, now: Instant) -> bool {
+        now >= self.next_at
+    }
+
+    /// The numbers and verdict as the panes use them: the median round trip
+    /// and the best throughput of the samples kept.
+    pub fn quality(&self) -> Option<Quality> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let mut rtts: Vec<u32> = self.samples.iter().map(|(_, q)| q.rtt_ms).collect();
+        rtts.sort_unstable();
+        let kbit = self.samples.iter().filter_map(|(_, q)| q.kbit_s).max();
+        Some(Quality {
+            rtt_ms: rtts[rtts.len() / 2],
+            kbit_s: kbit,
+            verdict: self.verdict.map(|(v, _)| v),
+        })
+    }
 }
 
 /// Measures an opened network phone once.
@@ -549,22 +694,118 @@ fn tcpip_now(
 mod tests {
     use super::*;
 
+    fn q(rtt: u32, kbit: u32) -> Quality {
+        Quality::sample(rtt, Some(kbit))
+    }
+
+    /// N7: one unlucky sample on a good link is a provisional verdict that
+    /// the next look overturns - and one lucky sample never settles a slow
+    /// one.
+    #[test]
+    fn one_sample_is_never_a_permanent_mark() {
+        let t0 = Instant::now();
+        let mut s = Stats::new(t0);
+        // the first look is slow (a jittery shell start-up on a fast link)
+        let first = s.add(t0, q(40, 5_000));
+        assert!(first.slow(), "provisional, but what the panes use");
+        assert_eq!(s.verdict, Some((true, false)));
+        assert!(!s.due(t0 + Duration::from_secs(19)));
+        assert!(s.due(t0 + REMEASURE_PROVISIONAL), "looked at again soon");
+        // the second look is fast: the verdict stays slow until two looks in a row say fast
+        let t1 = t0 + Duration::from_secs(20);
+        let second = s.add(t1, q(10, 90_000));
+        assert!(
+            !second.slow(),
+            "the second look overturns a provisional one: {second:?}"
+        );
+        // (the best throughput and the median round trip of what was seen)
+        assert_eq!(second.kbit_s, Some(90_000));
+        // a settled fast verdict does not turn slow on one bad look...
+        let t2 = t1 + Duration::from_secs(20);
+        let third = s.add(t2, q(12, 80_000));
+        assert!(!third.slow());
+        assert_eq!(s.verdict, Some((false, true)));
+        assert!(s.due(t2 + REMEASURE_EVERY));
+        let bad = s.add(t2 + REMEASURE_EVERY, q(400, 700));
+        assert!(!bad.slow(), "one bad look: the verdict stands");
+        assert_eq!(s.verdict, Some((false, false)), "but it is unsettled");
+        assert!(
+            s.due(t2 + REMEASURE_EVERY + REMEASURE_PROVISIONAL),
+            "and looked at again soon"
+        );
+        // ... two in a row do
+        let again = s.add(t2 + REMEASURE_EVERY + REMEASURE_PROVISIONAL, q(390, 800));
+        assert!(again.slow());
+        assert_eq!(s.verdict, Some((true, true)));
+    }
+
+    #[test]
+    fn a_failed_measuring_is_tried_again_and_says_nothing() {
+        let t0 = Instant::now();
+        let mut s = Stats::new(t0);
+        s.failed(t0);
+        assert!(s.verdict.is_none() && s.quality().is_none());
+        assert!(s.due(t0 + REMEASURE_AFTER_FAILURE));
+        assert!(!s.due(t0 + REMEASURE_AFTER_FAILURE / 2));
+        s.failed(t0 + REMEASURE_AFTER_FAILURE);
+        assert!(!s.due(t0 + REMEASURE_AFTER_FAILURE + REMEASURE_AFTER_FAILURE));
+        assert!(s.due(t0 + REMEASURE_AFTER_FAILURE * 3));
+        // many failures: never beyond the settled interval
+        for i in 0..20 {
+            s.failed(t0 + Duration::from_secs(i));
+        }
+        assert!(s.due(t0 + Duration::from_secs(20) + REMEASURE_EVERY));
+        // a failure after good samples keeps them
+        let mut s = Stats::new(t0);
+        s.add(t0, q(10, 90_000));
+        s.failed(t0);
+        assert_eq!(s.quality().unwrap().kbit_s, Some(90_000));
+    }
+
+    #[test]
+    fn old_samples_decay_and_again_forgets() {
+        let t0 = Instant::now();
+        let mut s = Stats::new(t0);
+        s.add(t0, q(300, 500));
+        let later = t0 + SAMPLE_LIFETIME + Duration::from_secs(1);
+        let fast = s.add(later, q(10, 90_000));
+        assert_eq!(s.samples.len(), 1, "the old slow sample is gone");
+        assert_eq!(fast.kbit_s, Some(90_000));
+        s.again(later);
+        assert!(s.verdict.is_none() && s.due(later));
+    }
+
+    #[test]
+    fn a_clearly_fast_link_needs_one_probe_only() {
+        // 256 KB at the "clearly fast" mark take 66 ms of signal: above it
+        // a second and third probe tell nothing new
+        assert!(CLEARLY_FAST_KBIT_S >= 4 * SLOW_KBIT_S);
+        assert!(
+            PROBE_BYTES >= 256 * 1024,
+            "enough bytes that jitter is not the signal"
+        );
+        assert_eq!(PROBE_SAMPLES, 3);
+    }
+
     #[test]
     fn slow_is_by_numbers_and_by_nature() {
         let fast = Quality {
             rtt_ms: 4,
             kbit_s: Some(200_000),
+            verdict: None,
         };
         let bt = Quality {
             rtt_ms: 90,
             kbit_s: Some(1_400),
+            verdict: None,
         };
         assert!(!fast.slow());
         assert!(bt.slow());
         assert!(
             Quality {
                 rtt_ms: 400,
-                kbit_s: None
+                kbit_s: None,
+                verdict: None
             }
             .slow(),
             "a long round trip alone is slow"
@@ -654,6 +895,7 @@ mod tests {
             quality: Some(Quality {
                 rtt_ms: 5,
                 kbit_s: Some(90_000),
+                verdict: None,
             }),
         };
         assert!(transfer_warning(500 << 20, false, &wifi).is_none());

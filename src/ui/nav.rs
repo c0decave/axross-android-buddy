@@ -675,7 +675,7 @@ fn switcher(app: &mut App, ui: &mut Ui) {
             let state = if !s.present {
                 "disconnected".to_owned()
             } else if s.entry.state.usable() {
-                via(&s.entry.serial).to_owned()
+                super::netlink::label(app, &s.entry.serial)
             } else {
                 s.entry.state.label().to_owned()
             };
@@ -807,7 +807,11 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
             ui,
             40.0,
             on,
-            &format!("{name}, {}, {}", via(&e.serial), e.state.label()),
+            &format!(
+                "{name}, {}, {}",
+                super::netlink::label(app, &e.serial),
+                e.state.label()
+            ),
         );
         let painter = ui.painter();
         kit::paint_icon(
@@ -824,7 +828,10 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
             p.ink,
         );
         let (st, colour) = if e.state.usable() {
-            (format!("{}, ready", via(&e.serial)), p.muted)
+            (
+                format!("{}, ready", super::netlink::label(app, &e.serial)),
+                p.muted,
+            )
         } else {
             (e.state.label().to_owned(), p.warn)
         };

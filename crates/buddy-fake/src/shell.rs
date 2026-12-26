@@ -520,6 +520,19 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             thread::sleep(Duration::from_secs_f64(secs.min(600.0)));
             Ok(0)
         }
+        // `head -c N /dev/zero`: N zero bytes (the link probe's stream)
+        "head" if args.len() == 3 && s(&args[0]) == "-c" && args[2].as_slice() == b"/dev/zero" => {
+            let mut left: usize = s(&args[1]).parse().unwrap_or(0).min(64 << 20);
+            let chunk = vec![0u8; 16 * 1024];
+            while left > 0 {
+                let n = left.min(chunk.len());
+                if sink.out(&chunk[..n]).is_err() {
+                    break;
+                }
+                left -= n;
+            }
+            Ok(0)
+        }
         "yes" => {
             let chunk = b"y\n".repeat(32 * 1024);
             loop {

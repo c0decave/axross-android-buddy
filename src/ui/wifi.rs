@@ -21,10 +21,19 @@ pub enum WifiTab {
     Code,
     Known,
     Tcpip,
+    /// Through the phone's own network: Bluetooth tethering or its hotspot
+    /// (ui::netlink).
+    NoWifi,
 }
 
 impl WifiTab {
-    pub const ALL: [WifiTab; 4] = [WifiTab::Qr, WifiTab::Code, WifiTab::Known, WifiTab::Tcpip];
+    pub const ALL: [WifiTab; 5] = [
+        WifiTab::Qr,
+        WifiTab::Code,
+        WifiTab::Known,
+        WifiTab::Tcpip,
+        WifiTab::NoWifi,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -32,6 +41,7 @@ impl WifiTab {
             WifiTab::Code => "Pairing code",
             WifiTab::Known => "Known phones",
             WifiTab::Tcpip => "Older phones (adb tcpip)",
+            WifiTab::NoWifi => "No shared Wi-Fi?",
         }
     }
 }
@@ -173,9 +183,14 @@ fn wipe(s: &mut String) {
 }
 
 impl WifiPanel {
-    fn next_seq(&mut self) -> u64 {
+    pub(crate) fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
+    }
+
+    /// What this opening of the window's connects run under.
+    pub(crate) fn jobs_cancel(&self) -> &Cancel {
+        &self.jobs_cancel
     }
 
     /// The reconnect watch of a known phone (for the tests: whether a drop
@@ -298,7 +313,7 @@ fn known_of<'a>(app: &'a App, e: &DeviceEntry) -> Option<&'a KnownPhone> {
 }
 
 /// A phone reached: remembered (by GUID or serial), watched for drops.
-fn remember(app: &mut App, r: &Reached, tcpip: bool) {
+pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool) {
     app.wifi.origin.insert(
         r.serial.clone(),
         Origin {
@@ -358,7 +373,7 @@ fn remember(app: &mut App, r: &Reached, tcpip: bool) {
     w.backoff.up();
 }
 
-fn said(app: &mut App, text: impl Into<String>, error: bool) {
+pub(crate) fn said(app: &mut App, text: impl Into<String>, error: bool) {
     app.wifi.status = Some((text.into(), error));
 }
 
@@ -538,7 +553,7 @@ fn connected(app: &mut App, seq: u64, result: Result<Reached, String>, tcpip: bo
 /// Wi-Fi under another serial (a new address): the selection follows it,
 /// as for a replug (chaos BUG-10) - its identity is checked once opened
 /// (App::follow_up). (The device list does the same when it comes after.)
-fn follow(app: &mut App, serial: &str) {
+pub(crate) fn follow(app: &mut App, serial: &str) {
     let Some(sel) = app.selected.clone() else {
         return;
     };
@@ -1042,6 +1057,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     WifiTab::Code => code_tab(app, ui),
                     WifiTab::Known => known_tab(app, ui),
                     WifiTab::Tcpip => tcpip_tab(app, ui),
+                    WifiTab::NoWifi => super::netlink::section(app, ui),
                 });
             ui.separator();
             if let Some((_, what, since)) = &app.wifi.busy {

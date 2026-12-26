@@ -50,6 +50,7 @@ pub mod modem;
 pub mod motion;
 pub mod multi;
 pub mod namepattern;
+pub mod netlink;
 pub mod openh264_get;
 pub mod ops;
 pub mod playstore;

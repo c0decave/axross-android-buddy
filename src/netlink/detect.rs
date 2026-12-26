@@ -27,6 +27,16 @@ pub enum LinkKind {
 }
 
 impl LinkKind {
+    /// "the Bluetooth network", "the phone's hotspot": for "through ...".
+    pub fn through(self) -> &'static str {
+        match self {
+            LinkKind::Usb => "the cable",
+            LinkKind::Wifi => "Wi-Fi",
+            LinkKind::BluetoothNet => "the Bluetooth network",
+            LinkKind::Hotspot => "the phone's hotspot",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             LinkKind::Usb => "USB",
@@ -156,7 +166,11 @@ pub fn analyze(snap: &Snapshot) -> Detection {
     let mut candidates = Vec::new();
     let mut problems = Vec::new();
     for iface in &snap.ifaces {
-        let routes: Vec<&Route> = snap.routes.iter().filter(|r| r.iface == iface.name).collect();
+        let routes: Vec<&Route> = snap
+            .routes
+            .iter()
+            .filter(|r| r.iface == iface.name)
+            .collect();
         let gateway = routes
             .iter()
             .find(|r| r.is_default())
@@ -236,7 +250,9 @@ fn bluetooth(
         shown(iface)
     )];
     if usual {
-        reasons.push("its network is 192.168.44.x, the one Android's Bluetooth tethering makes".into());
+        reasons.push(
+            "its network is 192.168.44.x, the one Android's Bluetooth tethering makes".into(),
+        );
     } else {
         reasons.push(
             "its network is not 192.168.44.x, which is Android's usual for Bluetooth tethering - it may be another device's"
@@ -245,7 +261,9 @@ fn bluetooth(
     }
     match (gateway, is_gw) {
         (Some(g), _) => {
-            reasons.push(format!("its default gateway is {g}: the device that shares its network"));
+            reasons.push(format!(
+                "its default gateway is {g}: the device that shares its network"
+            ));
             if iface.gateway_serves {
                 reasons.push("the gateway is also the DHCP and DNS server, as a phone's is".into());
             }
@@ -295,7 +313,8 @@ fn hotspot(
     let (confidence, phone, is_gw, what);
     if let Some((n, _, name)) = known {
         what = name.to_owned();
-        let at_first = gateway == Some(first_host(n)) || gateway.is_some_and(|g| g == first_host(n));
+        let at_first =
+            gateway == Some(first_host(n)) || gateway.is_some_and(|g| g == first_host(n));
         reasons.push(format!("the network is {name}"));
         if wifi {
             reasons.push(format!("{} is a Wi-Fi interface", shown(iface)));
@@ -373,9 +392,7 @@ pub fn preflight(snap: &Snapshot, ip: Ipv4Addr, want: Option<&str>) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hostnet::{
-        Snapshot, macos_snapshot, parse_linux_routes, windows_snapshot,
-    };
+    use crate::hostnet::{Snapshot, macos_snapshot, parse_linux_routes, windows_snapshot};
 
     fn iface(name: &str, kind: IfaceKind) -> Iface {
         Iface {
@@ -402,7 +419,10 @@ bnep0\t002CA8C0\t00000000\t0001\t0\t0\t550\t00FFFFFF\t0\t0\t0
 
     #[test]
     fn linux_bluetooth_pan_is_likely_the_phone() {
-        let d = analyze(&linux(BT_ROUTES, vec![iface("bnep0", IfaceKind::Bluetooth)]));
+        let d = analyze(&linux(
+            BT_ROUTES,
+            vec![iface("bnep0", IfaceKind::Bluetooth)],
+        ));
         assert_eq!(d.candidates.len(), 1);
         let c = &d.candidates[0];
         assert_eq!(c.kind, LinkKind::BluetoothNet);
@@ -411,7 +431,10 @@ bnep0\t002CA8C0\t00000000\t0001\t0\t0\t550\t00FFFFFF\t0\t0\t0
         assert!(c.phone_is_gateway);
         assert!(c.title().contains("probably the phone's network"));
         assert!(c.title().contains("192.168.44.1"));
-        assert_eq!(d.kind_of(Ipv4Addr::new(192, 168, 44, 20)), Some(LinkKind::BluetoothNet));
+        assert_eq!(
+            d.kind_of(Ipv4Addr::new(192, 168, 44, 20)),
+            Some(LinkKind::BluetoothNet)
+        );
         assert_eq!(d.kind_of(Ipv4Addr::new(192, 168, 1, 20)), None);
     }
 
@@ -519,7 +542,11 @@ wlan0\t0002030A\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0
 ";
         let d = analyze(&linux(ten, vec![iface("wlan0", IfaceKind::Wifi)]));
         assert_eq!(d.candidates[0].confidence, Confidence::Maybe);
-        assert!(d.candidates[0].title().contains("maybe the phone's network"));
+        assert!(
+            d.candidates[0]
+                .title()
+                .contains("maybe the phone's network")
+        );
         // not as a hotspot-sure thing: it is never classified by kind_of
         assert_eq!(d.kind_of(Ipv4Addr::new(10, 3, 2, 1)), None);
     }
@@ -572,7 +599,8 @@ Destination        Gateway            Flags               Netif Expire
 default            192.168.44.1       UGScg                 en6
 192.168.44         link#14            UCS                   en6      !
 ";
-        let ports = "Hardware Port: Wi-Fi\nDevice: en0\n\nHardware Port: Bluetooth PAN\nDevice: en6\n";
+        let ports =
+            "Hardware Port: Wi-Fi\nDevice: en0\n\nHardware Port: Bluetooth PAN\nDevice: en6\n";
         let d = analyze(&macos_snapshot(netstat, ports));
         assert_eq!(d.candidates.len(), 1);
         assert_eq!(d.candidates[0].kind, LinkKind::BluetoothNet);
@@ -610,7 +638,10 @@ eth0\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0
         assert!(preflight(&snap, Ipv4Addr::new(192, 168, 44, 1), Some("bnep0")).is_ok());
         // a route that is the ordinary network's, not the phone's
         let e = preflight(&snap, Ipv4Addr::new(10, 0, 0, 7), Some("bnep0")).unwrap_err();
-        assert!(e.contains("eth0") && e.contains("not through the phone's network"), "{e}");
+        assert!(
+            e.contains("eth0") && e.contains("not through the phone's network"),
+            "{e}"
+        );
         // no route at all
         let only = linux(
             "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t0000000A\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n",

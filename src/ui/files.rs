@@ -100,6 +100,16 @@ pub enum FilesOut {
     Install { target: DeviceKey, src: ApkSource },
 }
 
+/// A copy or move held because the phone is on a slow link and the job is
+/// large (or of folders): started on "Start anyway".
+struct SlowHold {
+    job: FileJob,
+    key: DeviceKey,
+    dev: Option<Device>,
+    identity: Option<buddy_device::identity::Identity>,
+    msg: String,
+}
+
 /// The connected phones as the window names them (this one among them).
 pub type Phones = [PhoneTag];
 
@@ -273,6 +283,13 @@ pub struct FilesPane {
     remote_fresh: bool,
     /// Files from the desktop, waiting for where they go (012-ui M2).
     pub drop_choice: Option<Vec<PathBuf>>,
+    /// The phone's link (set every frame by ui::netlink): a big transfer
+    /// on a slow one is asked about first.
+    pub net: Option<crate::netlink::LinkNote>,
+    /// A job held for that question.
+    slow_hold: Option<SlowHold>,
+    /// The question was answered "start anyway" for the next job started.
+    slow_ok: bool,
     /// This computer's drives (Windows), for the breadcrumb (012-ui L4).
     pub drives: Vec<PathBuf>,
     /// When the drives were last asked for.
@@ -474,6 +491,9 @@ impl FilesPane {
             local_fresh: true,
             remote_fresh: true,
             drop_choice: None,
+            net: None,
+            slow_hold: None,
+            slow_ok: false,
             drives: Vec::new(),
             drives_at: None,
             local_again: false,
@@ -1554,6 +1574,20 @@ impl FilesPane {
     ) {
         let job = job.normalized(key);
         let phone = matches!(job.srcs, Srcs::Phone(_)) || matches!(job.dest, Dest::Phone(_));
+        // (a big transfer over a slow link is asked about first - the
+        // sizes are those of the listings shown)
+        if !std::mem::take(&mut self.slow_ok)
+            && let Some(msg) = self.slow_warning(&job)
+        {
+            self.slow_hold = Some(SlowHold {
+                job,
+                key: key.clone(),
+                dev: dev.cloned(),
+                identity,
+                msg,
+            });
+            return;
+        }
         let others = job.others();
         // (the row marks each phone it acts on, by its colour and name)
         let mut marks: Vec<(usize, String)> = Vec::new();
@@ -1566,6 +1600,79 @@ impl FilesPane {
         let label = job.label_as(&self.own_name(key));
         let (id, cancel) = self.new_row_with(label, phone, others, marks);
         ops::file_job(jobs, key.clone(), dev.cloned(), id, job, identity, cancel);
+    }
+
+    /// The question for a job over a slow link: what it is (the sizes of
+    /// the entries in the listings shown; what is not in them counts as a
+    /// folder: its size is not known).
+    fn slow_warning(&self, job: &FileJob) -> Option<String> {
+        let note = self.net?;
+        let phone = matches!(job.srcs, Srcs::Phone(_)) || matches!(job.dest, Dest::Phone(_));
+        if !phone || !note.slow() {
+            return None;
+        }
+        let (mut bytes, mut folders) = (0u64, false);
+        match &job.srcs {
+            Srcs::Pc(v) => {
+                for p in v {
+                    match self.local.items.iter().find(|e| &e.path == p) {
+                        Some(e) if !e.is_dir => bytes += e.size,
+                        _ => folders = true,
+                    }
+                }
+            }
+            Srcs::Phone(v) => {
+                for p in v {
+                    match self
+                        .remote
+                        .items
+                        .iter()
+                        .find(|e| files::join(&self.remote.dir, &e.name) == *p)
+                    {
+                        Some(e) if !e.is_dir() => bytes += e.stat.size,
+                        _ => folders = true,
+                    }
+                }
+            }
+            Srcs::Other(..) => {}
+        }
+        crate::netlink::transfer_warning(bytes, folders, &note)
+    }
+
+    /// Whether a job is held for the slow-link question.
+    pub fn slow_held(&self) -> Option<&str> {
+        self.slow_hold.as_ref().map(|h| h.msg.as_str())
+    }
+
+    /// "Start anyway" on the held job (the tests; the button does the same).
+    pub fn confirm_slow(&mut self, jobs: &Jobs) {
+        if let Some(h) = self.slow_hold.take() {
+            self.slow_ok = true;
+            self.start_job(jobs, &h.key, h.dev.as_ref(), h.job, h.identity);
+        }
+    }
+
+    /// The question, while a job is held.
+    fn slow_hold_ui(&mut self, ui: &mut Ui, jobs: &Jobs) {
+        let Some(h) = &self.slow_hold else { return };
+        let msg = h.msg.clone();
+        let (mut go, mut stop) = (false, false);
+        crate::ui::kit::group_frame(ui).show(ui, |ui| {
+            ui.label(msg);
+            ui.horizontal(|ui| {
+                if ui.button("Start anyway").clicked() {
+                    go = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    stop = true;
+                }
+            });
+        });
+        if go {
+            self.confirm_slow(jobs);
+        } else if stop {
+            self.slow_hold = None;
+        }
     }
 
     /// A copy or move asked for: started, or (a move across the cable)
@@ -2116,6 +2223,7 @@ impl FilesPane {
         }
         self.sync_dialog(ui, jobs, key, dev);
         self.drop_choice_ui(ui, jobs, key, dev);
+        self.slow_hold_ui(ui, jobs);
         if self.wayland {
             ui.label(
                 RichText::new("Under Wayland, files can't be dropped here from the desktop (winit): use the PC pane and \"Copy to phone\", or start with WAYLAND_DISPLAY= for X11.")

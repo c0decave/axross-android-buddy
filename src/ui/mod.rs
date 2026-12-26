@@ -28,6 +28,7 @@ pub mod messages;
 pub mod modem;
 pub mod multi;
 pub mod nav;
+pub mod netlink;
 pub mod network;
 pub mod phones;
 pub mod quickfind;
@@ -446,6 +447,9 @@ pub struct App {
     pub update: update::UpdateUi,
     /// "Connect over Wi-Fi…" and the Wi-Fi phones' state (ui::wifi).
     pub wifi: wifi::WifiPanel,
+    /// The phone's own network (Bluetooth tethering, hotspot) and the
+    /// links' measurements (ui::netlink).
+    pub netlink: netlink::NetPanel,
     /// The serial modems of this computer (crate::ui::modem), and whether
     /// they are shown instead of a phone.
     pub pc_modem: modem::ModemPane,
@@ -568,6 +572,7 @@ impl App {
             following: None,
             update: Default::default(),
             wifi: Default::default(),
+            netlink: Default::default(),
             pc_modem: modem::ModemPane::new(modem::Side::Pc),
             pc_modem_shown: false,
             multi: multi::MultiPane::new(&home_for_multi),
@@ -698,6 +703,7 @@ impl App {
         self.dropped_files(ctx);
         update::poll(self);
         wifi::logic(self);
+        netlink::logic(self);
         companion_update::tick(self);
         if let Some(size) = ctx
             .input(|i| i.viewport().inner_rect)
@@ -1153,6 +1159,7 @@ impl App {
             Event::ReduceMotion(m) => self.appearance.os_reduce_motion = m.unwrap_or(false),
             Event::LocalTime => self.ctx.request_repaint(),
             Event::Wifi(ev) => wifi::event(self, ev),
+            Event::Net(ev) => netlink::event(self, ev),
             Event::Multi { run, key, ev } => self.multi.event(run, &key, ev),
             Event::AskIdentity { key, seq, result } => {
                 if let Some(ask) = &mut self.ask

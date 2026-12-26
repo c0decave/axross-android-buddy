@@ -813,9 +813,12 @@ impl Read for Sock {
         if !self.link.on() {
             return (&*self.s).read(b);
         }
-        let t0 = Instant::now();
         let n = (&*self.s).read(b)?;
-        if t0.elapsed() > Duration::from_micros(40) {
+        // (every request read starts the latency's clock: on a loopback a
+        // read rarely blocks long enough to tell a request from a stream's
+        // next piece, and a link with a long round trip has it for every
+        // turn-around)
+        if n > 0 {
             self.link.arrived = Some(Instant::now());
         }
         self.link.wire(n);

@@ -38,6 +38,11 @@ struct Press {
 
 pub struct ScreenPane {
     pub link: Option<LinkHandle>,
+    /// The phone's own link (set every frame by ui::netlink): on a slow
+    /// one the view starts small, unless the user wants it whole.
+    pub net: Option<crate::netlink::LinkNote>,
+    /// "Full quality anyway" on a slow link.
+    pub full_quality: bool,
     texture: Option<egui::TextureHandle>,
     /// The picture shown: its sequence number (only ever grows).
     pub shown_seq: u64,
@@ -162,6 +167,8 @@ impl Default for ScreenPane {
     fn default() -> Self {
         ScreenPane {
             link: None,
+            net: None,
+            full_quality: false,
             texture: None,
             shown_seq: 0,
             slot_seen: 0,
@@ -234,6 +241,17 @@ impl ScreenPane {
         self.texture.is_some()
     }
 
+    /// The options as the phone's link allows: on a slow one - Bluetooth,
+    /// or measured so - a small picture, a few frames a second, a low bit
+    /// rate; whole where the user asked for it.
+    pub fn for_link(&self, opts: LinkOptions) -> LinkOptions {
+        if self.net.is_some_and(|n| n.slow()) && !self.full_quality {
+            crate::netlink::slow_options(opts)
+        } else {
+            opts
+        }
+    }
+
     pub fn start(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
         self.start_with(jobs, key, dev, LinkOptions::default());
     }
@@ -255,6 +273,7 @@ impl ScreenPane {
         opts.h264 = self.h264;
         opts.trust.allow_unpinned |= self.allow_unpinned;
         opts.trust.accept = self.accept;
+        let opts = self.for_link(opts);
         self.state = LinkState::Starting;
         self.slot_seen = 0;
         self.media_seq = 0;
@@ -662,6 +681,18 @@ impl ScreenPane {
                 {
                     self.start(jobs, key, dev);
                 }
+                if let Some(n) = self.net.filter(|n| n.slow()) {
+                    ui.label(
+                        RichText::new(format!("Slow link: {}", n.text()))
+                            .small()
+                            .color(ui.visuals().warn_fg_color),
+                    )
+                    .on_hover_text(
+                        "The live view starts small (720 pixels, a few pictures a second, a low bit rate) so that it can keep up",
+                    );
+                    ui.checkbox(&mut self.full_quality, "full quality anyway")
+                        .on_hover_text("Asks for the normal picture: over a slow link it will lag and may fill the link");
+                }
                 ui.checkbox(&mut self.use_companion, "through the companion")
                     .on_hover_text("Off: no companion - the fast mode over ADB where you allowed it for this phone, else screenshots (slow)");
                 if ui
@@ -886,6 +917,15 @@ impl ScreenPane {
                     ui.label(
                         RichText::new("It needs H.264: turn on OpenH264 below first.")
                             .color(pal.warn),
+                    );
+                }
+                if let Some(n) = self.net.filter(|n| n.slow()) {
+                    ui.label(
+                        RichText::new(format!(
+                            "This phone is on a slow link ({}). The fast mode asks for far more than it carries: it will lag and fill the link. It adapts down by itself, but the normal live view (small, on this link) is the better choice.",
+                            n.text()
+                        ))
+                        .color(pal.warn),
                     );
                 }
                 ui.horizontal(|ui| {

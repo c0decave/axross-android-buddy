@@ -64,7 +64,9 @@ impl Quality {
     /// "about 1.4 Mbit/s, 120 ms".
     pub fn describe(&self) -> String {
         match self.kbit_s {
-            Some(k) if k >= 1000 => format!("about {:.1} Mbit/s, {} ms", k as f64 / 1000.0, self.rtt_ms),
+            Some(k) if k >= 1000 => {
+                format!("about {:.1} Mbit/s, {} ms", k as f64 / 1000.0, self.rtt_ms)
+            }
             Some(k) => format!("about {k} kbit/s, {} ms", self.rtt_ms),
             None => format!("{} ms", self.rtt_ms),
         }
@@ -113,7 +115,11 @@ impl LinkNote {
 /// through here.
 pub fn slow_options(mut o: LinkOptions) -> LinkOptions {
     let p = &mut o.params;
-    p.max_size = if p.max_size == 0 { 720 } else { p.max_size.min(720) };
+    p.max_size = if p.max_size == 0 {
+        720
+    } else {
+        p.max_size.min(720)
+    };
     p.max_fps = p.max_fps.clamp(1, 10);
     p.bit_rate = p.bit_rate.min(600_000);
     p.quality = p.quality.min(40);
@@ -144,7 +150,7 @@ pub fn transfer_warning(bytes: u64, folders: bool, note: &LinkNote) -> Option<St
     if !note.slow() || (bytes < LARGE_TRANSFER && !folders) {
         return None;
     }
-    let size = crate::ui::human_bytes(bytes);
+    let size = buddy_device::info::human_bytes(bytes);
     Some(if bytes >= LARGE_TRANSFER {
         format!(
             "This phone is on a slow link ({}). About {size} will take {} - and the link is busy meanwhile. Start it anyway?",
@@ -186,8 +192,12 @@ pub fn explain(error: &str, link: LinkKind) -> String {
         || l.contains("unable to connect")
     {
         let extra = match link {
-            LinkKind::BluetoothNet => " A Bluetooth link is slow and may have dropped: check that the network is still joined, then try again.",
-            LinkKind::Hotspot => " Some hotspots keep the devices joined to them apart (client isolation), and some phones' Wireless debugging does not run while the hotspot is on: then use `adb tcpip` once over the cable (Older phones), or the phone's normal Wi-Fi.",
+            LinkKind::BluetoothNet => {
+                " A Bluetooth link is slow and may have dropped: check that the network is still joined, then try again."
+            }
+            LinkKind::Hotspot => {
+                " Some hotspots keep the devices joined to them apart (client isolation), and some phones' Wireless debugging does not run while the hotspot is on: then use `adb tcpip` once over the cable (Older phones), or the phone's normal Wi-Fi."
+            }
             _ => "",
         };
         return format!(
@@ -264,7 +274,8 @@ pub fn measure_now(dev: &Device, cancel: &Cancel) -> Result<Quality, String> {
         }
         let ctl = Ctl::timeout(Duration::from_secs(20)).with_cancel(cancel);
         let t = Instant::now();
-        dev.run(&Cmd::new("true"), &ctl).map_err(|e| e.to_string())?;
+        dev.run(&Cmd::new("true"), &ctl)
+            .map_err(|e| e.to_string())?;
         rtts.push(t.elapsed());
     }
     rtts.sort();
@@ -282,7 +293,11 @@ pub fn measure_now(dev: &Device, cancel: &Cancel) -> Result<Quality, String> {
         Ok(b) if b.len() == PROBE_BYTES => {
             // (what the stream cost beyond one round trip)
             let secs = took.saturating_sub(rtt).as_secs_f64().max(0.001);
-            Some(((PROBE_BYTES as f64 * 8.0 / 1000.0) / secs).round().min(u32::MAX as f64) as u32)
+            Some(
+                ((PROBE_BYTES as f64 * 8.0 / 1000.0) / secs)
+                    .round()
+                    .min(u32::MAX as f64) as u32,
+            )
         }
         _ => None,
     };
@@ -364,7 +379,8 @@ fn connect_now(adb: &Adb, plan: &ConnectPlan, cancel: &Cancel) -> Result<Reached
             None => crate::hostnet::collect()
                 .map_err(|e| format!("this computer's network could not be read ({e})"))?,
         };
-        preflight(&snap, ip, plan.want_iface.as_deref()).map_err(|e| explain(&e, plan.link))?;
+        // (its text says what is wrong already)
+        preflight(&snap, ip, plan.want_iface.as_deref())?;
     }
     let addr = plan.addr.to_string();
     log::info!(
@@ -455,7 +471,7 @@ fn tcpip_now(
             None => crate::hostnet::collect()
                 .map_err(|e| format!("this computer's network could not be read ({e})"))?,
         };
-        preflight(&snap, ip, plan.want_iface.as_deref()).map_err(|e| explain(&e, plan.link))?;
+        preflight(&snap, ip, plan.want_iface.as_deref())?;
     }
     adb.tcpip(&t, plan.addr.port(), &ctl)
         .map_err(|e| e.to_string())?;
@@ -514,16 +530,54 @@ mod tests {
             .slow(),
             "a long round trip alone is slow"
         );
-        assert!(!LinkNote { kind: LinkKind::Wifi, quality: Some(fast) }.slow());
-        assert!(LinkNote { kind: LinkKind::Hotspot, quality: Some(bt) }.slow());
+        assert!(
+            !LinkNote {
+                kind: LinkKind::Wifi,
+                quality: Some(fast)
+            }
+            .slow()
+        );
+        assert!(
+            LinkNote {
+                kind: LinkKind::Hotspot,
+                quality: Some(bt)
+            }
+            .slow()
+        );
         // a Bluetooth network is slow before it is measured, and by its nature
-        assert!(LinkNote { kind: LinkKind::BluetoothNet, quality: None }.slow());
-        assert!(LinkNote { kind: LinkKind::BluetoothNet, quality: Some(fast) }.slow());
-        assert!(!LinkNote { kind: LinkKind::Wifi, quality: None }.slow());
-        let t = LinkNote { kind: LinkKind::BluetoothNet, quality: Some(bt) }.text();
+        assert!(
+            LinkNote {
+                kind: LinkKind::BluetoothNet,
+                quality: None
+            }
+            .slow()
+        );
+        assert!(
+            LinkNote {
+                kind: LinkKind::BluetoothNet,
+                quality: Some(fast)
+            }
+            .slow()
+        );
+        assert!(
+            !LinkNote {
+                kind: LinkKind::Wifi,
+                quality: None
+            }
+            .slow()
+        );
+        let t = LinkNote {
+            kind: LinkKind::BluetoothNet,
+            quality: Some(bt),
+        }
+        .text();
         assert_eq!(t, "Bluetooth network - slow link (about 1.4 Mbit/s, 90 ms)");
         assert_eq!(
-            LinkNote { kind: LinkKind::Wifi, quality: None }.text(),
+            LinkNote {
+                kind: LinkKind::Wifi,
+                quality: None
+            }
+            .text(),
             "Wi-Fi"
         );
     }
@@ -552,14 +606,29 @@ mod tests {
 
     #[test]
     fn transfers_are_asked_about_only_when_large_and_slow() {
-        let bt = LinkNote { kind: LinkKind::BluetoothNet, quality: None };
-        let wifi = LinkNote { kind: LinkKind::Wifi, quality: Some(Quality { rtt_ms: 5, kbit_s: Some(90_000) }) };
+        let bt = LinkNote {
+            kind: LinkKind::BluetoothNet,
+            quality: None,
+        };
+        let wifi = LinkNote {
+            kind: LinkKind::Wifi,
+            quality: Some(Quality {
+                rtt_ms: 5,
+                kbit_s: Some(90_000),
+            }),
+        };
         assert!(transfer_warning(500 << 20, false, &wifi).is_none());
         assert!(transfer_warning(1 << 20, false, &bt).is_none());
         let w = transfer_warning(300 << 20, false, &bt).unwrap();
-        assert!(w.contains("slow link") && w.contains("300") && w.contains("min"), "{w}");
+        assert!(
+            w.contains("slow link") && w.contains("300") && w.contains("min"),
+            "{w}"
+        );
         // 300 MiB at 150 kB/s is half an hour
-        assert!(w.contains("about 35 min") || w.contains("about 34 min"), "{w}");
+        assert!(
+            w.contains("about 35 min") || w.contains("about 34 min"),
+            "{w}"
+        );
         let f = transfer_warning(0, true, &bt).unwrap();
         assert!(f.contains("folders"), "{f}");
         assert!(transfer_warning(0, true, &wifi).is_none());
@@ -571,23 +640,42 @@ mod tests {
             "the phone did not answer (failed to connect to '192.168.44.1:37123': Connection refused): is Wireless debugging on, and the phone on this network?",
             LinkKind::BluetoothNet,
         );
-        assert!(e.contains("Wireless debugging is off") && e.contains("port"), "{e}");
+        assert!(
+            e.contains("Wireless debugging is off") && e.contains("port"),
+            "{e}"
+        );
         let e = explain("the phone did not answer (timed out)", LinkKind::Hotspot);
-        assert!(e.contains("client isolation") && e.contains("adb tcpip"), "{e}");
-        let e = explain("the phone did not answer (timed out)", LinkKind::BluetoothNet);
+        assert!(
+            e.contains("client isolation") && e.contains("adb tcpip"),
+            "{e}"
+        );
+        let e = explain(
+            "the phone did not answer (timed out)",
+            LinkKind::BluetoothNet,
+        );
         assert!(e.contains("slow") && e.contains("dropped"), "{e}");
-        let e = explain("this computer has no route to 192.168.44.1: x", LinkKind::BluetoothNet);
+        let e = explain(
+            "this computer has no route to 192.168.44.1: x",
+            LinkKind::BluetoothNet,
+        );
         assert!(e.contains("not on the phone's network"), "{e}");
         // an error that is already clear is kept
         let s = "another phone answers at this address (its serial is not the one remembered): it was disconnected again";
         assert_eq!(explain(s, LinkKind::Hotspot), s);
-        let s = "the phone did not accept this computer (x): pair it first (QR code or pairing code)";
+        let s =
+            "the phone did not accept this computer (x): pair it first (QR code or pairing code)";
         assert_eq!(explain(s, LinkKind::Hotspot), s);
     }
 
     #[test]
     fn time_grows_on_a_slow_link() {
-        assert_eq!(scale(Duration::from_secs(10), false), Duration::from_secs(10));
-        assert_eq!(scale(Duration::from_secs(10), true), Duration::from_secs(30));
+        assert_eq!(
+            scale(Duration::from_secs(10), false),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            scale(Duration::from_secs(10), true),
+            Duration::from_secs(30)
+        );
     }
 }

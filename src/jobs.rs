@@ -306,6 +306,9 @@ pub enum Event {
     LocalTime,
     /// Wireless debugging's workers (crate::wifi).
     Wifi(crate::wifi::WifiEvent),
+    /// The phone's own network: its detection, the link's measurement,
+    /// the connects through it (crate::netlink).
+    Net(crate::netlink::NetEvent),
     /// One phone's part of an action on several phones (crate::multi).
     Multi {
         run: u64,

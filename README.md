@@ -31,15 +31,15 @@ Wi-Fi debugging, for Linux, macOS and Windows. Written in Rust (egui); the windo
 
 ## Quickstart
 
-**1. Download** from the [0.4.0 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.4.0)
+**1. Download** from the [0.4.1 release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.4.1)
 (plus `SHA256SUMS` and `SHA256SUMS.sig`), and install Android's
 [platform-tools](https://developer.android.com/tools/releases/platform-tools) (`adb`).
 
 | System | File | Install |
 |---|---|---|
-| Linux x86_64 (glibc 2.34+) | `axross-android-buddy-0.4.0-linux-x86_64.tar.gz` | unpack, run `axross-android-buddy` |
-| macOS 11+ (Apple silicon, Intel) | `axross-android-buddy-0.4.0-macos-universal.dmg` | drag to Applications; first start: Privacy & Security → Open Anyway |
-| Windows 10/11 x64 | `axross-android-buddy-0.4.0-windows-x64.zip` | unpack, run `axross-android-buddy.exe` |
+| Linux x86_64 (glibc 2.34+) | `axross-android-buddy-0.4.1-linux-x86_64.tar.gz` | unpack, run `axross-android-buddy` |
+| macOS 11+ (Apple silicon, Intel) | `axross-android-buddy-0.4.1-macos-universal.dmg` | drag to Applications; first start: Privacy & Security → Open Anyway |
+| Windows 10/11 x64 | `axross-android-buddy-0.4.1-windows-x64.zip` | unpack, run `axross-android-buddy.exe` |
 | crates.io (Rust 1.99+) | - | `cargo install --locked axross-android-buddy` |
 
 **2. Check it** against the release key pinned in this repository:
@@ -52,7 +52,7 @@ sha256sum -c --ignore-missing SHA256SUMS                                    # ma
 ```
 
 Windows: `python axross-android-buddy\scripts\sign_release.py verify SHA256SUMS`, then compare
-`(Get-FileHash axross-android-buddy-0.4.0-windows-x64.zip).Hash` with its line. Anything but *signed by
+`(Get-FileHash axross-android-buddy-0.4.1-windows-x64.zip).Hash` with its line. Anything but *signed by
 the pinned key*: don't run the file.
 
 **3. Prepare the phone:** Settings → About phone → tap **Build number** seven times; Developer

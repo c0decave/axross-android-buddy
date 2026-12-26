@@ -167,8 +167,8 @@ fn assert_safe(t: &T, pkg: &str) {
         if w[0] == "am" {
             let ok = c
                 .starts_with("am start -a android.intent.action.VIEW -d market://details?id=")
-                && c.ends_with(" -p com.android.vending --activity-clear-task --activity-new-task")
-                || c == "am force-stop com.android.vending"
+                && c.ends_with(" -p com.android.vending --activity-clear-task")
+                || c.starts_with("am force-stop --user ") && c.ends_with(" com.android.vending")
                 || c == "am get-current-user";
             assert!(ok, "an am command that is not the store's page: {c}");
         }
@@ -925,12 +925,53 @@ fn a_tap_the_phone_refuses_stops_with_nothing_installed() {
         p.input_fails = true;
     });
     let r = t.one(&t.req(&[APP]));
+    // (a phone that refuses injected input - MIUI without "USB debugging
+    // (Security settings)" - is told what to switch on: no dead end)
     assert!(
-        matches!(&r, Err(FetchError::Failed(m)) if m.contains("tap was refused")),
+        matches!(&r, Err(FetchError::Refused(m)) if m.contains("USB debugging (Security settings)") && m.contains("INJECT_EVENTS")),
         "{}",
         say(&r)
     );
     assert!(!t.installed(APP));
+    assert!(t.play(|p| p.taps.is_empty() && p.purchases == 0));
+}
+
+#[test]
+fn a_phone_that_blocks_input_goes_the_manual_way() {
+    // (MIUI: every `input` ends with the SecurityException; the manual
+    // way needs no input from buddy: the user taps Install, buddy waits)
+    let t = setup("FETCHE5", store_phone("en"));
+    let apks = t.apks(APP, 4, &[]);
+    t.with_phone(|p| {
+        p.play
+            .as_mut()
+            .unwrap()
+            .apps
+            .insert(APP.into(), StoreApp::free(apks));
+        p.input_fails = true;
+    });
+    let mut req = t.req(&[APP]);
+    req.manual_fallback = true;
+    req.timing.manual_wait = Duration::from_millis(200);
+    let (r, evs) = t.run(&req, &Cancel::new());
+    assert!(
+        matches!(&r[0], Err(FetchError::Failed(m)) if m.contains("Install was not tapped")),
+        "{}",
+        say(&r[0])
+    );
+    assert!(
+        logs(&evs).contains("USB debugging (Security settings)"),
+        "{}",
+        logs(&evs)
+    );
+    assert!(
+        evs.iter().any(
+            |e| matches!(e, FetchEv::Manual(w) if w.contains("USB debugging (Security settings)"))
+        ),
+        "the user is told to tap and why"
+    );
+    assert!(!t.installed(APP));
+    assert_safe(&t, APP);
 }
 
 // --------------------------------------------------------------- journal
@@ -1882,7 +1923,7 @@ fn a_dependency_that_installs_with_the_app_is_reported_and_kept() {
 fn a_download_the_user_queued_is_kept() {
     let t = setup("FETCHF1B", store_phone("en"));
     let mut app = StoreApp::free(t.apks(APP, 3, &[]));
-    app.polls = 60;
+    app.polls = 20;
     put(&t, APP, app);
     put(&t, SUCCESSOR, StoreApp::free(t.apks(SUCCESSOR, 2, &[])));
     // (the user's own queued download lands in the wait, by the store)
@@ -1907,7 +1948,7 @@ fn a_download_the_user_queued_is_kept() {
 fn another_package_that_the_store_did_not_install_is_left_alone() {
     let t = setup("FETCHN1C", store_phone("en"));
     let mut app = StoreApp::free(t.apks(APP, 3, &[]));
-    app.polls = 60;
+    app.polls = 20;
     put(&t, APP, app);
     put(&t, SUCCESSOR, StoreApp::free(t.apks(SUCCESSOR, 2, &[])));
     // (an adb install of another app while the download runs: no installer)
@@ -2646,4 +2687,163 @@ fn the_whole_flow_over_a_bluetooth_link_with_the_production_times() {
     assert_safe(&t, APP);
     assert!(journal_empty(&t));
     buddy_adb::ctl::set_link_factor(serial, 1);
+}
+
+// ---------------------------------------------------- the strict fake
+
+/// Runs a shell command on the fake phone: (status, stdout, stderr).
+fn sh(t: &T, line: &str) -> (i32, String, String) {
+    let o = t
+        .dev
+        .run(
+            &buddy_device::cmd::Cmd::new("sh")
+                .lit("-c")
+                .arg(line)
+                .unwrap(),
+            &Ctl::timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+    (
+        o.status,
+        o.stdout_text(),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn the_fake_refuses_what_a_real_phone_refuses() {
+    // (the fake was written by the author of the code it checks, and it
+    // took `am start --activity-new-task`, which Intent.parseCommandArgs
+    // refuses: now every command of the flow has the grammar of AOSP)
+    let t = setup("FETCHSTRICT1", store_phone("en"));
+    // am start: an unknown option: the exception, status 255, on stderr
+    let (st, out, err) = sh(
+        &t,
+        "am start -a android.intent.action.VIEW -d 'market://details?id=x' -p com.android.vending --activity-new-task",
+    );
+    assert_eq!(st, 255);
+    assert!(out.is_empty(), "{out}");
+    assert!(
+        err.contains("Exception occurred while executing 'start':")
+            && err.contains(
+                "java.lang.IllegalArgumentException: Unknown option: --activity-new-task"
+            ),
+        "{err}"
+    );
+    // a missing argument
+    let (st, _, err) = sh(&t, "am start -a");
+    assert_eq!(st, 255);
+    assert!(err.contains("Argument expected after \"-a\""), "{err}");
+    // no intent at all
+    let (st, _, err) = sh(&t, "am start --activity-clear-task");
+    assert_eq!(st, 255);
+    assert!(err.contains("No intent supplied"), "{err}");
+    // pm list packages: the error is on STDOUT with status 255
+    let (st, out, _) = sh(&t, "pm list packages --bogus");
+    assert_eq!(st, 255);
+    assert!(out.contains("Error: Unknown option: --bogus"), "{out}");
+    // pm path without a package
+    let (st, _, err) = sh(&t, "pm path --user 0");
+    assert_eq!(st, 1);
+    assert!(err.contains("Error: no package specified"), "{err}");
+    // input: a bad argument is the usage and "Error:" with status 0
+    let (st, _, err) = sh(&t, "input tap 10");
+    assert_eq!(st, 0);
+    assert!(
+        err.contains("Usage: input") && err.contains("Error:"),
+        "{err}"
+    );
+    let (st, _, err) = sh(&t, "input tap ten twenty");
+    assert_eq!(st, 0);
+    assert!(err.contains("Invalid arguments for command: tap"), "{err}");
+    // uiautomator: a failed dump has status 0 and the error on stderr
+    t.play(|p| p.idle_fails = 1);
+    let (st, out, err) = sh(&t, "uiautomator dump /data/local/tmp/x.xml");
+    assert_eq!(st, 0);
+    assert!(out.is_empty() && err.contains("ERROR: could not get idle state."));
+    // ... and a good one has the tool's own spelling
+    let (st, out, _) = sh(&t, "uiautomator dump /data/local/tmp/x.xml");
+    assert_eq!(st, 0);
+    assert_eq!(out, "UI hierchary dumped to: /data/local/tmp/x.xml\n");
+    // the display is never changed
+    let (st, _, err) = sh(&t, "wm density 480");
+    assert_eq!(st, 255);
+    assert!(err.contains("must not change the display"), "{err}");
+}
+
+#[test]
+fn every_command_the_flow_sends_has_a_grammar_in_the_strict_fake() {
+    let t = setup("FETCHSTRICT2", store_phone("en"));
+    let apks = t.apks(APP, 3, &[]);
+    put(&t, APP, StoreApp::free(apks));
+    // (one run that goes through the ladder: an idle failure, the sheet)
+    t.play(|p| p.idle_fails = 1);
+    let r = t.one(&t.req(&[APP]));
+    assert!(r.is_ok(), "{}", say(&r));
+    // a second one the manual way (the cleanup, the store's stop)
+    let b = "org.example.manual";
+    put(&t, b, StoreApp::page(Page::Unknown, t.apks(b, 5, &[])));
+    let mut req = t.req(&[b]);
+    req.manual_fallback = true;
+    req.timing.manual_wait = Duration::from_millis(200);
+    let _ = t.one(&req);
+    let (checked, unvalidated) = t.play(|p| (p.checked.clone(), p.unvalidated.clone()));
+    for must in [
+        "am start",
+        "am force-stop",
+        "am get-current-user",
+        "pm path",
+        "pm list",
+        "pm uninstall",
+        "dumpsys activity",
+        "dumpsys window",
+        "dumpsys package",
+        "dumpsys power",
+        "input tap",
+        "input keyevent",
+        "uiautomator dump",
+        "date +%Y-%m-%d %H:%M:%S",
+        "wm density",
+        "rm -f",
+    ] {
+        assert!(
+            checked.iter().any(|c| c.starts_with(must)),
+            "{must} was never sent or never checked: {checked:?}"
+        );
+    }
+    // (what is left without a grammar: the pull and the read of the
+    // phone's properties - reads that take no option of ours)
+    let allowed = [
+        "getprop",
+        "sha256sum",
+        "echo",
+        "stat",
+        "ls",
+        "cat",
+        "dd",
+        "sh",
+        "id",
+        "echo",
+        "true",
+        "uname",
+        "which",
+    ];
+    for u in &unvalidated {
+        let n = u.split(' ').next().unwrap();
+        assert!(
+            allowed.contains(&n),
+            "a command without a grammar in the strict fake: {u} (all: {unvalidated:?})"
+        );
+    }
+}
+
+#[test]
+fn a_package_called_error_is_no_failed_start() {
+    // (`am start` echoes the intent, with the package's name in it: a word
+    // "Error" in a package's name is no error of the start)
+    let t = setup("FETCHERRNAME", store_phone("en"));
+    let name = "org.example.ErrorLogger";
+    put(&t, name, StoreApp::free(t.apks(name, 2, &[])));
+    let r = t.one(&t.req(&[name]));
+    assert!(r.is_ok(), "{}", say(&r));
 }

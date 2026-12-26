@@ -745,7 +745,7 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
         // (the phone's input: recorded in `commands`; a lock screen, when
         // the phone has one, takes it)
         "input" if ph.lock().unwrap().input_fails => {
-            sink.err(b"java.lang.SecurityException: Injecting input events requires the caller to have INJECT_EVENTS\n")?;
+            sink.err(b"java.lang.SecurityException: Injecting input events requires the caller (or the source of the instrumentation, if any) to have the INJECT_EVENTS permission.\n\tat android.os.Parcel.createExceptionOrNull(Parcel.java:3034)\n")?;
             Ok(1)
         }
         "input" => {
@@ -803,8 +803,10 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
                 f
             });
             if idle {
+                // (DumpCommand.java: the error text, then `return` - the
+                // tool ends with status 0)
                 sink.err(b"ERROR: could not get idle state.\n")?;
-                return Ok(1);
+                return Ok(0);
             }
             let dump = {
                 let mut p = ph.lock().unwrap();
@@ -819,15 +821,21 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             };
             let Some(xml) = dump else {
                 sink.err(b"ERROR: null root node returned by UiTestAutomationBridge.\n")?;
-                return Ok(1);
+                return Ok(0);
             };
-            if let Some(path) = args.get(1) {
-                ph.lock()
-                    .unwrap()
-                    .files
-                    .insert(normalize(path), Node::file(xml.as_bytes()));
-            }
-            sink.out(b"UI hierchary dumped to: file\n")?;
+            // (the file is the first word that is not an option; the
+            // default is /sdcard/window_dump.xml)
+            let path = args
+                .iter()
+                .skip(1)
+                .find(|a| !a.starts_with(b"-"))
+                .cloned()
+                .unwrap_or_else(|| b"/sdcard/window_dump.xml".to_vec());
+            ph.lock()
+                .unwrap()
+                .files
+                .insert(normalize(&path), Node::file(xml.as_bytes()));
+            sink.out(format!("UI hierchary dumped to: {}\n", s(&path)).as_bytes())?;
             Ok(0)
         }
         "pkill" => Ok(0),

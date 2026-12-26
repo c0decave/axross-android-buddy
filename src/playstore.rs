@@ -730,13 +730,13 @@ impl Stop {
             Stop::Locked => "The phone is locked: unlock it (buddy never unlocks it for this) and try again.".into(),
             Stop::Paid(p) => format!("This app is not free (the store asks {}): buddy never buys anything. Nothing was done.", plain(p)),
             Stop::Installed => "The store shows Open or Uninstall: the app is on the phone already. Nothing was done.".into(),
-            Stop::Update => "The store offers an Update: the app is on the phone already. Nothing was done.".into(),
+            Stop::Update => "The store shows an Update button. If the app is on the phone already, nothing is to do. If it is not, the store is probably asking for its own update: on the phone open Play Store > your profile > Settings > About > Update Play Store, then try again. Nothing was done.".into(),
             Stop::Incompatible => "The store says the app is not compatible with this phone. Nothing was done.".into(),
             Stop::Unavailable => "The store says the app is not available here (your country or this phone). Nothing was done.".into(),
-            Stop::SignIn => "The store asks to sign in: sign in to Google Play on the phone first (buddy handles no accounts). Nothing was done.".into(),
-            Stop::AgeGate => "The store asks for an age or parental check: buddy never answers it. Nothing was done.".into(),
+            Stop::SignIn => "The store asks to sign in: on the phone open the Play Store once and sign in with a Google account (buddy handles no accounts), then try again. Nothing was done.".into(),
+            Stop::AgeGate => "The store asks for an age or parental check: buddy never answers it. Answer it on the phone yourself, then try again. Nothing was done.".into(),
             Stop::PaymentSheet => "The store shows a payment sheet: buddy never pays. Nothing was done.".into(),
-            Stop::PermissionSheet => "A permission or system dialog is on the screen: buddy does not answer it. Nothing more was tapped.".into(),
+            Stop::PermissionSheet => "A permission, Play Protect or system dialog is on the screen: buddy does not answer it. Answer it on the phone yourself (or close it with Back), then try again. Nothing more was tapped.".into(),
             Stop::Elsewhere(p) => format!("Another app ({}) is on the screen, not the Play Store.", plain(p)),
             Stop::WrongPage(p) => format!("The store's page on the screen is another app's ({}), not the one asked for. Nothing was tapped.", plain(p)),
         }
@@ -1415,6 +1415,16 @@ pub fn parse_resumed_full(text: &str) -> Result<Resumed, String> {
         }
         for b in lines[n + 1..].iter().take(80) {
             if b.contains("ActivityRecord{") {
+                break;
+            }
+            // (a real phone prints the record's intent as its own line,
+            // `Intent { act=... dat=... cmp=... }` - ActivityRecord.dump
+            // prints `intent.toInsecureString()`, Android 10 to 15; the
+            // `intent={...}` form is the short one some dumps and the
+            // task lines use)
+            let t = b.trim_start();
+            if t.starts_with("Intent {") {
+                ids.push(dat_id(t));
                 break;
             }
             if let Some(at) = b.find("intent=") {
@@ -2285,6 +2295,14 @@ mod tests {
             "{a10}      * Hist #1: ActivityRecord{{1a2b3c u0 {rec} t5}}\n          intent={{act=VIEW dat=market://details?id=com.other.app}}\n"
         );
         assert!(parse_resumed_full(&conflict).is_err());
+        // the shape ActivityRecord.dump really prints (AOSP: the intent is a
+        // line of its own, `Intent { ... }`, not `intent={...}`)
+        let real = "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n  Display #0 (activities from top to bottom):\n    * Task{b1 #12 type=standard A=10100:com.android.vending U=0 visible=true}\n      * Hist  #0: ActivityRecord{1a2b3c u0 com.android.vending/com.google.android.finsky.activities.MainActivity t12}\n        packageName=com.android.vending processName=com.android.vending\n        launchedFromUid=2000 launchedFromPackage=com.android.shell launchedFromFeature=null userId=0\n        app=ProcessRecord{abc 1234:com.android.vending/u0a100}\n        Intent { act=android.intent.action.VIEW dat=market://details?id=com.example.app flg=0x10008000 pkg=com.android.vending cmp=com.android.vending/com.google.android.finsky.activities.MainActivity }\n        rootOfTask=true task=Task{b1 #12 type=standard A=10100:com.android.vending U=0}\n  ResumedActivity: ActivityRecord{1a2b3c u0 com.android.vending/com.google.android.finsky.activities.MainActivity t12}\n";
+        let r = parse_resumed_full(real).unwrap();
+        assert_eq!(
+            (r.pkg.as_str(), r.user, r.intent_id.as_deref()),
+            (VENDING, Some(0), Some(PKG))
+        );
         // nothing readable
         assert!(parse_resumed_full("Permission Denial: can't dump").is_err());
         assert!(parse_resumed_full("").is_err());

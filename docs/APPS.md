@@ -110,7 +110,7 @@ Install on the phone yourself (below).
    unlocks or bypasses a lock screen and handles no PIN, password or account.
 2. Starts clean: Home, then the store's page in a new task: `am start -a
    android.intent.action.VIEW -d market://details?id=PKG -p com.android.vending
-   --activity-clear-task --activity-new-task`.
+   --activity-clear-task` (`am start` itself adds the new-task flag).
 3. **Checks the page before any tap - and what that proof is.** The proof is five things: (1) the
    **launch intent**: the store's activity is the resumed one and its intent names exactly this package
    (`dumpsys activity activities`; exactly one resumed activity, running as the phone's current user -

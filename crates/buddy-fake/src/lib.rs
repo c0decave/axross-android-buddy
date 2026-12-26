@@ -29,6 +29,7 @@ pub mod pty;
 pub mod screen;
 pub mod secure;
 mod shell;
+pub mod strict;
 mod sync;
 pub mod telephony;
 pub mod tools;

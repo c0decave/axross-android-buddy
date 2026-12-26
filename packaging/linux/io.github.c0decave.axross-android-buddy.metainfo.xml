@@ -71,6 +71,12 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.4.1" date="2026-12-26">
+      <description>
+        <p>A faster app list, file copy and live view with half the idle wake-ups, and Fetch APK (Beta): take an app that is not on the phone from Google Play through the phone and export its APKs.</p>
+      </description>
+      <url type="details">https://github.com/c0decave/axross-android-buddy/releases/tag/v0.4.1</url>
+    </release>
     <release version="0.4.0" date="2026-12-19">
       <description>
         <p>Starts the ADB server by itself when none runs, connects the Modem tab's AT channel on a rooted phone with a one-time notice, takes the fastest way to show the screen and names it with its frame rate, and moves files and screenshots faster.</p>

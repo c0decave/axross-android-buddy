@@ -157,6 +157,11 @@ pub struct FakePlay {
     pub open_lag: u32,
     /// `dumpsys activity` shows no intent (the page can't be proved).
     pub no_intent: bool,
+    /// The commands (name and first word) the strict grammar checked and
+    /// found well formed ([`crate::strict`]).
+    pub checked: std::collections::BTreeSet<String>,
+    /// The commands that have no grammar there: sent, never validated.
+    pub unvalidated: std::collections::BTreeSet<String>,
     /// An advertisement's Install button on the page.
     pub ads: Option<AdMode>,
     /// Taps on an advertisement's Install.
@@ -242,6 +247,8 @@ impl FakePlay {
             lag_on_open: 0,
             open_lag: 0,
             no_intent: false,
+            checked: Default::default(),
+            unvalidated: Default::default(),
             ads: None,
             ad_taps: 0,
             foreign_install: None,
@@ -1472,26 +1479,31 @@ impl FakePlay {
                 } else {
                     cur.clone()
                 };
+                // (ActivityRecord.dump prints `intent.toInsecureString()`:
+                // `Intent { act=... dat=... flg=... pkg=... cmp=... }`, a
+                // line of its own - AOSP ActivityRecord.java, Android 10
+                // to 15; flg 0x10008000 is am start's NEW_TASK plus
+                // --activity-clear-task)
                 let intent = if self.no_intent {
-                    "intent={act=android.intent.action.MAIN cmp=com.android.vending/.AssetBrowserActivity}".to_string()
+                    "Intent { act=android.intent.action.MAIN flg=0x10200000 cmp=com.android.vending/.AssetBrowserActivity }".to_string()
                 } else {
-                    format!("intent={{act=android.intent.action.VIEW dat=market://details?id={shown} flg=0x14000000 pkg=com.android.vending cmp=com.android.vending/com.google.android.finsky.activities.MainActivity}}")
+                    format!("Intent {{ act=android.intent.action.VIEW dat=market://details?id={shown} flg=0x10008000 pkg=com.android.vending cmp=com.android.vending/com.google.android.finsky.activities.MainActivity }}")
                 };
                 ("com.android.vending/com.google.android.finsky.activities.MainActivity", 12, intent)
             }
             (_, true) => (
                 "com.android.launcher3/.Launcher",
                 1,
-                "intent={act=android.intent.action.MAIN cat=[android.intent.category.HOME] cmp=com.android.launcher3/.Launcher}".to_string(),
+                "Intent { act=android.intent.action.MAIN cat=[android.intent.category.HOME] flg=0x10200000 cmp=com.android.launcher3/.Launcher }".to_string(),
             ),
             _ => (
                 "com.android.systemui/.keyguard.KeyguardActivity",
                 2,
-                "intent={act=android.intent.action.MAIN cmp=com.android.systemui/.keyguard.KeyguardActivity}".to_string(),
+                "Intent { act=android.intent.action.MAIN flg=0x10000000 cmp=com.android.systemui/.keyguard.KeyguardActivity }".to_string(),
             ),
         };
         format!(
-            "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n  mResumedActivity: ActivityRecord{{1a2b3c u0 {comp} t{task}}}\n  * Task{{ab #{task}}}\n    * Hist #0: ActivityRecord{{1a2b3c u0 {comp} t{task}}}\n        packageName={} processName={}\n        {intent}\n    * Hist #1: ActivityRecord{{99ee u0 com.android.launcher3/.Launcher t1}}\n        intent={{act=android.intent.action.MAIN cmp=com.android.launcher3/.Launcher}}\n",
+            "ACTIVITY MANAGER ACTIVITIES (dumpsys activity activities)\n  mResumedActivity: ActivityRecord{{1a2b3c u0 {comp} t{task}}}\n  * Task{{ab #{task}}}\n    * Hist #0: ActivityRecord{{1a2b3c u0 {comp} t{task}}}\n        packageName={} processName={}\n        {intent}\n    * Hist #1: ActivityRecord{{99ee u0 com.android.launcher3/.Launcher t1}}\n        Intent {{ act=android.intent.action.MAIN flg=0x10200000 cmp=com.android.launcher3/.Launcher }}\n",
             comp.split('/').next().unwrap_or(""),
             comp.split('/').next().unwrap_or(""),
         )
@@ -1571,6 +1583,44 @@ pub(crate) fn run(
         .iter()
         .map(|w| String::from_utf8_lossy(w).into_owned())
         .collect();
+    // (the grammar of a real phone first: what Android would refuse is
+    // refused here, with its text and status)
+    {
+        use crate::strict::{Verdict, check};
+        let key = format!("{name} {}", a.first().map(String::as_str).unwrap_or(""));
+        match check(name, &a) {
+            Verdict::Refused(r) => {
+                let wrote = (|| {
+                    if !r.out.is_empty() {
+                        sink.out(r.out.as_bytes())?;
+                    }
+                    if !r.err.is_empty() {
+                        sink.err(r.err.as_bytes())?;
+                    }
+                    Ok::<(), std::io::Error>(())
+                })();
+                return Some(wrote.map(|()| r.status));
+            }
+            Verdict::Ok => {
+                ph.lock()
+                    .unwrap()
+                    .play
+                    .as_mut()
+                    .unwrap()
+                    .checked
+                    .insert(key);
+            }
+            Verdict::Unknown => {
+                ph.lock()
+                    .unwrap()
+                    .play
+                    .as_mut()
+                    .unwrap()
+                    .unvalidated
+                    .insert(key);
+            }
+        }
+    }
     match (name, a.first().map(String::as_str)) {
         ("am", Some("start")) => {
             let mut p = ph.lock().unwrap();
@@ -1606,9 +1656,17 @@ pub(crate) fn run(
                 play.dumps = 0;
             }
             drop(p);
-            Some(sink.out(b"Starting: Intent { act=android.intent.action.VIEW dat=market://details?id=... pkg=com.android.vending }\n").map(|()| 0))
+            // (ActivityManagerShellCommand: "Starting: " and the intent
+            // as Intent.toString prints it, on stdout)
+            Some(
+                sink.out(
+                    format!("Starting: Intent {{ act=android.intent.action.VIEW dat=market://details?id={pkg} flg=0x10008000 pkg=com.android.vending }}\n")
+                        .as_bytes(),
+                )
+                .map(|()| 0),
+            )
         }
-        ("am", Some("force-stop")) if a.get(1).map(String::as_str) == Some(VENDING) => {
+        ("am", Some("force-stop")) if a.last().map(String::as_str) == Some(VENDING) => {
             let mut p = ph.lock().unwrap();
             let play = p.play.as_mut().unwrap();
             play.force_stops += 1;

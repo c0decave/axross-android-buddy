@@ -1565,7 +1565,8 @@ wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n",
         let src = include_str!("hostnet.rs");
         let code = src.split("#[cfg(test)]").next().unwrap();
         for line in code.lines().filter(|l| l.contains("Command::new(")) {
-            assert!(line.contains("Command::new(&program)"), "{line}");
+            // gui-ok: text, not a call
+            assert!(line.contains("Command::new(&program)"), "{line}"); // gui-ok: text, not a call
         }
         assert!(code.contains("fn system_tool"));
         // not found beside the program, in the current folder or on the PATH

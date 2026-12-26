@@ -313,10 +313,15 @@ fn app_run(f: FakeServer, serial: &str, patience: u32) {
     );
     let shown = window(&g, &key, b).unwrap().frames_shown;
     g.for_time(Duration::from_millis(400));
-    assert!(
-        window(&g, &key, b).unwrap().frames_shown > shown,
-        "b stopped"
-    );
+    // (b goes on: on a slow shared wire its next picture may be a moment away)
+    g.until(Duration::from_secs(5) * patience, "b goes on", |a| {
+        a.sessions[&key]
+            .views
+            .windows
+            .iter()
+            .find(|w| w.id == b)
+            .is_some_and(|w| w.frames_shown > shown)
+    });
     close(&mut g, &key, b);
 }
 

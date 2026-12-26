@@ -65,14 +65,24 @@ impl Watch {
     }
 }
 
-/// What a network transport is, as this run learnt it.
+/// What a network transport is, as this run learnt it - of that
+/// connection only: it goes when the transport leaves the list or comes
+/// back as another one (an address is reused by whatever phone has it).
 #[derive(Clone, Debug)]
 pub struct Origin {
     pub reached: Reached,
-    /// Switched by `adb tcpip` (unauthenticated on the network until the
-    /// phone restarts).
+    /// Switched by `adb tcpip` (the connection is not encrypted, and the
+    /// phone does not prove itself to this computer, until it restarts).
     pub tcpip: bool,
+    /// The transport id first seen in the server's list under this serial.
+    transport_id: Option<u64>,
+    /// Since when the serial was not in the list.
+    absent: Option<Instant>,
 }
+
+/// An origin whose transport has been out of the list this long is
+/// forgotten.
+const ORIGIN_GRACE: Duration = Duration::from_secs(10);
 
 pub struct WifiPanel {
     pub open: bool,
@@ -199,20 +209,22 @@ pub fn hw_serial(app: &App, serial: &str) -> Option<String> {
     {
         return Some(s.to_owned());
     }
+    // (what the opened session read from the phone itself comes before
+    // what this run was told when it connected - review wifi F3)
     if let Some(s) = app
-        .wifi
-        .origin
-        .get(serial)
-        .and_then(|o| o.reached.hw_serial.clone())
-    {
-        return Some(s);
-    }
-    app.sessions
+        .sessions
         .values()
         .find(|s| s.key.serial == serial)
         .and_then(|s| s.identity.as_ref())
         .map(|i| i.serialno.clone())
         .filter(|s| !s.is_empty() && !buddy_adb::devices::placeholder_serial(s))
+    {
+        return Some(s);
+    }
+    app.wifi
+        .origin
+        .get(serial)
+        .and_then(|o| o.reached.hw_serial.clone())
 }
 
 /// Whether two network transports are one phone (its address changed):
@@ -272,6 +284,8 @@ fn remember(app: &mut App, r: &Reached, tcpip: bool) {
         Origin {
             reached: r.clone(),
             tcpip,
+            transport_id: None,
+            absent: None,
         },
     );
     let Some(hw) = r.hw_serial.clone() else {
@@ -651,8 +665,38 @@ pub fn logic(app: &mut App) {
         app.wifi.pair_cancel = Some(c.clone());
         wifi::pair(&app.jobs, app.adb.clone(), seq, code, addr, c);
     }
+    expire_origins(app, now);
     watch_tick(app, now);
     signal_tick(app, now);
+}
+
+/// What was learnt of a connection goes with it: an origin whose serial
+/// was out of the device list for [`ORIGIN_GRACE`], or is listed under
+/// another transport id now, is dropped - so the next phone to have that
+/// address is not taken for this one (its identity, its cache id).
+fn expire_origins(app: &mut App, now: Instant) {
+    let mut gone = Vec::new();
+    for (serial, o) in app.wifi.origin.iter_mut() {
+        match app.devices.iter().find(|e| &e.serial == serial) {
+            Some(e) => {
+                o.absent = None;
+                match (o.transport_id, e.transport_id) {
+                    (None, t) => o.transport_id = t,
+                    (Some(a), Some(b)) if a != b => gone.push(serial.clone()),
+                    _ => {}
+                }
+            }
+            None => {
+                let since = *o.absent.get_or_insert(now);
+                if now.saturating_duration_since(since) >= ORIGIN_GRACE {
+                    gone.push(serial.clone());
+                }
+            }
+        }
+    }
+    for s in gone {
+        app.wifi.origin.remove(&s);
+    }
 }
 
 /// Known phones that were connected over Wi-Fi in this run: a drop is
@@ -801,19 +845,21 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
         } else {
             ui.label(RichText::new("USB").small().weak());
         }
-        // the same phone over the other link too
+        // the same phone over another link too (USB and Wi-Fi, or two
+        // network transports - review wifi F8)
         if let Some(hw) = hw_serial(app, &e.serial) {
             let twin = app.devices.iter().find(|o| {
                 o.serial != e.serial
-                    && wifi::is_wireless(&o.serial) != wireless
+                    && (wifi::is_wireless(&o.serial) || wireless)
                     && hw_serial(app, &o.serial).as_deref() == Some(hw.as_str())
             });
             if let Some(o) = twin {
+                let other_wireless = wifi::is_wireless(&o.serial);
                 ui.label(
-                    RichText::new(if wireless {
-                        "same phone as on USB"
-                    } else {
-                        "same phone as on Wi-Fi"
+                    RichText::new(match (wireless, other_wireless) {
+                        (true, false) => "same phone as on USB",
+                        (false, _) => "same phone as on Wi-Fi",
+                        (true, true) => "same phone, two network connections",
                     })
                     .small()
                     .weak(),

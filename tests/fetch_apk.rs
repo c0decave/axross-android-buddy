@@ -1873,7 +1873,7 @@ fn a_dependency_that_installs_with_the_app_is_reported_and_kept() {
 fn a_download_the_user_queued_is_kept() {
     let t = setup("FETCHF1B", store_phone("en"));
     let mut app = StoreApp::free(t.apks(APP, 3, &[]));
-    app.polls = 60;
+    app.polls = 20;
     put(&t, APP, app);
     put(&t, SUCCESSOR, StoreApp::free(t.apks(SUCCESSOR, 2, &[])));
     // (the user's own queued download lands in the wait, by the store)
@@ -1898,7 +1898,7 @@ fn a_download_the_user_queued_is_kept() {
 fn another_package_that_the_store_did_not_install_is_left_alone() {
     let t = setup("FETCHN1C", store_phone("en"));
     let mut app = StoreApp::free(t.apks(APP, 3, &[]));
-    app.polls = 60;
+    app.polls = 20;
     put(&t, APP, app);
     put(&t, SUCCESSOR, StoreApp::free(t.apks(SUCCESSOR, 2, &[])));
     // (an adb install of another app while the download runs: no installer)

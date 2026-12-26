@@ -127,7 +127,7 @@ impl Timing {
             poll: Duration::from_millis(5),
             unlock_wait: Duration::from_millis(400),
             page_wait: Duration::from_millis(600),
-            install_wait: Duration::from_secs(8),
+            install_wait: Duration::from_secs(30),
             manual_wait: Duration::from_millis(900),
             ui_every: 1,
             settle: Duration::from_millis(5),

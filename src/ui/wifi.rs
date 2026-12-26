@@ -60,6 +60,9 @@ struct Watch {
     /// Let go by the user (Disconnect, Back to USB): not wanted again until
     /// connected by the user again.
     released: bool,
+    /// Something else answered at the remembered address: no more tries
+    /// by themselves until the user connects (review net-1 N13).
+    impostor: bool,
 }
 
 impl Watch {
@@ -71,8 +74,31 @@ impl Watch {
             inflight: false,
             tries: 0,
             released: false,
+            impostor: false,
         }
     }
+}
+
+/// Why a connected phone may be taken for who it says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Basis {
+    /// Its adb was switched to TCP over the user's own cable.
+    Cable,
+    /// Paired with a code the user entered or scanned.
+    Pairing,
+    /// A known phone was asked for, with what is remembered of it: the
+    /// answer is the phone only if [`Reached::checked`].
+    Known,
+    /// Whatever answered at a typed or announced address.
+    Typed,
+}
+
+/// A claimant of a known phone's identity that the known entry cannot
+/// check (no proof kept), shown to the user to decide.
+#[derive(Clone, Debug)]
+pub struct Adopt {
+    pub known_id: String,
+    pub reached: Reached,
 }
 
 /// What a network transport is, as this run learnt it - of that
@@ -84,6 +110,17 @@ pub struct Origin {
     /// Switched by `adb tcpip` (the connection is not encrypted, and the
     /// phone does not prove itself to this computer, until it restarts).
     pub tcpip: bool,
+    /// This transport is the phone it claims to be, as far as a check
+    /// goes: it passed the serial and the Android ID remembered for a known
+    /// phone, or the user brought it here by a cable or a pairing code. A
+    /// typed address, a first contact and a legacy entry without a proof
+    /// are not (review net-1 N1, N2, N12): such a transport is never taken
+    /// for a known phone, and never changes one.
+    pub verified: bool,
+    /// No remembered phone has this one's serial or ID: a first contact,
+    /// remembered as a new phone - there is nothing it could be mistaken
+    /// for. Still not "verified" (nothing proves who it is), and shown so.
+    pub new_phone: bool,
     /// The transport id first seen in the server's list under this serial.
     transport_id: Option<u64>,
     /// Since when the serial was not in the list.
@@ -122,6 +159,21 @@ pub struct WifiPanel {
     pub tcpip_phone: Option<DeviceKey>,
     /// Network transports this run reached, by serial.
     pub origin: HashMap<String, Origin>,
+    /// How each connect in flight was started (by its number): what it
+    /// may be taken for when it comes back.
+    bases: HashMap<u64, Basis>,
+    /// Addresses (`ip:port`) the server's mDNS announced as wireless
+    /// debugging connect services: TLS ones. Kept while the transport is
+    /// listed (review net-1 N3).
+    tls_seen: HashSet<String>,
+    /// Transports whose user said, this session, that their plaintext
+    /// connection is fine for what a tab shows (review net-1 N3).
+    pub plain_ack: HashSet<String>,
+    /// A phone claims a known phone's identity and the known entry has no
+    /// proof yet: the user is asked (review net-1 N2).
+    pub adopt: Option<Adopt>,
+    /// The last claimant of a known phone that did not match (said once).
+    pub mismatch: Option<String>,
     watch: BTreeMap<String, Watch>,
     /// A Wi-Fi phone's signal (dBm) and when it was read.
     pub signal: HashMap<DeviceKey, (Option<i32>, Instant)>,
@@ -159,6 +211,11 @@ impl Default for WifiPanel {
             tcpip_port: buddy_adb::wifi::TCPIP_PORT,
             tcpip_phone: None,
             origin: HashMap::new(),
+            bases: HashMap::new(),
+            tls_seen: HashSet::new(),
+            plain_ack: HashSet::new(),
+            adopt: None,
+            mismatch: None,
             watch: BTreeMap::new(),
             signal: HashMap::new(),
             signal_busy: HashSet::new(),
@@ -199,6 +256,13 @@ impl WifiPanel {
         self.watch.get(id).is_some_and(|w| w.wanted)
     }
 
+    /// The tests: the phone is wanted back when it drops (as after a
+    /// connect in this run).
+    pub fn watch_want(&mut self, id: &str) {
+        let w = self.watch.entry(id.to_owned()).or_insert_with(Watch::new);
+        w.wanted = true;
+    }
+
     /// Reconnect tries made since the phone was lost.
     pub fn tries(&self, id: &str) -> u32 {
         self.watch.get(id).map_or(0, |w| w.tries)
@@ -236,6 +300,14 @@ pub fn close(app: &mut App, ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(code_id()));
 }
 
+fn phone_label(model: &str, serial: &str) -> String {
+    if model.is_empty() {
+        serial.to_owned()
+    } else {
+        model.replace('_', " ")
+    }
+}
+
 /// The phone's own serial behind a transport: from its GUID, what this run
 /// read from it, or its opened session.
 pub fn hw_serial(app: &App, serial: &str) -> Option<String> {
@@ -262,13 +334,69 @@ pub fn hw_serial(app: &App, serial: &str) -> Option<String> {
         .and_then(|o| o.reached.hw_serial.clone())
 }
 
+/// Whether a transport is the phone it claims to be (review net-1 N1,
+/// N9, N12): a cable or an emulator always; a network transport only when
+/// this run verified it ([`Origin::verified`]) or, with no origin (the
+/// server made it), when it is named by the wireless-debugging ID of a
+/// remembered phone - a bare `ip:port` is whatever answers there.
+pub fn trusted(app: &App, serial: &str) -> bool {
+    if !wifi::is_wireless(serial) {
+        return true;
+    }
+    if let Some(o) = app.wifi.origin.get(serial) {
+        return o.verified || o.new_phone;
+    }
+    buddy_adb::wifi::guid_of_serial(serial).is_some_and(|g| {
+        app.settings
+            .wifi_phones
+            .iter()
+            .any(|k| k.guid.as_deref() == Some(g) && k.proof.is_some())
+    })
+}
+
+/// Whether the transport passed a check (or is a cable): what the "not
+/// verified" mark says. A first contact is trusted for what it is - a new
+/// phone - but not verified.
+pub fn verified(app: &App, serial: &str) -> bool {
+    trusted(app, serial)
+        && app
+            .wifi
+            .origin
+            .get(serial)
+            .is_none_or(|o| o.verified || !o.new_phone)
+}
+
+/// [`hw_serial`] of a transport that is verified, else None: what "the
+/// same phone" is decided on (a claimed serial alone is no identity).
+pub fn verified_hw_serial(app: &App, serial: &str) -> Option<String> {
+    trusted(app, serial)
+        .then(|| hw_serial(app, serial))
+        .flatten()
+}
+
+/// How the transport's bytes travel (review net-1 N3): over a cable, TLS
+/// (wireless debugging) or in the clear. A network transport nothing
+/// proves to be TLS - `adb tcpip`, a server-made `ip:port` - is plaintext.
+pub fn security(app: &App, serial: &str) -> crate::linksec::Security {
+    let o = app.wifi.origin.get(serial);
+    let proven = o.is_some_and(|o| o.reached.tls) || app.wifi.tls_seen.contains(serial);
+    crate::linksec::classify(serial, o.is_some_and(|o| o.tcpip), proven)
+}
+
+/// Whether the transport is plaintext and its user has not yet said, this
+/// session, that it is fine for what the tabs show.
+pub fn needs_plain_ack(app: &App, serial: &str) -> bool {
+    security(app, serial).plain() && !app.wifi.plain_ack.contains(serial)
+}
+
 /// Whether two network transports are one phone (its address changed):
 /// the selection follows it, and its identity is checked once it is
-/// opened (ui::App::follow_up).
+/// opened (ui::App::follow_up). Both must be verified transports: a
+/// claimed serial alone moves nothing.
 pub fn same_wireless_phone(app: &App, old: &str, new: &str) -> bool {
     wifi::is_wireless(old)
         && wifi::is_wireless(new)
-        && hw_serial(app, old).is_some_and(|a| Some(a) == hw_serial(app, new))
+        && verified_hw_serial(app, old).is_some_and(|a| Some(a) == verified_hw_serial(app, new))
 }
 
 /// A phone's cache id noted in its Wi-Fi entry (the worker opened its
@@ -291,9 +419,10 @@ pub fn note_cache_id(app: &mut App, key: &crate::jobs::DeviceKey, id: &str) {
     }
 }
 
-/// Which known phone a transport is.
+/// Which known phone a transport is: only a verified one (review net-1
+/// N1) - a look-alike with a known serial is nobody's.
 fn known_of<'a>(app: &'a App, e: &DeviceEntry) -> Option<&'a KnownPhone> {
-    if !wifi::is_wireless(&e.serial) {
+    if !wifi::is_wireless(&e.serial) || !trusted(app, &e.serial) {
         return None;
     }
     let guid = buddy_adb::wifi::guid_of_serial(&e.serial)
@@ -312,21 +441,17 @@ fn known_of<'a>(app: &'a App, e: &DeviceEntry) -> Option<&'a KnownPhone> {
     })
 }
 
-/// A phone reached: remembered (by GUID or serial), watched for drops.
-pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool) {
-    app.wifi.origin.insert(
-        r.serial.clone(),
-        Origin {
-            reached: r.clone(),
-            tcpip,
-            transport_id: None,
-            absent: None,
-        },
-    );
-    let Some(hw) = r.hw_serial.clone() else {
-        return;
-    };
-    let k = KnownPhone {
+/// A phone reached: remembered (by GUID or serial), watched for drops -
+/// when it is the phone (review net-1 N1, N2).
+///
+/// - A phone that is not verified ([`Basis`], [`Reached::checked`]) never
+///   changes a remembered phone: not its address, not its model, not its
+///   `tcpip` mark. It is an unverified transport, shown as such, and not
+///   remembered. A legacy entry without a proof asks the user instead of
+///   taking the claimant's.
+/// - `tcpip` once set stays (only Back to USB and Forget clear it).
+pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
+    let k = r.hw_serial.clone().map(|hw| KnownPhone {
         serial: hw,
         guid: r.guid.clone(),
         model: r.model.clone(),
@@ -335,16 +460,71 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool) {
         tcpip,
         cache_id: None,
         proof: r.proof.clone(),
+        ..Default::default()
+    });
+    let at = k.as_ref().filter(|k| k.valid()).and_then(|k| {
+        app.settings
+            .wifi_phones
+            .iter()
+            .position(|x| match (&x.guid, &k.guid) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => x.serial == k.serial,
+                _ => false,
+            })
+    });
+    let verified = match basis {
+        Basis::Cable | Basis::Pairing => true,
+        Basis::Known => r.checked,
+        // (a typed address that gives a remembered phone's serial and its
+        // remembered Android ID is that phone)
+        Basis::Typed => at.is_some_and(|i| {
+            let x = &app.settings.wifi_phones[i];
+            x.proof.is_some() && x.proof == r.proof && r.hw_serial.as_deref() == Some(&x.serial)
+        }),
     };
-    if !k.valid() {
+    let tcpip = tcpip
+        || (verified
+            && at.is_some_and(|i| app.settings.wifi_phones[i].tcpip)
+            && buddy_adb::wifi::guid_of_serial(&r.serial).is_none());
+    app.wifi.origin.insert(
+        r.serial.clone(),
+        Origin {
+            reached: r.clone(),
+            tcpip,
+            verified,
+            new_phone: !verified && at.is_none() && k.as_ref().is_some_and(KnownPhone::valid),
+            transport_id: None,
+            absent: None,
+        },
+    );
+    let Some(k) = k.filter(|k| k.valid()) else {
+        return;
+    };
+    if !verified && let Some(i) = at {
+        // (the claimant of a known phone: nothing about the known phone
+        // changes. One that has no proof to hold it against asks the user,
+        // with what the claimant says of itself)
+        if app.settings.wifi_phones[i].proof.is_none() && r.proof.is_some() {
+            if app.wifi.adopt.is_none() {
+                app.wifi.adopt = Some(Adopt {
+                    known_id: app.settings.wifi_phones[i].id(),
+                    reached: r.clone(),
+                });
+            }
+        } else {
+            app.wifi.mismatch = Some(format!(
+                "A device at {} gives the serial of your {} but not its Android ID: it is not taken for it, and nothing remembered was changed. (If the phone was reset, Forget it and connect again.)",
+                r.addr.as_deref().unwrap_or(&r.serial),
+                if app.settings.wifi_phones[i].model.is_empty() {
+                    "known phone"
+                } else {
+                    &app.settings.wifi_phones[i].model
+                }
+            ));
+        }
         return;
     }
     let list = &mut app.settings.wifi_phones;
-    let at = list.iter().position(|x| match (&x.guid, &k.guid) {
-        (Some(a), Some(b)) => a == b,
-        (None, None) => x.serial == k.serial,
-        _ => false,
-    });
     let id = k.id();
     match at {
         Some(i) => {
@@ -355,12 +535,12 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool) {
             if k.last_addr.is_some() {
                 x.last_addr = k.last_addr;
             }
-            // (the first Android ID read is the one kept: a reconnect
-            // that did not match never gets here)
-            if x.proof.is_none() {
-                x.proof = k.proof;
+            // (a cable or a pairing code is the user's own word: a phone
+            // that was reset has a new Android ID; a check only confirms)
+            if x.proof.is_none() || matches!(basis, Basis::Cable | Basis::Pairing) {
+                x.proof = k.proof.or(x.proof.take());
             }
-            x.tcpip = k.tcpip;
+            x.tcpip = x.tcpip || tcpip;
         }
         None if list.len() < 64 => list.push(k),
         None => {}
@@ -368,9 +548,73 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool) {
     let w = app.wifi.watch.entry(id).or_insert_with(Watch::new);
     w.wanted = true;
     w.released = false;
+    w.impostor = false;
     w.next = None;
     w.tries = 0;
     w.backoff.up();
+}
+
+/// Notes how the connect with this number is started.
+pub(crate) fn set_basis(app: &mut App, seq: u64, basis: Basis) {
+    app.wifi.bases.insert(seq, basis);
+}
+
+/// How the connect with this number was started (taken once).
+pub(crate) fn take_basis(app: &mut App, seq: u64) -> Basis {
+    app.wifi.bases.remove(&seq).unwrap_or(Basis::Typed)
+}
+
+/// The user's answer to "is this your phone?" (review net-1 N2).
+pub fn adopt_answer(app: &mut App, yes: bool) {
+    let Some(a) = app.wifi.adopt.take() else {
+        return;
+    };
+    let r = a.reached;
+    if !yes {
+        // (it is let go again, and nothing about the known phone changed)
+        app.wifi.origin.remove(&r.serial);
+        app.wifi.disconnecting.insert(r.serial.clone());
+        wifi::disconnect(&app.jobs, app.adb.clone(), r.serial.clone());
+        said(app, "Disconnected: not remembered as your phone.", false);
+        return;
+    }
+    let Some(x) = app
+        .settings
+        .wifi_phones
+        .iter_mut()
+        .find(|k| k.id() == a.known_id)
+    else {
+        return;
+    };
+    x.proof = r.proof.clone();
+    if r.addr.is_some() {
+        x.last_addr = r.addr.clone();
+    }
+    if !r.model.is_empty() {
+        x.model = r.model.clone();
+    }
+    if let Some(o) = app.wifi.origin.get_mut(&r.serial) {
+        o.verified = true;
+    }
+    let id = a.known_id;
+    let w = app.wifi.watch.entry(id).or_insert_with(Watch::new);
+    w.wanted = true;
+    w.released = false;
+    said(app, "Remembered: this is your phone now.", false);
+}
+
+/// Remembers a connected phone that was not (a typed address, a phone
+/// first met by address) - the user's word that it is theirs.
+pub fn remember_connected(app: &mut App, serial: &str) {
+    if let Some(r) = app
+        .wifi
+        .origin
+        .get(serial)
+        .map(|o| (o.reached.clone(), o.tcpip))
+    {
+        remember(app, &r.0, r.1, Basis::Pairing);
+        said(app, "Remembered.", false);
+    }
 }
 
 pub(crate) fn said(app: &mut App, text: impl Into<String>, error: bool) {
@@ -386,6 +630,13 @@ pub fn event(app: &mut App, ev: WifiEvent) {
             }
             match services {
                 Ok(v) => {
+                    // (what the server's mDNS announces as a connect
+                    // service is a TLS address: kept while it is listed)
+                    for sv in v.iter().filter(|s| s.kind == ServiceKind::Connect) {
+                        if app.wifi.tls_seen.len() < 256 {
+                            app.wifi.tls_seen.insert(sv.addr.to_string());
+                        }
+                    }
                     app.wifi.services = v;
                     app.wifi.services_error = None;
                 }
@@ -412,7 +663,7 @@ pub fn event(app: &mut App, ev: WifiEvent) {
                     match (&p.reached, &p.note) {
                         (Some(r), _) => {
                             let r = r.clone();
-                            remember(app, &r, false);
+                            remember(app, &r, false, Basis::Pairing);
                             app.conn_log
                                 .push(Some(r.serial.clone()), "paired and connected over Wi-Fi");
                             said(
@@ -434,8 +685,14 @@ pub fn event(app: &mut App, ev: WifiEvent) {
                 }
             }
         }
-        WifiEvent::Connected { seq, result } => connected(app, seq, result, false),
-        WifiEvent::Tcpip { seq, result } => connected(app, seq, result, true),
+        WifiEvent::Connected { seq, result } => {
+            let basis = app.wifi.bases.remove(&seq).unwrap_or(Basis::Typed);
+            connected(app, seq, result, false, basis)
+        }
+        WifiEvent::Tcpip { seq, result } => {
+            app.wifi.bases.remove(&seq);
+            connected(app, seq, result, true, Basis::Cable)
+        }
         WifiEvent::Disconnected { serial, result } => {
             app.wifi.disconnecting.remove(&serial);
             match result {
@@ -451,7 +708,8 @@ pub fn event(app: &mut App, ev: WifiEvent) {
             app.wifi.disconnecting.remove(&serial);
             match result {
                 Ok(_) => {
-                    // (it listens on USB only now: nothing to reconnect)
+                    // (it listens on USB only now: nothing to reconnect, and
+                    // no plaintext port to remember)
                     if let Some(id) = app
                         .devices
                         .iter()
@@ -462,6 +720,18 @@ pub fn event(app: &mut App, ev: WifiEvent) {
                     {
                         w.wanted = false;
                         w.released = true;
+                    }
+                    if let Some(id) = app
+                        .wifi
+                        .origin
+                        .get(&serial)
+                        .and_then(|o| o.reached.hw_serial.clone())
+                    {
+                        for k in app.settings.wifi_phones.iter_mut() {
+                            if k.serial == id && k.guid.is_none() {
+                                k.tcpip = false;
+                            }
+                        }
                     }
                     app.wifi.origin.remove(&serial);
                     app.conn_log
@@ -491,7 +761,7 @@ pub fn event(app: &mut App, ev: WifiEvent) {
                         .wifi_phones
                         .iter()
                         .any(|k| k.id() == id && k.tcpip);
-                    remember(app, &r, tcpip);
+                    remember(app, &r, tcpip, Basis::Known);
                     follow(app, &r.serial);
                     if !wanted || released {
                         // (let go meanwhile: not the user's wish to keep it)
@@ -502,6 +772,26 @@ pub fn event(app: &mut App, ev: WifiEvent) {
                     }
                     app.conn_log
                         .push(Some(r.serial.clone()), "reconnected over Wi-Fi");
+                }
+                Err(e) if wifi::is_impostor(&e) => {
+                    // (something else answers where the phone was: no
+                    // second try by itself - each one would knock on
+                    // another phone, review net-1 N13)
+                    w.wanted = false;
+                    w.impostor = true;
+                    w.next = None;
+                    let what = app
+                        .settings
+                        .wifi_phones
+                        .iter()
+                        .find(|k| k.id() == id)
+                        .map_or_else(|| "a phone".to_owned(), |k| k.model.clone());
+                    app.conn_log.push(
+                        None,
+                        format!(
+                            "{what}: another device answers at its address - not trying again by itself (Known phones → Connect)"
+                        ),
+                    );
                 }
                 Err(e) => {
                     let d = w.backoff.down();
@@ -518,13 +808,13 @@ pub fn event(app: &mut App, ev: WifiEvent) {
     }
 }
 
-fn connected(app: &mut App, seq: u64, result: Result<Reached, String>, tcpip: bool) {
+fn connected(app: &mut App, seq: u64, result: Result<Reached, String>, tcpip: bool, basis: Basis) {
     if app.wifi.busy.as_ref().is_some_and(|b| b.0 == seq) {
         app.wifi.busy = None;
     }
     match result {
         Ok(r) => {
-            remember(app, &r, tcpip);
+            remember(app, &r, tcpip, basis);
             follow(app, &r.serial);
             app.conn_log.push(
                 Some(r.serial.clone()),
@@ -539,9 +829,22 @@ fn connected(app: &mut App, seq: u64, result: Result<Reached, String>, tcpip: bo
             } else {
                 ""
             };
+            let unverified = match app.wifi.origin.get(&r.serial) {
+                Some(o) if o.new_phone => {
+                    " First contact, not verified: nothing here proves it is the phone it says it is."
+                }
+                Some(o) if !o.verified => {
+                    " Not verified: it is not taken for a phone remembered, and nothing remembered was changed."
+                }
+                _ => "",
+            };
+            let unverified = match (&app.wifi.mismatch.take(), unverified) {
+                (Some(m), _) => format!(" {m}"),
+                (None, u) => u.to_owned(),
+            };
             said(
                 app,
-                format!("Connected to {} over Wi-Fi.{more}", name(&r)),
+                format!("Connected to {} over Wi-Fi.{more}{unverified}", name(&r)),
                 false,
             );
         }
@@ -576,14 +879,11 @@ pub(crate) fn follow(app: &mut App, serial: &str) {
 /// The phone's serial behind the other link of the same phone, if both are
 /// listed (Wi-Fi and USB): the device list says "same phone".
 pub fn twin_of(app: &App, serial: &str) -> Option<String> {
-    let hw = hw_serial(app, serial)?;
-    let wireless = wifi::is_wireless(serial);
+    let hw = verified_hw_serial(app, serial)?;
     app.devices
         .iter()
         .find(|o| {
-            o.serial != serial
-                && wifi::is_wireless(&o.serial) != wireless
-                && hw_serial(app, &o.serial).as_deref() == Some(hw.as_str())
+            o.serial != serial && verified_hw_serial(app, &o.serial).as_deref() == Some(hw.as_str())
         })
         .map(|o| o.serial.clone())
 }
@@ -593,6 +893,7 @@ pub fn connect_typed(app: &mut App) {
     match wifi::typed_addr(&app.wifi.connect_addr) {
         Ok(a) => {
             let seq = app.wifi.next_seq();
+            app.wifi.bases.insert(seq, Basis::Typed);
             app.wifi.busy = Some((seq, "Connecting…".into(), Instant::now()));
             app.wifi.status = None;
             wifi::connect(
@@ -625,6 +926,12 @@ pub fn connect_known(app: &mut App, k: &KnownPhone) {
         );
     };
     let seq = app.wifi.next_seq();
+    app.wifi.bases.insert(seq, Basis::Known);
+    // (the user's own click: a phone put aside after an impostor, or after
+    // twenty tries, is tried again)
+    if let Some(w) = app.wifi.watch.get_mut(&k.id()) {
+        w.impostor = false;
+    }
     app.wifi.busy = Some((seq, "Connecting…".into(), Instant::now()));
     app.wifi.status = None;
     wifi::connect(
@@ -740,9 +1047,17 @@ pub fn logic(app: &mut App) {
     }
     expire_origins(app, now);
     // (a PIN is not sent over a connection that is not encrypted without
-    // the user's word: the unlock dialog asks)
-    for s in app.sessions.values_mut() {
-        s.unlock.plaintext = app.wifi.origin.get(&s.key.serial).is_some_and(|o| o.tcpip);
+    // the user's word: the unlock dialog asks - and every tab that carries
+    // private data asks once per phone and session, plain_card)
+    let plain: Vec<(DeviceKey, bool)> = app
+        .sessions
+        .keys()
+        .map(|k| (k.clone(), security(app, &k.serial).plain()))
+        .collect();
+    for (k, p) in plain {
+        if let Some(s) = app.sessions.get_mut(&k) {
+            s.unlock.plaintext = p;
+        }
     }
     watch_tick(app, now);
     signal_tick(app, now);
@@ -775,6 +1090,19 @@ fn expire_origins(app: &mut App, now: Instant) {
     for s in gone {
         app.wifi.origin.remove(&s);
     }
+    // (a transport that is not listed any more is not remembered as TLS or
+    // as acknowledged: the next one at that address is read anew)
+    let listed: HashSet<&String> = app.devices.iter().map(|e| &e.serial).collect();
+    let announced: HashSet<String> = app
+        .wifi
+        .services
+        .iter()
+        .map(|s| s.addr.to_string())
+        .collect();
+    app.wifi
+        .tls_seen
+        .retain(|a| listed.contains(a) || announced.contains(a));
+    app.wifi.plain_ack.retain(|a| listed.contains(a));
 }
 
 /// Known phones that were connected over Wi-Fi in this run: a drop is
@@ -838,13 +1166,18 @@ fn watch_tick(app: &mut App, now: Instant) {
         app.conn_log.push(
             None,
             format!(
-                "{}: not reconnected after {} tries - not trying any more (Known phones → Connect)",
+                "{}: not reconnected after {} tries - not trying any more (Known phones → Connect){}",
                 if k.model.is_empty() {
                     "a phone"
                 } else {
                     &k.model
                 },
-                wifi::MAX_RECONNECT_TRIES
+                wifi::MAX_RECONNECT_TRIES,
+                if k.tcpip {
+                    ". If the phone restarted, adb tcpip is off: connect it by cable and switch to Wi-Fi again"
+                } else {
+                    ""
+                }
             ),
         );
     }
@@ -932,6 +1265,15 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
                 ui.label(RichText::new("adb tcpip").small().color(pal.warn)).on_hover_text(
                     "Not encrypted: the phone accepts ADB connections from the network on this port until it restarts.",
                 );
+            } else if security(app, &e.serial).plain() {
+                ui.label(RichText::new("not encrypted").small().color(pal.warn)).on_hover_text(
+                    crate::linksec::PLAIN_HOVER,
+                );
+            }
+            if !verified(app, &e.serial) {
+                ui.label(RichText::new("not verified").small().color(pal.warn)).on_hover_text(
+                    "Nothing proves this is the phone it says it is: it is not taken for a remembered phone, and it changed nothing remembered.",
+                );
             }
             let busy = app.wifi.disconnecting.contains(&e.serial);
             if ui
@@ -955,11 +1297,11 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
         }
         // the same phone over another link too (USB and Wi-Fi, or two
         // network transports - review wifi F8)
-        if let Some(hw) = hw_serial(app, &e.serial) {
+        if let Some(hw) = verified_hw_serial(app, &e.serial) {
             let twin = app.devices.iter().find(|o| {
                 o.serial != e.serial
                     && (wifi::is_wireless(&o.serial) || wireless)
-                    && hw_serial(app, &o.serial).as_deref() == Some(hw.as_str())
+                    && verified_hw_serial(app, &o.serial).as_deref() == Some(hw.as_str())
             });
             if let Some(o) = twin {
                 let other_wireless = wifi::is_wireless(&o.serial);
@@ -1024,6 +1366,128 @@ pub fn row_action(app: &mut App, a: RowAction) {
     }
 }
 
+/// Whether a tab carries private data (the screen and what is typed on
+/// it, messages, files, backups, installs, a shell): over a plaintext
+/// connection each asks first (review net-1 N3).
+pub fn tab_is_private(tab: super::Tab) -> bool {
+    use super::Tab;
+    matches!(
+        tab,
+        Tab::Screen
+            | Tab::Messages
+            | Tab::Companion
+            | Tab::Files
+            | Tab::Modem
+            | Tab::Certs
+            | Tab::Apps
+            | Tab::Logcat
+            | Tab::Shell
+            | Tab::Backup
+    )
+}
+
+/// The card shown in place of a private tab over a plaintext connection.
+/// `Some(true)`: the user accepts it for this phone, this session.
+pub fn plain_card(ui: &mut Ui, tab: super::Tab) -> Option<bool> {
+    let what = match tab {
+        super::Tab::Screen => "The live view, what you type and the unlock PIN",
+        super::Tab::Messages => "Messages, calls and contacts",
+        super::Tab::Files => "Files",
+        super::Tab::Backup => "A backup or restore",
+        super::Tab::Apps | super::Tab::Companion => "An install or an app's data",
+        super::Tab::Shell => "The shell",
+        _ => "This tab",
+    };
+    let mut out = None;
+    let pal = crate::theme::palette(ui.ctx());
+    ui.add_space(8.0);
+    ui.group(|ui| {
+        ui.label(
+            RichText::new(crate::linksec::PLAIN_TITLE)
+                .strong()
+                .color(pal.bad),
+        );
+        ui.label(crate::linksec::plain_card_text(what));
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Continue anyway (this phone, this session)")
+                .on_hover_text(
+                    "Asked once for this connection; again after it is lost or buddy restarts",
+                )
+                .clicked()
+            {
+                out = Some(true);
+            }
+            ui.label(
+                RichText::new("Safer: connect by cable, or pair with Wireless debugging.").weak(),
+            );
+        });
+    });
+    out
+}
+
+/// "Is this your phone?": a device claims a remembered phone's serial and
+/// the entry has no Android ID to hold it against. Shown whether or not the
+/// Wi-Fi window is open (review net-1 N2).
+pub fn adopt_window(app: &mut App, ctx: &egui::Context) {
+    let Some(a) = app.wifi.adopt.clone() else {
+        return;
+    };
+    let known = app
+        .settings
+        .wifi_phones
+        .iter()
+        .find(|k| k.id() == a.known_id)
+        .cloned();
+    let Some(known) = known else {
+        app.wifi.adopt = None;
+        return;
+    };
+    let mut answer = None;
+    egui::Window::new("Is this your phone?")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.label(format!(
+                "A device says it is {} (serial {}), but buddy has nothing to check that against: this entry was made before buddy kept an Android ID hash for its phones, and a serial number is public.",
+                if known.model.is_empty() { "a known phone" } else { &known.model },
+                known.serial
+            ));
+            ui.add_space(4.0);
+            ui.label(RichText::new("What answered:").strong());
+            let r = &a.reached;
+            ui.label(format!("Address: {}", r.addr.as_deref().unwrap_or(&r.serial)));
+            ui.label(format!(
+                "Model: {}",
+                if r.model.is_empty() { "(not said)" } else { &r.model }
+            ));
+            ui.label(format!("Serial: {}", r.hw_serial.as_deref().unwrap_or("(not said)")));
+            if let Some(p) = &r.proof {
+                ui.label(format!("Android ID fingerprint: {}", &p[..12]));
+            }
+            ui.label(format!(
+                "Connection: {}",
+                if r.tls { "wireless debugging (TLS)" } else { "not encrypted" }
+            ));
+            ui.add_space(4.0);
+            ui.label("Only say yes if this is your phone's address. Yes keeps this device's fingerprint for the phone from now on; no disconnects it and changes nothing.");
+            ui.horizontal(|ui| {
+                if ui.button("Yes, this is my phone").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("No, disconnect it").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    if let Some(y) = answer {
+        adopt_answer(app, y);
+    }
+}
+
 /// The window.
 pub fn window(app: &mut App, ctx: &egui::Context) {
     if !app.wifi.open {
@@ -1061,17 +1525,24 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 });
             ui.separator();
             if let Some((_, what, since)) = &app.wifi.busy {
-                let cancellable = app.wifi.pair_cancel.is_some();
                 let mut cancel = false;
                 ui.horizontal(|ui| {
                     super::delayed_spinner(ui, Some(*since));
                     ui.label(what.as_str());
-                    if cancellable && ui.button("Cancel").clicked() {
+                    if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
                 });
-                if cancel && let Some(c) = &app.wifi.pair_cancel {
-                    c.cancel();
+                if cancel {
+                    // (a pairing, a connect, a switch: whatever runs from
+                    // this window ends - review net-1 N14)
+                    if let Some(c) = &app.wifi.pair_cancel {
+                        c.cancel();
+                    }
+                    app.wifi.jobs_cancel.cancel();
+                    app.wifi.jobs_cancel = Cancel::new();
+                    app.wifi.busy = None;
+                    said(app, "Cancelled.", false);
                 }
             }
             if let Some((t, err)) = &app.wifi.status {
@@ -1377,6 +1848,41 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
             crate::cache::forget(&app.jobs, &app.cache, id);
             app.cache_panel.list = None;
         }
+    }
+    // connected phones nothing remembered vouches for: the user's word is
+    // what makes them known (review net-1 N1)
+    let loose: Vec<(String, String)> =
+        app.devices
+            .iter()
+            .filter(|e| {
+                e.state.usable()
+                    && app.wifi.origin.get(&e.serial).is_some_and(|o| {
+                        !o.verified && o.new_phone && o.reached.hw_serial.is_some()
+                    })
+            })
+            .map(|e| (e.serial.clone(), phone_label(&e.model, &e.serial)))
+            .collect();
+    let mut remember_now = None;
+    if !loose.is_empty() {
+        ui.add_space(6.0);
+        ui.label(
+            "Connected, not verified (nothing proves these are the phones they say they are):",
+        );
+        for (serial, name) in &loose {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{name}  ·  {serial}"));
+                if ui
+                    .button("This is my phone: remember it")
+                    .on_hover_text("Keeps its serial and the hash of its Android ID, so a look-alike is caught from now on. Only press it for a phone you know is yours.")
+                    .clicked()
+                {
+                    remember_now = Some(serial.clone());
+                }
+            });
+        }
+    }
+    if let Some(s) = remember_now {
+        remember_connected(app, &s);
     }
     // paired phones on the network this list does not have (paired from
     // another program, or before this list)

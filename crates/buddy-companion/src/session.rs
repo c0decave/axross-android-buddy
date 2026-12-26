@@ -45,6 +45,44 @@ pub const PING_TIMEOUT: Duration = Duration::from_secs(3);
 /// gone without FIN or RST: Wi-Fi lost, Doze, a frozen companion).
 pub const PING_MISSES: u32 = 2;
 
+/// The session's times: the liveness heartbeat's and the input's expiry.
+/// [`Timing::for_link`] stretches them for a phone on a slow link (review
+/// net-1 N5: on one TCP connection a big push queues the ping behind its
+/// data, and a tap that waited 0.5 s on a Bluetooth link was dropped
+/// before it could ever have arrived).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timing {
+    pub ping_after: Duration,
+    pub ping_timeout: Duration,
+    pub ping_misses: u32,
+    pub input_expiry: Duration,
+    /// Misses that were excused because other streams of the same phone
+    /// moved bytes meanwhile (a transfer, not a dead link): at most this
+    /// many in a row, then they count.
+    pub excused_misses: u32,
+}
+
+impl Timing {
+    pub const DEFAULT: Timing = Timing {
+        ping_after: PING_AFTER,
+        ping_timeout: PING_TIMEOUT,
+        ping_misses: PING_MISSES,
+        input_expiry: INPUT_EXPIRY,
+        excused_misses: 12,
+    };
+
+    /// The times for a link with this factor (1: as written).
+    pub fn for_link(factor: u32) -> Timing {
+        let d = Timing::DEFAULT;
+        Timing {
+            ping_after: buddy_adb::ctl::stretch(d.ping_after, factor),
+            ping_timeout: buddy_adb::ctl::stretch(d.ping_timeout, factor),
+            input_expiry: buddy_adb::ctl::stretch(d.input_expiry, factor),
+            ..d
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     Adb(AdbError),
@@ -334,6 +372,10 @@ struct Wire {
     /// Just before hello went, and whether input carries its expiry.
     hello_at: Instant,
     input_expiry: bool,
+    timing: Timing,
+    /// The phone's transport (its other streams' bytes are its link being
+    /// alive).
+    serial: String,
     /// Blobs from the companion (revision 4's clipboard image): id ->
     /// (bytes, complete), at most MAX_BLOBS bytes in all.
     blobs: Mutex<Vec<(u32, Vec<u8>, bool)>>,
@@ -381,7 +423,7 @@ impl Wire {
             && method.starts_with("input.")
             && let Some(o) = params.as_object_mut()
         {
-            let not_after = (self.hello_at.elapsed() + INPUT_EXPIRY).as_millis() as u64;
+            let not_after = (self.hello_at.elapsed() + self.timing.input_expiry).as_millis() as u64;
             o.insert("not_after_ms".into(), json!(not_after));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
@@ -413,8 +455,10 @@ impl Wire {
 /// The heartbeat (chaos BUG-06): a `ping` after [`PING_AFTER`] of read
 /// silence; [`PING_MISSES`] unanswered in a row close the session, so its
 /// reader ends and the supervisors reconnect. Ends with the session.
-fn heartbeat(wire: &Wire, stop: &Receiver<()>, after: Duration, timeout: Duration, misses: u32) {
+fn heartbeat(wire: &Wire, stop: &Receiver<()>, t: Timing) {
+    let (after, timeout, misses) = (t.ping_after, t.ping_timeout, t.ping_misses);
     let mut missed = 0;
+    let mut excused = 0;
     loop {
         match stop.recv_timeout(Duration::from_millis(200)) {
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
@@ -430,9 +474,20 @@ fn heartbeat(wire: &Wire, stop: &Receiver<()>, after: Duration, timeout: Duratio
         match wire.call("ping", json!({}), timeout) {
             Ok(v) => {
                 missed = 0;
+                excused = 0;
                 *wire.last_ping.lock().unwrap() = Some(v);
             }
             Err(Error::Timeout) => {
+                // (the ping waits behind a big transfer on the same link:
+                // while other streams of this phone move bytes the link is
+                // alive, and a slow answer is no dead peer - for a while)
+                if excused < t.excused_misses
+                    && buddy_adb::ctl::since_activity(&wire.serial).is_some_and(|a| a < timeout)
+                {
+                    excused += 1;
+                    log::debug!("companion: ping late behind other traffic ({excused})");
+                    continue;
+                }
                 missed += 1;
                 log::debug!("companion: ping unanswered ({missed} of {misses})");
                 if missed >= misses {
@@ -526,6 +581,23 @@ impl Session {
         token: &Token,
         client_version: &str,
     ) -> Result<Session, Error> {
+        Session::open_with(
+            adb,
+            t,
+            token,
+            client_version,
+            Timing::for_link(buddy_adb::ctl::link_factor(&t.serial)),
+        )
+    }
+
+    /// [`Session::open`] with the session's times given (the tests).
+    pub fn open_with(
+        adb: &Adb,
+        t: &Transport,
+        token: &Token,
+        client_version: &str,
+        timing: Timing,
+    ) -> Result<Session, Error> {
         let t0 = Instant::now();
         let ctl = Ctl::timeout(HANDSHAKE);
         let mut conn = adb.local_abstract(t, SOCKET, &ctl)?;
@@ -579,11 +651,16 @@ impl Session {
         if v.get("ok") != Some(&Value::Bool(true)) {
             return Err(remote_error(&v));
         }
-        Session::run(conn, hello, hello_at)
+        Session::run(conn, hello, hello_at, timing, t.serial.clone())
     }
 
-    fn run(conn: Conn, hello: Hello, hello_at: Instant) -> Result<Session, Error> {
-        let (ping_after, ping_timeout, ping_misses) = (PING_AFTER, PING_TIMEOUT, PING_MISSES);
+    fn run(
+        conn: Conn,
+        hello: Hello,
+        hello_at: Instant,
+        timing: Timing,
+        serial: String,
+    ) -> Result<Session, Error> {
         let cancel = Cancel::new();
         let mut reader = conn.try_clone(Ctl::until_cancelled().with_cancel(&cancel))?;
         let wire = Arc::new(Wire {
@@ -598,6 +675,8 @@ impl Session {
             last_ping: Mutex::new(None),
             hello_at,
             input_expiry: hello.has(INPUT_EXPIRY_CAPABILITY),
+            timing,
+            serial,
             blobs: Mutex::new(Vec::new()),
         });
         let (ev_tx, ev_rx) = bounded(EVENT_QUEUE);
@@ -644,7 +723,7 @@ impl Session {
             let w = wire.clone();
             let spawned = std::thread::Builder::new()
                 .name("buddy-companion-ping".into())
-                .spawn(move || heartbeat(&w, &stop_rx, ping_after, ping_timeout, ping_misses));
+                .spawn(move || heartbeat(&w, &stop_rx, timing));
             if let Err(e) = spawned {
                 wire.close();
                 return Err(Error::Adb(AdbError::Io(e.to_string())));

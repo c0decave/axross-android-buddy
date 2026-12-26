@@ -53,6 +53,8 @@ pub struct NetPanel {
     auto_done: bool,
     /// The transports last told to the switches as Bluetooth ones.
     bt_serials: Vec<String>,
+    /// The transports whose calls are stretched now (a slow link).
+    factored: HashSet<String>,
 }
 
 impl NetPanel {
@@ -124,11 +126,20 @@ pub fn label(app: &App, serial: &str) -> String {
         .as_ref()
         .and_then(|k| note(app, k))
         .is_some_and(|n| n.slow());
-    if slow {
+    let mut t = if slow {
         format!("{}, slow link", kind.label())
     } else {
         kind.label().to_owned()
+    };
+    // (what the connection is, in every tab's header and the phone list:
+    // review net-1 N3)
+    if wifi_ui::security(app, serial).plain() {
+        t.push_str(", not encrypted");
     }
+    if !wifi_ui::verified(app, serial) {
+        t.push_str(", not verified");
+    }
+    t
 }
 
 /// Starts a reading of this computer's network (on a worker).
@@ -195,7 +206,12 @@ fn connected(
     match result {
         Ok(r) => {
             app.netlink.kinds.insert(r.serial.clone(), link);
-            wifi_ui::remember(app, &r, tcpip);
+            let basis = if tcpip {
+                wifi_ui::Basis::Cable
+            } else {
+                wifi_ui::take_basis(app, seq)
+            };
+            wifi_ui::remember(app, &r, tcpip, basis);
             wifi_ui::follow(app, &r.serial);
             app.conn_log.push(
                 Some(r.serial.clone()),
@@ -285,13 +301,26 @@ pub fn logic(app: &mut App) {
         crate::switches::set_bluetooth_links(bt.clone());
         app.netlink.bt_serials = bt;
     }
-    // the time every call is allowed grows while a phone is on a slow link
-    // (a command that is quick on a cable takes its seconds there)
-    let slow = app.devices.iter().any(|e| {
-        crate::wifi::is_wireless(&e.serial)
-            && note(app, &DeviceKey::of(e)).is_some_and(|n| n.slow())
-    });
-    buddy_adb::ctl::set_time_factor(if slow { netlink::SLOW_TIME_FACTOR } else { 1 });
+    // the time a phone's calls are allowed grows while it is on a slow
+    // link - that phone's, nobody else's (review net-1 N5)
+    let mut factored: HashSet<String> = HashSet::new();
+    for e in &app.devices {
+        if !crate::wifi::is_wireless(&e.serial) {
+            continue;
+        }
+        let f = netlink::time_factor_of(note(app, &DeviceKey::of(e)).as_ref());
+        buddy_adb::ctl::set_link_factor(&e.serial, f);
+        if f > 1 {
+            factored.insert(e.serial.clone());
+        }
+    }
+    for gone in app.netlink.factored.difference(&factored) {
+        // (a phone that left, or whose link got good)
+        if !app.devices.iter().any(|e| &e.serial == gone) {
+            buddy_adb::ctl::set_link_factor(gone, 1);
+        }
+    }
+    app.netlink.factored = factored;
     // the selected phone's link, for the panes that only warn (backup, bug
     // report, install, the views' launcher): in the frame's memory
     let sel = app.selected.as_ref().and_then(|k| note(app, k));
@@ -468,7 +497,7 @@ fn connect_block(app: &mut App, ui: &mut Ui) {
     let busy = app.wifi.busy.is_some();
     ui.label(RichText::new("Connect").strong());
     ui.label(
-        "Android 11 and newer: switch on Wireless debugging on the phone and pair it once (the pairing code - below), then connect here with the port the Wireless debugging screen shows. The phone is checked as any wireless phone is.",
+        "Android 11 and newer: switch on Wireless debugging on the phone and pair it once (the pairing code - below), then connect here with the port the Wireless debugging screen shows. A phone you did not choose from Known phones is taken at its word: it is shown as not verified until you say it is yours.",
     );
     let known = app.settings.wifi_phones.clone();
     egui::ComboBox::from_label("Which phone")
@@ -592,6 +621,18 @@ pub fn start_connect(app: &mut App) {
     };
     let (link, want_iface) = link_for(app, ip);
     let seq = app.wifi.next_seq();
+    // (a known phone asked for is held against what is remembered of it;
+    // anything else - a name announced on the network included - is only
+    // what it says: not verified, review net-1 N12)
+    wifi_ui::set_basis(
+        app,
+        seq,
+        if who.is_some() {
+            wifi_ui::Basis::Known
+        } else {
+            wifi_ui::Basis::Typed
+        },
+    );
     app.wifi.busy = Some((
         seq,
         format!("Connecting through {}…", link.through()),

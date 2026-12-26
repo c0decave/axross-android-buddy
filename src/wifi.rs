@@ -237,6 +237,28 @@ pub struct Reached {
     pub unauthorized: bool,
     /// The hash of its Android ID ([`proof_of`]), where it was read.
     pub proof: Option<String>,
+    /// It was held against a remembered Android ID and gave that one (its
+    /// serial matched too): this is the phone remembered, as far as a
+    /// consistency check goes. False for a typed address, for a first
+    /// contact and for a legacy entry without a proof (review net-1 N1,
+    /// N2).
+    pub checked: bool,
+    /// The address is one the adb server's mDNS announces as a wireless
+    /// debugging connect service (`_adb-tls-connect`): the connection is
+    /// TLS. False for anything else - `adb tcpip`, an address nothing
+    /// announced - which is taken as plaintext (review net-1 N3).
+    pub tls: bool,
+}
+
+/// What every refusal of "this is not the phone remembered" starts with
+/// ([`is_impostor`]).
+pub const NOT_THE_PHONE: &str = "Not the phone remembered: ";
+
+/// Whether a connect's error says what answered is not the phone expected
+/// (not a link that failed): a reconnect to that address is not tried
+/// again by itself (review net-1 N13).
+pub fn is_impostor(error: &str) -> bool {
+    error.starts_with(NOT_THE_PHONE)
 }
 
 /// A pairing that succeeded, and whether the phone is connected after.
@@ -587,7 +609,9 @@ fn reached(
         {
             break e.clone();
         }
-        if t.elapsed() > LISTED_WITHIN {
+        // (a phone on a slow link: the longer time its link has, review net-1 N5)
+        if t.elapsed() > buddy_adb::ctl::stretch(LISTED_WITHIN, buddy_adb::ctl::link_factor(serial))
+        {
             return Err("connected, but the phone did not come up in the ADB server's list".into());
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -601,12 +625,13 @@ fn reached(
                 serial,
                 &Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel),
             );
-            return Err(
-                "the device at this address does not accept this computer's key, so it can't be the phone remembered (another device, or the authorization was removed on the phone): it was disconnected again - connect it by hand to check"
-                    .into(),
-            );
+            return Err(format!(
+                "{NOT_THE_PHONE}the device at this address does not accept this computer's key (another device, or the authorization was removed on the phone): it was disconnected again - connect it by hand to check"
+            ));
         }
         return Ok(Reached {
+            checked: false,
+            tls: tls_of(adb, serial, addr, cancel),
             serial: serial.to_owned(),
             hw_serial: None,
             proof: None,
@@ -628,10 +653,9 @@ fn reached(
     {
         // (another phone answers at the old address: not the known one)
         let _ = adb.disconnect(serial, &ctl);
-        return Err(
-            "another phone answers at this address (its serial is not the one remembered): it was disconnected again"
-                .into(),
-        );
+        return Err(format!(
+            "{NOT_THE_PHONE}another phone answers at this address (its serial is not the one remembered): it was disconnected again"
+        ));
     }
     // the second factor: its Android ID, which its mDNS name does not give
     let now = dev
@@ -652,12 +676,13 @@ fn reached(
         && now.as_deref() != Some(want)
     {
         let _ = adb.disconnect(serial, &ctl);
-        return Err(
-            "the phone at this address does not give the Android ID remembered for it (another phone, or it was reset): it was disconnected again"
-                .into(),
-        );
+        return Err(format!(
+            "{NOT_THE_PHONE}the phone at this address does not give the Android ID remembered for it (another phone, or it was reset): it was disconnected again"
+        ));
     }
     Ok(Reached {
+        checked: proof.is_some() && now.is_some() && !hw.is_empty(),
+        tls: tls_of(adb, serial, addr, cancel),
         proof: now,
         serial: serial.to_owned(),
         hw_serial: (!hw.is_empty()).then_some(hw),
@@ -665,6 +690,26 @@ fn reached(
         guid: guid.map(str::to_owned),
         addr: addr.map(str::to_owned),
         unauthorized: false,
+    })
+}
+
+/// Whether the adb server's mDNS announces `addr` as a wireless debugging
+/// connect service (TLS). Anything that can't be told is "no": plaintext
+/// is the safe assumption (review net-1 N3).
+// gui-worker: called from wifi jobs only
+fn tls_of(adb: &Adb, serial: &str, addr: Option<&str>, cancel: &Cancel) -> bool {
+    // (named by the connect service: the server connected it through its
+    // mDNS, which is the TLS service)
+    if buddy_adb::wifi::guid_of_serial(serial).is_some() {
+        return true;
+    }
+    let Some(addr) = addr.and_then(buddy_adb::wifi::parse_addr) else {
+        return false;
+    };
+    let ctl = Ctl::timeout(Duration::from_secs(3)).with_cancel(cancel);
+    adb.mdns_services(&ctl).is_ok_and(|v| {
+        v.iter()
+            .any(|s| s.kind == ServiceKind::Connect && s.addr == addr)
     })
 }
 
@@ -856,15 +901,17 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16, cancel: &Cancel) -> Result<R
             return Err("cancelled".into());
         }
         let left = TCPIP_WITHIN.saturating_sub(started.elapsed());
-        match connect_checked_within(
-            adb,
-            &addr,
-            (!hw.is_empty()).then_some(hw.as_str()),
-            None,
-            cancel,
-            proof.as_deref(),
-            left.clamp(Duration::from_secs(2), CONNECT_DEADLINE),
-        ) {
+        match within_scope(cancel, started + TCPIP_WITHIN, || {
+            connect_checked_within(
+                adb,
+                &addr,
+                (!hw.is_empty()).then_some(hw.as_str()),
+                None,
+                cancel,
+                proof.as_deref(),
+                left.clamp(Duration::from_secs(2), CONNECT_DEADLINE),
+            )
+        }) {
             Ok(r) => return Ok(r),
             Err(e) if started.elapsed() >= TCPIP_WITHIN => {
                 return Err(format!("switched to TCP, but {addr} did not answer: {e}"));
@@ -872,6 +919,19 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16, cancel: &Cancel) -> Result<R
             Err(_) => std::thread::sleep(Duration::from_millis(500)),
         }
     }
+}
+
+/// `f` with `end` as the hard end of every call it makes - whatever time a
+/// call is allowed (a slow link's stretch included), it is over by then:
+/// "each try gets what is left of the time, never more" (review net-1 N5).
+pub fn within_scope<R>(cancel: &Cancel, end: Instant, f: impl FnOnce() -> R) -> R {
+    buddy_adb::ctl::with_scope(
+        buddy_adb::ctl::Scope {
+            cancel: cancel.child(),
+            deadline: Some(end),
+        },
+        f,
+    )
 }
 
 /// `usb:` on a phone in `adb tcpip` mode (sent over its network transport

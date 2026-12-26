@@ -969,3 +969,224 @@ fn closing_the_window_clears_what_it_waited_for() {
     assert!(g.app.wifi.mdns.is_none() && g.app.wifi.services.is_empty());
     assert!(g.app.wifi.busy.is_none());
 }
+
+// --- review net-1: identity and plaintext (N1, N2, N3, N9, N12, N13) ---------------------------------
+
+fn tcpip_entry(proof: Option<String>) -> KnownPhone {
+    KnownPhone {
+        // (the phone's own address is another one: an impostor answers at .50)
+        last_addr: Some("192.168.1.99:5555".into()),
+        ..known_tcpip(proof)
+    }
+}
+
+/// N1: a typed Connect to a device that claims a known phone's serial
+/// changes nothing remembered, and is not taken for the known phone.
+#[test]
+fn a_typed_connect_to_an_impostor_changes_nothing_remembered() {
+    let f = FakeServer::start();
+    let imp = listening(&f, "R58M12345");
+    imp.lock().unwrap().android_id = "ffffeeeeddddcccc".into();
+    let mut g = Gui::new(&f, "n1");
+    let real = axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd");
+    let known = tcpip_entry(real.clone());
+    g.app.settings.wifi_phones.push(known.clone());
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(20), "the impostor connected", |a| {
+        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    g.for_time(Duration::from_millis(300));
+    // nothing remembered moved
+    assert_eq!(g.app.settings.wifi_phones, vec![known]);
+    // the transport is nobody's: unverified, not the known phone, not
+    // followed, no twin, and said so
+    let o = &g.app.wifi.origin["192.168.1.50:5555"];
+    assert!(!o.verified && !o.new_phone);
+    assert!(!wifi::trusted(&g.app, "192.168.1.50:5555"));
+    assert!(wifi::verified_hw_serial(&g.app, "192.168.1.50:5555").is_none());
+    let label = axross_android_buddy::ui::netlink::label(&g.app, "192.168.1.50:5555");
+    assert!(label.contains("not verified"), "{label}");
+    assert!(label.contains("not encrypted"), "{label}");
+    assert!(status(&g.app).contains("Android ID"), "{}", status(&g.app));
+}
+
+/// N1: the tcpip mark is sticky: a connect never clears it.
+#[test]
+fn the_tcpip_mark_stays_through_a_verified_typed_connect() {
+    let f = FakeServer::start();
+    let p = listening(&f, "R58M12345");
+    p.lock().unwrap().android_id = "aaaabbbbccccdddd".into();
+    let mut g = Gui::new(&f, "n1sticky");
+    let right = axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd");
+    g.app.settings.wifi_phones.push(KnownPhone {
+        last_addr: Some("192.168.1.50:5555".into()),
+        ..known_tcpip(right)
+    });
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(20), "connected", |a| {
+        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    // (the typed address gave the serial and the remembered Android ID: it IS the phone)
+    assert!(g.app.wifi.origin["192.168.1.50:5555"].verified);
+    assert!(
+        g.app.settings.wifi_phones[0].tcpip,
+        "never cleared by a connect"
+    );
+    assert!(g.app.wifi.origin["192.168.1.50:5555"].tcpip);
+    assert!(wifi::security(&g.app, "192.168.1.50:5555").plain());
+}
+
+/// N2: a known phone without a stored proof never takes the first
+/// claimant's: the user is asked, with the claimant's details.
+#[test]
+fn a_legacy_entry_asks_before_taking_a_claimants_proof() {
+    let f = FakeServer::start();
+    let imp = listening(&f, "R58M12345");
+    imp.lock().unwrap().android_id = "ffffeeeeddddcccc".into();
+    let mut g = Gui::new(&f, "n2");
+    let known = tcpip_entry(None);
+    g.app.settings.wifi_phones.push(known.clone());
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(20), "asked", |a| a.wifi.adopt.is_some());
+    assert_eq!(
+        g.app.settings.wifi_phones,
+        vec![known.clone()],
+        "nothing adopted yet"
+    );
+    let a = g.app.wifi.adopt.clone().unwrap();
+    assert_eq!(a.reached.hw_serial.as_deref(), Some("R58M12345"));
+    assert_eq!(a.reached.addr.as_deref(), Some("192.168.1.50:5555"));
+    assert!(a.reached.proof.is_some());
+    // a frame with the dialog open stays within the freeze budgets
+    g.frame();
+    // no: disconnected, still nothing changed
+    wifi::adopt_answer(&mut g.app, false);
+    g.until(Duration::from_secs(10), "let go", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    assert_eq!(g.app.settings.wifi_phones, vec![known]);
+    // yes: the proof is kept, from then on it is checked
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(20), "asked again", |a| {
+        a.wifi.adopt.is_some()
+    });
+    wifi::adopt_answer(&mut g.app, true);
+    assert_eq!(
+        g.app.settings.wifi_phones[0].proof,
+        axross_android_buddy::wifi::proof_of("ffffeeeeddddcccc")
+    );
+    assert!(g.app.wifi.origin["192.168.1.50:5555"].verified);
+}
+
+/// N3: a server-made `ip:port` (no origin) and a tcpip phone are plaintext;
+/// wireless debugging by its service name is not; a tab with private data
+/// asks first, once per phone and session.
+#[test]
+fn plaintext_transports_are_found_and_ask_once() {
+    let f = FakeServer::start();
+    let _p = listening(&f, "R58M12345");
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    // connected by the CLI, not by buddy: no origin at all
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    adb.connect(
+        "192.168.1.50:5555",
+        &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+    )
+    .unwrap();
+    let mut g = Gui::new(&f, "n3");
+    g.until(Duration::from_secs(10), "listed", |a| {
+        a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    assert!(g.app.wifi.origin.is_empty());
+    assert!(
+        wifi::security(&g.app, "192.168.1.50:5555").plain(),
+        "unknown is plaintext"
+    );
+    assert!(wifi::needs_plain_ack(&g.app, "192.168.1.50:5555"));
+    assert_eq!(
+        wifi::security(&g.app, "R58M12345"),
+        axross_android_buddy::linksec::Security::Usb
+    );
+    assert_eq!(
+        wifi::security(&g.app, BY_NAME),
+        axross_android_buddy::linksec::Security::Encrypted
+    );
+    for tab in [
+        axross_android_buddy::ui::Tab::Screen,
+        axross_android_buddy::ui::Tab::Messages,
+        axross_android_buddy::ui::Tab::Files,
+        axross_android_buddy::ui::Tab::Backup,
+        axross_android_buddy::ui::Tab::Apps,
+    ] {
+        assert!(wifi::tab_is_private(tab), "{tab:?}");
+    }
+    // the phone is selected on a private tab: frames run (the card is
+    // drawn in the tab's place, within the freeze budgets)
+    let key = g
+        .app
+        .devices
+        .iter()
+        .find(|e| e.serial == "192.168.1.50:5555")
+        .map(axross_android_buddy::jobs::DeviceKey::of)
+        .unwrap();
+    g.app.selected = Some(key.clone());
+    g.until(Duration::from_secs(10), "its session", |a| {
+        a.sessions.contains_key(&key)
+    });
+    g.app.sessions.get_mut(&key).unwrap().tab = axross_android_buddy::ui::Tab::Files;
+    g.for_time(Duration::from_millis(300));
+    assert!(
+        wifi::needs_plain_ack(&g.app, "192.168.1.50:5555"),
+        "asked, not yet answered"
+    );
+    // the user's word, for this phone and session
+    g.app.wifi.plain_ack.insert("192.168.1.50:5555".into());
+    g.for_time(Duration::from_millis(200));
+    assert!(!wifi::needs_plain_ack(&g.app, "192.168.1.50:5555"));
+    // and gone with the transport: the next one at that address asks again
+    wifi::row_action(
+        &mut g.app,
+        RowAction::Disconnect("192.168.1.50:5555".into()),
+    );
+    g.until(Duration::from_secs(10), "gone", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    g.for_time(Duration::from_millis(100));
+    assert!(g.app.wifi.plain_ack.is_empty());
+}
+
+/// N13: something else answering at a remembered address stops the
+/// automatic reconnect for that phone (it would knock on another phone
+/// twenty times); the user's own Connect is still there.
+#[test]
+fn an_impostor_at_the_address_stops_the_automatic_reconnect() {
+    let f = FakeServer::start();
+    let _other = listening(&f, "OTHER0001");
+    let mut g = Gui::new(&f, "n13");
+    let known = KnownPhone {
+        last_addr: Some("192.168.1.50:5555".into()),
+        ..known_tcpip(axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd"))
+    };
+    let id = known.id();
+    g.app.settings.wifi_phones.push(known);
+    // it was wanted (connected earlier in this run) and is not listed now
+    g.app.wifi.watch_want(&id);
+    g.until(Duration::from_secs(30), "the impostor noticed", |a| {
+        !a.wifi.wanted(&id)
+    });
+    assert!(
+        g.app.wifi.tries(&id) <= 2,
+        "{} tries",
+        g.app.wifi.tries(&id)
+    );
+    assert!(
+        g.app
+            .conn_log
+            .notes()
+            .any(|n| n.text.contains("another device answers"))
+    );
+}

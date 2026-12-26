@@ -1682,6 +1682,7 @@ impl App {
         }
         self.conn_log_window(&ctx);
         wifi::window(self, &ctx);
+        wifi::adopt_window(self, &ctx);
         update::notes_window(&ctx, self);
         self.ask_dialog(&ctx);
         let fbt = self.fastboot.clone();
@@ -2219,6 +2220,9 @@ impl App {
         let send_check_known = self.settings.send_check_known;
         let enter_sends = self.settings.enter_sends_sms;
         let phone_hash = crate::logfile::serial(&key.serial);
+        // (over a connection that is not encrypted a tab with private data
+        // asks first, once per phone and session - review net-1 N3)
+        let plain_ask = wifi::needs_plain_ack(self, &key.serial);
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -2275,6 +2279,12 @@ impl App {
             }
             return;
         };
+        if plain_ask && wifi::tab_is_private(s.tab) {
+            if wifi::plain_card(ui, s.tab) == Some(true) {
+                self.wifi.plain_ack.insert(key.serial.clone());
+            }
+            return;
+        }
         if let Some(o) = msg_out {
             s.messages.header_action(o, &jobs, &key, &dev);
         }

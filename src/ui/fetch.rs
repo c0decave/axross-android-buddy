@@ -238,7 +238,7 @@ impl FetchPane {
             dest: PathBuf::from(self.dest.trim()),
             zip: self.zip,
             journal,
-            timing: Timing::default(),
+            timing: Timing::default().for_link(buddy_adb::ctl::link_factor(&key.serial)),
             manual_fallback: true,
             manual_only,
             debug_dumps: self

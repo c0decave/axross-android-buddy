@@ -10,8 +10,9 @@
 //! so a call deep in a device operation stops with the job that runs it.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -269,27 +270,90 @@ pub fn current_scope() -> Option<Scope> {
     SCOPE.with(|s| s.borrow().clone())
 }
 
-/// The times calls are allowed are multiplied by this (1: as written).
-/// Raised by the program while a phone is on a slow link (Bluetooth
-/// tethering), where a command that is quick on a cable can take its
-/// seconds; never below 1, never above [`MAX_TIME_FACTOR`].
-static TIME_FACTOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-
+/// The most a link's factor stretches the times of its calls.
 pub const MAX_TIME_FACTOR: u32 = 6;
 
-pub fn set_time_factor(f: u32) {
-    TIME_FACTOR.store(
-        f.clamp(1, MAX_TIME_FACTOR),
-        std::sync::atomic::Ordering::Relaxed,
-    );
+/// What is known of each network phone's link, by transport serial (review
+/// net-1 N5): the factor its calls' times are stretched by (1: a cable or
+/// a good link) and when a byte last moved on any of its streams. The
+/// factor is applied where a call meets its phone ([`Ctl::for_link`], in
+/// `Adb::open` and `Conn::set_ctl`) - never to the adb server's own
+/// probes, never to another phone, and never twice.
+#[derive(Default)]
+struct Links {
+    factors: HashMap<String, u32>,
+    activity: HashMap<String, Arc<AtomicU64>>,
 }
 
-pub fn time_factor() -> u32 {
-    TIME_FACTOR.load(std::sync::atomic::Ordering::Relaxed)
+static LINKS: Mutex<Option<Links>> = Mutex::new(None);
+
+fn with_links<R>(f: impl FnOnce(&mut Links) -> R) -> R {
+    let mut g = LINKS.lock().unwrap_or_else(|e| e.into_inner());
+    f(g.get_or_insert_with(Links::default))
 }
 
-fn stretched(d: Duration) -> Duration {
-    stretch(d, time_factor())
+/// More phones than this: new ones are not kept (a bound, not a policy).
+const MAX_LINKS: usize = 256;
+
+/// Sets one phone's factor (1 forgets it).
+pub fn set_link_factor(serial: &str, f: u32) {
+    let f = f.clamp(1, MAX_TIME_FACTOR);
+    with_links(|l| {
+        if f == 1 {
+            l.factors.remove(serial);
+        } else if l.factors.len() < MAX_LINKS || l.factors.contains_key(serial) {
+            l.factors.insert(serial.to_owned(), f);
+        }
+    });
+}
+
+/// One phone's factor (1 when nothing is known).
+pub fn link_factor(serial: &str) -> u32 {
+    with_links(|l| l.factors.get(serial).copied().unwrap_or(1))
+}
+
+/// Every phone with a factor above 1 (the tests, the diagnostics).
+pub fn link_factors() -> Vec<(String, u32)> {
+    with_links(|l| {
+        let mut v: Vec<_> = l.factors.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        v.sort();
+        v
+    })
+}
+
+fn epoch() -> Instant {
+    static E: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *E.get_or_init(Instant::now)
+}
+
+/// The cell a phone's streams write "a byte moved now" to.
+pub(crate) fn activity_cell(serial: &str) -> Arc<AtomicU64> {
+    with_links(|l| {
+        if l.activity.len() >= MAX_LINKS && !l.activity.contains_key(serial) {
+            l.activity.clear();
+        }
+        l.activity
+            .entry(serial.to_owned())
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    })
+}
+
+pub(crate) fn mark_activity(cell: &AtomicU64) {
+    // (+1: 0 means "never")
+    cell.store(epoch().elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
+}
+
+/// How long ago a byte moved on any stream of this phone (None: never
+/// seen). A big transfer keeps its other streams waiting, never the link
+/// dead: the companion's heartbeat counts this as the link being alive.
+pub fn since_activity(serial: &str) -> Option<Duration> {
+    let v = with_links(|l| l.activity.get(serial).cloned())?.load(Ordering::Relaxed);
+    (v != 0).then(|| {
+        epoch()
+            .elapsed()
+            .saturating_sub(Duration::from_millis(v - 1))
+    })
 }
 
 /// `d` times `factor` (at least 1, at most [`MAX_TIME_FACTOR`]).
@@ -311,33 +375,65 @@ pub struct Ctl {
     scope: Option<Cancel>,
     pub deadline: Option<Instant>,
     pub stall: Option<Duration>,
+    /// When it was made, the call's own deadline and the scope's: what
+    /// [`Ctl::for_link`] stretches from.
+    made: Instant,
+    own: Option<Instant>,
+    scope_deadline: Option<Instant>,
+    /// Already stretched for a link.
+    linked: bool,
 }
 
 impl Ctl {
     fn ambient(deadline: Option<Instant>, stall: Option<Duration>) -> Self {
         let scope = current_scope();
-        let deadline = match (deadline, scope.as_ref().and_then(|s| s.deadline)) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let scope_dl = scope.as_ref().and_then(|s| s.deadline);
         Self {
             cancel: Cancel::new(),
+            made: Instant::now(),
+            own: deadline,
+            scope_deadline: scope_dl,
             scope: scope.map(|s| s.cancel),
-            deadline,
+            deadline: match (deadline, scope_dl) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
             stall,
+            linked: false,
         }
     }
 
-    /// A command that must be done within `timeout`, wall clock (times
-    /// the process's [`time_factor`]: longer while a slow link is in use).
-    pub fn timeout(timeout: Duration) -> Self {
-        Self::ambient(Some(Instant::now() + stretched(timeout)), None)
+    /// This call's times for a phone on a link with `factor` (1: as
+    /// written): its own deadline and its stall limit are `factor` times
+    /// as long, never past the scope's deadline. Done once - a call already
+    /// stretched is returned as it is - and from the moment it was made, so
+    /// the time already used counts.
+    pub fn for_link(&self, factor: u32) -> Ctl {
+        let f = factor.clamp(1, MAX_TIME_FACTOR);
+        if f == 1 || self.linked {
+            return self.clone();
+        }
+        let mut c = self.clone();
+        c.linked = true;
+        c.own = self
+            .own
+            .map(|d| self.made + stretch(d.saturating_duration_since(self.made), f));
+        c.stall = self.stall.map(|s| stretch(s, f));
+        c.deadline = match (c.own, self.scope_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        c
     }
 
-    /// A transfer: fails when no byte moved for `stall` (times the
-    /// [`time_factor`]).
+    /// A command that must be done within `timeout`, wall clock (stretched for a slow link where it meets its phone: [`Ctl::for_link`]).
+    pub fn timeout(timeout: Duration) -> Self {
+        Self::ambient(Some(Instant::now() + timeout), None)
+    }
+
+    /// A transfer: fails when no byte moved for `stall` (stretched for a slow link like a timeout).
     pub fn stall(stall: Duration) -> Self {
-        Self::ambient(None, Some(stretched(stall)))
+        Self::ambient(None, Some(stall))
     }
 
     /// A stream that ends only when cancelled (or the peer ends it).
@@ -354,8 +450,12 @@ impl Ctl {
         Self {
             cancel: Cancel::new(),
             scope: None,
+            made: Instant::now(),
+            own: Some(Instant::now() + timeout),
+            scope_deadline: None,
             deadline: Some(Instant::now() + timeout),
             stall: None,
+            linked: true,
         }
     }
 
@@ -389,6 +489,45 @@ impl Ctl {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn a_link_stretches_its_own_calls_once_and_from_their_start() {
+        let c = Ctl::timeout(Duration::from_secs(10));
+        let span = |c: &Ctl| c.deadline.unwrap().saturating_duration_since(c.made);
+        assert_eq!(span(&c.for_link(1)), Duration::from_secs(10));
+        let s3 = c.for_link(3);
+        assert_eq!(span(&s3), Duration::from_secs(30));
+        // never twice
+        assert_eq!(span(&s3.for_link(3)), Duration::from_secs(30));
+        assert_eq!(span(&s3.for_link(6)), Duration::from_secs(30));
+        // a stall limit too, and a cleanup never
+        let t = Ctl::stall(Duration::from_secs(4)).for_link(3);
+        assert_eq!(t.stall, Some(Duration::from_secs(12)));
+        let k = Ctl::cleanup(Duration::from_secs(2)).for_link(6);
+        assert!(k.remaining().unwrap() <= Duration::from_secs(2));
+        // the scope's deadline still ends it
+        let sc = Scope {
+            cancel: Cancel::new(),
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+        };
+        let inner = with_scope(sc, || Ctl::timeout(Duration::from_secs(10)).for_link(3));
+        assert!(inner.remaining().unwrap() <= Duration::from_secs(5));
+    }
+
+    #[test]
+    fn link_factors_are_per_phone() {
+        set_link_factor("test-a:1", 3);
+        assert_eq!(link_factor("test-a:1"), 3);
+        assert_eq!(link_factor("test-b:1"), 1, "another phone is untouched");
+        set_link_factor("test-a:1", 99);
+        assert_eq!(link_factor("test-a:1"), MAX_TIME_FACTOR);
+        set_link_factor("test-a:1", 1);
+        assert_eq!(link_factor("test-a:1"), 1);
+        let cell = activity_cell("test-c:1");
+        assert!(since_activity("test-c:1").is_none());
+        mark_activity(&cell);
+        assert!(since_activity("test-c:1").unwrap() < Duration::from_secs(1));
+    }
 
     #[test]
     fn times_stretch_on_a_slow_link_within_bounds() {

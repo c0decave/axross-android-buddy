@@ -191,6 +191,7 @@ fn run(
         stale: false,
         alive_at: None,
         said_silent: 0,
+        serial: dev.t.serial.clone(),
     };
     let why = s.run(media, cmds, cancel);
     on.store(false, Ordering::Release);
@@ -221,6 +222,9 @@ struct Session<'a> {
     alive_at: Option<Instant>,
     /// The silence last said (whole seconds).
     said_silent: u64,
+    /// The phone's transport: its link's factor stretches the heartbeat's
+    /// times (review net-1 N5).
+    serial: String,
 }
 
 impl Session<'_> {
@@ -313,15 +317,17 @@ impl Session<'_> {
             return None;
         }
         let silent = self.fs.silent_for();
-        if silent >= HELPER_PING_AFTER
-            && self
-                .alive_at
-                .is_none_or(|t| t.elapsed() >= HELPER_PING_AFTER)
-        {
+        let f = buddy_adb::ctl::link_factor(&self.serial);
+        let (ping_after, give_up, stale_after) = (
+            buddy_adb::ctl::stretch(HELPER_PING_AFTER, f),
+            buddy_adb::ctl::stretch(HELPER_GIVE_UP, f),
+            buddy_adb::ctl::stretch(HELPER_STALE_AFTER, f),
+        );
+        if silent >= ping_after && self.alive_at.is_none_or(|t| t.elapsed() >= ping_after) {
             self.alive_at = Some(Instant::now());
             self.fs.send(&wire::Control::Ping(1));
         }
-        if silent >= HELPER_GIVE_UP {
+        if silent >= give_up {
             self.fs.drop_queued();
             log::info!(
                 "view: no answer from the helper for {} s: ended",
@@ -329,7 +335,7 @@ impl Session<'_> {
             );
             return Some("no answer from the phone".into());
         }
-        if silent >= HELPER_STALE_AFTER {
+        if silent >= stale_after {
             self.fs.drop_queued();
             let secs = silent.as_secs();
             if !self.stale || secs != self.said_silent {

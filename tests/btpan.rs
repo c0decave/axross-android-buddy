@@ -324,7 +324,12 @@ fn the_slow_link_is_measured_and_switches_the_view_and_the_transfers() {
     );
     // the panes were told, and every call is allowed longer meanwhile
     g.frame();
-    assert_eq!(buddy_adb::ctl::time_factor(), 3);
+    assert_eq!(buddy_adb::ctl::link_factor(&key.serial), 3);
+    assert_eq!(
+        buddy_adb::ctl::link_factor("some-usb-phone"),
+        1,
+        "a slow phone stretches nobody else's calls"
+    );
     let s = g.app.sessions.get(&key).unwrap();
     assert!(s.screen.net.is_some_and(|n| n.slow()));
     // the live view starts small, unless the user wants it whole
@@ -388,9 +393,14 @@ fn a_fast_link_is_not_slow() {
     });
     let q = g.app.netlink.quality[&key].unwrap();
     assert!(!q.slow(), "{q:?}");
-    assert_eq!(netui::label(&g.app, &key.serial), "Wi-Fi");
+    // (an address nothing shows to be wireless debugging is plaintext, and a
+    // phone first met by address is not verified: review net-1 N1, N3)
+    assert_eq!(
+        netui::label(&g.app, &key.serial),
+        "Wi-Fi, not encrypted, not verified"
+    );
     g.frame();
-    assert_eq!(buddy_adb::ctl::time_factor(), 1);
+    assert_eq!(buddy_adb::ctl::link_factor(&key.serial), 1);
     let s = g.app.sessions.get(&key).unwrap();
     let defaults = axross_android_buddy::link::LinkOptions::default();
     assert_eq!(s.screen.for_link(defaults), defaults);
@@ -416,7 +426,10 @@ fn a_hotspot_is_offered_and_named() {
         a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == "192.168.43.1:5555")
     });
     assert!(status(&g.app).contains("hotspot"), "{}", status(&g.app));
-    assert_eq!(netui::label(&g.app, "192.168.43.1:5555"), "Phone hotspot");
+    assert_eq!(
+        netui::label(&g.app, "192.168.43.1:5555"),
+        "Phone hotspot, not encrypted, not verified"
+    );
 }
 
 #[test]

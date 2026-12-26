@@ -39,6 +39,7 @@ pub mod hub;
 pub mod install_check;
 pub mod jobs;
 pub mod link;
+pub mod linksec;
 pub mod localtime;
 pub mod logfile;
 pub mod logfilter;

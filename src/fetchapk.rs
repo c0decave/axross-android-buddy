@@ -121,6 +121,22 @@ impl Default for Timing {
 }
 
 impl Timing {
+    /// The times for a phone on a link with this factor (review net-1 N5:
+    /// every look at the phone - a UI dump and its pull - takes seconds on
+    /// a Bluetooth link, and the page, the settle and the grace waits were
+    /// counted in looks that never came). What the phone does by itself
+    /// (the download, the user's own tap) is not stretched.
+    pub fn for_link(self, factor: u32) -> Timing {
+        let f = |d: Duration| buddy_adb::ctl::stretch(d, factor);
+        Timing {
+            poll: f(self.poll),
+            page_wait: f(self.page_wait),
+            settle: f(self.settle),
+            grace: f(self.grace),
+            ..self
+        }
+    }
+
     /// The tests': milliseconds.
     pub fn fast() -> Timing {
         Timing {

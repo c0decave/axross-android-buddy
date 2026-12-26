@@ -110,8 +110,7 @@ pub struct UnlockPane {
     /// (a shared screen would show the pattern; review 0.2.0 privacy I3).
     /// Set by the caller every frame from the program's privacy mode.
     pub privacy: bool,
-    /// The phone is reached by `adb tcpip`: the connection is not
-    /// encrypted. Set every frame by the caller; a PIN or password is
+    /// The phone's connection is not encrypted (plaintext `ip:port`). Set every frame by the caller; a PIN or password is
     /// sent over it only after the user agreed here (review wifi F5).
     pub plaintext: bool,
 }
@@ -321,7 +320,7 @@ impl UnlockPane {
             if plaintext {
                 ui.label(
                     RichText::new(
-                        "This phone is connected by adb tcpip: the connection is not encrypted. Anyone on this network can read what is sent now - your PIN, password or pattern - or take over the connection.",
+                        "This phone's connection is not encrypted (adb tcpip, or an address nothing shows to be wireless debugging). Anyone on this network can read what is sent now - your PIN, password or pattern - or take over the connection.",
                     )
                     .color(pal.bad),
                 );

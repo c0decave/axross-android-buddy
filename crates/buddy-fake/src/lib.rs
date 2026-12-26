@@ -119,6 +119,11 @@ struct Shared {
     small: AtomicBool,
     lat_us: AtomicU64,
     bps: AtomicU64,
+    /// Every connection to one phone shares one wire (the real adb server
+    /// carries all of a phone's streams on one TCP connection to adbd):
+    /// [`FakeServer::with_shared_link`].
+    shared_link: AtomicBool,
+    wires: Mutex<std::collections::HashMap<u64, Wire>>,
     /// The connections lately: what each asked for and how long it took
     /// (a hang's diagnosis: [`FakeServer::diagnose`]).
     conns: Mutex<std::collections::VecDeque<ConnRecord>>,
@@ -316,6 +321,8 @@ impl FakeServer {
             small: AtomicBool::new(small_from_env()),
             lat_us: AtomicU64::new(env_u64("BUDDY_FAKE_LATENCY_US")),
             bps: AtomicU64::new(env_u64("BUDDY_FAKE_BPS")),
+            shared_link: AtomicBool::new(false),
+            wires: Mutex::new(std::collections::HashMap::new()),
             conns: Mutex::new(std::collections::VecDeque::new()),
         });
         let s = shared.clone();
@@ -575,6 +582,16 @@ impl FakeServer {
         self
     }
 
+    /// The link's bytes per second are shared by every connection to one
+    /// phone (its transport), as on a real link where a push, a backup and
+    /// the companion's ping all queue on one wire: a big transfer delays
+    /// everything else of that phone, and nothing of another phone. Needs
+    /// [`FakeServer::with_link`] with a byte rate.
+    pub fn with_shared_link(self) -> FakeServer {
+        self.shared.shared_link.store(true, Ordering::SeqCst);
+        self
+    }
+
     /// Adds a phone (state "device"); returns its transport id.
     pub fn add_phone(&self, serial: &str, phone: Phone) -> u64 {
         self.add(serial, "device", Arc::new(Mutex::new(phone)))
@@ -757,10 +774,16 @@ pub(crate) struct Sock {
 /// waits only when the server's read had to block for the client) and a
 /// `bps` cap on the bytes both ways. Set with [`FakeServer::with_link`]
 /// or `BUDDY_FAKE_LATENCY_US` / `BUDDY_FAKE_BPS`.
-#[derive(Clone, Copy, Default)]
+/// A phone's wire when its connections share it: the earliest time it is
+/// free again.
+type Wire = Arc<Mutex<Option<Instant>>>;
+
+#[derive(Clone, Default)]
 struct LinkModel {
     latency: Duration,
     bps: u64,
+    /// The phone's shared wire (set when the connection switches to it).
+    shared: Option<Wire>,
     /// When a read last returned after it blocked (an answer is due
     /// `latency` later).
     arrived: Option<Instant>,
@@ -777,9 +800,20 @@ impl LinkModel {
             return;
         }
         let now = Instant::now();
-        let start = self.free.filter(|f| *f > now).unwrap_or(now);
-        let end = start + Duration::from_nanos(n as u64 * 1_000_000_000 / self.bps);
-        self.free = Some(end);
+        let cost = Duration::from_nanos(n as u64 * 1_000_000_000 / self.bps);
+        let end = match &self.shared {
+            Some(w) => {
+                let mut free = w.lock().unwrap_or_else(|e| e.into_inner());
+                let start = free.filter(|f| *f > now).unwrap_or(now);
+                *free = Some(start + cost);
+                start + cost
+            }
+            None => {
+                let start = self.free.filter(|f| *f > now).unwrap_or(now);
+                self.free = Some(start + cost);
+                start + cost
+            }
+        };
         // (sleeps only once the backlog is over a millisecond: finer
         // sleeps are not reliable)
         if end > now + Duration::from_millis(1) {
@@ -995,6 +1029,16 @@ fn serve(stream: Arc<TcpStream>, shared: &Arc<Shared>, cid: u64) -> io::Result<(
                 if *c == cid {
                     *t = Some(slot.transport_id);
                 }
+            }
+            if shared.shared_link.load(Ordering::Relaxed) {
+                let w = shared
+                    .wires
+                    .lock()
+                    .unwrap()
+                    .entry(slot.transport_id)
+                    .or_default()
+                    .clone();
+                peer.stream.link.shared = Some(w);
             }
             peer.okay()?;
             let service = peer.read_request()?;

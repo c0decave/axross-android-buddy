@@ -58,6 +58,9 @@ pub struct Conn {
     /// The serial of the phone this stream leads to: a stream that breaks
     /// mid-way voids remembered identity answers for it (review F4).
     noting: Option<String>,
+    /// Where this stream's bytes are counted as the phone's link being
+    /// alive ([`crate::ctl::since_activity`]).
+    activity: Option<Arc<AtomicU64>>,
 }
 
 /// Shuts `stream` down when any token of `ctl` is cancelled.
@@ -130,6 +133,7 @@ impl Conn {
             touched: None,
             read_slice: Arc::new(AtomicU64::new(SLICE.as_millis() as u64)),
             noting: None,
+            activity: None,
         }
     }
 
@@ -155,6 +159,9 @@ impl Conn {
         c.answered = self.answered;
         c.read_slice = self.read_slice.clone();
         c.noting = self.noting.clone();
+        c.activity = self.activity.clone();
+        let ctl = c.ctl.for_link(c.link_factor());
+        c.set_ctl_raw(ctl);
         Ok(c)
     }
 
@@ -171,6 +178,8 @@ impl Conn {
     /// that then carries a transfer).
     pub fn set_ctl(&mut self, ctl: Ctl) {
         // (the new hooks first: no moment without one)
+        // (a stream to a phone on a slow link gets the link's longer times)
+        let ctl = ctl.for_link(self.link_factor());
         let hooks = shutdown_on_cancel(&self.stream, &ctl);
         self._hooks = hooks;
         self.ctl = ctl;
@@ -192,6 +201,24 @@ impl Conn {
     /// may have changed.
     pub(crate) fn note_for(&mut self, serial: &str) {
         self.noting = Some(serial.to_owned());
+        self.activity = Some(crate::ctl::activity_cell(serial));
+    }
+
+    /// The factor of the link this stream leads over (1: none known).
+    fn link_factor(&self) -> u32 {
+        self.noting.as_deref().map_or(1, crate::ctl::link_factor)
+    }
+
+    fn set_ctl_raw(&mut self, ctl: Ctl) {
+        let hooks = shutdown_on_cancel(&self.stream, &ctl);
+        self._hooks = hooks;
+        self.ctl = ctl;
+    }
+
+    fn moved(&self) {
+        if let Some(a) = &self.activity {
+            crate::ctl::mark_activity(a);
+        }
     }
 
     fn note_broken(&self) {
@@ -242,6 +269,7 @@ impl Conn {
                 Ok(n) => {
                     if n > 0 {
                         self.last = Instant::now();
+                        self.moved();
                         self.alive();
                         return Ok(n);
                     }
@@ -306,6 +334,7 @@ impl Conn {
                 Ok(n) => {
                     buf = &buf[n..];
                     self.last = Instant::now();
+                    self.moved();
                 }
                 Err(e)
                     if matches!(

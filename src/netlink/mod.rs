@@ -145,6 +145,20 @@ pub fn scale(d: Duration, slow: bool) -> Duration {
     if slow { d * SLOW_TIME_FACTOR } else { d }
 }
 
+/// The factor a phone's calls' times are stretched by (review net-1 N5):
+/// 1 on a good link, 3 on a slow one, more where the measured pace is far
+/// below what a Bluetooth link manages. Per phone: only its own calls.
+pub fn time_factor_of(note: Option<&LinkNote>) -> u32 {
+    let Some(n) = note.filter(|n| n.slow()) else {
+        return 1;
+    };
+    match n.quality.and_then(|q| q.kbit_s) {
+        Some(k) if k < 400 => 6,
+        Some(k) if k < 1_000 => 4,
+        _ => SLOW_TIME_FACTOR,
+    }
+}
+
 /// "about 3 min" for `bytes` at the link's pace.
 pub fn estimate(bytes: u64, note: &LinkNote) -> String {
     let secs = bytes / note.bytes_per_s().max(1);
@@ -401,6 +415,9 @@ fn connect_now(adb: &Adb, plan: &ConnectPlan, cancel: &Cancel) -> Result<Reached
         plan.link.label(),
         crate::logfile::serial(&addr)
     );
+    // (this phone's calls get the link's longer times from the first one:
+    // the connect, the check; nobody else's do)
+    buddy_adb::ctl::set_link_factor(&addr, if plan.slow { SLOW_TIME_FACTOR } else { 1 });
     let tries = if plan.slow { 2 } else { 1 };
     let mut last = String::new();
     for n in 0..tries {
@@ -486,6 +503,10 @@ fn tcpip_now(
         };
         preflight(&snap, ip, plan.want_iface.as_deref())?;
     }
+    buddy_adb::ctl::set_link_factor(
+        &plan.addr.to_string(),
+        if plan.slow { SLOW_TIME_FACTOR } else { 1 },
+    );
     adb.tcpip(&t, plan.addr.port(), &ctl)
         .map_err(|e| e.to_string())?;
     // (adbd restarts: the port answers after a moment - longer on a slow
@@ -498,15 +519,17 @@ fn tcpip_now(
             return Err("cancelled".into());
         }
         let left = within.saturating_sub(started.elapsed());
-        match crate::wifi::connect_checked_within(
-            adb,
-            &addr,
-            (!hw.is_empty()).then_some(hw.as_str()),
-            None,
-            cancel,
-            proof.as_deref(),
-            left.clamp(Duration::from_secs(2), crate::wifi::CONNECT_DEADLINE),
-        ) {
+        match crate::wifi::within_scope(cancel, started + within, || {
+            crate::wifi::connect_checked_within(
+                adb,
+                &addr,
+                (!hw.is_empty()).then_some(hw.as_str()),
+                None,
+                cancel,
+                proof.as_deref(),
+                left.clamp(Duration::from_secs(2), crate::wifi::CONNECT_DEADLINE),
+            )
+        }) {
             Ok(r) => return Ok(r),
             Err(e) if started.elapsed() >= within => {
                 return Err(explain(

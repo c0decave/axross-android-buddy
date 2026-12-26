@@ -372,6 +372,9 @@ impl Adb {
     /// A connection switched to `t`, the service opened on it.
     pub fn open(&self, t: &Transport, service: &[u8], ctl: &Ctl) -> Result<Conn> {
         devices::check_serial(&t.serial)?;
+        // (a phone on a slow link: its calls get the link's longer times -
+        // only its own, review net-1 N5)
+        let ctl = &ctl.for_link(crate::ctl::link_factor(&t.serial));
         let r = (|| {
             let mut c = Conn::connect(self.server.addr, ctl)?;
             c.send_request(t.switch_request().as_bytes())?;

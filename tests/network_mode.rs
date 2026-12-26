@@ -104,6 +104,10 @@ fn open_measured(g: &mut Gui) -> DeviceKey {
         "{:?}",
         g.app.sessions[&key].screen.net
     );
+    // (the fake lists the phone as a plain ip:port: plaintext, and a tab
+    // with private data asks first - the user's word for this session,
+    // review net-1 N3)
+    g.app.wifi.plain_ack.insert(key.serial.clone());
     key
 }
 

@@ -1422,7 +1422,12 @@ impl Supervisor {
             self.check_secure();
             self.keep_awake_tick();
             let silent = screen.silent_for();
-            if silent >= STALE_AFTER {
+            if silent
+                >= buddy_adb::ctl::stretch(
+                    STALE_AFTER,
+                    buddy_adb::ctl::link_factor(&self.key.serial),
+                )
+            {
                 let secs = silent.as_secs();
                 if !self.stale {
                     log::info!("live view: the heartbeat went unanswered ({secs} s silent)");
@@ -1779,19 +1784,25 @@ impl Supervisor {
             // until HELPER_GIVE_UP, the session ends and is made again
             if fs.has(wire::CAP_CLOCK) {
                 let silent = fs.silent_for();
-                if silent >= HELPER_PING_AFTER
-                    && alive_at.is_none_or(|t: Instant| t.elapsed() >= HELPER_PING_AFTER)
+                let f = buddy_adb::ctl::link_factor(&self.key.serial);
+                let (ping_after, give_up, stale_after) = (
+                    buddy_adb::ctl::stretch(HELPER_PING_AFTER, f),
+                    buddy_adb::ctl::stretch(HELPER_GIVE_UP, f),
+                    buddy_adb::ctl::stretch(HELPER_STALE_AFTER, f),
+                );
+                if silent >= ping_after
+                    && alive_at.is_none_or(|t: Instant| t.elapsed() >= ping_after)
                 {
                     alive_at = Some(Instant::now());
                     fs.send(&wire::Control::Ping(1));
                 }
-                if silent >= HELPER_GIVE_UP {
+                if silent >= give_up {
                     let secs = silent.as_secs();
                     log::info!("fast mode: no answer from the helper for {secs} s: made again");
                     fs.drop_queued();
                     break Outcome::Again(format!("no answer from the phone for {secs} s"));
                 }
-                if silent >= HELPER_STALE_AFTER {
+                if silent >= stale_after {
                     let secs = silent.as_secs();
                     if !self.stale {
                         log::info!("fast mode: the heartbeat went unanswered ({secs} s silent)");
@@ -2345,7 +2356,12 @@ impl Supervisor {
         // (review 0.2.2 release, L-3)
         let c = match c {
             Cmd2::Hid(HidCmd::Report(r))
-                if r.iter().any(|b| *b != 0) && at.elapsed() > INPUT_QUEUE_EXPIRY =>
+                if r.iter().any(|b| *b != 0)
+                    && at.elapsed()
+                        > buddy_adb::ctl::stretch(
+                            INPUT_QUEUE_EXPIRY,
+                            buddy_adb::ctl::link_factor(&self.key.serial),
+                        ) =>
             {
                 self.emit(LinkEvent::Done(
                     "Keyboard".into(),
@@ -2441,11 +2457,14 @@ impl Supervisor {
             waited = input_age(at.elapsed(), self.adb_look_time(at), credit);
             // (typing may wait longer where it can only land where it
             // began - TYPING_QUEUE_EXPIRY; everything else: BUG-15's limit)
-            let limit = if typing && !self.run_broken && self.typing_may_wait() {
-                TYPING_QUEUE_EXPIRY
-            } else {
-                INPUT_QUEUE_EXPIRY
-            };
+            let limit = buddy_adb::ctl::stretch(
+                if typing && !self.run_broken && self.typing_may_wait() {
+                    TYPING_QUEUE_EXPIRY
+                } else {
+                    INPUT_QUEUE_EXPIRY
+                },
+                buddy_adb::ctl::link_factor(&self.key.serial),
+            );
             let why = if self.stale {
                 Some("input paused: the phone does not answer - not done".to_owned())
             } else if waited > limit {

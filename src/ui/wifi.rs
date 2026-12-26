@@ -600,9 +600,7 @@ pub fn connect_typed(app: &mut App) {
                 app.adb.clone(),
                 seq,
                 a,
-                None,
-                None,
-                None,
+                wifi::Expect::default(),
                 app.wifi.jobs_cancel.clone(),
             );
         }
@@ -634,9 +632,11 @@ pub fn connect_known(app: &mut App, k: &KnownPhone) {
         app.adb.clone(),
         seq,
         addr,
-        Some(k.serial.clone()),
-        k.guid.clone(),
-        k.proof.clone(),
+        wifi::Expect {
+            serial: Some(k.serial.clone()),
+            guid: k.guid.clone(),
+            proof: k.proof.clone(),
+        },
         app.wifi.jobs_cancel.clone(),
     );
 }
@@ -1415,9 +1415,11 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                         app.adb.clone(),
                         seq,
                         s.addr.to_string(),
-                        hint,
-                        Some(s.name.clone()),
-                        None,
+                        wifi::Expect {
+                            serial: hint,
+                            guid: Some(s.name.clone()),
+                            proof: None,
+                        },
                         app.wifi.jobs_cancel.clone(),
                     );
                 }

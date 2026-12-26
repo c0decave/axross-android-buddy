@@ -464,16 +464,21 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
 
 /// Connects to `addr` (`ip:port`); `expect`: the phone's own serial it
 /// must have (a known phone), else it is let go again.
-pub fn connect(
-    jobs: &Jobs,
-    adb: Adb,
-    seq: u64,
-    addr: String,
-    expect: Option<String>,
-    guid: Option<String>,
-    proof: Option<String>,
-    cancel: Cancel,
-) {
+/// Who a connect expects to find: a known phone's serial, GUID and the
+/// hash of its Android ID (all None: whoever it is, as a typed address).
+#[derive(Clone, Debug, Default)]
+pub struct Expect {
+    pub serial: Option<String>,
+    pub guid: Option<String>,
+    pub proof: Option<String>,
+}
+
+pub fn connect(jobs: &Jobs, adb: Adb, seq: u64, addr: String, who: Expect, cancel: Cancel) {
+    let Expect {
+        serial: expect,
+        guid,
+        proof,
+    } = who;
     jobs.spawn_or(
         "wifi-connect",
         move |jobs| {

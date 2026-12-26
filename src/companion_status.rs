@@ -481,7 +481,7 @@ pub fn pair(
                 );
             }
             let offer =
-                buddy_companion::secure::pair_begin(&s, &buddy).map_err(|e| e.to_string())?;
+                buddy_companion::secure::pair_begin(&s, &buddy).map_err(|e| pair_error(&e))?;
             send(
                 jobs,
                 key.clone(),
@@ -513,6 +513,16 @@ pub fn pair(
         }
         send(jobs, key, CompanionEvent::Paired(r));
     });
+}
+
+/// A pairing's error in words, each with what to do next (no dead end).
+pub fn pair_error(e: &buddy_companion::Error) -> String {
+    match e.code() {
+        Some("denied") => "this phone is already paired with a computer's key. On the phone: open the Axross companion app and tap \"Forget the paired computer\", then pair again here".into(),
+        Some("busy") => "the phone is busy with another pairing, or has stopped listening for ten minutes after three pairings that did not end in two yes (someone may be trying numbers). Wait, or force-stop and reopen the companion app on the phone, then pair again".into(),
+        Some("bad_commit") => "the phone did not accept the pairing's commitment: something between this computer and the phone changed it. Do not pair on this connection; use a cable, or Wireless debugging, and pair again".into(),
+        _ => e.to_string(),
+    }
 }
 
 /// Why there is no session, as the tab says it (the user's U1).

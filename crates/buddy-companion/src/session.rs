@@ -550,6 +550,7 @@ pub struct Session {
     /// Dropped with the session: the heartbeat ends.
     _stop: Sender<()>,
     pub hello: Hello,
+    binding: Vec<u8>,
 }
 
 fn remote_error(v: &Value) -> Error {
@@ -572,6 +573,12 @@ fn remote_error(v: &Value) -> Error {
 /// Reads frames until the answer with `id` (events and others before it
 /// are let go: none is due before the handshake is done).
 fn answer(conn: &mut Conn, id: u64) -> Result<Value, Error> {
+    answer_raw(conn, id).map(|(v, _)| v)
+}
+
+/// [`answer`], and the answer's bytes as they came (what the secure
+/// exchange binds: [`crate::secure::Transcript::hello`]).
+fn answer_raw(conn: &mut Conn, id: u64) -> Result<(Value, Vec<u8>), Error> {
     loop {
         match frame::read(conn)? {
             None => return Err(Error::Closed("closed during the handshake".into())),
@@ -579,7 +586,7 @@ fn answer(conn: &mut Conn, id: u64) -> Result<Value, Error> {
                 let v: Value =
                     serde_json::from_slice(&b).map_err(|_| Error::Protocol("not JSON".into()))?;
                 if v.get("id").and_then(Value::as_u64) == Some(id) {
-                    return Ok(v);
+                    return Ok((v, b.to_vec()));
                 }
             }
             Some(_) => {}
@@ -593,16 +600,25 @@ fn send(conn: &mut Conn, v: &Value) -> Result<(), Error> {
 }
 
 /// After the HMAC handshake: when this transport has a policy and the
-/// companion's key is one it holds a pin for, the authenticated key
+/// phone is one this program holds a pin for, the authenticated key
 /// exchange (`secure.begin`); the keys of the sealed channel on success.
 /// `Ok((None, None))`: a session as it always was (no policy, no pin for
 /// this companion, and none expected).
+///
+/// The exchange is decided by what this program expects and by the pins -
+/// never by the companion's own words alone (review net-2 R3): a phone
+/// that is expected to have a key is asked for it whatever its hello says
+/// it offers, the answer is checked against the pinned key, and both
+/// signatures cover the hello as it came over the wire, so a relay that
+/// edits the hello, strips the offer or answers "unknown method" gets a
+/// refusal, not a plain session.
 #[allow(clippy::type_complexity)]
 fn authenticate(
     conn: &mut Conn,
     hello: &Hello,
     client_nonce: &str,
     companion_nonce: &str,
+    hello_hash: &[u8],
     transport: &str,
 ) -> Result<
     (
@@ -613,6 +629,12 @@ fn authenticate(
 > {
     use crate::secure::{self, Authenticated, Ephemeral, Half, Transcript};
     let Some(policy) = secure::policy_for(transport) else {
+        if secure::enforcing() && buddy_adb::wifi::is_wireless_serial(transport) {
+            conn.shutdown();
+            return Err(Error::NotAuthenticated(
+                "this program has not yet decided what the phone at this address is held to - try again in a moment".into(),
+            ));
+        }
         return Ok((None, None));
     };
     let offers = hello.has(secure::CAPABILITY);
@@ -622,21 +644,11 @@ fn authenticate(
         .and_then(|ph| policy.pins.iter().find(|p| &p.phone == ph));
     let pin = match (expected, &hello.identity) {
         // (the phone this is believed to be has a key: that key or nothing)
-        (Some(e), Some(k)) if &e.key == k && offers => e.clone(),
-        (Some(_), None) => {
-            conn.shutdown();
-            return Err(Error::NotAuthenticated("it names no key".into()));
-        }
-        (Some(_), Some(_)) if !offers => {
-            conn.shutdown();
-            return Err(Error::NotAuthenticated(
-                "it does not offer the exchange".into(),
-            ));
-        }
-        (Some(_), Some(_)) => {
+        (Some(e), Some(k)) if &e.key != k => {
             conn.shutdown();
             return Err(Error::Impostor);
         }
+        (Some(e), _) => e.clone(),
         // (nobody expected, or no pin for the expected one: a companion
         // whose key is pinned for some phone is still proven)
         (None, Some(k)) if offers => match policy.pins.iter().find(|p| &p.key == k) {
@@ -644,6 +656,12 @@ fn authenticate(
             None => return Ok((None, None)),
         },
         _ => return Ok((None, None)),
+    };
+    let Some(buddy_key) = policy.key.clone() else {
+        conn.shutdown();
+        return Err(Error::NotAuthenticated(
+            "this program's own key is not available (it could not be read), so it cannot prove itself to a phone it is paired with".into(),
+        ));
     };
     let eph = Ephemeral::generate();
     let challenge = secure::random32();
@@ -653,8 +671,9 @@ fn authenticate(
         client_eph: eph.public.clone(),
         companion_eph: Vec::new(),
         challenge: challenge.to_vec(),
-        buddy: policy.key.public(),
+        buddy: buddy_key.public(),
         companion: pin.key.clone(),
+        hello: hello_hash.to_vec(),
     };
     send(
         conn,
@@ -663,7 +682,7 @@ fn authenticate(
             "challenge": secure::hex(&t.challenge),
             "buddy_alg": t.buddy.alg().name(),
             "buddy_pub": secure::hex(t.buddy.bytes()),
-            "sig": secure::hex(&policy.key.sign(&t.buddy_message())),
+            "sig": secure::hex(&buddy_key.sign(&t.buddy_message())),
         }}),
     )?;
     let v = answer(conn, 3)?;
@@ -674,6 +693,12 @@ fn authenticate(
             Some("unknown_buddy" | "not_paired") => {
                 Error::NotAuthenticated("it does not know this program's key".into())
             }
+            Some("unknown_method" | "unsupported") => {
+                Error::NotAuthenticated("it does not offer the exchange".into())
+            }
+            Some("auth_failed") => Error::NotAuthenticated(
+                "it could not prove the exchange (its hello changed on the way, or the key is not this program's)".into(),
+            ),
             _ => e,
         });
     }
@@ -792,7 +817,7 @@ impl Session {
                 "protocols": [2], "client": "axross-android-buddy", "client_version": client_version,
                 "client_nonce": client_nonce, "token_id": token.id()}}),
         )?;
-        let v = answer(&mut conn, 1)?;
+        let (v, hello_raw) = answer_raw(&mut conn, 1)?;
         if v.get("ok") != Some(&Value::Bool(true)) {
             let e = remote_error(&v);
             return Err(if e.code() == Some("unknown_token") {
@@ -827,11 +852,22 @@ impl Session {
         if v.get("ok") != Some(&Value::Bool(true)) {
             return Err(remote_error(&v));
         }
+        let hello_hash = ring::digest::digest(&ring::digest::SHA256, &hello_raw)
+            .as_ref()
+            .to_vec();
         let (sealed, proven) = if use_policy {
-            authenticate(&mut conn, &hello, &client_nonce, companion_nonce, &t.serial)?
+            authenticate(
+                &mut conn,
+                &hello,
+                &client_nonce,
+                companion_nonce,
+                &hello_hash,
+                &t.serial,
+            )?
         } else {
             (None, None)
         };
+        let binding = [client_nonce.as_bytes(), companion_nonce.as_bytes()].concat();
         Session::run(
             conn,
             hello,
@@ -840,6 +876,7 @@ impl Session {
             t.serial.clone(),
             sealed,
             proven,
+            binding,
         )
     }
 
@@ -851,6 +888,7 @@ impl Session {
         serial: String,
         sealed: Option<(crate::secure::Half, crate::secure::Half)>,
         proven: Option<(crate::secure::Authenticated, crate::secure::AuthGuard)>,
+        binding: Vec<u8>,
     ) -> Result<Session, Error> {
         let (tx, rx) = match sealed {
             Some((tx, rx)) => (Some(tx), Some(rx)),
@@ -941,7 +979,14 @@ impl Session {
             event_bytes,
             _stop: stop_tx,
             hello,
+            binding,
         })
+    }
+
+    /// What ties a pairing to this very session: the two nonces of its
+    /// handshake (a pairing's commitment and number cover them).
+    pub fn binding(&self) -> &[u8] {
+        &self.binding
     }
 
     /// A request and its answer's `result`.

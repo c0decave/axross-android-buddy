@@ -51,7 +51,7 @@ pub const CAPABILITY: &str = "auth.key";
 pub const KIND_SEALED: u8 = 4;
 /// What `secure.begin` and the pairing sign: bump with the format.
 const LABEL: &str = "axross-companion-ake-1";
-const SAS_LABEL: &str = "axross-companion-sas-1";
+const SAS_LABEL: &str = "axross-companion-sas-2";
 
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -225,33 +225,148 @@ impl BuddyKey {
 
 // --- pairing ------------------------------------------------------------------------------------
 
-/// The short number both screens show: six digits from a hash of both
-/// public keys and both nonces. A relay that sits between the two has to
-/// give each side a key of its own, so the two numbers differ - except
-/// once in a million tries, which the phone's single-use pairing window
-/// (it accepts one, for two minutes) allows one of.
+/// What a pairing's commitment is made of.
+const COMMIT_LABEL: &str = "axross-companion-commit-1";
+
+fn parts(label: &str, ps: &[&[u8]]) -> Vec<u8> {
+    let mut m = Vec::new();
+    for part in std::iter::once(label.as_bytes()).chain(ps.iter().copied()) {
+        m.extend_from_slice(&(part.len() as u32).to_be_bytes());
+        m.extend_from_slice(part);
+    }
+    m
+}
+
+/// What this program commits to before it reveals its nonce (review net-2
+/// R1; Bluetooth numeric comparison, ZRTP): a hash of the nonce, its own
+/// public key and the `context` - the session's two handshake nonces. The
+/// phone checks the revealed nonce against it before it shows a number.
+pub fn commitment(buddy: &PublicKey, nonce: &[u8], context: &[u8]) -> [u8; 32] {
+    let m = parts(
+        COMMIT_LABEL,
+        &[buddy.alg.name().as_bytes(), buddy.bytes(), nonce, context],
+    );
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest::digest(&digest::SHA256, &m).as_ref());
+    out
+}
+
+/// The short number both screens show: six digits from a hash of the whole
+/// pairing transcript - both public keys, both nonces, the session's
+/// handshake nonces (`context`) and this program's commitment.
+///
+/// Why a relay cannot make the two numbers equal (review net-2 R1): the
+/// number depends on both nonces, and each side's nonce is fixed before
+/// the other's is known - this program commits to its nonce before the
+/// phone sends its own, and reveals it only after; the phone checks the
+/// reveal against the commitment. A relay that gives each side a key of
+/// its own has to choose, for each side, everything it contributes before
+/// it can know that side's number, so its chance is one in a million per
+/// try - and a try that is not shown to the user ends in the phone's
+/// lockout ([`PHONE_STRIKES`] tries).
 pub fn sas(
     buddy: &PublicKey,
     companion: &PublicKey,
     buddy_nonce: &[u8],
     companion_nonce: &[u8],
+    context: &[u8],
 ) -> String {
-    let mut m = Vec::new();
-    for part in [
-        SAS_LABEL.as_bytes(),
-        buddy.alg.name().as_bytes(),
-        buddy.bytes(),
-        companion.alg.name().as_bytes(),
-        companion.bytes(),
-        buddy_nonce,
-        companion_nonce,
-    ] {
-        m.extend_from_slice(&(part.len() as u32).to_be_bytes());
-        m.extend_from_slice(part);
-    }
+    let commit = commitment(buddy, buddy_nonce, context);
+    let m = parts(
+        SAS_LABEL,
+        &[
+            buddy.alg.name().as_bytes(),
+            buddy.bytes(),
+            companion.alg.name().as_bytes(),
+            companion.bytes(),
+            buddy_nonce,
+            companion_nonce,
+            context,
+            &commit,
+        ],
+    );
     let d = digest::digest(&digest::SHA256, &m);
     let n = u32::from_be_bytes(d.as_ref()[..4].try_into().unwrap()) % 1_000_000;
     format!("{:03} {:03}", n / 1000, n % 1000)
+}
+
+/// How many pairings that did not end in two yes the phone allows before
+/// it stops listening for [`PHONE_LOCKOUT`]: a pairing that is begun and
+/// walked away from (or cancelled before the number is shown) counts - a
+/// relay that tries again and again unseen is stopped by the third.
+pub const PHONE_STRIKES: u32 = 3;
+pub const PHONE_LOCKOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The phone's half of one pairing (what the companion does; the fake
+/// companion and the tests run the same code as the Java does).
+#[derive(Debug)]
+pub struct PhonePairing {
+    buddy: PublicKey,
+    commit: [u8; 32],
+    nonce: [u8; 32],
+    context: Vec<u8>,
+    shown: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PairError {
+    /// The revealed nonce is not the one committed to (or a second reveal).
+    BadCommit,
+    BadRequest,
+}
+
+impl PhonePairing {
+    /// `pair.begin`: the computer's key and commitment in; the phone's
+    /// nonce is chosen now and revealed at once - after the commitment,
+    /// before the computer's nonce. Nothing is shown yet.
+    pub fn begin(
+        buddy_alg: &str,
+        buddy_pub: &[u8],
+        commit: &[u8],
+        context: &[u8],
+    ) -> Result<PhonePairing, PairError> {
+        let buddy = PublicKey::from_parts(buddy_alg, &hex(buddy_pub)).ok_or(PairError::BadRequest)?;
+        let commit: [u8; 32] = commit.try_into().map_err(|_| PairError::BadRequest)?;
+        Ok(PhonePairing {
+            buddy,
+            commit,
+            nonce: random32(),
+            context: context.to_vec(),
+            shown: None,
+        })
+    }
+
+    pub fn nonce(&self) -> &[u8; 32] {
+        &self.nonce
+    }
+
+    pub fn buddy(&self) -> &PublicKey {
+        &self.buddy
+    }
+
+    /// `pair.reveal`: the computer's nonce. Checked against the commitment;
+    /// on a match the number to show.
+    pub fn reveal(
+        &mut self,
+        buddy_nonce: &[u8],
+        companion: &PublicKey,
+    ) -> Result<String, PairError> {
+        if self.shown.is_some() || buddy_nonce.len() != 32 {
+            return Err(PairError::BadCommit);
+        }
+        let want = commitment(&self.buddy, buddy_nonce, &self.context);
+        // (public values: no constant time needed, and none is secret)
+        if want != self.commit {
+            return Err(PairError::BadCommit);
+        }
+        let s = sas(&self.buddy, companion, buddy_nonce, &self.nonce, &self.context);
+        self.shown = Some(s.clone());
+        Ok(s)
+    }
+
+    pub fn shown(&self) -> Option<&str> {
+        self.shown.as_deref()
+    }
 }
 
 // --- the key exchange ---------------------------------------------------------------------------
@@ -265,6 +380,11 @@ pub struct Transcript {
     pub challenge: Vec<u8>,
     pub buddy: PublicKey,
     pub companion: PublicKey,
+    /// SHA-256 of the companion's `hello` answer as it came over the wire
+    /// (review net-2 R3): a relay that edits what the phone says it is or
+    /// offers - the key it names, the capabilities - changes this, and the
+    /// signatures no longer match.
+    pub hello: Vec<u8>,
 }
 
 impl Transcript {
@@ -287,6 +407,7 @@ impl Transcript {
             self.buddy.bytes(),
             self.companion.alg.name().as_bytes(),
             self.companion.bytes(),
+            &self.hello,
         ] {
             m.extend_from_slice(&(part.len() as u32).to_be_bytes());
             m.extend_from_slice(part);
@@ -434,18 +555,37 @@ pub struct PairOffer {
 /// How long the phone waits for its user to confirm.
 pub const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(130);
 
-/// Starts a pairing on an open session: this program's public key goes to
-/// the companion, which shows the number on the phone and answers with its
-/// own key. Nothing is kept by either side until both users confirmed.
+/// Starts a pairing on an open session: this program's key and a
+/// commitment to its nonce go to the companion, which answers with its
+/// key and its own nonce; only then is this program's nonce revealed, the
+/// phone checks it against the commitment and shows the number on its
+/// screen. Nothing is kept by either side until both users confirmed.
 pub fn pair_begin(s: &crate::Session, key: &BuddyKey) -> Result<PairOffer, crate::Error> {
+    pair_begin_over(
+        &|m, p, t| s.call(m, p, t),
+        s.hello.identity.as_ref(),
+        s.binding(),
+        key,
+    )
+}
+
+/// [`pair_begin`] over any way of calling the phone (the tests put a relay
+/// between).
+pub fn pair_begin_over(
+    call: &dyn Fn(&str, serde_json::Value, std::time::Duration) -> Result<serde_json::Value, crate::Error>,
+    hello_identity: Option<&PublicKey>,
+    context: &[u8],
+    key: &BuddyKey,
+) -> Result<PairOffer, crate::Error> {
     let nonce = random32();
     let me = key.public();
-    let r = s.call(
+    let commit = commitment(&me, &nonce, context);
+    let r = call(
         "pair.begin",
         serde_json::json!({
             "buddy_alg": me.alg().name(),
             "buddy_pub": hex(me.bytes()),
-            "nonce": hex(&nonce),
+            "commit": hex(&commit),
         }),
         std::time::Duration::from_secs(20),
     )?;
@@ -455,12 +595,22 @@ pub fn pair_begin(s: &crate::Session, key: &BuddyKey) -> Result<PairOffer, crate
     let their = unhex(text("nonce"))
         .filter(|n| n.len() == 32)
         .ok_or_else(|| crate::Error::Protocol("pair.begin: no nonce".into()))?;
-    // (a key that is not the one hello named: not this companion)
-    if s.hello.identity.as_ref().is_some_and(|h| h != &comp) {
-        return Err(crate::Error::Impostor);
+    // (a key that is not the one hello named: not this companion; and a
+    // companion whose hello named none cannot be paired - there would be
+    // nothing to hold the pairing to)
+    match hello_identity {
+        Some(h) if h == &comp => {}
+        Some(_) => return Err(crate::Error::Impostor),
+        None => return Err(crate::Error::Protocol("the companion names no key".into())),
     }
+    // the reveal: now, and not before the phone's nonce is known
+    call(
+        "pair.reveal",
+        serde_json::json!({"nonce": hex(&nonce)}),
+        std::time::Duration::from_secs(20),
+    )?;
     Ok(PairOffer {
-        sas: sas(&me, &comp, &nonce, &their),
+        sas: sas(&me, &comp, &nonce, &their, context),
         companion: comp,
     })
 }
@@ -496,11 +646,17 @@ pub struct Pin {
 /// What a transport's companion sessions are held to.
 #[derive(Clone)]
 pub struct Policy {
-    pub key: Arc<BuddyKey>,
+    /// This program's key. None when it could not be read or made (review
+    /// net-2 R3.1): a phone this transport is, or whose key it names, that
+    /// has a pin is then refused - never talked to in the clear because the
+    /// proof was not at hand.
+    pub key: Option<Arc<BuddyKey>>,
     pub pins: Vec<Pin>,
-    /// The phone this transport is believed to be (a verified known phone):
-    /// when it has a pin, the companion must prove that key - never
-    /// offering the exchange is a refusal, not a downgrade.
+    /// The phone this transport is believed to be - by its remembered
+    /// address or GUID, or by the serial it claims (a claim a relay can
+    /// edit, so the address counts too): when it has a pin, the companion
+    /// must prove that key, whatever its hello says - never offering the
+    /// exchange is a refusal, not a downgrade.
     pub expect: Option<String>,
 }
 
@@ -520,6 +676,19 @@ struct Registry {
 }
 
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
+
+static ENFORCING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// This program holds pins: a wireless transport with no policy yet is not
+/// talked to until it has one (review net-2 R3.4 - the first frames after
+/// a phone appears must not slip in before the policy does).
+pub fn set_enforcing(on: bool) {
+    ENFORCING.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn enforcing() -> bool {
+    ENFORCING.load(std::sync::atomic::Ordering::SeqCst)
+}
 
 fn with<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
     let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
@@ -600,6 +769,7 @@ mod tests {
             challenge: random32().to_vec(),
             buddy: buddy.public(),
             companion: comp.clone(),
+            hello: random32().to_vec(),
         }
     }
 
@@ -649,15 +819,17 @@ mod tests {
     #[test]
     fn the_number_depends_on_everything_it_says() {
         let (a, c) = (BuddyKey::generate().public(), BuddyKey::generate().public());
-        let (n1, n2) = (random32(), random32());
-        let s = sas(&a, &c, &n1, &n2);
+        let (n1, n2, ctx) = (random32(), random32(), random32());
+        let s = sas(&a, &c, &n1, &n2, &ctx);
         assert_eq!(s.len(), 7);
-        assert_eq!(s, sas(&a, &c, &n1, &n2));
+        assert_eq!(s, sas(&a, &c, &n1, &n2, &ctx));
         // a relay gives each side a key of its own: the numbers differ
         let m = BuddyKey::generate().public();
-        assert_ne!(s, sas(&a, &m, &n1, &n2));
-        assert_ne!(s, sas(&m, &c, &n1, &n2));
-        assert_ne!(s, sas(&a, &c, &n2, &n1));
+        assert_ne!(s, sas(&a, &m, &n1, &n2, &ctx));
+        assert_ne!(s, sas(&m, &c, &n1, &n2, &ctx));
+        assert_ne!(s, sas(&a, &c, &n2, &n1, &ctx));
+        // and so does another session's context
+        assert_ne!(s, sas(&a, &c, &n1, &n2, &random32()));
     }
 
     #[test]
@@ -711,7 +883,7 @@ mod tests {
         assert!(comp.public().verify(&t.companion_message(), &sig));
         // the same signature over another session's transcript fails: it
         // cannot be replayed into a new session
-        for tweak in 0..5 {
+        for tweak in 0..6 {
             let mut u = Transcript {
                 client_nonce: t.client_nonce.clone(),
                 companion_nonce: t.companion_nonce.clone(),
@@ -720,12 +892,14 @@ mod tests {
                 challenge: t.challenge.clone(),
                 buddy: t.buddy.clone(),
                 companion: t.companion.clone(),
+                hello: t.hello.clone(),
             };
             match tweak {
                 0 => u.client_nonce[0] ^= 1,
                 1 => u.companion_nonce[0] ^= 1,
                 2 => u.client_eph[0] ^= 1,
                 3 => u.companion_eph[0] ^= 1,
+                4 => u.hello[0] ^= 1,
                 _ => u.challenge[0] ^= 1,
             }
             assert!(
@@ -737,70 +911,88 @@ mod tests {
         assert_ne!(t.buddy_message(), t.companion_message());
     }
 
-    /// The inputs of the shared test vector (the companion's
-    /// protocol/fixtures/secure.json): fixed bytes, no keys of anyone's.
+    /// The shared vector, read from protocol/fixtures/secure.json (the
+    /// companion's repository holds the same file, byte for byte; its
+    /// SecureTest reads it too): fixed bytes, no keys of anyone's.
+    fn fixture() -> serde_json::Value {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../protocol/fixtures/secure.json");
+        let text = std::fs::read_to_string(&p)
+            .unwrap_or_else(|e| panic!("the shared vector {} is missing: {e}", p.display()));
+        serde_json::from_str(&text).expect("the shared vector is JSON")
+    }
+
+    fn seq(start: u8, n: usize) -> Vec<u8> {
+        (0..n).map(|i| start.wrapping_add(i as u8)).collect()
+    }
+
+    fn point(start: u8) -> Vec<u8> {
+        let mut p = vec![4u8];
+        p.extend(seq(start, 64));
+        p
+    }
+
     fn vector_transcript() -> Transcript {
-        let seq = |start: u8, n: usize| {
-            (0..n)
-                .map(|i| start.wrapping_add(i as u8))
-                .collect::<Vec<u8>>()
-        };
-        let mut buddy = vec![4u8];
-        buddy.extend(seq(0x10, 64));
-        let mut comp = vec![4u8];
-        comp.extend(seq(0x50, 64));
-        let mut ceph = vec![4u8];
-        ceph.extend(seq(0x90, 64));
-        let mut keph = vec![4u8];
-        keph.extend(seq(0xd0, 64));
         Transcript {
             client_nonce: "0a".repeat(32).into_bytes(),
             companion_nonce: "0b".repeat(32).into_bytes(),
-            client_eph: ceph,
-            companion_eph: keph,
+            client_eph: point(0x90),
+            companion_eph: point(0xd0),
             challenge: seq(0x30, 32),
-            buddy: PublicKey::new(Alg::P256, buddy).unwrap(),
-            companion: PublicKey::new(Alg::P256, comp).unwrap(),
+            buddy: PublicKey::new(Alg::P256, point(0x10)).unwrap(),
+            companion: PublicKey::new(Alg::P256, point(0x50)).unwrap(),
+            hello: seq(0x70, 32),
         }
     }
 
-    /// The shared vector: the companion's side (protocol/fixtures/
-    /// secure.json, its SecureTest) computes the same from the same inputs.
+    /// The shared vector: the companion's side (its SecureTest) computes
+    /// the same from the same inputs, from the same file.
     #[test]
     fn the_shared_vector() {
+        let doc = fixture();
+        let want = |k: &str| {
+            doc.get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("the vector has no {k}"))
+                .to_owned()
+        };
+        let frames = |k: &str| -> Vec<String> {
+            doc.get(k)
+                .and_then(serde_json::Value::as_array)
+                .unwrap_or_else(|| panic!("the vector has no {k}"))
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
         let t = vector_transcript();
         let sha = |b: &[u8]| hex(digest::digest(&digest::SHA256, b).as_ref());
+        // the pairing: commit, then reveal, one number
+        let context = [t.client_nonce.clone(), t.companion_nonce.clone()].concat();
         assert_eq!(
-            sas(&t.buddy, &t.companion, &[1u8; 32], &[2u8; 32]),
-            "470 288"
+            hex(&commitment(&t.buddy, &[1u8; 32], &context)),
+            want("pair_commitment")
         );
         assert_eq!(
-            sha(&t.buddy_message()),
-            "300350e8410d68030b01d005bd90fb13fbe3a2a4ebf1164ff5637a2500239b86"
+            sas(&t.buddy, &t.companion, &[1u8; 32], &[2u8; 32], &context),
+            want("sas")
         );
-        assert_eq!(
-            sha(&t.companion_message()),
-            "2e36ff733c1e1acc4e2d8eeb72a7d748532cc91fa2f03c30170b270529534918"
-        );
+        assert_eq!(sha(&t.buddy_message()), want("buddy_message_sha256"));
+        assert_eq!(sha(&t.companion_message()), want("companion_message_sha256"));
         let shared: Vec<u8> = (0..32).map(|i| 0xa0u8.wrapping_add(i)).collect();
         let (c2s, s2c) = derive(&shared, &t);
-        assert_eq!(
-            hex(&c2s),
-            "cf7bbecaf902b5268a80f62a57d5d33a46276c548477775a47e63e1b2b661e92"
-        );
-        assert_eq!(
-            hex(&s2c),
-            "e50d97487189850e8fda09a731381c0c724ca130c9b016a8419b069dc7d9de7a"
-        );
+        assert_eq!(hex(&c2s), want("client_to_companion_key"));
+        assert_eq!(hex(&s2c), want("companion_to_client_key"));
+        let plain = [1, b'{', b'}'];
         let mut h = Half::new(&c2s);
-        assert_eq!(
-            hex(&h.seal_frame(&[1, b'{', b'}']).unwrap()),
-            "0000001404b7f9bfd59ec2caa4f373785da8ecd056846c71"
-        );
-        assert_eq!(
-            hex(&h.seal_frame(&[1, b'{', b'}']).unwrap()),
-            "0000001404f7c2dfb2eadb308d54161b64734ca615e4e557"
-        );
+        let got: Vec<String> = (0..2)
+            .map(|_| hex(&h.seal_frame(&plain).unwrap()))
+            .collect();
+        assert_eq!(got, frames("sealed_frames_client_to_companion"));
+        let mut h = Half::new(&s2c);
+        let got: Vec<String> = (0..2)
+            .map(|_| hex(&h.seal_frame(&plain).unwrap()))
+            .collect();
+        assert_eq!(got, frames("sealed_frames_companion_to_client"));
     }
 
     #[test]

@@ -117,9 +117,29 @@ pub fn verify_buddy(alg: &str, public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
             .is_ok()
 }
 
+/// SHA-256.
+pub fn sha256(b: &[u8]) -> Vec<u8> {
+    digest::digest(&digest::SHA256, b).as_ref().to_vec()
+}
+
 fn part(m: &mut Vec<u8>, p: &[u8]) {
     m.extend_from_slice(&(p.len() as u32).to_be_bytes());
     m.extend_from_slice(p);
+}
+
+/// What the buddy commits to before it reveals its nonce.
+pub fn commitment(buddy_alg: &str, buddy: &[u8], nonce: &[u8], context: &[u8]) -> Vec<u8> {
+    let mut m = Vec::new();
+    for p in [
+        b"axross-companion-commit-1".as_slice(),
+        buddy_alg.as_bytes(),
+        buddy,
+        nonce,
+        context,
+    ] {
+        part(&mut m, p);
+    }
+    digest::digest(&digest::SHA256, &m).as_ref().to_vec()
 }
 
 /// The six digits both screens show.
@@ -130,16 +150,20 @@ pub fn sas(
     comp: &[u8],
     bn: &[u8],
     cn: &[u8],
+    context: &[u8],
 ) -> String {
+    let commit = commitment(buddy_alg, buddy, bn, context);
     let mut m = Vec::new();
     for p in [
-        b"axross-companion-sas-1".as_slice(),
+        b"axross-companion-sas-2".as_slice(),
         buddy_alg.as_bytes(),
         buddy,
         comp_alg.as_bytes(),
         comp,
         bn,
         cn,
+        context,
+        &commit,
     ] {
         part(&mut m, p);
     }
@@ -160,6 +184,7 @@ pub fn transcript(
     challenge: &[u8],
     buddy: (&str, &[u8]),
     comp: (&str, &[u8]),
+    hello: &[u8],
 ) -> Vec<u8> {
     let mut m = Vec::new();
     for p in [
@@ -174,6 +199,7 @@ pub fn transcript(
         buddy.1,
         comp.0.as_bytes(),
         comp.1,
+        hello,
     ] {
         part(&mut m, p);
     }

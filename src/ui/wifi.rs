@@ -1094,22 +1094,24 @@ fn sync_companion_policy(app: &mut App) {
         })
         .collect();
     let mut set = HashSet::new();
+    // (pins exist: a wireless transport with no policy yet is not talked to,
+    // and one whose phone has a pin is refused - not served in the clear -
+    // while this program's own key is not there, review net-2 R3.1/R3.4)
+    secure::set_enforcing(!pins.is_empty());
     if !pins.is_empty() {
         crate::companion_key::ensure(&app.jobs);
-        if let Some(key) = crate::companion_key::get() {
-            for e in app.devices.iter().filter(|e| wifi::is_wireless(&e.serial)) {
-                let expect =
-                    hw_serial(app, &e.serial).filter(|h| pins.iter().any(|p| &p.phone == h));
-                secure::set_policy(
-                    &e.serial,
-                    Some(Policy {
-                        key: key.clone(),
-                        pins: pins.clone(),
-                        expect,
-                    }),
-                );
-                set.insert(e.serial.clone());
-            }
+        let key = crate::companion_key::get();
+        for e in app.devices.iter().filter(|e| wifi::is_wireless(&e.serial)) {
+            let expect = expected_phone(app, &e.serial, &pins);
+            secure::set_policy(
+                &e.serial,
+                Some(Policy {
+                    key: key.clone(),
+                    pins: pins.clone(),
+                    expect,
+                }),
+            );
+            set.insert(e.serial.clone());
         }
     }
     for gone in app.wifi.policed.difference(&set) {
@@ -1126,6 +1128,31 @@ fn sync_companion_policy(app: &mut App) {
             o.verified = true;
         }
     }
+}
+
+/// The phone a transport is believed to be, for the policy (review net-2
+/// R3.2): what its GUID or its remembered address says - which a relay on
+/// the adb connection cannot edit - and, failing that, the serial it
+/// claims (which it can). The first one that has a pin decides.
+fn expected_phone(app: &App, serial: &str, pins: &[buddy_companion::secure::Pin]) -> Option<String> {
+    let has_pin = |h: &String| pins.iter().any(|p| &p.phone == h);
+    let by_guid = buddy_adb::wifi::guid_of_serial(serial).and_then(|g| {
+        app.settings
+            .wifi_phones
+            .iter()
+            .find(|k| k.guid.as_deref() == Some(g))
+            .map(|k| k.serial.clone())
+    });
+    let by_addr = app
+        .settings
+        .wifi_phones
+        .iter()
+        .find(|k| k.last_addr.as_deref() == Some(serial))
+        .map(|k| k.serial.clone());
+    [by_guid, by_addr, hw_serial(app, serial)]
+        .into_iter()
+        .flatten()
+        .find(has_pin)
 }
 
 /// Whether the companion on this transport proved its pinned key in its

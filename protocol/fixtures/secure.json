@@ -1,0 +1,34 @@
+{
+  "name": "the authenticated channel's shared vector",
+  "description": "Fixed bytes, no key of anyone's. buddy's secure.rs (the_shared_vector, crates/buddy-companion) and the companion's SecureTest read THIS file and compute the same from the same inputs; the two repositories keep it byte for byte. Byte i of a field named seq(start, n) is start+i (mod 256). Revision 6, second edition: the pairing commits before it reveals (pair_commitment), the number covers the session context and the commitment, and both transcripts cover the hello answer's hash (review net-2 R1, R3).",
+  "inputs": {
+    "buddy_pub": "04 then seq(0x10, 64)",
+    "companion_pub": "04 then seq(0x50, 64)",
+    "client_eph": "04 then seq(0x90, 64)",
+    "companion_eph": "04 then seq(0xd0, 64)",
+    "challenge": "seq(0x30, 32)",
+    "hello_hash": "seq(0x70, 32): SHA-256 of the hello answer's payload bytes as sent",
+    "client_nonce": "64 characters: 0a repeated 32 times (text, as its UTF-8 bytes)",
+    "companion_nonce": "64 characters: 0b repeated 32 times",
+    "pair_context": "client_nonce then companion_nonce, as text bytes (128 bytes)",
+    "sas_buddy_nonce": "32 bytes of 0x01",
+    "sas_companion_nonce": "32 bytes of 0x02",
+    "shared_secret": "32 bytes: 0xa0 + i",
+    "sealed_plaintext_frame": "0x00000003 0x01 '{' '}' (length, kind, payload)"
+  },
+  "alg": "p256",
+  "pair_commitment": "30a2a2389c885cc507b91d79a7006f306840f74b4d2bd28b7813534d631dd85a",
+  "sas": "199 192",
+  "buddy_message_sha256": "f8f0dc61f5bbfadc11b293bede0f052337c6de2cafde4fc0f977677d184299b0",
+  "companion_message_sha256": "e2118867f99c7419a1ce253cb5ac9d8b24e9f1f7faf0aa08823e876564619a2a",
+  "client_to_companion_key": "0fdcacf1693b199980b8dc16687f0af855f727b4922fe680e2fedc5f3d52a37e",
+  "companion_to_client_key": "abec359de331c526b2e164ec3312e357db08e8436c8fef152abc962cb0aba785",
+  "sealed_frames_client_to_companion": [
+    "00000014047848f6590210b5a4505e8b891d2b63bdb1f89e",
+    "000000140439784d34ca80ba8d6b2eb4e14c59dc1a288d5e"
+  ],
+  "sealed_frames_companion_to_client": [
+    "0000001404a54f1224005f1b5b95850a897657f20ad2672f",
+    "00000014049a16bb5f865de0c486a3df753aee2e42cbeeda"
+  ]
+}

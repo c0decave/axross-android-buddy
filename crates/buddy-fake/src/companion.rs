@@ -49,6 +49,12 @@ pub struct FakeCompanion {
     pub paired_buddy: Option<(String, Vec<u8>)>,
     /// The number the phone's screen shows while a pairing waits.
     pub shown_sas: Option<String>,
+    /// Pairings that did not end in two yes (a cancel, a no, a nonce that
+    /// was not the one committed to); three lock the phone out.
+    pub pair_strikes: u32,
+    /// The phone signs a hello other than the one it sent (what a relay
+    /// that edits the hello makes of the exchange).
+    pub signs_another_hello: bool,
     /// The phone's user confirms a pairing when asked.
     pub user_confirms: bool,
     /// Every byte the socket received, as a listener on the link sees it.
@@ -342,6 +348,8 @@ impl FakeCompanion {
             offers_exchange: true,
             paired_buddy: None,
             shown_sas: None,
+            pair_strikes: 0,
+            signs_another_hello: false,
             user_confirms: true,
             wire_in: Arc::new(Mutex::new(Vec::new())),
             wire_out: Arc::new(Mutex::new(Vec::new())),
@@ -694,7 +702,9 @@ struct Stream {
 
 /// A pairing waiting for the phone's user: the buddy's algorithm and key,
 /// and both nonces.
-type Pairing = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+/// (algorithm, key, commitment, the phone's nonce, the buddy's nonce once
+/// revealed and checked).
+type Pairing = (String, Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>);
 
 /// One session, until the client leaves.
 pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
@@ -736,6 +746,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     let mut session_name: Option<String> = None;
     // a pairing waiting for the phone's user: the buddy's key and both nonces
     let mut pending_pair: Option<Pairing> = None;
+    // SHA-256 of the hello answer as sent: the secure exchange binds it
+    let mut hello_hash: Vec<u8> = Vec::new();
     let companion = || slot.phone.lock().unwrap().companion.clone().unwrap();
     let result = (|| -> io::Result<()> {
         loop {
@@ -867,7 +879,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         name
                     };
                     session_name = Some(name.clone());
-                    ok(
+                    let hello_frame = ok(
                         &id,
                         json!({
                         "protocol": 2, "revision": if c.telephony_info.is_some() { c.revision.max(5) } else { c.revision }, "app": "axross-android-companion",
@@ -884,7 +896,13 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "identity": c.identity.as_ref().map(|i| json!({
                             "alg": i.alg(), "pub": crate::secure::hex(&i.public())})),
                         "auth": {"companion_nonce": sn, "proof": proof}}),
-                    )
+                    );
+                    hello_hash = if c.signs_another_hello {
+                        crate::secure::sha256(&[&hello_frame[5..], b" "].concat())
+                    } else {
+                        crate::secure::sha256(&hello_frame[5..])
+                    };
+                    hello_frame
                 }
                 "auth" => {
                     let (Some(t), Some((cn, sn))) = (&token, &nonces) else {
@@ -906,49 +924,114 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 }
                 // (the switches ride along: review 3, N3-M1)
                 "ping" => ok(&id, json!({"time": 1, "optins": c.optins()})),
+                "pair.begin" | "pair.reveal" | "pair.confirm" | "pair.cancel" | "secure.begin"
+                    if c.identity.is_none() || !c.offers_exchange =>
+                {
+                    err(&id, "unknown_method", Value::Null)
+                }
                 "pair.begin" => {
                     let (Some(ident), Some((cn, sn))) = (&c.identity, &nonces) else {
                         let _ = ctrl_tx.send(err(&id, "unsupported", Value::Null));
                         continue;
                     };
-                    let _ = (cn, sn);
                     let get = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
-                    let (alg, bpub, bn) = (
+                    let (alg, bpub, commit) = (
                         get("buddy_alg").to_owned(),
                         crate::secure::unhex(get("buddy_pub")).unwrap_or_default(),
-                        crate::secure::unhex(get("nonce")).unwrap_or_default(),
+                        crate::secure::unhex(get("commit")).unwrap_or_default(),
                     );
-                    if alg != "p256" || bpub.len() != 65 || bn.len() != 32 {
+                    if alg != "p256" || bpub.len() != 65 || commit.len() != 32 {
                         let _ =
                             ctrl_tx.send(err(&id, "bad_request", json!({"field": "buddy_pub"})));
                         continue;
                     }
-                    let our = crate::secure::unhex(&nonce()).unwrap_or_default();
-                    let shown =
-                        crate::secure::sas(&alg, &bpub, ident.alg(), &ident.public(), &bn, &our);
-                    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
-                        cc.shown_sas = Some(shown);
+                    // (three pairings that did not end in two yes: locked out)
+                    if c.pair_strikes >= 3 {
+                        let _ = ctrl_tx.send(err(&id, "busy", Value::Null));
+                        continue;
                     }
-                    pending_pair = Some((alg, bpub, bn, our.clone()));
+                    if pending_pair.take().is_some()
+                        && let Some(cc) = slot.phone.lock().unwrap().companion.as_mut()
+                    {
+                        cc.pair_strikes += 1;
+                        cc.shown_sas = None;
+                    }
+                    let our = crate::secure::unhex(&nonce()).unwrap_or_default();
+                    let _ = (cn, sn);
+                    pending_pair = Some((alg, bpub, commit, our.clone(), None));
+                    // (nothing is shown until the nonce is revealed and checked)
                     ok(
                         &id,
                         json!({"alg": ident.alg(), "pub": crate::secure::hex(&ident.public()),
                                "nonce": crate::secure::hex(&our)}),
                     )
                 }
+                "pair.reveal" => {
+                    let (Some(ident), Some((cn, sn))) = (&c.identity, &nonces) else {
+                        let _ = ctrl_tx.send(err(&id, "unsupported", Value::Null));
+                        continue;
+                    };
+                    let bn = crate::secure::unhex(
+                        params.get("nonce").and_then(Value::as_str).unwrap_or(""),
+                    )
+                    .unwrap_or_default();
+                    let context = [cn.as_bytes(), sn.as_bytes()].concat();
+                    match pending_pair.as_mut() {
+                        Some((alg, bpub, commit, our, revealed))
+                            if revealed.is_none()
+                                && bn.len() == 32
+                                && crate::secure::commitment(alg, bpub, &bn, &context) == *commit =>
+                        {
+                            let shown = crate::secure::sas(
+                                alg,
+                                bpub,
+                                ident.alg(),
+                                &ident.public(),
+                                &bn,
+                                our,
+                                &context,
+                            );
+                            *revealed = Some(bn);
+                            if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                                cc.shown_sas = Some(shown);
+                            }
+                            ok(&id, json!({}))
+                        }
+                        Some(_) => {
+                            // (a nonce that is not the one committed to: the pairing is over)
+                            pending_pair = None;
+                            if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                                cc.pair_strikes += 1;
+                            }
+                            err(&id, "bad_commit", Value::Null)
+                        }
+                        None => err(&id, "bad_request", json!({"field": "pair"})),
+                    }
+                }
                 "pair.confirm" => match pending_pair.take() {
-                    Some((alg, bpub, _, _)) if c.user_confirms => {
+                    Some((alg, bpub, _, _, Some(_))) if c.user_confirms => {
                         if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
                             cc.paired_buddy = Some((alg, bpub));
                             cc.shown_sas = None;
+                            cc.pair_strikes = 0;
                         }
                         ok(&id, json!({"paired": true}))
                     }
-                    Some(_) => err(&id, "denied", Value::Null),
+                    Some(_) => {
+                        if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                            cc.pair_strikes += 1;
+                            cc.shown_sas = None;
+                        }
+                        err(&id, "denied", Value::Null)
+                    }
                     None => err(&id, "bad_request", json!({"field": "pair"})),
                 },
                 "pair.cancel" => {
-                    pending_pair = None;
+                    if pending_pair.take().is_some()
+                        && let Some(cc) = slot.phone.lock().unwrap().companion.as_mut()
+                    {
+                        cc.pair_strikes += 1;
+                    }
                     if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
                         cc.shown_sas = None;
                     }
@@ -982,6 +1065,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         &chal,
                         (&balg, &bpub),
                         (ident.alg(), &ipub),
+                        &hello_hash,
                     );
                     if ceph.len() != 65
                         || chal.len() != 32
@@ -1000,6 +1084,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         &chal,
                         (&balg, &bpub),
                         (ident.alg(), &ipub),
+                        &hello_hash,
                     );
                     let our_pub = eph.public.clone();
                     let Some(shared) = eph.agree(&ceph) else {

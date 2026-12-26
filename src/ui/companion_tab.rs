@@ -857,7 +857,9 @@ impl CompanionPane {
         }
         match &self.pair {
             Pairing::Idle => {
-                let can = v.key.is_some() && !v.plain;
+                // (the number cannot be forged by a relay: the pairing commits
+                // before it reveals - so it is safe on any connection)
+                let can = v.key.is_some();
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .add_enabled(can, egui::Button::new(if v.pinned.is_some() {
@@ -886,7 +888,7 @@ impl CompanionPane {
                 });
                 if v.plain {
                     ui.label(
-                        RichText::new("Pairing is done over a cable or Wireless debugging (an encrypted connection): connect that way once, then the pinned key protects any connection of this phone.")
+                        RichText::new("This connection is not encrypted. Pairing is still safe here - compare the number on both screens, and say no if they differ - and then the companion's own channel (messages, the live view, typed text through the companion) is authenticated and encrypted. What goes over ADB itself (files, the shell) stays readable: a cable or Wireless debugging is the safe way for those.")
                             .color(pal.warn),
                     );
                 } else if v.key.is_none() {

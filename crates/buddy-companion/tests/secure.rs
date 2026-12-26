@@ -70,7 +70,7 @@ impl Rig {
         secure::set_policy(
             &self.serial,
             Some(Policy {
-                key: key.clone(),
+                key: Some(key.clone()),
                 pins: pin
                     .map(|k| Pin {
                         phone: PHONE.into(),
@@ -220,7 +220,11 @@ fn a_phone_with_a_pin_that_stops_offering_the_exchange_is_not_talked_to() {
     assert!(matches!(r.open(), Err(Error::NotAuthenticated(_))));
     r.comp(|c| c.identity = None);
     assert!(matches!(r.open(), Err(Error::NotAuthenticated(_))));
-    assert!(r.comp(|c| c.requests.is_empty()), "nothing was asked of it");
+    // (it is asked for the exchange whatever its hello says, and for nothing else)
+    assert!(
+        r.comp(|c| c.requests.iter().all(|(m, _)| m == "secure.begin")),
+        "nothing but the exchange was asked of it"
+    );
     secure::set_policy(&r.serial, None);
 }
 
@@ -329,5 +333,259 @@ fn a_big_picture_stream_goes_through_the_sealed_channel() {
         }
     }
     assert!(n >= 5, "only {n} pictures");
+    secure::set_policy(&r.serial, None);
+}
+
+// --- review net-2 R1: commit before reveal -------------------------------------------------------
+
+mod pairing {
+    use super::*;
+    use buddy_companion::secure::{PairError, PhonePairing, PublicKey, commitment, sas};
+    use std::cell::RefCell;
+
+    /// The relay of review net-2 R1: between this program and the phone, it
+    /// has the token (plaintext adb) and gives each side a key of its own.
+    /// It runs a pairing with the real phone first, learns the number the
+    /// phone will show, and then GRINDS its own nonce `m` until the number
+    /// this program will show is the same - the 53,000-hash attack of the
+    /// review. `guess` is what it takes for this program's nonce, which it
+    /// does not know: it was never sent.
+    struct Relay {
+        r1: PublicKey,
+        r2: PublicKey,
+        phone: PublicKey,
+        ctx_buddy_side: Vec<u8>,
+        ctx_phone_side: Vec<u8>,
+        phone_pairing: RefCell<Option<PhonePairing>>,
+        n_b2: [u8; 32],
+        target: RefCell<Option<String>>,
+        ground_with: RefCell<Option<(Vec<u8>, u64)>>,
+        forward_the_real_nonce: bool,
+        phone_said: RefCell<Option<Result<String, PairError>>>,
+    }
+
+    impl Relay {
+        fn new(phone: PublicKey, ctx: &[u8], forward_the_real_nonce: bool) -> Relay {
+            Relay {
+                r1: BuddyKey::generate().public(),
+                r2: BuddyKey::generate().public(),
+                phone,
+                ctx_buddy_side: ctx.to_vec(),
+                ctx_phone_side: b"the relay's own session with the phone".to_vec(),
+                phone_pairing: RefCell::new(None),
+                n_b2: secure::random32(),
+                target: RefCell::new(None),
+                ground_with: RefCell::new(None),
+                forward_the_real_nonce,
+                phone_said: RefCell::new(None),
+            }
+        }
+
+        fn call(
+            &self,
+            buddy: &PublicKey,
+            method: &str,
+            p: serde_json::Value,
+        ) -> Result<serde_json::Value, Error> {
+            let text = |k: &str| p.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+            match method {
+                "pair.begin" => {
+                    let theirs = secure::unhex(&text("commit")).unwrap();
+                    // with the phone: its own key and a nonce committed to now
+                    let commit2 = if self.forward_the_real_nonce {
+                        theirs
+                    } else {
+                        commitment(&self.r2, &self.n_b2, &self.ctx_phone_side).to_vec()
+                    };
+                    let ph = PhonePairing::begin("p256", self.r2.bytes(), &commit2, &self.ctx_phone_side)
+                        .unwrap();
+                    let target = sas(&self.r2, &self.phone, &self.n_b2, ph.nonce(), &self.ctx_phone_side);
+                    *self.phone_pairing.borrow_mut() = Some(ph);
+                    // the grind: all it knows of this program's number but
+                    // the nonce it was never told
+                    let guess = vec![0u8; 32];
+                    let mut m = 0u64;
+                    let found = loop {
+                        let mut cand = [0u8; 32];
+                        cand[..8].copy_from_slice(&m.to_be_bytes());
+                        if sas(buddy, &self.r1, &guess, &cand, &self.ctx_buddy_side) == target {
+                            break cand;
+                        }
+                        m += 1;
+                    };
+                    *self.ground_with.borrow_mut() = Some((found.to_vec(), m));
+                    *self.target.borrow_mut() = Some(target);
+                    Ok(serde_json::json!({
+                        "alg": "p256", "pub": secure::hex(self.r1.bytes()),
+                        "nonce": secure::hex(&found)}))
+                }
+                "pair.reveal" => {
+                    // what the relay can do with the real nonce: nothing the
+                    // phone accepts but its own committed one
+                    let real = secure::unhex(&text("nonce")).unwrap();
+                    let send: Vec<u8> = if self.forward_the_real_nonce {
+                        real
+                    } else {
+                        self.n_b2.to_vec()
+                    };
+                    let mut g = self.phone_pairing.borrow_mut();
+                    *self.phone_said.borrow_mut() = Some(g.as_mut().unwrap().reveal(&send, &self.phone));
+                    Ok(serde_json::json!({}))
+                }
+                _ => unreachable!("{method}"),
+            }
+        }
+    }
+
+    fn run(forward_the_real_nonce: bool) -> (secure::PairOffer, Relay) {
+        let key = BuddyKey::generate();
+        let phone = BuddyKey::generate().public();
+        let ctx = b"0a0a0a0a0b0b0b0b".to_vec();
+        let relay = Relay::new(phone, &ctx, forward_the_real_nonce);
+        let me = key.public();
+        let offer = secure::pair_begin_over(
+            &|m, p, _| relay.call(&me, m, p),
+            Some(&relay.r1),
+            &ctx,
+            &key,
+        )
+        .unwrap();
+        (offer, relay)
+    }
+
+    /// The probe of the review, run against the new protocol: the relay
+    /// grinds a nonce that makes the two numbers equal for the nonce it
+    /// can only guess - and the numbers the users see differ, because
+    /// this program's nonce was committed to before it, and revealed after.
+    #[test]
+    fn a_relay_that_grinds_its_nonce_no_longer_makes_the_numbers_equal() {
+        let (offer, relay) = run(false);
+        let (_, tries) = relay.ground_with.borrow().clone().unwrap();
+        // (the attack was real: a match was found for the guessed nonce)
+        eprintln!("the relay ground {tries} candidates");
+        let phone_shows = relay.phone_said.borrow().clone().unwrap().expect("the relay's own reveal is fine");
+        assert_eq!(Some(phone_shows.clone()), relay.target.borrow().clone());
+        assert_ne!(
+            offer.sas, phone_shows,
+            "the two screens read the same number: the relay forged the comparison"
+        );
+    }
+
+    /// The other way: the relay passes this program's commitment on and
+    /// must reveal the real nonce. The commitment covers this program's key
+    /// and this session's context, so with the relay's own key and its own
+    /// session with the phone it does not open: the phone refuses the
+    /// reveal and shows nothing at all.
+    #[test]
+    fn a_relay_that_forwards_the_commitment_is_refused_at_the_reveal() {
+        let (offer, relay) = run(true);
+        let said = relay.phone_said.borrow().clone().unwrap();
+        assert_eq!(said, Err(PairError::BadCommit));
+        assert!(
+            relay.phone_pairing.borrow().as_ref().unwrap().shown().is_none(),
+            "the phone showed a number"
+        );
+        assert_eq!(offer.sas.len(), 7);
+    }
+
+    /// A nonce that is not the one committed to is refused by the phone
+    /// before it shows anything - there is no choosing it afterwards.
+    #[test]
+    fn the_phone_refuses_a_reveal_that_is_not_the_commitment() {
+        let key = BuddyKey::generate().public();
+        let phone = BuddyKey::generate().public();
+        let ctx = b"ctx";
+        let nonce = secure::random32();
+        let commit = commitment(&key, &nonce, ctx);
+        let mut p = PhonePairing::begin("p256", key.bytes(), &commit, ctx).unwrap();
+        let mut other = nonce;
+        other[0] ^= 1;
+        assert_eq!(p.reveal(&other, &phone), Err(PairError::BadCommit));
+        assert!(p.shown().is_none(), "nothing was shown");
+        // the right one, once
+        let s = p.reveal(&nonce, &phone).unwrap();
+        assert_eq!(s, sas(&key, &phone, &nonce, p.nonce(), ctx));
+        assert_eq!(p.reveal(&nonce, &phone), Err(PairError::BadCommit), "not twice");
+        // another session's context does not open it
+        let mut q = PhonePairing::begin("p256", key.bytes(), &commit, b"another session").unwrap();
+        assert_eq!(q.reveal(&nonce, &phone), Err(PairError::BadCommit));
+    }
+}
+
+#[test]
+fn the_phone_shows_nothing_before_the_reveal_and_locks_out_after_three_cancels() {
+    let r = rig(11, companion(FakeIdentity::ed25519()));
+    let key = BuddyKey::generate();
+    secure::set_policy(&r.serial, None);
+    let s = r.open().unwrap();
+    // begin without a reveal: nothing is on the phone's screen
+    let me = key.public();
+    let nonce = secure::random32();
+    let commit = secure::commitment(&me, &nonce, s.binding());
+    s.call(
+        "pair.begin",
+        serde_json::json!({"buddy_alg": "p256", "buddy_pub": secure::hex(me.bytes()),
+                           "commit": secure::hex(&commit)}),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(r.comp(|c| c.shown_sas.is_none()), "no number before the reveal");
+    // a relay that begins, looks, and cancels unseen, again and again, is stopped
+    for _ in 0..3 {
+        secure::pair_cancel(&s);
+        let _ = s.call(
+            "pair.begin",
+            serde_json::json!({"buddy_alg": "p256", "buddy_pub": secure::hex(me.bytes()),
+                               "commit": secure::hex(&commit)}),
+            Duration::from_secs(5),
+        );
+    }
+    match secure::pair_begin(&s, &key) {
+        Err(Error::Remote { code, .. }) => assert_eq!(code, "busy"),
+        other => panic!("{other:?}"),
+    }
+}
+
+// --- review net-2 R3 ------------------------------------------------------------------------------
+
+#[test]
+fn a_pinned_phone_is_refused_when_this_programs_key_is_not_there() {
+    let r = rig(12, companion(FakeIdentity::ed25519()));
+    let key = Arc::new(BuddyKey::generate());
+    let pin = r.pair(&key);
+    secure::set_policy(
+        &r.serial,
+        Some(Policy {
+            key: None,
+            pins: vec![Pin {
+                phone: PHONE.into(),
+                key: pin,
+            }],
+            expect: Some(PHONE.to_owned()),
+        }),
+    );
+    r.comp(|c| c.requests.clear());
+    match r.open() {
+        Err(Error::NotAuthenticated(m)) => assert!(m.contains("own key"), "{m}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(r.comp(|c| c.requests.is_empty()), "nothing was asked of the phone");
+    secure::set_policy(&r.serial, None);
+}
+
+#[test]
+fn a_hello_edited_on_the_way_breaks_the_exchange() {
+    // a relay that changes what the phone says (here: the fake signs the
+    // hello it meant to send, not the one that arrived) gets no session
+    let r = rig(13, companion(FakeIdentity::ed25519()));
+    let key = Arc::new(BuddyKey::generate());
+    let pin = r.pair(&key);
+    r.policy(&key, Some(pin), true);
+    assert!(r.open().is_ok(), "control: the untouched hello passes");
+    r.comp(|c| c.signs_another_hello = true);
+    match r.open() {
+        Err(Error::NotAuthenticated(m)) => assert!(m.contains("hello"), "{m}"),
+        other => panic!("{other:?}"),
+    }
     secure::set_policy(&r.serial, None);
 }

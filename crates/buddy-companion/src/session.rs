@@ -880,6 +880,7 @@ impl Session {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run(
         conn: Conn,
         hello: Hello,

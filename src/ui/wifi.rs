@@ -162,13 +162,11 @@ pub struct WifiPanel {
     /// How each connect in flight was started (by its number): what it
     /// may be taken for when it comes back.
     bases: HashMap<u64, Basis>,
-    /// Addresses (`ip:port`) the server's mDNS announced as wireless
-    /// debugging connect services: TLS ones. Kept while the transport is
-    /// listed (review net-1 N3).
-    tls_seen: HashSet<String>,
     /// Transports whose user said, this session, that their plaintext
     /// connection is fine for what a tab shows (review net-1 N3).
     pub plain_ack: HashSet<String>,
+    /// The transport id each acknowledgement was given for.
+    ack_id: HashMap<String, Option<u64>>,
     /// A phone claims a known phone's identity and the known entry has no
     /// proof yet: the user is asked (review net-1 N2).
     pub adopt: Option<Adopt>,
@@ -214,8 +212,8 @@ impl Default for WifiPanel {
             tcpip_phone: None,
             origin: HashMap::new(),
             bases: HashMap::new(),
-            tls_seen: HashSet::new(),
             plain_ack: HashSet::new(),
+            ack_id: HashMap::new(),
             adopt: None,
             mismatch: None,
             policed: HashSet::new(),
@@ -382,14 +380,62 @@ pub fn verified_hw_serial(app: &App, serial: &str) -> Option<String> {
 /// proves to be TLS - `adb tcpip`, a server-made `ip:port` - is plaintext.
 pub fn security(app: &App, serial: &str) -> crate::linksec::Security {
     let o = app.wifi.origin.get(serial);
-    let proven = o.is_some_and(|o| o.reached.tls) || app.wifi.tls_seen.contains(serial);
+    let proven = o.is_some_and(|o| o.reached.tls);
     crate::linksec::classify(serial, o.is_some_and(|o| o.tcpip), proven)
 }
 
-/// Whether the transport is plaintext and its user has not yet said, this
-/// session, that it is fine for what the tabs show.
+/// Why a private tab is held back on a transport (review net-2 R4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    /// Nothing is asked: a cable, or a transport that was accepted.
+    Open,
+    /// Not encrypted: what the tab shows would cross the network in the
+    /// clear.
+    Plain,
+    /// Encrypted, but nothing has shown that what answered is the phone:
+    /// the adb server's TLS accepts any certificate (review net-2 R2), so
+    /// "encrypted" is encrypted to whoever answered.
+    Unverified,
+}
+
+/// Whether a private tab may open on `serial` now, and if not why.
+/// Open when: a cable; or the user accepted this transport for this
+/// session; or - for TLS - this program verified the phone (the checks of
+/// a connect to a known phone) or its companion proved its pinned key on
+/// this transport.
+pub fn gate(app: &App, serial: &str) -> Gate {
+    use crate::linksec::Security;
+    let acked = app.wifi.plain_ack.contains(serial);
+    match security(app, serial) {
+        Security::Usb => Gate::Open,
+        Security::Plaintext if acked => Gate::Open,
+        Security::Plaintext => Gate::Plain,
+        Security::Encrypted
+            if acked || verified(app, serial) || companion_authenticated(serial) =>
+        {
+            Gate::Open
+        }
+        Security::Encrypted => Gate::Unverified,
+    }
+}
+
+/// Whether the transport still has a question to answer before its private
+/// tabs open ([`gate`]).
 pub fn needs_plain_ack(app: &App, serial: &str) -> bool {
-    security(app, serial).plain() && !app.wifi.plain_ack.contains(serial)
+    gate(app, serial) != Gate::Open
+}
+
+/// The user's "continue" for a transport: remembered with the transport's
+/// id, so a different phone that takes the address later is asked again
+/// (review net-2 R4.6).
+pub fn acknowledge(app: &mut App, serial: &str) {
+    let id = app
+        .devices
+        .iter()
+        .find(|e| e.serial == serial)
+        .and_then(|e| e.transport_id);
+    app.wifi.plain_ack.insert(serial.to_owned());
+    app.wifi.ack_id.insert(serial.to_owned(), id);
 }
 
 /// Whether two network transports are one phone (its address changed):
@@ -643,13 +689,9 @@ pub fn event(app: &mut App, ev: WifiEvent) {
             }
             match services {
                 Ok(v) => {
-                    // (what the server's mDNS announces as a connect
-                    // service is a TLS address: kept while it is listed)
-                    for sv in v.iter().filter(|s| s.kind == ServiceKind::Connect) {
-                        if app.wifi.tls_seen.len() < 256 {
-                            app.wifi.tls_seen.insert(sv.addr.to_string());
-                        }
-                    }
+                    // (an announcement is no proof of TLS: it is forgeable -
+                    // review net-2 R2; the type of an address is read by
+                    // tlsprobe when it is connected to)
                     app.wifi.services = v;
                     app.wifi.services_error = None;
                 }
@@ -1134,7 +1176,11 @@ fn sync_companion_policy(app: &mut App) {
 /// R3.2): what its GUID or its remembered address says - which a relay on
 /// the adb connection cannot edit - and, failing that, the serial it
 /// claims (which it can). The first one that has a pin decides.
-fn expected_phone(app: &App, serial: &str, pins: &[buddy_companion::secure::Pin]) -> Option<String> {
+fn expected_phone(
+    app: &App,
+    serial: &str,
+    pins: &[buddy_companion::secure::Pin],
+) -> Option<String> {
     let has_pin = |h: &String| pins.iter().any(|p| &p.phone == h);
     let by_guid = buddy_adb::wifi::guid_of_serial(serial).and_then(|g| {
         app.settings
@@ -1191,16 +1237,29 @@ fn expire_origins(app: &mut App, now: Instant) {
     // (a transport that is not listed any more is not remembered as TLS or
     // as acknowledged: the next one at that address is read anew)
     let listed: HashSet<&String> = app.devices.iter().map(|e| &e.serial).collect();
-    let announced: HashSet<String> = app
-        .wifi
-        .services
+    // (and an acknowledgement belongs to the transport it was given for: a
+    // different phone that took the address - a new transport id - is asked)
+    let now_ids: HashMap<&String, Option<u64>> = app
+        .devices
         .iter()
-        .map(|s| s.addr.to_string())
+        .map(|e| (&e.serial, e.transport_id))
         .collect();
-    app.wifi
-        .tls_seen
-        .retain(|a| listed.contains(a) || announced.contains(a));
-    app.wifi.plain_ack.retain(|a| listed.contains(a));
+    let ack_id = app.wifi.ack_id.clone();
+    app.wifi.plain_ack.retain(|a| {
+        listed.contains(a)
+            && match (ack_id.get(a), now_ids.get(a)) {
+                (Some(Some(was)), Some(Some(now))) => was == now,
+                _ => true,
+            }
+    });
+    let kept = app.wifi.plain_ack.clone();
+    app.wifi.ack_id.retain(|a, _| kept.contains(a));
+    // (the workers' half of the same gate: what each network transport may
+    // carry over ADB itself, linkgate)
+    for e in app.devices.iter().filter(|e| wifi::is_wireless(&e.serial)) {
+        crate::linkgate::set(&e.serial, !needs_plain_ack(app, &e.serial));
+    }
+    crate::linkgate::retain(&listed);
 }
 
 /// Known phones that were connected over Wi-Fi in this run: a drop is
@@ -1506,12 +1565,16 @@ pub fn tab_is_private(tab: super::Tab) -> bool {
             | Tab::Logcat
             | Tab::Shell
             | Tab::Backup
+            | Tab::Tools
+            | Tab::Network
+            | Tab::Info
+            | Tab::Health
     )
 }
 
 /// The card shown in place of a private tab over a plaintext connection.
 /// `Some(true)`: the user accepts it for this phone, this session.
-pub fn plain_card(ui: &mut Ui, tab: super::Tab) -> Option<bool> {
+pub fn plain_card(ui: &mut Ui, tab: super::Tab, gate: Gate) -> Option<bool> {
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
         super::Tab::Messages => "Messages, calls and contacts",
@@ -1519,22 +1582,37 @@ pub fn plain_card(ui: &mut Ui, tab: super::Tab) -> Option<bool> {
         super::Tab::Backup => "A backup or restore",
         super::Tab::Apps | super::Tab::Companion => "An install or an app's data",
         super::Tab::Shell => "The shell",
+        super::Tab::Tools => "The bug report and the quick switches",
+        super::Tab::Network => "The phone's network details",
+        super::Tab::Info => "The phone's device information",
+        super::Tab::Health => "The health history",
         _ => "This tab",
     };
     let mut out = None;
     let pal = crate::theme::palette(ui.ctx());
     ui.add_space(8.0);
     ui.group(|ui| {
-        ui.label(
-            RichText::new(crate::linksec::PLAIN_TITLE)
-                .strong()
-                .color(pal.bad),
-        );
-        ui.label(crate::linksec::plain_card_text(what));
+        let (title, text) = if gate == Gate::Unverified {
+            (
+                crate::linksec::UNVERIFIED_TITLE,
+                crate::linksec::unverified_card_text(what),
+            )
+        } else {
+            (
+                crate::linksec::PLAIN_TITLE,
+                crate::linksec::plain_card_text(what),
+            )
+        };
+        ui.label(RichText::new(title).strong().color(pal.bad));
+        ui.label(text);
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button("Continue anyway (this phone, this session)")
+                .button(if gate == Gate::Unverified {
+                    "Yes, this is my phone (this session)"
+                } else {
+                    "Continue anyway (this phone, this session)"
+                })
                 .on_hover_text(
                     "Asked once for this connection; again after it is lost or buddy restarts",
                 )

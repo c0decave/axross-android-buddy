@@ -5092,6 +5092,7 @@ mod tests {
                 id: 1,
                 cmds: tx,
                 cancel: buddy_adb::Cancel::new(),
+                sealed: Default::default(),
             }),
             connected: true,
             contacts: vec![Contact {
@@ -5375,6 +5376,7 @@ mod tests {
                 id: 1,
                 cmds: tx,
                 cancel: buddy_adb::Cancel::new(),
+                sealed: Default::default(),
             }),
             connected: true,
             ..MessagesPane::default()
@@ -5399,6 +5401,7 @@ mod tests {
                 id: 1,
                 cmds: tx,
                 cancel: buddy_adb::Cancel::new(),
+                sealed: Default::default(),
             }),
             connected: true,
             threads: vec![

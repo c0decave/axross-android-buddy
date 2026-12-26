@@ -393,6 +393,10 @@ pub struct MsgHandle {
     pub id: u64,
     pub cmds: Sender<MsgCmd>,
     pub cancel: Cancel,
+    /// This worker's own companion session proved the phone's key and is
+    /// sealed (review net-2 R4.3: the window's word for the Messages tab is
+    /// this session's, not any other session's on the same transport).
+    pub sealed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MsgHandle {
@@ -433,8 +437,11 @@ pub fn start(
     let cancel = Cancel::new();
     let c2 = cancel.clone();
     let id = crate::jobs::worker_id();
+    let sealed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sealed_w = sealed.clone();
     jobs.spawn("messages", move |jobs| {
         let mut w = Worker {
+            sealed: sealed_w,
             id,
             jobs: jobs.clone(),
             key,
@@ -465,6 +472,7 @@ pub fn start(
         w.run();
     });
     MsgHandle {
+        sealed,
         id,
         cmds: tx,
         cancel,
@@ -472,6 +480,7 @@ pub fn start(
 }
 
 struct Worker {
+    sealed: Arc<std::sync::atomic::AtomicBool>,
     id: u64,
     jobs: Jobs,
     key: DeviceKey,
@@ -662,6 +671,10 @@ impl Worker {
                         json!({"events": ["message.received", "messages.changed"]}),
                         Duration::from_secs(10),
                     );
+                    self.sealed.store(
+                        s.authenticated().is_some(),
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                     self.session = Some(s);
                     self.emit(MsgEvent::State {
                         connected: true,
@@ -684,6 +697,8 @@ impl Worker {
                     self.adopt_by_store();
                     self.recheck_not_sent();
                     self.serve();
+                    self.sealed
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
                     let why = self.session.take().map(|s| s.reason()).unwrap_or_default();
                     if self.cancel.is_cancelled() {
                         return;
@@ -1279,6 +1294,9 @@ impl Worker {
         let r = match by_companion {
             Some(Ok(_)) => Ok("the conversation is open on the phone".to_owned()),
             // (the companion can't - its accessibility service off: ADB)
+            Some(Err(_)) | None if !crate::linkgate::private_adb_ok(&self.dev.t.serial) => {
+                Err(crate::linkgate::REFUSED.to_owned())
+            }
             Some(Err(_)) | None => {
                 let uri = format!("content://mms-sms/conversations/{thread}");
                 buddy_device::Cmd::new("am")
@@ -1391,6 +1409,14 @@ impl Worker {
             self.emit(MsgEvent::Done(
                 "Google Messages".into(),
                 Err("it is being read already".into()),
+            ));
+            return;
+        }
+        if !crate::linkgate::private_adb_ok(&self.dev.t.serial) {
+            self.rcs_busy.store(false, Ordering::SeqCst);
+            self.emit(MsgEvent::Done(
+                "Google Messages".into(),
+                Err(crate::linkgate::REFUSED.into()),
             ));
             return;
         }

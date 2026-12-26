@@ -387,7 +387,12 @@ mod pairing {
             method: &str,
             p: serde_json::Value,
         ) -> Result<serde_json::Value, Error> {
-            let text = |k: &str| p.get(k).and_then(serde_json::Value::as_str).unwrap_or("").to_owned();
+            let text = |k: &str| {
+                p.get(k)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
             match method {
                 "pair.begin" => {
                     let theirs = secure::unhex(&text("commit")).unwrap();
@@ -397,9 +402,20 @@ mod pairing {
                     } else {
                         commitment(&self.r2, &self.n_b2, &self.ctx_phone_side).to_vec()
                     };
-                    let ph = PhonePairing::begin("p256", self.r2.bytes(), &commit2, &self.ctx_phone_side)
-                        .unwrap();
-                    let target = sas(&self.r2, &self.phone, &self.n_b2, ph.nonce(), &self.ctx_phone_side);
+                    let ph = PhonePairing::begin(
+                        "p256",
+                        self.r2.bytes(),
+                        &commit2,
+                        &self.ctx_phone_side,
+                    )
+                    .unwrap();
+                    let target = sas(
+                        &self.r2,
+                        &self.phone,
+                        &self.n_b2,
+                        ph.nonce(),
+                        &self.ctx_phone_side,
+                    );
                     *self.phone_pairing.borrow_mut() = Some(ph);
                     // the grind: all it knows of this program's number but
                     // the nonce it was never told
@@ -429,7 +445,8 @@ mod pairing {
                         self.n_b2.to_vec()
                     };
                     let mut g = self.phone_pairing.borrow_mut();
-                    *self.phone_said.borrow_mut() = Some(g.as_mut().unwrap().reveal(&send, &self.phone));
+                    *self.phone_said.borrow_mut() =
+                        Some(g.as_mut().unwrap().reveal(&send, &self.phone));
                     Ok(serde_json::json!({}))
                 }
                 _ => unreachable!("{method}"),
@@ -463,7 +480,12 @@ mod pairing {
         let (_, tries) = relay.ground_with.borrow().clone().unwrap();
         // (the attack was real: a match was found for the guessed nonce)
         eprintln!("the relay ground {tries} candidates");
-        let phone_shows = relay.phone_said.borrow().clone().unwrap().expect("the relay's own reveal is fine");
+        let phone_shows = relay
+            .phone_said
+            .borrow()
+            .clone()
+            .unwrap()
+            .expect("the relay's own reveal is fine");
         assert_eq!(Some(phone_shows.clone()), relay.target.borrow().clone());
         assert_ne!(
             offer.sas, phone_shows,
@@ -482,7 +504,13 @@ mod pairing {
         let said = relay.phone_said.borrow().clone().unwrap();
         assert_eq!(said, Err(PairError::BadCommit));
         assert!(
-            relay.phone_pairing.borrow().as_ref().unwrap().shown().is_none(),
+            relay
+                .phone_pairing
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .shown()
+                .is_none(),
             "the phone showed a number"
         );
         assert_eq!(offer.sas.len(), 7);
@@ -505,7 +533,11 @@ mod pairing {
         // the right one, once
         let s = p.reveal(&nonce, &phone).unwrap();
         assert_eq!(s, sas(&key, &phone, &nonce, p.nonce(), ctx));
-        assert_eq!(p.reveal(&nonce, &phone), Err(PairError::BadCommit), "not twice");
+        assert_eq!(
+            p.reveal(&nonce, &phone),
+            Err(PairError::BadCommit),
+            "not twice"
+        );
         // another session's context does not open it
         let mut q = PhonePairing::begin("p256", key.bytes(), &commit, b"another session").unwrap();
         assert_eq!(q.reveal(&nonce, &phone), Err(PairError::BadCommit));
@@ -529,7 +561,10 @@ fn the_phone_shows_nothing_before_the_reveal_and_locks_out_after_three_cancels()
         Duration::from_secs(5),
     )
     .unwrap();
-    assert!(r.comp(|c| c.shown_sas.is_none()), "no number before the reveal");
+    assert!(
+        r.comp(|c| c.shown_sas.is_none()),
+        "no number before the reveal"
+    );
     // a relay that begins, looks, and cancels unseen, again and again, is stopped
     for _ in 0..3 {
         secure::pair_cancel(&s);
@@ -569,7 +604,10 @@ fn a_pinned_phone_is_refused_when_this_programs_key_is_not_there() {
         Err(Error::NotAuthenticated(m)) => assert!(m.contains("own key"), "{m}"),
         other => panic!("{other:?}"),
     }
-    assert!(r.comp(|c| c.requests.is_empty()), "nothing was asked of the phone");
+    assert!(
+        r.comp(|c| c.requests.is_empty()),
+        "nothing was asked of the phone"
+    );
     secure::set_policy(&r.serial, None);
 }
 

@@ -728,19 +728,33 @@ fn reached(
     // the network it is on, and - on a Bluetooth network - its address
     let facts = addr.and_then(net_facts_of);
     if let Some(want_bt) = want.bt_addr.as_deref()
-        && let Some(f) = &facts
-        && f.kind == crate::hostnet::IfaceKind::Bluetooth
-        && f.peer_mac.as_deref().is_some_and(|m| m != want_bt)
+        && facts
+            .as_ref()
+            .is_none_or(|f| f.kind == crate::hostnet::IfaceKind::Bluetooth)
+        && facts
+            .as_ref()
+            .and_then(|f| f.peer_mac.as_deref())
+            .is_none_or(|m| m != want_bt)
     {
         // (the Bluetooth link is authenticated by its own pairing: a device
-        // that answers over it with another address is another device)
+        // that answers over it with another address is another device - and
+        // one whose address could not be read is not shown to be this one,
+        // review net-2 R5.3: it is not trusted)
         let _ = adb.disconnect(serial, &ctl);
         return Err(format!(
-            "{NOT_THE_PHONE}this Bluetooth device is not the one remembered for the phone: it was disconnected again"
+            "{NOT_THE_PHONE}this Bluetooth device is not shown to be the one remembered for the phone (its address {}): it was disconnected again - connect by hand to accept it",
+            if facts.as_ref().and_then(|f| f.peer_mac.as_ref()).is_some() {
+                "is another"
+            } else {
+                "could not be read"
+            }
         ));
     }
     Ok(Reached {
-        net: facts.as_ref().map(crate::hostnet::NetFacts::hash),
+        net: facts
+            .as_ref()
+            .filter(|f| f.strong())
+            .map(crate::hostnet::NetFacts::hash),
         bt_addr: facts
             .as_ref()
             .filter(|f| f.kind == crate::hostnet::IfaceKind::Bluetooth)
@@ -767,13 +781,21 @@ fn net_facts_of(addr: &str) -> Option<crate::hostnet::NetFacts> {
     crate::hostnet::collect().ok()?.facts_for(ip)
 }
 
-/// Whether the adb server's mDNS announces `addr` as a wireless debugging
-/// connect service (TLS). Anything that can't be told is "no": plaintext
-/// is the safe assumption (review net-1 N3).
+/// Whether the transport is wireless debugging's TLS (review net-2 R2).
+/// Never inferred from an announcement alone: mDNS is unauthenticated, and
+/// anyone on the network can announce a connect service at the address of a
+/// plaintext `adb tcpip` port. TLS is claimed when
+/// - the transport's name is the server's own mDNS form (the server makes
+///   it only by connecting to an instance it knows from pairing), or
+/// - the server's mDNS lists the address as a connect service **and** this
+///   program's own probe of the address got the TLS upgrade (`STLS`, as
+///   the adb server itself reads it) - a plaintext port answers `AUTH`.
+///
+/// Neither says *who* answered (the server accepts any certificate): that
+/// is the companion's key and the "is this your phone" check. Anything
+/// that can't be told is "no": plaintext is the safe assumption.
 // gui-worker: called from wifi jobs only
 fn tls_of(adb: &Adb, serial: &str, addr: Option<&str>, cancel: &Cancel) -> bool {
-    // (named by the connect service: the server connected it through its
-    // mDNS, which is the TLS service)
     if buddy_adb::wifi::guid_of_serial(serial).is_some() {
         return true;
     }
@@ -781,10 +803,13 @@ fn tls_of(adb: &Adb, serial: &str, addr: Option<&str>, cancel: &Cancel) -> bool 
         return false;
     };
     let ctl = Ctl::timeout(Duration::from_secs(3)).with_cancel(cancel);
-    adb.mdns_services(&ctl).is_ok_and(|v| {
+    let announced = adb.mdns_services(&ctl).is_ok_and(|v| {
         v.iter()
             .any(|s| s.kind == ServiceKind::Connect && s.addr == addr)
-    })
+    });
+    announced
+        && crate::tlsprobe::probe(addr, Duration::from_secs(3), cancel)
+            == crate::tlsprobe::Probe::Tls
 }
 
 /// Lets a network phone go (`host:disconnect:<serial>`).
@@ -880,25 +905,27 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
         .ip();
     let net = crate::hostnet::collect()
         .map_err(|e| format!("this computer's network could not be read ({e})"))?;
-    if k.nets.is_empty() {
-        // (an entry from before networks were kept: the weaker test)
-        if !net.shares_subnet(ip) {
+    // (the same numbers elsewhere are another network: the router's address,
+    // the Wi-Fi's name - or a Bluetooth peer - have to be one this phone
+    // was reached on, review net-1 N6. Facts that cannot tell this network
+    // from another with the same prefix - no router address, no name - are
+    // an unknown network, never a match: a click is asked for, review
+    // net-2 R5.2)
+    let here = match ip {
+        std::net::IpAddr::V4(v4) => net.facts_for(v4),
+        std::net::IpAddr::V6(_) => None,
+    };
+    match here.as_ref().filter(|f| f.strong()).map(|f| f.hash()) {
+        Some(h) if k.nets.contains(&h) => {}
+        Some(_) => {
             return Err(
-                "not on the network this phone was last seen on: connect it by hand (Known phones → Connect)"
+                "not on a network this phone was seen on (its router or Wi-Fi name is another): connect it by hand (Known phones → Connect)"
                     .into(),
             );
         }
-    } else {
-        // (the same numbers elsewhere are another network: the router's
-        // address, the Wi-Fi's name and the prefix have to be one this
-        // phone was reached on - review net-1 N6)
-        let here = match ip {
-            std::net::IpAddr::V4(v4) => net.facts_for(v4).map(|f| f.hash()),
-            std::net::IpAddr::V6(_) => None,
-        };
-        if !here.as_ref().is_some_and(|h| k.nets.contains(h)) {
+        None => {
             return Err(
-                "not on a network this phone was seen on (its router or Wi-Fi name is another): connect it by hand (Known phones → Connect)"
+                "this network cannot be told from another with the same numbers (no router address or Wi-Fi name could be read): connect it by hand (Known phones → Connect)"
                     .into(),
             );
         }

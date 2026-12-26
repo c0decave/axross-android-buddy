@@ -604,7 +604,14 @@ impl App {
                     tag,
                     twin,
                     colour: self.colours.get(k).copied().unwrap_or(0),
-                    dev: s.ready().cloned(),
+                    // (a phone whose connection has a question to answer is
+                    // not offered to the panes and the installs that would
+                    // carry private data to or from it - the Files tab's
+                    // other pane, review net-2 R4.4)
+                    dev: s
+                        .ready()
+                        .cloned()
+                        .filter(|_| !wifi::needs_plain_ack(self, &k.serial)),
                     identity: s.identity.clone(),
                 }
             })
@@ -2222,7 +2229,8 @@ impl App {
         let phone_hash = crate::logfile::serial(&key.serial);
         // (over a connection that is not encrypted a tab with private data
         // asks first, once per phone and session - review net-1 N3)
-        let plain_ask = wifi::needs_plain_ack(self, &key.serial);
+        let gate = wifi::gate(self, &key.serial);
+        let plain_ask = gate != wifi::Gate::Open;
         let plain_now = wifi::security(self, &key.serial).plain();
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
@@ -2280,12 +2288,21 @@ impl App {
             }
             return;
         };
-        // (Messages go through the companion only: a session that proved its
-        // key is sealed, and needs no word from the user)
-        let sealed = s.tab == Tab::Messages && wifi::companion_authenticated(&key.serial);
+        // (Messages go through the companion: the Messages worker's own
+        // session proved the key and is sealed - this session's word, not
+        // another's on the same transport - and needs no word from the
+        // user for what it carries. What the tab still does over ADB itself
+        // - the Google Messages database, the open-on-the-phone fallback -
+        // is held by the workers' gate, crate::linkgate: review net-2 R4.3)
+        let sealed = s.tab == Tab::Messages
+            && gate == wifi::Gate::Plain
+            && s.messages
+                .handle
+                .as_ref()
+                .is_some_and(|h| h.sealed.load(std::sync::atomic::Ordering::SeqCst));
         if plain_ask && wifi::tab_is_private(s.tab) && !sealed {
-            if wifi::plain_card(ui, s.tab) == Some(true) {
-                self.wifi.plain_ack.insert(key.serial.clone());
+            if wifi::plain_card(ui, s.tab, gate) == Some(true) {
+                wifi::acknowledge(self, &key.serial);
             }
             return;
         }

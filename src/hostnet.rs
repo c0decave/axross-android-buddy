@@ -164,8 +164,22 @@ pub struct NetFacts {
 }
 
 impl NetFacts {
+    /// Whether these facts tell this network from another with the same
+    /// numbers (review net-2 R5.2): the router's link-layer address or the
+    /// Wi-Fi name, or - on a Bluetooth network - the peer's Bluetooth
+    /// address. The kind and the prefix alone are every hotspot's and every
+    /// Bluetooth tether's: an "unknown network", never a match. (Even a
+    /// strong one tells "the same network", never "the same phone": its
+    /// router address and name are public to everyone on it.)
+    pub fn strong(&self) -> bool {
+        self.gateway_mac.is_some()
+            || self.ssid.is_some()
+            || (self.kind == IfaceKind::Bluetooth && self.peer_mac.is_some())
+    }
+
     /// What is kept of it: a hash, with this installation's secret (the
-    /// settings hold no SSID and no MAC).
+    /// settings hold no SSID and no MAC). Only of strong facts is it kept
+    /// or compared ([`NetFacts::strong`]).
     pub fn hash(&self) -> String {
         let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
         ctx.update(b"axross-android-buddy network:");
@@ -175,6 +189,12 @@ impl NetFacts {
             self.prefix.clone(),
             self.gateway_mac.clone().unwrap_or_default(),
             self.ssid.clone().unwrap_or_default(),
+            // (a Bluetooth network is told by the peer: its address)
+            if self.kind == IfaceKind::Bluetooth {
+                self.peer_mac.clone().unwrap_or_default()
+            } else {
+                String::new()
+            },
         ] {
             ctx.update(&(part.len() as u32).to_be_bytes());
             ctx.update(part.as_bytes());
@@ -412,31 +432,84 @@ fn collect_linux() -> Result<Snapshot, String> {
     })
 }
 
+/// How long a PowerShell reading is taken as the current one (a connect
+/// reads the network several times in a row; PowerShell's cold start is
+/// seconds - review net-2 R8.1)...
+const WINDOWS_FRESH: Duration = Duration::from_secs(5);
+/// ...and for how long it stands in when PowerShell gives nothing this time
+/// (blocked, slow, a cmdlet failing): the same network read a minute ago is
+/// a better word than ipconfig's, which has no router address and no
+/// Wi-Fi name, so the network identity would silently turn weak (R8.2).
+const WINDOWS_STALE: Duration = Duration::from_secs(120);
+
+static WINDOWS_CACHE: Mutex<Option<(std::time::Instant, Snapshot)>> = Mutex::new(None);
+
+fn lock_cache(
+    c: &Mutex<Option<(std::time::Instant, Snapshot)>>,
+) -> std::sync::MutexGuard<'_, Option<(std::time::Instant, Snapshot)>> {
+    c.lock().unwrap_or_else(|e| e.into_inner()) // gui-ok: a short lock, nothing held across a call
+}
+
+/// The cache's rule, apart from the system (tested): a fresh reading as it
+/// is; else a new one; failing that a not too old one; failing that the
+/// fallback's (whose network is only as strong as ipconfig's words).
+fn windows_cached(
+    cache: &Mutex<Option<(std::time::Instant, Snapshot)>>,
+    now: std::time::Instant,
+    read: impl FnOnce() -> Result<Snapshot, String>,
+    fallback: impl FnOnce() -> Result<Snapshot, String>,
+) -> Result<Snapshot, String> {
+    let held = lock_cache(cache).clone();
+    if let Some((at, s)) = &held
+        && now.saturating_duration_since(*at) < WINDOWS_FRESH
+    {
+        return Ok(s.clone());
+    }
+    match read() {
+        Ok(s) => {
+            *lock_cache(cache) = Some((now, s.clone()));
+            Ok(s)
+        }
+        Err(e) => {
+            if let Some((at, s)) = held
+                && now.saturating_duration_since(at) < WINDOWS_STALE
+            {
+                log::debug!("hostnet: PowerShell gave no network ({e}): the last reading stands");
+                return Ok(s);
+            }
+            log::debug!("hostnet: PowerShell gave no network ({e}): ipconfig and route");
+            fallback()
+        }
+    }
+}
+
 // gui-worker: called from jobs only
 fn collect_windows() -> Result<Snapshot, String> {
-    // (the network cmdlets as JSON: property names and numbers, whatever the
-    // system's language; no label is read)
-    match run_tool(
-        "powershell",
-        &[
-            "-NoProfile",
-            "-NonInteractive",
-            "-NoLogo",
-            "-Command",
-            WINDOWS_SCRIPT,
-        ],
-        Duration::from_secs(12),
-    )
-    .and_then(|j| windows_snapshot_json(&j))
-    {
-        Ok(s) => Ok(s),
-        Err(e) => {
-            log::debug!("hostnet: PowerShell gave no network ({e}): ipconfig and route");
+    windows_cached(
+        &WINDOWS_CACHE,
+        std::time::Instant::now(),
+        // (the network cmdlets as JSON: property names and numbers, whatever
+        // the system's language; no label is read)
+        || {
+            run_tool(
+                "powershell",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-NoLogo",
+                    "-Command",
+                    WINDOWS_SCRIPT,
+                ],
+                Duration::from_secs(12),
+            )
+            .and_then(|j| windows_snapshot_json(&j))
+        },
+        || {
             let ipconfig = run_tool("ipconfig", &["/all"], TOOL_WITHIN)?;
             let route = run_tool("route", &["print", "-4"], TOOL_WITHIN)?;
             Ok(windows_snapshot(&ipconfig, &route))
-        }
-    }
+        },
+    )
 }
 
 // gui-worker: called from jobs only
@@ -737,12 +810,12 @@ pub fn windows_snapshot(ipconfig: &str, route_print: &str) -> Snapshot {
 /// IPv4 routes, the neighbours, the connection profiles (a Wi-Fi's name)
 /// and each interface's DHCP flag - as one JSON document.
 pub const WINDOWS_SCRIPT: &str = "$ErrorActionPreference='Stop';\
-$a=@(Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,InterfaceType,NdisPhysicalMedium,MacAddress);\
-$i=@(Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength);\
-$r=@(Get-NetRoute -AddressFamily IPv4 | Select-Object InterfaceIndex,DestinationPrefix,NextHop);\
-$n=@(Get-NetNeighbor -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,LinkLayerAddress,@{n='State';e={[int]$_.State}});\
-$p=@(Get-NetConnectionProfile | Select-Object InterfaceIndex,Name);\
-$d=@(Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,@{n='Dhcp';e={[int]$_.Dhcp}});\
+$a=@(try{Get-NetAdapter | Select-Object Name,InterfaceDescription,ifIndex,InterfaceType,NdisPhysicalMedium,MacAddress}catch{@()});\
+$i=@(try{Get-NetIPAddress -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,PrefixLength}catch{@()});\
+$r=@(try{Get-NetRoute -AddressFamily IPv4 | Select-Object InterfaceIndex,DestinationPrefix,NextHop}catch{@()});\
+$n=@(try{Get-NetNeighbor -AddressFamily IPv4 | Select-Object InterfaceIndex,IPAddress,LinkLayerAddress,@{n='State';e={[int]$_.State}}}catch{@()});\
+$p=@(try{Get-NetConnectionProfile | Select-Object InterfaceIndex,Name}catch{@()});\
+$d=@(try{Get-NetIPInterface -AddressFamily IPv4 | Select-Object InterfaceIndex,@{n='Dhcp';e={[int]$_.Dhcp}}}catch{@()});\
 @{adapters=$a;addrs=$i;routes=$r;neighbors=$n;profiles=$p;dhcp=$d} | ConvertTo-Json -Depth 4 -Compress";
 
 /// A PowerShell value that is one object or a list of them (ConvertTo-Json
@@ -1556,6 +1629,81 @@ wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n",
                 .facts_for(Ipv4Addr::new(10, 1, 1, 1))
                 .is_none()
         );
+    }
+
+    /// R8: a reading is reused for a few seconds, stands in for a failing
+    /// PowerShell for two minutes, and only then is ipconfig's weaker one used.
+    #[test]
+    fn powershells_reading_is_cached_and_its_identity_is_not_dropped() {
+        use std::time::Instant;
+        let strong = Snapshot {
+            neighbors: vec![Neighbor {
+                ip: "192.168.1.1".parse().unwrap(),
+                mac: "aa:bb:cc:dd:ee:ff".into(),
+                iface: "Ethernet".into(),
+            }],
+            ..Default::default()
+        };
+        let weak = Snapshot::default();
+        let cache = Mutex::new(None);
+        let t0 = Instant::now();
+        let calls = std::cell::Cell::new(0);
+        let read = |s: &Snapshot| {
+            calls.set(calls.get() + 1);
+            Ok(s.clone())
+        };
+        // the first reading is made, the second (2 s on) is the cache's
+        assert_eq!(
+            windows_cached(&cache, t0, || read(&strong), || Ok(weak.clone())),
+            Ok(strong.clone())
+        );
+        let later = t0 + Duration::from_secs(2);
+        assert_eq!(
+            windows_cached(&cache, later, || read(&weak), || Ok(weak.clone())),
+            Ok(strong.clone())
+        );
+        assert_eq!(calls.get(), 1, "PowerShell ran once");
+        // PowerShell fails a minute on: the last good reading stands - no weaker identity
+        let minute = t0 + Duration::from_secs(60);
+        assert_eq!(
+            windows_cached(
+                &cache,
+                minute,
+                || Err("timed out".into()),
+                || Ok(weak.clone())
+            ),
+            Ok(strong.clone())
+        );
+        // ...but not for ever
+        let long = t0 + Duration::from_secs(600);
+        assert_eq!(
+            windows_cached(
+                &cache,
+                long,
+                || Err("timed out".into()),
+                || Ok(weak.clone())
+            ),
+            Ok(weak.clone())
+        );
+        // nothing at all: the fallback's own error is the answer
+        let none = Mutex::new(None);
+        assert!(
+            windows_cached(&none, t0, || Err("x".into()), || Err("no ipconfig".into())).is_err()
+        );
+    }
+
+    /// R8.2: each part of the script is tried on its own: one failing
+    /// cmdlet does not lose the whole reading.
+    #[test]
+    fn every_part_of_the_script_is_tried_on_its_own() {
+        for v in ["$a=", "$i=", "$r=", "$n=", "$p=", "$d="] {
+            let at = WINDOWS_SCRIPT.find(v).unwrap();
+            let line = WINDOWS_SCRIPT[at..].split(");").next().unwrap();
+            assert!(
+                line.contains("try{") && line.contains("catch{@()}"),
+                "{line}"
+            );
+        }
     }
 
     /// N10: no program is started by a bare name - only by the absolute

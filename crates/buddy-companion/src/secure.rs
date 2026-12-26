@@ -325,7 +325,8 @@ impl PhonePairing {
         commit: &[u8],
         context: &[u8],
     ) -> Result<PhonePairing, PairError> {
-        let buddy = PublicKey::from_parts(buddy_alg, &hex(buddy_pub)).ok_or(PairError::BadRequest)?;
+        let buddy =
+            PublicKey::from_parts(buddy_alg, &hex(buddy_pub)).ok_or(PairError::BadRequest)?;
         let commit: [u8; 32] = commit.try_into().map_err(|_| PairError::BadRequest)?;
         Ok(PhonePairing {
             buddy,
@@ -359,7 +360,13 @@ impl PhonePairing {
         if want != self.commit {
             return Err(PairError::BadCommit);
         }
-        let s = sas(&self.buddy, companion, buddy_nonce, &self.nonce, &self.context);
+        let s = sas(
+            &self.buddy,
+            companion,
+            buddy_nonce,
+            &self.nonce,
+            &self.context,
+        );
         self.shown = Some(s.clone());
         Ok(s)
     }
@@ -572,7 +579,11 @@ pub fn pair_begin(s: &crate::Session, key: &BuddyKey) -> Result<PairOffer, crate
 /// [`pair_begin`] over any way of calling the phone (the tests put a relay
 /// between).
 pub fn pair_begin_over(
-    call: &dyn Fn(&str, serde_json::Value, std::time::Duration) -> Result<serde_json::Value, crate::Error>,
+    call: &dyn Fn(
+        &str,
+        serde_json::Value,
+        std::time::Duration,
+    ) -> Result<serde_json::Value, crate::Error>,
     hello_identity: Option<&PublicKey>,
     context: &[u8],
     key: &BuddyKey,
@@ -977,7 +988,10 @@ mod tests {
             want("sas")
         );
         assert_eq!(sha(&t.buddy_message()), want("buddy_message_sha256"));
-        assert_eq!(sha(&t.companion_message()), want("companion_message_sha256"));
+        assert_eq!(
+            sha(&t.companion_message()),
+            want("companion_message_sha256")
+        );
         let shared: Vec<u8> = (0..32).map(|i| 0xa0u8.wrapping_add(i)).collect();
         let (c2s, s2c) = derive(&shared, &t);
         assert_eq!(hex(&c2s), want("client_to_companion_key"));

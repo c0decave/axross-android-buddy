@@ -886,13 +886,43 @@ impl CompanionPane {
                         out = Some(Out::Unpin);
                     }
                 });
+                if v.pinned.is_some() {
+                    ui.label(
+                        RichText::new("Forgetting the key here leaves this phone's companion unauthenticated for this program (it is talked to as any companion is: readable on a connection that is not encrypted). The phone keeps this program's key until you forget it there (companion app, \"Forget the paired computer\").")
+                            .weak(),
+                    );
+                }
                 if v.plain {
                     ui.label(
                         RichText::new("This connection is not encrypted. Pairing is still safe here - compare the number on both screens, and say no if they differ - and then the companion's own channel (messages, the live view, typed text through the companion) is authenticated and encrypted. What goes over ADB itself (files, the shell) stays readable: a cable or Wireless debugging is the safe way for those.")
                             .color(pal.warn),
                     );
-                } else if v.key.is_none() {
-                    ui.label(RichText::new("This program's key is being made…").weak());
+                }
+                match crate::companion_key::status() {
+                    crate::companion_key::Status::Failed { what, kind } => {
+                        // (no dead end: what is wrong, and two ways out)
+                        ui.label(
+                            RichText::new(crate::companion_key::failure_text(&what, kind))
+                                .color(pal.bad),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Try again").clicked() {
+                                crate::companion_key::retry(jobs);
+                            }
+                            if kind != crate::companion_key::Kind::NotWritable
+                                && ui
+                                    .button("Make a new key (keeps the old file aside)")
+                                    .on_hover_text("Every phone paired with the old key refuses this program until it is paired again")
+                                    .clicked()
+                            {
+                                crate::companion_key::replace(jobs);
+                            }
+                        });
+                    }
+                    _ if v.key.is_none() => {
+                        ui.label(RichText::new("This program's key is being made…").weak());
+                    }
+                    _ => {}
                 }
             }
             Pairing::Starting(since) => {

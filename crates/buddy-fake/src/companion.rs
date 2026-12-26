@@ -980,7 +980,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         Some((alg, bpub, commit, our, revealed))
                             if revealed.is_none()
                                 && bn.len() == 32
-                                && crate::secure::commitment(alg, bpub, &bn, &context) == *commit =>
+                                && crate::secure::commitment(alg, bpub, &bn, &context)
+                                    == *commit =>
                         {
                             let shown = crate::secure::sas(
                                 alg,

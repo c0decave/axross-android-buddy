@@ -73,7 +73,18 @@ pub const PLAIN_HOVER: &str = "This connection is not encrypted: anyone on the n
 /// over a plaintext connection.
 pub const PLAIN_TITLE: &str = "This phone's connection is not encrypted";
 
+/// The title of the card shown in place of a tab over an encrypted
+/// connection nothing has shown to be the phone (review net-2 R4.5).
+pub const UNVERIFIED_TITLE: &str = "Is this your phone?";
+
 /// The words of that card.
+pub fn unverified_card_text(what: &str) -> String {
+    format!(
+        "{what} would go to whatever answered at this address. The connection is encrypted, but the adb server accepts any certificate the other end shows, so \"encrypted\" means encrypted to whoever answered - on a network with strangers that can be another device, not your phone. This program has not checked it (a known phone's identity check, or the companion's pinned key, would have). If you set this connection up yourself just now, on your own network, say so; otherwise connect by cable, or pair the companion's key on a connection you trust."
+    )
+}
+
+/// The words of the plaintext card.
 pub fn plain_card_text(what: &str) -> String {
     format!(
         "{what} would go over a connection that is not encrypted (adb tcpip, or an address nothing shows to be wireless debugging). Anyone on this network can read all of it - the screen, typed text and PINs, messages, files, backups - and can change it or answer as the phone. A cable or Wireless debugging (pairing) is safe from that."

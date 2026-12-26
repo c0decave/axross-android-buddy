@@ -8,8 +8,8 @@ device info over ADB; with the axross companion app also the screen, remote cont
 clipboard, messages and more. It takes over the Android part of
 [axross](https://github.com/c0decave/axross), written fresh, and goes further.
 
-> **Status: 0.4.0**
-> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.4.0),
+> **Status: 0.4.1**
+> ([the release](https://github.com/c0decave/axross-android-buddy/releases/tag/v0.4.1),
 > [CHANGELOG](../CHANGELOG.md), [RELEASING](RELEASING.md)). Everything below works. 0.4.0 needs the
 > companion 0.4.1 (released; its APK and the three ADB helpers are pinned from its signed
 > `SHA256SUMS`). Still to come: the DNS observer app and the rest of the

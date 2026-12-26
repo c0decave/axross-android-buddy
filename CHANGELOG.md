@@ -5,44 +5,45 @@ is its GitHub release's notes (`.github/workflows/release.yml` takes the
 lines under `## X.Y.Z - DATE` up to the next `## `); the tag, `Cargo.toml`
 and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
-## Unreleased
+## 0.4.1 - 2026-12-26
 
-### Apps
+A faster program, and Fetch APK (Beta): an app that is not on the phone, taken from Google Play through
+the phone. Still needs the companion 0.4.1.
 
-- **Fetch APK…:** an app that is not on the phone, by package name or Play link, is installed through
-  the Play Store on the connected phone, its APKs (base and splits) are pulled and checked, and the app
-  is uninstalled again. Buddy never launches the app ([docs](docs/APPS.md#fetch-apk)). Before a tap it
-  checks the store was sent to the package (the resumed activity's intent, one resumed activity, the
-  phone's current user), that the store's window has the focus (read again right before and right after
-  the tap), that two looks a moment apart show the same free Install in the page's header, and that the
-  app is still not installed. That is **not** a reading of the page's identity from the screen: after
-  the tap buddy watches for any new package, and one the store installs that is not the requested app
-  is reported ("also installed during this fetch"), journaled and kept - never removed by the job, never
-  exported as the requested app, with Remove / Keep in the result window; the pulled base APK must name
-  the requested package (a manifest that can not be read is exported as UNVERIFIED-...). Removal is for
-  the phone's current user only. The window is labelled Beta. It presses at most one "Got it" sheet under the same
-  proof, refused when ANY text of the screen has a price, currency, trial, subscription or payment
-  word, and re-taps only the same button. A price, an installed app, an update, "not compatible", a
-  sign-in, an age or parental check (phrases are whole words), a payment or permission sheet, a locked
-  screen, another app or another app's page stop it with nothing pressed - and the window offers
-  "Continue anyway - I tap Install myself" (buddy taps nothing). If the page is not proved it asks you
-  to tap Install yourself and goes on. The screen tables and the `dumpsys` shapes are UNVERIFIED
-  against real phones (22 languages; fixtures are hand-written): a debug option saves the structure of
-  the store's screens only, with every text replaced unless it is one of buddy's own labels.
-- Only an install buddy's own tap started, and the store made, is uninstalled: the installer is the
-  store AND the install time is not before the phone's clock read right before the tap (a manual Play
-  install of the same app while buddy waits can not be told apart and counts as buddy's). A leftover
-  note's "Remove it" (current user only) applies the same checks and otherwise says "This looks like a different install"
-  and asks a second question. A damaged pending file is moved to `.corrupt`; if it can not be moved aside it is not written over and no fetch starts. A note stays while the app may still be buddy's and is on the phone (a clock set back). A lock of the screen during the download does not stop the job. The
-  pending note names the phone by serial and Android ID and is updated under a lock. The UI dump file
-  is deleted from the phone and never logged. Names of long packages and Windows device names are
-  handled, and a ZIP that can't be made (4 GiB) is a note, not a lost export. Cancel or an error
-  force-stops the Play Store (ending its other downloads too); the install shows in the Google
-  account's library and history.
-- Writes `PKG-VERSIONNAME-VERSIONCODE/` with the APKs, `info.json` (SHA-256 of each file, the signing
-  certificate's SHA-256 from the v2/v3 block, installer, the phone's model, ABI, density and locale,
-  times) and optionally one `.apks` file. An app that is installed already is only exported
-  ("Export APK"): nothing is installed or uninstalled.
+### Performance
+
+- **The app list opens in 172 ms** (was 515 ms): the phone's identity, the app, info and network reads
+  are asked at the same time.
+- **Copying 10,000 files takes 8.3 s** on the modelled link (was 62 s): pipelined copy checks and
+  asking ahead.
+- **The live view uses 46 MiB of memory** (was 295 MiB) with faster H.264 plane conversion, and the
+  memory it shows is the real figure.
+- **Idle wake-ups are halved:** a quiet idle read; the check that the same phone is still connected is
+  remembered for 2 s and voided by every link event.
+- Review fixes: the identity cache is used only under a list follower and is strict without an id; its
+  time-to-live survives a suspend; the idle read slice is shared and stays at 250 ms on Windows.
+
+### Fetch APK (Beta)
+
+- **Fetch APK…** (Apps tab): an app that is not on the phone, by package name or Play link, is
+  installed through the Play Store on the connected phone, its APKs (base and splits) are pulled and
+  checked, and the app is uninstalled again. Buddy never launches the app ([docs](docs/APPS.md#fetch-apk)).
+  The result is `PKG-VERSIONNAME-VERSIONCODE/` with the APKs, `info.json` (SHA-256 of each file, the
+  signing certificate, installer, the phone's model, ABI, density, locale, times) and optionally one
+  `.apks` file. An app that is installed already is only exported.
+- **Limits:** free apps only. The phone must be unlocked and the Play Store signed in. Before every tap
+  buddy proves the store's page (right package, focused window, the same free Install twice, app not
+  installed); when it cannot, it asks you to tap Install yourself. A price, trial or payment word, an
+  update, "not compatible", a sign-in, an age check, a permission sheet, a locked screen or another
+  app stop it with nothing pressed. A different app that the store installs meanwhile is reported
+  and kept, never removed. Only an install buddy's own tap started is uninstalled, for the phone's
+  current user only. The variant is the phone's (its ABI, density and language).
+- **Beta:** the Play screen tables (22 languages) and the `dumpsys` shapes are written without real
+  phones to check against; a debug option saves the structure of the store's screens with every text
+  replaced.
+- **Play terms:** the install and uninstall are recorded in the Google account's library and history,
+  and Play Protect may scan the app. The store's terms may not allow automated use; you are
+  responsible for complying with them and with the app's licence.
 
 ## 0.4.0 - 2026-12-19
 

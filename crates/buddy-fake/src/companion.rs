@@ -57,6 +57,11 @@ pub struct FakeCompanion {
     pub signs_another_hello: bool,
     /// The phone's user confirms a pairing when asked.
     pub user_confirms: bool,
+    /// As the real companion once it holds a computer's key (review net-2
+    /// R3.3, R7): a session that is not sealed is served nothing,
+    /// `pair.begin` over the pin needs a sealed session, `pair.forget`
+    /// works only on one.
+    pub enforce_pin: bool,
     /// Every byte the socket received, as a listener on the link sees it.
     pub wire_in: Arc<Mutex<Vec<u8>>>,
     /// Every byte it sent.
@@ -351,6 +356,7 @@ impl FakeCompanion {
             pair_strikes: 0,
             signs_another_hello: false,
             user_confirms: true,
+            enforce_pin: false,
             wire_in: Arc::new(Mutex::new(Vec::new())),
             wire_out: Arc::new(Mutex::new(Vec::new())),
             sealed_sessions: 0,
@@ -688,6 +694,12 @@ fn ok(id: &Value, result: Value) -> Vec<u8> {
     json_frame(&json!({"id": id, "ok": true, "result": result}))
 }
 
+fn err_msg(id: &Value, code: &str, message: &str) -> Vec<u8> {
+    json_frame(
+        &json!({"id": id, "ok": false, "error": {"code": code, "message": message, "data": Value::Null}}),
+    )
+}
+
 fn err(id: &Value, code: &str, data: Value) -> Vec<u8> {
     json_frame(
         &json!({"id": id, "ok": false, "error": {"code": code, "message": code, "data": data}}),
@@ -921,6 +933,34 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 _ if !authed => {
                     let _ = ctrl_tx.send(err(&id, "handshake_required", Value::Null));
                     return Ok(());
+                }
+                // (a phone that holds a computer's key serves its sealed
+                // channel only; pair.forget is for that channel alone)
+                "pair.forget" if opener.is_some() => {
+                    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                        cc.paired_buddy = None;
+                    }
+                    ok(&id, json!({}))
+                }
+                "pair.forget" => err_msg(&id, "denied", "only over the encrypted channel"),
+                "pair.begin" if c.enforce_pin && c.paired_buddy.is_some() && opener.is_none() => {
+                    err_msg(
+                        &id,
+                        "denied",
+                        "this phone is paired already: forget the pairing on the phone first",
+                    )
+                }
+                m if c.enforce_pin
+                    && c.paired_buddy.is_some()
+                    && opener.is_none()
+                    && !m.starts_with("pair.")
+                    && m != "secure.begin" =>
+                {
+                    err_msg(
+                        &id,
+                        "denied",
+                        "this phone is paired with a computer's key: only its sealed channel is served",
+                    )
                 }
                 // (the switches ride along: review 3, N3-M1)
                 "ping" => ok(&id, json!({"time": 1, "optins": c.optins()})),

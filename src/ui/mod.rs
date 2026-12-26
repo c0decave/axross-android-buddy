@@ -1232,8 +1232,21 @@ impl App {
                 }
             }
             Event::Companion { key, ev } => {
+                let mut change = None;
                 if let Some(s) = self.sessions.get_mut(&key) {
                     s.companion.event(ev);
+                    change = s.companion.take_pin_change();
+                }
+                // (a pairing that worked is pinned, a forgotten key is
+                // dropped, the moment the answer arrives)
+                match change {
+                    Some(companion_tab::PinChange::Pin(phone, pin)) => {
+                        self.settings.companion_pins.insert(phone, pin);
+                    }
+                    Some(companion_tab::PinChange::Unpin(phone)) => {
+                        self.settings.companion_pins.remove(&phone);
+                    }
+                    None => {}
                 }
             }
             Event::Backup { key, ev } => {
@@ -2530,14 +2543,6 @@ impl App {
                         self.companion_results.remove(&key);
                         ops::companion_install(&jobs, key.clone(), dev.clone(), from);
                     }
-                    Some(companion_tab::Out::Pin(phone, pin)) => {
-                        self.settings.companion_pins.insert(phone, pin);
-                    }
-                    Some(companion_tab::Out::Unpin) => {
-                        if let Some(h) = s.identity.as_ref().map(|i| i.serialno.clone()) {
-                            self.settings.companion_pins.remove(&h);
-                        }
-                    }
                     Some(companion_tab::Out::Accept(d)) => {
                         // (as the Screen tab's button: this build, this
                         // phone, this run - never saved)
@@ -3442,7 +3447,19 @@ impl App {
             AskAction::ClearData(package) => {
                 (Pane::Apps, ops::Change::ClearData { package, identity })
             }
-            AskAction::Reboot(target) => (Pane::Info, ops::Change::Reboot { target }),
+            AskAction::Reboot(target) => {
+                // (a restart over the network ends the connection: the loss
+                // is then the restart, and is said so with the way back -
+                // review net-3 N8)
+                if crate::wifi::is_wireless(&ask.key.serial)
+                    && matches!(target, RebootTarget::System)
+                {
+                    self.wifi
+                        .rebooting
+                        .insert(ask.key.serial.clone(), std::time::Instant::now());
+                }
+                (Pane::Info, ops::Change::Reboot { target })
+            }
             AskAction::InstallDowngrade(src) => {
                 // (one job, a row per app where several - as every install)
                 let opts = buddy_device::packages::InstallOptions {

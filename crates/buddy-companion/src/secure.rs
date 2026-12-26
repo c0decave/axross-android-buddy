@@ -559,8 +559,10 @@ pub struct PairOffer {
     pub companion: PublicKey,
 }
 
-/// How long the phone waits for its user to confirm.
-pub const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(130);
+/// How long this program waits for the phone's user to confirm (the phone
+/// itself gives a pairing two minutes): a minute is time to pick the phone
+/// up, and trying again is one click (review net-3 N8).
+pub const PAIR_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Starts a pairing on an open session: this program's key and a
 /// commitment to its nonce go to the companion, which answers with its

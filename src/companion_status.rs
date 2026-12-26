@@ -220,12 +220,18 @@ pub enum CompanionEvent {
     /// A pairing started: the number the phone shows (to be compared), and
     /// the key's fingerprint.
     PairOffer {
+        /// Which pairing (a cancelled one's late answers are not taken).
+        id: u64,
         sas: String,
         fingerprint: String,
     },
     /// A pairing ended: the phone's own serial and the key to pin
-    /// (`alg:hex`), or why not.
-    Paired(Result<(String, String), String>),
+    /// (`alg:hex`), or why not (with the steps, [`crate::nextstep`]).
+    Paired(u64, Result<(String, String), crate::nextstep::Msg>),
+    /// "Forget the key": the phone told to forget this program's key (the
+    /// outcome says whether it was reached), then the pin is dropped here
+    /// either way (review net-3 N6).
+    Forgotten(String, Result<(), crate::nextstep::Msg>),
 }
 
 fn send(jobs: &Jobs, key: DeviceKey, ev: CompanionEvent) {
@@ -438,23 +444,36 @@ pub fn test(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) {
     });
 }
 
+/// The seconds the window counts down while the phone's user is asked
+/// (the wait in [`buddy_companion::secure::PAIR_WAIT`]).
+pub const PAIR_WAIT_SECS: u64 = buddy_companion::secure::PAIR_WAIT.as_secs();
+
 /// Pairs this program's key with the phone's companion (review net-1 N4):
-/// a session without the authenticated exchange, the offer made and its
-/// number sent to the window; then `answer` (the user's yes or no) decides:
-/// yes confirms (the phone's user confirms there), no or silence cancels.
-/// Nothing is kept by the phone until both said yes.
+/// a session, the offer made and its number sent to the window; then
+/// `answer` (the user's yes or no) decides: yes confirms (the phone's user
+/// confirms there), no or silence cancels. Nothing is kept by the phone
+/// until both said yes.
+///
+/// The session is the authenticated one when this program holds the
+/// phone's key (a re-pair after a key rotation: the phone takes `pair.begin`
+/// over a pin only on a sealed session - net-3 N7), and a plain one when it
+/// holds none or the phone says it does not know this program's key (it
+/// forgot it: net-3 N6). A phone that holds a key this program does not
+/// know refuses with `denied`: the steps say how to forget it there.
 pub fn pair(
     jobs: &Jobs,
     key: DeviceKey,
     dev: Device,
     trust: Trust,
+    id: u64,
     buddy: std::sync::Arc<buddy_companion::secure::BuddyKey>,
     answer: crossbeam_channel::Receiver<bool>,
 ) {
+    use crate::nextstep::Msg;
     jobs.spawn("companion-pair", move |jobs| {
-        let r = (|| -> Result<(String, String), String> {
+        let r = (|| -> Result<(String, String), Msg> {
             let phone = buddy_device::info::props(&dev, &["ro.serialno"])
-                .map_err(|e| e.to_string())?
+                .map_err(|e| Msg::PairFailed(e.to_string()))?
                 .remove(0)
                 .1
                 .trim()
@@ -462,23 +481,42 @@ pub fn pair(
             if !buddy_adb::devices::valid_serial(&phone)
                 || buddy_adb::devices::placeholder_serial(&phone)
             {
-                return Err("this phone has no serial number of its own to pin the key to".into());
+                return Err(Msg::PairFailed(
+                    "this phone has no serial number of its own to pin the key to".into(),
+                ));
             }
-            let inst = setup::find(&dev, trust).map_err(|e| reason(&e))?;
+            let inst = setup::find(&dev, trust).map_err(|e| Msg::PairFailed(reason(&e)))?;
             let token = Token::generate();
-            setup::start(&dev, &inst, &token).map_err(|e| e.to_string())?;
-            let s = setup::connect_unauthenticated(
-                &dev,
-                &inst,
-                &token,
-                env!("CARGO_PKG_VERSION"),
-                Duration::from_secs(8),
-            )
-            .map_err(|e| e.to_string())?;
+            setup::start(&dev, &inst, &token).map_err(|e| Msg::PairFailed(e.to_string()))?;
+            let wait = Duration::from_secs(8);
+            let ver = env!("CARGO_PKG_VERSION");
+            let pinned = buddy_companion::secure::policy_for(&key.serial).is_some_and(|p| {
+                p.expect
+                    .as_ref()
+                    .is_some_and(|ph| p.pins.iter().any(|x| &x.phone == ph))
+            });
+            let opened = if pinned {
+                match setup::connect(&dev, &inst, &token, ver, wait) {
+                    Ok(s) => Ok(s),
+                    // (the phone forgot this program's key: nothing holds
+                    // the pairing there - a plain session pairs again)
+                    Err(setup::SetupError::Companion(
+                        buddy_companion::Error::NotAuthenticated(_),
+                    )) => {
+                        setup::start(&dev, &inst, &token)
+                            .map_err(|e| Msg::PairFailed(e.to_string()))?;
+                        setup::connect_unauthenticated(&dev, &inst, &token, ver, wait)
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                setup::connect_unauthenticated(&dev, &inst, &token, ver, wait)
+            };
+            let s = opened.map_err(|e| Msg::PairFailed(e.to_string()))?;
             if !s.hello.has(buddy_companion::secure::CAPABILITY) {
-                return Err(
+                return Err(Msg::PairFailed(
                     "this companion has no key to pair (update it: Companion updates)".into(),
-                );
+                ));
             }
             let offer =
                 buddy_companion::secure::pair_begin(&s, &buddy).map_err(|e| pair_error(&e))?;
@@ -486,43 +524,111 @@ pub fn pair(
                 jobs,
                 key.clone(),
                 CompanionEvent::PairOffer {
+                    id,
                     sas: offer.sas.clone(),
                     fingerprint: offer.companion.fingerprint(),
                 },
             );
             match answer.recv_timeout(Duration::from_secs(120)) {
                 Ok(true) => {
-                    let pin =
-                        buddy_companion::secure::pair_confirm(&s, &offer).map_err(|e| {
-                            match e.code() {
-                                Some("denied") => "the phone's user said no".to_owned(),
-                                _ => e.to_string(),
-                            }
-                        })?;
-                    Ok((phone, pin.to_pin_string()))
+                    // (a cancel from the window while the phone waits: the
+                    // phone's pairing is ended too, which also frees this
+                    // wait)
+                    let caller = s.caller();
+                    let rx = answer.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(false) = rx.recv_timeout(
+                            buddy_companion::secure::PAIR_WAIT + Duration::from_secs(5),
+                        ) {
+                            let _ = caller.call(
+                                "pair.cancel",
+                                serde_json::json!({}),
+                                Duration::from_secs(5),
+                            );
+                        }
+                    });
+                    match buddy_companion::secure::pair_confirm(&s, &offer) {
+                        Ok(pin) => Ok((phone, pin.to_pin_string())),
+                        Err(buddy_companion::Error::Timeout) => {
+                            buddy_companion::secure::pair_cancel(&s);
+                            Err(Msg::PairTimedOut)
+                        }
+                        Err(e) if e.code() == Some("denied") => Err(Msg::PairPhoneSaidNo),
+                        Err(e) => Err(Msg::PairFailed(e.to_string())),
+                    }
                 }
                 _ => {
                     buddy_companion::secure::pair_cancel(&s);
-                    Err("not paired: the numbers were not confirmed".into())
+                    Err(Msg::PairNumbersDiffer)
                 }
             }
         })();
         match &r {
             Ok(_) => log::info!("companion: key paired"),
-            Err(e) => log::info!("companion: key not paired: {e}"),
+            Err(e) => log::info!("companion: key not paired: {}", e.text()),
         }
-        send(jobs, key, CompanionEvent::Paired(r));
+        send(jobs, key, CompanionEvent::Paired(id, r));
+    });
+}
+
+/// "Forget the key": the phone is told to forget this program's key over
+/// the sealed channel (only a computer whose key it holds can say so), so
+/// that nothing is left half-forgotten: the next pairing then runs from a
+/// clean state on both sides (review net-3 N6). When the phone cannot be
+/// reached or no longer knows this program's key, the pin here goes all
+/// the same and the steps say what is left to do on the phone.
+pub fn forget(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) {
+    use crate::nextstep::Msg;
+    jobs.spawn("companion-forget", move |jobs| {
+        let phone = buddy_device::info::props(&dev, &["ro.serialno"])
+            .ok()
+            .and_then(|mut v| v.pop())
+            .map(|(_, v)| v.trim().to_owned())
+            .unwrap_or_default();
+        let r = (|| -> Result<(), Msg> {
+            let inst = setup::find(&dev, trust).map_err(|e| Msg::CompanionFailed(reason(&e)))?;
+            let token = Token::generate();
+            setup::start(&dev, &inst, &token).map_err(|e| Msg::CompanionFailed(e.to_string()))?;
+            let s = setup::connect(
+                &dev,
+                &inst,
+                &token,
+                env!("CARGO_PKG_VERSION"),
+                Duration::from_secs(8),
+            )
+            .map_err(|e| match e {
+                // (the phone does not know this program's key any more: it
+                // forgot already - nothing is left there)
+                setup::SetupError::Companion(buddy_companion::Error::NotAuthenticated(m))
+                    if m.contains("does not know") =>
+                {
+                    Msg::PhoneForgotKey
+                }
+                e => Msg::CompanionFailed(e.to_string()),
+            })?;
+            if s.authenticated().is_none() {
+                return Err(Msg::PhoneHoldsKey);
+            }
+            s.call(
+                "pair.forget",
+                serde_json::json!({}),
+                Duration::from_secs(10),
+            )
+            .map_err(|e| Msg::CompanionFailed(e.to_string()))?;
+            s.close();
+            Ok(())
+        })();
+        match &r {
+            Ok(()) => log::info!("companion: key forgotten on the phone and here"),
+            Err(e) => log::info!("companion: key forgotten here only: {}", e.text()),
+        }
+        send(jobs, key, CompanionEvent::Forgotten(phone, r));
     });
 }
 
 /// A pairing's error in words, each with what to do next (no dead end).
-pub fn pair_error(e: &buddy_companion::Error) -> String {
-    match e.code() {
-        Some("denied") => "this phone is already paired with a computer's key. On the phone: open the Axross companion app and tap \"Forget the paired computer\", then pair again here".into(),
-        Some("busy") => "the phone is busy with another pairing, or has stopped listening for ten minutes after three pairings that did not end in two yes (someone may be trying numbers). Wait, or force-stop and reopen the companion app on the phone, then pair again".into(),
-        Some("bad_commit") => "the phone did not accept the pairing's commitment: something between this computer and the phone changed it. Do not pair on this connection; use a cable, or Wireless debugging, and pair again".into(),
-        _ => e.to_string(),
-    }
+pub fn pair_error(e: &buddy_companion::Error) -> crate::nextstep::Msg {
+    crate::nextstep::pair_refusal(e.code(), &e.to_string())
 }
 
 /// Why there is no session, as the tab says it (the user's U1).

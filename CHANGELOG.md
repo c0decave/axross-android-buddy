@@ -7,6 +7,34 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Network mode, review round 3 (TLS by probe, no plaintext for Android 11+, forgetting the key, no dead ends)
+
+- **A TLS port found by its address is TLS (N1):** this program's own STLS probe is the signal for a typed
+  address; the server's mDNS does not have to list it (mDNS off, a firewall, Bluetooth). The doctor's "connect by
+  address" ends as TLS. `tls_by_probe_when_mdns_is_off`, `the_doctors_connect_by_address_ends_as_tls`.
+- **No plaintext port of an Android 11+ phone, anywhere (N2):** after every network connect (typed, a known
+  phone's click, a reconnect, Bluetooth) a transport that is not TLS stays only for an Android 10 or older phone
+  or with the last resort (opt-in plus a fresh finding for the link); otherwise it is disconnected again and the
+  next step is said. A remembered entry stores that it is plaintext; the reconnect checks it again every time.
+- **"TLS is impossible" is a finding, per phone and per link (N3):** from a reading that looked (mDNS works and
+  lists no service for this phone, or an address answered "nothing listens"/plain adb on this link), stored with
+  its time, valid ten minutes. No reading, no finding: the doctor says "could not check" and asks for the port.
+- **An unreadable Android version is unknown (N4):** read three times, then "connect by cable once to read it" or
+  your word that it is Android 10 or older (shown as yours); the card no longer says "TLS first" while reading.
+- **A server-made name is a hint, not the proof (N5):** `adb-<serial>-<x>._adb-tls-connect` starts the identity
+  check; until it passes the transport is "Is this your phone?".
+- **Honest words:** "encrypted (TLS)" protects against eavesdropping; only "verified" (pinned companion key, or the
+  identity check of a known phone) protects against an active attacker. The row shows both marks.
+- **Forgetting the key pairs again cleanly (N6, N7):** *Forget the key* tells the phone too (sealed session);
+  *Pair again* goes over the sealed session when this program holds the phone's key, and over a plain one when
+  the phone forgot; a phone that holds a key this program lost says to tap *Forget the paired computer*. The
+  pairing wait is a minute with a countdown, where to tap, and a *Cancel*; the phone's "No" frees it at once and
+  failed pairings are counted from a clean start after a success (companion, uncompiled).
+- **No dead ends, held by tests (N8-N10):** every failure or wait in connect, pair, the doctor, the gates, the
+  key, the companion, Fetch APK and the USB-only modes is a `nextstep::Msg` with steps (a build fails without
+  them); `tests/no_dead_ends.rs` lists them all, walks each failure enum, and scans the windows' sources for a
+  bare error line. A restart over the network says the connection ends, and after it how to come back.
+
 ### Network mode, review round 2 (the secure channel, TLS first, the connection doctor)
 
 - **Pairing cannot be forged by a relay (R1):** commit before reveal - this program sends a hash of its nonce,

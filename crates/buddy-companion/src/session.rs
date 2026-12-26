@@ -116,6 +116,16 @@ impl fmt::Display for Error {
             Error::Remote { code, .. } if code == "expired" => f.write_str(
                 "it reached the phone too late and was not done (input is never done late)",
             ),
+            // (a phone that holds a computer's key serves only its sealed
+            // channel: this program does not hold that key - forgotten
+            // here, or another computer's - net-3 N6)
+            Error::Remote { code, message, .. }
+                if code == "denied" && message.contains("paired with a computer's key") =>
+            {
+                f.write_str(
+                    "the phone's companion is paired with a computer's key that this program does not hold (the key was forgotten here, or it is another computer's), so it serves nothing in the clear. Next: on the phone open the Axross companion app and tap \"Forget the paired computer\", then pair again (Companion tab: Pair the companion's key; compare the number on both screens)",
+                )
+            }
             Error::Remote { code, .. } => write!(f, "the companion answered {code}"),
             Error::Impostor => f.write_str(
                 "something else answers on the companion's socket (it cannot prove the token, or the key pinned for this phone): nothing was sent",
@@ -123,7 +133,7 @@ impl fmt::Display for Error {
             Error::UnknownToken => f.write_str("the companion was not given this connection's token"),
             Error::NotAuthenticated(m) => write!(
                 f,
-                "the companion of this phone does not authenticate ({m}): nothing was sent - pair its key again (Companion tab) if it was reinstalled"
+                "the companion of this phone does not authenticate ({m}): nothing was sent. Next: pair its key again (Companion tab: Pair again - the number is shown on both screens, over a cable or an encrypted connection). If the phone still holds a key for another computer, first tap \"Forget the paired computer\" in its companion app"
             ),
             Error::Closed(r) => write!(f, "the connection to the companion ended ({r})"),
             Error::Timeout => f.write_str("the companion did not answer in time"),

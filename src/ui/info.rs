@@ -117,10 +117,20 @@ impl InfoPane {
                     if ui.button(t.label()).clicked() {
                         *ask = Some((
                             "Restart the phone".into(),
-                            format!(
-                                "Restart into: {}. Open apps and transfers are interrupted.",
-                                t.label()
-                            ),
+                            if crate::wifi::is_wireless(&key.serial) {
+                                // (the connection is the thing that ends:
+                                // say so first - review net-3 N8)
+                                format!(
+                                    "Restart into: {}. Open apps and transfers are interrupted, and this connection ends. {}",
+                                    t.label(),
+                                    crate::nextstep::AFTER_RESTART_HINT
+                                )
+                            } else {
+                                format!(
+                                    "Restart into: {}. Open apps and transfers are interrupted.",
+                                    t.label()
+                                )
+                            },
                             "Restart".into(),
                             AskAction::Reboot(t),
                         ));

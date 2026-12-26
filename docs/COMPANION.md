@@ -107,8 +107,22 @@ once it is paired:
   number and so does this window; you compare them, say *They match* here and on the phone's notification.
   Each side then keeps the other's public key (this program: `companion_pins` in the settings; the phone: its
   private preferences). Three pairings in a row that did not end in two yes (a no, silence, a cancel) lock the
-  phone's door for ten minutes. A phone that is paired already is paired again only after you tapped *Forget
-  the paired computer* in the companion app on the phone (the way out when this computer's key was lost).
+  phone's door for ten minutes. A phone that is paired already is paired again **over its sealed session** (*Pair
+  again*: this program holds its key, so the exchange runs first, and the phone takes `pair.begin` on it) - or,
+  when this computer's key was lost, after you tapped *Forget the paired computer* in the companion app on the
+  phone. Waiting for the phone's *Yes* takes up to a minute; the window counts it down, says where to tap
+  (the notification is private on a locked screen) and has a *Cancel pairing*, which ends the phone's side too;
+  a timeout or a *No* ends with *Pair again* beside it.
+- **Forgetting, on either side, pairs again cleanly.** *Forget the key* here tells the phone to forget this
+  program's key too (`pair.forget`, over the sealed session - only a computer whose key the phone holds can say
+  so), then drops the phone's key here; if the phone cannot be reached the key here goes all the same and the
+  window says what is left (on the phone: *Forget the paired computer*). If the **phone** forgot (its own
+  button): the exchange fails with "does not know this program's key", and *Pair again* then pairs over a plain
+  session (a phone that holds no key). If the phone still holds a key this program does not (forgotten here
+  earlier, another computer's): the phone refuses with `denied`, and the window says to tap *Forget the paired
+  computer* on the phone, then pair - never a bare "denied". The phone's "No" ends its pairing at once (it
+  counts as a failed one); the count of failed pairings starts again after a pairing that worked and after the
+  lockout or ten quiet minutes.
 - **Every session** of a phone that has a pinned key then runs an authenticated key exchange (ECDH P-256,
   signed by both keys over the whole transcript: both handshake nonces, both ephemeral keys, a fresh
   challenge, both public keys) and every later frame is AES-256-GCM sealed under a counter nonce. A

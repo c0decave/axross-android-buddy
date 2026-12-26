@@ -23,6 +23,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use buddy_adb::{Adb, Cancel, Ctl, Transport};
+use buddy_device::info::human_bytes;
 use buddy_device::{Cmd, Device};
 
 pub use detect::{Candidate, Confidence, Detection, LinkKind, analyze, preflight};
@@ -150,7 +151,7 @@ pub fn transfer_warning(bytes: u64, folders: bool, note: &LinkNote) -> Option<St
     if !note.slow() || (bytes < LARGE_TRANSFER && !folders) {
         return None;
     }
-    let size = buddy_device::info::human_bytes(bytes);
+    let size = human_bytes(bytes);
     Some(if bytes >= LARGE_TRANSFER {
         format!(
             "This phone is on a slow link ({}). About {size} will take {} - and the link is busy meanwhile. Start it anyway?",

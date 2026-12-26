@@ -752,10 +752,23 @@ fn a_cancel_in_a_pipelined_pull_leaves_only_whole_files() {
                 c2.cancel();
             }
         });
-        assert!(matches!(r, Err(AdbError::Cancelled)), "got {:?}", r.err());
+        // (the progress is reported on this thread while the lane runs on:
+        // on a fast machine the lane may have pulled every file before the
+        // seventh report is seen. Then the cancel came too late and the pull
+        // is complete - never a part file; otherwise it is Cancelled.)
+        let late = r.is_ok();
+        assert!(
+            late || matches!(r, Err(AdbError::Cancelled)),
+            "got {:?}",
+            r.err()
+        );
         let got = local_files(&into.join("Pics"));
         assert_whole(&got);
-        assert!(got.len() >= 7 && got.len() < SMALL_FILES, "{}", got.len());
+        if late {
+            assert_eq!(got.len(), SMALL_FILES);
+        } else {
+            assert!(got.len() >= 7 && got.len() < SMALL_FILES, "{}", got.len());
+        }
         let r = files::pull_with(
             &dev,
             b"/sdcard/Pics",

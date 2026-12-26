@@ -45,6 +45,9 @@ pub(crate) struct NetPhone {
     tcpip_port: Option<u16>,
     /// This computer's key is trusted (paired).
     paired: bool,
+    /// adbd listens but does not accept this computer's key: the transport
+    /// is listed "unauthorized".
+    unauthorized: bool,
     /// Its services are announced over mDNS.
     advertise: bool,
     pairing: Option<Pairing>,
@@ -265,16 +268,31 @@ pub(crate) fn connect(peer: Peer, shared: &Arc<Shared>, r: &str) -> io::Result<(
         st.net
             .iter()
             .find(|n| n.ip == ip && (n.tls_port == Some(port) || n.tcpip_port == Some(port)))
-            .map(|n| (n.tls_port == Some(port), n.paired, n.phone.clone()))
+            .map(|n| {
+                (
+                    n.tls_port == Some(port),
+                    n.paired,
+                    n.phone.clone(),
+                    n.unauthorized,
+                )
+            })
     };
     match hit {
         None => send_text(
             peer,
             &format!("failed to connect to '{addr}': Connection refused"),
         ),
-        Some((true, false, _)) => send_text(peer, &format!("failed to authenticate to {addr}")),
-        Some((_, _, phone)) => {
-            let id = shared.add(addr, "device", phone.clone());
+        Some((true, false, _, _)) => send_text(peer, &format!("failed to authenticate to {addr}")),
+        Some((_, _, phone, unauthorized)) => {
+            let id = shared.add(
+                addr,
+                if unauthorized {
+                    "unauthorized"
+                } else {
+                    "device"
+                },
+                phone.clone(),
+            );
             if let Some(n) = shared
                 .state
                 .lock()
@@ -346,6 +364,7 @@ pub(crate) fn tcpip(
                 tls_port: None,
                 tcpip_port: Some(port),
                 paired: false,
+                unauthorized: false,
                 advertise: true,
                 pairing: None,
                 phone: slot.phone.clone(),
@@ -445,6 +464,7 @@ impl FakeServer {
             tls_port: Some(port),
             tcpip_port: None,
             paired: false,
+            unauthorized: false,
             advertise: true,
             pairing: None,
             phone,
@@ -543,6 +563,16 @@ impl FakeServer {
             .iter()
             .find(|n| Arc::ptr_eq(&n.phone, phone))
             .and_then(|n| n.tcpip_port)
+    }
+
+    /// The phone's adbd (as `adb tcpip` left it) lists this computer's
+    /// connections "unauthorized" from now on, or not.
+    pub fn set_unauthorized(&self, phone: &Arc<Mutex<Phone>>, on: bool) {
+        for n in self.shared.state.lock().unwrap().net.iter_mut() {
+            if Arc::ptr_eq(&n.phone, phone) {
+                n.unauthorized = on;
+            }
+        }
     }
 
     /// The serials listed now.

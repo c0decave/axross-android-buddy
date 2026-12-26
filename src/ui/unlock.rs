@@ -33,6 +33,8 @@ pub struct Dialog {
     /// The attempt is on its way.
     pub waiting: bool,
     pub error: Option<String>,
+    /// The user agreed to send it over a connection that is not encrypted.
+    pub plain_ok: bool,
 }
 
 impl Dialog {
@@ -50,6 +52,7 @@ impl Dialog {
             pattern: Vec::with_capacity(9),
             waiting: false,
             error: None,
+            plain_ok: false,
         }
     }
 
@@ -107,6 +110,10 @@ pub struct UnlockPane {
     /// (a shared screen would show the pattern; review 0.2.0 privacy I3).
     /// Set by the caller every frame from the program's privacy mode.
     pub privacy: bool,
+    /// The phone is reached by `adb tcpip`: the connection is not
+    /// encrypted. Set every frame by the caller; a PIN or password is
+    /// sent over it only after the user agreed here (review wifi F5).
+    pub plaintext: bool,
 }
 
 impl UnlockPane {
@@ -235,6 +242,7 @@ impl UnlockPane {
             return;
         };
         self.field_shown = true;
+        let plaintext = self.plaintext;
         let mut close = false;
         let mut send = false;
         let pal = crate::theme::palette(ctx);
@@ -310,6 +318,15 @@ impl UnlockPane {
                     .weak()
                     .small(),
             );
+            if plaintext {
+                ui.label(
+                    RichText::new(
+                        "This phone is connected by adb tcpip: the connection is not encrypted. Anyone on this network can read what is sent now - your PIN, password or pattern - or take over the connection.",
+                    )
+                    .color(pal.bad),
+                );
+                ui.checkbox(&mut d.plain_ok, "Send it anyway");
+            }
             if let Some(e) = &d.error {
                 error_label(ui, e);
             }
@@ -332,7 +349,10 @@ impl UnlockPane {
                 if ui.button("Cancel").clicked() {
                     close = true;
                 }
-                let ok = !stopped && !d.waiting && d.has_input();
+                let ok = !stopped
+                    && !d.waiting
+                    && d.has_input()
+                    && (!plaintext || d.plain_ok);
                 if ui.add_enabled(ok, egui::Button::new("Unlock")).clicked() {
                     send = true;
                 }
@@ -341,7 +361,7 @@ impl UnlockPane {
                 }
             });
         });
-        if send && !stopped && !d.waiting && d.has_input() {
+        if send && !stopped && !d.waiting && d.has_input() && (!plaintext || d.plain_ok) {
             let given = match d.mode {
                 Mode::Text => match unlock::typable(&d.text) {
                     Ok(()) => Some(Given::Text(Secret::new(std::mem::take(&mut d.text)))),
@@ -390,7 +410,7 @@ impl UnlockPane {
         failed: u8,
     ) {
         let Some(d) = &mut self.dialog else { return };
-        if failed >= MAX_TRIES || d.waiting || !d.has_input() {
+        if failed >= MAX_TRIES || d.waiting || !d.has_input() || (self.plaintext && !d.plain_ok) {
             return;
         }
         let given = match d.mode {

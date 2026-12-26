@@ -138,6 +138,7 @@ pub fn init(o: Options) -> Result<PathBuf, String> {
     }
     PATHS.store(o.paths, Ordering::SeqCst);
     BASE.store(o.level as usize, Ordering::SeqCst);
+    load_salt();
     let (tx, rx) = crossbeam_channel::bounded::<String>(QUEUE);
     let file_dir = dir.clone();
     let stderr = o.stderr;
@@ -194,14 +195,78 @@ fn level_of(n: usize) -> LevelFilter {
     .unwrap_or(LevelFilter::Info)
 }
 
-/// A serial as the log names it: a short hash, the same within the log.
+/// This installation's secret for the names of phones and addresses in the
+/// log: random, kept beside the settings (never in the log's folder, which
+/// is what gets sent), so a log alone cannot be tested against every
+/// address and serial there could be (review wifi F12).
+static SALT: std::sync::OnceLock<[u8; 16]> = std::sync::OnceLock::new();
+
+fn salt() -> &'static [u8; 16] {
+    SALT.get_or_init(random_salt)
+}
+
+fn random_salt() -> [u8; 16] {
+    use ring::rand::SecureRandom;
+    let mut b = [0u8; 16];
+    // (no random source: a fixed one is no better than none, but no panic)
+    let _ = ring::rand::SystemRandom::new().fill(&mut b);
+    b
+}
+
+/// The salt from its file beside the settings, or a new one written there
+/// (0600). Start-up only; a failed read or write leaves the salt of this
+/// run alone.
+// gui-worker: main() at start-up, before the window
+fn load_salt() {
+    let p = crate::settings::path().with_file_name("log-salt");
+    let read = crate::settings::read_regular(&p, 64)
+        .ok()
+        .flatten()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| {
+            let t = t.trim();
+            if t.len() != 32 {
+                return None;
+            }
+            let mut out = [0u8; 16];
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = u8::from_str_radix(t.get(i * 2..i * 2 + 2)?, 16).ok()?;
+            }
+            Some(out)
+        });
+    let salt = read.unwrap_or_else(|| {
+        let s = random_salt();
+        let hex: String = s.iter().map(|b| format!("{b:02x}")).collect();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        if let Ok(mut f) = o.open(&p) {
+            use std::io::Write;
+            let _ = f.write_all(hex.as_bytes());
+        }
+        s
+    });
+    let _ = SALT.set(salt);
+}
+
+/// A serial (or an address) as the log names it: a hash with this
+/// installation's salt, 48 bits - the same within a log and across runs,
+/// meaning nothing outside it.
 pub fn serial(s: &str) -> String {
-    let d = ring::digest::digest(
-        &ring::digest::SHA256,
-        format!("axross-android-buddy serial:{s}").as_bytes(),
-    );
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(salt());
+    ctx.update(b"axross-android-buddy serial:");
+    ctx.update(s.as_bytes());
+    let d = ctx.finish();
     let mut out = String::from("phone-");
-    for b in &d.as_ref()[..4] {
+    for b in &d.as_ref()[..6] {
         out.push_str(&format!("{b:02x}"));
     }
     out
@@ -561,6 +626,21 @@ fn writer(dir: &Path, stderr: bool, rx: crossbeam_channel::Receiver<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_of_phones_are_salted_and_long_enough() {
+        let a = serial("192.168.1.20:37123");
+        assert_eq!(a, serial("192.168.1.20:37123"), "stable within a run");
+        assert_ne!(a, serial("192.168.1.20:37124"));
+        assert!(a.starts_with("phone-") && a.len() == 6 + 12, "{a}");
+        // the unsalted hash of the old scheme does not name it
+        let d = ring::digest::digest(
+            &ring::digest::SHA256,
+            b"axross-android-buddy serial:192.168.1.20:37123",
+        );
+        let old: String = d.as_ref()[..4].iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!a.contains(&old), "{a} vs {old}");
+    }
 
     #[test]
     fn levels_from_the_command_line() {

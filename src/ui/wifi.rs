@@ -697,16 +697,18 @@ pub fn logic(app: &mut App) {
             .is_some_and(|q| now.saturating_duration_since(q.made) >= wifi::QR_LIFETIME)
     {
         new_qr(app);
-        said(app, "The QR code expired (after three minutes): this is a new one.", false);
+        said(
+            app,
+            "The QR code expired (after three minutes): this is a new one.",
+            false,
+        );
     }
     // the phone scanned the code: its pairing service has our name (and an
     // address a phone on a local network can have)
     if let Some(q) = &app.wifi.qr
         && app.wifi.qr_pairing.is_none()
         && let Some(s) = app.wifi.services.iter().find(|s| {
-            s.kind == ServiceKind::Pairing
-                && s.name == q.name
-                && wifi::plausible_peer(s.addr.ip())
+            s.kind == ServiceKind::Pairing && s.name == q.name && wifi::plausible_peer(s.addr.ip())
         })
     {
         let (addr, code, name) = (s.addr.to_string(), q.password.clone(), q.name.clone());
@@ -722,6 +724,11 @@ pub fn logic(app: &mut App) {
         wifi::pair(&app.jobs, app.adb.clone(), seq, code, addr, c);
     }
     expire_origins(app, now);
+    // (a PIN is not sent over a connection that is not encrypted without
+    // the user's word: the unlock dialog asks)
+    for s in app.sessions.values_mut() {
+        s.unlock.plaintext = app.wifi.origin.get(&s.key.serial).is_some_and(|o| o.tcpip);
+    }
     watch_tick(app, now);
     signal_tick(app, now);
 }
@@ -817,7 +824,11 @@ fn watch_tick(app: &mut App, now: Instant) {
             None,
             format!(
                 "{}: not reconnected after {} tries - not trying any more (Known phones → Connect)",
-                if k.model.is_empty() { "a phone" } else { &k.model },
+                if k.model.is_empty() {
+                    "a phone"
+                } else {
+                    &k.model
+                },
                 wifi::MAX_RECONNECT_TRIES
             ),
         );
@@ -904,7 +915,7 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
             let tcpip = app.wifi.origin.get(&e.serial).is_some_and(|o| o.tcpip);
             if tcpip {
                 ui.label(RichText::new("adb tcpip").small().color(pal.warn)).on_hover_text(
-                    "The phone accepts ADB connections from the network on this port until it restarts.",
+                    "Not encrypted: the phone accepts ADB connections from the network on this port until it restarts.",
                 );
             }
             let busy = app.wifi.disconnecting.contains(&e.serial);
@@ -1407,7 +1418,7 @@ fn tcpip_tab(app: &mut App, ui: &mut Ui) {
     let pal = crate::theme::palette(ui.ctx());
     ui.label(
         RichText::new(
-            "Careful: the phone then accepts ADB connections on this port from the whole network until it restarts. Any computer there can ask for access; the phone asks \"Allow USB debugging?\" for one it does not know - allow only your own. Use it on networks you trust, and switch back to USB when done.",
+            "Careful: adb tcpip is not encrypted, and the phone does not prove itself to this computer. Everything sent over it - files, typed text, an unlock PIN - can be read by a device on the network, and such a device can pretend to be the phone or take the connection over. The phone also accepts ADB connections on this port from the whole network until it restarts (it asks \"Allow USB debugging?\" for a computer it does not know - allow only your own). Use it only on a network you trust - not on a hotspot or a Wi-Fi shared with strangers - and switch back to USB when done. Wireless debugging (QR code or pairing code) is encrypted: prefer it where the phone has it.",
         )
         .color(pal.bad),
     );

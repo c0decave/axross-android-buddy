@@ -135,7 +135,7 @@ static OVERRIDE: Mutex<Option<Snapshot>> = Mutex::new(None);
 /// one). The fakes' phones live at addresses no real network has.
 #[doc(hidden)]
 pub fn set_override(s: Option<Snapshot>) {
-    *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = s;
+    *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = s; // gui-ok: tests only, never called by the window
 }
 
 /// This computer's network now. Reads files and starts the system's own
@@ -204,8 +204,8 @@ const TOOL_WITHIN: Duration = Duration::from_secs(6);
 
 // gui-worker: called from jobs only
 fn collect_linux() -> Result<Snapshot, String> {
-    let text = std::fs::read_to_string("/proc/net/route")
-        .map_err(|e| format!("/proc/net/route: {e}"))?;
+    let text =
+        std::fs::read_to_string("/proc/net/route").map_err(|e| format!("/proc/net/route: {e}"))?;
     let routes = parse_linux_routes(&text);
     let mut ifaces = Vec::new();
     if let Ok(dir) = std::fs::read_dir("/sys/class/net") {
@@ -241,8 +241,8 @@ fn collect_windows() -> Result<Snapshot, String> {
 fn collect_macos() -> Result<Snapshot, String> {
     let netstat = run_tool("netstat", &["-rn", "-f", "inet"], TOOL_WITHIN)?;
     // (the port names are a help: without them the interfaces are "other")
-    let ports = run_tool("networksetup", &["-listallhardwareports"], TOOL_WITHIN)
-        .unwrap_or_default();
+    let ports =
+        run_tool("networksetup", &["-listallhardwareports"], TOOL_WITHIN).unwrap_or_default();
     Ok(macos_snapshot(&netstat, &ports))
 }
 
@@ -588,10 +588,16 @@ wlan0\t00000000\t0101A8C0\t0000\t0\t0\t600\t00000000\t0\t0\t0
             linux_kind("pan0", "DEVTYPE=bluetooth\n", false),
             IfaceKind::Bluetooth
         );
-        assert_eq!(linux_kind("wlp3s0", "DEVTYPE=wlan\n", true), IfaceKind::Wifi);
+        assert_eq!(
+            linux_kind("wlp3s0", "DEVTYPE=wlan\n", true),
+            IfaceKind::Wifi
+        );
         assert_eq!(linux_kind("usb0", "", false), IfaceKind::Usb);
         assert_eq!(linux_kind("enp0s31f6", "", false), IfaceKind::Ethernet);
-        assert_eq!(linux_kind("docker0", "DEVTYPE=bridge", false), IfaceKind::Other);
+        assert_eq!(
+            linux_kind("docker0", "DEVTYPE=bridge", false),
+            IfaceKind::Other
+        );
     }
 
     #[test]
@@ -783,7 +789,10 @@ VLAN Configurations
             bsd_destination("192.168.44"),
             Some((Ipv4Addr::new(192, 168, 44, 0), 24))
         );
-        assert_eq!(bsd_destination("10/8"), Some((Ipv4Addr::new(10, 0, 0, 0), 8)));
+        assert_eq!(
+            bsd_destination("10/8"),
+            Some((Ipv4Addr::new(10, 0, 0, 0), 8))
+        );
         assert_eq!(bsd_destination("1.2.3.4.5"), None);
         assert_eq!(bsd_destination("1.2.3/40"), None);
         assert_eq!(bsd_destination("link#4"), None);

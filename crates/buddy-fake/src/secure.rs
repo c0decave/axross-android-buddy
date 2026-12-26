@@ -6,7 +6,7 @@
 //! wire.
 
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
+use ring::agreement::{self, ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey};
 use ring::rand::SystemRandom;
 use ring::signature::{self, EcdsaKeyPair, Ed25519KeyPair, KeyPair};
 use ring::{digest, hkdf};
@@ -108,11 +108,11 @@ impl FakeIdentity {
     }
 }
 
-/// Checks the buddy's signature (Ed25519 only: its key's kind).
+/// Checks the buddy's signature (ECDSA P-256, DER: its key's kind).
 pub fn verify_buddy(alg: &str, public: &[u8], msg: &[u8], sig: &[u8]) -> bool {
-    alg == "ed25519"
-        && public.len() == 32
-        && signature::UnparsedPublicKey::new(&signature::ED25519, public)
+    alg == "p256"
+        && public.len() == 65
+        && signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_ASN1, public)
             .verify(msg, sig)
             .is_ok()
 }
@@ -187,13 +187,13 @@ pub struct Ephemeral {
 
 impl Ephemeral {
     pub fn generate() -> Ephemeral {
-        let sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new()).unwrap();
+        let sk = EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new()).unwrap();
         let public = sk.compute_public_key().unwrap().as_ref().to_vec();
         Ephemeral { sk, public }
     }
 
     pub fn agree(self, peer: &[u8]) -> Option<Vec<u8>> {
-        agreement::agree_ephemeral(self.sk, &UnparsedPublicKey::new(&X25519, peer), |s| {
+        agreement::agree_ephemeral(self.sk, &UnparsedPublicKey::new(&ECDH_P256, peer), |s| {
             s.to_vec()
         })
         .ok()
@@ -232,7 +232,7 @@ pub struct Half {
 impl Half {
     pub fn new(k: &[u8; 32]) -> Half {
         Half {
-            key: LessSafeKey::new(UnboundKey::new(&aead::CHACHA20_POLY1305, k).unwrap()),
+            key: LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, k).unwrap()),
             counter: 0,
         }
     }

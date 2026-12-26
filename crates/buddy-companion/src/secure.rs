@@ -7,9 +7,11 @@
 //! fake adbd sees it, and the HMAC handshake of [`crate::auth`] then
 //! proves nothing about who holds the token. Two long-term keys do:
 //!
-//! - the companion has a key pair in the Android Keystore (Ed25519 where
-//!   the phone has it, else ECDSA P-256) that never leaves the phone;
-//! - this program has an Ed25519 key per installation ([`BuddyKey`]).
+//! - the companion has a key pair in the Android Keystore (ECDSA P-256 on
+//!   every phone since Android 6, Ed25519 where the phone has it) that
+//!   never leaves the phone;
+//! - this program has an ECDSA P-256 key per installation ([`BuddyKey`]):
+//!   the one kind every phone's Java can check, from API 26 on.
 //!
 //! **Pairing** ([`pair_begin`], [`pair_confirm`]) happens once, over a cable
 //! or a TLS transport, with a short number ([`sas`]) shown on both screens:
@@ -17,11 +19,11 @@
 //! program's public key; this program keeps the phone's ([`Pin`]).
 //!
 //! **Every session** that has a pin then runs an authenticated key
-//! exchange after the HMAC handshake (`secure.begin`): X25519 ephemeral
+//! exchange after the HMAC handshake (`secure.begin`): ECDH P-256 ephemeral
 //! keys, both sides sign the whole transcript (both nonces of the
 //! handshake, both ephemeral keys, a fresh challenge, both public keys)
 //! with their long-term keys, and the shared secret goes through HKDF into
-//! two ChaCha20-Poly1305 keys, one per direction. Every later frame is
+//! two AES-256-GCM keys, one per direction. Every later frame is
 //! sealed (frame kind 4) under a counter nonce: a listener sees lengths,
 //! a relay cannot sign, a replayed frame does not open.
 //!
@@ -39,9 +41,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
-use ring::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
+use ring::agreement::{self, ECDH_P256, EphemeralPrivateKey, UnparsedPublicKey};
 use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{self, Ed25519KeyPair, KeyPair};
+use ring::signature::{self, EcdsaKeyPair, KeyPair};
 use ring::{digest, hkdf};
 
 pub const CAPABILITY: &str = "auth.key";
@@ -165,9 +167,10 @@ impl PublicKey {
     }
 }
 
-/// This program's key (one per installation): Ed25519.
+/// This program's key (one per installation): ECDSA P-256 (SHA-256, DER
+/// signatures - what every Android since 6 verifies with `Signature`).
 pub struct BuddyKey {
-    pair: Ed25519KeyPair,
+    pair: EcdsaKeyPair,
     pkcs8: Vec<u8>,
 }
 
@@ -179,14 +182,22 @@ impl fmt::Debug for BuddyKey {
 
 impl BuddyKey {
     pub fn generate() -> BuddyKey {
-        let doc = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-            .expect("the system's random number generator");
+        let doc = EcdsaKeyPair::generate_pkcs8(
+            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &SystemRandom::new(),
+        )
+        .expect("the system's random number generator");
         BuddyKey::from_pkcs8(doc.as_ref()).expect("a key just generated")
     }
 
     pub fn from_pkcs8(b: &[u8]) -> Option<BuddyKey> {
         Some(BuddyKey {
-            pair: Ed25519KeyPair::from_pkcs8(b).ok()?,
+            pair: EcdsaKeyPair::from_pkcs8(
+                &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+                b,
+                &SystemRandom::new(),
+            )
+            .ok()?,
             pkcs8: b.to_vec(),
         })
     }
@@ -198,13 +209,17 @@ impl BuddyKey {
 
     pub fn public(&self) -> PublicKey {
         PublicKey {
-            alg: Alg::Ed25519,
+            alg: Alg::P256,
             bytes: self.pair.public_key().as_ref().to_vec(),
         }
     }
 
     pub fn sign(&self, msg: &[u8]) -> Vec<u8> {
-        self.pair.sign(msg).as_ref().to_vec()
+        self.pair
+            .sign(&SystemRandom::new(), msg)
+            .expect("the system's random number generator")
+            .as_ref()
+            .to_vec()
     }
 }
 
@@ -297,31 +312,31 @@ impl Transcript {
     }
 }
 
-/// An ephemeral X25519 key.
+/// An ephemeral ECDH P-256 key.
 pub struct Ephemeral {
     sk: EphemeralPrivateKey,
+    /// The uncompressed point (65 bytes).
     pub public: Vec<u8>,
 }
 
 impl Ephemeral {
     pub fn generate() -> Ephemeral {
-        let sk = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
+        let sk = EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new())
             .expect("the system's random number generator");
-        let public = sk.compute_public_key().expect("X25519").as_ref().to_vec();
+        let public = sk.compute_public_key().expect("ECDH").as_ref().to_vec();
         Ephemeral { sk, public }
     }
 
-    /// The shared secret with the peer's public key (None: not a key).
+    /// The shared secret with the peer's public key (None: not a point on
+    /// the curve).
     pub fn agree(self, peer: &[u8]) -> Option<Vec<u8>> {
-        if peer.len() != 32 {
+        if peer.len() != 65 || peer[0] != 4 {
             return None;
         }
-        agreement::agree_ephemeral(self.sk, &UnparsedPublicKey::new(&X25519, peer), |s| {
+        agreement::agree_ephemeral(self.sk, &UnparsedPublicKey::new(&ECDH_P256, peer), |s| {
             s.to_vec()
         })
         .ok()
-        // (an all-zero secret is a low-order point: never a session)
-        .filter(|s| s.iter().any(|b| *b != 0))
     }
 }
 
@@ -357,7 +372,7 @@ pub struct Half {
 impl Half {
     pub fn new(key: &[u8; 32]) -> Half {
         Half {
-            key: LessSafeKey::new(UnboundKey::new(&aead::CHACHA20_POLY1305, key).unwrap()),
+            key: LessSafeKey::new(UnboundKey::new(&aead::AES_256_GCM, key).unwrap()),
             counter: 0,
         }
     }
@@ -594,6 +609,7 @@ mod tests {
         let again = BuddyKey::from_pkcs8(k.to_pkcs8()).unwrap();
         assert_eq!(k.public(), again.public());
         let p = k.public();
+        assert_eq!(p.alg(), Alg::P256);
         let s = k.sign(b"hello");
         assert!(p.verify(b"hello", &s));
         assert!(!p.verify(b"hellp", &s));
@@ -721,9 +737,78 @@ mod tests {
         assert_ne!(t.buddy_message(), t.companion_message());
     }
 
+    /// The inputs of the shared test vector (the companion's
+    /// protocol/fixtures/secure.json): fixed bytes, no keys of anyone's.
+    fn vector_transcript() -> Transcript {
+        let seq = |start: u8, n: usize| {
+            (0..n)
+                .map(|i| start.wrapping_add(i as u8))
+                .collect::<Vec<u8>>()
+        };
+        let mut buddy = vec![4u8];
+        buddy.extend(seq(0x10, 64));
+        let mut comp = vec![4u8];
+        comp.extend(seq(0x50, 64));
+        let mut ceph = vec![4u8];
+        ceph.extend(seq(0x90, 64));
+        let mut keph = vec![4u8];
+        keph.extend(seq(0xd0, 64));
+        Transcript {
+            client_nonce: "0a".repeat(32).into_bytes(),
+            companion_nonce: "0b".repeat(32).into_bytes(),
+            client_eph: ceph,
+            companion_eph: keph,
+            challenge: seq(0x30, 32),
+            buddy: PublicKey::new(Alg::P256, buddy).unwrap(),
+            companion: PublicKey::new(Alg::P256, comp).unwrap(),
+        }
+    }
+
+    /// The shared vector: the companion's side (protocol/fixtures/
+    /// secure.json, its SecureTest) computes the same from the same inputs.
     #[test]
-    fn a_low_order_point_is_no_key() {
-        assert!(Ephemeral::generate().agree(&[0u8; 32]).is_none());
-        assert!(Ephemeral::generate().agree(&[1u8; 31]).is_none());
+    fn the_shared_vector() {
+        let t = vector_transcript();
+        let sha = |b: &[u8]| hex(digest::digest(&digest::SHA256, b).as_ref());
+        assert_eq!(
+            sas(&t.buddy, &t.companion, &[1u8; 32], &[2u8; 32]),
+            "470 288"
+        );
+        assert_eq!(
+            sha(&t.buddy_message()),
+            "300350e8410d68030b01d005bd90fb13fbe3a2a4ebf1164ff5637a2500239b86"
+        );
+        assert_eq!(
+            sha(&t.companion_message()),
+            "2e36ff733c1e1acc4e2d8eeb72a7d748532cc91fa2f03c30170b270529534918"
+        );
+        let shared: Vec<u8> = (0..32).map(|i| 0xa0u8.wrapping_add(i)).collect();
+        let (c2s, s2c) = derive(&shared, &t);
+        assert_eq!(
+            hex(&c2s),
+            "cf7bbecaf902b5268a80f62a57d5d33a46276c548477775a47e63e1b2b661e92"
+        );
+        assert_eq!(
+            hex(&s2c),
+            "e50d97487189850e8fda09a731381c0c724ca130c9b016a8419b069dc7d9de7a"
+        );
+        let mut h = Half::new(&c2s);
+        assert_eq!(
+            hex(&h.seal_frame(&[1, b'{', b'}']).unwrap()),
+            "0000001404b7f9bfd59ec2caa4f373785da8ecd056846c71"
+        );
+        assert_eq!(
+            hex(&h.seal_frame(&[1, b'{', b'}']).unwrap()),
+            "0000001404f7c2dfb2eadb308d54161b64734ca615e4e557"
+        );
+    }
+
+    #[test]
+    fn a_point_off_the_curve_is_no_key() {
+        let mut off = vec![4u8];
+        off.extend_from_slice(&[1u8; 64]);
+        assert!(Ephemeral::generate().agree(&off).is_none());
+        assert!(Ephemeral::generate().agree(&[0u8; 65]).is_none());
+        assert!(Ephemeral::generate().agree(&[1u8; 32]).is_none());
     }
 }

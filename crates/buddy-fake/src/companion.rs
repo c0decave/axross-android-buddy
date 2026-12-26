@@ -914,7 +914,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         crate::secure::unhex(get("buddy_pub")).unwrap_or_default(),
                         crate::secure::unhex(get("nonce")).unwrap_or_default(),
                     );
-                    if alg != "ed25519" || bpub.len() != 32 || bn.len() != 32 {
+                    if alg != "p256" || bpub.len() != 65 || bn.len() != 32 {
                         let _ =
                             ctrl_tx.send(err(&id, "bad_request", json!({"field": "buddy_pub"})));
                         continue;
@@ -979,7 +979,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         (&balg, &bpub),
                         (ident.alg(), &ipub),
                     );
-                    if ceph.len() != 32
+                    if ceph.len() != 65
                         || chal.len() != 32
                         || !crate::secure::verify_buddy(&balg, &bpub, &bmsg, &sig)
                     {

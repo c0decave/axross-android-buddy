@@ -686,7 +686,7 @@ fn authenticate(
     };
     t.companion_eph = field("companion_eph");
     let sig = field("sig");
-    if t.companion_eph.len() != 32 || !pin.key.verify(&t.companion_message(), &sig) {
+    if t.companion_eph.len() != 65 || !pin.key.verify(&t.companion_message(), &sig) {
         conn.shutdown();
         return Err(Error::Impostor);
     }

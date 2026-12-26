@@ -1,5 +1,5 @@
 //! This program's key for the companion's authenticated channel (review
-//! net-1 N4): one Ed25519 key per installation, in `companion-key.pk8`
+//! net-1 N4): one ECDSA P-256 key per installation, in `companion-key.pk8`
 //! beside the settings (hex of the PKCS#8 document, mode 0600 where the
 //! system has modes - like ADB's own `adbkey`). Only its public half ever
 //! leaves this computer: the phone's companion pins it at pairing

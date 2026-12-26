@@ -196,6 +196,14 @@ impl Adb {
         u32::from_str_radix(s, 16).map_err(|_| AdbError::Protocol("version".into()))
     }
 
+    /// `host:kill`: the server ends (it answers first). Its phones' network
+    /// transports end with it; the server is started again by whoever
+    /// starts it.
+    pub fn kill_server(&self, ctl: &Ctl) -> Result<()> {
+        let _ = self.host("host:kill", ctl)?;
+        Ok(())
+    }
+
     /// The devices the server knows now.
     pub fn devices(&self, ctl: &Ctl) -> Result<Vec<DeviceEntry>> {
         let mut c = self.host("host:devices-l", ctl)?;

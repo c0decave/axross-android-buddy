@@ -21,16 +21,19 @@ pub enum WifiTab {
     Code,
     Known,
     Tcpip,
+    /// Why TLS works or does not, and the next step ([`super::doctor`]).
+    Doctor,
     /// Through the phone's own network: Bluetooth tethering or its hotspot
     /// (ui::netlink).
     NoWifi,
 }
 
 impl WifiTab {
-    pub const ALL: [WifiTab; 5] = [
+    pub const ALL: [WifiTab; 6] = [
         WifiTab::Qr,
         WifiTab::Code,
         WifiTab::Known,
+        WifiTab::Doctor,
         WifiTab::Tcpip,
         WifiTab::NoWifi,
     ];
@@ -40,6 +43,7 @@ impl WifiTab {
             WifiTab::Qr => "QR code",
             WifiTab::Code => "Pairing code",
             WifiTab::Known => "Known phones",
+            WifiTab::Doctor => "Connection doctor",
             WifiTab::Tcpip => "Older phones (adb tcpip)",
             WifiTab::NoWifi => "No shared Wi-Fi?",
         }
@@ -165,6 +169,15 @@ pub struct WifiPanel {
     /// Transports whose user said, this session, that their plaintext
     /// connection is fine for what a tab shows (review net-1 N3).
     pub plain_ack: HashSet<String>,
+    /// USB serials of the phones whose user opted in to adb tcpip (not
+    /// encrypted), this session ([`crate::tlsplan`]).
+    pub plain_optin: HashSet<String>,
+    /// Links on which a check found no Wireless debugging listener.
+    pub tls_absent: HashSet<crate::netlink::detect::LinkKind>,
+    /// The Android API level read from each USB phone (by serial).
+    pub sdk_of: HashMap<String, Option<u32>>,
+    /// The connection doctor ([`super::doctor`]).
+    pub doctor: super::doctor::State,
     /// The transport id each acknowledgement was given for.
     ack_id: HashMap<String, Option<u64>>,
     /// A phone claims a known phone's identity and the known entry has no
@@ -213,6 +226,10 @@ impl Default for WifiPanel {
             origin: HashMap::new(),
             bases: HashMap::new(),
             plain_ack: HashSet::new(),
+            plain_optin: HashSet::new(),
+            tls_absent: HashSet::new(),
+            sdk_of: HashMap::new(),
+            doctor: Default::default(),
             ack_id: HashMap::new(),
             adopt: None,
             mismatch: None,
@@ -501,7 +518,7 @@ fn known_of<'a>(app: &'a App, e: &DeviceEntry) -> Option<&'a KnownPhone> {
 /// - `tcpip` once set stays (only Back to USB and Forget clear it).
 pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
     let k = r.hw_serial.clone().map(|hw| KnownPhone {
-        serial: hw,
+        serial: hw.clone(),
         guid: r.guid.clone(),
         model: r.model.clone(),
         last_addr: r.addr.clone(),
@@ -511,6 +528,10 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
         proof: r.proof.clone(),
         nets: r.net.iter().cloned().collect(),
         bt_addr: r.bt_addr.clone(),
+        sdk: r.sdk,
+        // (the opt-in is for the old way only: given with its warning, in
+        // the window, before the switch)
+        plain_ok: tcpip && app.wifi.plain_optin.contains(&hw),
     });
     let at = k.as_ref().filter(|k| k.valid()).and_then(|k| {
         app.settings
@@ -599,6 +620,15 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
             }
             if k.bt_addr.is_some() {
                 x.bt_addr = k.bt_addr.clone();
+            }
+            if k.sdk.is_some() {
+                x.sdk = k.sdk;
+            }
+            x.plain_ok = x.plain_ok || k.plain_ok;
+            // (a connect over TLS ends the old way for this phone: the
+            // opt-in was for plaintext, and the phone does not need it now)
+            if !tcpip && buddy_adb::wifi::guid_of_serial(&r.serial).is_some() {
+                x.plain_ok = false;
             }
         }
         None if list.len() < 64 => list.push(k),
@@ -860,6 +890,11 @@ pub fn event(app: &mut App, ev: WifiEvent) {
             app.wifi.signal_busy.remove(&key);
             app.wifi.signal.insert(key, (rssi, Instant::now()));
         }
+        WifiEvent::Doctor { seq, facts } => super::doctor::event(app, seq, *facts),
+        WifiEvent::Sdk { serial, sdk } => {
+            app.wifi.sdk_of.insert(serial, sdk);
+        }
+        WifiEvent::ServerRestarted { result } => super::doctor::restarted(app, result),
     }
 }
 
@@ -967,13 +1002,22 @@ pub fn connect_typed(app: &mut App) {
 /// A known phone connected where it is now (found by its ID), else at its
 /// last address - and checked to be it.
 pub fn connect_known(app: &mut App, k: &KnownPhone) {
+    connect_known_at(app, k, None);
+}
+
+/// [`connect_known`] at an address the caller found (the doctor's reading
+/// of the server's mDNS), still held to the known phone's checks.
+pub fn connect_known_at(app: &mut App, k: &KnownPhone, at: Option<String>) {
     let seen = k.guid.as_ref().and_then(|g| {
         app.wifi
             .services
             .iter()
             .find(|s| s.kind == ServiceKind::Connect && &s.name == g)
     });
-    let Some(addr) = seen.map(|s| s.addr.to_string()).or(k.last_addr.clone()) else {
+    let Some(addr) = at
+        .or_else(|| seen.map(|s| s.addr.to_string()))
+        .or(k.last_addr.clone())
+    else {
         return said(
             app,
             "Not connected: the phone was not found on the network",
@@ -1016,8 +1060,9 @@ pub fn switch_tcpip(app: &mut App) {
         &app.jobs,
         app.adb.clone(),
         seq,
-        k,
+        k.clone(),
         app.wifi.tcpip_port,
+        app.wifi.plain_optin.contains(&k.serial),
         app.wifi.jobs_cancel.clone(),
     );
 }
@@ -1047,6 +1092,7 @@ fn new_qr(app: &mut App) {
 /// pairing once the phone announces it, reconnects, signals.
 pub fn logic(app: &mut App) {
     let now = Instant::now();
+    super::doctor::logic(app);
     // the server's mDNS, while the window is open
     if app.wifi.open && app.wifi.poll.is_none() {
         let c = Cancel::new();
@@ -1721,6 +1767,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     WifiTab::Qr => qr_tab(app, ui),
                     WifiTab::Code => code_tab(app, ui),
                     WifiTab::Known => known_tab(app, ui),
+                    WifiTab::Doctor => super::doctor::section(app, ui),
                     WifiTab::Tcpip => tcpip_tab(app, ui),
                     WifiTab::NoWifi => super::netlink::section(app, ui),
                 });
@@ -1944,6 +1991,7 @@ pub fn start_code_pairing(app: &mut App, ctx: &egui::Context) {
 }
 
 fn known_tab(app: &mut App, ui: &mut Ui) {
+    let pal = crate::theme::palette(ui.ctx());
     steps(
         ui,
         "Phones this computer was connected to over Wi-Fi. They are remembered by their own ID (never by a code or password); a phone that drops is reconnected while buddy is open (twenty tries, then it is left to you), wherever its address is now - an address remembered from another network is never tried by itself.",
@@ -1960,6 +2008,9 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
     let mut connect = None;
     let mut disconnect = None;
     let mut toggles = Vec::new();
+    let mut doctor_for: Option<String> = None;
+    let mut allow_plain: Option<usize> = None;
+    let mut pair_tab = false;
     for (i, k) in known.iter().enumerate() {
         let entry = app
             .devices
@@ -1995,7 +2046,58 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                 (None, None) => "not seen on the network".to_owned(),
             };
             ui.label(RichText::new(status).small());
+            // TLS first: what a phone reached with adb tcpip is held to, and
+            // the proposal to switch when TLS can run (review net-2 Part B)
+            if k.tcpip {
+                let plain_now = entry
+                    .as_ref()
+                    .is_some_and(|e| e.state.usable() && security(app, &e.serial).plain());
+                let plan = crate::tlsplan::plan(
+                    k.sdk,
+                    crate::netlink::detect::LinkKind::Wifi,
+                    false,
+                );
+                if let Some(p) = crate::tlsplan::proposal(
+                    k.sdk,
+                    crate::netlink::detect::LinkKind::Wifi,
+                    plain_now || k.plain_ok,
+                ) {
+                    ui.add(egui::Label::new(RichText::new(p).color(pal.ok)).wrap());
+                    if ui.button("Switch to Wireless debugging (pair it)").clicked() {
+                        pair_tab = true;
+                    }
+                }
+                if k.plain_ok {
+                    ui.label(RichText::new("adb tcpip allowed for this phone (not encrypted).").small());
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Reached with adb tcpip (not encrypted): it is not connected again by itself - Wireless debugging comes first.")
+                                .small(),
+                        )
+                        .wrap(),
+                    );
+                    if let crate::tlsplan::Plan::PlainAllowed { why } = &plan {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(crate::tlsplan::warning(why)).small().color(pal.bad),
+                            )
+                            .wrap(),
+                        );
+                        if ui.button("Allow adb tcpip for this phone (not encrypted)").clicked() {
+                            allow_plain = Some(i);
+                        }
+                    }
+                }
+            }
             ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Connection doctor")
+                    .on_hover_text("Which link it is on, whether the encrypted connection works, why not, and the next step")
+                    .clicked()
+                {
+                    doctor_for = Some(k.id());
+                }
                 match &entry {
                     Some(e) => {
                         if ui.button("Disconnect").clicked() {
@@ -2031,6 +2133,17 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
         if let Some(k) = app.settings.wifi_phones.get_mut(i) {
             k.reconnect = r;
         }
+    }
+    if let Some(id) = doctor_for {
+        super::doctor::open_for(app, Some(id));
+    }
+    if let Some(i) = allow_plain
+        && let Some(k) = app.settings.wifi_phones.get_mut(i)
+    {
+        k.plain_ok = true;
+    }
+    if pair_tab {
+        app.wifi.tab = WifiTab::Code;
     }
     if let Some(s) = disconnect {
         row_action(app, RowAction::Disconnect(s));
@@ -2138,7 +2251,7 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
 fn tcpip_tab(app: &mut App, ui: &mut Ui) {
     steps(
         ui,
-        "For Android 10 and older (or by choice): the phone is connected by USB now and on the same Wi-Fi as this computer. It is switched to listen on the network, then connected over Wi-Fi; the cable can go after.",
+        "For Android 10 and older, where Wireless debugging does not exist: the phone is connected by USB now and on the same Wi-Fi as this computer. It is switched to listen on the network, then connected over Wi-Fi; the cable can go after. On Android 11 and newer this is not offered: Wireless debugging (QR code or pairing code) is encrypted and is the way.",
     );
     let pal = crate::theme::palette(ui.ctx());
     ui.label(
@@ -2194,9 +2307,10 @@ fn tcpip_tab(app: &mut App, ui: &mut Ui) {
             });
         let busy = app.wifi.busy.is_some();
         let port = app.wifi.tcpip_port;
+        let allowed = super::plainway::card(app, ui, crate::netlink::detect::LinkKind::Wifi);
         if ui
             .add_enabled(
-                !busy,
+                !busy && allowed,
                 egui::Button::new(format!("Switch to Wi-Fi (port {port})")),
             )
             .clicked()

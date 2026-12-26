@@ -462,7 +462,7 @@ const BT_MACOS: &str = "macOS: pair the phone (System Settings → Bluetooth). T
 
 const HOTSPOT_PHONE: &str = "On the phone: Settings → Network & internet → Hotspot & tethering → Wi-Fi hotspot → switch it on; it shows the network's name and password. On this computer, join that Wi-Fi network like any other (the computer's Wi-Fi menu).";
 
-const NOTES: &str = "Wireless debugging (Android 11 and newer) is a switch under Developer options on the phone; on some phones it does not run while the phone's hotspot is on or without a Wi-Fi network. Then use the older way below: connect the phone by cable once, switch it to a port with adb tcpip, then take the cable off. Some hotspots keep their devices apart from each other (client isolation) - it never blocks the phone itself, but a firewall setting can; if nothing answers, try the other way.";
+const NOTES: &str = "Wireless debugging (Android 11 and newer) is a switch under Developer options on the phone, and Android runs it only while the phone is a client of a Wi-Fi network: on the phone's own hotspot or Bluetooth network it does not run. Press \"Check Wireless debugging here\" (the Connection doctor) to see; only when nothing answers is the older, not encrypted way below offered. Some hotspots keep their devices apart from each other (client isolation) - it never blocks the phone itself, but a firewall setting can.";
 
 fn guide(ui: &mut Ui, title: &str, os: &str, text: &str) {
     let here = os.is_empty() || std::env::consts::OS == os;
@@ -734,6 +734,8 @@ pub fn start_connect(app: &mut App) {
         bt_addr: who.as_ref().and_then(|k| k.bt_addr.clone()),
         want_iface,
         slow: link == LinkKind::BluetoothNet,
+        tls_absent: false,
+        opted_in: false,
     };
     netlink::connect(
         &app.jobs,
@@ -815,9 +817,16 @@ fn tcpip_block(app: &mut App, ui: &mut Ui) {
         });
     let busy = app.wifi.busy.is_some();
     let port = app.wifi.tcpip_port;
+    let link = app
+        .netlink
+        .addr
+        .trim()
+        .parse::<Ipv4Addr>()
+        .map_or(LinkKind::BluetoothNet, |ip| link_for(app, ip).0);
+    let allowed = super::plainway::card(app, ui, link);
     if ui
         .add_enabled(
-            !busy,
+            !busy && allowed,
             egui::Button::new(format!("Switch to port {port} and connect")),
         )
         .clicked()
@@ -859,6 +868,8 @@ pub fn start_tcpip(app: &mut App) {
         bt_addr: None,
         want_iface,
         slow: link == LinkKind::BluetoothNet,
+        tls_absent: app.wifi.tls_absent.contains(&link),
+        opted_in: app.wifi.plain_optin.contains(&key.serial),
     };
     netlink::tcpip(
         &app.jobs,

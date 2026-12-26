@@ -23,6 +23,7 @@ pub mod detach;
 /// axross-shared's diag/diag.rs, copied (kit.lock); the log is logfile's.
 pub mod diag;
 pub mod display;
+pub mod doctor;
 pub mod editbuf;
 pub mod export;
 pub mod fastmode;
@@ -65,6 +66,7 @@ pub mod switches;
 pub mod term_session;
 pub mod texture;
 pub mod theme;
+pub mod tlsplan;
 pub mod tlsprobe;
 pub mod unlock;
 pub mod update;

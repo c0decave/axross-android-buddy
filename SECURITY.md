@@ -449,20 +449,60 @@ typed text, no file contents; the home folder is written as `~`.
   remembered phone.
 - **The companion's own key** is the authentication that works on any
   transport. The phone's companion holds an ECDSA key in the Android
-  Keystore; this program holds one per installation; at a pairing over a
-  cable or TLS a six-digit number is shown on both screens and confirmed
-  on both, and each side pins the other's public key. Every later session
+  Keystore; this program holds one per installation. At a pairing a
+  six-digit number is shown on both screens and confirmed on both, and
+  each side pins the other's public key. The number cannot be made equal by
+  something between the two (review net-2 R1): this program **commits**
+  to its nonce (a hash of it, its key and the session's two handshake
+  nonces) before it learns the phone's, and reveals it only after the phone
+  answered; the phone checks the reveal against the commitment before it
+  shows anything, and the number is a hash of the whole transcript. A
+  relay therefore has to fix everything it contributes to each side's
+  number before it can know that side's - a one-in-a-million chance a try,
+  and a pairing that is begun and walked away from, or cancelled before a
+  number is shown, counts as a failure: three in a row lock the phone's
+  door for ten minutes. Every later session
   runs an authenticated ECDH exchange signed by both keys over the whole
-  transcript, and everything after it is AES-256-GCM sealed (docs/
-  COMPANION.md, "Authenticated channel"). The companion's token alone
+  transcript - including a hash of the phone's `hello` as it was sent - and
+  everything after it is AES-256-GCM sealed (docs/COMPANION.md,
+  "Authenticated channel"). The companion's token alone
   proves nothing on a plaintext connection - `am startservice --es token`
   crosses it in the clear - which is why the older sentence "the
   companion's protocol authenticates" was wrong for `adb tcpip`: without a
-  pinned key it authenticates the token, not the phone. A phone with a
-  pinned key whose companion does not prove it is never talked to.
-  Not covered yet: ADB itself (files, the shell, installs, the PIN dialog's
-  `input`), and the helper jars of the fast mode and the views, which keep
-  their own sockets - they stay readable on a plaintext connection.
+  pinned key it authenticates the token, not the phone.
+  **What the pin does and does not refuse, exactly:** a session on a
+  transport that this program believes is a phone it holds a pin for - by
+  that phone's wireless-debugging name, by its remembered address, or by the
+  serial it claims, the first of them that has a pin - is asked for the
+  exchange *whatever the phone's hello says it offers*, is checked against
+  the pinned key, and is refused when the phone does not answer it, answers
+  with another key, or when the hello was changed on the way (it is part of
+  what both sides sign). If this program's own key cannot be read, that
+  phone is refused too, never talked to in the clear. A transport that is
+  *not* believed to be a pinned phone - a new address nobody remembers,
+  where a relay also edited the serial - is talked to as any companion is
+  and stays "not verified": it reaches no private tab until the user says
+  it is theirs (the "Is this your phone?" card). The phone, once paired,
+  serves only sealed sessions. What none of this protects: ADB itself
+  (files, the shell, installs, the PIN dialog's `input`), and the helper jars
+  of the fast mode and the views, which keep their own sockets - they stay
+  readable on a plaintext connection.
+- **Which signal says "TLS", and what it does not say** (review net-2 R2;
+  the AOSP sources are in docs/PHONE-NETWORK.md). The adb server's list
+  carries no transport type: `host:devices-l` has the serial, state,
+  product, model, device and transport id, and nothing else. This program
+  calls a transport encrypted when its serial is the server's own
+  mDNS-instance form, or when the server's mDNS lists the address as a
+  connect service **and** this program's own probe of the address got the
+  TLS upgrade (`STLS`) rather than the `AUTH` a plaintext port answers with.
+  An announcement alone is never enough: anyone on the network can announce
+  one for a plaintext port. And neither says *who* answered: the adb
+  server's TLS client accepts any certificate the phone shows
+  (`SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; })`), so
+  "encrypted" means encrypted to whoever answered. Over such a transport the
+  private tabs ask "Is this your phone?" first, unless this program
+  verified the phone (a known phone's checks) or the companion proved its
+  pinned key on it.
 - Over a Bluetooth network the phone's link-layer address (its Bluetooth
   address, shown by the neighbour table) is kept and held to; on any
   network the gateway's, the Wi-Fi's name and the prefix are kept as

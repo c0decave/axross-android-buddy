@@ -7,6 +7,35 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Network mode, review round 2 (the secure channel, TLS first, the connection doctor)
+
+- **Pairing cannot be forged by a relay (R1):** commit before reveal - this program sends a hash of its nonce,
+  the phone answers with its own, only then is the nonce revealed and checked before a number is shown; the
+  number covers the whole transcript. A test reproduces the review's 53,000-hash relay and shows it fails;
+  cancelled or unseen pairings count toward the phone's lockout. Both sides read `protocol/fixtures/secure.json`.
+- **"TLS" is no longer inferred from mDNS (R2):** an address is called TLS only after this program's own probe
+  of it got the TLS upgrade (`STLS`); the AOSP sources show the adb server tells nothing of a transport's type
+  and accepts any phone certificate - docs/PHONE-NETWORK.md says exactly which signal is used and why.
+- **No downgrade holes (R3):** a pinned phone is refused while this program's key cannot be read; the policy is
+  in place before the first frame; the exchange is asked for whatever the hello says and signs the hello's
+  hash; the phone serves only sealed sessions once paired and can forget the pairing from its own screen.
+  SECURITY.md says exactly what the pin does and does not refuse.
+- **Gates (R4):** Tools (bug report, quick switches), Network, Info and Health ask like the other private tabs;
+  an encrypted connection nothing verified asks "Is this your phone?"; the Messages tab's sealed word is its
+  own session's and what it still does over ADB (the Google Messages database, open-on-the-phone) and the other
+  Files pane are held by the same question, in the workers too; an acknowledgement belongs to its transport id.
+- **Smaller:** an unreadable key file is an error with a way out, never a silent new key (atomic create, a
+  back-off instead of a job per frame); a network without router address or name is "unknown" for the automatic
+  reconnect; a Bluetooth address that cannot be read fails closed; PowerShell is read per part, cached and
+  stands in for itself when it fails; the GUI-thread checker is green.
+- **TLS first (Part B):** on Android 11+ the older `adb tcpip` is never chosen - not at connect, not at
+  reconnect; it is offered only where TLS is proven impossible (Android 10-, or a phone's own network after a
+  check), with a per-phone opt-in and the honest warning; an opted-in phone is offered the switch back.
+- **The connection doctor (Part C):** per phone, the link, TLS's state, why not, and the next step as a button
+  or exact words, for every failure mode (server died, Wireless debugging off - with a watch that notices when
+  it comes on, a moved port, a lost pairing, mDNS (both backends), a firewall on Windows or macOS, client
+  isolation, a time-out); docs/PHONE-NETWORK.md has the AOSP findings with sources.
+
 ### Network mode, review round 1 (identity, encryption, authentication, time)
 
 - **Identity (N1, N2, N9, N12, N13):** a typed or announced address that claims a known phone's serial no

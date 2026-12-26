@@ -564,6 +564,29 @@ fn adb_tcpip_over_the_cable_once_then_the_phones_address() {
         a.netlink.detection.is_some()
     });
     g.app.wifi.tcpip_phone = g.app.selected.clone();
+    // TLS first: before a check on this link found no Wireless debugging
+    // listener, and with no opt-in, the worker does not switch the phone
+    netui::start_tcpip(&mut g.app);
+    g.until(Duration::from_secs(30), "the refusal", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.as_ref().is_some_and(|s| s.1)
+    });
+    assert!(
+        status(&g.app).contains("not yet shown impossible"),
+        "{}",
+        status(&g.app)
+    );
+    assert_eq!(f.tcpip_port(&p), None, "nothing was switched");
+    // the check found none (the doctor's reading), and the user opted in
+    g.app.wifi.tls_absent.insert(LinkKind::BluetoothNet);
+    netui::start_tcpip(&mut g.app);
+    g.until(Duration::from_secs(30), "the opt-in's refusal", |a| {
+        a.wifi.busy.is_none()
+            && a.wifi
+                .status
+                .as_ref()
+                .is_some_and(|s| s.1 && s.0.contains("opt-in"))
+    });
+    g.app.wifi.plain_optin.insert("R58M12345".into());
     netui::start_tcpip(&mut g.app);
     g.until(
         Duration::from_secs(60),

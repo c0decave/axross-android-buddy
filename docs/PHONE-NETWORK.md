@@ -10,8 +10,10 @@ identity checks, remembering a phone - is the [wireless debugging](PHONES.md#wir
 ## Contents
 
 [What buddy does and what you do](#what-buddy-does-and-what-you-do) · [Steps](#steps) ·
-[Detection](#detection) · [Connecting](#connecting) · [A slow link](#a-slow-link) ·
-[When it does not work](#when-it-does-not-work) · [Every feature on every link](#every-feature-on-every-link)
+[Detection](#detection) · [Connecting](#connecting) · [TLS first](#tls-first) ·
+[What Wireless debugging needs](#what-wireless-debugging-needs-aosp) · [The connection doctor](#the-connection-doctor) ·
+[A slow link](#a-slow-link) · [When it does not work](#when-it-does-not-work) ·
+[Every feature on every link](#every-feature-on-every-link)
 
 ## What buddy does and what you do
 
@@ -20,7 +22,7 @@ identity checks, remembering a phone - is the [wireless debugging](PHONES.md#wir
 | Switch Bluetooth tethering (or the hotspot) on, on the phone. | Nothing: it never switches tethering, joins a network, changes a route or touches either side's network settings. |
 | Pair the phone with the computer and join its network (or its Wi-Fi). | Reads the computer's own interface and route tables once a time **Detect phone network** is pressed (and when the tab opens, and once when a network phone appears): read-only, on a worker, nothing sent. |
 | Press **Connect** (and pair once, on Android 11+, with the pairing code). | Offers what it found with the reasons; fills in the phone's address; checks the route; connects through the adb server; checks it is the phone as any wireless phone is; remembers it by its ID. |
-| Press **Switch to port 5555 and connect** (a phone without Wireless debugging, on the cable once). | `adb tcpip`, then the connect at the phone's address on that network. |
+| Press **Switch to port 5555 and connect** (only where TLS is proven impossible, with your opt-in, on the cable once). | `adb tcpip`, then the connect at the phone's address on that network. |
 
 Nothing connects by itself because a network looked right: detection only **offers**.
 
@@ -40,8 +42,10 @@ The tab has them per system, with the one for this computer open. In short:
      some devices - use the hotspot then).
 3. **Computer, hotspot:** join the phone's Wi-Fi network like any other.
 4. **Buddy:** *Connect over Wi-Fi… → No shared Wi-Fi? → Detect phone network → Connect.* On Android 11+,
-   switch **Wireless debugging** on and pair once with the pairing code (the button fills the address in),
-   then connect with the port the Wireless debugging screen shows.
+   Wireless debugging needs the phone to be on a Wi-Fi network (see [below](#what-wireless-debugging-needs-aosp)):
+   switch it on and pair once with the pairing code (the button fills the address in), then connect with the
+   port the Wireless debugging screen shows. On the phone's own hotspot or Bluetooth network it usually does
+   not run: the **Connection doctor** checks and says what is possible.
 
 ## Detection
 
@@ -72,12 +76,15 @@ What it says:
 
 - **The route is checked first:** "no route to 192.168.44.1: this computer is not on the phone's network"
   - or: the address would be reached through the ordinary network, not the phone's.
-- **Android 11+:** Wireless debugging works on the tethered network as on Wi-Fi. The server's mDNS is used
-  if it sees the phone on that network (its service name gives the serial to expect); else the port you
-  type; else 5555.
-- **Older phones:** `adb tcpip` over the cable once (the computer on the phone's network at the same
-  time), then the phone's address. The same checks follow: its serial and the hash of its Android ID
-  (taken over the cable) must come back.
+- **Android 11+:** Wireless debugging (TLS) - **never `adb tcpip` while that can run.** Where the phone is a
+  client of the Wi-Fi network this computer is on, it is the way. On the phone's own hotspot or Bluetooth
+  network Android does not run it (see [below](#what-wireless-debugging-needs-aosp)): if the phone is *also*
+  on a Wi-Fi network it may listen on the tethered network as well, and the doctor looks for it (the server's
+  mDNS if it sees the phone there, else the port you type).
+- **Older phones, or a link where Wireless debugging cannot run:** `adb tcpip` over the cable once (the
+  computer on the phone's network at the same time), then the phone's address - offered only after
+  [TLS is proven impossible](#tls-first), with your opt-in for that phone. The same checks follow: its serial
+  and the hash of its Android ID (taken over the cable) must come back.
 - **Identity** is the Wi-Fi code's: remembered by ID/serial, never by address; a phone at a remembered
   address must have the remembered serial *and* the remembered Android ID (a hash is kept, never the ID);
   "unauthorized" is never the known phone. A typed address, or one a name announced on the network gave, is
@@ -91,16 +98,132 @@ What it says:
   the same numbers in a café or on another phone's hotspot (every Android hotspot is 192.168.43.0/24) are
   not it. A click on *Connect* can override. **On a Bluetooth network the phone's Bluetooth address**
   (the neighbour table's, which the Bluetooth pairing authenticates) is kept and held to.
-- **Encryption:** the connection is called Wireless debugging (TLS) only when something proves it - the
-  server's service name, or its mDNS announcing that address as a connect service - and **plaintext
-  otherwise** (the adb server's list does not tell `adb tcpip`'s `ip:port` from Wireless debugging's). A
-  plaintext connection says "not encrypted" in every header and list, and the tabs that carry private
-  data - the screen and typing, Messages, Files, Backup, Apps and installs, the shell, Logcat, the modem,
-  Companion - ask once per phone and session before they open (Messages go through the companion's
-  sealed channel without asking once its key is paired). Everything sent over it (files, typed text, an
-  unlock PIN) can be read on the network. Bluetooth tethering is a link between your computer and the
-  phone only; a hotspot is shared with whoever has its password. The unlock dialog asks before a PIN goes
-  over it. TLS hides the traffic and keeps a stranger out; it does not prove the other end is your phone.
+- **Encryption:** a connection is called Wireless debugging (TLS) when its name is the server's own
+  mDNS form, or when the server's mDNS lists its address as a connect service **and** this program's own
+  probe of the address gets the TLS upgrade (`STLS`, as the adb server reads it - a plaintext port answers
+  `AUTH`). An announcement alone is never taken for it: mDNS is not authenticated. **Plaintext otherwise** (the
+  adb server's list does not tell `adb tcpip`'s `ip:port` from Wireless debugging's). A plaintext
+  connection says "not encrypted" in every header and list, and the tabs that carry private data - the
+  screen and typing, Messages, Files, Backup, Apps and installs, the shell, Logcat, the modem, Companion,
+  **and** the bug report and quick switches (Tools), Network, Device info and Health - ask once per phone and
+  session before they open. An encrypted connection that nothing has verified asks too ("Is this your
+  phone?"): the adb server's TLS client accepts any certificate, so encrypted means encrypted to whoever
+  answered. Messages go through the companion's sealed channel without asking once its key is paired - but
+  what the tab still does over ADB itself (reading Google Messages' database, opening a conversation on the
+  phone) is held by the same question, in the workers too (`linkgate`), and so is the other pane of Files.
+  Everything sent over plaintext (files, typed text, an unlock PIN) can be read on the network. Bluetooth
+  tethering is a link between your computer and the phone only; a hotspot is shared with whoever has its
+  password. The unlock dialog asks before a PIN goes over it. TLS hides the traffic and keeps a stranger
+  out; it does not prove the other end is your phone.
+
+## TLS first
+
+The rule: **Wireless debugging (TLS) is the way on Android 11 and newer; the older `adb tcpip` (not
+encrypted) is a last resort** - never chosen by this program on its own, at connect or at reconnect, while
+TLS can run. Offered only when TLS is *proven* impossible:
+
+| Case | Plaintext |
+|---|---|
+| Android 11+ (API 30+), the phone on Wi-Fi | **Never.** The Older-phones tab says what to do instead. |
+| Android 10 and older (API 29-) | Offered, with the phone's own opt-in and the warning. |
+| Android 11+, the phone's own network (hotspot, Bluetooth) | Offered only after the *Check Wireless debugging here* reading of the doctor found no TLS listener on that link, then with the opt-in and the warning. |
+| A phone remembered as `adb tcpip` | Not reconnected by itself unless it was opted in **and** TLS cannot run on the link it is on now; the Known tab says why and how. A click on *Connect* still works (with the "not encrypted" marks). |
+| An opted-in phone that can now use TLS (on Wi-Fi, Android 11+) | The Known tab **proposes the switch** to Wireless debugging. |
+
+The check is made twice: by the window before the click, and by the worker before it sends `adb tcpip`
+(`tlsplan`). The opt-in is per phone, with the honest warning; it is dropped when the phone is connected
+by TLS.
+
+## What Wireless debugging needs (AOSP)
+
+Read from the Android sources (the mirrors named; versions: the platform's `android-11.0.0_r1`, where it
+began, and the current development branch):
+
+- **Android 11 (API 30) is the first** with Wireless debugging; before it there is only `adb tcpip`.
+  [`AdbDebuggingManager.java`](https://raw.githubusercontent.com/aosp-mirror/platform_frameworks_base/android-11.0.0_r1/services/core/java/com/android/server/adb/AdbDebuggingManager.java)
+- **Wi-Fi client only.** `MSG_ADBDWIFI_ENABLE` calls `getCurrentWifiApInfo()`, which needs a connected Wi-Fi
+  network (`WifiInfo.getNetworkId() != -1`) with a BSSID, and asks the user to trust that network (the
+  *Allow wireless debugging on this network?* dialog, kept per BSSID). It registers for
+  `WIFI_STATE_CHANGED_ACTION` and `NETWORK_STATE_CHANGED_ACTION` and **switches Wireless debugging off**
+  when Wi-Fi is turned off, the network disconnects, or the BSSID changes. A phone that *provides* a
+  network - its hotspot, Bluetooth tethering - is not a Wi-Fi client of anything, so it does not run
+  there; this is design, not a bug of one make. (Ethernet is a known gap in the current source:
+  `TODO(b/373819573): Consider how to handle Ethernet for wireless debugging`.)
+  When the phone *is* a client of a trusted Wi-Fi, adbd listens on `INADDR_ANY`
+  ([`daemon/adb_wifi.cpp`](https://raw.githubusercontent.com/aosp-mirror/platform_system_core/android-11.0.0_r1/adb/daemon/adb_wifi.cpp),
+  `network_inaddr_any_server`), so the same port also answers on an address of another interface - the
+  tethered one - which is why the doctor probes there too.
+- **The port is the system's.** The TLS server asks for port 0; the kernel picks one, adbd puts it in
+  `service.adb.tls.port`, and `AdbConnectionPortPoller` (up to ten seconds) reads it to publish the mDNS
+  service. A new port every time Wireless debugging is switched on, adbd restarts, or the phone restarts.
+  This is why a remembered `ip:port` goes stale and mDNS is the way to find it.
+- **Pairing.** Pairing code or QR: a SPAKE2 exchange authenticated by the six-digit code (or the QR's
+  password); the host's key goes into the phone's `adb_keys` and the phone's GUID into the host's
+  `adb_known_hosts.pb` ([`client/adb_wifi.cpp`](https://raw.githubusercontent.com/aosp-mirror/platform_system_core/android-11.0.0_r1/adb/client/adb_wifi.cpp)).
+  It lasts until revoked (Developer options → Wireless debugging → Paired devices → Forget, or *Revoke USB
+  debugging authorizations*); a key not used for the period of `Settings.Global.ADB_ALLOWED_CONNECTION_TIME`
+  (the "Disable adb authorization timeout" option's setting, a week by default on phones that have it) is
+  dropped by `AdbKeyStore`. A phone that was reset or re-imaged has no pairing: pair again.
+- **The TLS handshake.** TLS 1.3, the host's certificate made from its adb key. The phone verifies the host
+  against the keys it paired (`adbd_tls_verify_cert`). **The host accepts any certificate the phone shows**
+  (`tls_->SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; })`,
+  [`transport.cpp`](https://raw.githubusercontent.com/aosp-mirror/platform_system_core/android-11.0.0_r1/adb/transport.cpp);
+  unchanged in the current branch): the adb server does not pin the phone. So "TLS" is *encrypted*, and
+  *authenticated for the phone's side only* - the companion's key is what authenticates the phone.
+  After the handshake the client peeks a byte to learn whether the phone rejected its certificate.
+- **TLS or plain is the phone's first word.** The host sends `CNXN`; Wireless debugging's listener answers
+  `STLS` (`A_STLS`), the legacy `adb tcpip` listener answers `AUTH` (`handle_new_connection` in
+  [`adb.cpp`](https://raw.githubusercontent.com/aosp-mirror/platform_system_core/android-11.0.0_r1/adb/adb.cpp)).
+  `atransport::use_tls` is set from it and is **not** exposed by any host service. This program probes the
+  same way (`src/tlsprobe.rs`).
+- **What the server tells.** `host:devices-l` lists serial, state, `product:`, `model:`, `device:` and
+  `transport_id:` ([`transport.cpp`](https://raw.githubusercontent.com/aosp-mirror/platform_system_core/android-11.0.0_r1/adb/transport.cpp),
+  `append_transport`) - nothing of the transport's kind. `adb host-features` lists the *server's* features
+  (`libusb`, ...). A transport's serial is `ip:port`, **except** that the server, when it connects by an
+  mDNS instance name (its own auto-connect of an instance whose GUID is in `adb_known_hosts`, or `adb connect
+  <instance>._adb-tls-connect._tcp`), names it `<instance>._adb-tls-connect._tcp`
+  ([`socket_spec.cpp`](https://raw.githubusercontent.com/GrapheneOS/platform_packages_modules_adb/17/socket_spec.cpp),
+  `socket_spec_connect`, `mdns_get_connect_service_info`). An attacker can announce an instance name too: the
+  name is **not proof of who answered** (see the SECURITY notes).
+- **The server's mDNS backends** ([`client/mdns_utils.cpp`](https://raw.githubusercontent.com/GrapheneOS/platform_packages_modules_adb/17/client/mdns_utils.cpp),
+  [`docs/user/adb.1.md`](https://raw.githubusercontent.com/GrapheneOS/platform_packages_modules_adb/17/docs/user/adb.1.md)):
+  `ADB_MDNS=0` turns mDNS off; `ADB_MDNS_OPENSCREEN=1` selects the server's own (openscreen), `=0` the
+  system's Bonjour (mdnsResponder - on Linux Avahi's compatibility layer); not set: the build's default
+  (Bonjour on older platform-tools, the server's own on newer ones). `ADB_MDNS_AUTO_CONNECT` lists the service
+  types it connects by itself (default `adb-tls-connect`). The doctor offers a restart with either backend.
+  Platform-tools older than 30 have no mDNS and no pairing at all (the fake models it: `MdnsMode::Unknown`).
+- **Client isolation and firewalls** are not Android's: a router with AP/client isolation drops
+  Wi-Fi-to-Wi-Fi traffic; a host firewall (Windows Defender Firewall, the macOS application firewall) drops
+  the mDNS answers (UDP 5353) the server waits for. Both show as "the router answers, the phone does not" /
+  "mDNS sees nothing, the address works" - the doctor tells them apart and gives the exact steps.
+
+## The connection doctor
+
+*Connect over Wi-Fi… → Connection doctor* (or a known phone's **Connection doctor** button): for the phone
+chosen - a remembered one, or an address typed - it reads, on a worker, the adb server (alive?), its mDNS
+(working? which services?), a probe of the phone's last or typed address and of its announced one
+(`STLS`, `AUTH`, refused, no answer), the router (does it answer?), and the link kind - and shows:
+
+**Link** · **Encrypted connection (TLS)**: *working / can be connected now / cannot run here / not working
+yet* · **why** · **Next**: one or more buttons or exact instructions. Every outcome has at least one; a test
+runs every combination of the facts (more than ten thousand) and asserts it.
+
+| Failure | How it is detected | Next step | Test |
+|---|---|---|---|
+| The adb server died or hangs | `host:version` fails | **Start the adb server again** (stops a stuck one, starts it); the reading retries by itself with pauses of 2, 4, 8, 16, 30 s | `a_dead_adb_server_is_diagnosed_and_retried_with_growing_pauses` |
+| Android 10 or older | the phone's API level < 30 | the older way, with opt-in; or the cable | `every_failure_mode_shows_a_button_or_exact_words` |
+| The phone's own network (hotspot, Bluetooth) | the link kind, no TLS listener found | why (Wi-Fi client only), the *Check here* button, the phone on Wi-Fi; after the check, the older way (opt-in) | `a_phones_own_network_says_why...` |
+| Wireless debugging off | the remembered address refuses, nothing announced | the exact menu path, **Watch for it** (reads with growing pauses and offers the connect as soon as the phone announces itself), the address by hand | `wireless_debugging_off_is_noticed_when_it_comes_on` |
+| The port changed (toggle, restart) | the remembered port refuses, mDNS lists another | **Connect to ip:newport** | `a_port_that_moved_is_found_by_mdns...` |
+| Pairing lost or expired | the connect said "failed to authenticate" (and the like) | **Pair again**, and the phone's menu path | `a_lost_pairing_is_diagnosed...` |
+| mDNS does not work | `host:mdns:check` says so | **restart with openscreen**, **restart with the system's mDNS**, the address by hand (and the firewall words on Windows/macOS) | `mdns_that_does_not_work_offers_both_backends_and_the_address` |
+| A firewall blocks mDNS (Windows, macOS) | mDNS lists nothing, the address answers `STLS` | **Connect to ip:port**, and the exact steps: Windows (Firewall → allow adb.exe; `netsh advfirewall firewall add rule ... UDP 5353 ...`), macOS (Firewall options; `socketfilterfw --add/--unblockapp`) | `the_exact_words_of_the_firewall_and_the_phones_menu_are_on_screen` |
+| Client isolation | the router answers, the phone does not | the router's AP/client isolation setting, **Use the phone's hotspot instead** | `client_isolation_is_told_from_a_router_that_is_down...` |
+| Not on that network | neither the phone nor the router answers | join the network | (same test) |
+| A time-out | the connect timed out, nothing else shows | **Try again now** (the pauses grow), restart the server, wake the phone | `every_failure_mode...` |
+| A pairing dialog is open on the phone | a pairing service in mDNS | **Pair now** | `every_failure_mode...` |
+
+Plaintext appears in this list only as the last line of the two "cannot run" rows.
 
 ## A slow link
 
@@ -137,8 +260,8 @@ Bluetooth tethering manages about 1-3 Mbit/s.
 | "No phone network found" | The computer is not on a Bluetooth network or a hotspot (as far as it can tell): do the steps, Detect again. |
 | "…is a Bluetooth network adapter without an IPv4 address" / "only 169.254.x.x" | The adapter exists but the phone's DHCP did not answer: tethering is off on the phone or the network was not joined. |
 | "no route to …: not on the phone's network" | The address is not behind the phone's interface (not joined any more). |
-| "nothing listens at that port … Wireless debugging is off" | The phone answered "refused": Wireless debugging is off, or the port is not the one it shows now (it changes). Or `adb tcpip` was not done / the phone restarted. |
-| "Nothing answered … client isolation" | A timeout. Check the address and that Wireless debugging is on. Some hotspots isolate their devices or filter tethered traffic; some phones' Wireless debugging does not run while the hotspot is on or without a Wi-Fi network - use `adb tcpip` once over the cable. Over Bluetooth the link may just have dropped. |
+| "nothing listens at that port … Wireless debugging is off" | The phone answered "refused": Wireless debugging is off, or the port is not the one it shows now (it changes). Or `adb tcpip` was not done / the phone restarted. The **Connection doctor** tells which. |
+| "Nothing answered … client isolation" | A timeout. The **Connection doctor** reads the router and the phone's address and says whether it is client isolation, no route, or a phone that sleeps - each with its next step. Over Bluetooth the link may just have dropped. |
 | "another phone answers…", "does not accept this computer's key", "does not give the Android ID remembered" | The identity checks; the transport is let go again. |
 | "Needs a USB cable" | See below. |
 
@@ -159,7 +282,7 @@ link yet.**
 | Backup and restore, exports, call log | works | works | works | slow: a line before | yes (a 2,000-message restore) |
 | Apps: list, uninstall, install, Fetch APK | works | works | works | slow: a line before install | yes (Fetch APK with the real times) |
 | Terminal (PTY), shell, App shell | works | works | works | works (each key a round trip) | yes (PTY) |
-| Logcat, Device info, Network, Certificates, Health | works | works | works | works (large dumps slow) | yes (info, shell) |
+| Logcat, Device info, Network, Certificates, Health | works | works | works | works (large dumps slow); each asks first on a connection that is not encrypted or not verified | Device info and the shell only; Logcat, Network, Certificates and Health by reading |
 | Messages, messengers, calls, contacts (companion) | works | works | works | works (small calls) | by reading |
 | Screen: companion live view (JPEG, H.264) | works | works | works | slow: starts small | yes |
 | Screen: ADB fast mode (60 fps helper) | works | works | works | not suited: warns, adapts down | by reading |
@@ -180,8 +303,8 @@ have no network, so the phone would leave and nothing could bring it back.
 
 ## Not verified on real hardware
 
-- That a phone's Wireless debugging runs on a Bluetooth or hotspot network at all (it depends on the
-  make and Android version - the older `adb tcpip` way is the fallback).
+- That a phone that is on Wi-Fi *and* on a Bluetooth or hotspot network listens for Wireless debugging on
+  the tethered address too (the source says it listens on every interface; no phone was tried).
 - Whether mDNS crosses a Bluetooth PAN or a hotspot (the port is typed otherwise).
 - The real round trip and throughput of a Bluetooth link, and the thresholds' fit.
 - Windows and macOS: the parsers are tested against recorded layouts, not against machines.

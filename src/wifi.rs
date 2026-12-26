@@ -107,6 +107,14 @@ pub struct KnownPhone {
     /// authenticated by the pairing): a device that answers on a Bluetooth
     /// network with another one is not it (review net-1 N4).
     pub bt_addr: Option<String>,
+    /// The phone's Android API level, as last read (30 is Android 11, the
+    /// first with Wireless debugging): what decides whether plaintext may
+    /// ever be offered for it ([`crate::tlsplan`]).
+    pub sdk: Option<u32>,
+    /// The user opted this phone in to `adb tcpip` (not encrypted), with the
+    /// warning, because TLS was proven impossible for it. Without it a
+    /// `tcpip` phone is never reconnected by itself: TLS is first.
+    pub plain_ok: bool,
 }
 
 /// The most networks kept per phone.
@@ -148,6 +156,7 @@ impl KnownPhone {
                 .bt_addr
                 .as_deref()
                 .is_none_or(|a| crate::hostnet::clean_mac(a).as_deref() == Some(a))
+            && self.sdk.is_none_or(|s| (1..=200).contains(&s))
     }
 
     /// What a connect to this phone is held to. `by_click`: the user asked
@@ -296,6 +305,8 @@ pub struct Reached {
     /// Its Bluetooth address, when the network is a Bluetooth one and the
     /// system's neighbour table shows the peer's.
     pub bt_addr: Option<String>,
+    /// Its Android API level, where it was read.
+    pub sdk: Option<u32>,
 }
 
 /// What every refusal of "this is not the phone remembered" starts with
@@ -357,6 +368,122 @@ pub enum WifiEvent {
         key: DeviceKey,
         rssi: Option<i32>,
     },
+    /// What the connection doctor found out ([`crate::doctor`]).
+    Doctor {
+        seq: u64,
+        facts: Box<crate::doctor::Facts>,
+    },
+    /// A USB phone's Android API level (what decides whether plaintext may
+    /// be offered for it: [`crate::tlsplan`]).
+    Sdk {
+        serial: String,
+        sdk: Option<u32>,
+    },
+    /// The adb server stopped and started again (the doctor's button).
+    ServerRestarted {
+        result: Result<String, String>,
+    },
+}
+
+/// Reads the Android API level of a USB phone.
+pub fn read_sdk(jobs: &Jobs, adb: Adb, key: DeviceKey) {
+    let aborted = key.serial.clone();
+    jobs.spawn_or(
+        "wifi-sdk",
+        move |jobs| {
+            let t = Transport {
+                serial: key.serial.clone(),
+                transport_id: key.transport_id,
+            };
+            let ctl = Ctl::timeout(Duration::from_secs(8));
+            let sdk = Device::open(&adb, &t, &ctl)
+                .ok()
+                .and_then(|d| buddy_device::info::props(&d, &["ro.build.version.sdk"]).ok())
+                .and_then(|mut v| v.pop())
+                .and_then(|(_, v)| v.trim().parse::<u32>().ok());
+            send(
+                jobs,
+                WifiEvent::Sdk {
+                    serial: key.serial,
+                    sdk,
+                },
+                None,
+            );
+        },
+        move |jobs| {
+            jobs.post(Event::Wifi(WifiEvent::Sdk {
+                serial: aborted,
+                sdk: None,
+            }));
+        },
+    );
+}
+
+/// The connection doctor's reading ([`crate::doctor::collect`]).
+pub fn doctor(jobs: &Jobs, adb: Adb, seq: u64, input: crate::doctor::Input, cancel: Cancel) {
+    jobs.spawn_or(
+        "wifi-doctor",
+        move |jobs| {
+            let facts = Box::new(crate::doctor::collect(&adb, &input, &cancel));
+            send(jobs, WifiEvent::Doctor { seq, facts }, Some(&cancel));
+        },
+        move |jobs| {
+            let mut f = crate::doctor::Facts::blank();
+            f.server_error = Some("the reading ended by an internal error".into());
+            jobs.post(Event::Wifi(WifiEvent::Doctor {
+                seq,
+                facts: Box::new(f),
+            }));
+        },
+    );
+}
+
+/// The adb server stopped and started again, with the mDNS backend asked
+/// for (or none: as it was). The Hub's own restart is held off meanwhile.
+pub fn restart_server(
+    jobs: &Jobs,
+    adb: Adb,
+    start: crate::adbstart::Shared,
+    backend: Option<crate::doctor::MdnsBackend>,
+) {
+    jobs.spawn_or(
+        "wifi-restart-server",
+        move |jobs| {
+            let cfg = start.get();
+            let cancel = Cancel::new();
+            let envs: Vec<(&str, &str)> = backend.map(|b| b.env()).into_iter().collect();
+            // (the Hub starts a server by itself when none answers: not now)
+            start.set(false, cfg.path.clone());
+            let result = match crate::adbstart::locate_bounded(
+                cfg.path.as_deref(),
+                &cancel,
+                Duration::from_secs(5),
+            ) {
+                crate::adbstart::Located::Found(p) => {
+                    match crate::adbstart::restart_with_env(
+                        &p,
+                        &adb.server,
+                        &cancel,
+                        Duration::from_secs(15),
+                        &envs,
+                    ) {
+                        crate::adbstart::Outcome::Started(v) | crate::adbstart::Outcome::Running(v) => {
+                            Ok(format!("the adb server runs again (protocol {v})"))
+                        }
+                        o => Err(format!("{o:?}")),
+                    }
+                }
+                _ => Err("the adb program was not found: set its path in the settings, or run `adb start-server` yourself".to_owned()),
+            };
+            start.set(cfg.enabled, cfg.path);
+            send(jobs, WifiEvent::ServerRestarted { result }, None);
+        },
+        move |jobs| {
+            jobs.post(Event::Wifi(WifiEvent::ServerRestarted {
+                result: Err("the restart ended by an internal error".into()),
+            }));
+        },
+    );
 }
 
 fn send(jobs: &Jobs, ev: WifiEvent, cancel: Option<&Cancel>) -> bool {
@@ -677,6 +804,7 @@ fn reached(
             tls: tls_of(adb, serial, addr, cancel),
             net: None,
             bt_addr: None,
+            sdk: None,
             serial: serial.to_owned(),
             hw_serial: None,
             proof: None,
@@ -688,9 +816,18 @@ fn reached(
     }
     let ctl = Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel);
     let dev = Device::open(adb, &entry.transport(), &ctl).map_err(|e| e.to_string())?;
-    let p = buddy_device::info::props(&dev, &["ro.serialno", "ro.product.model"])
-        .map_err(|e| e.to_string())?;
+    let p = buddy_device::info::props(
+        &dev,
+        &["ro.serialno", "ro.product.model", "ro.build.version.sdk"],
+    )
+    .map_err(|e| e.to_string())?;
     let hw = p[0].1.trim().to_owned();
+    let sdk = p[2]
+        .1
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|s| (1..=200).contains(s));
     // (an empty answer is no answer: a look-alike that says nothing does
     // not pass - review wifi F1)
     if let Some(want) = expect
@@ -762,6 +899,7 @@ fn reached(
         checked: proof.is_some() && now.is_some() && !hw.is_empty(),
         tls: tls_of(adb, serial, addr, cancel),
         proof: now,
+        sdk,
         serial: serial.to_owned(),
         hw_serial: (!hw.is_empty()).then_some(hw),
         model: buddy_adb::text::clean_line(p[1].1.trim(), 40),
@@ -930,16 +1068,48 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
             );
         }
     }
+    // TLS first, also on a reconnect (review net-2 Part B): a phone that
+    // was reached with adb tcpip (not encrypted) is not connected again by
+    // itself unless it was opted in AND TLS cannot run on the link it is on
+    // now. Otherwise the user is told what to do - a click on Connect still
+    // works, with the plaintext marks.
+    if k.tcpip && buddy_adb::wifi::guid_of_serial(&addr).is_none() {
+        let link = crate::netlink::detect::analyze(&net)
+            .kind_of(match ip {
+                std::net::IpAddr::V4(v4) => v4,
+                std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
+            })
+            .unwrap_or(crate::netlink::detect::LinkKind::Wifi);
+        let plan = crate::tlsplan::plan(k.sdk, link, true);
+        if !(k.plain_ok && plan.plain_allowed()) {
+            return Err(format!(
+                "this phone was reached with adb tcpip (not encrypted) and is not connected again by itself: {} - or click Connect to use the old way once",
+                match plan {
+                    crate::tlsplan::Plan::TlsRequired { .. } =>
+                        "Wireless debugging can run here, and it is the way (Known phones → the phone's row says how)",
+                    _ => "the old way needs your opt-in for this phone first (Known phones)",
+                }
+            ));
+        }
+    }
     connect_checked(adb, &addr, &k.expect(false), cancel)
 }
 
 /// The classic `adb tcpip` for a phone on USB: its Wi-Fi address read,
 /// `tcpip:<port>`, then connected (adbd restarts first).
-pub fn tcpip(jobs: &Jobs, adb: Adb, seq: u64, key: DeviceKey, port: u16, cancel: Cancel) {
+pub fn tcpip(
+    jobs: &Jobs,
+    adb: Adb,
+    seq: u64,
+    key: DeviceKey,
+    port: u16,
+    opted_in: bool,
+    cancel: Cancel,
+) {
     jobs.spawn_or(
         "wifi-tcpip",
         move |jobs| {
-            let result = tcpip_now(&adb, &key, port, &cancel);
+            let result = tcpip_now(&adb, &key, port, opted_in, &cancel);
             if let Err(e) = &result {
                 log::info!("wifi: adb tcpip not done: {e}");
             }
@@ -955,17 +1125,31 @@ pub fn tcpip(jobs: &Jobs, adb: Adb, seq: u64, key: DeviceKey, port: u16, cancel:
 }
 
 // gui-worker: called from the wifi-tcpip job only
-fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16, cancel: &Cancel) -> Result<Reached, String> {
+fn tcpip_now(
+    adb: &Adb,
+    key: &DeviceKey,
+    port: u16,
+    opted_in: bool,
+    cancel: &Cancel,
+) -> Result<Reached, String> {
     let t = Transport {
         serial: key.serial.clone(),
         transport_id: key.transport_id,
     };
     let ctl = Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel);
     let dev = Device::open(adb, &t, &ctl).map_err(|e| e.to_string())?;
-    let hw = buddy_device::info::props(&dev, &["ro.serialno"])
-        .map_err(|e| e.to_string())?
-        .remove(0)
-        .1;
+    let mut p = buddy_device::info::props(&dev, &["ro.serialno", "ro.build.version.sdk"])
+        .map_err(|e| e.to_string())?;
+    let sdk = p.remove(1).1.trim().parse::<u32>().ok();
+    let hw = p.remove(0).1;
+    // (TLS first, in the worker too: the window asked the same before the
+    // click - review net-2 Part B)
+    if let Some(why) = crate::tlsplan::refusal(
+        &crate::tlsplan::plan(sdk, crate::netlink::detect::LinkKind::Wifi, false),
+        opted_in,
+    ) {
+        return Err(why);
+    }
     // (read over the cable, which is the user's own: what the network
     // phone has to give back)
     let proof = dev.android_id.as_deref().and_then(proof_of);

@@ -100,20 +100,28 @@ once it is paired:
 - **The phone's key** lives in the Android Keystore (ECDSA P-256; StrongBox where the phone has it) and
   never leaves it. **This program's key** is one per installation, `companion-key.pk8` beside the settings
   (0600, like ADB's own key). Only public keys are exchanged and kept.
-- **Pairing** (Companion tab → *Authenticated channel* → *Pair the companion's key*), once, over a cable or
-  Wireless debugging - it is refused on a plaintext connection: the phone shows a six-digit number and so
-  does this window; you compare them, say *They match* here and on the phone's notification. Each side then
-  keeps the other's public key (this program: `companion_pins` in the settings; the phone: its private
-  preferences). A relay in the middle would have to give each side a key of its own, so the numbers would
-  differ. Three pairings that end in no or silence lock the phone's door for ten minutes.
+- **Pairing** (Companion tab → *Authenticated channel* → *Pair the companion's key*), once, on any
+  connection - it is safe on a plaintext one too, because the two numbers cannot be made equal by a relay: this
+  program **commits** to its nonce before it learns the phone's and reveals it after, the phone checks the
+  reveal before it shows anything, and the number covers the whole transcript. The phone shows a six-digit
+  number and so does this window; you compare them, say *They match* here and on the phone's notification.
+  Each side then keeps the other's public key (this program: `companion_pins` in the settings; the phone: its
+  private preferences). Three pairings in a row that did not end in two yes (a no, silence, a cancel) lock the
+  phone's door for ten minutes. A phone that is paired already is paired again only after you tapped *Forget
+  the paired computer* in the companion app on the phone (the way out when this computer's key was lost).
 - **Every session** of a phone that has a pinned key then runs an authenticated key exchange (ECDH P-256,
   signed by both keys over the whole transcript: both handshake nonces, both ephemeral keys, a fresh
   challenge, both public keys) and every later frame is AES-256-GCM sealed under a counter nonce. A
   listener sees lengths; a relay cannot sign; a replayed or changed frame ends the session. Nothing else
   changes for you: Messages, the live view through the companion and what you type through it go over it
   unchanged.
-- **No downgrade.** A phone whose key is pinned is never talked to without the proof - not when its
-  companion stops offering the exchange, not when another key answers. Reinstalled companion: pair again.
+- **No downgrade.** A phone this program believes a transport to be - by its name, its remembered address or
+  the serial it claims - and holds a pin for is asked for the exchange whatever its hello says, and is never
+  talked to without the proof: not when its companion stops offering the exchange, not when another key
+  answers, not when the hello was changed on the way (it is signed), not while this program's own key cannot
+  be read (a message in the Companion tab says so, with the way out). A transport nothing says is a pinned
+  phone stays "not verified" and reaches no private tab until you say it is yours. The phone itself, once paired,
+  serves only sealed sessions. Reinstalled companion: pair again.
 - **A transport whose companion proved the pinned key is verified**: the one thing here that is an
   authentication of the phone, not a consistency check (serial and Android ID are, [PHONES](PHONES.md#wireless)).
   Messages then open without the "not encrypted" question.
@@ -121,4 +129,4 @@ once it is paired:
   readable on a plaintext connection, and so do the fast mode's and the views' helper jars, which run on
   sockets of their own: those tabs keep asking first. Needs a companion with the exchange (companion
   branch `net1-secure-channel`, not released; Android 8+). Written from `protocol/fixtures/secure.json`,
-  which both programs compute.
+  which both programs read and compute.

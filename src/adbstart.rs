@@ -285,11 +285,40 @@ pub fn ensure_at(adb: &Path, server: &Server, cancel: &Cancel, deadline: Duratio
     if cancel.is_cancelled() {
         return Outcome::Cancelled;
     }
-    run_start(adb, server, cancel, deadline)
+    run_start(adb, server, cancel, deadline, &[])
+}
+
+/// The server stopped (`host:kill`) and started again with `envs` in its
+/// environment - the mDNS backend the doctor asks for. Only a server on
+/// 127.0.0.1, only one this program may start.
+// gui-worker: the doctor's job
+pub fn restart_with_env(
+    adb: &Path,
+    server: &Server,
+    cancel: &Cancel,
+    deadline: Duration,
+    envs: &[(&str, &str)],
+) -> Outcome {
+    if server.addr.ip() != std::net::Ipv4Addr::LOCALHOST {
+        return Outcome::Disabled;
+    }
+    let ctl = Ctl::timeout(Duration::from_secs(3)).with_cancel(cancel);
+    let _ = Adb::new(server.clone()).kill_server(&ctl);
+    let until = Instant::now() + Duration::from_secs(4);
+    while !matches!(probe(server, cancel), Probe::Nothing) {
+        if cancel.is_cancelled() {
+            return Outcome::Cancelled;
+        }
+        if Instant::now() >= until {
+            return Outcome::Failed("the adb server did not stop".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    run_start(adb, server, cancel, deadline, envs)
 }
 
 // gui-worker: only the Hub's thread (and tests) call it
-fn command(program: &Path, port: u16) -> Command {
+fn command(program: &Path, port: u16, envs: &[(&str, &str)]) -> Command {
     let mut c = Command::new(program);
     #[cfg(windows)]
     {
@@ -311,6 +340,8 @@ fn command(program: &Path, port: u16) -> Command {
         .env_remove("ADB_SERVER_SOCKET")
         .env_remove("ANDROID_ADB_SERVER_ADDRESS")
         .env_remove("ADB_TRACE")
+        // (what the caller asks for, e.g. the mDNS backend)
+        .envs(envs.iter().copied())
         // (no pipe of ours: the server it starts must not hold buddy's
         // handles, nor write into its terminal)
         .stdin(Stdio::null())
@@ -320,9 +351,15 @@ fn command(program: &Path, port: u16) -> Command {
 }
 
 // gui-worker: only the Hub's thread (and tests) call it
-fn run_start(adb: &Path, server: &Server, cancel: &Cancel, deadline: Duration) -> Outcome {
+fn run_start(
+    adb: &Path,
+    server: &Server,
+    cancel: &Cancel,
+    deadline: Duration,
+    envs: &[(&str, &str)],
+) -> Outcome {
     let start = Instant::now();
-    let mut child = match command(adb, server.addr.port()).spawn() {
+    let mut child = match command(adb, server.addr.port(), envs).spawn() {
         Ok(c) => c,
         Err(e) => return Outcome::Failed(format!("{}: {e}", adb.display())),
     };

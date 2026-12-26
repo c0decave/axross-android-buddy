@@ -516,6 +516,11 @@ pub struct ConnectPlan {
     /// The interface the address is to be reached through (the candidate's).
     pub want_iface: Option<String>,
     pub slow: bool,
+    /// A check on this link found no Wireless debugging (TLS) listener: what
+    /// lets plaintext be offered on a phone's own network ([`crate::tlsplan`]).
+    pub tls_absent: bool,
+    /// The user opted this phone in to adb tcpip, with the warning.
+    pub opted_in: bool,
 }
 
 /// Connects at the phone's address on its own network: the route is
@@ -635,6 +640,17 @@ fn tcpip_now(
         .remove(0)
         .1;
     let hw = hw.trim().to_owned();
+    // (TLS first, in the worker too - review net-2 Part B)
+    let sdk = buddy_device::info::props(&dev, &["ro.build.version.sdk"])
+        .ok()
+        .and_then(|mut v| v.pop())
+        .and_then(|(_, v)| v.trim().parse::<u32>().ok());
+    if let Some(why) = crate::tlsplan::refusal(
+        &crate::tlsplan::plan(sdk, plan.link, plan.tls_absent),
+        plan.opted_in,
+    ) {
+        return Err(why);
+    }
     let proof = dev.android_id.as_deref().and_then(crate::wifi::proof_of);
     if hw.is_empty() && proof.is_none() {
         return Err(

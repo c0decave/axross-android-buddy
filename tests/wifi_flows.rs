@@ -46,7 +46,10 @@ fn lan() -> axross_android_buddy::hostnet::Snapshot {
             kind: IfaceKind::Wifi,
             addrs: vec![],
             gateway_serves: false,
-            ssid: None,
+            // (a network that can be told from another with the same numbers:
+            // without a name or a router address it is "unknown", review
+            // net-2 R5.2)
+            ssid: Some("home-wifi".into()),
         }],
         routes: vec![Route {
             iface: "wlan0".into(),
@@ -512,6 +515,12 @@ fn a_hanging_pairing_never_slows_the_window_and_ends_with_it() {
 fn adb_tcpip_and_back_to_usb() {
     let f = FakeServer::start();
     let p = phone("R58M12345");
+    // (an Android 10 phone: no Wireless debugging, so the older way is the
+    // one there is - and the user opted in to it)
+    p.lock()
+        .unwrap()
+        .props
+        .insert("ro.build.version.sdk".into(), "29".into());
     f.add("R58M12345", "device", p.clone());
     let mut g = Gui::new(&f, "tcpip");
     g.until(Duration::from_secs(10), "the USB phone opened", |a| {
@@ -524,6 +533,7 @@ fn adb_tcpip_and_back_to_usb() {
     g.app.wifi.tab = WifiTab::Tcpip;
     g.frame();
     assert!(g.app.wifi.tcpip_phone.is_some());
+    g.app.wifi.plain_optin.insert("R58M12345".into());
     wifi::switch_tcpip(&mut g.app);
     g.until(Duration::from_secs(25), "connected over Wi-Fi", |a| {
         a.wifi.busy.is_none()
@@ -697,6 +707,10 @@ fn known_tcpip(proof: Option<String>) -> KnownPhone {
         tcpip: true,
         cache_id: None,
         proof,
+        // (an Android 10 phone that was opted in to the older way: TLS
+        // cannot run for it)
+        sdk: Some(29),
+        plain_ok: true,
         ..Default::default()
     }
 }
@@ -1173,6 +1187,14 @@ fn an_impostor_at_the_address_stops_the_automatic_reconnect() {
     let mut g = Gui::new(&f, "n13");
     let known = KnownPhone {
         last_addr: Some("192.168.1.50:5555".into()),
+        // (it was reached on this network: a network that can be told from
+        // another one - review net-2 R5.2)
+        nets: vec![
+            lan()
+                .facts_for("192.168.1.50".parse().unwrap())
+                .unwrap()
+                .hash(),
+        ],
         ..known_tcpip(axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd"))
     };
     let id = known.id();
@@ -1545,4 +1567,140 @@ fn a_bluetooth_peer_that_is_not_the_remembered_one_is_not_the_phone() {
     g.until(Duration::from_secs(5), "kept", |a| {
         a.settings.wifi_phones[0].bt_addr.as_deref() == Some("a4:c3:f0:11:22:33")
     });
+}
+
+// --- review net-2 Part B: TLS first, plaintext only as a last resort ------------------------------
+
+fn usb_phone_with_sdk(f: &FakeServer, sdk: &str) -> Arc<Mutex<Phone>> {
+    let p = phone("R58M12345");
+    p.lock()
+        .unwrap()
+        .props
+        .insert("ro.build.version.sdk".into(), sdk.into());
+    f.add("R58M12345", "device", p.clone());
+    p
+}
+
+fn open_tcpip_tab(g: &mut Gui) {
+    g.until(Duration::from_secs(10), "the USB phone opened", |a| {
+        a.selected
+            .as_ref()
+            .and_then(|k| a.sessions.get(k))
+            .is_some_and(|s| s.device.is_some())
+    });
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Tcpip;
+    g.frame();
+}
+
+/// Android 11 and newer: Wireless debugging is the way. Whatever the user
+/// ticked, the worker does not switch the phone to adb tcpip.
+#[test]
+fn an_android_11_phone_is_never_switched_to_adb_tcpip() {
+    let f = FakeServer::start();
+    let p = usb_phone_with_sdk(&f, "34");
+    let mut g = Gui::new(&f, "tls-first-11");
+    open_tcpip_tab(&mut g);
+    g.app.wifi.plain_optin.insert("R58M12345".into());
+    wifi::switch_tcpip(&mut g.app);
+    g.until(Duration::from_secs(20), "the refusal", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.as_ref().is_some_and(|s| s.1)
+    });
+    let t = status(&g.app);
+    assert!(t.contains("TLS is possible"), "{t}");
+    assert!(
+        t.contains("Wireless debugging"),
+        "it says what to do instead: {t}"
+    );
+    assert_eq!(f.tcpip_port(&p), None, "adb tcpip was not done");
+    assert!(g.app.settings.wifi_phones.is_empty());
+}
+
+/// Android 10 and older: no Wireless debugging exists, so the older way is
+/// allowed - with the phone's own opt-in, never without it.
+#[test]
+fn an_android_10_phone_needs_the_opt_in_for_adb_tcpip() {
+    let f = FakeServer::start();
+    let p = usb_phone_with_sdk(&f, "29");
+    let mut g = Gui::new(&f, "tls-first-10");
+    open_tcpip_tab(&mut g);
+    wifi::switch_tcpip(&mut g.app);
+    g.until(Duration::from_secs(20), "the refusal", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.as_ref().is_some_and(|s| s.1)
+    });
+    assert!(status(&g.app).contains("opt-in"), "{}", status(&g.app));
+    assert_eq!(f.tcpip_port(&p), None);
+    // opted in (the window's box): switched, connected, remembered as opted in
+    g.app.wifi.plain_optin.insert("R58M12345".into());
+    wifi::switch_tcpip(&mut g.app);
+    g.until(Duration::from_secs(25), "connected over Wi-Fi", |a| {
+        a.wifi.busy.is_none()
+            && a.devices
+                .iter()
+                .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+    });
+    assert_eq!(f.tcpip_port(&p), Some(5555));
+    let k = &g.app.settings.wifi_phones[0];
+    assert!(k.tcpip && k.plain_ok && k.sdk == Some(29), "{k:?}");
+}
+
+/// A reconnect never picks the older way by itself where TLS can run: a
+/// phone remembered from before the opt-in existed (or of Android 11+) is
+/// left to the user, with the words that say how.
+#[test]
+fn a_tcpip_phone_is_not_reconnected_by_itself_unless_opted_in_and_tls_cannot_run() {
+    let f = FakeServer::start();
+    let _p = listening(&f, "R58M12345");
+    let mut g = Gui::alone(&f, "tls-first-reconnect");
+    g.until(Duration::from_secs(10), "the USB phone opened", |a| {
+        a.selected
+            .as_ref()
+            .and_then(|k| a.sessions.get(k))
+            .is_some_and(|s| s.device.is_some())
+    });
+    let mut k = known_tcpip(None);
+    // the nets it was reached on: this one
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected once", |a| {
+        a.wifi.busy.is_none() && !a.settings.wifi_phones.is_empty()
+    });
+    // dropped; the entry is Android 11+ and not opted in
+    k.sdk = Some(34);
+    k.plain_ok = false;
+    k.nets = g.app.settings.wifi_phones[0].nets.clone();
+    g.app.settings.wifi_phones[0] = k;
+    let addr = f.addr;
+    std::thread::spawn(move || {
+        Adb::new(Server::new(addr).unwrap())
+            .disconnect(
+                "192.168.1.50:5555",
+                &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+            )
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+    g.until(Duration::from_secs(10), "the link gone", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    let n = g.app.wifi.tries("R58M12345");
+    g.for_time(Duration::from_secs(4));
+    assert!(g.app.wifi.tries("R58M12345") > n, "it is tried");
+    assert!(
+        !g.listed("192.168.1.50:5555"),
+        "TLS comes first: the older way is not picked by itself"
+    );
+    // the same phone, Android 10 and opted in: reconnected as before
+    g.app.settings.wifi_phones[0].sdk = Some(29);
+    g.app.settings.wifi_phones[0].plain_ok = true;
+    g.until(
+        Duration::from_secs(40),
+        "reconnected (opted in, TLS cannot run)",
+        |a| {
+            a.devices
+                .iter()
+                .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+        },
+    );
 }

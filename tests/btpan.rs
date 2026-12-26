@@ -65,6 +65,7 @@ fn iface(name: &str, kind: IfaceKind) -> Iface {
         kind,
         addrs: vec![],
         gateway_serves: false,
+        ssid: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn bluetooth() -> Snapshot {
             route("bnep0", "0.0.0.0", 0, Some("192.168.44.1")),
             route("bnep0", "192.168.44.0", 24, None),
         ],
+        ..Default::default()
     }
 }
 
@@ -96,6 +98,7 @@ fn hotspot() -> Snapshot {
             route("wlan0", "0.0.0.0", 0, Some("192.168.43.1")),
             route("wlan0", "192.168.43.0", 24, None),
         ],
+        ..Default::default()
     }
 }
 
@@ -372,6 +375,7 @@ fn a_fast_link_is_not_slow() {
     let lan = Snapshot {
         ifaces: vec![iface("wlan0", IfaceKind::Wifi)],
         routes: vec![route("wlan0", "192.168.1.0", 24, None)],
+        ..Default::default()
     };
     let mut g = Gui::new(&f, "fast", lan);
     g.app.wifi.connect_addr = "192.168.1.50:5555".into();
@@ -443,6 +447,7 @@ fn errors_say_what_is_wrong() {
         Snapshot {
             ifaces: vec![iface("eth0", IfaceKind::Ethernet)],
             routes: vec![route("eth0", "10.0.0.0", 24, None)],
+            ..Default::default()
         },
     );
     open_section(&mut g);
@@ -517,6 +522,7 @@ fn another_phone_at_the_address_is_not_the_known_one() {
             tcpip: true,
             cache_id: None,
             proof: None,
+            ..Default::default()
         });
     open_section(&mut g);
     g.until(Duration::from_secs(10), "the detection", |a| {

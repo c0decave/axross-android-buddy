@@ -645,8 +645,8 @@ pub fn start_connect(app: &mut App) {
         expect,
         guid,
         proof,
+        bt_addr: who.as_ref().and_then(|k| k.bt_addr.clone()),
         want_iface,
-        snapshot: app.netlink.detection.as_ref().map(|d| d.snapshot.clone()),
         slow: link == LinkKind::BluetoothNet,
     };
     netlink::connect(
@@ -770,8 +770,8 @@ pub fn start_tcpip(app: &mut App) {
         expect: None,
         guid: None,
         proof: None,
+        bt_addr: None,
         want_iface,
-        snapshot: app.netlink.detection.as_ref().map(|d| d.snapshot.clone()),
         slow: link == LinkKind::BluetoothNet,
     };
     netlink::tcpip(

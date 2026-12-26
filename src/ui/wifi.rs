@@ -463,7 +463,8 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
         tcpip,
         cache_id: None,
         proof: r.proof.clone(),
-        ..Default::default()
+        nets: r.net.iter().cloned().collect(),
+        bt_addr: r.bt_addr.clone(),
     });
     let at = k.as_ref().filter(|k| k.valid()).and_then(|k| {
         app.settings
@@ -544,6 +545,15 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
                 x.proof = k.proof.or(x.proof.take());
             }
             x.tcpip = x.tcpip || tcpip;
+            // the network it is on now is one it was on: the latest first
+            if let Some(n) = k.nets.first() {
+                x.nets.retain(|o| o != n);
+                x.nets.insert(0, n.clone());
+                x.nets.truncate(wifi::MAX_NETS);
+            }
+            if k.bt_addr.is_some() {
+                x.bt_addr = k.bt_addr.clone();
+            }
         }
         None if list.len() < 64 => list.push(k),
         None => {}
@@ -942,11 +952,8 @@ pub fn connect_known(app: &mut App, k: &KnownPhone) {
         app.adb.clone(),
         seq,
         addr,
-        wifi::Expect {
-            serial: Some(k.serial.clone()),
-            guid: k.guid.clone(),
-            proof: k.proof.clone(),
-        },
+        // (the user's click: its network is the user's business)
+        k.expect(true),
         app.wifi.jobs_cancel.clone(),
     );
 }
@@ -1110,7 +1117,9 @@ fn sync_companion_policy(app: &mut App) {
     }
     app.wifi.policed = set;
     for (serial, o) in app.wifi.origin.iter_mut() {
+        // (only where this window asked the companion to prove a key)
         if !o.verified
+            && app.wifi.policed.contains(serial)
             && let Some(a) = secure::authenticated(serial)
             && o.reached.hw_serial.as_deref() == Some(a.phone.as_str())
         {
@@ -1986,7 +1995,7 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                         wifi::Expect {
                             serial: hint,
                             guid: Some(s.name.clone()),
-                            proof: None,
+                            ..Default::default()
                         },
                         app.wifi.jobs_cancel.clone(),
                     );

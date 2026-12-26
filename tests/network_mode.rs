@@ -39,6 +39,7 @@ fn on_bluetooth() -> MutexGuard<'static, ()> {
             kind: IfaceKind::Bluetooth,
             addrs: vec![],
             gateway_serves: false,
+            ssid: None,
         }],
         routes: vec![
             Route {
@@ -54,6 +55,7 @@ fn on_bluetooth() -> MutexGuard<'static, ()> {
                 gateway: None,
             },
         ],
+        ..Default::default()
     }));
     g
 }

@@ -401,6 +401,7 @@ mod tests {
             kind,
             addrs: vec![],
             gateway_serves: false,
+            ssid: None,
         }
     }
 
@@ -408,6 +409,7 @@ mod tests {
         Snapshot {
             ifaces,
             routes: parse_linux_routes(routes),
+            ..Default::default()
         }
     }
 

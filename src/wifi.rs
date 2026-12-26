@@ -94,7 +94,23 @@ pub struct KnownPhone {
     /// was accepted for - a consistency check against a look-alike, not an
     /// authentication (docs/PHONES.md).
     pub proof: Option<String>,
+    /// The networks this phone was reached on (hashes of the gateway's
+    /// link-layer address, the Wi-Fi name and the prefix - never the names
+    /// themselves; [`crate::hostnet::NetFacts::hash`]), the latest first,
+    /// at most [`MAX_NETS`]. An automatic reconnect to the remembered
+    /// address happens only on one of them: the same numbers on another
+    /// network - every Android hotspot is 192.168.43.0/24 - are not it
+    /// (review net-1 N6). A click can override.
+    pub nets: Vec<String>,
+    /// The phone's Bluetooth address, where it was reached over a Bluetooth
+    /// network and the system showed the peer's (the link layer's, which is
+    /// authenticated by the pairing): a device that answers on a Bluetooth
+    /// network with another one is not it (review net-1 N4).
+    pub bt_addr: Option<String>,
 }
+
+/// The most networks kept per phone.
+pub const MAX_NETS: usize = 8;
 
 impl KnownPhone {
     /// The key: the GUID, else the serial.
@@ -123,6 +139,32 @@ impl KnownPhone {
             && self.proof.as_deref().is_none_or(|c| {
                 c.len() == 64 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
+            && self.nets.len() <= MAX_NETS
+            && self
+                .nets
+                .iter()
+                .all(|n| n.len() == 64 && n.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            && self
+                .bt_addr
+                .as_deref()
+                .is_none_or(|a| crate::hostnet::clean_mac(a).as_deref() == Some(a))
+    }
+
+    /// What a connect to this phone is held to. `by_click`: the user asked
+    /// for it (a different network is the user's business); an automatic
+    /// reconnect also needs the network to be one this phone was on.
+    pub fn expect(&self, by_click: bool) -> Expect {
+        Expect {
+            serial: Some(self.serial.clone()),
+            guid: self.guid.clone(),
+            proof: self.proof.clone(),
+            bt_addr: self.bt_addr.clone(),
+            nets: if by_click {
+                Vec::new()
+            } else {
+                self.nets.clone()
+            },
+        }
     }
 }
 
@@ -248,6 +290,12 @@ pub struct Reached {
     /// TLS. False for anything else - `adb tcpip`, an address nothing
     /// announced - which is taken as plaintext (review net-1 N3).
     pub tls: bool,
+    /// The network it was reached on ([`crate::hostnet::NetFacts::hash`]),
+    /// where this computer's network could be read.
+    pub net: Option<String>,
+    /// Its Bluetooth address, when the network is a Bluetooth one and the
+    /// system's neighbour table shows the peer's.
+    pub bt_addr: Option<String>,
 }
 
 /// What every refusal of "this is not the phone remembered" starts with
@@ -438,11 +486,13 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
             && let Ok(r) = reached(
                 adb,
                 &listed.serial,
-                buddy_adb::wifi::serial_in_guid(&g),
-                Some(&g),
+                &Expect {
+                    serial: buddy_adb::wifi::serial_in_guid(&g).map(str::to_owned),
+                    guid: Some(g.clone()),
+                    ..Default::default()
+                },
                 None,
                 cancel,
-                None,
             )
         {
             return PairDone {
@@ -457,9 +507,12 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
                 .find(|s| s.kind == ServiceKind::Connect && s.name == g)
         {
             let addr = s.addr.to_string();
-            let serial_hint = buddy_adb::wifi::serial_in_guid(&g).map(str::to_owned);
-            return match connect_checked(adb, &addr, serial_hint.as_deref(), Some(&g), cancel, None)
-            {
+            let want = Expect {
+                serial: buddy_adb::wifi::serial_in_guid(&g).map(str::to_owned),
+                guid: Some(g.clone()),
+                ..Default::default()
+            };
+            return match connect_checked(adb, &addr, &want, cancel) {
                 Ok(r) => PairDone {
                     guid,
                     reached: Some(r),
@@ -484,35 +537,26 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
     }
 }
 
-/// Connects to `addr` (`ip:port`); `expect`: the phone's own serial it
-/// must have (a known phone), else it is let go again.
-/// Who a connect expects to find: a known phone's serial, GUID and the
-/// hash of its Android ID (all None: whoever it is, as a typed address).
+/// Who a connect expects to find: a known phone's serial, GUID, the hash
+/// of its Android ID, its Bluetooth address and the networks it was on (all
+/// empty: whoever it is, as a typed address).
 #[derive(Clone, Debug, Default)]
 pub struct Expect {
     pub serial: Option<String>,
     pub guid: Option<String>,
     pub proof: Option<String>,
+    pub bt_addr: Option<String>,
+    /// Non-empty: the connect is an automatic one, and this computer must
+    /// be on one of these networks.
+    pub nets: Vec<String>,
 }
 
 pub fn connect(jobs: &Jobs, adb: Adb, seq: u64, addr: String, who: Expect, cancel: Cancel) {
-    let Expect {
-        serial: expect,
-        guid,
-        proof,
-    } = who;
     jobs.spawn_or(
         "wifi-connect",
         move |jobs| {
             log::info!("wifi: connecting to {}", masked(&addr));
-            let result = connect_checked(
-                &adb,
-                &addr,
-                expect.as_deref(),
-                guid.as_deref(),
-                &cancel,
-                proof.as_deref(),
-            );
+            let result = connect_checked(&adb, &addr, &who, &cancel);
             if let Err(e) = &result {
                 log::info!("wifi: not connected: {e}");
             }
@@ -535,12 +579,10 @@ pub fn connect(jobs: &Jobs, adb: Adb, seq: u64, addr: String, who: Expect, cance
 pub fn connect_checked(
     adb: &Adb,
     addr: &str,
-    expect: Option<&str>,
-    guid: Option<&str>,
+    want: &Expect,
     cancel: &Cancel,
-    proof: Option<&str>,
 ) -> Result<Reached, String> {
-    connect_checked_within(adb, addr, expect, guid, cancel, proof, CONNECT_DEADLINE)
+    connect_checked_within(adb, addr, want, cancel, CONNECT_DEADLINE)
 }
 
 /// [`connect_checked`] with the time the connect itself may take.
@@ -548,10 +590,8 @@ pub fn connect_checked(
 pub fn connect_checked_within(
     adb: &Adb,
     addr: &str,
-    expect: Option<&str>,
-    guid: Option<&str>,
+    want: &Expect,
     cancel: &Cancel,
-    proof: Option<&str>,
     deadline: Duration,
 ) -> Result<Reached, String> {
     // (the address in its normal form: what the server lists and what
@@ -572,7 +612,7 @@ pub fn connect_checked_within(
         ConnectError::Adb(AdbError::Cancelled) => "cancelled".to_owned(),
         e => e.to_string(),
     })?;
-    reached(adb, addr, expect, guid, Some(addr), cancel, proof)
+    reached(adb, addr, want, Some(addr), cancel)
 }
 
 /// The transport `serial` waited for in the list, then read - and, where
@@ -591,12 +631,15 @@ pub fn connect_checked_within(
 fn reached(
     adb: &Adb,
     serial: &str,
-    expect: Option<&str>,
-    guid: Option<&str>,
+    want: &Expect,
     addr: Option<&str>,
     cancel: &Cancel,
-    proof: Option<&str>,
 ) -> Result<Reached, String> {
+    let (expect, guid, proof) = (
+        want.serial.as_deref(),
+        want.guid.as_deref(),
+        want.proof.as_deref(),
+    );
     let t = Instant::now();
     let entry = loop {
         if cancel.is_cancelled() {
@@ -632,6 +675,8 @@ fn reached(
         return Ok(Reached {
             checked: false,
             tls: tls_of(adb, serial, addr, cancel),
+            net: None,
+            bt_addr: None,
             serial: serial.to_owned(),
             hw_serial: None,
             proof: None,
@@ -680,7 +725,26 @@ fn reached(
             "{NOT_THE_PHONE}the phone at this address does not give the Android ID remembered for it (another phone, or it was reset): it was disconnected again"
         ));
     }
+    // the network it is on, and - on a Bluetooth network - its address
+    let facts = addr.and_then(net_facts_of);
+    if let Some(want_bt) = want.bt_addr.as_deref()
+        && let Some(f) = &facts
+        && f.kind == crate::hostnet::IfaceKind::Bluetooth
+        && f.peer_mac.as_deref().is_some_and(|m| m != want_bt)
+    {
+        // (the Bluetooth link is authenticated by its own pairing: a device
+        // that answers over it with another address is another device)
+        let _ = adb.disconnect(serial, &ctl);
+        return Err(format!(
+            "{NOT_THE_PHONE}this Bluetooth device is not the one remembered for the phone: it was disconnected again"
+        ));
+    }
     Ok(Reached {
+        net: facts.as_ref().map(crate::hostnet::NetFacts::hash),
+        bt_addr: facts
+            .as_ref()
+            .filter(|f| f.kind == crate::hostnet::IfaceKind::Bluetooth)
+            .and_then(|f| f.peer_mac.clone()),
         checked: proof.is_some() && now.is_some() && !hw.is_empty(),
         tls: tls_of(adb, serial, addr, cancel),
         proof: now,
@@ -691,6 +755,16 @@ fn reached(
         addr: addr.map(str::to_owned),
         unauthorized: false,
     })
+}
+
+/// What this computer's network says of the one `addr` is on (None: not
+/// readable, or not an IPv4 address on a direct network).
+// gui-worker: called from wifi jobs only
+fn net_facts_of(addr: &str) -> Option<crate::hostnet::NetFacts> {
+    let std::net::IpAddr::V4(ip) = buddy_adb::wifi::parse_addr(addr)?.ip() else {
+        return None;
+    };
+    crate::hostnet::collect().ok()?.facts_for(ip)
 }
 
 /// Whether the adb server's mDNS announces `addr` as a wireless debugging
@@ -772,15 +846,7 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
                 .iter()
                 .any(|e| e.serial.trim_end_matches('.') == by_name && e.state.usable())
         {
-            return reached(
-                adb,
-                &by_name,
-                Some(&k.serial),
-                Some(g),
-                None,
-                cancel,
-                k.proof.as_deref(),
-            );
+            return reached(adb, &by_name, &k.expect(false), None, cancel);
         }
         match adb.mdns_services(&ctl) {
             Ok(services) => {
@@ -788,14 +854,9 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
                     .iter()
                     .find(|s| s.kind == ServiceKind::Connect && &s.name == g)
                 {
-                    return connect_checked(
-                        adb,
-                        &s.addr.to_string(),
-                        Some(&k.serial),
-                        Some(g),
-                        cancel,
-                        k.proof.as_deref(),
-                    );
+                    // (found by its own ID where it is now: no remembered
+                    // address is trusted here, so no network is asked for)
+                    return connect_checked(adb, &s.addr.to_string(), &k.expect(true), cancel);
                 }
                 // (announced nowhere: the last address is still worth a try
                 // only when mDNS did not run - it says where it is)
@@ -819,20 +880,30 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
         .ip();
     let net = crate::hostnet::collect()
         .map_err(|e| format!("this computer's network could not be read ({e})"))?;
-    if !net.shares_subnet(ip) {
-        return Err(
-            "not on the network this phone was last seen on: connect it by hand (Known phones → Connect)"
-                .into(),
-        );
+    if k.nets.is_empty() {
+        // (an entry from before networks were kept: the weaker test)
+        if !net.shares_subnet(ip) {
+            return Err(
+                "not on the network this phone was last seen on: connect it by hand (Known phones → Connect)"
+                    .into(),
+            );
+        }
+    } else {
+        // (the same numbers elsewhere are another network: the router's
+        // address, the Wi-Fi's name and the prefix have to be one this
+        // phone was reached on - review net-1 N6)
+        let here = match ip {
+            std::net::IpAddr::V4(v4) => net.facts_for(v4).map(|f| f.hash()),
+            std::net::IpAddr::V6(_) => None,
+        };
+        if !here.as_ref().is_some_and(|h| k.nets.contains(h)) {
+            return Err(
+                "not on a network this phone was seen on (its router or Wi-Fi name is another): connect it by hand (Known phones → Connect)"
+                    .into(),
+            );
+        }
     }
-    connect_checked(
-        adb,
-        &addr,
-        Some(&k.serial),
-        k.guid.as_deref(),
-        cancel,
-        k.proof.as_deref(),
-    )
+    connect_checked(adb, &addr, &k.expect(false), cancel)
 }
 
 /// The classic `adb tcpip` for a phone on USB: its Wi-Fi address read,
@@ -905,10 +976,12 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16, cancel: &Cancel) -> Result<R
             connect_checked_within(
                 adb,
                 &addr,
-                (!hw.is_empty()).then_some(hw.as_str()),
-                None,
+                &Expect {
+                    serial: (!hw.is_empty()).then(|| hw.clone()),
+                    proof: proof.clone(),
+                    ..Default::default()
+                },
                 cancel,
-                proof.as_deref(),
                 left.clamp(Duration::from_secs(2), CONNECT_DEADLINE),
             )
         }) {
@@ -1076,6 +1149,7 @@ mod tests {
             tcpip: false,
             cache_id: None,
             proof: None,
+            ..Default::default()
         };
         assert!(k.valid());
         assert_eq!(k.id(), "adb-R58M12345-AbCdEf");

@@ -28,7 +28,6 @@ use buddy_device::{Cmd, Device};
 
 pub use detect::{Candidate, Confidence, Detection, LinkKind, analyze, preflight};
 
-use crate::hostnet::Snapshot;
 use crate::jobs::{DeviceKey, Event, Jobs};
 use crate::link::LinkOptions;
 use crate::wifi::Reached;
@@ -367,10 +366,10 @@ pub struct ConnectPlan {
     pub expect: Option<String>,
     pub guid: Option<String>,
     pub proof: Option<String>,
+    /// The Bluetooth address remembered for the known phone.
+    pub bt_addr: Option<String>,
     /// The interface the address is to be reached through (the candidate's).
     pub want_iface: Option<String>,
-    /// What the detection saw (None: read again now).
-    pub snapshot: Option<Snapshot>,
     pub slow: bool,
 }
 
@@ -401,11 +400,10 @@ pub fn connect(jobs: &Jobs, adb: Adb, seq: u64, plan: ConnectPlan, cancel: Cance
 // gui-worker: called from the net-connect job only
 fn connect_now(adb: &Adb, plan: &ConnectPlan, cancel: &Cancel) -> Result<Reached, String> {
     if let std::net::IpAddr::V4(ip) = plan.addr.ip() {
-        let snap = match &plan.snapshot {
-            Some(s) => s.clone(),
-            None => crate::hostnet::collect()
-                .map_err(|e| format!("this computer's network could not be read ({e})"))?,
-        };
+        // (read now: a detection's reading may be older than the network the
+        // user left - review net-1 N11)
+        let snap = crate::hostnet::collect()
+            .map_err(|e| format!("this computer's network could not be read ({e})"))?;
         // (its text says what is wrong already)
         preflight(&snap, ip, plan.want_iface.as_deref())?;
     }
@@ -424,10 +422,14 @@ fn connect_now(adb: &Adb, plan: &ConnectPlan, cancel: &Cancel) -> Result<Reached
         match crate::wifi::connect_checked(
             adb,
             &addr,
-            plan.expect.as_deref(),
-            plan.guid.as_deref(),
+            &crate::wifi::Expect {
+                serial: plan.expect.clone(),
+                guid: plan.guid.clone(),
+                proof: plan.proof.clone(),
+                bt_addr: plan.bt_addr.clone(),
+                nets: Vec::new(),
+            },
             cancel,
-            plan.proof.as_deref(),
         ) {
             Ok(r) => return Ok(r),
             Err(e) => {
@@ -496,11 +498,10 @@ fn tcpip_now(
         );
     }
     if let std::net::IpAddr::V4(ip) = plan.addr.ip() {
-        let snap = match &plan.snapshot {
-            Some(s) => s.clone(),
-            None => crate::hostnet::collect()
-                .map_err(|e| format!("this computer's network could not be read ({e})"))?,
-        };
+        // (read now: a detection's reading may be older than the network the
+        // user left - review net-1 N11)
+        let snap = crate::hostnet::collect()
+            .map_err(|e| format!("this computer's network could not be read ({e})"))?;
         preflight(&snap, ip, plan.want_iface.as_deref())?;
     }
     buddy_adb::ctl::set_link_factor(
@@ -523,10 +524,12 @@ fn tcpip_now(
             crate::wifi::connect_checked_within(
                 adb,
                 &addr,
-                (!hw.is_empty()).then_some(hw.as_str()),
-                None,
+                &crate::wifi::Expect {
+                    serial: (!hw.is_empty()).then(|| hw.clone()),
+                    proof: proof.clone(),
+                    ..Default::default()
+                },
                 cancel,
-                proof.as_deref(),
                 left.clamp(Duration::from_secs(2), crate::wifi::CONNECT_DEADLINE),
             )
         }) {

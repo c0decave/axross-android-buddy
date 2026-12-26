@@ -205,6 +205,12 @@ fn salt() -> &'static [u8; 16] {
     SALT.get_or_init(random_salt)
 }
 
+/// This installation's secret, for hashes kept in the settings that must
+/// not be tested against every network there could be (review net-1 N6).
+pub fn install_salt() -> [u8; 16] {
+    *salt()
+}
+
 fn random_salt() -> [u8; 16] {
     use ring::rand::SecureRandom;
     let mut b = [0u8; 16];

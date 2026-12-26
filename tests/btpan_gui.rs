@@ -109,6 +109,7 @@ fn bluetooth() -> Snapshot {
             kind: IfaceKind::Bluetooth,
             addrs: vec![],
             gateway_serves: false,
+            ssid: None,
         }],
         routes: vec![
             Route {
@@ -124,6 +125,7 @@ fn bluetooth() -> Snapshot {
                 gateway: None,
             },
         ],
+        ..Default::default()
     }
 }
 

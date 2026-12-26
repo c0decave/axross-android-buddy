@@ -46,6 +46,7 @@ fn lan() -> axross_android_buddy::hostnet::Snapshot {
             kind: IfaceKind::Wifi,
             addrs: vec![],
             gateway_serves: false,
+            ssid: None,
         }],
         routes: vec![Route {
             iface: "wlan0".into(),
@@ -53,6 +54,7 @@ fn lan() -> axross_android_buddy::hostnet::Snapshot {
             prefix: 24,
             gateway: None,
         }],
+        ..Default::default()
     }
 }
 
@@ -598,6 +600,7 @@ fn another_phone_at_a_known_address_is_let_go() {
         tcpip: true,
         cache_id: None,
         proof: None,
+        ..Default::default()
     };
     g.app.settings.wifi_phones.push(known.clone());
     wifi::connect_known(&mut g.app, &known);
@@ -694,6 +697,7 @@ fn known_tcpip(proof: Option<String>) -> KnownPhone {
         tcpip: true,
         cache_id: None,
         proof,
+        ..Default::default()
     }
 }
 
@@ -1002,7 +1006,7 @@ fn a_typed_connect_to_an_impostor_changes_nothing_remembered() {
     // the transport is nobody's: unverified, not the known phone, not
     // followed, no twin, and said so
     let o = &g.app.wifi.origin["192.168.1.50:5555"];
-    assert!(!o.verified && !o.new_phone);
+    assert!(!o.verified && !o.new_phone, "{o:?}");
     assert!(!wifi::trusted(&g.app, "192.168.1.50:5555"));
     assert!(wifi::verified_hw_serial(&g.app, "192.168.1.50:5555").is_none());
     let label = axross_android_buddy::ui::netlink::label(&g.app, "192.168.1.50:5555");
@@ -1395,4 +1399,150 @@ fn a_device_that_claims_a_pinned_serial_but_has_no_key_gets_no_companion_session
     );
     assert!(buddy_companion::secure::authenticated("192.168.1.50:5555").is_none());
     assert!(!wifi::verified(&g.app, "192.168.1.50:5555"));
+}
+
+// --- review net-1 N6: the same numbers are not the same network ---------------------------------------
+
+/// This computer on 192.168.1.0/24 behind a router with this MAC, on this
+/// Wi-Fi.
+fn lan_of(ssid: &str, router_mac: &str) -> axross_android_buddy::hostnet::Snapshot {
+    use axross_android_buddy::hostnet::{Neighbor, Route};
+    let mut s = lan();
+    s.ifaces[0].ssid = Some(ssid.into());
+    s.routes.push(Route {
+        iface: "wlan0".into(),
+        dest: "0.0.0.0".parse().unwrap(),
+        prefix: 0,
+        gateway: Some("192.168.1.1".parse().unwrap()),
+    });
+    s.neighbors.push(Neighbor {
+        ip: "192.168.1.1".parse().unwrap(),
+        mac: router_mac.into(),
+        iface: "wlan0".into(),
+    });
+    s
+}
+
+#[test]
+fn a_remembered_address_is_not_tried_on_another_network_with_the_same_numbers() {
+    let f = FakeServer::start();
+    let _p = listening(&f, "R58M12345");
+    let home = lan_of("Home", "10:20:30:40:50:60");
+    axross_android_buddy::hostnet::set_override(Some(home.clone()));
+    let mut g = Gui::alone(&f, "samenumbers");
+    axross_android_buddy::hostnet::set_override(Some(home.clone()));
+    g.until(Duration::from_secs(10), "the USB phone opened", |a| {
+        a.selected
+            .as_ref()
+            .and_then(|k| a.sessions.get(k))
+            .is_some_and(|s| s.device.is_some())
+    });
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected", |a| {
+        a.wifi.busy.is_none() && a.wifi.wanted("R58M12345")
+    });
+    // the network it was reached on is remembered as a hash: no SSID, no MAC
+    let k = g.app.settings.wifi_phones[0].clone();
+    assert_eq!(k.nets.len(), 1, "{k:?}");
+    let json = serde_json::to_string(&g.app.settings).unwrap();
+    assert!(!json.contains("Home") && !json.contains("10:20:30:40:50:60"));
+    // a café with the same 192.168.1.0/24: another router, another name
+    axross_android_buddy::hostnet::set_override(Some(lan_of("Cafe", "aa:bb:cc:dd:ee:ff")));
+    let addr = f.addr;
+    std::thread::spawn(move || {
+        Adb::new(Server::new(addr).unwrap())
+            .disconnect(
+                "192.168.1.50:5555",
+                &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+            )
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+    g.until(Duration::from_secs(10), "the link gone", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    let n = g.app.wifi.tries("R58M12345");
+    g.for_time(Duration::from_secs(4));
+    assert!(g.app.wifi.tries("R58M12345") > n, "it is tried");
+    assert!(
+        !g.listed("192.168.1.50:5555"),
+        "the same numbers on another network are not the phone's network"
+    );
+    // the user's own click is theirs to make
+    let k = g.app.settings.wifi_phones[0].clone();
+    wifi::connect_known(&mut g.app, &k);
+    g.until(Duration::from_secs(15), "connected by the click", |a| {
+        a.devices
+            .iter()
+            .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+    });
+    // and back home it is found by itself again
+    axross_android_buddy::hostnet::set_override(Some(home));
+    assert!(g.listed("192.168.1.50:5555"));
+}
+
+/// N4: over a Bluetooth network the peer's address is the phone's own,
+/// authenticated by the Bluetooth pairing: another device at the same
+/// address is not the phone.
+#[test]
+fn a_bluetooth_peer_that_is_not_the_remembered_one_is_not_the_phone() {
+    use axross_android_buddy::hostnet::{IfaceKind, Neighbor, Route};
+    let f = FakeServer::start();
+    let p = listening(&f, "R58M12345");
+    p.lock().unwrap().android_id = "aaaabbbbccccdddd".into();
+    let bt = |mac: &str| {
+        let mut s = lan();
+        s.ifaces[0].name = "bnep0".into();
+        s.ifaces[0].kind = IfaceKind::Bluetooth;
+        s.routes = vec![Route {
+            iface: "bnep0".into(),
+            dest: "192.168.1.0".parse().unwrap(),
+            prefix: 24,
+            gateway: None,
+        }];
+        s.neighbors = vec![Neighbor {
+            ip: "192.168.1.50".parse().unwrap(),
+            mac: mac.into(),
+            iface: "bnep0".into(),
+        }];
+        s
+    };
+    axross_android_buddy::hostnet::set_override(Some(bt("a4:c3:f0:11:22:33")));
+    let mut g = Gui::alone(&f, "btaddr");
+    axross_android_buddy::hostnet::set_override(Some(bt("a4:c3:f0:11:22:33")));
+    let right = axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd");
+    let known = KnownPhone {
+        last_addr: Some("192.168.1.50:5555".into()),
+        bt_addr: Some("a4:c3:f0:11:22:33".into()),
+        ..known_tcpip(right)
+    };
+    g.app.settings.wifi_phones.push(known.clone());
+    // another Bluetooth device at the address: serial and Android ID are
+    // right (a relay), the link-layer address is not
+    axross_android_buddy::hostnet::set_override(Some(bt("de:ad:be:ef:00:01")));
+    wifi::connect_known(&mut g.app, &known);
+    g.until(Duration::from_secs(20), "the word", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.is_some()
+    });
+    assert!(
+        status(&g.app).contains("Bluetooth device"),
+        "{}",
+        status(&g.app)
+    );
+    g.until(Duration::from_secs(5), "let go", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    // the right one
+    axross_android_buddy::hostnet::set_override(Some(bt("a4:c3:f0:11:22:33")));
+    wifi::connect_known(&mut g.app, &known);
+    g.until(Duration::from_secs(20), "connected", |a| {
+        a.devices
+            .iter()
+            .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+    });
+    g.until(Duration::from_secs(5), "kept", |a| {
+        a.settings.wifi_phones[0].bt_addr.as_deref() == Some("a4:c3:f0:11:22:33")
+    });
 }

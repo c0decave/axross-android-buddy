@@ -61,6 +61,13 @@ pub struct KnownPhone {
     /// Its id in the local cache (a hash: buddy_cache::device_id), once its
     /// cache was opened - Forget forgets that cache, by this id only.
     pub cache_id: Option<String>,
+    /// A hash of the phone's Android ID, taken when it was first reached
+    /// ([`proof_of`]). A phone is only taken for this one when it answers
+    /// with the same: its serial is public (it is in its mDNS name), the
+    /// Android ID is readable only through a session this computer's key
+    /// was accepted for - a consistency check against a look-alike, not an
+    /// authentication (docs/PHONES.md).
+    pub proof: Option<String>,
 }
 
 impl KnownPhone {
@@ -86,6 +93,9 @@ impl KnownPhone {
             && (self.guid.is_some() || !buddy_adb::devices::placeholder_serial(&self.serial))
             && self.cache_id.as_deref().is_none_or(|c| {
                 c.len() == 32 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+            && self.proof.as_deref().is_none_or(|c| {
+                c.len() == 64 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
     }
 }
@@ -164,6 +174,22 @@ pub fn new_qr() -> Result<QrPairing, String> {
     })
 }
 
+/// The proof kept of a phone: a hash of its Android ID (`settings get
+/// secure android_id`), never the ID itself. None for an answer that is no
+/// ID (empty, "null", too long).
+pub fn proof_of(android_id: &str) -> Option<String> {
+    let id = android_id.trim();
+    if id.is_empty() || id == "null" || id.len() > 64 || !id.bytes().all(|c| c.is_ascii_graphic())
+    {
+        return None;
+    }
+    let d = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("axross-android-buddy phone proof:{id}").as_bytes(),
+    );
+    Some(d.as_ref().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// A phone reached over the network, checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reached {
@@ -178,6 +204,8 @@ pub struct Reached {
     pub addr: Option<String>,
     /// It waits for "Allow USB debugging?" on the phone.
     pub unauthorized: bool,
+    /// The hash of its Android ID ([`proof_of`]), where it was read.
+    pub proof: Option<String>,
 }
 
 /// A pairing that succeeded, and whether the phone is connected after.
@@ -343,7 +371,15 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
             && let Some(listed) = list
                 .iter()
                 .find(|e| e.serial.trim_end_matches('.') == service_serial)
-            && let Ok(r) = reached(adb, &listed.serial, None, Some(&g), None, cancel)
+            && let Ok(r) = reached(
+                adb,
+                &listed.serial,
+                buddy_adb::wifi::serial_in_guid(&g),
+                Some(&g),
+                None,
+                cancel,
+                None,
+            )
         {
             return PairDone {
                 guid,
@@ -358,7 +394,14 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
         {
             let addr = s.addr.to_string();
             let serial_hint = buddy_adb::wifi::serial_in_guid(&g).map(str::to_owned);
-            return match connect_checked(adb, &addr, serial_hint.as_deref(), Some(&g), cancel) {
+            return match connect_checked(
+                adb,
+                &addr,
+                serial_hint.as_deref(),
+                Some(&g),
+                cancel,
+                None,
+            ) {
                 Ok(r) => PairDone {
                     guid,
                     reached: Some(r),
@@ -392,11 +435,19 @@ pub fn connect(
     addr: String,
     expect: Option<String>,
     guid: Option<String>,
+    proof: Option<String>,
 ) {
     jobs.spawn("wifi-connect", move |jobs| {
         log::info!("wifi: connecting to {}", masked(&addr));
         let cancel = Cancel::new();
-        let result = connect_checked(&adb, &addr, expect.as_deref(), guid.as_deref(), &cancel);
+        let result = connect_checked(
+            &adb,
+            &addr,
+            expect.as_deref(),
+            guid.as_deref(),
+            &cancel,
+            proof.as_deref(),
+        );
         if let Err(e) = &result {
             log::info!("wifi: not connected: {e}");
         }
@@ -405,8 +456,9 @@ pub fn connect(
 }
 
 /// `host:connect`, the transport waited for, then checked: its own serial
-/// read (and compared with `expect`). A different phone at a known
-/// phone's old address is disconnected again.
+/// read (and compared with `expect`) and its Android ID (compared with
+/// `proof`). A different phone at a known phone's old address is
+/// disconnected again.
 // gui-worker: called from wifi jobs only
 pub fn connect_checked(
     adb: &Adb,
@@ -414,6 +466,7 @@ pub fn connect_checked(
     expect: Option<&str>,
     guid: Option<&str>,
     cancel: &Cancel,
+    proof: Option<&str>,
 ) -> Result<Reached, String> {
     // (the address in its normal form: what the server lists and what
     // `host:connect` takes - review wifi F7)
@@ -433,10 +486,21 @@ pub fn connect_checked(
         ConnectError::Adb(AdbError::Cancelled) => "cancelled".to_owned(),
         e => e.to_string(),
     })?;
-    reached(adb, addr, expect, guid, Some(addr), cancel)
+    reached(adb, addr, expect, guid, Some(addr), cancel, proof)
 }
 
-/// The transport `serial` waited for in the list, then read.
+/// The transport `serial` waited for in the list, then read - and, where
+/// the phone is to be a known one (`expect`: its serial, `proof`: the hash
+/// of its Android ID), checked against that:
+///
+/// - an answer that is "unauthorized" is no known phone (a phone this
+///   computer's key was accepted by does not say so); it is let go;
+/// - an empty serial, or another one, is another phone;
+/// - an Android ID that does not hash to `proof` is another phone.
+///
+/// None of it is an authentication: the serial is public, and a phone
+/// that has the key accepted and copies an observed Android ID passes.
+/// What it stops is a look-alike that was never in a session.
 // gui-worker: called from wifi jobs only
 fn reached(
     adb: &Adb,
@@ -445,6 +509,7 @@ fn reached(
     guid: Option<&str>,
     addr: Option<&str>,
     cancel: &Cancel,
+    proof: Option<&str>,
 ) -> Result<Reached, String> {
     let t = Instant::now();
     let entry = loop {
@@ -464,9 +529,23 @@ fn reached(
         std::thread::sleep(Duration::from_millis(200));
     };
     if entry.state == DeviceState::Unauthorized {
+        if expect.is_some() || proof.is_some() {
+            // (a phone this computer knows has its key accepted: an
+            // address that does not take it is another device, or the
+            // phone's authorizations were removed - not "the phone")
+            let _ = adb.disconnect(
+                serial,
+                &Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel),
+            );
+            return Err(
+                "the device at this address does not accept this computer's key, so it can't be the phone remembered (another device, or the authorization was removed on the phone): it was disconnected again - connect it by hand to check"
+                    .into(),
+            );
+        }
         return Ok(Reached {
             serial: serial.to_owned(),
-            hw_serial: expect.map(str::to_owned),
+            hw_serial: None,
+            proof: None,
             model: entry.model.replace('_', " "),
             guid: guid.map(str::to_owned),
             addr: addr.map(str::to_owned),
@@ -478,9 +557,10 @@ fn reached(
     let p = buddy_device::info::props(&dev, &["ro.serialno", "ro.product.model"])
         .map_err(|e| e.to_string())?;
     let hw = p[0].1.trim().to_owned();
+    // (an empty answer is no answer: a look-alike that says nothing does
+    // not pass - review wifi F1)
     if let Some(want) = expect
-        && !hw.is_empty()
-        && hw != want
+        && (hw.is_empty() || hw != want)
     {
         // (another phone answers at the old address: not the known one)
         let _ = adb.disconnect(serial, &ctl);
@@ -489,7 +569,32 @@ fn reached(
                 .into(),
         );
     }
+    // the second factor: its Android ID, which its mDNS name does not give
+    let now = dev
+        .android_id
+        .clone()
+        .or_else(|| {
+            dev.text(
+                &buddy_device::Cmd::new("settings")
+                    .lit("get")
+                    .lit("secure")
+                    .lit("android_id"),
+            )
+            .ok()
+        })
+        .as_deref()
+        .and_then(proof_of);
+    if let Some(want) = proof
+        && now.as_deref() != Some(want)
+    {
+        let _ = adb.disconnect(serial, &ctl);
+        return Err(
+            "the phone at this address does not give the Android ID remembered for it (another phone, or it was reset): it was disconnected again"
+                .into(),
+        );
+    }
     Ok(Reached {
+        proof: now,
         serial: serial.to_owned(),
         hw_serial: (!hw.is_empty()).then_some(hw),
         model: buddy_adb::text::clean_line(p[1].1.trim(), 40),
@@ -545,9 +650,19 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
         // (the server may have connected it by itself)
         let by_name = format!("{g}.{}", buddy_adb::wifi::CONNECT_TYPE);
         if let Ok(list) = adb.devices(&ctl)
-            && list.iter().any(|e| e.serial == by_name && e.state.usable())
+            && list
+                .iter()
+                .any(|e| e.serial.trim_end_matches('.') == by_name && e.state.usable())
         {
-            return reached(adb, &by_name, Some(&k.serial), Some(g), None, cancel);
+            return reached(
+                adb,
+                &by_name,
+                Some(&k.serial),
+                Some(g),
+                None,
+                cancel,
+                k.proof.as_deref(),
+            );
         }
         match adb.mdns_services(&ctl) {
             Ok(services) => {
@@ -561,6 +676,7 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
                         Some(&k.serial),
                         Some(g),
                         cancel,
+                        k.proof.as_deref(),
                     );
                 }
                 // (announced nowhere: the last address is still worth a try
@@ -576,7 +692,29 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
     if k.guid.is_some() && matches!(adb.mdns_check(&ctl), Ok(MdnsStatus::Available(_))) {
         return Err("not found on the network (Wireless debugging off, or the phone away)".into());
     }
-    connect_checked(adb, &addr, Some(&k.serial), k.guid.as_deref(), cancel)
+    // (an address alone is no key, and a computer that moved is not
+    // where it was: the remembered address is tried by itself only while
+    // this computer is on that network - anywhere else a click is asked
+    // for. Review wifi F1/F6)
+    let ip = buddy_adb::wifi::parse_addr(&addr)
+        .ok_or_else(|| "the remembered address is not an address".to_owned())?
+        .ip();
+    let net = crate::hostnet::collect()
+        .map_err(|e| format!("this computer's network could not be read ({e})"))?;
+    if !net.shares_subnet(ip) {
+        return Err(
+            "not on the network this phone was last seen on: connect it by hand (Known phones → Connect)"
+                .into(),
+        );
+    }
+    connect_checked(
+        adb,
+        &addr,
+        Some(&k.serial),
+        k.guid.as_deref(),
+        cancel,
+        k.proof.as_deref(),
+    )
 }
 
 /// The classic `adb tcpip` for a phone on USB: its Wi-Fi address read,
@@ -603,6 +741,9 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16) -> Result<Reached, String> {
         .map_err(|e| e.to_string())?
         .remove(0)
         .1;
+    // (read over the cable, which is the user's own: what the network
+    // phone has to give back)
+    let proof = dev.android_id.as_deref().and_then(proof_of);
     let ip = buddy_device::wifi::ip(&dev, &ctl)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| {
@@ -620,7 +761,14 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16) -> Result<Reached, String> {
     let started = Instant::now();
     let cancel = Cancel::new();
     loop {
-        match connect_checked(adb, &addr, Some(hw.trim()), None, &cancel) {
+        match connect_checked(
+            adb,
+            &addr,
+            Some(hw.trim()),
+            None,
+            &cancel,
+            proof.as_deref(),
+        ) {
             Ok(r) => return Ok(r),
             Err(e) if started.elapsed() > TCPIP_WITHIN => {
                 return Err(format!("switched to TCP, but {addr} did not answer: {e}"));
@@ -761,6 +909,7 @@ mod tests {
             reconnect: true,
             tcpip: false,
             cache_id: None,
+            proof: None,
         };
         assert!(k.valid());
         assert_eq!(k.id(), "adb-R58M12345-AbCdEf");
@@ -772,6 +921,26 @@ mod tests {
         k.serial = "0123456789ABCDEF".into();
         assert!(!k.valid(), "a placeholder serial alone is no key");
         k.serial = "a b".into();
+        assert!(!k.valid());
+    }
+
+    #[test]
+    fn proofs_are_hashes_of_ids() {
+        let p = proof_of("a1b2c3d4e5f60718").unwrap();
+        assert_eq!(p.len(), 64);
+        assert!(!p.contains("a1b2c3d4"));
+        assert_eq!(p, proof_of(" a1b2c3d4e5f60718\n").unwrap());
+        assert_ne!(p, proof_of("a1b2c3d4e5f60719").unwrap());
+        for none in ["", "null", " ", "a b", &"x".repeat(65)] {
+            assert!(proof_of(none).is_none(), "{none:?}");
+        }
+        let mut k = KnownPhone {
+            serial: "R58M12345".into(),
+            proof: Some(p),
+            ..Default::default()
+        };
+        assert!(k.valid());
+        k.proof = Some("not a hash".into());
         assert!(!k.valid());
     }
 

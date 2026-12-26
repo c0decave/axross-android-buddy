@@ -541,6 +541,7 @@ fn another_phone_at_a_known_address_is_let_go() {
         reconnect: true,
         tcpip: true,
         cache_id: None,
+        proof: None,
     };
     g.app.settings.wifi_phones.push(known.clone());
     wifi::connect_known(&mut g.app, &known);

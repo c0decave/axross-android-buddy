@@ -34,6 +34,7 @@ pub mod gamepad;
 pub mod health;
 pub mod helper_source;
 pub mod hid;
+pub mod hostnet;
 pub mod hub;
 pub mod install_check;
 pub mod jobs;

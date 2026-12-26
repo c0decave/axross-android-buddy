@@ -285,6 +285,7 @@ fn remember(app: &mut App, r: &Reached, tcpip: bool) {
         reconnect: true,
         tcpip,
         cache_id: None,
+        proof: r.proof.clone(),
     };
     if !k.valid() {
         return;
@@ -304,6 +305,11 @@ fn remember(app: &mut App, r: &Reached, tcpip: bool) {
             }
             if k.last_addr.is_some() {
                 x.last_addr = k.last_addr;
+            }
+            // (the first Android ID read is the one kept: a reconnect
+            // that did not match never gets here)
+            if x.proof.is_none() {
+                x.proof = k.proof;
             }
             x.tcpip = k.tcpip;
         }
@@ -535,7 +541,7 @@ pub fn connect_typed(app: &mut App) {
             let seq = app.wifi.next_seq();
             app.wifi.busy = Some((seq, "Connecting…".into(), Instant::now()));
             app.wifi.status = None;
-            wifi::connect(&app.jobs, app.adb.clone(), seq, a, None, None);
+            wifi::connect(&app.jobs, app.adb.clone(), seq, a, None, None, None);
         }
         Err(e) => said(app, e, true),
     }
@@ -567,6 +573,7 @@ pub fn connect_known(app: &mut App, k: &KnownPhone) {
         addr,
         Some(k.serial.clone()),
         k.guid.clone(),
+        k.proof.clone(),
     );
 }
 
@@ -1244,6 +1251,7 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                         s.addr.to_string(),
                         hint,
                         Some(s.name.clone()),
+                        None,
                     );
                 }
             });

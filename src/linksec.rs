@@ -79,3 +79,54 @@ pub fn plain_card_text(what: &str) -> String {
         "{what} would go over a connection that is not encrypted (adb tcpip, or an address nothing shows to be wireless debugging). Anyone on this network can read all of it - the screen, typed text and PINs, messages, files, backups - and can change it or answer as the phone. A cable or Wireless debugging (pairing) is safe from that."
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How an `ip:port` is judged: plaintext unless something proves TLS; a
+    /// cable is a cable; the connect service's name is TLS.
+    #[test]
+    fn the_type_of_a_transport() {
+        assert_eq!(classify("R58M12345", false, false), Security::Usb);
+        assert_eq!(classify("emulator-5554", false, false), Security::Usb);
+        // a USB serial with a colon in it is no address
+        assert_eq!(classify("abc:def", false, false), Security::Usb);
+        let by_name = "adb-R58M12345-AbCdEf._adb-tls-connect._tcp";
+        assert_eq!(classify(by_name, false, false), Security::Encrypted);
+        // (a trailing dot some platform-tools builds add)
+        assert_eq!(
+            classify(&format!("{by_name}."), false, false),
+            Security::Encrypted
+        );
+        // an address nothing proves: plaintext - the safe reading
+        assert_eq!(
+            classify("192.168.1.50:5555", false, false),
+            Security::Plaintext
+        );
+        assert_eq!(
+            classify("[fe80::1]:5555", false, false),
+            Security::Plaintext
+        );
+        // announced as a TLS connect service: TLS
+        assert_eq!(
+            classify("192.168.1.50:37123", false, true),
+            Security::Encrypted
+        );
+        // adb tcpip is plaintext whatever else is said
+        assert_eq!(
+            classify("192.168.1.50:5555", true, true),
+            Security::Plaintext
+        );
+        assert!(
+            Security::Plaintext.plain() && !Security::Encrypted.plain() && !Security::Usb.plain()
+        );
+    }
+
+    #[test]
+    fn the_words_say_what_to_do() {
+        assert!(PLAIN_HOVER.contains("not encrypted"));
+        let t = plain_card_text("Files");
+        assert!(t.starts_with("Files would go over") && t.contains("cable"));
+    }
+}

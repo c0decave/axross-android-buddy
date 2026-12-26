@@ -385,12 +385,12 @@ pub struct Ctl {
 }
 
 impl Ctl {
-    fn ambient(deadline: Option<Instant>, stall: Option<Duration>) -> Self {
+    fn ambient(made: Instant, deadline: Option<Instant>, stall: Option<Duration>) -> Self {
         let scope = current_scope();
         let scope_dl = scope.as_ref().and_then(|s| s.deadline);
         Self {
             cancel: Cancel::new(),
-            made: Instant::now(),
+            made,
             own: deadline,
             scope_deadline: scope_dl,
             scope: scope.map(|s| s.cancel),
@@ -428,17 +428,18 @@ impl Ctl {
 
     /// A command that must be done within `timeout`, wall clock (stretched for a slow link where it meets its phone: [`Ctl::for_link`]).
     pub fn timeout(timeout: Duration) -> Self {
-        Self::ambient(Some(Instant::now() + timeout), None)
+        let now = Instant::now();
+        Self::ambient(now, Some(now + timeout), None)
     }
 
     /// A transfer: fails when no byte moved for `stall` (stretched for a slow link like a timeout).
     pub fn stall(stall: Duration) -> Self {
-        Self::ambient(None, Some(stall))
+        Self::ambient(Instant::now(), None, Some(stall))
     }
 
     /// A stream that ends only when cancelled (or the peer ends it).
     pub fn until_cancelled() -> Self {
-        Self::ambient(None, None)
+        Self::ambient(Instant::now(), None, None)
     }
 
     /// A clean-up command that must run although the job it belongs to was

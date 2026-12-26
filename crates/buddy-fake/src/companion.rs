@@ -654,7 +654,7 @@ fn read_frame(
     match opener {
         // (an encrypted session takes nothing but sealed frames)
         Some(half) => {
-            if len < 18 || len > (16 << 20) + 17 || head[4] != 4 {
+            if !(18..=(16 << 20) + 17).contains(&len) || head[4] != 4 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let mut b = vec![0u8; len - 1];
@@ -691,6 +691,10 @@ struct Stream {
     /// screen.keyframe asked (the H.264 stream sends one next).
     key: Arc<AtomicBool>,
 }
+
+/// A pairing waiting for the phone's user: the buddy's algorithm and key,
+/// and both nonces.
+type Pairing = (String, Vec<u8>, Vec<u8>, Vec<u8>);
 
 /// One session, until the client leaves.
 pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
@@ -731,7 +735,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     let mut hello_at: Option<std::time::Instant> = None;
     let mut session_name: Option<String> = None;
     // a pairing waiting for the phone's user: the buddy's key and both nonces
-    let mut pending_pair: Option<(String, Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+    let mut pending_pair: Option<Pairing> = None;
     let companion = || slot.phone.lock().unwrap().companion.clone().unwrap();
     let result = (|| -> io::Result<()> {
         loop {

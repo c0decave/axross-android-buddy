@@ -779,12 +779,10 @@ mod tests {
     fn a_clearly_fast_link_needs_one_probe_only() {
         // 256 KB at the "clearly fast" mark take 66 ms of signal: above it
         // a second and third probe tell nothing new
-        assert!(CLEARLY_FAST_KBIT_S >= 4 * SLOW_KBIT_S);
-        assert!(
-            PROBE_BYTES >= 256 * 1024,
-            "enough bytes that jitter is not the signal"
-        );
-        assert_eq!(PROBE_SAMPLES, 3);
+        const { assert!(CLEARLY_FAST_KBIT_S >= 4 * SLOW_KBIT_S) };
+        // (enough bytes that jitter is not the signal)
+        const { assert!(PROBE_BYTES >= 256 * 1024) };
+        const { assert!(PROBE_SAMPLES == 3) };
     }
 
     #[test]

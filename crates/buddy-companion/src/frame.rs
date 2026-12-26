@@ -260,7 +260,7 @@ pub fn read_sealed(
     conn.read_exact(&mut head[1..])?;
     let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
     // (the inner frame's kind byte and the tag come on top of the payload)
-    if len < 2 + 16 || len > MAX_FRAME + 17 {
+    if !(2 + 16..=MAX_FRAME + 17).contains(&len) {
         return Err(AdbError::Protocol("a frame length out of range".into()));
     }
     if head[4] != crate::secure::KIND_SEALED {

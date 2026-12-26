@@ -167,6 +167,7 @@ fn known(addr: Option<&str>) -> KnownPhone {
 fn phone() -> Arc<Mutex<Phone>> {
     let mut p = Phone::new("Pixel_8");
     p.props.insert("ro.serialno".into(), "R58M12345".into());
+    p.props.insert("ro.build.version.sdk".into(), "29".into());
     Arc::new(Mutex::new(p))
 }
 
@@ -645,7 +646,16 @@ fn a_phones_own_network_says_why_and_offers_the_older_way_only_after_the_check()
     let f = FakeServer::start();
     let mut h = harness(f.addr, home("own"));
     app_mut(&mut h).wifi.doctor.addr = "192.168.44.1:5555".into();
-    open_doctor(&mut h, None);
+    // (a finding is stored for a phone: the one the older-way tab named)
+    until(&mut h, "the first frames", |h| {
+        !app(h).devices.is_empty() || true
+    });
+    axross_android_buddy::ui::doctor::open_for_subject(
+        app_mut(&mut h),
+        None,
+        Some("R58M12345".into()),
+    );
+    step(&mut h);
     until(&mut h, "the reading", |h| {
         app(h)
             .wifi

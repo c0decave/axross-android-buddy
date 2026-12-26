@@ -116,8 +116,13 @@ fn wifi_net() -> Snapshot {
 }
 
 fn phone_at(f: &FakeServer, serial: &str, companion: bool) -> Arc<Mutex<Phone>> {
+    axross_android_buddy::tlsprobe::set_override(
+        "*",
+        Some(axross_android_buddy::tlsprobe::Probe::Plain),
+    );
     let mut p = Phone::new("Pixel_8");
     p.props.insert("ro.serialno".into(), "R58M12345".into());
+    p.props.insert("ro.build.version.sdk".into(), "29".into());
     let p = if companion {
         p.with_companion(FakeCompanion::new())
     } else {

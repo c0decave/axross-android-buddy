@@ -309,7 +309,7 @@ impl FetchPane {
                 .labelled_by(l.id);
                 let parsed = parse_input(&self.input);
                 match (&parsed, self.input.trim().is_empty()) {
-                    (Err(e), false) => super::error_label(ui, e),
+                    (Err(e), false) => super::error_label(ui, &format!("{e} Next: fix the list above - one package name or Play link per line.")),
                     (Ok(p), _) => {
                         ui.label(
                             RichText::new(if p.len() == 1 {
@@ -338,7 +338,10 @@ impl FetchPane {
                 );
                 let dest_ok = !self.dest.trim().is_empty() && Path::new(self.dest.trim()).is_absolute();
                 if !dest_ok && !self.dest.trim().is_empty() {
-                    super::error_label(ui, "The folder must be a full path.");
+                    super::error_label(
+                        ui,
+                        "The folder must be a full path. Next: type one that starts at the root (/home/you/apks, or C:\\apks on Windows).",
+                    );
                 }
                 ui.horizontal(|ui| {
                     let ready = parsed.is_ok() && dest_ok && !busy && self.journal.is_some();
@@ -392,6 +395,64 @@ impl FetchPane {
                             ui.label(RichText::new(name).color(pal.ink));
                             ui.label(RichText::new(word).small().color(c));
                         });
+                    }
+                    // (no dead end: a failed or refused row says what to do next -
+                    // on a network phone a lost link has its own words, review net-3)
+                    if !r.running() {
+                        let failed: Vec<String> = r
+                            .rows
+                            .iter()
+                            .filter(|(_, s)| matches!(s, RowState::Failed(_)))
+                            .map(|(n, _)| n.clone())
+                            .collect();
+                        let refused = r
+                            .rows
+                            .iter()
+                            .any(|(_, s)| matches!(s, RowState::Skipped(t) if t != "cancelled"));
+                        let cancelled: Vec<String> = r
+                            .rows
+                            .iter()
+                            .filter(|(_, s)| matches!(s, RowState::Skipped(t) if t == "cancelled"))
+                            .map(|(n, _)| n.clone())
+                            .collect();
+                        let again = if failed.is_empty() {
+                            cancelled.clone()
+                        } else {
+                            failed.clone()
+                        };
+                        let m = if !failed.is_empty() {
+                            Some(if crate::wifi::is_wireless(&key.serial) {
+                                crate::nextstep::Msg::FetchLinkLost(String::new())
+                            } else {
+                                crate::nextstep::Msg::FetchFailed(String::new())
+                            })
+                        } else if refused {
+                            Some(crate::nextstep::Msg::FetchRefused(String::new()))
+                        } else if !cancelled.is_empty() {
+                            Some(crate::nextstep::Msg::FetchCancelled)
+                        } else {
+                            None
+                        };
+                        if let Some(m) = m {
+                            for st in m.steps() {
+                                match st {
+                                    crate::nextstep::Step::Say(t) => {
+                                        ui.add(egui::Label::new(RichText::new(t).small().color(pal.warn)).wrap());
+                                    }
+                                    crate::nextstep::Step::Do(crate::nextstep::Act::FetchAgain)
+                                        if !again.is_empty() =>
+                                    {
+                                        if ui
+                                            .add_enabled(!busy && dest_ok, egui::Button::new("Fetch again"))
+                                            .clicked()
+                                        {
+                                            go = Some((again.clone(), r.export_only, false));
+                                        }
+                                    }
+                                    crate::nextstep::Step::Do(_) => {}
+                                }
+                            }
+                        }
                     }
                     if let Some(p) = r.progress {
                         ui.add(egui::ProgressBar::new(f32::from(p) / 100.0).text(format!("download {p}%")));

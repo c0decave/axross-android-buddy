@@ -6,6 +6,7 @@
 use egui::{RichText, Ui};
 
 use super::App;
+use super::wifi::SdkRead;
 use crate::jobs::DeviceKey;
 use crate::netlink::detect::LinkKind;
 use crate::tlsplan::{self, Plan};
@@ -17,13 +18,59 @@ pub fn card(app: &mut App, ui: &mut Ui, link: LinkKind) -> bool {
     let Some(key): Option<DeviceKey> = app.wifi.tcpip_phone.clone() else {
         return false;
     };
-    // the phone's Android: read once, on a worker
+    // the phone's Android: read on a worker (twice before it is "unknown")
     if !app.wifi.sdk_of.contains_key(&key.serial) {
-        app.wifi.sdk_of.insert(key.serial.clone(), None);
+        app.wifi.sdk_of.insert(key.serial.clone(), SdkRead::Reading);
         crate::wifi::read_sdk(&app.jobs, app.adb.clone(), key.clone());
     }
-    let sdk = app.wifi.sdk_of.get(&key.serial).copied().flatten();
-    let plan = tlsplan::plan(sdk, link, app.wifi.tls_absent.contains(&link));
+    let read = app
+        .wifi
+        .sdk_of
+        .get(&key.serial)
+        .copied()
+        .unwrap_or(SdkRead::Reading);
+    // (the TLS-first text is drawn only once the version is known: a phone
+    // being read, or one that could not be, is not "as new as it can be" -
+    // review net-3 N4)
+    match read {
+        SdkRead::Reading => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Reading the phone's Android version…");
+            });
+            return false;
+        }
+        SdkRead::Failed => {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "Could not read this phone's Android version. Android 11 and newer have Wireless debugging (encrypted), which is the way; Android 10 and older have only the older way. Next: check that USB debugging is allowed on the phone's screen and try again - or, if you know it is Android 10 or older (Settings → About phone), say so.",
+                    )
+                    .color(pal.warn),
+                )
+                .wrap(),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Try reading again").clicked() {
+                    app.wifi.sdk_of.remove(&key.serial);
+                }
+                if ui.button("This phone is Android 10 or older").clicked() {
+                    app.wifi
+                        .sdk_of
+                        .insert(key.serial.clone(), SdkRead::Claimed(29));
+                }
+            });
+            return false;
+        }
+        SdkRead::Known(_) | SdkRead::Claimed(_) => {}
+    }
+    let sdk = read.sdk();
+    if let SdkRead::Claimed(_) = read {
+        ui.label(
+            RichText::new("Android 10 or older, as you said (not read from the phone).").weak(),
+        );
+    }
+    let plan = tlsplan::plan(sdk, link, app.wifi.tls_absent_for(&key.serial, link));
     match &plan {
         Plan::TlsRequired { next } => {
             ui.add(
@@ -38,7 +85,7 @@ pub fn card(app: &mut App, ui: &mut Ui, link: LinkKind) -> bool {
             if matches!(link, LinkKind::BluetoothNet | LinkKind::Hotspot)
                 && ui.button("Check Wireless debugging here").clicked()
             {
-                super::doctor::open_for(app, None);
+                super::doctor::open_for_subject(app, None, Some(key.serial.clone()));
             }
             false
         }

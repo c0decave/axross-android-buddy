@@ -59,7 +59,7 @@ impl Probe {
 }
 
 /// What tests use instead of the network (`set_override`): `addr` ->
-/// answer. The fakes' phones live at addresses no real network has.
+/// answer ("*": any address not named). The fakes' phones live at addresses no real network has.
 static OVERRIDE: Mutex<Vec<(String, Probe)>> = Mutex::new(Vec::new());
 
 #[doc(hidden)]
@@ -85,13 +85,17 @@ fn header(command: u32, arg0: u32, arg1: u32, len: u32) -> [u8; 24] {
 /// Asks `addr` what it speaks. Workers only.
 // gui-worker: called from jobs only
 pub fn probe(addr: SocketAddr, within: Duration, cancel: &Cancel) -> Probe {
-    if let Some(p) = OVERRIDE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(a, _)| *a == addr.to_string())
-        .map(|(_, p)| p.clone())
-    {
+    // (an address named, else the "*" the tests may set for every address
+    // of their fakes: a probe of an address no network has costs its whole
+    // time)
+    if let Some(p) = {
+        let g = OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        let a = addr.to_string();
+        g.iter()
+            .find(|(x, _)| *x == a)
+            .or_else(|| g.iter().find(|(x, _)| x == "*"))
+            .map(|(_, p)| p.clone())
+    } {
         return p;
     }
     let started = Instant::now();

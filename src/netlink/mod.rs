@@ -521,6 +521,8 @@ pub struct ConnectPlan {
     pub tls_absent: bool,
     /// The user opted this phone in to adb tcpip, with the warning.
     pub opted_in: bool,
+    /// The Android API level the user confirmed where it could not be read.
+    pub sdk_claim: Option<u32>,
 }
 
 /// Connects at the phone's address on its own network: the route is
@@ -578,6 +580,15 @@ fn connect_now(adb: &Adb, plan: &ConnectPlan, cancel: &Cancel) -> Result<Reached
                 proof: plan.proof.clone(),
                 bt_addr: plan.bt_addr.clone(),
                 nets: Vec::new(),
+                grant: Some(crate::tlsplan::Grant {
+                    opted_in: plan.opted_in,
+                    absent_links: if plan.tls_absent {
+                        vec![plan.link]
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                sdk_claim: plan.sdk_claim,
             },
             cancel,
         ) {
@@ -641,10 +652,24 @@ fn tcpip_now(
         .1;
     let hw = hw.trim().to_owned();
     // (TLS first, in the worker too - review net-2 Part B)
-    let sdk = buddy_device::info::props(&dev, &["ro.build.version.sdk"])
-        .ok()
-        .and_then(|mut v| v.pop())
-        .and_then(|(_, v)| v.trim().parse::<u32>().ok());
+    let mut sdk = None;
+    for n in 0..3 {
+        sdk = buddy_device::info::props(&dev, &["ro.build.version.sdk"])
+            .ok()
+            .and_then(|mut v| v.pop())
+            .and_then(|(_, v)| v.trim().parse::<u32>().ok());
+        if sdk.is_some() || n == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let sdk = sdk.or(plan.sdk_claim);
+    if sdk.is_none() && !(plan.opted_in && plan.tls_absent) {
+        return Err(format!(
+            "{}the phone did not say which Android it has. Next: unplug and plug the cable again and allow USB debugging on the phone, then try again - or, if you know it is Android 10 or older, say so in the card above the button.",
+            crate::tlsplan::SDK_UNKNOWN
+        ));
+    }
     if let Some(why) = crate::tlsplan::refusal(
         &crate::tlsplan::plan(sdk, plan.link, plan.tls_absent),
         plan.opted_in,
@@ -688,6 +713,14 @@ fn tcpip_now(
                 &crate::wifi::Expect {
                     serial: (!hw.is_empty()).then(|| hw.clone()),
                     proof: proof.clone(),
+                    // (the refusal above let it through: TLS shown absent on
+                    // this link for this phone, or an old Android, and the
+                    // opt-in)
+                    grant: Some(crate::tlsplan::Grant {
+                        opted_in: plan.opted_in,
+                        absent_links: vec![plan.link],
+                    }),
+                    sdk_claim: sdk,
                     ..Default::default()
                 },
                 cancel,

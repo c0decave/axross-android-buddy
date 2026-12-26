@@ -60,6 +60,19 @@ pub enum MdnsFact {
     Unavailable(String),
 }
 
+/// What the reading of one phone on one link says of TLS being possible
+/// (review net-3 N3): not "nothing was seen" but what was actually
+/// checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TlsCheck {
+    /// A Wireless debugging listener answers (or is announced) here.
+    Found,
+    /// None, and this is how that was shown - for this phone, on this link.
+    Absent(String),
+    /// Nothing could be checked: why, and what to do.
+    NotChecked(String),
+}
+
 /// What the doctor found out. Every field is a plain fact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Facts {
@@ -87,8 +100,11 @@ pub struct Facts {
     /// by TLS).
     pub connected_tls: bool,
     /// A check on this link already found no TLS listener (the user may be
-    /// offered the older way).
+    /// offered the older way): set by the window from its stored, fresh
+    /// findings for this phone on this link ([`crate::tlsplan::ABSENCE_TTL`]).
     pub tls_absent_here: bool,
+    /// What this reading itself shows of TLS here ([`TlsCheck`]).
+    pub tls_check: TlsCheck,
     /// The adb program the server runs from, where known (the firewall
     /// instruction names it).
     pub adb_path: Option<String>,
@@ -112,6 +128,7 @@ impl Facts {
             gateway: Gateway::Unknown,
             connected_tls: false,
             tls_absent_here: false,
+            tls_check: TlsCheck::NotChecked("nothing was read".into()),
             adb_path: None,
         }
     }
@@ -216,6 +233,89 @@ pub enum Cause {
     Unknown,
 }
 
+impl Cause {
+    /// Every cause: [`sample_facts`] must reach each (the dead-end test).
+    pub const ALL: [Cause; 15] = [
+        Cause::Working,
+        Cause::Ready,
+        Cause::ServerDown,
+        Cause::AndroidTooOld,
+        Cause::OwnNetwork,
+        Cause::WirelessDebuggingOff,
+        Cause::PortChanged,
+        Cause::PairingLost,
+        Cause::PairingOpen,
+        Cause::MdnsNotWorking,
+        Cause::FirewallBlocksMdns,
+        Cause::ClientIsolation,
+        Cause::NoRoute,
+        Cause::TimedOut,
+        Cause::Unknown,
+    ];
+}
+
+/// Facts that make [`diagnose`] answer `cause` (an exhaustive match: a new
+/// cause does not build until it has one - the dead-end test then checks it
+/// has steps).
+#[doc(hidden)]
+pub fn sample_facts(cause: Cause) -> Facts {
+    let a: SocketAddr = "192.168.1.50:37123".parse().unwrap();
+    let old: SocketAddr = "192.168.1.50:41000".parse().unwrap();
+    let mut f = Facts::blank();
+    match cause {
+        Cause::ServerDown => f.server_error = Some("connection refused".into()),
+        Cause::Working => f.connected_tls = true,
+        Cause::AndroidTooOld => f.sdk = Some(29),
+        Cause::OwnNetwork => f.link = LinkKind::BluetoothNet,
+        Cause::WirelessDebuggingOff => {
+            f.target = Some(old);
+            f.target_probe = Some(Probe::Refused);
+        }
+        Cause::PortChanged => {
+            f.target = Some(old);
+            f.target_probe = Some(Probe::Refused);
+            f.connect_services = vec![a];
+            f.announced_probe = Some(Probe::Tls);
+            f.connect_error =
+                Some("failed to connect to '192.168.1.50:41000': Connection refused".into());
+        }
+        Cause::PairingLost => {
+            f.connect_services = vec![a];
+            f.announced_probe = Some(Probe::Tls);
+            f.connect_error = Some("failed to authenticate to 192.168.1.50:37123".into());
+        }
+        Cause::PairingOpen => f.pairing_open = true,
+        Cause::MdnsNotWorking => {
+            f.mdns = MdnsFact::Unavailable("ERROR: mdns discovery disabled".into())
+        }
+        Cause::FirewallBlocksMdns => {
+            f.os = Os::Windows;
+            f.target = Some(a);
+            f.target_probe = Some(Probe::Tls);
+        }
+        Cause::ClientIsolation => {
+            f.target = Some(a);
+            f.target_probe = Some(Probe::Unreachable("no answer".into()));
+            f.gateway = Gateway::Reachable;
+        }
+        Cause::NoRoute => {
+            f.target = Some(a);
+            f.target_probe = Some(Probe::Unreachable("no route".into()));
+            f.gateway = Gateway::Unreachable;
+        }
+        Cause::TimedOut => f.connect_error = Some("timed out".into()),
+        Cause::Ready => {
+            f.connect_services = vec![a];
+            f.announced_probe = Some(Probe::Tls);
+        }
+        Cause::Unknown => {
+            f.connect_services = vec![a];
+            f.announced_probe = Some(Probe::Plain);
+        }
+    }
+    f
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsState {
     Working,
@@ -230,7 +330,7 @@ pub enum TlsState {
 impl TlsState {
     pub fn word(self) -> &'static str {
         match self {
-            TlsState::Working => "working (encrypted)",
+            TlsState::Working => "working (encrypted; not a proof of who answered)",
             TlsState::Ready => "can be connected now",
             TlsState::Impossible => "cannot run here",
             TlsState::Failing => "not working yet",
@@ -343,7 +443,7 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
             Cause::Working,
             TlsState::Working,
             "Wireless debugging is working",
-            "This phone is connected over TLS (Wireless debugging).".into(),
+            "This phone is connected over TLS (Wireless debugging): encrypted against eavesdropping. Whether it is your phone is a separate question: \"verified\" in its row says so (a pinned companion key, or the identity check of a known phone).".into(),
             vec![Step::say(
                 "Nothing to fix. If something else is slow, the link's speed is shown in the phone's row.",
             )],
@@ -385,6 +485,17 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
                 "Use adb tcpip (not encrypted)",
                 "The last resort: needs this phone's opt-in, and the cable once",
                 Action::OlderWay,
+            ));
+        } else if let TlsCheck::NotChecked(why) = &f.tls_check {
+            // (no listener seen is not "none exists": say what could not be
+            // read and how to read it - net-3 N3)
+            steps.push(Step::say(format!(
+                "Could not check whether this phone listens here: {why} Type the port from the phone's Wireless debugging screen (Connect by address), or switch Wireless debugging on and check again."
+            )));
+            steps.push(Step::act(
+                "Type the phone's address and port",
+                "From Wireless debugging's screen",
+                Action::EnterAddress,
             ));
         }
         return d(
@@ -452,7 +563,7 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
                 format!("The phone announces Wireless debugging at {a}."),
                 vec![Step::act(
                     format!("Connect to {a}"),
-                    "Encrypted (TLS); the checks of any connect follow",
+                    "Encrypted (TLS: against eavesdropping; who answered is checked by the connect, not by TLS)",
                     Action::Connect(a),
                 )],
             );
@@ -744,6 +855,10 @@ pub struct Input {
     pub connected_tls: bool,
     pub tls_absent_here: bool,
     pub adb_path: Option<String>,
+    /// The phone's own serial (what its Wireless debugging service's name
+    /// carries), where known: with the GUID it says which services are
+    /// this phone's.
+    pub serial: Option<String>,
 }
 
 /// Asks the system. Workers only; cancellable; every step bounded.
@@ -756,6 +871,9 @@ pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
     f.connected_tls = input.connected_tls;
     f.tls_absent_here = input.tls_absent_here;
     f.adb_path = input.adb_path.clone();
+    // (the server's service list was read, and the phone is identified by
+    // GUID or serial: its absence from it is a finding about this phone)
+    let mut listed_ok = false;
     let ctl = Ctl::timeout(Duration::from_secs(4)).with_cancel(cancel);
     if let Err(e) = adb.version(&ctl) {
         f.server_error = Some(e.to_string());
@@ -770,10 +888,18 @@ pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
         && let Ok(list) = adb.mdns_services(&ctl)
     {
         f.pairing_open = list.iter().any(|s| s.kind == ServiceKind::Pairing);
+        let identified = input.guid.is_some() || input.serial.is_some();
         let mine = |s: &&buddy_adb::wifi::MdnsService| {
-            s.kind == ServiceKind::Connect && input.guid.as_ref().is_none_or(|g| &s.name == g)
+            s.kind == ServiceKind::Connect
+                && (!identified
+                    || input.guid.as_ref().is_some_and(|g| &s.name == g)
+                    || input
+                        .serial
+                        .as_deref()
+                        .is_some_and(|hw| buddy_adb::wifi::serial_in_guid(&s.name) == Some(hw)))
         };
         f.connect_services = list.iter().filter(mine).map(|s| s.addr).collect();
+        listed_ok = identified;
     }
     f.target = input.addr.as_deref().and_then(buddy_adb::wifi::parse_addr);
     let within = Duration::from_secs(3);
@@ -788,6 +914,38 @@ pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
         .copied()
         .or(f.target)
         .map(|a| a.ip());
+    f.tls_check = if !f.connect_services.is_empty()
+        || f.target_probe == Some(Probe::Tls)
+        || f.announced_probe == Some(Probe::Tls)
+    {
+        TlsCheck::Found
+    } else if listed_ok {
+        TlsCheck::Absent(
+            "the adb server's mDNS works and lists no Wireless debugging service for this phone"
+                .into(),
+        )
+    } else if let Some(p @ (Probe::Refused | Probe::Plain | Probe::NotAdb)) =
+        f.target_probe.as_ref()
+    {
+        TlsCheck::Absent(format!(
+            "the address {} answered {} on this link",
+            f.target.map(|t| t.to_string()).unwrap_or_default(),
+            match p {
+                Probe::Refused => "\"nothing listens\"",
+                Probe::Plain => "with plain adb (no TLS)",
+                _ => "with something that is not adb",
+            }
+        ))
+    } else {
+        TlsCheck::NotChecked(
+            if f.mdns == MdnsFact::Working {
+                "the phone is not identified (no remembered GUID or serial) and no address was probed."
+            } else {
+                "the adb server's mDNS is not working and no address was probed."
+            }
+            .into(),
+        )
+    };
     // the link and the router, from this computer's own tables
     if let Ok(snap) = crate::hostnet::collect() {
         if let Some(IpAddr::V4(ip)) = probed_ip {
@@ -1066,6 +1224,11 @@ mod tests {
                                                     gateway: gw,
                                                     connected_tls: n % 11 == 0,
                                                     tls_absent_here: n % 5 == 0,
+                                                    tls_check: match n % 3 {
+                                                        0 => TlsCheck::Found,
+                                                        1 => TlsCheck::Absent("x".into()),
+                                                        _ => TlsCheck::NotChecked("y".into()),
+                                                    },
                                                     adb_path: None,
                                                 };
                                                 n += 1;

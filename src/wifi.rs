@@ -173,6 +173,8 @@ impl KnownPhone {
             } else {
                 self.nets.clone()
             },
+            grant: None,
+            sdk_claim: None,
         }
     }
 }
@@ -381,7 +383,7 @@ pub enum WifiEvent {
     },
     /// The adb server stopped and started again (the doctor's button).
     ServerRestarted {
-        result: Result<String, String>,
+        result: Result<String, crate::nextstep::Msg>,
     },
 }
 
@@ -395,12 +397,23 @@ pub fn read_sdk(jobs: &Jobs, adb: Adb, key: DeviceKey) {
                 serial: key.serial.clone(),
                 transport_id: key.transport_id,
             };
-            let ctl = Ctl::timeout(Duration::from_secs(8));
-            let sdk = Device::open(&adb, &t, &ctl)
-                .ok()
-                .and_then(|d| buddy_device::info::props(&d, &["ro.build.version.sdk"]).ok())
-                .and_then(|mut v| v.pop())
-                .and_then(|(_, v)| v.trim().parse::<u32>().ok());
+            // (read again before "unknown" stands - net-3 N4)
+            let mut sdk = None;
+            for n in 0..3 {
+                let ctl = Ctl::timeout(Duration::from_secs(8));
+                sdk = Device::open(&adb, &t, &ctl)
+                    .ok()
+                    .and_then(|d| buddy_device::info::props(&d, &["ro.build.version.sdk"]).ok())
+                    .and_then(|mut v| v.pop())
+                    .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+                    .filter(|s| (1..=200).contains(s));
+                if sdk.is_some() {
+                    break;
+                }
+                if n < 2 {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+            }
             send(
                 jobs,
                 WifiEvent::Sdk {
@@ -467,20 +480,23 @@ pub fn restart_server(
                         Duration::from_secs(15),
                         &envs,
                     ) {
-                        crate::adbstart::Outcome::Started(v) | crate::adbstart::Outcome::Running(v) => {
+                        crate::adbstart::Outcome::Started(v)
+                        | crate::adbstart::Outcome::Running(v) => {
                             Ok(format!("the adb server runs again (protocol {v})"))
                         }
-                        o => Err(format!("{o:?}")),
+                        o => Err(crate::nextstep::server_outcome(&o)),
                     }
                 }
-                _ => Err("the adb program was not found: set its path in the settings, or run `adb start-server` yourself".to_owned()),
+                _ => Err(crate::nextstep::Msg::ServerStartNotFound),
             };
             start.set(cfg.enabled, cfg.path);
             send(jobs, WifiEvent::ServerRestarted { result }, None);
         },
         move |jobs| {
             jobs.post(Event::Wifi(WifiEvent::ServerRestarted {
-                result: Err("the restart ended by an internal error".into()),
+                result: Err(crate::nextstep::Msg::ServerRestartFailed(
+                    "the restart ended by an internal error".into(),
+                )),
             }));
         },
     );
@@ -676,6 +692,13 @@ pub struct Expect {
     /// Non-empty: the connect is an automatic one, and this computer must
     /// be on one of these networks.
     pub nets: Vec<String>,
+    /// What the caller established for plaintext (review net-3 N2): without
+    /// it a transport that is not TLS is accepted only for a phone of
+    /// Android 10 or older ([`crate::tlsplan::guard`]).
+    pub grant: Option<crate::tlsplan::Grant>,
+    /// The Android API level the user confirmed where it could not be read
+    /// (review net-3 N4): the phone's own answer comes first.
+    pub sdk_claim: Option<u32>,
 }
 
 pub fn connect(jobs: &Jobs, adb: Adb, seq: u64, addr: String, who: Expect, cancel: Cancel) {
@@ -739,7 +762,37 @@ pub fn connect_checked_within(
         ConnectError::Adb(AdbError::Cancelled) => "cancelled".to_owned(),
         e => e.to_string(),
     })?;
-    reached(adb, addr, want, Some(addr), cancel)
+    let r = reached(adb, addr, want, Some(addr), cancel)?;
+    // (the last word on plaintext, for every way in - typed, known, a
+    // reconnect, a Bluetooth connect: review net-3 N2)
+    if let Err(e) = plain_guard(&r, want) {
+        let _ = adb.disconnect(addr, &ctl);
+        return Err(e);
+    }
+    Ok(r)
+}
+
+/// Whether a connected transport may stay: TLS always; plaintext only as
+/// [`crate::tlsplan::guard`] says.
+// gui-worker: called from wifi jobs only
+pub fn plain_guard(r: &Reached, want: &Expect) -> Result<(), String> {
+    if r.tls || buddy_adb::wifi::guid_of_serial(&r.serial).is_some() {
+        return Ok(());
+    }
+    let link = r
+        .addr
+        .as_deref()
+        .and_then(buddy_adb::wifi::parse_addr)
+        .and_then(|a| match a.ip() {
+            std::net::IpAddr::V4(ip) => Some(ip),
+            std::net::IpAddr::V6(_) => None,
+        })
+        .and_then(|ip| {
+            crate::hostnet::collect()
+                .ok()
+                .and_then(|s| crate::netlink::detect::analyze(&s).kind_of(ip))
+        });
+    crate::tlsplan::guard(r.sdk.or(want.sdk_claim), link, want.grant.as_ref())
 }
 
 /// The transport `serial` waited for in the list, then read - and, where
@@ -822,12 +875,30 @@ fn reached(
     )
     .map_err(|e| e.to_string())?;
     let hw = p[0].1.trim().to_owned();
-    let sdk = p[2]
+    let mut sdk = p[2]
         .1
         .trim()
         .parse::<u32>()
         .ok()
         .filter(|s| (1..=200).contains(s));
+    if sdk.is_none() {
+        // (a read that failed once is read again before "unknown" stands:
+        // an old phone must not be stuck on one bad moment - net-3 N4)
+        for _ in 0..2 {
+            if cancel.is_cancelled() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            sdk = buddy_device::info::props(&dev, &["ro.build.version.sdk"])
+                .ok()
+                .and_then(|mut v| v.pop())
+                .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+                .filter(|s| (1..=200).contains(s));
+            if sdk.is_some() {
+                break;
+            }
+        }
+    }
     // (an empty answer is no answer: a look-alike that says nothing does
     // not pass - review wifi F1)
     if let Some(want) = expect
@@ -919,35 +990,41 @@ fn net_facts_of(addr: &str) -> Option<crate::hostnet::NetFacts> {
     crate::hostnet::collect().ok()?.facts_for(ip)
 }
 
-/// Whether the transport is wireless debugging's TLS (review net-2 R2).
-/// Never inferred from an announcement alone: mDNS is unauthenticated, and
-/// anyone on the network can announce a connect service at the address of a
-/// plaintext `adb tcpip` port. TLS is claimed when
-/// - the transport's name is the server's own mDNS form (the server makes
-///   it only by connecting to an instance it knows from pairing), or
-/// - the server's mDNS lists the address as a connect service **and** this
-///   program's own probe of the address got the TLS upgrade (`STLS`, as
-///   the adb server itself reads it) - a plaintext port answers `AUTH`.
+/// Whether the transport is wireless debugging's TLS (review net-2 R2,
+/// net-3 N1). The probe is the signal: this program's own STLS probe of the
+/// address (as the adb server itself reads it - a plaintext port answers
+/// `AUTH`), or the server's own mDNS form of the name (it makes it only by
+/// connecting to an instance it knows from pairing). The server's mDNS
+/// *announcement* is neither needed nor enough: it is forgeable, and over a
+/// Bluetooth link, behind a firewall or with mDNS off it is absent while
+/// the port is TLS all the same. A read that was not an answer is made a
+/// second time. Anything that can't be told is "no": plaintext is the safe
+/// assumption (and for Android 11+ it is then refused, `plain_guard`).
 ///
 /// Neither says *who* answered (the server accepts any certificate): that
-/// is the companion's key and the "is this your phone" check. Anything
-/// that can't be told is "no": plaintext is the safe assumption.
+/// is the companion's key and the "is this your phone" check.
 // gui-worker: called from wifi jobs only
-fn tls_of(adb: &Adb, serial: &str, addr: Option<&str>, cancel: &Cancel) -> bool {
+fn tls_of(_adb: &Adb, serial: &str, addr: Option<&str>, cancel: &Cancel) -> bool {
     if buddy_adb::wifi::guid_of_serial(serial).is_some() {
         return true;
     }
     let Some(addr) = addr.and_then(buddy_adb::wifi::parse_addr) else {
         return false;
     };
-    let ctl = Ctl::timeout(Duration::from_secs(3)).with_cancel(cancel);
-    let announced = adb.mdns_services(&ctl).is_ok_and(|v| {
-        v.iter()
-            .any(|s| s.kind == ServiceKind::Connect && s.addr == addr)
-    });
-    announced
-        && crate::tlsprobe::probe(addr, Duration::from_secs(3), cancel)
-            == crate::tlsprobe::Probe::Tls
+    for n in 0..2 {
+        match crate::tlsprobe::probe(addr, Duration::from_secs(3), cancel) {
+            crate::tlsprobe::Probe::Tls => return true,
+            crate::tlsprobe::Probe::Plain
+            | crate::tlsprobe::Probe::NotAdb
+            // (not reached at all: the same route again gives the same)
+            | crate::tlsprobe::Probe::Unreachable(_) => return false,
+            _ if n == 0 && !cancel.is_cancelled() => {
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Lets a network phone go (`host:disconnect:<serial>`).
@@ -974,13 +1051,19 @@ pub fn disconnect(jobs: &Jobs, adb: Adb, serial: String) {
 /// A known phone again: by its GUID's connect service where the server's
 /// mDNS sees it (wherever its address is now), else at its last address -
 /// and checked to be that phone either way.
-pub fn reconnect(jobs: &Jobs, adb: Adb, known: KnownPhone, cancel: Cancel) {
+pub fn reconnect(
+    jobs: &Jobs,
+    adb: Adb,
+    known: KnownPhone,
+    grant: crate::tlsplan::Grant,
+    cancel: Cancel,
+) {
     let aborted_id = known.id();
     jobs.spawn_or(
         "wifi-reconnect",
         move |jobs| {
             let id = known.id();
-            let result = reconnect_now(&adb, &known, &cancel);
+            let result = reconnect_now(&adb, &known, &grant, &cancel);
             match &result {
                 Ok(_) => log::info!("wifi: {} reconnected", masked(&id)),
                 Err(e) => log::debug!("wifi: {} not reconnected: {e}", masked(&id)),
@@ -999,7 +1082,12 @@ pub fn reconnect(jobs: &Jobs, adb: Adb, known: KnownPhone, cancel: Cancel) {
 }
 
 // gui-worker: called from the wifi-reconnect job only
-fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, String> {
+fn reconnect_now(
+    adb: &Adb,
+    k: &KnownPhone,
+    grant: &crate::tlsplan::Grant,
+    cancel: &Cancel,
+) -> Result<Reached, String> {
     let ctl = Ctl::timeout(Duration::from_secs(5)).with_cancel(cancel);
     if let Some(g) = &k.guid {
         // (the server may have connected it by itself)
@@ -1080,7 +1168,7 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
                 std::net::IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED,
             })
             .unwrap_or(crate::netlink::detect::LinkKind::Wifi);
-        let plan = crate::tlsplan::plan(k.sdk, link, true);
+        let plan = crate::tlsplan::plan(k.sdk, link, grant.absent_links.contains(&link));
         if !(k.plain_ok && plan.plain_allowed()) {
             return Err(format!(
                 "this phone was reached with adb tcpip (not encrypted) and is not connected again by itself: {} - or click Connect to use the old way once",
@@ -1092,11 +1180,19 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
             ));
         }
     }
-    connect_checked(adb, &addr, &k.expect(false), cancel)
+    // (the transport is checked once more after the connect, whatever the
+    // entry says: a plaintext one passes only with the grant)
+    let mut want = k.expect(false);
+    want.grant = Some(crate::tlsplan::Grant {
+        opted_in: k.plain_ok,
+        absent_links: grant.absent_links.clone(),
+    });
+    connect_checked(adb, &addr, &want, cancel)
 }
 
 /// The classic `adb tcpip` for a phone on USB: its Wi-Fi address read,
 /// `tcpip:<port>`, then connected (adbd restarts first).
+#[allow(clippy::too_many_arguments)]
 pub fn tcpip(
     jobs: &Jobs,
     adb: Adb,
@@ -1104,12 +1200,13 @@ pub fn tcpip(
     key: DeviceKey,
     port: u16,
     opted_in: bool,
+    sdk_claim: Option<u32>,
     cancel: Cancel,
 ) {
     jobs.spawn_or(
         "wifi-tcpip",
         move |jobs| {
-            let result = tcpip_now(&adb, &key, port, opted_in, &cancel);
+            let result = tcpip_now(&adb, &key, port, opted_in, sdk_claim, &cancel);
             if let Err(e) = &result {
                 log::info!("wifi: adb tcpip not done: {e}");
             }
@@ -1130,6 +1227,7 @@ fn tcpip_now(
     key: &DeviceKey,
     port: u16,
     opted_in: bool,
+    sdk_claim: Option<u32>,
     cancel: &Cancel,
 ) -> Result<Reached, String> {
     let t = Transport {
@@ -1140,7 +1238,22 @@ fn tcpip_now(
     let dev = Device::open(adb, &t, &ctl).map_err(|e| e.to_string())?;
     let mut p = buddy_device::info::props(&dev, &["ro.serialno", "ro.build.version.sdk"])
         .map_err(|e| e.to_string())?;
-    let sdk = p.remove(1).1.trim().parse::<u32>().ok();
+    let mut sdk = p.remove(1).1.trim().parse::<u32>().ok();
+    if sdk.is_none() {
+        // (read again before "unknown" stands - net-3 N4)
+        std::thread::sleep(Duration::from_millis(400));
+        sdk = buddy_device::info::props(&dev, &["ro.build.version.sdk"])
+            .ok()
+            .and_then(|mut v| v.pop())
+            .and_then(|(_, v)| v.trim().parse::<u32>().ok());
+    }
+    let sdk = sdk.or(sdk_claim);
+    if sdk.is_none() {
+        return Err(format!(
+            "{}the phone did not say which Android it has. Next: unplug and plug the cable again and allow USB debugging on the phone, then try again - or, if you know it is Android 10 or older, say so in the card above the button.",
+            crate::tlsplan::SDK_UNKNOWN
+        ));
+    }
     let hw = p.remove(0).1;
     // (TLS first, in the worker too: the window asked the same before the
     // click - review net-2 Part B)
@@ -1190,6 +1303,13 @@ fn tcpip_now(
                 &Expect {
                     serial: (!hw.is_empty()).then(|| hw.clone()),
                     proof: proof.clone(),
+                    // (the plan above allowed it, with the opt-in: Android
+                    // 10 or older, the user's word included)
+                    sdk_claim: sdk,
+                    grant: Some(crate::tlsplan::Grant {
+                        opted_in,
+                        absent_links: Vec::new(),
+                    }),
                     ..Default::default()
                 },
                 cancel,

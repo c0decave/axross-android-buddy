@@ -130,6 +130,11 @@ impl Gui {
         // (the fakes' phones are at 192.168.1.x: this computer is on that
         // network, as far as the reconnect's check of a remembered address
         // asks - review wifi F1)
+        // (the fakes' tcpip ports answer plain adb: no network probe needed)
+        axross_android_buddy::tlsprobe::set_override(
+            "*",
+            Some(axross_android_buddy::tlsprobe::Probe::Plain),
+        );
         axross_android_buddy::hostnet::set_override(Some(lan()));
         let ctx = egui::Context::default();
         let home = tmp(name);
@@ -214,6 +219,7 @@ impl Gui {
 fn phone(serial: &str) -> Arc<Mutex<Phone>> {
     let mut p = Phone::new("Pixel_8");
     p.props.insert("ro.serialno".into(), serial.into());
+    p.props.insert("ro.build.version.sdk".into(), "29".into());
     Arc::new(Mutex::new(p))
 }
 
@@ -815,8 +821,23 @@ fn an_unauthorized_answer_is_not_the_known_phone_and_keeps_no_address() {
     g.app.settings.wifi_phones.clear();
     g.app.wifi.connect_addr = "192.168.1.50:5555".into();
     wifi::connect_typed(&mut g.app);
+    g.until(
+        Duration::from_secs(15),
+        "refused: its version cannot be read",
+        |a| a.wifi.busy.is_none() && a.wifi.status.is_some(),
+    );
+    // (a phone that waits for its question has no Android version to read:
+    // plain and unknown is refused, with the way - net-3 N4)
+    assert!(
+        status(&g.app).starts_with(axross_android_buddy::tlsplan::SDK_UNKNOWN),
+        "{}",
+        status(&g.app)
+    );
+    // the user's word - Android 10 or older - connects it, waiting for the
+    // phone's question
+    wifi::run_act(&mut g.app, axross_android_buddy::nextstep::Act::ConfirmOld);
     g.until(Duration::from_secs(15), "connected, waiting", |a| {
-        a.wifi.busy.is_none() && a.wifi.status.is_some()
+        a.wifi.busy.is_none() && a.wifi.status.is_some() && a.wifi.origin.len() == 1
     });
     assert!(
         status(&g.app).contains("Allow USB debugging"),
@@ -907,6 +928,9 @@ fn a_known_phone_is_not_tried_by_itself_on_another_network() {
     g.until(Duration::from_secs(15), "connected", |a| {
         a.wifi.busy.is_none() && a.wifi.wanted("R58M12345")
     });
+    // (a plaintext phone is not reconnected by itself without its own
+    // opt-in - net-3 N2; Android 10, so the older way is allowed for it)
+    g.app.settings.wifi_phones[0].plain_ok = true;
     // this computer moves to another network; the phone's link drops
     let mut elsewhere = lan();
     elsewhere.routes[0].dest = "10.7.7.0".parse().unwrap();
@@ -1227,6 +1251,7 @@ fn listening_with_companion(
 ) -> Arc<Mutex<Phone>> {
     let mut p = Phone::new("Pixel_8").with_companion(c);
     p.props.insert("ro.serialno".into(), serial.into());
+    p.props.insert("ro.build.version.sdk".into(), "29".into());
     let p = Arc::new(Mutex::new(p));
     let id = f.add(serial, "device", p.clone());
     Adb::new(Server::new(f.addr).unwrap())

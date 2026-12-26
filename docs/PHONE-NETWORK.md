@@ -98,10 +98,12 @@ What it says:
   the same numbers in a café or on another phone's hotspot (every Android hotspot is 192.168.43.0/24) are
   not it. A click on *Connect* can override. **On a Bluetooth network the phone's Bluetooth address**
   (the neighbour table's, which the Bluetooth pairing authenticates) is kept and held to.
-- **Encryption:** a connection is called Wireless debugging (TLS) when its name is the server's own
-  mDNS form, or when the server's mDNS lists its address as a connect service **and** this program's own
-  probe of the address gets the TLS upgrade (`STLS`, as the adb server reads it - a plaintext port answers
-  `AUTH`). An announcement alone is never taken for it: mDNS is not authenticated. **Plaintext otherwise** (the
+- **Encryption:** a connection is called Wireless debugging (TLS) when this program's own probe of its
+  address gets the TLS upgrade (`STLS`, as the adb server reads it - a plaintext port answers `AUTH`), or when
+  its name is the server's own mDNS form (it makes that only by connecting to an instance it knows from
+  pairing). The probe alone is the signal for an address you type: the server's mDNS does not have to list it
+  (mDNS off, a firewall, a Bluetooth link - the doctor's "connect by address" ends as TLS), and an
+  announcement alone is never taken for it: mDNS is not authenticated. **Plaintext otherwise** (the
   adb server's list does not tell `adb tcpip`'s `ip:port` from Wireless debugging's). A plaintext
   connection says "not encrypted" in every header and list, and the tabs that carry private data - the
   screen and typing, Messages, Files, Backup, Apps and installs, the shell, Logcat, the modem, Companion,
@@ -113,25 +115,44 @@ What it says:
   phone) is held by the same question, in the workers too (`linkgate`), and so is the other pane of Files.
   Everything sent over plaintext (files, typed text, an unlock PIN) can be read on the network. Bluetooth
   tethering is a link between your computer and the phone only; a hotspot is shared with whoever has its
-  password. The unlock dialog asks before a PIN goes over it. TLS hides the traffic and keeps a stranger
-  out; it does not prove the other end is your phone.
+  password. The unlock dialog asks before a PIN goes over it.
+- **What "encrypted (TLS)" says, and what "verified" says.** *Encrypted* protects against **eavesdropping**:
+  what goes over it cannot be read on the way. It does not say who answered: the adb server accepts any
+  certificate the other end shows, and answering `STLS` takes one 24-byte packet, so a device on the network
+  can answer at the address and be encrypted to. Only *verified* - the companion's pinned key proved in a
+  session, or the identity check of a remembered phone (serial and Android ID) - protects against an
+  **active attacker** pretending to be the phone. The header shows both marks. A transport the server made
+  itself, named `adb-<serial>-<x>._adb-tls-connect._tcp`, is **not** verified by its name (the name is public
+  in mDNS): the name starts the check, and until the check passes it is "Is this your phone?".
 
 ## TLS first
 
 The rule: **Wireless debugging (TLS) is the way on Android 11 and newer; the older `adb tcpip` (not
 encrypted) is a last resort** - never chosen by this program on its own, at connect or at reconnect, while
-TLS can run. Offered only when TLS is *proven* impossible:
+TLS can run. Offered only when TLS is *shown* impossible - for this phone **and** this link, by a reading
+that actually looked (below):
 
 | Case | Plaintext |
 |---|---|
-| Android 11+ (API 30+), the phone on Wi-Fi | **Never.** The Older-phones tab says what to do instead. |
-| Android 10 and older (API 29-) | Offered, with the phone's own opt-in and the warning. |
-| Android 11+, the phone's own network (hotspot, Bluetooth) | Offered only after the *Check Wireless debugging here* reading of the doctor found no TLS listener on that link, then with the opt-in and the warning. |
+| Android 11+ (API 30+), the phone on Wi-Fi | **Never.** A plaintext port typed for such a phone is refused (disconnected, not remembered) with the next step: Wireless debugging, or the doctor. |
+| Android 10 and older (API 29-) | Offered, with the phone's own opt-in and the warning. A typed plaintext port connects (marked "not encrypted", remembered as plaintext, never reconnected by itself without the opt-in). |
+| A phone whose Android version could not be read | Neither "new" nor "old": read again (three tries), then **unknown** - refused with "connect by cable once to read it, or say it is Android 10 or older" (your word is used for the opt-in and shown as yours). |
+| Android 11+, the phone's own network (hotspot, Bluetooth) | Offered only after the doctor's reading for *this phone on this link* found no TLS listener, then with the opt-in and the warning. |
 | A phone remembered as `adb tcpip` | Not reconnected by itself unless it was opted in **and** TLS cannot run on the link it is on now; the Known tab says why and how. A click on *Connect* still works (with the "not encrypted" marks). |
 | An opted-in phone that can now use TLS (on Wi-Fi, Android 11+) | The Known tab **proposes the switch** to Wireless debugging. |
 
-The check is made twice: by the window before the click, and by the worker before it sends `adb tcpip`
-(`tlsplan`). The opt-in is per phone, with the honest warning; it is dropped when the phone is connected
+What counts as "no TLS listener for this phone on this link": the adb server's mDNS works and lists no
+Wireless debugging service carrying this phone's GUID or serial, **or** an address that was typed or
+remembered was probed on this link and answered "nothing listens", plain adb, or something that is not adb.
+A silence, a timeout or a server whose mDNS cannot be read is *not* a finding: the doctor then says "could not
+check" and asks for the port from the phone's Wireless debugging screen. A finding is kept per phone and
+per link with its time, stands ten minutes, and is read again after that.
+
+The check is made three times: by the window before the click, by the worker before it sends `adb tcpip`,
+and after **every** network connect (typed, a known phone's click, a reconnect, Bluetooth): a transport
+that is not TLS stays only for an Android 10 or older phone, or with the opt-in and a fresh finding for the
+link (`tlsplan::guard`). The remembered entry stores that it is plaintext, and the reconnect checks it again
+every time. The opt-in is per phone, with the honest warning; it is dropped when the phone is connected
 by TLS.
 
 ## What Wireless debugging needs (AOSP)
@@ -293,7 +314,7 @@ link yet.**
 | Quick switches, screen off, wake/unlock | works | works | works | works; Bluetooth/airplane locked; read several at a time | yes (the lock, the switches) |
 | Bug report | works | works | works | slow: a line before | yes (1 MB through the shared wire) |
 | Companion install and update | works | works | works | slow | by reading |
-| Restart (system) | works | works | works | works: the phone leaves; Wireless debugging is off after a restart | by reading |
+| Restart (system) | works | works | works | works: the confirmation says the connection ends; the phone leaves, the window says it was the restart and opens Known phones (Wireless debugging may be off after a restart: switch it on, then Connect; a phone reached with adb tcpip needs the cable again) | against the fake (`a_restart_over_the_network_says_how_to_come_back`) |
 | Restart into bootloader, fastbootd, recovery, sideload | works | **USB only** | **USB only** | **USB only** | yes |
 | The boot and root wizards (Boot and root tab) | works | **USB only** (said at the top) | **USB only** | **USB only** | yes (the banner) |
 | Fastboot tab, bootloader unlock/flash, the root wizard's fastboot steps | works | **USB only** | **USB only** | **USB only** | by reading |

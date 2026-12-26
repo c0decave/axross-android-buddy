@@ -10,7 +10,6 @@ use egui::{RichText, Ui};
 use super::App;
 use super::wifi as wifi_ui;
 use crate::doctor::{self, Action, Cause, Diagnosis, Facts, Input, Step};
-use crate::netlink::detect::LinkKind;
 
 /// Pauses between the readings of a watch: 2 s, doubling to 30 s.
 pub fn watch_pause(tries: u32) -> Duration {
@@ -23,6 +22,10 @@ pub struct State {
     pub phone: Option<String>,
     /// The address typed for a phone that is not remembered.
     pub addr: String,
+    /// The phone's own serial this reading is about where it is not a
+    /// remembered one (the USB phone of the older-way tab): what a finding
+    /// "no TLS here" is stored for (review net-3 N3).
+    pub subject: Option<String>,
     seq: u64,
     pub busy: Option<(u64, Instant)>,
     pub facts: Option<Facts>,
@@ -35,6 +38,8 @@ pub struct State {
     pub restarting: bool,
     /// Asked to read once as soon as the tab is shown.
     pub want_read: bool,
+    /// Why the last restart of the server failed, with its steps.
+    pub restart_failed: Option<crate::nextstep::Msg>,
 }
 
 impl State {
@@ -57,7 +62,14 @@ impl State {
 
 /// Opens the doctor on a phone (a known phone's id, or None: the typed one).
 pub fn open_for(app: &mut App, phone: Option<String>) {
+    open_for_subject(app, phone, None);
+}
+
+/// [`open_for`] about the phone with this own serial (its findings are
+/// stored for it).
+pub fn open_for_subject(app: &mut App, phone: Option<String>, subject: Option<String>) {
     app.wifi.doctor.phone = phone;
+    app.wifi.doctor.subject = subject;
     app.wifi.doctor.facts = None;
     app.wifi.doctor.diagnosis = None;
     app.wifi.doctor.want_read = true;
@@ -65,6 +77,14 @@ pub fn open_for(app: &mut App, phone: Option<String>) {
     if !app.wifi.open {
         wifi_ui::open(app);
     }
+}
+
+/// The phone's own serial the reading is about: the remembered phone's, or
+/// the one the older-way tab named.
+fn subject_of(app: &App) -> Option<String> {
+    known(app)
+        .map(|k| k.serial)
+        .or_else(|| app.wifi.doctor.subject.clone())
 }
 
 fn known(app: &App) -> Option<crate::wifi::KnownPhone> {
@@ -92,6 +112,7 @@ fn input(app: &App) -> Input {
         })
     });
     Input {
+        serial: subject_of(app),
         guid: k.as_ref().and_then(|k| k.guid.clone()),
         addr: k.as_ref().and_then(|k| k.last_addr.clone()).or(typed),
         sdk: k.as_ref().and_then(|k| k.sdk),
@@ -133,19 +154,27 @@ pub fn event(app: &mut App, seq: u64, mut facts: Facts) {
         return;
     }
     st.busy = None;
-    // (a reading on the phone's own network that found no TLS listener is
-    // the check that lets the older way be offered - tlsplan)
-    let own = matches!(facts.link, LinkKind::BluetoothNet | LinkKind::Hotspot);
-    let tls_found = !facts.connect_services.is_empty()
-        || facts.target_probe == Some(crate::tlsprobe::Probe::Tls);
-    if own && facts.server_error.is_none() {
-        if tls_found {
-            app.wifi.tls_absent.remove(&facts.link);
-        } else {
-            app.wifi.tls_absent.insert(facts.link);
+    // (what a reading shows of TLS being absent is stored per phone and per
+    // link, with its time - and only when it was a finding, never an
+    // absence of reading: review net-3 N3. A listener found clears it.)
+    let subject = subject_of(app);
+    if let Some(phone) = subject
+        && facts.server_error.is_none()
+    {
+        match &facts.tls_check {
+            doctor::TlsCheck::Found => {
+                app.wifi.tls_absent.remove(&(phone, facts.link));
+            }
+            doctor::TlsCheck::Absent(how) => {
+                app.wifi
+                    .tls_absent
+                    .insert((phone, facts.link), (Instant::now(), how.clone()));
+            }
+            doctor::TlsCheck::NotChecked(_) => {}
         }
     }
-    facts.tls_absent_here = app.wifi.tls_absent.contains(&facts.link);
+    facts.tls_absent_here =
+        subject_of(app).is_some_and(|p| app.wifi.tls_absent_for(&p, facts.link));
     let d = doctor::diagnose(&facts);
     let st = &mut app.wifi.doctor;
     // (a watch ends when there is something to connect, or nothing to fix;
@@ -186,7 +215,8 @@ pub fn logic(app: &mut App) {
     }
 }
 
-fn run(app: &mut App, a: &Action) {
+/// A button of the diagnosis pressed (the tab, and the tests).
+pub fn run_action(app: &mut App, a: &Action) {
     match a {
         Action::Connect(addr) => {
             if let Some(k) = known(app) {
@@ -222,14 +252,30 @@ fn restart(app: &mut App, backend: Option<doctor::MdnsBackend>) {
 }
 
 /// The server restarted (or why not).
-pub fn restarted(app: &mut App, result: Result<String, String>) {
+pub fn restarted(app: &mut App, result: Result<String, crate::nextstep::Msg>) {
     let st = &mut app.wifi.doctor;
     st.restarting = false;
+    st.restart_failed = None;
     st.note = Some(match result {
         Ok(t) => format!("{t}. Reading again."),
-        Err(e) => format!(
-            "The adb server did not start again ({e}). Run `adb start-server` in a terminal, then press Check again."
-        ),
+        Err(m) => {
+            // (the words and the instruction, in one note: no bare failure)
+            let says: Vec<String> = m
+                .steps()
+                .into_iter()
+                .filter_map(|s| match s {
+                    crate::nextstep::Step::Say(t) => Some(t),
+                    crate::nextstep::Step::Do(_) => None,
+                })
+                .collect();
+            let t = format!(
+                "The adb server did not start again: {} Next: {}",
+                m.text(),
+                says.join(" ")
+            );
+            st.restart_failed = Some(m);
+            t
+        }
     });
     st.want_read = true;
 }
@@ -372,13 +418,18 @@ pub fn section(app: &mut App, ui: &mut Ui) {
     if let Some(n) = &app.wifi.doctor.note {
         ui.label(n.as_str());
     }
+    if let Some(m) = app.wifi.doctor.restart_failed.clone()
+        && let Some(a) = wifi_ui::draw_steps(ui, &m, &[crate::nextstep::Act::Recheck])
+    {
+        wifi_ui::run_act(app, a);
+    }
     ui.separator();
     let Some(d) = app.wifi.doctor.diagnosis.clone() else {
         ui.label(RichText::new("Reading the link…").weak());
         return;
     };
     if let Some(a) = draw(ui, &d, &pal) {
-        run(app, &a);
+        run_action(app, &a);
     }
     if let Some(sdk) = app.wifi.doctor.facts.as_ref().and_then(|f| f.sdk) {
         ui.add_space(4.0);

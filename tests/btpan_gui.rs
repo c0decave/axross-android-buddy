@@ -33,6 +33,10 @@ fn thread_cpu() -> Duration {
 }
 
 fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
+    axross_android_buddy::tlsprobe::set_override(
+        "*",
+        Some(axross_android_buddy::tlsprobe::Probe::Plain),
+    );
     Harness::builder()
         .with_size([1400.0, 1100.0])
         .allow_missing_glyphs()
@@ -135,6 +139,7 @@ fn the_no_shared_wifi_tab_guides_detects_and_connects() {
     let f = FakeServer::start();
     let mut p = Phone::new("Pixel_8");
     p.props.insert("ro.serialno".into(), "R58M12345".into());
+    p.props.insert("ro.build.version.sdk".into(), "29".into());
     p.wifi_ip = Some("192.168.44.1".into());
     let p = Arc::new(Mutex::new(p));
     let id = f.add("R58M12345", "device", p.clone());

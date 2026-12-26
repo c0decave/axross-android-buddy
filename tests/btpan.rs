@@ -112,6 +112,10 @@ struct Gui {
 impl Gui {
     fn new(f: &FakeServer, name: &str, net: Snapshot) -> Gui {
         let guard = NET.lock().unwrap_or_else(|e| e.into_inner());
+        axross_android_buddy::tlsprobe::set_override(
+            "*",
+            Some(axross_android_buddy::tlsprobe::Probe::Plain),
+        );
         set_override(Some(net));
         let ctx = egui::Context::default();
         let home = tmp(name);
@@ -206,6 +210,7 @@ fn status(app: &App) -> String {
 fn listening(f: &FakeServer, serial: &str, ip: &str) -> Arc<Mutex<Phone>> {
     let mut p = Phone::new("Pixel_8");
     p.props.insert("ro.serialno".into(), serial.into());
+    p.props.insert("ro.build.version.sdk".into(), "29".into());
     p.wifi_ip = Some(ip.to_owned());
     let p = Arc::new(Mutex::new(p));
     let id = f.add(serial, "device", p.clone());
@@ -549,6 +554,8 @@ fn adb_tcpip_over_the_cable_once_then_the_phones_address() {
     let f = bt_link();
     let mut p = Phone::new("Pixel_8");
     p.props.insert("ro.serialno".into(), "R58M12345".into());
+    p.props.insert("ro.build.version.sdk".into(), "29".into());
+    p.props.insert("ro.build.version.sdk".into(), "34".into());
     p.wifi_ip = Some("192.168.44.1".into());
     let p = Arc::new(Mutex::new(p));
     f.add("R58M12345", "device", p.clone());
@@ -577,7 +584,13 @@ fn adb_tcpip_over_the_cable_once_then_the_phones_address() {
     );
     assert_eq!(f.tcpip_port(&p), None, "nothing was switched");
     // the check found none (the doctor's reading), and the user opted in
-    g.app.wifi.tls_absent.insert(LinkKind::BluetoothNet);
+    g.app.wifi.tls_absent.insert(
+        ("R58M12345".into(), LinkKind::BluetoothNet),
+        (
+            Instant::now(),
+            "the server's mDNS lists no service for this phone".into(),
+        ),
+    );
     netui::start_tcpip(&mut g.app);
     g.until(Duration::from_secs(30), "the opt-in's refusal", |a| {
         a.wifi.busy.is_none()

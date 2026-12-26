@@ -1,0 +1,647 @@
+//! No dead ends (review net-3 N7-N10, the user's rule): every state the
+//! window can show as a failure or a wait in connecting, pairing, the
+//! doctor, the gates, the key, the companion, Fetch APK and the USB-only
+//! modes is a [`Msg`], and every [`Msg`] has next steps: a button
+//! ([`Act`]) or an instruction (words that say what to do). The steps are
+//! the result of an exhaustive `match` - a new message does not compile
+//! without them - and a test lists every message ([`Msg::all`], held
+//! complete by [`Msg::index`]) and checks each has at least one real step
+//! (`tests/no_dead_ends.rs`). The window shows messages only through
+//! this module; a scan test keeps a bare error line from creeping back.
+//!
+//! Sans I/O: words in, steps out.
+
+/// What to do after a phone restarted that was reached over the network
+/// (the restart's confirmation says it before, the message after).
+pub const AFTER_RESTART_HINT: &str = "When the phone is up again, switch Wireless debugging on again in Developer options (Android turns it off on some restarts; its port is new) and press Connect for the phone in Known phones. A phone reached with adb tcpip is on USB only after a restart: connect the cable and switch it again.";
+
+/// What a button does (the window runs it: `ui::wifi::run_act`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Act {
+    /// The connection doctor, on the last address or phone.
+    Doctor,
+    /// The same connect again.
+    Retry,
+    /// "This phone is Android 10 or older": the user's word for a version
+    /// that could not be read, then the same connect again.
+    ConfirmOld,
+    /// The Known phones tab.
+    KnownPhones,
+    /// The pairing-code tab.
+    PairCode,
+    /// The older-way tab (cable once).
+    OlderWay,
+    /// The companion's key: pair (again), with the numbers.
+    PairKey,
+    /// The companion tab.
+    CompanionTab,
+    /// Stop waiting for the phone.
+    CancelPairing,
+    /// Read again.
+    Recheck,
+    /// A fetch again.
+    FetchAgain,
+}
+
+impl Act {
+    pub fn label(self) -> &'static str {
+        match self {
+            Act::Doctor => "Connection doctor",
+            Act::Retry => "Try again",
+            Act::ConfirmOld => "This phone is Android 10 or older - connect",
+            Act::KnownPhones => "Known phones",
+            Act::PairCode => "Pair with a code",
+            Act::OlderWay => "Switch by cable (older way)",
+            Act::PairKey => "Pair the key again",
+            Act::CompanionTab => "Open the Companion tab",
+            Act::CancelPairing => "Cancel",
+            Act::Recheck => "Check again",
+            Act::FetchAgain => "Fetch again",
+        }
+    }
+}
+
+/// One next step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Do(Act),
+    /// Words that say what to do (exact).
+    Say(String),
+}
+
+fn say(t: &str) -> Step {
+    Step::Say(t.to_owned())
+}
+
+/// Every failure or wait the window words. The text where one is carried is
+/// what the worker said (its words come first, the steps after).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Msg {
+    // -- connect and pair (the Wi-Fi window's status line) -------------------
+    ConnectFailed(String),
+    /// An input is missing or wrong: the words are the instruction.
+    InputNeeded(String),
+    /// A plain adb port refused (Android 11+ has TLS, [`crate::tlsplan::guard`]).
+    PlainRefused(String),
+    /// The Android version could not be read and the transport is plain.
+    SdkUnknown(String),
+    /// Something else answered where a known phone was expected.
+    NotThePhone(String),
+    /// Connected, but not in the server's list in time.
+    NotListed(String),
+    /// A worker ended by an internal error.
+    Internal(String),
+    PairFailed(String),
+    DisconnectFailed(String),
+    BackToUsbFailed(String),
+    TcpipFailed(String),
+    /// The phone was restarted over the network and is gone.
+    RestartedOverNetwork,
+    // -- the doctor ------------------------------------------------------
+    ServerRestartFailed(String),
+    /// The adb server could not be started, in words (`Disabled`, ...).
+    ServerStartDisabled,
+    ServerStartNotFound,
+    // -- the gates --------------------------------------------------------
+    GatePlain,
+    GateUnverified,
+    // -- the companion's key and pairing ----------------------------------
+    /// The phone does not know this program's key (it forgot it).
+    PhoneForgotKey,
+    /// The phone still holds a key for a computer this program does not.
+    PhoneHoldsKey,
+    PairBusy,
+    PairBadCommit,
+    PairPhoneSaidNo,
+    PairTimedOut,
+    PairNumbersDiffer,
+    /// A pairing waits for the phone's user.
+    PairWaitingForPhone,
+    NotAuthenticated(String),
+    KeyFileFailed(String),
+    CompanionFailed(String),
+    // -- Fetch APK ----------------------------------------------------------
+    FetchFailed(String),
+    /// The link to the phone dropped during a fetch.
+    FetchLinkLost(String),
+    FetchRefused(String),
+    FetchInstalled,
+    /// The user cancelled a fetch: nothing is lost, and it goes on.
+    FetchCancelled,
+    // -- the modes that have no network --------------------------------------
+    UsbOnly(String),
+}
+
+impl Msg {
+    /// Every kind once, so a test can walk them: [`Msg::index`] is an
+    /// exhaustive match, so a new variant stops the build until it has an
+    /// index - and the test fails until it is listed here.
+    pub fn all() -> Vec<Msg> {
+        let s = || "x".to_owned();
+        vec![
+            Msg::ConnectFailed(s()),
+            Msg::InputNeeded(
+                "Enter the phone's IP address and port, e.g. 192.168.1.20:41234".into(),
+            ),
+            Msg::PlainRefused(s()),
+            Msg::SdkUnknown(s()),
+            Msg::NotThePhone(s()),
+            Msg::NotListed(s()),
+            Msg::Internal(s()),
+            Msg::PairFailed(s()),
+            Msg::DisconnectFailed(s()),
+            Msg::BackToUsbFailed(s()),
+            Msg::TcpipFailed(s()),
+            Msg::RestartedOverNetwork,
+            Msg::ServerRestartFailed(s()),
+            Msg::ServerStartDisabled,
+            Msg::ServerStartNotFound,
+            Msg::GatePlain,
+            Msg::GateUnverified,
+            Msg::PhoneForgotKey,
+            Msg::PhoneHoldsKey,
+            Msg::PairBusy,
+            Msg::PairBadCommit,
+            Msg::PairPhoneSaidNo,
+            Msg::PairTimedOut,
+            Msg::PairNumbersDiffer,
+            Msg::PairWaitingForPhone,
+            Msg::NotAuthenticated(s()),
+            Msg::KeyFileFailed(s()),
+            Msg::CompanionFailed(s()),
+            Msg::FetchFailed(s()),
+            Msg::FetchLinkLost(s()),
+            Msg::FetchRefused(s()),
+            Msg::FetchInstalled,
+            Msg::FetchCancelled,
+            Msg::UsbOnly(s()),
+        ]
+    }
+
+    /// The number of kinds, and each one's place: the test checks
+    /// `all()` holds every place once.
+    pub const COUNT: usize = 34;
+
+    pub fn index(&self) -> usize {
+        match self {
+            Msg::ConnectFailed(_) => 0,
+            Msg::PlainRefused(_) => 1,
+            Msg::SdkUnknown(_) => 2,
+            Msg::NotThePhone(_) => 3,
+            Msg::NotListed(_) => 4,
+            Msg::Internal(_) => 5,
+            Msg::PairFailed(_) => 6,
+            Msg::DisconnectFailed(_) => 7,
+            Msg::BackToUsbFailed(_) => 8,
+            Msg::TcpipFailed(_) => 9,
+            Msg::RestartedOverNetwork => 10,
+            Msg::ServerRestartFailed(_) => 11,
+            Msg::ServerStartDisabled => 12,
+            Msg::ServerStartNotFound => 13,
+            Msg::GatePlain => 14,
+            Msg::GateUnverified => 15,
+            Msg::PhoneForgotKey => 16,
+            Msg::PhoneHoldsKey => 17,
+            Msg::PairBusy => 18,
+            Msg::PairBadCommit => 19,
+            Msg::PairPhoneSaidNo => 20,
+            Msg::PairTimedOut => 21,
+            Msg::PairNumbersDiffer => 22,
+            Msg::PairWaitingForPhone => 23,
+            Msg::NotAuthenticated(_) => 24,
+            Msg::KeyFileFailed(_) => 25,
+            Msg::CompanionFailed(_) => 26,
+            Msg::FetchFailed(_) => 27,
+            Msg::FetchLinkLost(_) => 28,
+            Msg::FetchRefused(_) => 29,
+            Msg::FetchInstalled => 30,
+            Msg::UsbOnly(_) => 31,
+            Msg::InputNeeded(_) => 32,
+            Msg::FetchCancelled => 33,
+        }
+    }
+
+    /// Whether this is a failure (red) or a wait/state (plain).
+    pub fn is_error(&self) -> bool {
+        !matches!(
+            self,
+            Msg::PairWaitingForPhone
+                | Msg::RestartedOverNetwork
+                | Msg::FetchInstalled
+                | Msg::FetchCancelled
+        )
+    }
+
+    /// The words: what the worker said, or this program's own.
+    pub fn text(&self) -> String {
+        match self {
+            Msg::ConnectFailed(t)
+            | Msg::PlainRefused(t)
+            | Msg::SdkUnknown(t)
+            | Msg::NotThePhone(t)
+            | Msg::NotListed(t)
+            | Msg::Internal(t)
+            | Msg::PairFailed(t)
+            | Msg::DisconnectFailed(t)
+            | Msg::BackToUsbFailed(t)
+            | Msg::TcpipFailed(t)
+            | Msg::ServerRestartFailed(t)
+            | Msg::NotAuthenticated(t)
+            | Msg::KeyFileFailed(t)
+            | Msg::CompanionFailed(t)
+            | Msg::FetchFailed(t)
+            | Msg::FetchLinkLost(t)
+            | Msg::FetchRefused(t)
+            | Msg::InputNeeded(t)
+            | Msg::UsbOnly(t) => t.clone(),
+            Msg::RestartedOverNetwork => "The phone is restarting: its connection ended.".into(),
+            Msg::ServerStartDisabled => "The adb server is not running, and starting it by itself is switched off in the settings.".into(),
+            Msg::ServerStartNotFound => "The adb server is not running, and the adb program was not found.".into(),
+            Msg::GatePlain => crate::linksec::PLAIN_TITLE.into(),
+            Msg::GateUnverified => crate::linksec::UNVERIFIED_TITLE.into(),
+            Msg::PhoneForgotKey => "The phone does not know this program's key any more: it forgot the pairing.".into(),
+            Msg::PhoneHoldsKey => "The phone is paired with a computer's key this program does not hold (the key was forgotten here, or it is another computer's).".into(),
+            Msg::PairBusy => "The phone is busy with another pairing, or has stopped listening for ten minutes after three pairings that did not end in two yes.".into(),
+            Msg::PairBadCommit => "The phone did not accept the pairing's commitment: something between this computer and the phone changed it.".into(),
+            Msg::PairPhoneSaidNo => "The phone's user said no (or did not answer in time): nothing was paired.".into(),
+            Msg::PairTimedOut => "The phone did not answer in a minute: nothing was paired.".into(),
+            Msg::PairNumbersDiffer => "You said the numbers differ: nothing was paired.".into(),
+            Msg::PairWaitingForPhone => "Waiting for the phone: tap Yes there.".into(),
+            Msg::FetchInstalled => "The app is on the phone already: only an export is possible.".into(),
+            Msg::FetchCancelled => "The fetch was cancelled.".into(),
+        }
+    }
+
+    /// What to do next. Never empty (the match has no wildcard: a new kind
+    /// must say).
+    pub fn steps(&self) -> Vec<Step> {
+        use Act::*;
+        match self {
+            Msg::ConnectFailed(_) => vec![
+                Step::Do(Doctor),
+                Step::Do(Retry),
+                say(
+                    "Check that the phone and this computer are on the same network, that Wireless debugging is switched on (Developer options), and that the phone is awake.",
+                ),
+            ],
+            Msg::InputNeeded(t) => vec![Step::Say(t.clone())],
+            Msg::PlainRefused(_) => vec![
+                Step::Do(Doctor),
+                say(
+                    "Wireless debugging is the way for an Android 11+ phone: switch it on in Developer options, pair (QR or code) and connect. The connection doctor says what stops it here, and offers the older way only when it shows Wireless debugging cannot run for this phone on this link.",
+                ),
+            ],
+            Msg::SdkUnknown(_) => vec![
+                Step::Do(ConfirmOld),
+                Step::Do(OlderWay),
+                Step::Do(Retry),
+                say(
+                    "Connect the phone by cable once so its Android version can be read, or say it is Android 10 or older in the older-way tab (that is your word, shown as such).",
+                ),
+            ],
+            Msg::NotThePhone(_) => vec![
+                Step::Do(KnownPhones),
+                Step::Do(Doctor),
+                say(
+                    "If it is your phone: in Known phones, Forget the entry and connect again (a phone that was reset has a new Android ID). If it is not: leave it - it was disconnected.",
+                ),
+            ],
+            Msg::NotListed(_) => vec![
+                Step::Do(Retry),
+                Step::Do(Doctor),
+                say(
+                    "Unlock the phone and keep Wireless debugging's screen open, then try again; a connection the adb server cannot list is usually a phone that went to sleep or a port that changed.",
+                ),
+            ],
+            Msg::Internal(_) => vec![
+                Step::Do(Retry),
+                Step::Do(Doctor),
+                say(
+                    "Nothing was changed by the failed step. If it keeps happening, the log (Help → Diagnostics) says why.",
+                ),
+            ],
+            Msg::PairFailed(_) => vec![
+                Step::Do(Doctor),
+                Step::Do(PairCode),
+                say(
+                    "A pairing code works once and expires: on the phone open Wireless debugging → Pair device with pairing code again (it shows a new code and a new port), then type both here.",
+                ),
+            ],
+            Msg::DisconnectFailed(_) => vec![
+                Step::Do(Doctor),
+                say(
+                    "If the phone is gone from the list already there is nothing to do. Otherwise start the adb server again (connection doctor) and try again.",
+                ),
+            ],
+            Msg::BackToUsbFailed(_) => vec![
+                Step::Do(Retry),
+                say(
+                    "The phone must be reachable for the switch: connect it by cable and press Back to USB there, or restart the phone (adb tcpip ends with a restart).",
+                ),
+            ],
+            Msg::TcpipFailed(_) => vec![
+                Step::Do(Doctor),
+                Step::Do(Recheck),
+                say(
+                    "Check that the phone is on the cable, allows USB debugging for this computer, and is on the same network as this computer; then press the switch again.",
+                ),
+            ],
+            Msg::RestartedOverNetwork => vec![
+                Step::Do(KnownPhones),
+                Step::Do(Doctor),
+                Step::Say(AFTER_RESTART_HINT.to_owned()),
+            ],
+            Msg::ServerRestartFailed(_) => vec![
+                Step::Do(Recheck),
+                say(
+                    "Run `adb start-server` in a terminal and check that nothing else uses port 5037; then press Check again.",
+                ),
+            ],
+            Msg::ServerStartDisabled => vec![
+                Step::Do(Recheck),
+                say(
+                    "Switch on \"start the adb server by itself\" in the settings, or run `adb start-server` in a terminal; then press Check again.",
+                ),
+            ],
+            Msg::ServerStartNotFound => vec![
+                Step::Do(Recheck),
+                say(
+                    "Install Android's platform-tools and put adb on the PATH, set the adb program's path in the settings, or run `adb start-server` yourself in a terminal; then press Check again.",
+                ),
+            ],
+            // (the card has its own button: "Continue anyway" / "Yes, this is my
+            // phone" - this phone, this session; the words say the rest)
+            Msg::GatePlain => vec![say(
+                "Press Continue anyway if this connection is fine for what the tab shows (this phone, this session). Safer: connect by cable, or use Wireless debugging (encrypted) where the phone is on Wi-Fi; on a Bluetooth or hotspot link Wireless debugging usually does not run - use the cable, or put the phone on Wi-Fi.",
+            )],
+            Msg::GateUnverified => vec![say(
+                "If you set this connection up yourself just now on your own network, press Yes, this is my phone. Otherwise connect by cable, or pair the companion's key on a connection you trust (Companion tab): encryption alone does not show who answered.",
+            )],
+            Msg::PhoneForgotKey => vec![
+                Step::Do(PairKey),
+                say(
+                    "Pair again: a number is shown here and on the phone; compare, then confirm on both. Over a cable or an encrypted connection. Until then nothing is sent to this phone's companion.",
+                ),
+            ],
+            Msg::PhoneHoldsKey => vec![
+                say(
+                    "On the phone: open the Axross companion app and tap \"Forget the paired computer\"; then pair here.",
+                ),
+                Step::Do(PairKey),
+            ],
+            Msg::PairBusy => vec![
+                say(
+                    "Wait a moment, or force-stop and reopen the companion app on the phone; then pair again.",
+                ),
+                Step::Do(PairKey),
+            ],
+            Msg::PairBadCommit => vec![
+                say(
+                    "Do not pair on this connection: use a cable, or Wireless debugging, and pair again.",
+                ),
+                Step::Do(PairKey),
+            ],
+            Msg::PairPhoneSaidNo => vec![
+                Step::Do(PairKey),
+                say(
+                    "Pair again when you are ready: compare the numbers on both screens, then tap Yes on the phone.",
+                ),
+            ],
+            Msg::PairTimedOut => vec![
+                Step::Do(PairKey),
+                say(
+                    "Wake the phone and open the Axross companion app (the pairing notification is private on a locked screen), then pair again and tap Yes within a minute.",
+                ),
+            ],
+            Msg::PairNumbersDiffer => vec![
+                say(
+                    "If the numbers differ, someone may be between this computer and the phone: use a cable or Wireless debugging and pair again.",
+                ),
+                Step::Do(PairKey),
+            ],
+            Msg::PairWaitingForPhone => vec![
+                say(
+                    "Tap Yes on the phone now: open the Axross companion app (the notification is private on a locked screen) and compare the number. It stops by itself in a minute.",
+                ),
+                Step::Do(CancelPairing),
+            ],
+            Msg::NotAuthenticated(_) => vec![
+                Step::Do(PairKey),
+                say(
+                    "The phone's companion did not prove its key, so nothing was sent. If the companion was reinstalled or its pairing forgotten: on the phone forget the paired computer in the companion app, then pair again here.",
+                ),
+            ],
+            Msg::KeyFileFailed(_) => vec![
+                Step::Do(Recheck),
+                say(
+                    "Try again, or make a new key (the old file is kept aside); every phone paired with the old key must then be paired again.",
+                ),
+            ],
+            Msg::CompanionFailed(_) => vec![
+                Step::Do(CompanionTab),
+                Step::Do(Recheck),
+                say(
+                    "Check that the companion app is installed and running on the phone (Companion tab: Install or update), and that the connection to the phone is up.",
+                ),
+            ],
+            Msg::FetchFailed(_) => vec![
+                Step::Do(FetchAgain),
+                say(
+                    "Check that the phone is connected and unlocked and the Play Store is signed in, then fetch again; nothing was left on the phone by a failed fetch beyond what the list above says.",
+                ),
+            ],
+            Msg::FetchLinkLost(_) => vec![
+                Step::Do(Doctor),
+                Step::Do(FetchAgain),
+                say(
+                    "The connection to the phone dropped: on a network link, wait for the phone to reconnect (Known phones) or press Connect there, then fetch again. What was copied is kept; the next fetch goes on.",
+                ),
+            ],
+            Msg::FetchRefused(_) => vec![
+                say(
+                    "Nothing was done. The reason is above: fix it on the phone (unlock it, open the Play Store, sign in), then fetch again.",
+                ),
+                Step::Do(FetchAgain),
+            ],
+            Msg::FetchCancelled => vec![
+                Step::Do(FetchAgain),
+                say(
+                    "Nothing is lost: what was copied is kept, and the phone was cleaned up. Fetch again to go on.",
+                ),
+            ],
+            Msg::FetchInstalled => vec![say(
+                "Use Export APK for that app: it copies the installed APKs here without installing or removing anything.",
+            )],
+            Msg::UsbOnly(_) => vec![say(
+                "Connect the phone by cable first (this action needs USB: the bootloader, fastboot and recovery have no network), then do it again.",
+            )],
+        }
+    }
+}
+
+/// Classifies a connect/pair worker's error string into the catalog (the
+/// workers' words stay as they are; the markers they start with decide
+/// the steps).
+pub fn classify_connect(text: &str) -> Msg {
+    if text.starts_with(crate::tlsplan::PLAIN_REFUSED) {
+        Msg::PlainRefused(text.to_owned())
+    } else if text.starts_with(crate::tlsplan::SDK_UNKNOWN) {
+        Msg::SdkUnknown(text.to_owned())
+    } else if crate::wifi::is_impostor(text) {
+        Msg::NotThePhone(text.to_owned())
+    } else if text.contains("did not come up in the ADB server's list") {
+        Msg::NotListed(text.to_owned())
+    } else if text.contains("internal error") {
+        Msg::Internal(text.to_owned())
+    } else {
+        Msg::ConnectFailed(text.to_owned())
+    }
+}
+
+/// Words for what the server's start-up outcome was.
+pub fn server_outcome(o: &crate::adbstart::Outcome) -> Msg {
+    use crate::adbstart::Outcome;
+    match o {
+        Outcome::Disabled => Msg::ServerStartDisabled,
+        Outcome::NotFound => Msg::ServerStartNotFound,
+        Outcome::Busy => Msg::ServerRestartFailed(
+            "something listens on the adb server's port but does not answer like adb".into(),
+        ),
+        Outcome::Failed(m) => Msg::ServerRestartFailed(format!("the server did not start: {m}")),
+        Outcome::Cancelled => Msg::ServerRestartFailed("the restart was cancelled".into()),
+        Outcome::Running(v) | Outcome::Started(v) => Msg::ServerRestartFailed(format!(
+            "the server answers (protocol {v}) but was not restarted"
+        )),
+    }
+}
+
+/// A pairing's refusal by the phone, as a message (the code the companion
+/// answered).
+pub fn pair_refusal(code: Option<&str>, other: &str) -> Msg {
+    match code {
+        Some("denied") => Msg::PhoneHoldsKey,
+        Some("busy") => Msg::PairBusy,
+        Some("bad_commit") => Msg::PairBadCommit,
+        _ => Msg::PairFailed(other.to_owned()),
+    }
+}
+
+/// The gate's states as messages (None: nothing is asked).
+pub fn gate_msg(g: crate::ui::wifi::Gate) -> Option<Msg> {
+    use crate::ui::wifi::Gate;
+    match g {
+        Gate::Open => None,
+        Gate::Plain => Some(Msg::GatePlain),
+        Gate::Unverified => Some(Msg::GateUnverified),
+    }
+}
+
+/// A fetch's failure as the message it is (exhaustive: a new kind needs
+/// its steps).
+pub fn fetch_msg(e: &crate::fetchapk::FetchError, wireless: bool) -> Msg {
+    use crate::fetchapk::FetchError;
+    match e {
+        FetchError::Refused(m) => Msg::FetchRefused(m.clone()),
+        FetchError::Installed => Msg::FetchInstalled,
+        FetchError::Cancelled => Msg::FetchCancelled,
+        FetchError::Failed(m) if wireless => Msg::FetchLinkLost(m.clone()),
+        FetchError::Failed(m) => Msg::FetchFailed(m.clone()),
+    }
+}
+
+/// A companion session error as the message it is (exhaustive).
+pub fn companion_error_msg(e: &buddy_companion::Error) -> Msg {
+    use buddy_companion::Error;
+    match e {
+        Error::NotAuthenticated(m) if m.contains("does not know this program's key") => {
+            Msg::PhoneForgotKey
+        }
+        Error::NotAuthenticated(m) => Msg::NotAuthenticated(m.clone()),
+        Error::Remote { code, message, .. }
+            if code == "denied" && message.contains("paired with a computer's key") =>
+        {
+            Msg::PhoneHoldsKey
+        }
+        Error::Remote { .. }
+        | Error::Adb(_)
+        | Error::Impostor
+        | Error::UnknownToken
+        | Error::Closed(_)
+        | Error::Timeout
+        | Error::Protocol(_)
+        | Error::NotWritten(_) => Msg::CompanionFailed(e.to_string()),
+    }
+}
+
+/// A key-file failure as the message it is (exhaustive).
+pub fn key_msg(what: &str, kind: crate::companion_key::Kind) -> Msg {
+    use crate::companion_key::Kind;
+    match kind {
+        Kind::Unreadable | Kind::Corrupt | Kind::NotWritable => {
+            Msg::KeyFileFailed(crate::companion_key::failure_text(what, kind))
+        }
+    }
+}
+
+/// A connect error of the adb server as the message it is (exhaustive).
+pub fn connect_error_msg(e: &buddy_adb::wifi::ConnectError) -> Msg {
+    use buddy_adb::wifi::ConnectError;
+    match e {
+        ConnectError::Unreachable(_) | ConnectError::Failed(_) | ConnectError::Adb(_) => {
+            Msg::ConnectFailed(e.to_string())
+        }
+        ConnectError::NotPaired(_) => Msg::PairFailed(e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_message_has_a_step_that_says_something() {
+        let all = Msg::all();
+        let mut seen = [false; Msg::COUNT];
+        for m in &all {
+            seen[m.index()] = true;
+        }
+        assert!(seen.iter().all(|s| *s), "all() misses a message kind");
+        assert_eq!(all.len(), Msg::COUNT, "a kind is listed twice");
+        for m in all {
+            let steps = m.steps();
+            assert!(!steps.is_empty(), "{m:?}");
+            assert!(
+                steps.iter().all(|s| match s {
+                    Step::Say(t) => t.len() > 40,
+                    Step::Do(a) => !a.label().is_empty(),
+                }),
+                "{m:?}"
+            );
+            assert!(!m.text().is_empty(), "{m:?}");
+        }
+    }
+
+    #[test]
+    fn worker_words_are_sorted_into_kinds() {
+        assert!(matches!(
+            classify_connect(&format!("{}x", crate::tlsplan::PLAIN_REFUSED)),
+            Msg::PlainRefused(_)
+        ));
+        assert!(matches!(
+            classify_connect(&format!("{}x", crate::tlsplan::SDK_UNKNOWN)),
+            Msg::SdkUnknown(_)
+        ));
+        assert!(matches!(
+            classify_connect(&format!("{}x", crate::wifi::NOT_THE_PHONE)),
+            Msg::NotThePhone(_)
+        ));
+        assert!(matches!(
+            classify_connect("the connect ended by an internal error"),
+            Msg::Internal(_)
+        ));
+        assert!(matches!(
+            classify_connect("failed to connect: refused"),
+            Msg::ConnectFailed(_)
+        ));
+    }
+}

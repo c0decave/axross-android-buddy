@@ -54,6 +54,57 @@ impl Plan {
     }
 }
 
+/// What a caller has established for a connect that may end up in
+/// plaintext (review net-3 N2, N3): the phone's own opt-in, and the links
+/// on which TLS was *proven* impossible for this phone just now
+/// (see the doctor's reading). Nothing granted is the default: plaintext is refused for
+/// an Android 11+ (or unknown) phone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Grant {
+    pub opted_in: bool,
+    pub absent_links: Vec<LinkKind>,
+}
+
+/// How long a finding "no TLS here" stands: networks and phones change
+/// (Wi-Fi joined, Wireless debugging switched on); after this it is read
+/// again before the older way is offered (review net-3 N3).
+pub const ABSENCE_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// What a refused plaintext connect starts with: the window turns it into
+/// the connection doctor's next step ([`crate::ui::wifi`]).
+pub const PLAIN_REFUSED: &str = "Not connected, not encrypted: ";
+/// What a refusal for a phone whose Android could not be read starts with.
+pub const SDK_UNKNOWN: &str = "Not connected, Android version unknown: ";
+
+/// The rule applied after every network connect (review net-3 N2): a
+/// transport that is not TLS is accepted when the phone is Android 10 or
+/// older (it has nothing else), or when the last resort was granted
+/// ([`Grant`]: opted in, TLS proven impossible on this link for this
+/// phone). Otherwise it is refused with the step to take. `sdk` is what the
+/// phone said (or the user confirmed); `link` where the address is.
+pub fn guard(
+    sdk: Option<u32>,
+    link: Option<LinkKind>,
+    grant: Option<&Grant>,
+) -> Result<(), String> {
+    if sdk.is_some_and(|s| s < FIRST_TLS_SDK) {
+        return Ok(());
+    }
+    let link = link.unwrap_or(LinkKind::Wifi);
+    let absent = grant.is_some_and(|g| g.absent_links.contains(&link));
+    let p = plan(sdk, link, absent);
+    match refusal(&p, grant.is_some_and(|g| g.opted_in)) {
+        None => Ok(()),
+        Some(_) if sdk.is_none() => Err(format!(
+            "{SDK_UNKNOWN}this address speaks plain adb (adb tcpip, not encrypted) and the phone's Android version could not be read, so it is not known whether Wireless debugging (encrypted) exists on it. It was disconnected again. Next: connect the phone by cable once to read it, or - if you know it is Android 10 or older - confirm that and connect again."
+        )),
+        Some(r) => Err(format!(
+            "{PLAIN_REFUSED}this address speaks plain adb (adb tcpip) and the phone is Android {} - it has Wireless debugging, which is encrypted. It was disconnected again. {r}",
+            sdk.map_or_else(|| "?".to_owned(), |s| format!("(API {s})"))
+        )),
+    }
+}
+
 /// What plaintext may be used for, given the phone's Android (`sdk`: None
 /// where it is not known - then as new as it can be), the link, and whether
 /// a check on this link found no TLS listener (`tls_absent_here`).
@@ -74,7 +125,7 @@ pub fn plan(sdk: Option<u32>, link: LinkKind, tls_absent_here: bool) -> Plan {
             ),
         },
         _ => Plan::TlsRequired {
-            next: "Use Wireless debugging: switch it on in the phone's Developer options (the phone and this computer on the same Wi-Fi) and pair with the QR code or the pairing code. It is encrypted, and it is how this phone is reached.".into(),
+            next: "Use Wireless debugging: switch it on in the phone's Developer options (the phone and this computer on the same Wi-Fi) and pair with the QR code or the pairing code. It is encrypted (against eavesdropping; who answered is a separate check), and it is how this phone is reached.".into(),
         },
     }
 }
@@ -192,6 +243,46 @@ mod tests {
         assert_eq!(proposal(Some(28), LinkKind::Wifi, true), None);
         assert_eq!(proposal(Some(34), LinkKind::BluetoothNet, true), None);
         assert_eq!(proposal(Some(34), LinkKind::Wifi, false), None);
+    }
+
+    /// N2: a plain port on an Android 11+ phone is refused with a next
+    /// step; an old phone passes; the last resort needs the grant AND the
+    /// link's finding.
+    #[test]
+    fn a_plain_transport_is_refused_on_android_11_and_unknown() {
+        let e = guard(Some(34), Some(LinkKind::Wifi), None).unwrap_err();
+        assert!(
+            e.starts_with(PLAIN_REFUSED) && e.contains("Wireless debugging"),
+            "{e}"
+        );
+        let e = guard(None, None, None).unwrap_err();
+        assert!(e.starts_with(SDK_UNKNOWN) && e.contains("cable"), "{e}");
+        assert!(guard(Some(29), Some(LinkKind::Wifi), None).is_ok());
+        // opted in alone does not open it; neither does a finding alone
+        let opted = Grant {
+            opted_in: true,
+            absent_links: vec![],
+        };
+        assert!(guard(Some(34), Some(LinkKind::BluetoothNet), Some(&opted)).is_err());
+        let found = Grant {
+            opted_in: false,
+            absent_links: vec![LinkKind::BluetoothNet],
+        };
+        assert!(guard(Some(34), Some(LinkKind::BluetoothNet), Some(&found)).is_err());
+        let both = Grant {
+            opted_in: true,
+            absent_links: vec![LinkKind::BluetoothNet],
+        };
+        assert!(guard(Some(34), Some(LinkKind::BluetoothNet), Some(&both)).is_ok());
+        // a finding on one link says nothing of another
+        assert!(guard(Some(34), Some(LinkKind::Wifi), Some(&both)).is_err());
+        assert!(guard(Some(34), Some(LinkKind::Hotspot), Some(&both)).is_err());
+        // shared Wi-Fi: never, whatever is granted
+        let all = Grant {
+            opted_in: true,
+            absent_links: vec![LinkKind::Wifi],
+        };
+        assert!(guard(Some(34), Some(LinkKind::Wifi), Some(&all)).is_err());
     }
 
     #[test]

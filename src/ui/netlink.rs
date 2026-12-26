@@ -288,10 +288,9 @@ fn connected(
             wifi_ui::said(
                 app,
                 format!("Connected to {name} through {}.{more}", link.through()),
-                false,
             );
         }
-        Err(e) => wifi_ui::said(app, format!("Not connected: {e}"), true),
+        Err(e) => wifi_ui::failed_connect(app, &e),
     }
 }
 
@@ -523,7 +522,12 @@ pub fn section(app: &mut App, ui: &mut Ui) {
         }
     });
     if let Some(e) = app.netlink.detect_error.clone() {
-        super::error_label(ui, &format!("The network could not be read: {e}"));
+        super::error_label(
+            ui,
+            &format!(
+                "The network could not be read: {e}. Next: type the phone's address below by hand, or check that this computer's network interface is up and press Detect again."
+            ),
+        );
     }
     let mut picked = None;
     if let Some(d) = &app.netlink.detection {
@@ -656,15 +660,14 @@ pub fn start_connect(app: &mut App) {
     let ip: Ipv4Addr = match app.netlink.addr.trim().parse() {
         Ok(a) => a,
         Err(_) => {
-            return wifi_ui::said(
-                app,
-                "Enter the phone's IPv4 address on its network, e.g. 192.168.44.1 (Detect fills it in).",
-                true,
-            );
+            return wifi_ui::failed(app, crate::nextstep::Msg::InputNeeded("Enter the phone's IPv4 address on its network, e.g. 192.168.44.1 (Detect fills it in).".into()));
         }
     };
     if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() || ip.is_loopback() {
-        return wifi_ui::said(app, "That is not an address a phone can have.", true);
+        return wifi_ui::failed(
+            app,
+            crate::nextstep::Msg::InputNeeded("That is not an address a phone can have.".into()),
+        );
     }
     let typed = app.netlink.port.trim().to_owned();
     let who = app
@@ -681,10 +684,11 @@ pub fn start_connect(app: &mut App) {
                 SocketAddr::new(ip.into(), p)
             }
             _ => {
-                return wifi_ui::said(
+                return wifi_ui::failed(
                     app,
-                    "The port is a number: the Wireless debugging screen shows it.",
-                    true,
+                    crate::nextstep::Msg::InputNeeded(
+                        "The port is a number: the Wireless debugging screen shows it.".into(),
+                    ),
                 );
             }
         }
@@ -734,8 +738,13 @@ pub fn start_connect(app: &mut App) {
         bt_addr: who.as_ref().and_then(|k| k.bt_addr.clone()),
         want_iface,
         slow: link == LinkKind::BluetoothNet,
-        tls_absent: false,
-        opted_in: false,
+        // (a known phone's own opt-in and the fresh finding for it on this
+        // link - never a finding of another phone: review net-3 N3)
+        tls_absent: who
+            .as_ref()
+            .is_some_and(|k| app.wifi.tls_absent_for(&k.serial, link)),
+        opted_in: who.as_ref().is_some_and(|k| k.plain_ok),
+        sdk_claim: None,
     };
     netlink::connect(
         &app.jobs,
@@ -839,15 +848,20 @@ fn tcpip_block(app: &mut App, ui: &mut Ui) {
 /// typed above.
 pub fn start_tcpip(app: &mut App) {
     let Some(key) = app.wifi.tcpip_phone.clone() else {
-        return wifi_ui::said(app, "Choose the phone on USB first", true);
+        return wifi_ui::failed(
+            app,
+            crate::nextstep::Msg::InputNeeded("Choose the phone on USB first".into()),
+        );
     };
     let ip: Ipv4Addr = match app.netlink.addr.trim().parse() {
         Ok(a) => a,
         Err(_) => {
-            return wifi_ui::said(
+            return wifi_ui::failed(
                 app,
-                "Enter the phone's address on its network above first (Detect fills it in).",
-                true,
+                crate::nextstep::Msg::InputNeeded(
+                    "Enter the phone's address on its network above first (Detect fills it in)."
+                        .into(),
+                ),
             );
         }
     };
@@ -868,8 +882,13 @@ pub fn start_tcpip(app: &mut App) {
         bt_addr: None,
         want_iface,
         slow: link == LinkKind::BluetoothNet,
-        tls_absent: app.wifi.tls_absent.contains(&link),
+        tls_absent: app.wifi.tls_absent_for(&key.serial, link),
         opted_in: app.wifi.plain_optin.contains(&key.serial),
+        sdk_claim: app.wifi.sdk_of.get(&key.serial).and_then(|r| {
+            matches!(r, wifi_ui::SdkRead::Claimed(_))
+                .then(|| r.sdk())
+                .flatten()
+        }),
     };
     netlink::tcpip(
         &app.jobs,

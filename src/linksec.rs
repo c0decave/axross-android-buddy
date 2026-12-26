@@ -66,6 +66,16 @@ pub fn classify(serial: &str, tcpip: bool, tls_proven: bool) -> Security {
     }
 }
 
+/// What "encrypted (TLS)" does and does not say (review net-3, the STLS
+/// wording): protection against someone listening - not against someone
+/// answering. Only "verified" says who answered.
+pub const TLS_MEANS: &str = "Encrypted (TLS) protects against eavesdropping: what goes over it cannot be read on the way. It does not prove who answered - the adb server accepts any certificate the other end shows, so a device that answers at the address is encrypted to as well. Only \"verified\" (the phone's pinned companion key, or the identity check of a remembered phone) protects against an active attacker pretending to be the phone.";
+
+/// The mark next to "encrypted": whether anything proved who answered.
+pub fn verified_word(verified: bool) -> &'static str {
+    if verified { "verified" } else { "not verified" }
+}
+
 /// The hover text of the "not encrypted" mark.
 pub const PLAIN_HOVER: &str = "This connection is not encrypted: anyone on the network path can read what goes over it (files, messages, typed text, the screen, an unlock PIN) and can change it or pretend to be the phone. Use Wireless debugging (pairing) or a cable for anything private.";
 

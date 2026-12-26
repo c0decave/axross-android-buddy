@@ -532,7 +532,12 @@ pub fn section(
                     ui.label("Reading the companion on the phone…");
                 });
             } else if let Some(Err(e)) = p.and_then(|p| p.info.as_ref()) {
-                super::error_label(ui, &format!("Reading the companion: {e}"));
+                super::error_label(
+                    ui,
+                    &format!(
+                        "Reading the companion: {e}. Next: check that the phone is connected and unlocked and press Check now; the Companion tab says what is wrong."
+                    ),
+                );
             }
         }
     }
@@ -540,7 +545,12 @@ pub fn section(
         Some(Ok(t)) => {
             ui.colored_label(pal.ok, t);
         }
-        Some(Err(e)) => super::error_label(ui, &format!("Not updated: {e}")),
+        Some(Err(e)) => super::error_label(
+            ui,
+            &format!(
+                "Not updated: {e}. Next: check that the phone is connected and unlocked, then press Update again; Install in the Companion tab does the same from the release this program carries."
+            ),
+        ),
         None => {}
     }
     ui.horizontal_wrapped(|ui| {
@@ -563,7 +573,10 @@ pub fn section(
             Some(Ok(None)) => {
                 ui.label("No companion release found.");
             }
-            Some(Err(e)) => super::error_label(ui, e),
+            Some(Err(e)) => super::error_label(
+                ui,
+                &format!("{e}. Next: check this computer's internet connection and press Check now again; the carried release can be installed without it (Companion tab)."),
+            ),
             None => {}
         }
     });
@@ -576,7 +589,12 @@ pub fn section(
     );
     if let Some((t, err)) = &u.notice {
         if *err {
-            super::error_label(ui, t);
+            super::error_label(
+                ui,
+                &format!(
+                    "{t} Next: press Check now to try again, or install the release this program carries (Companion tab)."
+                ),
+            );
         } else {
             ui.label(RichText::new(t).weak());
         }

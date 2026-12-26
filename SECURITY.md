@@ -498,7 +498,7 @@ typed text, no file contents; the home folder is written as `~`.
   An announcement alone is never enough: anyone on the network can announce
   one for a plaintext port. And neither says *who* answered: the adb
   server's TLS client accepts any certificate the phone shows
-  (`SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; })`), so
+  (its certificate-verify callback is a bare `return 1`, platform-tools `transport.cpp`), so
   "encrypted" means encrypted to whoever answered. Over such a transport the
   private tabs ask "Is this your phone?" first, unless this program
   verified the phone (a known phone's checks) or the companion proved its

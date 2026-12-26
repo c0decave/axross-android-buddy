@@ -107,6 +107,9 @@ impl Gui {
                 .is_some_and(|s| s.device.is_some())
         });
         let key = self.key();
+        // (a network transport asks before the Tools tab opens - review
+        // net-2 R4; the user's word, once for this session)
+        self.app.wifi.plain_ack.insert(key.serial.clone());
         self.app.sessions.get_mut(&key).unwrap().tab = Tab::Tools;
         self.until(Duration::from_secs(10), "the switches read", |a| {
             a.sessions[&key].tools.snapshot.is_some()

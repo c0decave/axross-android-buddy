@@ -1,0 +1,225 @@
+//! A phone on a slow link (review net-1 N5): the times of its calls are its
+//! own, and a big transfer that fills the shared wire does not close the
+//! companion's session - the ping behind the data is late, the link is not
+//! dead.
+
+use std::time::{Duration, Instant};
+
+use buddy_adb::{Adb, Ctl, Server, Transport};
+use buddy_companion::session::Timing;
+use buddy_companion::setup::{self, Trust};
+use buddy_companion::{Session, Token};
+use buddy_device::Device;
+use buddy_fake::{FakeCompanion, FakeServer, Phone};
+
+const DEV: Trust = Trust {
+    allow_unpinned: true,
+    allow_debug: false,
+    accept: None,
+};
+
+#[allow(dead_code)]
+struct Rig {
+    f: FakeServer,
+    dev: Device,
+    t: Transport,
+    adb: Adb,
+    token: Token,
+}
+
+/// A phone at 192.168.44.1:5555 on a Bluetooth-like link: 40 ms, 100 kB/s
+/// - one wire for everything of that phone.
+fn rig(shared: bool) -> Rig {
+    rig_with(shared, FakeCompanion::new())
+}
+
+fn rig_with(shared: bool, c: FakeCompanion) -> Rig {
+    let mut f = FakeServer::start().with_link(Duration::from_millis(40), 100_000);
+    if shared {
+        f = f.with_shared_link();
+    }
+    let serial = "192.168.44.1:5555";
+    let id = f.add_phone(serial, Phone::default().with_companion(c));
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    let t = Transport {
+        serial: serial.into(),
+        transport_id: Some(id),
+    };
+    let dev = Device::open(&adb, &t, &Ctl::timeout(Duration::from_secs(10))).unwrap();
+    let inst = setup::find(&dev, DEV).unwrap();
+    let token = Token::generate();
+    setup::start(&dev, &inst, &token).unwrap();
+    Rig {
+        f,
+        dev,
+        t,
+        adb,
+        token,
+    }
+}
+
+/// A transfer of `bytes` to the phone, on a thread of its own.
+fn push(r: &Rig, bytes: usize) -> std::thread::JoinHandle<Result<u64, buddy_adb::AdbError>> {
+    let (adb, t) = (r.adb.clone(), r.t.clone());
+    std::thread::spawn(move || {
+        let ctl = Ctl::stall(Duration::from_secs(30));
+        let feats = adb.features(&t, &ctl)?;
+        let mut s = buddy_adb::sync::Sync::open(&adb, &t, &feats, &ctl)?;
+        let body = vec![7u8; bytes];
+        s.send(
+            b"/data/local/tmp/big.bin",
+            0o644,
+            buddy_adb::sync::now_mtime(),
+            &mut body.as_slice(),
+            &mut |_| {},
+        )
+    })
+}
+
+fn quick() -> Timing {
+    Timing {
+        ping_after: Duration::from_millis(300),
+        ping_timeout: Duration::from_millis(600),
+        ping_misses: 2,
+        input_expiry: Duration::from_millis(500),
+        excused_misses: 40,
+    }
+}
+
+#[test]
+fn a_big_transfer_on_a_slow_link_keeps_the_companion_session_alive() {
+    let r = rig(true);
+    let s = Session::open_with(&r.adb, &r.t, &r.token, "test", quick()).unwrap();
+    // 500 kB at 100 kB/s on one shared wire: the wire is busy for ~5 s
+    let started = Instant::now();
+    let h = push(&r, 500_000);
+    // over that time the heartbeat asks, behind the data, again and again
+    while started.elapsed() < Duration::from_secs(4) {
+        assert!(
+            s.is_open(),
+            "closed after {:?}: {}",
+            started.elapsed(),
+            s.reason()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    h.join().unwrap().unwrap();
+    // and afterwards it answers as before
+    let v = s
+        .call("ping", serde_json::json!({}), Duration::from_secs(10))
+        .unwrap();
+    assert_eq!(v["time"], 1);
+    assert!(s.is_open());
+    drop(s);
+    drop(r.f);
+}
+
+/// The control: the excuse is for a link that moves bytes. A companion
+/// that went silent while nothing else moves is still found.
+#[test]
+fn a_silent_companion_on_a_quiet_link_is_still_found() {
+    let mut c = FakeCompanion::new();
+    c.call_delay_ms.insert("ping".into(), 120_000);
+    let r = rig_with(true, c);
+    let s = Session::open_with(&r.adb, &r.t, &r.token, "test", quick()).unwrap();
+    let closed = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        !s.is_open()
+    });
+    assert!(closed, "still open 10 s after the companion went silent");
+}
+
+/// Without the shared wire the fake cannot show contention: the other
+/// connection is fast. (The point of the shared link.)
+#[test]
+fn without_a_shared_wire_the_ping_is_not_delayed_by_a_push() {
+    let r = rig(false);
+    let s = Session::open_with(&r.adb, &r.t, &r.token, "test", quick()).unwrap();
+    let h = push(&r, 300_000);
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    s.call("ping", serde_json::json!({}), Duration::from_secs(10))
+        .unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(700),
+        "{:?}",
+        t.elapsed()
+    );
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_ping_on_a_shared_wire_waits_behind_the_push() {
+    let r = rig(true);
+    let s = Session::open_with(
+        &r.adb,
+        &r.t,
+        &r.token,
+        "test",
+        Timing {
+            excused_misses: 40,
+            ..quick()
+        },
+    )
+    .unwrap();
+    let h = push(&r, 300_000);
+    std::thread::sleep(Duration::from_millis(300));
+    let t = Instant::now();
+    s.call("ping", serde_json::json!({}), Duration::from_secs(20))
+        .unwrap();
+    assert!(
+        t.elapsed() > Duration::from_millis(1000),
+        "the shared wire shows no contention: {:?}",
+        t.elapsed()
+    );
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn the_factor_is_one_phones() {
+    buddy_adb::ctl::set_link_factor("192.168.44.1:5555", 3);
+    let slow = Ctl::timeout(Duration::from_secs(10))
+        .for_link(buddy_adb::ctl::link_factor("192.168.44.1:5555"));
+    let usb =
+        Ctl::timeout(Duration::from_secs(10)).for_link(buddy_adb::ctl::link_factor("USB0001"));
+    assert!(slow.remaining().unwrap() > Duration::from_secs(25));
+    assert!(usb.remaining().unwrap() < Duration::from_secs(11));
+    // the session's times of that phone only
+    assert_eq!(
+        Timing::for_link(buddy_adb::ctl::link_factor("192.168.44.1:5555")).ping_after,
+        Duration::from_secs(15)
+    );
+    assert_eq!(
+        Timing::for_link(buddy_adb::ctl::link_factor("USB0001")),
+        Timing::DEFAULT
+    );
+    buddy_adb::ctl::set_link_factor("192.168.44.1:5555", 1);
+}
+
+/// What the excuse is for: with none, the same push closes the session
+/// (the ping waited behind the data, twice).
+#[test]
+fn without_the_excuse_the_same_push_closes_the_session() {
+    let r = rig(true);
+    let s = Session::open_with(
+        &r.adb,
+        &r.t,
+        &r.token,
+        "test",
+        Timing {
+            excused_misses: 0,
+            ..quick()
+        },
+    )
+    .unwrap();
+    let h = push(&r, 500_000);
+    let closed = (0..60).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        !s.is_open()
+    });
+    let _ = h.join();
+    assert!(
+        closed,
+        "the session survived without the excuse: the model shows no contention"
+    );
+}

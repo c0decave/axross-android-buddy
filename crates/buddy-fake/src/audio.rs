@@ -283,7 +283,7 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
         peer.send(&packet(2, 0, 0, &fmt))?;
         // the control messages, on a thread of their own
         let (ptx, prx) = crossbeam_channel::unbounded::<Vec<u8>>();
-        let mut rd = peer.stream.try_clone()?;
+        let mut rd = peer.stream.linked_clone(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let (stop2, phone) = (stop.clone(), slot.phone.clone());
         thread::spawn(move || {

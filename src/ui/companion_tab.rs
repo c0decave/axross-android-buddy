@@ -46,11 +46,33 @@ pub struct CompanionPane {
     pub last_error: Option<String>,
     /// The last outcome (a page opened, a permission granted).
     pub note: Option<(String, bool)>,
+    /// The pairing of the companion's key: where it is.
+    pub pair: Pairing,
     /// Permissions asked for and not answered yet.
     pub granting: Vec<String>,
     /// Read again at the next frame (an install or uninstall ended).
     pub stale: bool,
+    /// The answer's channel of a pairing just started.
+    pair_answer: Option<crossbeam_channel::Sender<bool>>,
+    /// A pairing that ended well, until the window has pinned it.
+    paired_now: Option<(String, String)>,
     started: bool,
+}
+
+/// A pairing of the companion's key (docs/COMPANION.md): a number shown
+/// here and on the phone, compared by the user, confirmed on both.
+#[derive(Default)]
+pub enum Pairing {
+    #[default]
+    Idle,
+    /// Started: the phone is asked.
+    Starting(Instant),
+    /// The phone shows this number: do both match?
+    Compare {
+        sas: String,
+        fingerprint: String,
+        answer: crossbeam_channel::Sender<bool>,
+    },
 }
 
 /// What the window gives the tab of its own state.
@@ -70,6 +92,14 @@ pub struct View<'a> {
     /// The verified release "Companion updates" offers this phone (its
     /// Update), if any: the carried release's button then steps aside.
     pub update_to: Option<crate::update::Version>,
+    /// The fingerprint of the key pinned for this phone, if any.
+    pub pinned: Option<String>,
+    /// The companion proved that key in its session now.
+    pub authenticated: bool,
+    /// The connection is plaintext (a pairing is for a cable or TLS).
+    pub plain: bool,
+    /// This program's key is loaded.
+    pub key: Option<std::sync::Arc<buddy_companion::secure::BuddyKey>>,
 }
 
 /// What the tab asks the window to do.
@@ -77,6 +107,10 @@ pub enum Out {
     Install(CompanionFrom),
     /// Accept this unknown build (its SHA-256) for this phone, this run.
     Accept([u8; 32]),
+    /// Pin this key (`alg:hex`) for the phone with this serial.
+    Pin(String, String),
+    /// Forget the pinned key of the phone with this serial.
+    Unpin,
 }
 
 /// The uninstall question for `pkg` of `user`.
@@ -163,6 +197,31 @@ impl CompanionPane {
                     self.last_error = Some(format!("Test of the connection: {e}"));
                 }
                 self.hello = Some(r);
+            }
+            CompanionEvent::PairOffer { sas, fingerprint } => {
+                // (the answer's channel was made when the pairing started)
+                if let Pairing::Starting(_) = self.pair
+                    && let Some(tx) = self.pair_answer.take()
+                {
+                    self.pair = Pairing::Compare {
+                        sas,
+                        fingerprint,
+                        answer: tx,
+                    };
+                }
+            }
+            CompanionEvent::Paired(r) => {
+                self.pair = Pairing::Idle;
+                match r {
+                    Ok((phone, pin)) => {
+                        self.paired_now = Some((phone, pin));
+                        self.note = Some((
+                            "Paired: this phone's companion is now held to its key.".into(),
+                            false,
+                        ));
+                    }
+                    Err(e) => self.note = Some((format!("Not paired: {e}"), true)),
+                }
             }
             CompanionEvent::Done(what, r) => match r {
                 Ok(t) => self.note = Some((format!("{what}: {t}"), false)),
@@ -709,6 +768,12 @@ impl CompanionPane {
                 crate::ui::kit::section(ui, "Services");
                 self.services_ui(ui, jobs, key, dev, &p, v);
                 ui.add_space(6.0);
+                // --- the key
+                crate::ui::kit::section(ui, "Authenticated channel");
+                if let Some(o) = self.key_ui(ui, jobs, key, dev, v) {
+                    out = Some(o);
+                }
+                ui.add_space(6.0);
                 // --- diagnostics
                 crate::ui::kit::section(ui, "Sessions");
                 egui::Grid::new("companion-sessions")
@@ -752,6 +817,116 @@ impl CompanionPane {
                         ui.end_row();
                     });
             });
+        out
+    }
+
+    /// The companion's key: pinned or not, proven now or not, and the
+    /// pairing (the numbers on both screens).
+    fn key_ui(
+        &mut self,
+        ui: &mut Ui,
+        jobs: &Jobs,
+        key: &DeviceKey,
+        dev: &Device,
+        v: &View<'_>,
+    ) -> Option<Out> {
+        let mut out = None;
+        let pal = crate::theme::palette(ui.ctx());
+        if let Some((phone, pin)) = self.paired_now.take() {
+            out = Some(Out::Pin(phone, pin));
+        }
+        match (&v.pinned, v.authenticated) {
+            (Some(fp), true) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Authenticated: this session's companion proved its key {fp}; everything between buddy and the companion is encrypted."
+                    ))
+                    .color(pal.ok),
+                );
+            }
+            (Some(fp), false) => {
+                ui.label(format!(
+                    "Key {fp} is pinned for this phone. A companion that cannot prove it is refused - never talked to in the clear."
+                ));
+            }
+            (None, _) => {
+                ui.label(
+                    "Not paired. Without a pinned key, the companion's session is not authenticated and, over a connection that is not encrypted, readable by anyone on the network: its messages, the picture it streams, what you type through it. Pairing pins the companion's key and this program's, shows a number on both screens, and encrypts the session.",
+                );
+            }
+        }
+        match &self.pair {
+            Pairing::Idle => {
+                let can = v.key.is_some() && !v.plain;
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(can, egui::Button::new(if v.pinned.is_some() {
+                            "Pair again"
+                        } else {
+                            "Pair the companion's key"
+                        }))
+                        .on_hover_text("Shows a number here and on the phone: you compare them, then confirm here and on the phone")
+                        .clicked()
+                        && let Some(k) = v.key.clone()
+                    {
+                        let (tx, rx) = crossbeam_channel::bounded(1);
+                        self.pair_answer = Some(tx);
+                        self.pair = Pairing::Starting(Instant::now());
+                        self.note = None;
+                        status::pair(jobs, key.clone(), dev.clone(), v.trust, k, rx);
+                    }
+                    if v.pinned.is_some()
+                        && ui
+                            .button("Forget the key")
+                            .on_hover_text("This program no longer holds the companion to a key (the phone keeps this program's key until it is reset there)")
+                            .clicked()
+                    {
+                        out = Some(Out::Unpin);
+                    }
+                });
+                if v.plain {
+                    ui.label(
+                        RichText::new("Pairing is done over a cable or Wireless debugging (an encrypted connection): connect that way once, then the pinned key protects any connection of this phone.")
+                            .color(pal.warn),
+                    );
+                } else if v.key.is_none() {
+                    ui.label(RichText::new("This program's key is being made…").weak());
+                }
+            }
+            Pairing::Starting(since) => {
+                ui.horizontal(|ui| {
+                    delayed_spinner(ui, Some(*since));
+                    ui.label("Asking the phone…");
+                });
+            }
+            Pairing::Compare {
+                sas,
+                fingerprint,
+                answer,
+            } => {
+                ui.label(RichText::new(sas.as_str()).heading().strong());
+                ui.label(format!(
+                    "Is this the number the phone shows now? (Companion key {fingerprint}.) If the numbers differ, someone is between this computer and the phone: say no."
+                ));
+                let mut decided = None;
+                ui.horizontal(|ui| {
+                    if ui.button("They match: pair").clicked() {
+                        decided = Some(true);
+                    } else if ui.button("They differ: stop").clicked() {
+                        decided = Some(false);
+                    }
+                });
+                if let Some(yes) = decided {
+                    let _ = answer.send(yes);
+                    self.pair = if yes {
+                        // (the phone's user confirms there)
+                        Pairing::Starting(Instant::now())
+                    } else {
+                        Pairing::Idle
+                    };
+                }
+            }
+        }
         out
     }
 

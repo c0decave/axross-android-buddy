@@ -521,10 +521,38 @@ pub fn connect(
     client_version: &str,
     wait: Duration,
 ) -> Result<Session, SetupError> {
+    connect_as(dev, i, token, client_version, wait, true)
+}
+
+/// [`connect`] for a pairing: without the authenticated exchange
+/// ([`Session::open_unauthenticated`]).
+pub fn connect_unauthenticated(
+    dev: &Device,
+    i: &Installed,
+    token: &Token,
+    client_version: &str,
+    wait: Duration,
+) -> Result<Session, SetupError> {
+    connect_as(dev, i, token, client_version, wait, false)
+}
+
+fn connect_as(
+    dev: &Device,
+    i: &Installed,
+    token: &Token,
+    client_version: &str,
+    wait: Duration,
+    authenticated: bool,
+) -> Result<Session, SetupError> {
     let until = Instant::now() + wait;
     let mut gave_again = false;
     loop {
-        match Session::open(&dev.adb, &dev.t, token, client_version) {
+        let opened = if authenticated {
+            Session::open(&dev.adb, &dev.t, token, client_version)
+        } else {
+            Session::open_unauthenticated(&dev.adb, &dev.t, token, client_version)
+        };
+        match opened {
             Ok(s) => return Ok(s),
             Err(Error::UnknownToken) if !gave_again => {
                 gave_again = true;

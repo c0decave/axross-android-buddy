@@ -202,9 +202,26 @@ pub fn read(conn: &mut Conn) -> Result<Option<Frame>> {
     }
     let mut payload = vec![0u8; len - 1];
     conn.read_exact(&mut payload)?;
+    decode(kind, payload).map(Some)
+}
+
+/// A frame's payload as the frame it is (JSON, a blob chunk, a MEDIA frame).
+fn decode(kind: u8, mut payload: Vec<u8>) -> Result<Frame> {
     match kind {
-        KIND_JSON => Ok(Some(Frame::Json(payload))),
-        _ => {
+        KIND_JSON => Ok(Frame::Json(payload)),
+        KIND_MEDIA => {
+            if payload.len() < MEDIA_HEADER {
+                return Err(AdbError::Protocol(
+                    "a MEDIA frame shorter than its header".into(),
+                ));
+            }
+            let h: [u8; MEDIA_HEADER] = payload[..MEDIA_HEADER].try_into().unwrap();
+            Ok(Frame::Media(media_from(
+                &h,
+                payload[MEDIA_HEADER..].to_vec(),
+            )))
+        }
+        KIND_BLOB => {
             if payload.len() < 5 {
                 return Err(AdbError::Protocol(
                     "a blob chunk shorter than its header".into(),
@@ -216,13 +233,50 @@ pub fn read(conn: &mut Conn) -> Result<Option<Frame>> {
                 return Err(AdbError::Protocol("a bad blob chunk".into()));
             }
             payload.drain(..5);
-            Ok(Some(Frame::Blob {
+            Ok(Frame::Blob {
                 id,
                 last: flags & 1 != 0,
                 data: payload,
-            }))
+            })
         }
+        _ => Err(AdbError::Protocol("an unknown frame kind".into())),
     }
+}
+
+/// [`read`] on a session whose frames are sealed ([`crate::secure`]): every
+/// frame must be one, and must open under the next counter - a frame in the
+/// clear, a changed one, a replayed one ends the session.
+pub fn read_sealed(
+    conn: &mut Conn,
+    opener: &mut Option<crate::secure::Half>,
+) -> Result<Option<Frame>> {
+    let Some(half) = opener else {
+        return read(conn);
+    };
+    let mut head = [0u8; 5];
+    if conn.read_some(&mut head[..1])? == 0 {
+        return Ok(None);
+    }
+    conn.read_exact(&mut head[1..])?;
+    let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
+    // (the inner frame's kind byte and the tag come on top of the payload)
+    if len < 2 + 16 || len > MAX_FRAME + 17 {
+        return Err(AdbError::Protocol("a frame length out of range".into()));
+    }
+    if head[4] != crate::secure::KIND_SEALED {
+        return Err(AdbError::Protocol(
+            "a frame in the clear on an encrypted session".into(),
+        ));
+    }
+    let mut sealed = vec![0u8; len - 1];
+    conn.read_exact(&mut sealed)?;
+    let inner = half
+        .open(sealed)
+        .ok_or_else(|| AdbError::Protocol("a frame that does not authenticate".into()))?;
+    let Some((kind, payload)) = inner.split_first() else {
+        return Err(AdbError::Protocol("an empty sealed frame".into()));
+    };
+    decode(*kind, payload.to_vec()).map(Some)
 }
 
 fn media_from(h: &[u8; MEDIA_HEADER], data: Vec<u8>) -> MediaFrame {

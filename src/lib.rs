@@ -14,6 +14,7 @@ pub mod bugreport;
 pub mod cache;
 pub mod calllog;
 pub mod companion_get;
+pub mod companion_key;
 pub mod companion_status;
 pub mod companion_update;
 pub mod connlog;

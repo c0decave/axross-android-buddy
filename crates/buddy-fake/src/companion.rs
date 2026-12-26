@@ -6,7 +6,7 @@
 //! token, a companion that dies after N pictures.
 
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -39,6 +39,24 @@ pub struct FakeSend {
 /// What the tests set and read.
 #[derive(Clone, Debug)]
 pub struct FakeCompanion {
+    // --- revision 6: its own key and the sealed channel (review net-1 N4) ---
+    /// The Keystore key: None, a companion that has none.
+    pub identity: Option<crate::secure::FakeIdentity>,
+    /// It offers the exchange (capability auth.key): off, a companion that
+    /// names a key but has no exchange (a downgrade).
+    pub offers_exchange: bool,
+    /// The buddy key (alg, public key) the phone pinned at pairing.
+    pub paired_buddy: Option<(String, Vec<u8>)>,
+    /// The number the phone's screen shows while a pairing waits.
+    pub shown_sas: Option<String>,
+    /// The phone's user confirms a pairing when asked.
+    pub user_confirms: bool,
+    /// Every byte the socket received, as a listener on the link sees it.
+    pub wire_in: Arc<Mutex<Vec<u8>>>,
+    /// Every byte it sent.
+    pub wire_out: Arc<Mutex<Vec<u8>>>,
+    /// Sealed sessions opened.
+    pub sealed_sessions: u32,
     pub tokens: Vec<String>,
     pub revision: u64,
     pub screen: bool,
@@ -320,6 +338,14 @@ impl FakeCompanion {
             })
             .collect();
         FakeCompanion {
+            identity: None,
+            offers_exchange: true,
+            paired_buddy: None,
+            shown_sas: None,
+            user_confirms: true,
+            wire_in: Arc::new(Mutex::new(Vec::new())),
+            wire_out: Arc::new(Mutex::new(Vec::new())),
+            sealed_sessions: 0,
             tokens: Vec::new(),
             revision: 4,
             screen: true,
@@ -599,16 +625,55 @@ pub(crate) fn am(slot: &Slot, component: &str, token: Option<&str>) {
     }
 }
 
-fn read_frame(s: &mut TcpStream) -> io::Result<Option<Value>> {
+/// What the listener on the link sees: the bytes the socket received.
+struct Tap {
+    inner: crate::Sock,
+    tap: Option<Arc<Mutex<Vec<u8>>>>,
+}
+
+impl Read for Tap {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(b)?;
+        if let Some(t) = &self.tap {
+            let mut t = t.lock().unwrap();
+            if t.len() < 64 << 20 {
+                t.extend_from_slice(&b[..n]);
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn read_frame(
+    s: &mut impl Read,
+    opener: &mut Option<crate::secure::Half>,
+) -> io::Result<Option<Value>> {
     let mut head = [0u8; 5];
     s.read_exact(&mut head)?;
     let len = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as usize;
-    if len == 0 || len > 16 << 20 || head[4] != 1 {
-        return Err(io::ErrorKind::InvalidData.into());
+    match opener {
+        // (an encrypted session takes nothing but sealed frames)
+        Some(half) => {
+            if len < 18 || len > (16 << 20) + 17 || head[4] != 4 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut b = vec![0u8; len - 1];
+            s.read_exact(&mut b)?;
+            let inner = half.open(b).ok_or(io::ErrorKind::InvalidData)?;
+            if inner.first() != Some(&1) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(serde_json::from_slice(&inner[1..]).ok())
+        }
+        None => {
+            if len == 0 || len > 16 << 20 || head[4] != 1 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut b = vec![0u8; len - 1];
+            s.read_exact(&mut b)?;
+            Ok(serde_json::from_slice(&b).ok())
+        }
     }
-    let mut b = vec![0u8; len - 1];
-    s.read_exact(&mut b)?;
-    Ok(serde_json::from_slice(&b).ok())
 }
 
 fn ok(id: &Value, result: Value) -> Vec<u8> {
@@ -629,8 +694,20 @@ struct Stream {
 
 /// One session, until the client leaves.
 pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
-    let mut reader = peer.stream.try_clone()?;
-    let writer_stream = peer.stream.try_clone()?;
+    let tap_in = slot
+        .phone
+        .lock()
+        .unwrap()
+        .companion
+        .as_ref()
+        .map(|c| (c.wire_in.clone(), c.wire_out.clone()));
+    let mut reader = Tap {
+        inner: peer.stream.linked_clone(true)?,
+        tap: tap_in.as_ref().map(|t| t.0.clone()),
+    };
+    let writer_stream = peer.stream.linked_clone(false)?;
+    let tap_out = tap_in.map(|t| t.1);
+    let mut opener: Option<crate::secure::Half> = None;
     let mode = peer.mode;
     // the writer: answers and events (blocking), pictures (at most 6 queued)
     let (ctrl_tx, ctrl_rx) = bounded::<Vec<u8>>(256);
@@ -638,11 +715,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     let writer = thread::spawn(move || {
         write_loop(
             Peer {
-                stream: writer_stream.into(),
+                stream: writer_stream,
                 mode,
             },
             ctrl_rx,
             media_rx,
+            tap_out,
         )
     });
     let mut token: Option<String> = None;
@@ -652,10 +730,12 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     // when hello came (input's "not_after_ms" counts from here: chaos BUG-15)
     let mut hello_at: Option<std::time::Instant> = None;
     let mut session_name: Option<String> = None;
+    // a pairing waiting for the phone's user: the buddy's key and both nonces
+    let mut pending_pair: Option<(String, Vec<u8>, Vec<u8>, Vec<u8>)> = None;
     let companion = || slot.phone.lock().unwrap().companion.clone().unwrap();
     let result = (|| -> io::Result<()> {
         loop {
-            let Some(v) = read_frame(&mut reader)? else {
+            let Some(v) = read_frame(&mut reader, &mut opener)? else {
                 return Ok(());
             };
             let id = v.get("id").cloned().unwrap_or(Value::Null);
@@ -759,6 +839,9 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         // (companion 0.3.1, within revision 5)
                         caps.extend(["mms.thumbnail", "thread.open", "messages.search"]);
                     }
+                    if c.identity.is_some() && c.offers_exchange {
+                        caps.push("auth.key");
+                    }
                     if c.stream_extras {
                         // (the screen additions a later companion offers -
                         // the stream's latency and touch; by capability,
@@ -794,6 +877,8 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                         "accessibility": {"enabled": c.accessibility},
                         "display": {"width": c.display.0, "height": c.display.1, "density": 420, "rotation": 0},
                         "session": if c.says_sessions { json!(session_name) } else { Value::Null },
+                        "identity": c.identity.as_ref().map(|i| json!({
+                            "alg": i.alg(), "pub": crate::secure::hex(&i.public())})),
                         "auth": {"companion_nonce": sn, "proof": proof}}),
                     )
                 }
@@ -817,6 +902,122 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
                 }
                 // (the switches ride along: review 3, N3-M1)
                 "ping" => ok(&id, json!({"time": 1, "optins": c.optins()})),
+                "pair.begin" => {
+                    let (Some(ident), Some((cn, sn))) = (&c.identity, &nonces) else {
+                        let _ = ctrl_tx.send(err(&id, "unsupported", Value::Null));
+                        continue;
+                    };
+                    let _ = (cn, sn);
+                    let get = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
+                    let (alg, bpub, bn) = (
+                        get("buddy_alg").to_owned(),
+                        crate::secure::unhex(get("buddy_pub")).unwrap_or_default(),
+                        crate::secure::unhex(get("nonce")).unwrap_or_default(),
+                    );
+                    if alg != "ed25519" || bpub.len() != 32 || bn.len() != 32 {
+                        let _ =
+                            ctrl_tx.send(err(&id, "bad_request", json!({"field": "buddy_pub"})));
+                        continue;
+                    }
+                    let our = crate::secure::unhex(&nonce()).unwrap_or_default();
+                    let shown =
+                        crate::secure::sas(&alg, &bpub, ident.alg(), &ident.public(), &bn, &our);
+                    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                        cc.shown_sas = Some(shown);
+                    }
+                    pending_pair = Some((alg, bpub, bn, our.clone()));
+                    ok(
+                        &id,
+                        json!({"alg": ident.alg(), "pub": crate::secure::hex(&ident.public()),
+                               "nonce": crate::secure::hex(&our)}),
+                    )
+                }
+                "pair.confirm" => match pending_pair.take() {
+                    Some((alg, bpub, _, _)) if c.user_confirms => {
+                        if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                            cc.paired_buddy = Some((alg, bpub));
+                            cc.shown_sas = None;
+                        }
+                        ok(&id, json!({"paired": true}))
+                    }
+                    Some(_) => err(&id, "denied", Value::Null),
+                    None => err(&id, "bad_request", json!({"field": "pair"})),
+                },
+                "pair.cancel" => {
+                    pending_pair = None;
+                    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                        cc.shown_sas = None;
+                    }
+                    ok(&id, json!({}))
+                }
+                "secure.begin" => {
+                    let (Some(ident), Some((cn, sn))) = (&c.identity, &nonces) else {
+                        let _ = ctrl_tx.send(err(&id, "unsupported", Value::Null));
+                        continue;
+                    };
+                    let get = |k: &str| params.get(k).and_then(Value::as_str).unwrap_or("");
+                    let (balg, bpub) = (
+                        get("buddy_alg").to_owned(),
+                        crate::secure::unhex(get("buddy_pub")).unwrap_or_default(),
+                    );
+                    // (only the buddy it was paired with)
+                    if c.paired_buddy.as_ref() != Some(&(balg.clone(), bpub.clone())) {
+                        let _ = ctrl_tx.send(err(&id, "unknown_buddy", Value::Null));
+                        return Ok(());
+                    }
+                    let ceph = crate::secure::unhex(get("client_eph")).unwrap_or_default();
+                    let chal = crate::secure::unhex(get("challenge")).unwrap_or_default();
+                    let sig = crate::secure::unhex(get("sig")).unwrap_or_default();
+                    let ipub = ident.public();
+                    let bmsg = crate::secure::transcript(
+                        "buddy",
+                        cn,
+                        sn,
+                        &ceph,
+                        &[],
+                        &chal,
+                        (&balg, &bpub),
+                        (ident.alg(), &ipub),
+                    );
+                    if ceph.len() != 32
+                        || chal.len() != 32
+                        || !crate::secure::verify_buddy(&balg, &bpub, &bmsg, &sig)
+                    {
+                        let _ = ctrl_tx.send(err(&id, "auth_failed", Value::Null));
+                        return Ok(());
+                    }
+                    let eph = crate::secure::Ephemeral::generate();
+                    let cmsg = crate::secure::transcript(
+                        "companion",
+                        cn,
+                        sn,
+                        &ceph,
+                        &eph.public,
+                        &chal,
+                        (&balg, &bpub),
+                        (ident.alg(), &ipub),
+                    );
+                    let our_pub = eph.public.clone();
+                    let Some(shared) = eph.agree(&ceph) else {
+                        let _ = ctrl_tx.send(err(&id, "auth_failed", Value::Null));
+                        return Ok(());
+                    };
+                    let (c2s, s2c) = crate::secure::derive(&shared, &cmsg);
+                    let reply = ok(
+                        &id,
+                        json!({"companion_eph": crate::secure::hex(&our_pub),
+                               "sig": crate::secure::hex(&ident.sign(&cmsg))}),
+                    );
+                    let mut msg = SEAL_SWITCH.to_vec();
+                    msg.extend_from_slice(&s2c);
+                    msg.extend_from_slice(&reply);
+                    let _ = ctrl_tx.send(msg);
+                    opener = Some(crate::secure::Half::new(&c2s));
+                    if let Some(cc) = slot.phone.lock().unwrap().companion.as_mut() {
+                        cc.sealed_sessions += 1;
+                    }
+                    continue;
+                }
                 "status" => ok(
                     &id,
                     json!({"optins": c.optins(),
@@ -1728,16 +1929,46 @@ pub(crate) fn serve(peer: &mut Peer, slot: &Slot) -> io::Result<()> {
     result
 }
 
-fn write_loop(mut peer: Peer, ctrl: Receiver<Vec<u8>>, media: Receiver<Vec<u8>>) {
+/// A control message that starts with this is not a frame: the keys of the
+/// sealed channel (the companion's direction's), then the frame that is
+/// still sent in the clear (the answer to `secure.begin`).
+const SEAL_SWITCH: [u8; 4] = [0xff; 4];
+
+fn write_loop(
+    mut peer: Peer,
+    ctrl: Receiver<Vec<u8>>,
+    media: Receiver<Vec<u8>>,
+    tap: Option<Arc<Mutex<Vec<u8>>>>,
+) {
+    let mut seal: Option<crate::secure::Half> = None;
     loop {
-        let f = select! {
+        let mut f = select! {
             recv(ctrl) -> f => match f { Ok(f) => f, Err(_) => return },
             recv(media) -> f => match f { Ok(f) => f, Err(_) => continue },
         };
-        if peer.send(&f).is_err() {
+        let mut next_seal = None;
+        if f.starts_with(&SEAL_SWITCH) {
+            let key: [u8; 32] = f[4..36].try_into().unwrap();
+            next_seal = Some(crate::secure::Half::new(&key));
+            f.drain(..36);
+        }
+        let out = match seal.as_mut() {
+            Some(h) => h.seal(&f),
+            None => f,
+        };
+        if let Some(t) = &tap {
+            let mut t = t.lock().unwrap();
+            if t.len() < 64 << 20 {
+                t.extend_from_slice(&out);
+            }
+        }
+        if peer.send(&out).is_err() {
             return;
         }
         let _ = peer.stream.flush();
+        if next_seal.is_some() {
+            seal = next_seal;
+        }
     }
 }
 

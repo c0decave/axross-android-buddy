@@ -324,6 +324,10 @@ fn connected_shows_revision_switches_and_sessions() {
             link: None,
             messages: None,
             update_to: None,
+            pinned: None,
+            authenticated: false,
+            plain: false,
+            key: None,
         });
     assert!(d.contains("protocol revision: 4"), "{d}");
     assert!(d.contains("control=off"), "{d}");

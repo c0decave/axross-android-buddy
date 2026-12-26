@@ -217,6 +217,15 @@ pub enum CompanionEvent {
     Tested(Result<Hello, String>),
     /// A page or a switch opened on the phone (what, the outcome).
     Done(String, Result<String, String>),
+    /// A pairing started: the number the phone shows (to be compared), and
+    /// the key's fingerprint.
+    PairOffer {
+        sas: String,
+        fingerprint: String,
+    },
+    /// A pairing ended: the phone's own serial and the key to pin
+    /// (`alg:hex`), or why not.
+    Paired(Result<(String, String), String>),
 }
 
 fn send(jobs: &Jobs, key: DeviceKey, ev: CompanionEvent) {
@@ -426,6 +435,83 @@ pub fn test(jobs: &Jobs, key: DeviceKey, dev: Device, trust: Trust) {
             Err(e) => log::info!("companion: test did not connect: {e}"),
         }
         send(jobs, key, CompanionEvent::Tested(r));
+    });
+}
+
+/// Pairs this program's key with the phone's companion (review net-1 N4):
+/// a session without the authenticated exchange, the offer made and its
+/// number sent to the window; then `answer` (the user's yes or no) decides:
+/// yes confirms (the phone's user confirms there), no or silence cancels.
+/// Nothing is kept by the phone until both said yes.
+pub fn pair(
+    jobs: &Jobs,
+    key: DeviceKey,
+    dev: Device,
+    trust: Trust,
+    buddy: std::sync::Arc<buddy_companion::secure::BuddyKey>,
+    answer: crossbeam_channel::Receiver<bool>,
+) {
+    jobs.spawn("companion-pair", move |jobs| {
+        let r = (|| -> Result<(String, String), String> {
+            let phone = buddy_device::info::props(&dev, &["ro.serialno"])
+                .map_err(|e| e.to_string())?
+                .remove(0)
+                .1
+                .trim()
+                .to_owned();
+            if !buddy_adb::devices::valid_serial(&phone)
+                || buddy_adb::devices::placeholder_serial(&phone)
+            {
+                return Err("this phone has no serial number of its own to pin the key to".into());
+            }
+            let inst = setup::find(&dev, trust).map_err(|e| reason(&e))?;
+            let token = Token::generate();
+            setup::start(&dev, &inst, &token).map_err(|e| e.to_string())?;
+            let s = setup::connect_unauthenticated(
+                &dev,
+                &inst,
+                &token,
+                env!("CARGO_PKG_VERSION"),
+                Duration::from_secs(8),
+            )
+            .map_err(|e| e.to_string())?;
+            if !s.hello.has(buddy_companion::secure::CAPABILITY) {
+                return Err(
+                    "this companion has no key to pair (update it: Companion updates)".into(),
+                );
+            }
+            let offer =
+                buddy_companion::secure::pair_begin(&s, &buddy).map_err(|e| e.to_string())?;
+            send(
+                jobs,
+                key.clone(),
+                CompanionEvent::PairOffer {
+                    sas: offer.sas.clone(),
+                    fingerprint: offer.companion.fingerprint(),
+                },
+            );
+            match answer.recv_timeout(Duration::from_secs(120)) {
+                Ok(true) => {
+                    let pin =
+                        buddy_companion::secure::pair_confirm(&s, &offer).map_err(|e| {
+                            match e.code() {
+                                Some("denied") => "the phone's user said no".to_owned(),
+                                _ => e.to_string(),
+                            }
+                        })?;
+                    Ok((phone, pin.to_pin_string()))
+                }
+                _ => {
+                    buddy_companion::secure::pair_cancel(&s);
+                    Err("not paired: the numbers were not confirmed".into())
+                }
+            }
+        })();
+        match &r {
+            Ok(_) => log::info!("companion: key paired"),
+            Err(e) => log::info!("companion: key not paired: {e}"),
+        }
+        send(jobs, key, CompanionEvent::Paired(r));
     });
 }
 

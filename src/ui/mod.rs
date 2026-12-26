@@ -2223,6 +2223,7 @@ impl App {
         // (over a connection that is not encrypted a tab with private data
         // asks first, once per phone and session - review net-1 N3)
         let plain_ask = wifi::needs_plain_ack(self, &key.serial);
+        let plain_now = wifi::security(self, &key.serial).plain();
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -2279,7 +2280,10 @@ impl App {
             }
             return;
         };
-        if plain_ask && wifi::tab_is_private(s.tab) {
+        // (Messages go through the companion only: a session that proved its
+        // key is sealed, and needs no word from the user)
+        let sealed = s.tab == Tab::Messages && wifi::companion_authenticated(&key.serial);
+        if plain_ask && wifi::tab_is_private(s.tab) && !sealed {
             if wifi::plain_card(ui, s.tab) == Some(true) {
                 self.wifi.plain_ack.insert(key.serial.clone());
             }
@@ -2451,6 +2455,17 @@ impl App {
                     Some(crate::companion_update::Decision::Update { to, .. }) => Some(to),
                     _ => None,
                 };
+                // the companion's pinned key (review net-1 N4)
+                let hw = s.identity.as_ref().map(|i| i.serialno.clone());
+                v.pinned = hw
+                    .as_ref()
+                    .and_then(|h| self.settings.companion_pins.get(h))
+                    .and_then(|p| buddy_companion::secure::PublicKey::from_pin_string(p))
+                    .map(|k| k.fingerprint());
+                v.authenticated = buddy_companion::secure::authenticated(&key.serial).is_some();
+                v.plain = plain_now;
+                v.key = crate::companion_key::get();
+                crate::companion_key::ensure(&jobs);
                 // companion updates from this computer (src/companion_update.rs)
                 let idle = companion_update::idle(s, self.companion_busy.contains(&key));
                 match companion_update::section(
@@ -2495,6 +2510,14 @@ impl App {
                         self.companion_busy.insert(key.clone());
                         self.companion_results.remove(&key);
                         ops::companion_install(&jobs, key.clone(), dev.clone(), from);
+                    }
+                    Some(companion_tab::Out::Pin(phone, pin)) => {
+                        self.settings.companion_pins.insert(phone, pin);
+                    }
+                    Some(companion_tab::Out::Unpin) => {
+                        if let Some(h) = s.identity.as_ref().map(|i| i.serialno.clone()) {
+                            self.settings.companion_pins.remove(&h);
+                        }
                     }
                     Some(companion_tab::Out::Accept(d)) => {
                         // (as the Screen tab's button: this build, this
@@ -3664,6 +3687,10 @@ fn companion_view<'a>(
             .as_ref()
             .map(|_| (messages.connected, messages.detail.as_str())),
         update_to: None,
+        pinned: None,
+        authenticated: false,
+        plain: false,
+        key: None,
     }
 }
 

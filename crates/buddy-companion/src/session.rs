@@ -97,6 +97,10 @@ pub enum Error {
     Impostor,
     /// The companion was not given this token (start it with it again).
     UnknownToken,
+    /// A phone whose key is pinned does not authenticate (it does not offer
+    /// the exchange, or does not know this program's key): nothing is sent
+    /// - never a session in the clear instead (review net-1 N4).
+    NotAuthenticated(String),
     /// The session ended (the reason, as the companion said or as seen).
     Closed(String),
     Timeout,
@@ -114,9 +118,13 @@ impl fmt::Display for Error {
             ),
             Error::Remote { code, .. } => write!(f, "the companion answered {code}"),
             Error::Impostor => f.write_str(
-                "something else answers on the companion's socket (it cannot prove the token): nothing was sent",
+                "something else answers on the companion's socket (it cannot prove the token, or the key pinned for this phone): nothing was sent",
             ),
             Error::UnknownToken => f.write_str("the companion was not given this connection's token"),
+            Error::NotAuthenticated(m) => write!(
+                f,
+                "the companion of this phone does not authenticate ({m}): nothing was sent - pair its key again (Companion tab) if it was reinstalled"
+            ),
             Error::Closed(r) => write!(f, "the connection to the companion ended ({r})"),
             Error::Timeout => f.write_str("the companion did not answer in time"),
             Error::Protocol(m) => write!(f, "the companion broke the protocol: {m}"),
@@ -242,6 +250,9 @@ pub struct Hello {
     /// names, as `READ_SMS`): the Messages tab names them all at connect,
     /// not one at a time as requests fail (buddy review "messages", MR-L2).
     pub denied: Vec<String>,
+    /// The key the companion says it signs with (revision 6): only a claim
+    /// until a session proves it ([`crate::secure`]).
+    pub identity: Option<crate::secure::PublicKey>,
 }
 
 impl Hello {
@@ -315,7 +326,14 @@ impl Hello {
                     .collect()
             })
             .unwrap_or_default();
+        let identity = r.get("identity").and_then(|i| {
+            crate::secure::PublicKey::from_parts(
+                i.get("alg").and_then(Value::as_str)?,
+                i.get("pub").and_then(Value::as_str)?,
+            )
+        });
         Ok(Hello {
+            identity,
             denied,
             session,
             sends,
@@ -379,6 +397,12 @@ struct Wire {
     /// Blobs from the companion (revision 4's clipboard image): id ->
     /// (bytes, complete), at most MAX_BLOBS bytes in all.
     blobs: Mutex<Vec<(u32, Vec<u8>, bool)>>,
+    /// This direction's seal, once the session is encrypted (frames then
+    /// leave sealed, in the order the writer lock gives them).
+    seal: Mutex<Option<crate::secure::Half>>,
+    /// Who the companion proved to be (None: a session as it always was),
+    /// and the proof's hold on the transport.
+    proven: Option<(crate::secure::Authenticated, crate::secure::AuthGuard)>,
 }
 
 /// The most bytes of blobs kept for their answers (older ones go first).
@@ -434,7 +458,17 @@ impl Wire {
         let written = {
             let mut w = self.writer.lock().unwrap();
             w.set_ctl(Ctl::timeout(Duration::from_secs(10)).with_cancel(&self.cancel));
-            w.write_all(&bytes)
+            let out = match self.seal.lock().unwrap().as_mut() {
+                Some(h) => match h.seal_frame(crate::secure::inner_of(&bytes)) {
+                    Some(sealed) => sealed,
+                    None => {
+                        self.pending.lock().unwrap().remove(&id);
+                        return Err(Error::NotWritten("the session's counter is used up".into()));
+                    }
+                },
+                None => bytes,
+            };
+            w.write_all(&out)
         };
         if let Err(e) = written {
             self.pending.lock().unwrap().remove(&id);
@@ -558,6 +592,117 @@ fn send(conn: &mut Conn, v: &Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// After the HMAC handshake: when this transport has a policy and the
+/// companion's key is one it holds a pin for, the authenticated key
+/// exchange (`secure.begin`); the keys of the sealed channel on success.
+/// `Ok((None, None))`: a session as it always was (no policy, no pin for
+/// this companion, and none expected).
+#[allow(clippy::type_complexity)]
+fn authenticate(
+    conn: &mut Conn,
+    hello: &Hello,
+    client_nonce: &str,
+    companion_nonce: &str,
+    transport: &str,
+) -> Result<
+    (
+        Option<(crate::secure::Half, crate::secure::Half)>,
+        Option<(crate::secure::Authenticated, crate::secure::AuthGuard)>,
+    ),
+    Error,
+> {
+    use crate::secure::{self, Authenticated, Ephemeral, Half, Transcript};
+    let Some(policy) = secure::policy_for(transport) else {
+        return Ok((None, None));
+    };
+    let offers = hello.has(secure::CAPABILITY);
+    let expected = policy
+        .expect
+        .as_ref()
+        .and_then(|ph| policy.pins.iter().find(|p| &p.phone == ph));
+    let pin = match (expected, &hello.identity) {
+        // (the phone this is believed to be has a key: that key or nothing)
+        (Some(e), Some(k)) if &e.key == k && offers => e.clone(),
+        (Some(_), None) => {
+            conn.shutdown();
+            return Err(Error::NotAuthenticated("it names no key".into()));
+        }
+        (Some(_), Some(_)) if !offers => {
+            conn.shutdown();
+            return Err(Error::NotAuthenticated(
+                "it does not offer the exchange".into(),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            conn.shutdown();
+            return Err(Error::Impostor);
+        }
+        // (nobody expected, or no pin for the expected one: a companion
+        // whose key is pinned for some phone is still proven)
+        (None, Some(k)) if offers => match policy.pins.iter().find(|p| &p.key == k) {
+            Some(p) => p.clone(),
+            None => return Ok((None, None)),
+        },
+        _ => return Ok((None, None)),
+    };
+    let eph = Ephemeral::generate();
+    let challenge = secure::random32();
+    let mut t = Transcript {
+        client_nonce: client_nonce.as_bytes().to_vec(),
+        companion_nonce: companion_nonce.as_bytes().to_vec(),
+        client_eph: eph.public.clone(),
+        companion_eph: Vec::new(),
+        challenge: challenge.to_vec(),
+        buddy: policy.key.public(),
+        companion: pin.key.clone(),
+    };
+    send(
+        conn,
+        &json!({"id": 3, "method": "secure.begin", "params": {
+            "client_eph": secure::hex(&t.client_eph),
+            "challenge": secure::hex(&t.challenge),
+            "buddy_alg": t.buddy.alg().name(),
+            "buddy_pub": secure::hex(t.buddy.bytes()),
+            "sig": secure::hex(&policy.key.sign(&t.buddy_message())),
+        }}),
+    )?;
+    let v = answer(conn, 3)?;
+    if v.get("ok") != Some(&Value::Bool(true)) {
+        let e = remote_error(&v);
+        conn.shutdown();
+        return Err(match e.code() {
+            Some("unknown_buddy" | "not_paired") => {
+                Error::NotAuthenticated("it does not know this program's key".into())
+            }
+            _ => e,
+        });
+    }
+    let r = v.get("result").cloned().unwrap_or(Value::Null);
+    let field = |k: &str| {
+        r.get(k)
+            .and_then(Value::as_str)
+            .and_then(secure::unhex)
+            .unwrap_or_default()
+    };
+    t.companion_eph = field("companion_eph");
+    let sig = field("sig");
+    if t.companion_eph.len() != 32 || !pin.key.verify(&t.companion_message(), &sig) {
+        conn.shutdown();
+        return Err(Error::Impostor);
+    }
+    let Some(shared) = eph.agree(&t.companion_eph) else {
+        conn.shutdown();
+        return Err(Error::Impostor);
+    };
+    let (c2s, s2c) = secure::derive(&shared, &t);
+    let a = Authenticated {
+        phone: pin.phone,
+        key: pin.key,
+    };
+    let guard = secure::note_authenticated(transport, a.clone());
+    Ok((Some((Half::new(&c2s), Half::new(&s2c))), Some((a, guard))))
+}
+
 /// Requests on a [`Session`] from another thread ([`Session::caller`]).
 #[derive(Clone)]
 pub struct Caller(Arc<Wire>);
@@ -597,6 +742,37 @@ impl Session {
         token: &Token,
         client_version: &str,
         timing: Timing,
+    ) -> Result<Session, Error> {
+        Session::open_full(adb, t, token, client_version, timing, true)
+    }
+
+    /// A session without the authenticated exchange, whatever this
+    /// transport's policy says: what a pairing runs on (a companion that
+    /// was reinstalled has no key of this program's yet), and nothing
+    /// else - it is the session as it always was, readable by a listener.
+    pub fn open_unauthenticated(
+        adb: &Adb,
+        t: &Transport,
+        token: &Token,
+        client_version: &str,
+    ) -> Result<Session, Error> {
+        Session::open_full(
+            adb,
+            t,
+            token,
+            client_version,
+            Timing::for_link(buddy_adb::ctl::link_factor(&t.serial)),
+            false,
+        )
+    }
+
+    fn open_full(
+        adb: &Adb,
+        t: &Transport,
+        token: &Token,
+        client_version: &str,
+        timing: Timing,
+        use_policy: bool,
     ) -> Result<Session, Error> {
         let t0 = Instant::now();
         let ctl = Ctl::timeout(HANDSHAKE);
@@ -651,7 +827,20 @@ impl Session {
         if v.get("ok") != Some(&Value::Bool(true)) {
             return Err(remote_error(&v));
         }
-        Session::run(conn, hello, hello_at, timing, t.serial.clone())
+        let (sealed, proven) = if use_policy {
+            authenticate(&mut conn, &hello, &client_nonce, companion_nonce, &t.serial)?
+        } else {
+            (None, None)
+        };
+        Session::run(
+            conn,
+            hello,
+            hello_at,
+            timing,
+            t.serial.clone(),
+            sealed,
+            proven,
+        )
     }
 
     fn run(
@@ -660,13 +849,19 @@ impl Session {
         hello_at: Instant,
         timing: Timing,
         serial: String,
+        sealed: Option<(crate::secure::Half, crate::secure::Half)>,
+        proven: Option<(crate::secure::Authenticated, crate::secure::AuthGuard)>,
     ) -> Result<Session, Error> {
+        let (tx, rx) = match sealed {
+            Some((tx, rx)) => (Some(tx), Some(rx)),
+            None => (None, None),
+        };
         let cancel = Cancel::new();
         let mut reader = conn.try_clone(Ctl::until_cancelled().with_cancel(&cancel))?;
         let wire = Arc::new(Wire {
             writer: Mutex::new(conn),
             pending: Arc::new(Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(3),
+            next_id: AtomicU64::new(if proven.is_some() { 4 } else { 3 }),
             closed: AtomicBool::new(false),
             reason: Mutex::new(None),
             cancel,
@@ -677,6 +872,8 @@ impl Session {
             input_expiry: hello.has(INPUT_EXPIRY_CAPABILITY),
             timing,
             serial,
+            seal: Mutex::new(tx),
+            proven,
             blobs: Mutex::new(Vec::new()),
         });
         let (ev_tx, ev_rx) = bounded(EVENT_QUEUE);
@@ -695,8 +892,10 @@ impl Session {
             std::thread::Builder::new()
                 .name("buddy-companion-reader".into())
                 .spawn(move || {
+                    let mut rx = rx;
                     let end = read_loop(
                         &mut reader,
+                        &mut rx,
                         &wire,
                         &ev_tx,
                         &media_tx,
@@ -754,6 +953,13 @@ impl Session {
     /// (it does not keep the session open: once it ends, calls fail).
     pub fn caller(&self) -> Caller {
         Caller(self.wire.clone())
+    }
+
+    /// Who the companion proved to be in this session (it signed this
+    /// session's transcript with the key pinned for that phone), and that
+    /// everything since went sealed.
+    pub fn authenticated(&self) -> Option<&crate::secure::Authenticated> {
+        self.wire.proven.as_ref().map(|p| &p.0)
     }
 
     /// How long nothing has come from the companion (frames, answers,
@@ -848,6 +1054,7 @@ fn take_share(pool: &AtomicUsize, size: usize) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn read_loop(
     conn: &mut Conn,
+    opener: &mut Option<crate::secure::Half>,
     wire: &Wire,
     events: &Sender<Event>,
     media: &Sender<MediaFrame>,
@@ -859,7 +1066,7 @@ fn read_loop(
     let pending = &wire.pending;
     let reason = &wire.reason;
     loop {
-        let f = match frame::read(conn) {
+        let f = match frame::read_sealed(conn, opener) {
             Ok(Some(f)) => f,
             Ok(None) => return None,
             Err(AdbError::Cancelled) => return Some("closed here".into()),

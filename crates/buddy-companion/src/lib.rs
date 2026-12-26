@@ -12,6 +12,7 @@
 pub mod auth;
 pub mod frame;
 pub mod remote;
+pub mod secure;
 pub mod session;
 pub mod setup;
 

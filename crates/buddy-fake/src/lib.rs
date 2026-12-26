@@ -27,6 +27,7 @@ mod phone;
 pub mod play;
 pub mod pty;
 pub mod screen;
+pub mod secure;
 mod shell;
 mod sync;
 pub mod telephony;
@@ -40,6 +41,7 @@ pub use keyguard::{FakeKeyguard, FakeLock};
 pub use modem::{FakeModem, Reply};
 pub use phone::{FakeCall, FakeLog, FakePackage, FakeSideload, Node, Phone};
 pub use screen::BenchScreen;
+pub use secure::FakeIdentity;
 pub use tools::{FakeBugreport, FakeTools};
 
 pub mod zipw;
@@ -789,6 +791,10 @@ struct LinkModel {
     arrived: Option<Instant>,
     /// The earliest time the wire is free again.
     free: Option<Instant>,
+    /// A clone that only reads (a companion's or a stream's request
+    /// reader): each request pays the round trip here, since the answer's
+    /// writer is another clone that never saw it arrive.
+    read_delay: Duration,
 }
 
 impl LinkModel {
@@ -823,6 +829,27 @@ impl LinkModel {
 }
 
 impl Sock {
+    /// A second handle on the connection for a reader thread or a writer
+    /// thread, on the same link: the same latency and byte rate, and the
+    /// phone's shared wire where there is one. (A plain `try_clone` would
+    /// hand out the raw socket and leave the link model behind.)
+    pub(crate) fn linked_clone(&self, reader: bool) -> io::Result<Sock> {
+        let s = Arc::new((*self.s).try_clone()?);
+        let link = LinkModel {
+            latency: self.link.latency,
+            bps: self.link.bps,
+            shared: self.link.shared.clone(),
+            arrived: None,
+            free: None,
+            read_delay: if reader {
+                self.link.latency
+            } else {
+                Duration::ZERO
+            },
+        };
+        Ok(Sock { s, link })
+    }
+
     fn new(s: Arc<TcpStream>, shared: &Shared) -> Sock {
         let link = LinkModel {
             latency: Duration::from_micros(shared.lat_us.load(Ordering::Relaxed)),
@@ -848,6 +875,9 @@ impl Read for Sock {
             return (&*self.s).read(b);
         }
         let n = (&*self.s).read(b)?;
+        if n > 0 && !self.link.read_delay.is_zero() {
+            thread::sleep(self.link.read_delay);
+        }
         // (every request read starts the latency's clock: on a loopback a
         // read rarely blocks long enough to tell a request from a stream's
         // next piece, and a link with a long round trip has it for every

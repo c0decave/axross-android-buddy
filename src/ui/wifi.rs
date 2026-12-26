@@ -174,6 +174,8 @@ pub struct WifiPanel {
     pub adopt: Option<Adopt>,
     /// The last claimant of a known phone that did not match (said once).
     pub mismatch: Option<String>,
+    /// The transports a companion policy is set for (net-1 N4).
+    policed: HashSet<String>,
     watch: BTreeMap<String, Watch>,
     /// A Wi-Fi phone's signal (dBm) and when it was read.
     pub signal: HashMap<DeviceKey, (Option<i32>, Instant)>,
@@ -216,6 +218,7 @@ impl Default for WifiPanel {
             plain_ack: HashSet::new(),
             adopt: None,
             mismatch: None,
+            policed: HashSet::new(),
             watch: BTreeMap::new(),
             signal: HashMap::new(),
             signal_busy: HashSet::new(),
@@ -1059,8 +1062,67 @@ pub fn logic(app: &mut App) {
             s.unlock.plaintext = p;
         }
     }
+    sync_companion_policy(app);
     watch_tick(app, now);
     signal_tick(app, now);
+}
+
+/// What each network transport's companion sessions are held to (review
+/// net-1 N4): with keys pinned, every wireless transport gets this
+/// program's key and the pins; the phone it is believed to be - by the
+/// serial it claims - must prove its key. A transport whose companion
+/// proved the key of the phone it claims to be becomes verified: a real
+/// authentication, which a serial and a hash of an Android ID are not.
+fn sync_companion_policy(app: &mut App) {
+    use buddy_companion::secure::{self, Pin, Policy, PublicKey};
+    let pins: Vec<Pin> = app
+        .settings
+        .companion_pins
+        .iter()
+        .filter_map(|(phone, p)| {
+            Some(Pin {
+                phone: phone.clone(),
+                key: PublicKey::from_pin_string(p)?,
+            })
+        })
+        .collect();
+    let mut set = HashSet::new();
+    if !pins.is_empty() {
+        crate::companion_key::ensure(&app.jobs);
+        if let Some(key) = crate::companion_key::get() {
+            for e in app.devices.iter().filter(|e| wifi::is_wireless(&e.serial)) {
+                let expect =
+                    hw_serial(app, &e.serial).filter(|h| pins.iter().any(|p| &p.phone == h));
+                secure::set_policy(
+                    &e.serial,
+                    Some(Policy {
+                        key: key.clone(),
+                        pins: pins.clone(),
+                        expect,
+                    }),
+                );
+                set.insert(e.serial.clone());
+            }
+        }
+    }
+    for gone in app.wifi.policed.difference(&set) {
+        secure::set_policy(gone, None);
+    }
+    app.wifi.policed = set;
+    for (serial, o) in app.wifi.origin.iter_mut() {
+        if !o.verified
+            && let Some(a) = secure::authenticated(serial)
+            && o.reached.hw_serial.as_deref() == Some(a.phone.as_str())
+        {
+            o.verified = true;
+        }
+    }
+}
+
+/// Whether the companion on this transport proved its pinned key in its
+/// last session: its channel is encrypted and authenticated.
+pub fn companion_authenticated(serial: &str) -> bool {
+    buddy_companion::secure::authenticated(serial).is_some()
 }
 
 /// What was learnt of a connection goes with it: an origin whose serial

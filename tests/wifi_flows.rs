@@ -1190,3 +1190,209 @@ fn an_impostor_at_the_address_stops_the_automatic_reconnect() {
             .any(|n| n.text.contains("another device answers"))
     );
 }
+
+// --- review net-1 N4: the companion's key proves the phone ------------------------------------------
+
+/// A tcpip phone with a companion that has its own key.
+fn listening_with_companion(
+    f: &FakeServer,
+    serial: &str,
+    c: buddy_fake::FakeCompanion,
+) -> Arc<Mutex<Phone>> {
+    let mut p = Phone::new("Pixel_8").with_companion(c);
+    p.props.insert("ro.serialno".into(), serial.into());
+    let p = Arc::new(Mutex::new(p));
+    let id = f.add(serial, "device", p.clone());
+    Adb::new(Server::new(f.addr).unwrap())
+        .tcpip(
+            &buddy_adb::Transport {
+                serial: serial.into(),
+                transport_id: Some(id),
+            },
+            5555,
+            &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+    p
+}
+
+/// The key file and the policy registry are the process's: the tests that
+/// pair a companion take turns.
+static KEYS: Mutex<()> = Mutex::new(());
+
+/// This program's key, put where the program reads it (as a first run
+/// would have made it), and the phone's companion paired with it - the
+/// number on both screens compared.
+fn paired_companion(f: &FakeServer, serial: &str) -> (String, Arc<Mutex<Phone>>) {
+    use buddy_companion::secure;
+    logs();
+    // (the program reads its key once per process: one key for the binary)
+    static KEY: OnceLock<secure::BuddyKey> = OnceLock::new();
+    let key = KEY.get_or_init(|| {
+        let key = secure::BuddyKey::generate();
+        let path = axross_android_buddy::settings::path().with_file_name("companion-key.pk8");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, secure::hex(key.to_pkcs8())).unwrap();
+        key
+    });
+    let ident = buddy_fake::FakeIdentity::ed25519();
+    let p = listening_with_companion(
+        f,
+        serial,
+        buddy_fake::FakeCompanion {
+            identity: Some(ident.clone()),
+            ..buddy_fake::FakeCompanion::new()
+        },
+    );
+    // pair over a plain session (a cable's, here)
+    let adb = Adb::new(Server::new(f.addr).unwrap());
+    let dev = buddy_device::Device::open(
+        &adb,
+        &buddy_adb::Transport {
+            serial: serial.into(),
+            transport_id: f.transport_of(serial),
+        },
+        &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+    )
+    .unwrap();
+    let trust = buddy_companion::setup::Trust {
+        allow_unpinned: true,
+        allow_debug: false,
+        accept: None,
+    };
+    let inst = buddy_companion::setup::find(&dev, trust).unwrap();
+    let token = buddy_companion::Token::generate();
+    buddy_companion::setup::start(&dev, &inst, &token).unwrap();
+    let s = buddy_companion::setup::connect_unauthenticated(
+        &dev,
+        &inst,
+        &token,
+        "test",
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let offer = secure::pair_begin(&s, key).unwrap();
+    assert_eq!(
+        p.lock().unwrap().companion.as_ref().unwrap().shown_sas,
+        Some(offer.sas.clone())
+    );
+    let pin = secure::pair_confirm(&s, &offer).unwrap();
+    (pin.to_pin_string(), p)
+}
+
+fn test_companion(g: &mut Gui, key: &axross_android_buddy::jobs::DeviceKey) {
+    let dev = g.app.sessions[key].device.clone().unwrap();
+    axross_android_buddy::companion_status::test(
+        &g.app.jobs,
+        key.clone(),
+        dev,
+        buddy_companion::setup::Trust {
+            allow_unpinned: true,
+            allow_debug: false,
+            accept: None,
+        },
+    );
+    g.app.sessions.get_mut(key).unwrap().companion.hello = None;
+    g.until(Duration::from_secs(20), "the test's word", |a| {
+        a.sessions[key].companion.hello.is_some()
+    });
+}
+
+#[test]
+fn a_pinned_key_verifies_the_phone_and_an_impostor_is_refused() {
+    let _k = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let f = FakeServer::start();
+    let (pin, _p) = paired_companion(&f, "R58M12345");
+    let mut g = Gui::new(&f, "n4");
+    g.app
+        .settings
+        .companion_pins
+        .insert("R58M12345".into(), pin);
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(20), "connected", |a| {
+        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    let key = g
+        .app
+        .devices
+        .iter()
+        .find(|e| e.serial == "192.168.1.50:5555")
+        .map(axross_android_buddy::jobs::DeviceKey::of)
+        .unwrap();
+    g.app.selected = Some(key.clone());
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions.get(&key).is_some_and(|s| s.device.is_some())
+    });
+    // the first contact: not verified (nothing to hold it to yet)
+    assert!(!wifi::verified(&g.app, "192.168.1.50:5555"));
+    // the Messages tab's session proves the key, and the transport is
+    // verified while it lives
+    let dev = g.app.sessions[&key].device.clone().unwrap();
+    let jobs = g.app.jobs.clone();
+    {
+        let m = &mut g.app.sessions.get_mut(&key).unwrap().messages;
+        m.allow_unpinned = true;
+        m.start(&jobs, &key, &dev);
+    }
+    g.until(Duration::from_secs(20), "the session", |a| {
+        buddy_companion::secure::authenticated("192.168.1.50:5555").is_some()
+            && a.sessions[&key].messages.connected
+    });
+    g.for_time(Duration::from_millis(300));
+    assert!(
+        wifi::verified(&g.app, "192.168.1.50:5555"),
+        "authenticated by its key"
+    );
+    assert!(wifi::companion_authenticated("192.168.1.50:5555"));
+    // (and it is a sealed session: the phone counts it)
+    let sealed = {
+        let p = _p.lock().unwrap();
+        p.companion.as_ref().unwrap().sealed_sessions
+    };
+    assert!(sealed >= 1, "{sealed}");
+    // the tab that goes through the companion alone asks nothing, though
+    // the adb connection is plaintext
+    assert!(wifi::needs_plain_ack(&g.app, "192.168.1.50:5555"));
+    g.app.sessions.get_mut(&key).unwrap().messages.stop();
+}
+
+#[test]
+fn a_device_that_claims_a_pinned_serial_but_has_no_key_gets_no_companion_session() {
+    let _k = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    let f = FakeServer::start();
+    let (pin, p) = paired_companion(&f, "R58M12345");
+    // the device at the address is another one: same serial, its own key
+    p.lock().unwrap().companion.as_mut().unwrap().identity =
+        Some(buddy_fake::FakeIdentity::ed25519());
+    let mut g = Gui::new(&f, "n4imp");
+    g.app
+        .settings
+        .companion_pins
+        .insert("R58M12345".into(), pin);
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(20), "connected", |a| {
+        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    let key = g
+        .app
+        .devices
+        .iter()
+        .find(|e| e.serial == "192.168.1.50:5555")
+        .map(axross_android_buddy::jobs::DeviceKey::of)
+        .unwrap();
+    g.app.selected = Some(key.clone());
+    g.until(Duration::from_secs(10), "opened", |a| {
+        a.sessions.get(&key).is_some_and(|s| s.device.is_some())
+    });
+    test_companion(&mut g, &key);
+    let r = g.app.sessions[&key].companion.hello.clone().unwrap();
+    assert!(
+        r.as_ref()
+            .is_err_and(|e| e.contains("something else answers")),
+        "{r:?}"
+    );
+    assert!(buddy_companion::secure::authenticated("192.168.1.50:5555").is_none());
+    assert!(!wifi::verified(&g.app, "192.168.1.50:5555"));
+}

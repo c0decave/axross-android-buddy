@@ -87,15 +87,41 @@ fn logs() -> &'static PathBuf {
     })
 }
 
+/// The network this computer is on is the process's (hostnet's override):
+/// the tests that keep to the fakes' LAN share it, the one that moves the
+/// computer elsewhere has it alone.
+static NET: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[allow(dead_code)]
+enum NetGuard {
+    Shared(std::sync::RwLockReadGuard<'static, ()>),
+    Alone(std::sync::RwLockWriteGuard<'static, ()>),
+}
+
 struct Gui {
     ctx: egui::Context,
     app: App,
     frames: u32,
+    _net: NetGuard,
 }
 
 impl Gui {
     fn new(f: &FakeServer, name: &str) -> Gui {
+        Gui::build(f, name, false)
+    }
+
+    /// With the network to itself (it may move the computer).
+    fn alone(f: &FakeServer, name: &str) -> Gui {
+        Gui::build(f, name, true)
+    }
+
+    fn build(f: &FakeServer, name: &str, alone: bool) -> Gui {
         logs();
+        let net = if alone {
+            NetGuard::Alone(NET.write().unwrap_or_else(|e| e.into_inner()))
+        } else {
+            NetGuard::Shared(NET.read().unwrap_or_else(|e| e.into_inner()))
+        };
         // (the fakes' phones are at 192.168.1.x: this computer is on that
         // network, as far as the reconnect's check of a remembered address
         // asks - review wifi F1)
@@ -113,6 +139,7 @@ impl Gui {
             ctx,
             app,
             frames: 0,
+            _net: net,
         };
         for _ in 0..3 {
             g.run();
@@ -472,7 +499,10 @@ fn a_hanging_pairing_never_slows_the_window_and_ends_with_it() {
     // the word still comes)
     assert!(g.app.wifi.busy.is_none());
     g.until(Duration::from_secs(5), "the pairing ended", |a| {
-        a.wifi.status.as_ref().is_some_and(|s| s.0.contains("cancelled"))
+        a.wifi
+            .status
+            .as_ref()
+            .is_some_and(|s| s.0.contains("cancelled"))
     });
 }
 
@@ -632,4 +662,310 @@ fn the_log_holds_no_code_password_or_address() {
     ] {
         assert!(!text.contains(secret), "{secret} in the log");
     }
+}
+
+// --- the wireless review's holes (review wifi F1-F11) --------------------------------------------
+
+/// A phone in `adb tcpip` mode at 192.168.1.50:5555 (the fake's address
+/// for a phone that listens).
+fn listening(f: &FakeServer, serial: &str) -> Arc<Mutex<Phone>> {
+    let p = phone(serial);
+    let id = f.add(serial, "device", p.clone());
+    Adb::new(Server::new(f.addr).unwrap())
+        .tcpip(
+            &buddy_adb::Transport {
+                serial: serial.into(),
+                transport_id: Some(id),
+            },
+            5555,
+            &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+        )
+        .unwrap();
+    p
+}
+
+fn known_tcpip(proof: Option<String>) -> KnownPhone {
+    KnownPhone {
+        serial: "R58M12345".into(),
+        guid: None,
+        model: "Pixel 8".into(),
+        last_addr: Some("192.168.1.50:5555".into()),
+        reconnect: true,
+        tcpip: true,
+        cache_id: None,
+        proof,
+    }
+}
+
+fn connect_known_and_wait(g: &mut Gui, k: &KnownPhone) {
+    g.app.settings.wifi_phones.push(k.clone());
+    wifi::connect_known(&mut g.app, k);
+    g.until(Duration::from_secs(20), "the connect's word", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.is_some()
+    });
+}
+
+#[test]
+fn an_answer_with_no_serial_is_not_the_known_phone() {
+    let f = FakeServer::start();
+    let other = listening(&f, "OTHER0001");
+    // the look-alike says nothing for its serial
+    other
+        .lock()
+        .unwrap()
+        .props
+        .insert("ro.serialno".into(), String::new());
+    let mut g = Gui::new(&f, "emptyserial");
+    connect_known_and_wait(&mut g, &known_tcpip(None));
+    assert!(
+        status(&g.app).contains("another phone"),
+        "{}",
+        status(&g.app)
+    );
+    g.until(Duration::from_secs(5), "let go", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+}
+
+#[test]
+fn a_phone_with_the_right_serial_but_another_android_id_is_not_it() {
+    let f = FakeServer::start();
+    let p = listening(&f, "R58M12345");
+    p.lock().unwrap().android_id = "aaaabbbbccccdddd".into();
+    let mut g = Gui::new(&f, "proof");
+    // remembered with the hash of another Android ID: a look-alike with the
+    // public serial
+    let wrong = axross_android_buddy::wifi::proof_of("1111222233334444");
+    connect_known_and_wait(&mut g, &known_tcpip(wrong));
+    assert!(status(&g.app).contains("Android ID"), "{}", status(&g.app));
+    g.until(Duration::from_secs(5), "let go", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    // the right one: connected, and the proof kept as it was
+    let right = axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd");
+    g.app.settings.wifi_phones.clear();
+    connect_known_and_wait(&mut g, &known_tcpip(right.clone()));
+    g.until(Duration::from_secs(10), "listed", |a| {
+        a.devices
+            .iter()
+            .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+    });
+    assert_eq!(g.app.settings.wifi_phones[0].proof, right);
+}
+
+#[test]
+fn the_first_connect_keeps_the_proof_for_the_next() {
+    let f = FakeServer::start();
+    let p = listening(&f, "R58M12345");
+    p.lock().unwrap().android_id = "aaaabbbbccccdddd".into();
+    let mut g = Gui::new(&f, "firstproof");
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected", |a| {
+        a.wifi.busy.is_none() && !a.settings.wifi_phones.is_empty()
+    });
+    let k = &g.app.settings.wifi_phones[0];
+    assert_eq!(
+        k.proof,
+        axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd")
+    );
+    // (a hash: the ID itself is nowhere in the settings)
+    let json = serde_json::to_string(&g.app.settings).unwrap();
+    assert!(!json.contains("aaaabbbbccccdddd"));
+}
+
+#[test]
+fn an_unauthorized_answer_is_not_the_known_phone_and_keeps_no_address() {
+    let f = FakeServer::start();
+    let p = listening(&f, "R58M12345");
+    f.set_unauthorized(&p, true);
+    let mut g = Gui::new(&f, "unauth");
+    let mut k = known_tcpip(None);
+    k.last_addr = Some("192.168.1.50:5555".into());
+    connect_known_and_wait(&mut g, &k);
+    assert!(
+        status(&g.app).contains("does not accept this computer's key"),
+        "{}",
+        status(&g.app)
+    );
+    assert!(!g.app.wifi.origin.contains_key("192.168.1.50:5555"));
+    g.until(Duration::from_secs(5), "let go", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    // typed by hand (no phone is claimed): listed as waiting for the
+    // phone's question, and no address is kept for a phone nobody knows
+    g.app.settings.wifi_phones.clear();
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected, waiting", |a| {
+        a.wifi.busy.is_none() && a.wifi.status.is_some()
+    });
+    assert!(
+        status(&g.app).contains("Allow USB debugging"),
+        "{}",
+        status(&g.app)
+    );
+    assert!(g.app.settings.wifi_phones.is_empty());
+    assert!(
+        g.app.wifi.origin["192.168.1.50:5555"]
+            .reached
+            .hw_serial
+            .is_none()
+    );
+}
+
+#[test]
+fn a_new_transport_under_an_old_address_does_not_inherit_its_identity() {
+    let f = FakeServer::start();
+    let _p = listening(&f, "R58M12345");
+    let mut g = Gui::new(&f, "reused");
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected", |a| {
+        a.wifi.busy.is_none() && a.wifi.origin.contains_key("192.168.1.50:5555")
+    });
+    // seen under its transport once
+    g.for_time(Duration::from_millis(300));
+    // whatever has that address now is another transport: the old
+    // identity is not its
+    let tid = f.transport_of("192.168.1.50:5555").expect("listed");
+    f.replug(tid);
+    g.until(Duration::from_secs(10), "the origin dropped", |a| {
+        !a.wifi.origin.contains_key("192.168.1.50:5555")
+    });
+}
+
+#[test]
+fn ipv6_transports_connect_and_are_listed() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "[fe80::1]", 37123, phone("R58M12345"));
+    f.set_paired(GUID, true);
+    f.set_auto_connect(false);
+    let mut g = Gui::new(&f, "v6");
+    g.app.wifi.connect_addr = "[fe80::1]:37123".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected over IPv6", |a| {
+        a.wifi.busy.is_none()
+            && a.devices
+                .iter()
+                .any(|e| e.serial == "[fe80::1]:37123" && e.state.usable())
+    });
+    assert!(
+        status(&g.app).starts_with("Connected"),
+        "{}",
+        status(&g.app)
+    );
+    // the ambiguous form and a plus are refused before anything is sent
+    g.app.wifi.connect_addr = "fe80::1:37123".into();
+    wifi::connect_typed(&mut g.app);
+    assert!(
+        status(&g.app).contains("not an IP address"),
+        "{}",
+        status(&g.app)
+    );
+    g.app.wifi.connect_addr = "192.168.1.5:+5".into();
+    wifi::connect_typed(&mut g.app);
+    assert!(
+        status(&g.app).contains("not an IP address"),
+        "{}",
+        status(&g.app)
+    );
+}
+
+#[test]
+fn a_known_phone_is_not_tried_by_itself_on_another_network() {
+    let f = FakeServer::start();
+    let _p = listening(&f, "R58M12345");
+    let mut g = Gui::alone(&f, "elsewhere");
+    g.until(Duration::from_secs(10), "the USB phone opened", |a| {
+        a.selected
+            .as_ref()
+            .and_then(|k| a.sessions.get(k))
+            .is_some_and(|s| s.device.is_some())
+    });
+    // connected once over the network (remembered, watched)
+    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
+    wifi::connect_typed(&mut g.app);
+    g.until(Duration::from_secs(15), "connected", |a| {
+        a.wifi.busy.is_none() && a.wifi.wanted("R58M12345")
+    });
+    // this computer moves to another network; the phone's link drops
+    let mut elsewhere = lan();
+    elsewhere.routes[0].dest = "10.7.7.0".parse().unwrap();
+    axross_android_buddy::hostnet::set_override(Some(elsewhere));
+    // (from a thread of its own: the window's thread never calls the server)
+    let addr = f.addr;
+    std::thread::spawn(move || {
+        Adb::new(Server::new(addr).unwrap())
+            .disconnect(
+                "192.168.1.50:5555",
+                &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
+            )
+            .unwrap();
+    })
+    .join()
+    .unwrap();
+    g.until(Duration::from_secs(10), "the link gone", |a| {
+        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
+    });
+    let n = g.app.wifi.tries("R58M12345");
+    g.for_time(Duration::from_secs(4));
+    assert!(g.app.wifi.tries("R58M12345") > n, "it is tried");
+    assert!(
+        !g.listed("192.168.1.50:5555"),
+        "a remembered address on another network is never tried by itself"
+    );
+    // back on its network: found again
+    axross_android_buddy::hostnet::set_override(Some(lan()));
+    g.until(
+        Duration::from_secs(40),
+        "reconnected on its own network",
+        |a| {
+            a.devices
+                .iter()
+                .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+        },
+    );
+}
+
+#[test]
+fn a_qr_code_expires_and_a_public_address_is_not_paired_with() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "8.8.8.8", 37123, phone("R58M12345"));
+    let mut g = Gui::new(&f, "qrexpiry");
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Qr;
+    g.until(Duration::from_secs(5), "a QR code and mDNS", |a| {
+        a.wifi.qr.is_some() && matches!(a.wifi.mdns, Some(Ok(MdnsStatus::Available(_))))
+    });
+    let (name, pw) = {
+        let q = g.app.wifi.qr.as_ref().unwrap();
+        (q.name.clone(), q.password.expose().to_owned())
+    };
+    // the phone that scanned it is announced from a public address: nothing
+    // is paired with it
+    f.qr_scanned(GUID, 42001, &name, &pw);
+    g.for_time(Duration::from_millis(2500));
+    assert!(!f.is_paired(GUID));
+    assert!(g.app.wifi.busy.is_none());
+    // nobody scanned for three minutes: a new code
+    g.app.wifi.qr.as_mut().unwrap().made = Instant::now() - Duration::from_secs(200);
+    g.frame();
+    let again = g.app.wifi.qr.as_ref().unwrap();
+    assert_ne!(again.name, name);
+    assert!(status(&g.app).contains("expired"), "{}", status(&g.app));
+}
+
+#[test]
+fn closing_the_window_clears_what_it_waited_for() {
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "192.168.1.20", 37123, phone("R58M12345"));
+    let mut g = Gui::new(&f, "closeclear");
+    wifi::open(&mut g.app);
+    g.until(Duration::from_secs(5), "the server's services", |a| {
+        a.wifi.mdns.is_some()
+    });
+    wifi::close(&mut g.app, &g.ctx.clone());
+    assert!(g.app.wifi.mdns.is_none() && g.app.wifi.services.is_empty());
+    assert!(g.app.wifi.busy.is_none());
 }

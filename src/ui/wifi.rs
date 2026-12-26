@@ -119,6 +119,13 @@ pub struct WifiPanel {
     pub disconnecting: BTreeSet<String>,
     /// The pairing running (closing the window cancels it).
     pair_cancel: Option<Cancel>,
+    /// What connects, the `adb tcpip` switch and the reconnects of this
+    /// opening of the window run under: closing the window cancels it.
+    jobs_cancel: Cancel,
+    /// The reconnect tries in flight: they go on with the window closed
+    /// (the phone's own switch decides), and end when the user lets a
+    /// phone go.
+    reconnect_cancel: Cancel,
 }
 
 impl Default for WifiPanel {
@@ -147,6 +154,8 @@ impl Default for WifiPanel {
             signal_busy: HashSet::new(),
             disconnecting: BTreeSet::new(),
             pair_cancel: None,
+            jobs_cancel: Cancel::new(),
+            reconnect_cancel: Cancel::new(),
         }
     }
 }
@@ -183,6 +192,9 @@ impl WifiPanel {
 
 /// Opens the window (and the mDNS follower).
 pub fn open(app: &mut App) {
+    if !app.wifi.open {
+        app.wifi.jobs_cancel = Cancel::new();
+    }
     app.wifi.open = true;
 }
 
@@ -197,6 +209,14 @@ pub fn close(app: &mut App, ctx: &egui::Context) {
     if let Some(c) = p.pair_cancel.take() {
         c.cancel();
     }
+    // (what was started under the window ends with it, and what it was
+    // waiting for is not waited for: the event of a cancelled job may not
+    // come - review wifi F9; the server's lists go stale with the window)
+    p.jobs_cancel.cancel();
+    p.busy = None;
+    p.qr_pairing = None;
+    p.services.clear();
+    p.mdns = None;
     wipe(&mut p.pair_code);
     ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(code_id()));
 }
@@ -354,7 +374,12 @@ pub fn event(app: &mut App, ev: WifiEvent) {
                     app.wifi.services = v;
                     app.wifi.services_error = None;
                 }
-                Err(e) => app.wifi.services_error = Some(e),
+                Err(e) => {
+                    // (a list that could not be read is not the last good
+                    // one - review wifi F11)
+                    app.wifi.services.clear();
+                    app.wifi.services_error = Some(e);
+                }
             }
         }
         WifiEvent::Paired { seq, result } => {
@@ -555,7 +580,16 @@ pub fn connect_typed(app: &mut App) {
             let seq = app.wifi.next_seq();
             app.wifi.busy = Some((seq, "Connecting…".into(), Instant::now()));
             app.wifi.status = None;
-            wifi::connect(&app.jobs, app.adb.clone(), seq, a, None, None, None);
+            wifi::connect(
+                &app.jobs,
+                app.adb.clone(),
+                seq,
+                a,
+                None,
+                None,
+                None,
+                app.wifi.jobs_cancel.clone(),
+            );
         }
         Err(e) => said(app, e, true),
     }
@@ -588,6 +622,7 @@ pub fn connect_known(app: &mut App, k: &KnownPhone) {
         Some(k.serial.clone()),
         k.guid.clone(),
         k.proof.clone(),
+        app.wifi.jobs_cancel.clone(),
     );
 }
 
@@ -603,7 +638,14 @@ pub fn switch_tcpip(app: &mut App) {
         Instant::now(),
     ));
     app.wifi.status = None;
-    wifi::tcpip(&app.jobs, app.adb.clone(), seq, k, app.wifi.tcpip_port);
+    wifi::tcpip(
+        &app.jobs,
+        app.adb.clone(),
+        seq,
+        k,
+        app.wifi.tcpip_port,
+        app.wifi.jobs_cancel.clone(),
+    );
 }
 
 fn name(r: &Reached) -> String {
@@ -644,14 +686,28 @@ pub fn logic(app: &mut App) {
     {
         new_qr(app);
     }
-    // the phone scanned the code: its pairing service has our name
+    // a code nobody scanned for a while is replaced: its password is not
+    // left on screen for good (review wifi F11)
+    if app.wifi.open
+        && app.wifi.qr_pairing.is_none()
+        && app
+            .wifi
+            .qr
+            .as_ref()
+            .is_some_and(|q| now.saturating_duration_since(q.made) >= wifi::QR_LIFETIME)
+    {
+        new_qr(app);
+        said(app, "The QR code expired (after three minutes): this is a new one.", false);
+    }
+    // the phone scanned the code: its pairing service has our name (and an
+    // address a phone on a local network can have)
     if let Some(q) = &app.wifi.qr
         && app.wifi.qr_pairing.is_none()
-        && let Some(s) = app
-            .wifi
-            .services
-            .iter()
-            .find(|s| s.kind == ServiceKind::Pairing && s.name == q.name)
+        && let Some(s) = app.wifi.services.iter().find(|s| {
+            s.kind == ServiceKind::Pairing
+                && s.name == q.name
+                && wifi::plausible_peer(s.addr.ip())
+        })
     {
         let (addr, code, name) = (s.addr.to_string(), q.password.clone(), q.name.clone());
         let seq = app.wifi.next_seq();
@@ -703,6 +759,10 @@ fn expire_origins(app: &mut App, now: Instant) {
 /// reconnected, with the reconnect pauses of the live view (0.5 s growing
 /// to 15 s), while the window is open.
 fn watch_tick(app: &mut App, now: Instant) {
+    // (while the program's window is open and the phone's "Reconnect when
+    // it drops" is on - the user's choice per phone; a retry cap below, and
+    // a remembered address only where this computer is on its network:
+    // wifi::reconnect_now - review wifi F6)
     let mut present: HashSet<String> = HashSet::new();
     for e in &app.devices {
         if e.state != DeviceState::Offline
@@ -713,6 +773,7 @@ fn watch_tick(app: &mut App, now: Instant) {
     }
     let known: Vec<KnownPhone> = app.settings.wifi_phones.clone();
     let mut start = Vec::new();
+    let mut gave_up: Vec<KnownPhone> = Vec::new();
     for k in &known {
         let id = k.id();
         let w = app.wifi.watch.entry(id.clone()).or_insert_with(Watch::new);
@@ -737,6 +798,12 @@ fn watch_tick(app: &mut App, now: Instant) {
                 app.ctx.request_repaint_after(d);
                 start.push((None, k.clone()));
             }
+            Some(t) if now >= t && w.tries >= wifi::MAX_RECONNECT_TRIES => {
+                // (enough: the user decides from here)
+                w.wanted = false;
+                w.next = None;
+                gave_up.push(k.clone());
+            }
             Some(t) if now >= t => {
                 w.inflight = true;
                 w.tries += 1;
@@ -744,6 +811,16 @@ fn watch_tick(app: &mut App, now: Instant) {
             }
             Some(t) => app.ctx.request_repaint_after(t - now),
         }
+    }
+    for k in gave_up {
+        app.conn_log.push(
+            None,
+            format!(
+                "{}: not reconnected after {} tries - not trying any more (Known phones → Connect)",
+                if k.model.is_empty() { "a phone" } else { &k.model },
+                wifi::MAX_RECONNECT_TRIES
+            ),
+        );
     }
     for (go, k) in start {
         match go {
@@ -758,7 +835,12 @@ fn watch_tick(app: &mut App, now: Instant) {
                     }
                 ),
             ),
-            Some(()) => wifi::reconnect(&app.jobs, app.adb.clone(), k),
+            Some(()) => wifi::reconnect(
+                &app.jobs,
+                app.adb.clone(),
+                k,
+                app.wifi.reconnect_cancel.clone(),
+            ),
         }
     }
 }
@@ -876,6 +958,9 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
 
 /// Applies a row's action.
 pub fn row_action(app: &mut App, a: RowAction) {
+    // (a reconnect in flight must not bring back what the user lets go)
+    app.wifi.reconnect_cancel.cancel();
+    app.wifi.reconnect_cancel = Cancel::new();
     match a {
         RowAction::Disconnect(serial) => {
             let entry = app.devices.iter().find(|e| e.serial == serial).cloned();
@@ -949,10 +1034,18 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 });
             ui.separator();
             if let Some((_, what, since)) = &app.wifi.busy {
+                let cancellable = app.wifi.pair_cancel.is_some();
+                let mut cancel = false;
                 ui.horizontal(|ui| {
                     super::delayed_spinner(ui, Some(*since));
                     ui.label(what.as_str());
+                    if cancellable && ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
                 });
+                if cancel && let Some(c) = &app.wifi.pair_cancel {
+                    c.cancel();
+                }
             }
             if let Some((t, err)) = &app.wifi.status {
                 if *err {
@@ -1154,7 +1247,7 @@ pub fn start_code_pairing(app: &mut App, ctx: &egui::Context) {
 fn known_tab(app: &mut App, ui: &mut Ui) {
     steps(
         ui,
-        "Phones this computer was connected to over Wi-Fi. They are remembered by their own ID (never by a code or password); a phone that drops is reconnected while this window is open, wherever its address is now.",
+        "Phones this computer was connected to over Wi-Fi. They are remembered by their own ID (never by a code or password); a phone that drops is reconnected while buddy is open (twenty tries, then it is left to you), wherever its address is now - an address remembered from another network is never tried by itself.",
     );
     mdns_note(app, ui);
     let known = app.settings.wifi_phones.clone();
@@ -1298,6 +1391,7 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                         hint,
                         Some(s.name.clone()),
                         None,
+                        app.wifi.jobs_cancel.clone(),
                     );
                 }
             });

@@ -37,8 +37,34 @@ pub const LISTED_WITHIN: Duration = Duration::from_secs(8);
 pub const MDNS_EVERY: Duration = Duration::from_secs(2);
 /// A Wi-Fi phone's signal is read this often.
 pub const SIGNAL_EVERY: Duration = Duration::from_secs(30);
-/// After `tcpip:` adbd restarts: the connect is tried for this long.
+/// After `tcpip:` adbd restarts: the connect is tried for this long (each
+/// try gets what is left of it, never more).
 pub const TCPIP_WITHIN: Duration = Duration::from_secs(15);
+/// A known phone is reconnected by itself this many times after a drop;
+/// then it is left to the user (review wifi F6).
+pub const MAX_RECONNECT_TRIES: u32 = 20;
+/// A QR code is shown for this long (the password serves one pairing, and
+/// is not left on screen for good).
+pub const QR_LIFETIME: Duration = Duration::from_secs(180);
+
+/// Whether an address could be a phone on a local network: private,
+/// link-local, shared (carrier-grade NAT, as VPN overlays use) or loopback.
+/// A pairing service announced from a public address is not one this
+/// computer pairs with (review wifi F11).
+pub fn plausible_peer(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(a) => {
+            a.is_private()
+                || a.is_link_local()
+                || a.is_loopback()
+                || (a.octets()[0] == 100 && (64..128).contains(&a.octets()[1]))
+        }
+        std::net::IpAddr::V6(a) => {
+            let s = a.segments();
+            a.is_loopback() || (s[0] & 0xffc0) == 0xfe80 || (s[0] & 0xfe00) == 0xfc00
+        }
+    }
+}
 
 /// A phone this computer was connected to over Wi-Fi (settings.json).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +147,12 @@ impl std::fmt::Debug for QrPairing {
 /// QR code" reads (the Wi-Fi QR format, type ADB). Name and password are
 /// letters, digits and dashes only: nothing to escape.
 pub fn qr_payload(name: &str, password: &Secret) -> String {
+    // (nothing to escape as long as both are letters, digits and dashes -
+    // the Wi-Fi QR format's separators would otherwise need a backslash)
+    debug_assert!(
+        name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && password.expose().bytes().all(|c| c.is_ascii_alphanumeric())
+    );
     format!("WIFI:T:ADB;S:{name};P:{};;", password.expose())
 }
 
@@ -313,7 +345,7 @@ pub fn start_mdns(jobs: &Jobs, adb: Adb, cancel: Cancel) {
 /// connects: the server's own mDNS connect is waited for, else the connect
 /// service with the GUID is looked up and connected.
 pub fn pair(jobs: &Jobs, adb: Adb, seq: u64, code: Secret, addr: String, cancel: Cancel) {
-    jobs.spawn("wifi-pair", move |jobs| {
+    jobs.spawn_or("wifi-pair", move |jobs| {
         log::info!("wifi: pairing with {}", masked(&addr));
         let ctl = Ctl::timeout(PAIR_DEADLINE).with_cancel(&cancel);
         let result = adb
@@ -334,6 +366,13 @@ pub fn pair(jobs: &Jobs, adb: Adb, seq: u64, code: Secret, addr: String, cancel:
             Err(e) => log::info!("wifi: pairing failed: {e}"),
         }
         send(jobs, WifiEvent::Paired { seq, result }, None);
+    }, move |jobs| {
+        // (a job that panicked: the window is not left waiting for it -
+        // review wifi F9)
+        jobs.post(Event::Wifi(WifiEvent::Paired {
+            seq,
+            result: Err("the pairing ended by an internal error".into()),
+        }));
     });
 }
 
@@ -436,10 +475,10 @@ pub fn connect(
     expect: Option<String>,
     guid: Option<String>,
     proof: Option<String>,
+    cancel: Cancel,
 ) {
-    jobs.spawn("wifi-connect", move |jobs| {
+    jobs.spawn_or("wifi-connect", move |jobs| {
         log::info!("wifi: connecting to {}", masked(&addr));
-        let cancel = Cancel::new();
         let result = connect_checked(
             &adb,
             &addr,
@@ -452,6 +491,11 @@ pub fn connect(
             log::info!("wifi: not connected: {e}");
         }
         send(jobs, WifiEvent::Connected { seq, result }, None);
+    }, move |jobs| {
+        jobs.post(Event::Wifi(WifiEvent::Connected {
+            seq,
+            result: Err("the connect ended by an internal error".into()),
+        }));
     });
 }
 
@@ -468,11 +512,25 @@ pub fn connect_checked(
     cancel: &Cancel,
     proof: Option<&str>,
 ) -> Result<Reached, String> {
+    connect_checked_within(adb, addr, expect, guid, cancel, proof, CONNECT_DEADLINE)
+}
+
+/// [`connect_checked`] with the time the connect itself may take.
+// gui-worker: called from wifi jobs only
+pub fn connect_checked_within(
+    adb: &Adb,
+    addr: &str,
+    expect: Option<&str>,
+    guid: Option<&str>,
+    cancel: &Cancel,
+    proof: Option<&str>,
+    deadline: Duration,
+) -> Result<Reached, String> {
     // (the address in its normal form: what the server lists and what
     // `host:connect` takes - review wifi F7)
     let addr = buddy_adb::wifi::parse_addr(addr).map_or_else(|| addr.to_owned(), |a| a.to_string());
     let addr = addr.as_str();
-    let ctl = Ctl::timeout(CONNECT_DEADLINE).with_cancel(cancel);
+    let ctl = Ctl::timeout(deadline).with_cancel(cancel);
     // (a transport adb keeps for it but lost - offline - goes first: a
     // connect would only say "already connected")
     if let Ok(list) = adb.devices(&ctl)
@@ -606,24 +664,29 @@ fn reached(
 
 /// Lets a network phone go (`host:disconnect:<serial>`).
 pub fn disconnect(jobs: &Jobs, adb: Adb, serial: String) {
-    jobs.spawn("wifi-disconnect", move |jobs| {
+    let aborted = serial.clone();
+    jobs.spawn_or("wifi-disconnect", move |jobs| {
         log::info!("wifi: disconnecting {}", masked(&serial));
         let result = adb
             .disconnect(&serial, &Ctl::timeout(Duration::from_secs(10)))
             .map_err(|e| e.to_string());
         send(jobs, WifiEvent::Disconnected { serial, result }, None);
+    }, move |jobs| {
+        jobs.post(Event::Wifi(WifiEvent::Disconnected {
+            serial: aborted,
+            result: Err("ended by an internal error".into()),
+        }));
     });
 }
 
 /// A known phone again: by its GUID's connect service where the server's
 /// mDNS sees it (wherever its address is now), else at its last address -
 /// and checked to be that phone either way.
-pub fn reconnect(jobs: &Jobs, adb: Adb, known: KnownPhone) {
+pub fn reconnect(jobs: &Jobs, adb: Adb, known: KnownPhone, cancel: Cancel) {
     let aborted_id = known.id();
     jobs.spawn_or(
         "wifi-reconnect",
         move |jobs| {
-            let cancel = Cancel::new();
             let id = known.id();
             let result = reconnect_now(&adb, &known, &cancel);
             match &result {
@@ -719,23 +782,28 @@ fn reconnect_now(adb: &Adb, k: &KnownPhone, cancel: &Cancel) -> Result<Reached, 
 
 /// The classic `adb tcpip` for a phone on USB: its Wi-Fi address read,
 /// `tcpip:<port>`, then connected (adbd restarts first).
-pub fn tcpip(jobs: &Jobs, adb: Adb, seq: u64, key: DeviceKey, port: u16) {
-    jobs.spawn("wifi-tcpip", move |jobs| {
-        let result = tcpip_now(&adb, &key, port);
+pub fn tcpip(jobs: &Jobs, adb: Adb, seq: u64, key: DeviceKey, port: u16, cancel: Cancel) {
+    jobs.spawn_or("wifi-tcpip", move |jobs| {
+        let result = tcpip_now(&adb, &key, port, &cancel);
         if let Err(e) = &result {
             log::info!("wifi: adb tcpip not done: {e}");
         }
         send(jobs, WifiEvent::Tcpip { seq, result }, None);
+    }, move |jobs| {
+        jobs.post(Event::Wifi(WifiEvent::Tcpip {
+            seq,
+            result: Err("the switch ended by an internal error".into()),
+        }));
     });
 }
 
 // gui-worker: called from the wifi-tcpip job only
-fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16) -> Result<Reached, String> {
+fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16, cancel: &Cancel) -> Result<Reached, String> {
     let t = Transport {
         serial: key.serial.clone(),
         transport_id: key.transport_id,
     };
-    let ctl = Ctl::timeout(Duration::from_secs(10));
+    let ctl = Ctl::timeout(Duration::from_secs(10)).with_cancel(cancel);
     let dev = Device::open(adb, &t, &ctl).map_err(|e| e.to_string())?;
     let hw = buddy_device::info::props(&dev, &["ro.serialno"])
         .map_err(|e| e.to_string())?
@@ -744,6 +812,15 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16) -> Result<Reached, String> {
     // (read over the cable, which is the user's own: what the network
     // phone has to give back)
     let proof = dev.android_id.as_deref().and_then(proof_of);
+    let hw = hw.trim().to_owned();
+    // (a phone that gives neither cannot be told apart from another device
+    // on the network afterwards: the switch is not made - review wifi F10)
+    if hw.is_empty() && proof.is_none() {
+        return Err(
+            "this phone reports neither a serial number nor an Android ID, so it could not be told apart from another device on the network afterwards: use Wireless debugging (pairing) instead"
+                .into(),
+        );
+    }
     let ip = buddy_device::wifi::ip(&dev, &ctl)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| {
@@ -757,20 +834,25 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16) -> Result<Reached, String> {
         masked(&addr)
     );
     adb.tcpip(&t, port, &ctl).map_err(|e| e.to_string())?;
-    // (adbd restarts: the port answers after a moment)
+    // (adbd restarts: the port answers after a moment; each try gets what
+    // is left of the time, and a cancel ends the loop)
     let started = Instant::now();
-    let cancel = Cancel::new();
     loop {
-        match connect_checked(
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let left = TCPIP_WITHIN.saturating_sub(started.elapsed());
+        match connect_checked_within(
             adb,
             &addr,
-            Some(hw.trim()),
+            (!hw.is_empty()).then_some(hw.as_str()),
             None,
-            &cancel,
+            cancel,
             proof.as_deref(),
+            left.clamp(Duration::from_secs(2), CONNECT_DEADLINE),
         ) {
             Ok(r) => return Ok(r),
-            Err(e) if started.elapsed() > TCPIP_WITHIN => {
+            Err(e) if started.elapsed() >= TCPIP_WITHIN => {
                 return Err(format!("switched to TCP, but {addr} did not answer: {e}"));
             }
             Err(_) => std::thread::sleep(Duration::from_millis(500)),
@@ -781,7 +863,8 @@ fn tcpip_now(adb: &Adb, key: &DeviceKey, port: u16) -> Result<Reached, String> {
 /// `usb:` on a phone in `adb tcpip` mode (sent over its network transport
 /// or its USB one): adbd stops listening on the network.
 pub fn back_to_usb(jobs: &Jobs, adb: Adb, key: DeviceKey) {
-    jobs.spawn("wifi-usb", move |jobs| {
+    let aborted = key.serial.clone();
+    jobs.spawn_or("wifi-usb", move |jobs| {
         let t = Transport {
             serial: key.serial.clone(),
             transport_id: key.transport_id,
@@ -800,6 +883,11 @@ pub fn back_to_usb(jobs: &Jobs, adb: Adb, key: DeviceKey) {
             },
             None,
         );
+    }, move |jobs| {
+        jobs.post(Event::Wifi(WifiEvent::Usb {
+            serial: aborted,
+            result: Err("ended by an internal error".into()),
+        }));
     });
 }
 
@@ -942,6 +1030,16 @@ mod tests {
         assert!(k.valid());
         k.proof = Some("not a hash".into());
         assert!(!k.valid());
+    }
+
+    #[test]
+    fn peers_are_local_ones() {
+        for ok in ["192.168.1.20", "10.1.2.3", "172.20.10.2", "169.254.3.4", "127.0.0.1", "100.64.0.9", "fe80::1", "fd12::1", "::1"] {
+            assert!(plausible_peer(ok.parse().unwrap()), "{ok}");
+        }
+        for no in ["8.8.8.8", "93.184.216.34", "100.128.0.1", "2001:db8::1"] {
+            assert!(!plausible_peer(no.parse().unwrap()), "{no}");
+        }
     }
 
     #[test]

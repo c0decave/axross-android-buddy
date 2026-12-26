@@ -36,6 +36,26 @@ fn thread_cpu() -> Duration {
     Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
 }
 
+/// This computer on 192.168.1.0/24 (what the reconnect asks of it).
+fn lan() -> axross_android_buddy::hostnet::Snapshot {
+    use axross_android_buddy::hostnet::{Iface, IfaceKind, Route, Snapshot};
+    Snapshot {
+        ifaces: vec![Iface {
+            name: "wlan0".into(),
+            label: String::new(),
+            kind: IfaceKind::Wifi,
+            addrs: vec![],
+            gateway_serves: false,
+        }],
+        routes: vec![Route {
+            iface: "wlan0".into(),
+            dest: "192.168.1.0".parse().unwrap(),
+            prefix: 24,
+            gateway: None,
+        }],
+    }
+}
+
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::var_os("TMPDIR")
         .map(PathBuf::from)
@@ -76,6 +96,10 @@ struct Gui {
 impl Gui {
     fn new(f: &FakeServer, name: &str) -> Gui {
         logs();
+        // (the fakes' phones are at 192.168.1.x: this computer is on that
+        // network, as far as the reconnect's check of a remembered address
+        // asks - review wifi F1)
+        axross_android_buddy::hostnet::set_override(Some(lan()));
         let ctx = egui::Context::default();
         let home = tmp(name);
         let mut app = App::with_settings(
@@ -444,10 +468,12 @@ fn a_hanging_pairing_never_slows_the_window_and_ends_with_it() {
     assert!(g.app.wifi.busy.is_some());
     // closing the window cancels it
     wifi::close(&mut g.app, &g.ctx.clone());
+    // (the window does not wait for the job's word: busy is gone at once;
+    // the word still comes)
+    assert!(g.app.wifi.busy.is_none());
     g.until(Duration::from_secs(5), "the pairing ended", |a| {
-        a.wifi.busy.is_none()
+        a.wifi.status.as_ref().is_some_and(|s| s.0.contains("cancelled"))
     });
-    assert!(status(&g.app).contains("cancelled"), "{}", status(&g.app));
 }
 
 #[test]

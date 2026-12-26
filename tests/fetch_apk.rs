@@ -1066,11 +1066,34 @@ fn an_install_that_ignores_the_taps_asks_the_user() {
         pl.apps.insert(APP.into(), StoreApp::free(apks));
         pl.ignore_taps = true;
     });
-    let h = user_taps_when(&t, Duration::from_millis(250), |p| p.taps.len() >= 3);
+    // (the user taps once buddy has ASKED, not after a fixed time since
+    // the third tap: on a slow runner the asking comes late)
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let h = {
+        let asked = asked.clone();
+        let phone = t.f.phone(t.id);
+        std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < end {
+                if asked.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    phone.lock().unwrap().play.as_mut().unwrap().user_install();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        })
+    };
     let mut req = t.req(&[APP]);
     req.manual_fallback = true;
     req.timing.manual_wait = Duration::from_secs(3);
-    let (r, evs) = t.run(&req, &Cancel::new());
+    let mut evs = Vec::new();
+    let r = fetchapk::run(&t.dev, &req, &Cancel::new(), &mut |e| {
+        if matches!(e, FetchEv::Manual(_)) {
+            asked.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        evs.push(e)
+    });
     h.join().unwrap();
     assert!(r[0].is_ok(), "{}", say(&r[0]));
     assert!(
@@ -1379,8 +1402,8 @@ fn only_the_same_button_is_tapped_again() {
     let t = setup("FETCHH2B", store_phone("en"));
     put(&t, APP, StoreApp::free(t.apks(APP, 4, &[])));
     t.play(|p| p.ignore_taps = true);
-    let mut req = t.req(&[APP]);
-    req.timing.install_wait = Duration::from_millis(900);
+    let req = t.req(&[APP]);
+    // (ends by itself after the third tap: no deadline races it)
     let r = t.one(&req);
     assert!(r.is_err());
     t.play(|p| {

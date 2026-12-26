@@ -206,6 +206,37 @@ impl std::fmt::Display for FetchError {
     }
 }
 
+/// Why a look at the phone (a window or activity dump, a screen dump)
+/// gave nothing: the phone's command failed (`Adb`: a cancel or a lost
+/// connection is never evidence about the phone's state), or its text was
+/// not understood (`Text`: a domain conclusion, no proof).
+#[derive(Debug)]
+enum ReadErr {
+    Adb(AdbError),
+    Text(String),
+}
+
+impl std::fmt::Display for ReadErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReadErr::Adb(e) => write!(f, "{e}"),
+            ReadErr::Text(t) => f.write_str(t),
+        }
+    }
+}
+
+impl From<AdbError> for ReadErr {
+    fn from(e: AdbError) -> ReadErr {
+        ReadErr::Adb(e)
+    }
+}
+
+impl From<String> for ReadErr {
+    fn from(e: String) -> ReadErr {
+        ReadErr::Text(e)
+    }
+}
+
 impl From<AdbError> for FetchError {
     fn from(e: AdbError) -> FetchError {
         match e {
@@ -1005,6 +1036,7 @@ fn snapshot(
             }
             Ok(None) => prev = None,
             Err(AdbError::Cancelled) => return Err(AdbError::Cancelled),
+            Err(e) if e.is_connection() => return Err(e),
             Err(_) => prev = None,
         }
         if attempt < 2 {
@@ -1081,6 +1113,8 @@ enum Proof {
     Stop(Stop),
     /// Not proved (why): nothing is tapped.
     Not(String),
+    /// The look itself failed (a cancel, a lost connection): the job ends.
+    Abort(FetchError),
 }
 
 /// What [`Flow::prove`] looks for.
@@ -1227,7 +1261,7 @@ impl Flow<'_> {
     /// dump's text goes to the log or to an error: it can hold the
     /// account's name or address.
     // gui-worker: the fetch job
-    fn dump(&self, tag: &str) -> Result<Vec<UiNode>, String> {
+    fn dump(&self, tag: &str) -> Result<Vec<UiNode>, ReadErr> {
         let (xml, nodes) = self.dump_raw()?;
         // (kept only when it is the store's screen: the launcher's, the
         // lock screen's and any other app's is never written down)
@@ -1240,29 +1274,26 @@ impl Flow<'_> {
     /// A dump, parsed, never saved (the home screen's before the store's
     /// page is up, for one).
     // gui-worker: the fetch job
-    fn dump_raw(&self) -> Result<(String, Vec<UiNode>), String> {
+    fn dump_raw(&self) -> Result<(String, Vec<UiNode>), ReadErr> {
         let c = Cmd::new("uiautomator")
             .lit("dump")
             .lit(DUMP_FILE)
             .then(Cmd::new("cat").lit(DUMP_FILE))
             .then(Cmd::new("rm").lit("-f").lit(DUMP_FILE));
-        let out = self
-            .dev
-            .run(
-                &c,
-                &Ctl::timeout(Duration::from_secs(25)).with_cancel(self.cancel),
-            )
-            .map_err(|e| e.to_string())?;
+        let out = self.dev.run(
+            &c,
+            &Ctl::timeout(Duration::from_secs(25)).with_cancel(self.cancel),
+        )?;
         let t = out.stdout_text();
         let Some(at) = t.find("<?xml").or_else(|| t.find("<hierarchy")) else {
             let why = format!("{t} {}", String::from_utf8_lossy(&out.stderr)).to_lowercase();
-            return Err(if why.contains("idle state") {
+            return Err(ReadErr::Text(if why.contains("idle state") {
                 "uiautomator could not get an idle state (the screen keeps changing)".into()
             } else if why.contains("null root") {
                 "uiautomator found no screen (null root node)".into()
             } else {
                 format!("no screen dump came back ({} bytes)", t.len())
-            });
+            }));
         };
         Ok((t[at..].to_owned(), playstore::parse_dump(&t[at..])))
     }
@@ -1305,13 +1336,20 @@ impl Flow<'_> {
     /// (several resumed activities, several focused windows) is recorded
     /// in `unreadable`: no proof.
     // gui-worker: the fetch job
-    fn foreground(&self) -> Result<playstore::Foreground, String> {
+    fn foreground(&self) -> Result<playstore::Foreground, ReadErr> {
         let act = self
             .text(&Cmd::new("dumpsys").lit("activity").lit("activities"))
-            .map_err(|e| format!("the front activity could not be read ({e})"))?;
+            .map_err(|e| match e {
+                AdbError::Cancelled => ReadErr::Adb(e),
+                e if e.is_connection() => ReadErr::Adb(e),
+                e => ReadErr::Text(format!("the front activity could not be read ({e})")),
+            })?;
         let win = self
             .text(&Cmd::new("dumpsys").lit("window").lit("windows"))
-            .map_err(|e| format!("the focused window could not be read ({e})"))?;
+            .map_err(|e| match e {
+                e if e == AdbError::Cancelled || e.is_connection() => ReadErr::Adb(e),
+                e => ReadErr::Text(format!("the focused window could not be read ({e})")),
+            })?;
         let mut fg = playstore::Foreground::default();
         match playstore::parse_resumed_full(&act) {
             Ok(r) => {
@@ -1336,11 +1374,30 @@ impl Flow<'_> {
     /// The focused window now, right before and right after a tap:
     /// (user, package).
     // gui-worker: the fetch job
-    fn focus_now(&self) -> Result<(Option<u32>, String), String> {
+    fn focus_now(&self) -> Result<(Option<u32>, String), ReadErr> {
         let win = self
             .text(&Cmd::new("dumpsys").lit("window").lit("windows"))
-            .map_err(|e| format!("the focused window could not be read ({e})"))?;
-        playstore::parse_focus_full(&win)
+            .map_err(|e| match e {
+                e if e == AdbError::Cancelled || e.is_connection() => ReadErr::Adb(e),
+                e => ReadErr::Text(format!("the focused window could not be read ({e})")),
+            })?;
+        Ok(playstore::parse_focus_full(&win)?)
+    }
+
+    /// A failed look is never evidence about the phone: a cancel (also one
+    /// that raced the command) is [`FetchError::Cancelled`], a lost
+    /// connection ends the job as its own error (the cleanup still runs
+    /// and keeps the note when it can not confirm the phone). None: a
+    /// real answer that could not be understood - the caller concludes.
+    fn read_abort(&self, e: &ReadErr) -> Option<FetchError> {
+        match e {
+            ReadErr::Adb(AdbError::Cancelled) => Some(FetchError::Cancelled),
+            ReadErr::Adb(e) if e.is_connection() => Some(FetchError::Failed(format!(
+                "The connection to the phone was lost ({e}): what happened on the phone is unknown."
+            ))),
+            _ if self.cancel.is_cancelled() => Some(FetchError::Cancelled),
+            _ => None,
+        }
     }
 
     /// Proves the screen before a tap: the front page is the store's page
@@ -1372,11 +1429,17 @@ impl Flow<'_> {
             playstore::page_proof_for(fg, pkg, self.user).map_err(Proof::Not)
         };
         let look = |n: u32| -> Result<(playstore::Foreground, Vec<UiNode>), Proof> {
-            let fg = self.foreground().map_err(Proof::Not)?;
+            let fg = self.foreground().map_err(|e| {
+                self.read_abort(&e)
+                    .map_or_else(|| Proof::Not(e.to_string()), Proof::Abort)
+            })?;
             proof(&fg)?;
-            let nodes = self
-                .dump(&format!("{tag}-{n}"))
-                .map_err(|e| Proof::Not(format!("the screen could not be read ({e})")))?;
+            let nodes = self.dump(&format!("{tag}-{n}")).map_err(|e| {
+                self.read_abort(&e).map_or_else(
+                    || Proof::Not(format!("the screen could not be read ({e})")),
+                    Proof::Abort,
+                )
+            })?;
             // (the previous app's page, still drawn: never read)
             if let Some(t) = playstore::page_title(&nodes)
                 && self.avoid.contains(&t)
@@ -1405,6 +1468,7 @@ impl Flow<'_> {
         };
         let first = match look(1).and_then(|(fg, n)| pick(&n).map(|h| (fg, h))) {
             Ok(x) => x,
+            Err(Proof::Abort(e)) => return Err(e),
             Err(p) => return Ok(p),
         };
         let (fg1, h1) = first;
@@ -1424,6 +1488,7 @@ impl Flow<'_> {
             Ok(_) => Ok(Proof::Not(
                 "the screen changed between two looks: nothing was tapped".into(),
             )),
+            Err(Proof::Abort(e)) => Err(e),
             Err(p) => Ok(p),
         }
     }
@@ -1654,11 +1719,17 @@ impl Flow<'_> {
         let snap = match snapshot(self.dev, user, self.cancel) {
             Ok(m) => m,
             Err(AdbError::Cancelled) => return Err(FetchError::Cancelled),
+            Err(e) if e.is_connection() => return Err(e.into()),
             Err(_) => None,
         };
-        let (text, value) = phone_clock(self.dev, self.cancel).ok_or_else(|| {
-            FetchError::Failed("the phone's clock could not be read: nothing was tapped".into())
-        })?;
+        let Some((text, value)) = phone_clock(self.dev, self.cancel) else {
+            if self.cancel.is_cancelled() {
+                return Err(FetchError::Cancelled);
+            }
+            return Err(FetchError::Failed(
+                "the phone's clock could not be read: nothing was tapped".into(),
+            ));
+        };
         let phone_id = self.dev.android_id.clone().unwrap_or_default();
         journal_tapped(&self.req.journal, &self.req.serial, &phone_id, pkg, &text).map_err(
             |e| {
@@ -2033,6 +2104,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                     return Err(Flow::stop_error(s));
                 }
                 Proof::Not(w) => last = w,
+                Proof::Abort(e) => return Err(e),
             }
             if Instant::now() >= page_end {
                 break;
@@ -2091,6 +2163,9 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                         )));
                     }
                     Err(e) => {
+                        if let Some(a) = f.read_abort(&e) {
+                            return Err(a);
+                        }
                         f.can_continue = true;
                         return Err(FetchError::Refused(format!(
                             "The focused window could not be read just before the tap ({e}): nothing was tapped."
@@ -2115,7 +2190,14 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                     other => {
                         let now = match other {
                             Ok((_, p)) => p,
-                            Err(e) => format!("unreadable ({e})"),
+                            Err(e) => {
+                                // (a cancel or a lost connection is no
+                                // evidence of where the focus is)
+                                if let Some(a) = f.read_abort(&e) {
+                                    return Err(a);
+                                }
+                                format!("unreadable ({e})")
+                            }
                         };
                         return Err(FetchError::Failed(format!(
                             "The focus left the store right after the tap (now: {now}): the tap may have landed on something else. Buddy stopped and cleans up."
@@ -2128,6 +2210,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                 f.can_continue = !matches!(s, Stop::Locked | Stop::Elsewhere(_));
                 return Err(Flow::stop_error(s));
             }
+            Proof::Abort(e) => return Err(e),
             Proof::Not(w) => {
                 first = None;
                 if f.req.manual_fallback {
@@ -2226,6 +2309,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                                 }
                                 Proof::Stop(Stop::Locked) => {}
                                 Proof::Stop(s) => return Err(Flow::stop_error(s)),
+                                Proof::Abort(e) => return Err(e),
                                 Proof::Not(w) => f.log(format!(
                                     "(a sheet is on the screen but not proved: not answered - {w})"
                                 )),
@@ -2279,6 +2363,7 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                                         }
                                         Proof::Stop(Stop::Locked) => {}
                                         Proof::Stop(s) => return Err(Flow::stop_error(s)),
+                                        Proof::Abort(e) => return Err(e),
                                         Proof::Not(w) => f.log(format!(
                                             "(the first button is not provably the one on the screen: not tapped again - {w})"
                                         )),
@@ -2296,7 +2381,12 @@ fn acquire(f: &mut Flow<'_>, pkg: &str, row: usize, mark: &mut Mark) -> Result<S
                         Screen::Unclear(_) => {}
                     }
                 }
-                Err(e) => f.log(format!("(the screen could not be read: {e})")),
+                Err(e) => {
+                    if let Some(a) = f.read_abort(&e) {
+                        return Err(a);
+                    }
+                    f.log(format!("(the screen could not be read: {e})"))
+                }
             }
         }
         if !f.nap(t.poll) {

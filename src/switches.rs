@@ -248,6 +248,23 @@ pub fn over_network(serial: &str) -> bool {
     serial.contains(':') || serial.contains("._adb-tls-")
 }
 
+/// The transports that run over the phone's Bluetooth tethering (set by
+/// ui::netlink from what it knows): there Bluetooth and airplane mode would
+/// cut the connection too.
+static BLUETOOTH_LINKS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn set_bluetooth_links(serials: Vec<String>) {
+    *BLUETOOTH_LINKS.lock().unwrap_or_else(|e| e.into_inner()) = serials; // gui-ok: a short lock, nothing held across a call
+}
+
+fn over_bluetooth(serial: &str) -> bool {
+    BLUETOOTH_LINKS
+        .lock() // gui-ok: a short lock, nothing held across a call
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|s| s == serial)
+}
+
 // ---------------------------------------------------------------- parsing
 
 /// `cmd uimode night`'s answer: "Night mode: yes" -> "yes". Android 13+
@@ -667,6 +684,12 @@ pub fn locked(sw: &Switch, sdk: u32, serial: &str) -> Option<String> {
                 .into(),
         );
     }
+    if matches!(sw.id, "bluetooth" | "airplane") && over_bluetooth(serial) {
+        return Some(
+            "not over the Bluetooth network: it would cut this very connection - use a cable for this switch"
+                .into(),
+        );
+    }
     None
 }
 
@@ -1017,6 +1040,25 @@ mod tests {
         assert!(valid("layout_bounds", "") && !valid("layout_bounds", "yes"));
         assert!(!valid("devopts", "0"), "shown only");
         assert!(!valid("nope", "1"));
+    }
+
+    #[test]
+    fn bluetooth_and_airplane_are_locked_over_the_bluetooth_network() {
+        let bt = find("bluetooth").unwrap();
+        let air = find("airplane").unwrap();
+        // (a serial of this test's own: the list is the process's)
+        set_bluetooth_links(vec!["192.168.44.201:5555".into()]);
+        assert!(
+            locked(bt, 34, "192.168.44.201:5555")
+                .unwrap()
+                .contains("Bluetooth network")
+        );
+        assert!(locked(air, 34, "192.168.44.201:5555").is_some());
+        // a Wi-Fi phone may switch its Bluetooth, a cable phone too
+        assert!(locked(bt, 34, "192.168.1.5:5555").is_none());
+        assert!(locked(bt, 34, "S1").is_none());
+        set_bluetooth_links(vec![]);
+        assert!(locked(bt, 34, "192.168.44.201:5555").is_none());
     }
 
     #[test]

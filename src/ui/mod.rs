@@ -2571,6 +2571,18 @@ impl App {
     /// shares gets no destructive action - a reboot is not one.)
     pub fn open_ask(&mut self, key: &DeviceKey, parts: (String, String, String, AskAction)) {
         let (title, body, confirm, action) = parts;
+        // (the modes that have no network - the bootloader, fastbootd,
+        // recovery, sideload - are reached by cable only: a phone on the
+        // network leaves it there, and nothing could bring it back)
+        if let AskAction::Reboot(t) = &action
+            && !matches!(t, RebootTarget::System)
+            && let Some(why) = crate::netlink::usb_only(&key.serial, "restarting into this mode")
+        {
+            if let Some(s) = self.sessions.get_mut(key) {
+                s.notice = Some((why, true));
+            }
+            return;
+        }
         let dups = buddy_adb::devices::duplicate_serials(&self.devices);
         let twin = dups.contains(&key.serial);
         // the further phones it acts on (a move between two phones, a

@@ -1323,6 +1323,7 @@ impl AppsPane {
             }
             ui.checkbox(&mut self.show_system, "System apps");
         });
+        crate::ui::netlink::slow_banner(ui, "an APK is pushed whole over it");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .button("Install APK…")

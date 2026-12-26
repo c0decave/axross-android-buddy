@@ -568,6 +568,9 @@ impl ViewWindow {
 /// A phone's views: the launcher (in the Screen tab) and their windows.
 #[derive(Default)]
 pub struct ViewsPane {
+    /// The phone's link (set every frame by ui::netlink): on a slow one a
+    /// view asks for a small picture and a few frames a second.
+    pub net: Option<crate::netlink::LinkNote>,
     pub windows: Vec<ViewWindow>,
     /// The notice open: a camera's or an app's (they start only from there).
     pub ask: Option<ViewKind>,
@@ -631,13 +634,19 @@ impl ViewsPane {
             Source::App { package, .. } => format!("{package} - {}", key.serial),
             Source::Display => key.serial.clone(),
         };
-        let params = FastParams {
+        let mut params = FastParams {
             // (a camera: 30 pictures a second, the usual camera rate; no input)
             max_fps: if camera { 30 } else { 60 },
             control: !camera,
             source,
             ..FastParams::default()
         };
+        // (a slow link: small, a few pictures a second, a low bit rate)
+        if self.net.is_some_and(|n| n.slow()) {
+            params.max_size = params.max_size.min(720);
+            params.max_fps = params.max_fps.min(10);
+            params.bit_rate = params.bit_rate.min(600_000);
+        }
         crate::fastmode::source_args(&params)?;
         self.next_id += 1;
         let h = crate::views::start(jobs, dev.clone(), params);
@@ -656,6 +665,10 @@ impl ViewsPane {
         apps: &[buddy_device::packages::Package],
     ) {
         let pal = crate::theme::palette(ui.ctx());
+        crate::ui::netlink::slow_banner(
+            ui,
+            "a view of its own starts small (720 pixels, a few pictures a second)",
+        );
         ui.horizontal_wrapped(|ui| {
             ui.label("Views of their own:");
             if ui

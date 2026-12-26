@@ -615,6 +615,7 @@ impl ToolsPane {
             }
         }
         let can = matches!(self.estimate, Some(Ok(_)));
+        crate::ui::netlink::slow_banner(ui, "a bug report is tens of megabytes");
         ui.horizontal(|ui| {
             if !running {
                 if ui

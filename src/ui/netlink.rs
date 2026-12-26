@@ -51,6 +51,8 @@ pub struct NetPanel {
     /// Network transports a reading was asked for.
     seen: HashSet<String>,
     auto_done: bool,
+    /// The transports last told to the switches as Bluetooth ones.
+    bt_serials: Vec<String>,
 }
 
 impl NetPanel {
@@ -271,6 +273,22 @@ pub fn logic(app: &mut App) {
         app.netlink.measuring.insert(k.clone());
         netlink::measure(&app.jobs, k, d);
     }
+    // the phones on a Bluetooth network: their switches for Bluetooth and
+    // airplane mode would cut the link
+    let bt: Vec<String> = app
+        .devices
+        .iter()
+        .filter(|e| kind_of(app, &e.serial) == LinkKind::BluetoothNet)
+        .map(|e| e.serial.clone())
+        .collect();
+    if bt != app.netlink.bt_serials {
+        crate::switches::set_bluetooth_links(bt.clone());
+        app.netlink.bt_serials = bt;
+    }
+    // the selected phone's link, for the panes that only warn (backup, bug
+    // report, install, the views' launcher): in the frame's memory
+    let sel = app.selected.as_ref().and_then(|k| note(app, k));
+    app.ctx.data_mut(|d| d.insert_temp(note_id(), sel));
     // what the panes are told (the live view, the file transfers, the
     // PIN dialog)
     let keys: Vec<DeviceKey> = app.sessions.keys().cloned().collect();
@@ -279,8 +297,35 @@ pub fn logic(app: &mut App) {
         if let Some(s) = app.sessions.get_mut(&k) {
             s.screen.net = n;
             s.files.net = n;
+            s.views.net = n;
         }
     }
+}
+
+fn note_id() -> egui::Id {
+    egui::Id::unique("netlink-note")
+}
+
+/// A line before something that moves a lot over the link, when the phone's
+/// is a slow one: what it is, and that it will take long (nothing else).
+pub fn slow_banner(ui: &mut Ui, what: &str) {
+    let Some(n) = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<LinkNote>>(note_id()))
+        .flatten()
+    else {
+        return;
+    };
+    if !n.slow() {
+        return;
+    }
+    ui.label(
+        RichText::new(format!(
+            "Slow link ({}): {what} - it can take long, and the link is busy meanwhile.",
+            n.text()
+        ))
+        .color(ui.visuals().warn_fg_color),
+    );
 }
 
 // --- the section --------------------------------------------------------------------------------

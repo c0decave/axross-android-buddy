@@ -128,6 +128,18 @@ pub fn slow_options(mut o: LinkOptions) -> LinkOptions {
     o
 }
 
+/// The words for something only a cable can do (the bootloader, fastboot,
+/// recovery, sideload, the USB device node): None for a phone on a cable.
+/// A phone on the network would leave it when it restarts into such a mode
+/// - those modes have no network - and no command could bring it back.
+pub fn usb_only(serial: &str, what: &str) -> Option<String> {
+    crate::wifi::is_wireless(serial).then(|| {
+        format!(
+            "Needs a USB cable: this phone is connected over the network, and {what} works only over USB (the bootloader, fastboot and recovery have no network, so the phone would be gone from here). Connect it by cable first."
+        )
+    })
+}
+
 /// A time allowed, lengthened on a slow link.
 pub fn scale(d: Duration, slow: bool) -> Duration {
     if slow { d * SLOW_TIME_FACTOR } else { d }
@@ -666,6 +678,15 @@ mod tests {
         let s =
             "the phone did not accept this computer (x): pair it first (QR code or pairing code)";
         assert_eq!(explain(s, LinkKind::Hotspot), s);
+    }
+
+    #[test]
+    fn usb_only_things_are_said_so_on_the_network() {
+        assert!(usb_only("R58M12345", "x").is_none());
+        assert!(usb_only("emulator-5554", "x").is_none());
+        let w = usb_only("192.168.44.1:5555", "flashing").unwrap();
+        assert!(w.starts_with("Needs a USB cable") && w.contains("flashing"));
+        assert!(usb_only("adb-R58-AbC._adb-tls-connect._tcp", "x").is_some());
     }
 
     #[test]

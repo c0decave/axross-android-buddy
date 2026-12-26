@@ -152,7 +152,9 @@ fn the_no_shared_wifi_tab_guides_detects_and_connects() {
     let mut h = harness(f.addr, home);
     let mut n = 0;
     // (the All phones page has the button)
-    until(&mut h, &mut n, "the first frames", |h| !app(h).devices.is_empty());
+    until(&mut h, &mut n, "the first frames", |h| {
+        !app(h).devices.is_empty()
+    });
     app_mut(&mut h).multi.open = true;
     until(&mut h, &mut n, "the button", |h| {
         has(h, "Connect over Wi-Fi…")
@@ -169,7 +171,10 @@ fn the_no_shared_wifi_tab_guides_detects_and_connects() {
     assert!(has_text(&h, "Bluetooth - this computer (Windows)"));
     assert!(has_text(&h, "Bluetooth - this computer (macOS)"));
     assert!(has_text(&h, "Wi-Fi hotspot"));
-    assert!(has_text(&h, "Settings → Network & internet → Hotspot & tethering"));
+    assert!(has_text(
+        &h,
+        "Settings → Network & internet → Hotspot & tethering"
+    ));
     // the first look runs by itself and offers - it does not connect
     until(&mut h, &mut n, "the reading", |h| {
         has_text(h, "probably the phone's network")

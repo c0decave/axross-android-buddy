@@ -748,6 +748,7 @@ impl BackupPane {
             self.save(jobs, key);
         }
         ui.add_space(6.0);
+        crate::ui::netlink::slow_banner(ui, "a backup copies the phone's media and can be large");
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(can && !busy, egui::Button::new("What would be copied"))

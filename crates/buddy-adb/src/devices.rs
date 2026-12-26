@@ -116,6 +116,13 @@ pub const MAX_LINE: usize = 1024;
 /// A serial as the server prints it: `[A-Za-z0-9][A-Za-z0-9._:%@-]{0,127}`
 /// (USB serials, `emulator-5554`, `192.168.1.5:5555`, mDNS names).
 pub fn valid_serial(s: &str) -> bool {
+    // (an IPv6 network transport: `[fe80::1]:5555`, whole - brackets only
+    // where they are an address's - review wifi F7)
+    if s.starts_with('[') {
+        return s.len() <= 128
+            && s.parse::<std::net::SocketAddr>()
+                .is_ok_and(|a| a.is_ipv6() && a.to_string() == s);
+    }
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 128

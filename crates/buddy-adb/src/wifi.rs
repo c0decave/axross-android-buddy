@@ -109,6 +109,14 @@ pub fn parse_addr(s: &str) -> Option<SocketAddr> {
         Ok(a) => a,
         Err(_) => {
             let (ip, port) = s.rsplit_once(':')?;
+            // (a bare IPv6 with a port - `fe80::1:5555` - is ambiguous:
+            // brackets or nothing; a port is digits only, no `+`)
+            if ip.contains(':') && !(ip.starts_with('[') && ip.ends_with(']')) {
+                return None;
+            }
+            if port.is_empty() || !port.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
             let ip: IpAddr = ip
                 .trim_start_matches('[')
                 .trim_end_matches(']')
@@ -430,7 +438,9 @@ pub fn check_target(addr: &str) -> Result<()> {
     if addr.parse::<IpAddr>().is_ok() {
         return Err(AdbError::Refused("the port is missing (IP:port)".into()));
     }
-    if parse_addr(addr).is_some() || valid_instance_name(addr) {
+    // (an address in its normal form only: what is sent is what was
+    // checked - review wifi F7)
+    if parse_addr(addr).is_some_and(|a| a.to_string() == addr) || valid_instance_name(addr) {
         Ok(())
     } else {
         Err(AdbError::Refused("not an address (IP:port)".into()))
@@ -687,6 +697,22 @@ z\t_adb-tls-connect._tcp\t0.0.0.0:5\n\
         assert!(check_target("192.168.1.20").is_err());
         assert!(check_target("a b").is_err());
         assert!(check_target("").is_err());
+        // review wifi F7: a port with a plus, a bare IPv6 with a port,
+        // an address not in its normal form
+        assert!(check_target("1.2.3.4:+5").is_err());
+        assert!(check_target("fe80::1:5555").is_err());
+        assert!(check_target(" 192.168.1.20:5555").is_err());
+        assert!(parse_addr("1.2.3.4:+5").is_none());
+        assert!(parse_addr("fe80::1:5555").is_none());
+        assert!(parse_addr("1.2.3.4:").is_none());
+        assert_eq!(
+            parse_addr(" [fe80::1]:5555 ").unwrap().to_string(),
+            "[fe80::1]:5555"
+        );
+        assert!(crate::devices::valid_serial("[fe80::1]:5555"));
+        assert!(is_wireless_serial("[fe80::1]:5555"));
+        assert!(!crate::devices::valid_serial("[fe80::1]:5555x"));
+        assert!(!crate::devices::valid_serial("[a b]"));
         assert!(check_target("evil:host:transport-id:1").is_err());
     }
 }

@@ -415,6 +415,10 @@ pub fn connect_checked(
     guid: Option<&str>,
     cancel: &Cancel,
 ) -> Result<Reached, String> {
+    // (the address in its normal form: what the server lists and what
+    // `host:connect` takes - review wifi F7)
+    let addr = buddy_adb::wifi::parse_addr(addr).map_or_else(|| addr.to_owned(), |a| a.to_string());
+    let addr = addr.as_str();
     let ctl = Ctl::timeout(CONNECT_DEADLINE).with_cancel(cancel);
     // (a transport adb keeps for it but lost - offline - goes first: a
     // connect would only say "already connected")

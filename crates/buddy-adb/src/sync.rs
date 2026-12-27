@@ -67,6 +67,8 @@ pub struct Sync {
     broken: bool,
     /// The last error came in a whole answer: the stream is still in step.
     clean_error: bool,
+    /// This phone's transfers under way ([`crate::ctl::since_activity`]).
+    busy: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 
 pub fn check_path(path: &[u8]) -> Result<()> {
@@ -90,6 +92,7 @@ impl Sync {
             v2: features.stat_v2 && features.ls_v2,
             broken: false,
             clean_error: false,
+            busy: crate::ctl::busy_cell(&t.serial),
         })
     }
 
@@ -366,6 +369,7 @@ impl Sync {
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64> {
         check_path(path)?;
+        let _busy = crate::ctl::Busy::begin(&self.busy);
         let r = self.recv_inner(path, out, progress);
         self.guard(r)
     }
@@ -387,6 +391,7 @@ impl Sync {
         out: &mut dyn Write,
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64> {
+        let _busy = crate::ctl::Busy::begin(&self.busy);
         let r = self.recv_body(out, progress);
         self.guard(r)
     }
@@ -502,6 +507,7 @@ impl Sync {
         progress: &mut dyn FnMut(u64),
     ) -> Result<u64> {
         check_path(path)?;
+        let _busy = crate::ctl::Busy::begin(&self.busy);
         let r = self.send_inner(path, mode, mtime, input, progress);
         self.guard(r)
     }

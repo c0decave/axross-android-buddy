@@ -12,7 +12,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -283,6 +283,7 @@ pub const MAX_TIME_FACTOR: u32 = 6;
 struct Links {
     factors: HashMap<String, u32>,
     activity: HashMap<String, Arc<AtomicU64>>,
+    busy: HashMap<String, Arc<AtomicU32>>,
 }
 
 static LINKS: Mutex<Option<Links>> = Mutex::new(None);
@@ -339,6 +340,39 @@ pub(crate) fn activity_cell(serial: &str) -> Arc<AtomicU64> {
     })
 }
 
+/// The count of transfers of a phone that are under way (a push or a pull
+/// of a file): while one is, the link is busy with it, and a late answer to
+/// anything else of that phone is the transfer's traffic in front of it, not
+/// a dead link. On a slow link one chunk, and the ack behind it, can take
+/// longer than the heartbeat's timeout without a single byte arriving.
+pub(crate) fn busy_cell(serial: &str) -> Arc<AtomicU32> {
+    with_links(|l| {
+        if l.busy.len() >= MAX_LINKS && !l.busy.contains_key(serial) {
+            l.busy.clear();
+        }
+        l.busy
+            .entry(serial.to_owned())
+            .or_insert_with(|| Arc::new(AtomicU32::new(0)))
+            .clone()
+    })
+}
+
+/// A transfer under way, until dropped.
+pub(crate) struct Busy(Arc<AtomicU32>);
+
+impl Busy {
+    pub(crate) fn begin(cell: &Arc<AtomicU32>) -> Busy {
+        cell.fetch_add(1, Ordering::Relaxed);
+        Busy(cell.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn mark_activity(cell: &AtomicU64) {
     // (+1: 0 means "never")
     cell.store(epoch().elapsed().as_millis() as u64 + 1, Ordering::Relaxed);
@@ -348,6 +382,9 @@ pub(crate) fn mark_activity(cell: &AtomicU64) {
 /// seen). A big transfer keeps its other streams waiting, never the link
 /// dead: the companion's heartbeat counts this as the link being alive.
 pub fn since_activity(serial: &str) -> Option<Duration> {
+    if with_links(|l| l.busy.get(serial).cloned()).is_some_and(|b| b.load(Ordering::Relaxed) > 0) {
+        return Some(Duration::ZERO);
+    }
     let v = with_links(|l| l.activity.get(serial).cloned())?.load(Ordering::Relaxed);
     (v != 0).then(|| {
         epoch()
@@ -528,6 +565,15 @@ mod tests {
         assert!(since_activity("test-c:1").is_none());
         mark_activity(&cell);
         assert!(since_activity("test-c:1").unwrap() < Duration::from_secs(1));
+        // a transfer under way is activity while it lasts, and not after
+        let b = busy_cell("test-w:1");
+        let _ = activity_cell("test-w:1");
+        assert!(since_activity("test-w:1").is_none());
+        {
+            let _g = Busy::begin(&b);
+            assert_eq!(since_activity("test-w:1"), Some(Duration::ZERO));
+        }
+        assert!(since_activity("test-w:1").is_none());
     }
 
     #[test]

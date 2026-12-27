@@ -34,11 +34,18 @@ fn rig(shared: bool) -> Rig {
 }
 
 fn rig_with(shared: bool, c: FakeCompanion) -> Rig {
-    let mut f = FakeServer::start().with_link(Duration::from_millis(40), 100_000);
+    rig_at(shared, c, 100_000)
+}
+
+fn rig_at(shared: bool, c: FakeCompanion, bps: u64) -> Rig {
+    let mut f = FakeServer::start().with_link(Duration::from_millis(40), bps);
     if shared {
         f = f.with_shared_link();
     }
-    let serial = "192.168.44.1:5555";
+    // (a serial of its own: the link's state is per serial, per process)
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let serial = &format!("192.168.44.{n}:5555");
     let id = f.add_phone(serial, Phone::default().with_companion(c));
     let adb = Adb::new(Server::new(f.addr).unwrap());
     let t = Transport {
@@ -222,4 +229,30 @@ fn without_the_excuse_the_same_push_closes_the_session() {
         closed,
         "the session survived without the excuse: the model shows no contention"
     );
+}
+
+/// R4-2: a Bluetooth PAN moves about 1 Mbit/s (125 kB/s). One 64 kB chunk
+/// then holds the wire for half a second - longer than the heartbeat's
+/// timeout of a quick session (150 ms). The chunk being written is a
+/// transfer under way: the session lives (its writes in flight count as
+/// the link's activity, not only the bytes that already left).
+#[test]
+fn a_chunk_longer_than_the_ping_timeout_at_one_mbit_keeps_the_session() {
+    let r = rig_at(true, FakeCompanion::new(), 125_000);
+    let t = Timing {
+        ping_after: Duration::from_millis(100),
+        ping_timeout: Duration::from_millis(150),
+        ping_misses: 2,
+        input_expiry: Duration::from_millis(500),
+        excused_misses: 60,
+    };
+    let s = Session::open_with(&r.adb, &r.t, &r.token, "test", t).unwrap();
+    let started = Instant::now();
+    let h = push(&r, 500_000);
+    while started.elapsed() < Duration::from_secs(3) {
+        assert!(s.is_open(), "closed after {:?}: {}", started.elapsed(), s.reason());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    h.join().unwrap().unwrap();
+    assert!(s.is_open());
 }

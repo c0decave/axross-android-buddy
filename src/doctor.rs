@@ -86,6 +86,10 @@ pub struct Facts {
     /// The phone's connect services the server's mDNS lists now (its own,
     /// by GUID where it has one; else all).
     pub connect_services: Vec<SocketAddr>,
+    /// This phone's connect services announced at a link-local IPv6
+    /// address with no interface (review net-6 R6-5): not probed and not
+    /// connected - such an address cannot be reached as it stands.
+    pub scopeless: Vec<SocketAddr>,
     /// A pairing dialog is open on a phone (service listed).
     pub pairing_open: bool,
     /// The address this phone was last reached at, or the one typed.
@@ -120,6 +124,7 @@ impl Facts {
             server_error: None,
             mdns: MdnsFact::Working,
             connect_services: Vec::new(),
+            scopeless: Vec::new(),
             pairing_open: false,
             target: None,
             target_probe: None,
@@ -228,6 +233,9 @@ pub enum Cause {
     /// computer's firewall (Windows, macOS) drops the answers.
     FirewallBlocksMdns,
     ClientIsolation,
+    /// The phone is announced at a link-local IPv6 address without the
+    /// interface it is on: it cannot be connected as written.
+    AnnouncedWithoutInterface,
     NoRoute,
     TimedOut,
     Unknown,
@@ -235,7 +243,7 @@ pub enum Cause {
 
 impl Cause {
     /// Every cause: [`sample_facts`] must reach each (the dead-end test).
-    pub const ALL: [Cause; 15] = [
+    pub const ALL: [Cause; 16] = [
         Cause::Working,
         Cause::Ready,
         Cause::ServerDown,
@@ -248,6 +256,7 @@ impl Cause {
         Cause::MdnsNotWorking,
         Cause::FirewallBlocksMdns,
         Cause::ClientIsolation,
+        Cause::AnnouncedWithoutInterface,
         Cause::NoRoute,
         Cause::TimedOut,
         Cause::Unknown,
@@ -302,6 +311,9 @@ pub fn sample_facts(cause: Cause) -> Facts {
             f.target = Some(a);
             f.target_probe = Some(Probe::Unreachable("no route".into()));
             f.gateway = Gateway::Unreachable;
+        }
+        Cause::AnnouncedWithoutInterface => {
+            f.scopeless = vec!["[fe80::1]:37123".parse().unwrap()];
         }
         Cause::TimedOut => f.connect_error = Some("timed out".into()),
         Cause::Ready => {
@@ -570,6 +582,29 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
         }
         // announced, but nothing good answers there
         return unreachable_diag(f, a, &d);
+    }
+    // 6b. announced only at a link-local IPv6 address without its interface
+    if f.connect_services.is_empty()
+        && let Some(&a) = f.scopeless.first()
+    {
+        let ip = a.ip();
+        let port = a.port();
+        return d(
+            Cause::AnnouncedWithoutInterface,
+            TlsState::Failing,
+            "The phone is announced without its network interface",
+            format!(
+                "The server lists the phone at [{ip}]:{port}, a link-local IPv6 address. Such an address only works with the interface it is on (the part after the % sign), and the list does not say which. It was not tried, so this is not a sign that the phone or the network is broken."
+            ),
+            vec![
+                Step::say(format!(
+                    "Type the address with this computer's interface name, for example [{ip}%wlan0]:{port} (on Linux the name is in `ip link`; on macOS `ifconfig`; on Windows the number from `netsh interface ipv6 show interface`), or"
+                )),
+                Step::say(
+                    "use the phone's IPv4 address from Settings > Developer options > Wireless debugging (the address and port shown there): it needs no interface name.",
+                ),
+            ],
+        );
     }
     // 7. nothing announced
     if let MdnsFact::Unavailable(e) = &f.mdns {
@@ -875,6 +910,36 @@ pub fn announced_for(
         .filter(|s| {
             s.kind == ServiceKind::Connect
                 && crate::wifi::plausible_peer(s.addr.ip())
+                && !scopeless(&s.addr)
+                && (guid.is_some_and(|g| s.name == g)
+                    || serial
+                        .is_some_and(|hw| buddy_adb::wifi::serial_in_guid(&s.name) == Some(hw)))
+        })
+        .map(|s| s.addr)
+        .collect()
+}
+
+/// A link-local IPv6 address with no interface (zone): it cannot be
+/// connected at all (the system says "invalid argument"), so it is neither
+/// probed nor offered as an address - and is not a sign of a broken route
+/// (review net-6 R6-5).
+pub fn scopeless(a: &SocketAddr) -> bool {
+    match a {
+        SocketAddr::V6(v) => (v.ip().segments()[0] & 0xffc0) == 0xfe80 && v.scope_id() == 0,
+        SocketAddr::V4(_) => false,
+    }
+}
+
+/// The phone's own announced connect services that [`scopeless`] holds back.
+pub fn scopeless_for(
+    list: &[buddy_adb::wifi::MdnsService],
+    guid: Option<&str>,
+    serial: Option<&str>,
+) -> Vec<std::net::SocketAddr> {
+    list.iter()
+        .filter(|s| {
+            s.kind == ServiceKind::Connect
+                && scopeless(&s.addr)
                 && (guid.is_some_and(|g| s.name == g)
                     || serial
                         .is_some_and(|hw| buddy_adb::wifi::serial_in_guid(&s.name) == Some(hw)))
@@ -912,6 +977,7 @@ pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
         f.pairing_open = list.iter().any(|s| s.kind == ServiceKind::Pairing);
         let identified = input.guid.is_some() || input.serial.is_some();
         f.connect_services = announced_for(&list, input.guid.as_deref(), input.serial.as_deref());
+        f.scopeless = scopeless_for(&list, input.guid.as_deref(), input.serial.as_deref());
         listed_ok = identified;
     }
     f.target = input.addr.as_deref().and_then(buddy_adb::wifi::parse_addr);
@@ -1261,6 +1327,7 @@ mod tests {
                                                     server_error: server.clone(),
                                                     mdns: mdns.clone(),
                                                     connect_services: services.clone(),
+                                                    scopeless: Vec::new(),
                                                     pairing_open: n % 7 == 0,
                                                     target: (n % 3 != 0).then_some(a),
                                                     target_probe: tp.clone(),

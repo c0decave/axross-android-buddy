@@ -657,7 +657,16 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
                 .iter()
                 .find(|s| s.kind == ServiceKind::Connect && s.name == g)
         {
-            let addr = s.addr.to_string();
+            let addr = match announced_addr(s) {
+                Ok(a) => a,
+                Err(e) => {
+                    return PairDone {
+                        guid,
+                        reached: None,
+                        note: Some(format!("Paired, but not connected: {e}")),
+                    };
+                }
+            };
             let want = Expect {
                 serial: buddy_adb::wifi::serial_in_guid(&g).map(str::to_owned),
                 guid: Some(g.clone()),
@@ -792,6 +801,13 @@ pub fn connect_checked_within(
     // `host:connect` takes - review wifi F7)
     let addr = buddy_adb::wifi::parse_addr(addr).map_or_else(|| addr.to_owned(), |a| a.to_string());
     let addr = addr.as_str();
+    // (a link-local IPv6 address without its interface cannot be connected:
+    // said so, with the step - not tried as a broken network)
+    if let Some(a) = buddy_adb::wifi::parse_addr(addr)
+        && crate::doctor::scopeless(&a)
+    {
+        return Err(scopeless_refusal(a));
+    }
     let ctl = Ctl::timeout(deadline).with_cancel(cancel);
     // (a transport adb keeps for it but lost - offline - goes first: a
     // connect would only say "already connected")
@@ -824,6 +840,71 @@ pub fn connect_checked_within(
     Ok(r)
 }
 
+/// The text to connect to for an announced service: a link-local IPv6
+/// address without its interface cannot be connected (the system says
+/// "invalid argument"), so it is refused with the step to take (review
+/// net-6 R6-5) instead of failing as a broken network.
+pub fn announced_addr(s: &buddy_adb::wifi::MdnsService) -> Result<String, String> {
+    if crate::doctor::scopeless(&s.addr) {
+        return Err(scopeless_refusal(s.addr));
+    }
+    Ok(s.addr.to_string())
+}
+
+/// The words for [`announced_addr`].
+pub fn scopeless_refusal(a: std::net::SocketAddr) -> String {
+    format!(
+        "{a} is a link-local IPv6 address without the network interface it is on, which cannot be connected. Next: type its address with this computer's interface name (for example [{}%wlan0]:{}), or use the IPv4 address and port the phone's Wireless debugging screen shows.",
+        a.ip(),
+        a.port()
+    )
+}
+
+/// The name of the interface with index `scope` (None where it cannot be
+/// told: no such interface, or a system without the call).
+#[cfg(unix)]
+fn zone_name(scope: u32) -> Option<String> {
+    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `buf` is IF_NAMESIZE bytes, as if_indextoname requires; it
+    // writes a NUL-terminated name into it or returns null.
+    let p = unsafe { libc::if_indextoname(scope, buf.as_mut_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: the call succeeded: `buf` holds a NUL-terminated string.
+    let name = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+        .to_str()
+        .ok()?
+        .to_owned();
+    Some(name)
+}
+
+#[cfg(not(unix))]
+fn zone_name(_scope: u32) -> Option<String> {
+    None
+}
+
+/// An address as it is remembered: an IPv6 zone by the interface's NAME
+/// (`[fe80::1%wlan0]:5555`), not by its index - the index changes with a
+/// reboot or another adapter, the name is what the user typed and finds
+/// the interface again (review net-6 R6-5). The same text where there is no
+/// zone or its name cannot be told.
+pub fn stable_addr(addr: &str) -> String {
+    stable_addr_with(addr, zone_name)
+}
+
+fn stable_addr_with(addr: &str, name_of: impl Fn(u32) -> Option<String>) -> String {
+    match buddy_adb::wifi::parse_addr(addr) {
+        Some(std::net::SocketAddr::V6(v)) if v.scope_id() != 0 => {
+            let text = name_of(v.scope_id())
+                .map(|n| format!("[{}%{n}]:{}", v.ip(), v.port()))
+                .filter(|t| buddy_adb::wifi::parse_addr(t).is_some());
+            text.unwrap_or_else(|| addr.to_owned())
+        }
+        _ => addr.to_owned(),
+    }
+}
+
 /// Whether a connected transport may stay: TLS always; plaintext only as
 /// [`crate::tlsplan::guard`] says.
 // gui-worker: called from wifi jobs only
@@ -831,22 +912,42 @@ pub fn plain_guard(r: &Reached, want: &Expect) -> Result<(), String> {
     if r.tls || buddy_adb::wifi::guid_of_serial(&r.serial).is_some() {
         return Ok(());
     }
-    let link = r
-        .addr
-        .as_deref()
-        .and_then(buddy_adb::wifi::parse_addr)
-        .and_then(|a| match a.ip() {
-            std::net::IpAddr::V4(ip) => Some(ip),
-            std::net::IpAddr::V6(_) => None,
-        })
-        .and_then(|ip| {
-            crate::hostnet::collect()
-                .ok()
-                .and_then(|s| crate::netlink::detect::analyze(&s).kind_of(ip))
-        });
+    let parsed = r.addr.as_deref().and_then(buddy_adb::wifi::parse_addr);
+    let snapshot = crate::hostnet::collect().ok();
+    let link = parsed.and_then(|a| match a.ip() {
+        std::net::IpAddr::V4(ip) => snapshot
+            .as_ref()
+            .and_then(|s| crate::netlink::detect::analyze(s).kind_of(ip)),
+        // (an IPv6 link-local is told by the interface its zone names: a
+        // Bluetooth network is provable that way; a hotspot is not - it is
+        // told by its IPv4 numbers - and stays "Wi-Fi", the careful side)
+        std::net::IpAddr::V6(_) => match (a, &snapshot) {
+            (std::net::SocketAddr::V6(v), Some(s)) => link_of_zone(v.scope_id(), s),
+            _ => None,
+        },
+    });
     let sdk = effective_sdk(r.sdk, want)?;
-    crate::tlsplan::guard(sdk, link, want.grant.as_ref())
+    crate::tlsplan::guard(sdk, link, want.grant.as_ref()).map_err(|e| {
+        if matches!(parsed, Some(std::net::SocketAddr::V6(_))) && link.is_none() {
+            format!(
+                "{e} The address is IPv6, which does not say what kind of network it is on. Next: connect to the phone's IPv4 address on this link (Settings > Network on the phone shows it) - then a Bluetooth or hotspot link is recognised."
+            )
+        } else {
+            e
+        }
+    })
 }
+
+/// The link kind of the interface a zone (index) names, where provable:
+/// only a Bluetooth network.
+pub fn link_of_zone(scope: u32, snap: &crate::hostnet::Snapshot) -> Option<crate::netlink::detect::LinkKind> {
+    let name = zone_name(scope)?;
+    snap.ifaces
+        .iter()
+        .find(|i| i.name == name && i.kind == crate::hostnet::IfaceKind::Bluetooth)
+        .map(|_| crate::netlink::detect::LinkKind::BluetoothNet)
+}
+
 
 /// The transport `serial` waited for in the list, then read - and, where
 /// the phone is to be a known one (`expect`: its serial, `proof`: the hash
@@ -1179,7 +1280,8 @@ fn reconnect_now(
                 {
                     // (found by its own ID where it is now: no remembered
                     // address is trusted here, so no network is asked for)
-                    return connect_checked(adb, &s.addr.to_string(), &k.expect(true), cancel);
+                    let addr = announced_addr(s)?;
+                    return connect_checked(adb, &addr, &k.expect(true), cancel);
                 }
                 // (announced nowhere: the last address is still worth a try
                 // only when mDNS did not run - it says where it is)

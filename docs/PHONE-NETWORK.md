@@ -165,6 +165,19 @@ this program; the adb server owns it. If that moves into buddy, it becomes step 
   The mark in the header says what it rests on: `encrypted (TLS)` for a transport the server named itself
   (`adb-..._adb-tls-connect._tcp`), `TLS (answered STLS when asked)` for an address. The probe is a connection
   of its own: it is the peer's word, not a property of the server's transport.
+- **Whether the adb server's own connection is TLS cannot be read** (review net-6 R6-4): `host:devices-l`,
+  `host:features` and the transport list say nothing of it, and this program has no way to watch the
+  server's socket. So for a typed `ip:port` the program says only what it saw: the card for such a connection
+  does **not** say "The connection is encrypted"; it says the address answered the TLS request when asked,
+  that nothing shows the server's connection is encrypted, and what to do (pair the companion's key; connect
+  through the phone's Wireless debugging entry, which the adb server names and encrypts itself; or a cable).
+  The connect is still accepted - refusing every typed address would keep a real Wireless debugging port
+  from ever connecting - but nothing about it counts as proof: its private tabs ask first, and the plaintext
+  opt-in is never lifted by it. The transport the server named itself (`adb-..._adb-tls-connect._tcp`) is
+  the only one the card calls encrypted.
+- **A legacy remembered phone (no Android ID kept) is never adopted by a click** (R6-6): the old "Is this your
+  phone?" window stored the claimant's own Android ID, a trust on first use. A claimant of such an entry stays
+  unverified; the message names the companion's key (a number compared on both screens) or a cable.
 - Plaintext needs an explicit per-phone decision with a warning, never silently.
 
 ### Long transfers and the companion session
@@ -174,7 +187,11 @@ A transfer under way is the link's activity: every write of 4 KiB or more on a p
 `Conn::write_all` - holds the phone's "busy" count until the phone says something on that stream (its
 answer or an acknowledgement) or the connection ends. So a ping that waits behind the data is not a dead link.
 This is central (in `Conn`), so a new long path gets it by default. It is bounded: the heartbeat excuses at most
-`excused_misses` late pings, and the transfer ends at its stall limit; a half-open link ends both.
+`excused_misses` late pings, and the transfer ends at its stall limit; a half-open link ends both. The mark is
+shared by a stream's clones (the companion session reads on one and writes on the other): an answer on the
+reader ends what the writer began, so detecting a dead link after a big answered call takes as long as
+without it (about 11 s at the normal link factor, not the 47 s a stuck mark gave - review net-6 R6-1).
+The install stream's progress reaches the whole only after the phone has answered.
 A push's progress is what the phone is taken to have: the sync protocol answers once, at the end, so the
 whole count comes with the OKAY, never before.
 
@@ -182,8 +199,14 @@ whole count comes with the OKAY, never before.
 
 `[fe80::1%wlan0]:5555` (a zone name) and `[fe80::1%3]:5555` (an interface index) are accepted for typed
 addresses, the doctor and the connect; the zone is resolved by the system's numeric lookup (no DNS) and kept
-as the address's scope, without which a link-local address cannot be reached. Only fe80::/10 takes a zone. An
-mDNS announcement that carries no zone is not guessed at.
+as the address's scope, without which a link-local address cannot be reached. Only fe80::/10 takes a zone. A
+remembered address keeps the zone's **name** (`%wlan0`), not the index, which changes with a reboot or another
+adapter. An mDNS announcement that carries no zone is not guessed at, not probed and not connected: the
+doctor says "announced without its network interface" with the next step (type it with the interface name, or
+use the phone's IPv4 address), and a connect to one is refused with the same words - it is never read as a
+broken network. For the plaintext rule an IPv6 link-local is a Bluetooth network only where its zone names a
+Bluetooth interface; a hotspot cannot be told from IPv6 and is held as Wi-Fi, with the refusal naming the
+step (use the phone's IPv4 address on that link).
 
 ## TLS first
 

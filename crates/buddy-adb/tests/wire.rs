@@ -476,8 +476,14 @@ fn a_push_is_not_complete_before_the_phones_okay() {
     assert!(seen.windows(2).all(|w| w[0] <= w[1]), "monotonic: {seen:?}");
     // a push of one chunk shows nothing until the phone says so
     let mut one = Vec::new();
-    s.send(b"/sdcard/Download/q.bin", 0o644, 1_700_000_123, &mut &b"abc"[..], &mut |n| one.push(n))
-        .unwrap();
+    s.send(
+        b"/sdcard/Download/q.bin",
+        0o644,
+        1_700_000_123,
+        &mut &b"abc"[..],
+        &mut |n| one.push(n),
+    )
+    .unwrap();
     assert_eq!(one.last(), Some(&3));
     assert!(one[..one.len() - 1].iter().all(|n| *n == 0), "{one:?}");
 }

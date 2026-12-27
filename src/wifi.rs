@@ -724,7 +724,10 @@ pub struct Expect {
 /// A phone nothing is known of keeps its report (the card says it is the
 /// phone's word).
 pub fn effective_sdk(reported: Option<u32>, want: &Expect) -> Result<Option<u32>, String> {
-    let modern = want.tls_seen || want.stored_sdk.is_some_and(|s| s >= crate::tlsplan::FIRST_TLS_SDK);
+    let modern = want.tls_seen
+        || want
+            .stored_sdk
+            .is_some_and(|s| s >= crate::tlsplan::FIRST_TLS_SDK);
     if !modern {
         return Ok(reported.or(want.sdk_claim));
     }

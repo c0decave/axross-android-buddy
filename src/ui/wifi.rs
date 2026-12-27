@@ -701,7 +701,11 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
         // (the opt-in is for the old way only: given with its warning, in
         // the window, before the switch)
         plain_ok: plain && app.wifi.plain_optin.contains(&hw),
-        tls_seen: r.tls || buddy_adb::wifi::guid_of_serial(&r.serial).is_some(),
+        // (TLS seen, and consistent with the phone's own word: an Android 10
+        // has no TLS - a report of both is a contradiction nothing is
+        // pinned on)
+        tls_seen: (r.tls || buddy_adb::wifi::guid_of_serial(&r.serial).is_some())
+            && r.sdk.is_none_or(|s| s >= crate::tlsplan::FIRST_TLS_SDK),
     });
     let at = k.as_ref().filter(|k| k.valid()).and_then(|k| {
         app.settings

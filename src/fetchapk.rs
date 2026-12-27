@@ -229,7 +229,9 @@ impl FetchError {
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FetchError::Refused(m) | FetchError::Failed(m) | FetchError::LinkLost(m) => f.write_str(m),
+            FetchError::Refused(m) | FetchError::Failed(m) | FetchError::LinkLost(m) => {
+                f.write_str(m)
+            }
             FetchError::Installed => f.write_str("the app is on the phone already: use Export APK"),
             FetchError::Cancelled => f.write_str("cancelled"),
         }
@@ -2140,11 +2142,7 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
         (Err(e), Ok(n)) => {
             let head = tail(&e);
             return Err(if n.is_empty() {
-                if also.is_none() {
-                    e
-                } else {
-                    e.with_text(head)
-                }
+                if also.is_none() { e } else { e.with_text(head) }
             } else {
                 e.with_text(format!("{head}; {}", n.join("; ")))
             });

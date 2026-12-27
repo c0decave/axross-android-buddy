@@ -304,7 +304,10 @@ fn an_install_over_a_slow_link_keeps_the_companion_session() {
         std::thread::sleep(Duration::from_millis(50));
     }
     h.join().unwrap().unwrap();
-    assert!(t0.elapsed() > Duration::from_secs(3), "the wire was not slow");
+    assert!(
+        t0.elapsed() > Duration::from_secs(3),
+        "the wire was not slow"
+    );
     assert!(s.is_open());
 }
 
@@ -317,7 +320,10 @@ fn a_push_cut_half_open_ends_the_session_and_the_push_in_bounded_time() {
         .with_link(Duration::from_millis(40), 125_000)
         .with_shared_link();
     let serial = "192.168.55.9:5555";
-    let id = f.add_phone(serial, Phone::default().with_companion(FakeCompanion::new()));
+    let id = f.add_phone(
+        serial,
+        Phone::default().with_companion(FakeCompanion::new()),
+    );
     let px = ChaosProxy::start(f.addr);
     let adb = Adb::new(Server::new(px.addr).unwrap());
     let t = Transport {

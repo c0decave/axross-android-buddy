@@ -380,10 +380,7 @@ fn every_phone_state_has_words_and_real_steps() {
     // exhaustive at compile time: PhoneState::kind and PhoneKind::samples
     // are matches without a wildcard)
     for k in nextstep::PhoneKind::ALL {
-        assert!(
-            all.iter().any(|s| s.kind() == k),
-            "no sample of {k:?}"
-        );
+        assert!(all.iter().any(|s| s.kind() == k), "no sample of {k:?}");
     }
     for st in &all {
         assert!(!st.short().is_empty(), "{st:?}");
@@ -438,9 +435,17 @@ fn no_screen_words_a_phones_state_on_its_own() {
             // a string literal that names a state: "...not ready..." or
             // "The phone is disconnected" in code
             if l.contains('"')
-                && ["not ready", "is disconnected", "is not ready", "\"disconnected\"", "lost - reconnecting", "not seen on the network", "listed: "]
-                    .iter()
-                    .any(|w| l.contains(w))
+                && [
+                    "not ready",
+                    "is disconnected",
+                    "is not ready",
+                    "\"disconnected\"",
+                    "lost - reconnecting",
+                    "not seen on the network",
+                    "listed: ",
+                ]
+                .iter()
+                .any(|w| l.contains(w))
             {
                 bad.push(format!("{}:{}: {}", p.display(), n + 1, t));
             }
@@ -488,13 +493,25 @@ fn every_surface_that_shows_a_phone_state_uses_the_catalog() {
 fn a_lost_link_is_a_typed_fetch_error_not_a_word() {
     use axross_android_buddy::fetchapk::FetchError;
     let store = FetchError::Failed("the store refused the connection from this country".into());
-    assert!(matches!(nextstep::fetch_msg(&store, true), Msg::FetchFailed(_)));
+    assert!(matches!(
+        nextstep::fetch_msg(&store, true),
+        Msg::FetchFailed(_)
+    ));
     let closed = FetchError::Failed("the closed testing track needs an invite".into());
-    assert!(matches!(nextstep::fetch_msg(&closed, true), Msg::FetchFailed(_)));
+    assert!(matches!(
+        nextstep::fetch_msg(&closed, true),
+        Msg::FetchFailed(_)
+    ));
     let lost = FetchError::from(AdbError::Io("no devices/emulators found".into()));
     assert!(matches!(lost, FetchError::LinkLost(_)), "{lost:?}");
-    assert!(matches!(nextstep::fetch_msg(&lost, true), Msg::FetchLinkLost(_)));
-    assert!(matches!(nextstep::fetch_msg(&lost, false), Msg::FetchFailed(_)));
+    assert!(matches!(
+        nextstep::fetch_msg(&lost, true),
+        Msg::FetchLinkLost(_)
+    ));
+    assert!(matches!(
+        nextstep::fetch_msg(&lost, false),
+        Msg::FetchFailed(_)
+    ));
     let t = FetchError::from(AdbError::Timeout);
     assert!(matches!(t, FetchError::LinkLost(_)), "{t:?}");
     assert!(matches!(

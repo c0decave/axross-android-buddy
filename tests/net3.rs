@@ -1132,8 +1132,14 @@ fn want(stored: Option<u32>, seen: bool, claim: Option<u32>) -> axross_android_b
 fn a_self_reported_old_android_does_not_open_plaintext_for_a_phone_seen_with_tls() {
     use axross_android_buddy::wifi::effective_sdk;
     // a phone nothing is known of: its word stands (the card says so)
-    assert_eq!(effective_sdk(Some(29), &want(None, false, None)), Ok(Some(29)));
-    assert_eq!(effective_sdk(None, &want(None, false, Some(29))), Ok(Some(29)));
+    assert_eq!(
+        effective_sdk(Some(29), &want(None, false, None)),
+        Ok(Some(29))
+    );
+    assert_eq!(
+        effective_sdk(None, &want(None, false, Some(29))),
+        Ok(Some(29))
+    );
     // seen with TLS, or as Android 11+: a lower report is refused with the cable step
     for w in [want(None, true, None), want(Some(34), false, None)] {
         let e = effective_sdk(Some(29), &w).unwrap_err();
@@ -1141,9 +1147,18 @@ fn a_self_reported_old_android_does_not_open_plaintext_for_a_phone_seen_with_tls
         assert!(e.contains("cable"), "{e}");
     }
     // the user's "it is Android 10" does not outweigh a phone seen with TLS
-    assert_eq!(effective_sdk(None, &want(None, true, Some(29))), Ok(Some(30)));
-    assert_eq!(effective_sdk(None, &want(Some(34), false, None)), Ok(Some(34)));
-    assert_eq!(effective_sdk(Some(35), &want(Some(34), true, None)), Ok(Some(35)));
+    assert_eq!(
+        effective_sdk(None, &want(None, true, Some(29))),
+        Ok(Some(30))
+    );
+    assert_eq!(
+        effective_sdk(None, &want(Some(34), false, None)),
+        Ok(Some(34))
+    );
+    assert_eq!(
+        effective_sdk(Some(35), &want(Some(34), true, None)),
+        Ok(Some(35))
+    );
 }
 
 /// ... end to end: a known phone (Android 14, seen with TLS) whose address

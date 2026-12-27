@@ -364,12 +364,12 @@ pub struct State {
     pub damaged: Option<String>,
 }
 
-/// An advisory lock on `<state>.lock`, held while the file is changed.
+/// A lock on `<state>.lock`, held while the file is changed: the system's
+/// own file lock (flock; LockFileEx on Windows, through std), which a
+/// process that ends takes with it - no stale lock, no takeover race
+/// (review 2, L-E).
 struct FileLock {
-    #[cfg(unix)]
     _f: LockFile,
-    #[cfg(not(unix))]
-    path: PathBuf,
 }
 
 impl FileLock {
@@ -380,64 +380,19 @@ impl FileLock {
             std::fs::create_dir_all(d)
                 .map_err(|e| StateError::Write(format!("{}: {e}", d.display())))?;
         }
+        let mut o = std::fs::OpenOptions::new();
+        o.create(true).truncate(false).write(true);
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
             use std::os::unix::fs::OpenOptionsExt;
-            let f = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .open(&lock)
-                .map_err(|e| StateError::Write(format!("{}: {e}", lock.display())))?;
-            // SAFETY: flock on a descriptor this function owns
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-                return Err(StateError::Write(format!(
-                    "{}: {}",
-                    lock.display(),
-                    std::io::Error::last_os_error()
-                )));
-            }
-            Ok(FileLock { _f: f })
+            o.mode(0o600);
         }
-        #[cfg(not(unix))]
-        {
-            // (a lock file that is made new, with a way out of a stale one)
-            for _ in 0..200 {
-                match std::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&lock)
-                {
-                    Ok(_) => return Ok(FileLock { path: lock }),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        let old = std::fs::metadata(&lock)
-                            .and_then(|m| m.modified())
-                            .ok()
-                            .and_then(|t| t.elapsed().ok())
-                            .is_some_and(|a| a > std::time::Duration::from_secs(30));
-                        if old {
-                            let _ = std::fs::remove_file(&lock);
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Err(e) => return Err(StateError::Write(format!("{}: {e}", lock.display()))),
-                }
-            }
-            Err(StateError::Write(format!(
-                "{} stays locked",
-                lock.display()
-            )))
-        }
-    }
-}
-
-#[cfg(not(unix))]
-impl Drop for FileLock {
-    // gui-worker: removes the lock file
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        let f = o
+            .open(&lock)
+            .map_err(|e| StateError::Write(format!("{}: {e}", lock.display())))?;
+        f.lock()
+            .map_err(|e| StateError::Write(format!("{}: {e}", lock.display())))?;
+        Ok(FileLock { _f: f })
     }
 }
 
@@ -563,7 +518,7 @@ impl State {
     pub fn accept_terms(&mut self, tool_version: &str) -> Result<(), StateError> {
         self.change(|disk, _| {
             disk.terms_for = tool_version.to_owned();
-            disk.terms_at = now_ns().max(disk.terms_at + 1);
+            disk.terms_at = now_ns().max(disk.terms_at.saturating_add(1));
             Ok(())
         })
     }
@@ -589,7 +544,7 @@ impl State {
             if on_disk == Some(sha256) {
                 return Ok(());
             }
-            let at = now_ns().max(disk.known_at(package) + 1);
+            let at = now_ns().max(disk.known_at(package).saturating_add(1));
             disk.forgotten.remove(package);
             disk.signers.insert(
                 package.to_owned(),
@@ -608,7 +563,7 @@ impl State {
         self.change(|disk, _| {
             let had = disk.signers.remove(package).is_some();
             if had {
-                let at = now_ns().max(disk.known_at(package) + 1);
+                let at = now_ns().max(disk.known_at(package).saturating_add(1));
                 disk.forgotten.insert(package.to_owned(), at);
             }
             Ok(had)

@@ -28,6 +28,7 @@ fn an_acknowledgement_without_an_id_does_not_outlive_the_ids_appearing() {
 
 mod zones {
     use axross_android_buddy::doctor::{self, Cause, Facts};
+    #[cfg(target_os = "linux")]
     use axross_android_buddy::hostnet::{Iface, IfaceKind, Snapshot};
     use axross_android_buddy::wifi;
     use buddy_adb::wifi::{MdnsService, ServiceKind};

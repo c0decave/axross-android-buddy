@@ -1543,14 +1543,12 @@ mod start_tests {
     #[test]
     fn a_busy_program_file_is_tried_again_but_not_forever() {
         let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        // unix-only: a test
+        let truth = || Command::new("true").spawn();
         let mut n = 0;
         let r = spawn_retry(|| {
             n += 1;
-            if n <= 3 {
-                Err(busy())
-            } else {
-                Command::new("true").spawn()
-            }
+            if n <= 3 { Err(busy()) } else { truth() }
         });
         let mut c = r.expect("started after three busy answers");
         assert!(c.wait().unwrap().success());
@@ -1564,10 +1562,12 @@ mod start_tests {
         assert!(r.is_err());
         assert_eq!(n, SPAWN_RETRIES + 1, "bounded");
 
+        // unix-only: a test
+        let missing = || Command::new("/nonexistent/tool").spawn();
         let mut n = 0;
         let r = spawn_retry(|| {
             n += 1;
-            Command::new("/nonexistent/tool").spawn()
+            missing()
         });
         assert!(r.is_err());
         assert_eq!(n, 1, "a missing program is not retried");
@@ -1579,6 +1579,7 @@ mod start_tests {
     #[test]
     fn an_exit_is_seen_without_reaping_the_process_number() {
         use std::os::unix::process::CommandExt;
+        // unix-only: a test
         let mut c = Command::new("sh");
         c.args(["-c", "exit 3"]).process_group(0);
         let mut child = c.spawn().unwrap();

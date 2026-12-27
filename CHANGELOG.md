@@ -7,8 +7,8 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## 0.4.1 - 2026-12-26
 
-A faster program, and Fetch APK (Beta): an app that is not on the phone, taken from Google Play through
-the phone. Still needs the companion 0.4.1.
+A faster program, and Fetch APK: an app taken straight from Google Play on this computer, with no phone.
+Still needs the companion 0.4.1.
 
 ### Performance
 
@@ -23,27 +23,36 @@ the phone. Still needs the companion 0.4.1.
 - Review fixes: the identity cache is used only under a list follower and is strict without an id; its
   time-to-live survives a suspend; the idle read slice is shared and stays at 250 ms on Windows.
 
-### Fetch APK (Beta)
+### Fetch APK
 
-- **Fetch APK…** (Apps tab): an app that is not on the phone, by package name or Play link, is
-  installed through the Play Store on the connected phone, its APKs (base and splits) are pulled and
-  checked, and the app is uninstalled again. Buddy never launches the app ([docs](docs/APPS.md#fetch-apk)).
-  The result is `PKG-VERSIONNAME-VERSIONCODE/` with the APKs, `info.json` (SHA-256 of each file, the
-  signing certificate, installer, the phone's model, ABI, density, locale, times) and optionally one
-  `.apks` file. An app that is installed already is only exported.
-- **Limits:** free apps only. The phone must be unlocked and the Play Store signed in. Before every tap
-  buddy proves the store's page (right package, focused window, the same free Install twice, app not
-  installed); when it cannot, it asks you to tap Install yourself. A price, trial or payment word, an
-  update, "not compatible", a sign-in, an age check, a permission sheet, a locked screen or another
-  app stop it with nothing pressed. A different app that the store installs meanwhile is reported
-  and kept, never removed. Only an install buddy's own tap started is uninstalled, for the phone's
-  current user only. The variant is the phone's (its ABI, density and language).
-- **Beta:** the Play screen tables (22 languages) and the `dumpsys` shapes are written without real
-  phones to check against; a debug option saves the structure of the store's screens with every text
-  replaced.
-- **Play terms:** the install and uninstall are recorded in the Google account's library and history,
-  and Play Protect may scan the app. The store's terms may not allow automated use; you are
-  responsible for complying with them and with the app's licence.
+- **Fetch APK from Google Play on this computer - no phone needed** (a page of its own: Apps tab →
+  *Fetch APK…*, the sidebar, or the go-to box). It works like the axross file manager's Fetch App: the
+  pinned [apkeep](https://github.com/EFForg/apkeep) 1.1.0 (EFF, MIT) is downloaded only after you
+  confirm its name, version, licence, size, URL and SHA-256, checked against the SHA-256 pinned in
+  buddy, kept in a 0700 folder, re-verified before every run and run from exactly the bytes that were
+  hashed (a sealed in-memory copy on Linux), with a minimal environment, its own process group, a time
+  limit and a Cancel that kills the group. Linux (x86_64, aarch64, glibc 2.38+) and Windows x86_64;
+  **macOS has no upstream build** and the page says so and points to *Export APK*.
+- **Sign-in:** paste the one-time `oauth_token` cookie or an AAS token of a **separate** Google account.
+  Only the long-lived token and the address go into the system keyring; the password is never asked for;
+  the token never appears in a log, `info.json`, the clipboard or on screen after it was typed and is
+  handed to apkeep through standard input (except for the few seconds of the cookie's exchange, which
+  apkeep takes on its command line - the page says who could read it). The terms warning is accepted
+  once with a checkbox, and again when the pinned tool version changes.
+- **Checks:** every APK verifies (signature v2/v3), the manifests name the asked package, all parts
+  have one signer, and the signer is pinned per package on first use (accept it explicitly; a change is
+  refused until accepted); names come from buddy, never from the tool; whatever fails is deleted. Only
+  free apps or apps the account owns; nothing is bought and no copy protection is removed. The result
+  is `google-play/PKG-VERSION+CODE/` with `base.apk`, `split_*.apk` and `info.json`.
+- **A connected phone** is optional and only suggests the device profile (ABI, locale, time zone; the
+  SDK level and density are recorded): read only, nothing installed, no tap.
+- **Every failure names its next step** (*Install tool…*, *Sign in…*, glibc too old, no macOS build,
+  paid or not owned, network, signer change).
+- **Removed:** the Play Store page automation on the phone (install, wait, pull, uninstall, the taps).
+  An app that is installed on a phone is exported with **Export APK** on the Apps tab (no tap).
+- The APK verifier now says an RSA key shorter than 2048 bits as such; tested against 11 real APKs.
+- **Play terms:** fetching this way breaks Google Play's terms of service and the account may be
+  suspended; use a separate account. You are responsible for what you download.
 
 ## 0.4.0 - 2026-12-19
 

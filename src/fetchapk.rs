@@ -426,8 +426,7 @@ impl PlayEnv {
         PlayEnv {
             tool: Tool::system(),
             state_file,
-            // gui-ok: makes the keyring's handle, calls nothing
-            accounts: Arc::new(Accounts::new(buddy_cache::keyring::system())),
+            accounts: Arc::new(Accounts::new(buddy_cache::keyring::system())), // gui-ok: makes the keyring's handle, calls nothing
             http,
             allowed: Allowed::github(),
             limits: apkeep::Limits::default(),

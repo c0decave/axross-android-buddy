@@ -21,6 +21,7 @@
 //!
 //! No tool for macOS exists upstream: [`ToolState::Unsupported`] says so.
 
+use std::fs::File as MemFile;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -453,7 +454,7 @@ pub struct Prepared {
     pub sha256: String,
     /// The sealed in-memory file (Linux), kept open for the child.
     #[allow(dead_code)]
-    mem: Option<std::fs::File>,
+    mem: Option<MemFile>,
     cleanup: Option<PathBuf>,
 }
 
@@ -484,6 +485,7 @@ impl Drop for Prepared {
     }
 }
 
+// gui-worker: only workers call this (files and processes)
 #[cfg(unix)]
 fn check_folder(dir: &Path) -> Result<(), ToolError> {
     use std::os::unix::fs::MetadataExt;
@@ -516,6 +518,7 @@ fn check_folder(_dir: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
+// gui-worker: only workers call this (files and processes)
 fn open_tool(path: &Path) -> Result<std::fs::File, ToolError> {
     let mut o = std::fs::OpenOptions::new();
     o.read(true);
@@ -601,6 +604,7 @@ fn changed() -> ToolError {
 pub static FORCE_PRIVATE_COPY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+// gui-worker: only workers call this (files and processes)
 #[cfg(target_os = "linux")]
 fn memfd_exec_allowed() -> bool {
     if FORCE_PRIVATE_COPY.load(std::sync::atomic::Ordering::SeqCst) {
@@ -613,12 +617,13 @@ fn memfd_exec_allowed() -> bool {
     }
 }
 
+// gui-worker: only workers call this (files and processes)
 #[cfg(target_os = "linux")]
 fn sealed_memfd(
-    src: &mut std::fs::File,
+    src: &mut MemFile,
     want: &str,
     limit: u64,
-) -> Result<Option<(std::fs::File, String)>, ToolError> {
+) -> Result<Option<(MemFile, String)>, ToolError> {
     use std::os::fd::FromRawFd;
     if !memfd_exec_allowed() {
         return Ok(None);
@@ -634,7 +639,7 @@ fn sealed_memfd(
         return Ok(None);
     }
     // SAFETY: fd is a new descriptor nobody else owns
-    let mut mem = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut mem = unsafe { MemFile::from_raw_fd(fd) };
     let digest = copy_hashing(src, Some(&mut mem), limit)?;
     if digest != want {
         return Err(changed());
@@ -789,6 +794,7 @@ pub enum RunError {
 }
 
 /// Ends the process and everything it started.
+// gui-worker: only workers call this (files and processes)
 fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
     {
@@ -810,6 +816,7 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
 
+// gui-worker: only workers call this (files and processes)
 fn pump(mut s: impl Read + Send + 'static, into: Arc<Mutex<(Vec<u8>, bool)>>, max: usize) {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];

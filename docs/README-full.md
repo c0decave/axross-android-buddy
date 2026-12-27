@@ -168,10 +168,11 @@ The live view with input, messages, the clipboard and notifications need the axr
 - **Install APK…** by drop or a browser; an app already installed is compared first (version, signer)
   and nothing is uninstalled unless the new APK checks out.
 - Several apps or APKs at once, one job with a row per app.
-- **Fetch APK… (Beta)** takes an app that is not on the phone from Google Play through the phone and saves
-  its APKs here (never launched by buddy, not left on the phone): free apps, the phone unlocked, the
-  Install button pressed by buddy only when it can prove the page - else by you. The screen tables
-  are unverified against real phones. [Details and limits](APPS.md#fetch-apk).
+- **Fetch APK…** takes an app straight from Google Play on this computer - **no phone needed**, nothing
+  installed or tapped on one - with the pinned apkeep (installed after you confirm its SHA-256), a
+  separate Google account (the token in the system keyring, never the password), APK signature checks
+  and a signer pin per app. Free apps or apps the account owns. A connected phone only suggests the
+  device profile. [Details and limits](APPS.md#fetch-apk), [design](FETCH_APK_PLAY.md).
 - More: [APPS](APPS.md).
 
 ## Backup

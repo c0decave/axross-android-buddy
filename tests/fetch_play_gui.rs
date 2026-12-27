@@ -169,6 +169,17 @@ fn the_setup_and_a_fetch_by_the_buttons_with_no_phone() {
     settle(&mut h);
     // (never on screen: not as a label, not as a value)
     assert!(!has(&h, "SECRET"));
+    // (and not to the clipboard: select all and copy give nothing)
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.step();
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::C);
+    h.step();
+    h.step();
+    let copied = format!("{:?}", h.output().platform_output.commands);
+    assert!(
+        !copied.contains("SECRET") && !copied.contains("aas_et"),
+        "the token was copied: {copied}"
+    );
     h.get_by_label("Sign in").click();
     until(&mut h, "signed in", |h| {
         app(h)

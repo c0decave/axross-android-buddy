@@ -1421,7 +1421,7 @@ pub fn all_phones(app: &mut App, ui: &mut Ui) {
             ui,
             kit::Banner::Warn,
             &format!(
-                "{name} is disconnected: {count} file(s) in its editor are kept, with changes not saved."
+                "{name}: {count} file(s) in its editor are kept, with changes not saved, while the phone is away."
             ),
             &["Show them"],
             false,
@@ -1475,6 +1475,11 @@ pub fn all_phones(app: &mut App, ui: &mut Ui) {
             match o {
                 super::multi::MultiOut::Close => app.multi.checked.clear(),
                 super::multi::MultiOut::Run(act) => app.multi_run(act),
+                super::multi::MultiOut::Open(key) => {
+                    // (its page: where the card that asks is)
+                    app.multi.checked.clear();
+                    pick_phone(app, key);
+                }
             }
         }
     }

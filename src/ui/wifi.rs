@@ -164,6 +164,12 @@ pub struct WifiPanel {
     /// The known phone the last connect was for (None: a typed address):
     /// what "Try again" and the doctor's button are about.
     pub last_known: Option<KnownPhone>,
+    /// A step pressed on a banner of the phone's page (run at the next
+    /// frame's logic): the step and the transport it is about.
+    pub pending_act: Option<(Act, String)>,
+    /// What the user typed from a phone's own screen to answer "Is this
+    /// your phone?" (the end of its serial), per transport.
+    pub gate_typed: HashMap<String, String>,
     /// Phones restarted over the network by this program, with when: the
     /// loss of the transport is then the restart, and is said so.
     pub rebooting: HashMap<String, Instant>,
@@ -243,6 +249,8 @@ impl Default for WifiPanel {
             status: None,
             msg: None,
             last_known: None,
+            pending_act: None,
+            gate_typed: HashMap::new(),
             rebooting: HashMap::new(),
             claimed_old: HashSet::new(),
             tcpip_port: buddy_adb::wifi::TCPIP_PORT,
@@ -608,6 +616,7 @@ pub fn acknowledge(app: &mut App, serial: &str) {
         .iter()
         .find(|e| e.serial == serial)
         .and_then(|e| e.transport_id);
+    app.wifi.gate_typed.remove(serial);
     app.wifi.plain_ack.insert(serial.to_owned());
     app.wifi.ack_id.insert(serial.to_owned(), id);
 }
@@ -1295,6 +1304,25 @@ fn new_qr(app: &mut App) {
 /// pairing once the phone announces it, reconnects, signals.
 pub fn logic(app: &mut App) {
     let now = Instant::now();
+    if let Some((a, serial)) = app.wifi.pending_act.take() {
+        // (the banner's step is about that phone: its entry, or its address)
+        if crate::wifi::is_wireless(&serial) {
+            match app
+                .settings
+                .wifi_phones
+                .iter()
+                .find(|k| k.last_addr.as_deref() == Some(serial.as_str()))
+                .cloned()
+            {
+                Some(k) => app.wifi.last_known = Some(k),
+                None => {
+                    app.wifi.last_known = None;
+                    app.wifi.connect_addr = serial;
+                }
+            }
+        }
+        run_act(app, a);
+    }
     super::doctor::logic(app);
     // the server's mDNS, while the window is open
     if app.wifi.open && app.wifi.poll.is_none() {
@@ -1838,7 +1866,13 @@ pub fn tab_is_private(tab: super::Tab) -> bool {
 
 /// The card shown in place of a private tab over a plaintext connection.
 /// `Some(true)`: the user accepts it for this phone, this session.
-pub fn plain_card(ui: &mut Ui, tab: super::Tab, gate: Gate) -> Option<bool> {
+pub fn plain_card(
+    ui: &mut Ui,
+    tab: super::Tab,
+    gate: Gate,
+    claim: Option<(&str, &str)>,
+    typed: &mut String,
+) -> Option<bool> {
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
         super::Tab::Messages => "Messages, calls and contacts",
@@ -1870,13 +1904,44 @@ pub fn plain_card(ui: &mut Ui, tab: super::Tab, gate: Gate) -> Option<bool> {
         ui.label(RichText::new(title).strong().color(pal.bad));
         ui.label(text);
         ui.add_space(4.0);
+        // (an encrypted connection nobody verified: what it claims, to be
+        // compared with the phone in the hand - a click alone proves nothing)
+        let claimed = match (gate, claim) {
+            (Gate::Unverified, Some((_, serial))) if !serial.trim().is_empty() => {
+                Some(serial)
+            }
+            _ => None,
+        };
+        let mut matches = true;
+        if let (Some(serial), Some((model, _))) = (claimed, claim) {
+            ui.label(crate::linksec::claim_text(
+                if model.is_empty() { "phone" } else { model },
+                serial,
+            ));
+            ui.horizontal(|ui| {
+                ui.label("Last four characters of the serial, from the phone:");
+                ui.add(egui::TextEdit::singleline(typed).desired_width(80.0).char_limit(32));
+            });
+            matches = crate::linksec::tail_matches(serial, typed);
+            if !matches && !typed.trim().is_empty() {
+                ui.label(
+                    RichText::new(
+                        "That is not the end of the serial this connection reported: it may not be your phone. Check the phone's screen again, or connect by cable.",
+                    )
+                    .color(pal.bad),
+                );
+            }
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .button(if gate == Gate::Unverified {
-                    "Yes, this is my phone (this session)"
-                } else {
-                    "Continue anyway (this phone, this session)"
-                })
+                .add_enabled(
+                    matches,
+                    egui::Button::new(if gate == Gate::Unverified {
+                        "Yes, this is my phone (this session)"
+                    } else {
+                        "Continue anyway (this phone, this session)"
+                    }),
+                )
                 .on_hover_text(
                     "Asked once for this connection; again after it is lost or buddy restarts",
                 )
@@ -2096,12 +2161,19 @@ pub fn run_act(app: &mut App, a: Act) {
             }
             run_act(app, Act::Retry);
         }
-        Act::KnownPhones => app.wifi.tab = WifiTab::Known,
+        Act::KnownPhones => {
+            app.wifi.tab = WifiTab::Known;
+            open(app);
+        }
         Act::PairCode => app.wifi.tab = WifiTab::Code,
         Act::OlderWay => app.wifi.tab = WifiTab::Tcpip,
         Act::Recheck => app.wifi.doctor.want_read = true,
         // (drawn where they are handled: the companion tab, Fetch APK)
-        Act::PairKey | Act::CompanionTab | Act::CancelPairing | Act::FetchAgain => {}
+        Act::PairKey
+        | Act::CompanionTab
+        | Act::CancelPairing
+        | Act::FetchAgain
+        | Act::OpenPhonePage => {}
     }
 }
 

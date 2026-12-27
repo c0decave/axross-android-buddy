@@ -33,9 +33,18 @@ pub struct PhoneTag {
     pub dev: Option<Device>,
     /// As read when it was opened (questions read it again).
     pub identity: Option<Identity>,
+    /// Where it stands: every surface that shows the phone shows this
+    /// state's words and steps ([`crate::nextstep::PhoneState`]).
+    pub state: crate::nextstep::PhoneState,
 }
 
 impl PhoneTag {
+    /// Why the phone cannot be acted on yet, with its next steps (None: it
+    /// can).
+    pub fn why_not_ready(&self) -> Option<crate::nextstep::Msg> {
+        self.state.msg()
+    }
+
     /// "Pixel 7 · #3fa2" (with "· transport 5" for a twin).
     pub fn name(&self) -> String {
         if self.model.is_empty() {

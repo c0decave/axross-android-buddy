@@ -121,6 +121,8 @@ pub struct PeerView {
     pub name: String,
     pub colour: usize,
     pub dev: Option<Device>,
+    /// Where the phone stands (None-device: why, and what to do).
+    pub state: crate::nextstep::PhoneState,
     pub path: Vec<u8>,
     edit: String,
     pub listing: Listing<RemoteEntry>,
@@ -141,6 +143,7 @@ impl PeerView {
             name: t.name(),
             colour: t.colour,
             dev: t.dev.clone(),
+            state: t.state.clone(),
             edit: String::from_utf8_lossy(&path).into_owned(),
             path,
             listing: Listing::default(),
@@ -794,7 +797,7 @@ impl FilesPane {
             Side::Other => {
                 let Some(p) = &self.peer else { return };
                 let Some(d) = p.dev.clone() else {
-                    self.note = Some("The other phone is not ready: not searched.".into());
+                    self.note = Some(format!("{} Not searched.", self.peer_words()));
                     return;
                 };
                 (
@@ -1026,6 +1029,29 @@ impl FilesPane {
     /// The phones of this frame: the other phone's device (ready or not)
     /// and its name taken from them; its first listing asked for once it
     /// is ready.
+    /// The other phone's state in words with its first step (never a bare
+    /// "not ready").
+    fn peer_words(&self) -> String {
+        match self
+            .peer
+            .as_ref()
+            .map_or(Some(crate::nextstep::Msg::PhoneOpening), |p| p.state.msg())
+        {
+            Some(m) => format!(
+                "The other phone: {} {}",
+                m.text(),
+                m.steps()
+                    .into_iter()
+                    .find_map(|s| match s {
+                        crate::nextstep::Step::Say(t) => Some(t),
+                        crate::nextstep::Step::Do(_) => None,
+                    })
+                    .unwrap_or_default()
+            ),
+            None => "The other phone can be used.".into(),
+        }
+    }
+
     fn sync_peer(&mut self, jobs: &Jobs, key: &DeviceKey, tags: &Phones) {
         self.tags = tags.to_vec();
         if self.focus == Side::Pc && self.peer.is_some() {
@@ -1038,10 +1064,16 @@ impl FilesPane {
         match tags.iter().find(|t| t.key == p.key) {
             Some(t) => {
                 p.dev = t.dev.clone();
+                p.state = t.state.clone();
                 p.name = t.name();
                 p.colour = t.colour;
             }
-            None => p.dev = None,
+            None => {
+                p.dev = None;
+                p.state = crate::nextstep::PhoneState::Gone {
+                    wireless: crate::wifi::is_wireless(&p.key.serial),
+                };
+            }
         }
         if !p.started && p.dev.is_some() {
             p.started = true;
@@ -1693,7 +1725,7 @@ impl FilesPane {
         if self.peer.as_ref().is_some_and(|p| p.dev.is_none())
             && (matches!(job.srcs, Srcs::Other(..)) || matches!(job.dest, Dest::Other(..)))
         {
-            self.note = Some("The other phone is not ready: nothing was done.".into());
+            self.note = Some(format!("{} Nothing was done.", self.peer_words()));
             return;
         }
         if job.moving && job.crosses() {
@@ -3342,8 +3374,7 @@ impl FilesPane {
                         }
                         Target::Other(from, _) => {
                             let Some(d) = self.peer.as_ref().and_then(|p| p.dev.clone()) else {
-                                self.note =
-                                    Some("The other phone is not ready: not renamed.".into());
+                                self.note = Some(format!("{} Not renamed.", self.peer_words()));
                                 return;
                             };
                             on = d;
@@ -3476,7 +3507,25 @@ impl FilesPane {
                             ui.label(
                                 RichText::new("●").color(crate::theme::phone_colour(t.colour)),
                             );
-                            ui.add_enabled(t.dev.is_some(), egui::Button::selectable(on, t.name()))
+                            let b = ui.add_enabled(
+                                t.dev.is_some(),
+                                egui::Button::selectable(on, t.name()),
+                            );
+                            // (why it cannot be picked, and what to do)
+                            match t.why_not_ready() {
+                                Some(m) => b.on_disabled_hover_text(format!(
+                                    "{} {}",
+                                    m.text(),
+                                    m.steps()
+                                        .into_iter()
+                                        .find_map(|s| match s {
+                                            crate::nextstep::Step::Say(t) => Some(t),
+                                            crate::nextstep::Step::Do(_) => None,
+                                        })
+                                        .unwrap_or_default()
+                                )),
+                                None => b,
+                            }
                         })
                         .inner;
                     if r.clicked() {
@@ -3700,11 +3749,13 @@ impl FilesPane {
         if let Some(e) = err {
             error_label(ui, &e);
         }
-        if side == Side::Other && self.peer.as_ref().is_some_and(|p| p.dev.is_none()) {
-            ui.label(
-                RichText::new("This phone is not ready (gone, or opening): nothing is done on it until it is.")
-                    .color(pal.warn),
-            );
+        if side == Side::Other
+            && let Some(m) = self.peer.as_ref().and_then(|p| p.state.msg())
+        {
+            // (the state in words with its steps: waiting for an answer, opening,
+            // gone, unusable - never a bare "not ready")
+            ui.label(RichText::new(m.text()).color(pal.warn));
+            super::wifi::draw_steps(ui, &m, &[]);
         }
         // the desktop's files held over the window: the pane they would go to
         let os_hover = ui.input(|i| !i.raw.hovered_files.is_empty());

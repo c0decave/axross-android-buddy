@@ -94,6 +94,33 @@ pub fn unverified_card_text(what: &str) -> String {
     )
 }
 
+/// The last four characters of a serial (what the phone's own screen shows
+/// as the end of its serial number).
+pub fn serial_tail(serial: &str) -> String {
+    let c: Vec<char> = serial.trim().chars().collect();
+    c[c.len().saturating_sub(4)..].iter().collect()
+}
+
+/// Whether what the user typed from the phone's own screen is the end of
+/// the serial the connection reported (case and spaces do not matter; four
+/// characters at least, so one letter does not pass).
+pub fn tail_matches(reported: &str, typed: &str) -> bool {
+    let t: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
+    let r = reported.trim();
+    t.chars().count() >= 4.min(r.chars().count())
+        && !t.is_empty()
+        && r.to_ascii_lowercase().ends_with(&t.to_ascii_lowercase())
+}
+
+/// The part of the card that states what the connection claims to be, and
+/// asks to compare it with the phone in the user's hand.
+pub fn claim_text(model: &str, serial: &str) -> String {
+    format!(
+        "This connection says it is a {model} whose serial number ends in {}. Take the phone you mean in your hand: Settings, About phone shows its model and serial number. Type the last four characters of the serial from the phone's own screen below - it must match. That tells a different device from yours; it does not stop someone relaying the connection to your phone, only the companion's pinned key does.",
+        serial_tail(serial)
+    )
+}
+
 /// The words of the plaintext card.
 pub fn plain_card_text(what: &str) -> String {
     format!(
@@ -107,6 +134,20 @@ mod tests {
 
     /// How an `ip:port` is judged: plaintext unless something proves TLS; a
     /// cable is a cable; the connect service's name is TLS.
+    #[test]
+    fn the_serials_end_is_compared_with_the_phones_own_screen() {
+        assert_eq!(serial_tail("R58M12345"), "2345");
+        assert_eq!(serial_tail("ab"), "ab");
+        assert!(tail_matches("R58M12345", "2345"));
+        assert!(tail_matches("R58M12345", " 23 45 "));
+        assert!(tail_matches("r58m1abcd", "ABCD"));
+        assert!(!tail_matches("R58M12345", "2346"));
+        assert!(!tail_matches("R58M12345", "5"));
+        assert!(!tail_matches("R58M12345", ""));
+        assert!(!tail_matches("R58M12345", "R58M"));
+        assert!(tail_matches("abc", "abc"));
+    }
+
     #[test]
     fn the_type_of_a_transport() {
         assert_eq!(classify("R58M12345", false, false), Security::Usb);

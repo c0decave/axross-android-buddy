@@ -861,6 +861,27 @@ pub struct Input {
     pub serial: Option<String>,
 }
 
+/// The connect services of the server's list that are THIS phone's: its
+/// remembered service name, or its own serial in the name - and on an
+/// address a phone can have on a private or link-local network. An
+/// unauthenticated announcement of anything else is never probed, also when
+/// the phone is not identified (review net-4 N10).
+pub fn announced_for(
+    list: &[buddy_adb::wifi::MdnsService],
+    guid: Option<&str>,
+    serial: Option<&str>,
+) -> Vec<std::net::SocketAddr> {
+    list.iter()
+        .filter(|s| {
+            s.kind == ServiceKind::Connect
+                && crate::wifi::plausible_peer(s.addr.ip())
+                && (guid.is_some_and(|g| s.name == g)
+                    || serial.is_some_and(|hw| buddy_adb::wifi::serial_in_guid(&s.name) == Some(hw)))
+        })
+        .map(|s| s.addr)
+        .collect()
+}
+
 /// Asks the system. Workers only; cancellable; every step bounded.
 // gui-worker: called from the doctor job only
 pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
@@ -889,16 +910,7 @@ pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
     {
         f.pairing_open = list.iter().any(|s| s.kind == ServiceKind::Pairing);
         let identified = input.guid.is_some() || input.serial.is_some();
-        let mine = |s: &&buddy_adb::wifi::MdnsService| {
-            s.kind == ServiceKind::Connect
-                && (!identified
-                    || input.guid.as_ref().is_some_and(|g| &s.name == g)
-                    || input
-                        .serial
-                        .as_deref()
-                        .is_some_and(|hw| buddy_adb::wifi::serial_in_guid(&s.name) == Some(hw)))
-        };
-        f.connect_services = list.iter().filter(mine).map(|s| s.addr).collect();
+        f.connect_services = announced_for(&list, input.guid.as_deref(), input.serial.as_deref());
         listed_ok = identified;
     }
     f.target = input.addr.as_deref().and_then(buddy_adb::wifi::parse_addr);
@@ -1004,6 +1016,38 @@ mod tests {
         d.steps
             .iter()
             .any(|s| matches!(s, Step::Do { action, .. } if action == a))
+    }
+
+    /// R4-7 / N10: only an announcement that is the selected phone's, on an
+    /// address a phone can have, is ever probed.
+    #[test]
+    fn only_this_phones_announcements_on_private_addresses_are_probed() {
+        use buddy_adb::wifi::{MdnsService, ServiceKind};
+        let svc = |name: &str, a: &str| MdnsService {
+            name: name.into(),
+            kind: ServiceKind::Connect,
+            addr: addr(a),
+        };
+        let list = vec![
+            svc("adb-R58M123-AbCdEf", "192.168.1.50:37123"),
+            // the same name on a public address: never probed
+            svc("adb-R58M123-AbCdEf", "8.8.8.8:37123"),
+            // another phone's, however private
+            svc("adb-OTHER99-QwErTy", "192.168.1.60:40000"),
+            // a stranger's announcement with this phone's serial but a public address
+            svc("adb-R58M123-Zzzzzz", "203.0.113.9:5555"),
+            // the serial in another name, private: this phone (its own serial)
+            svc("adb-R58M123-Zzzzzz", "10.0.0.7:5555"),
+        ];
+        let by_guid = announced_for(&list, Some("adb-R58M123-AbCdEf"), None);
+        assert_eq!(by_guid, vec![addr("192.168.1.50:37123")]);
+        let by_serial = announced_for(&list, None, Some("R58M123"));
+        assert_eq!(
+            by_serial,
+            vec![addr("192.168.1.50:37123"), addr("10.0.0.7:5555")]
+        );
+        // a phone that is not identified: nothing is probed
+        assert!(announced_for(&list, None, None).is_empty());
     }
 
     fn has_words(d: &Diagnosis, w: &str) -> bool {

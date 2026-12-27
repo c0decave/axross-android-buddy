@@ -421,7 +421,14 @@ impl FetchPane {
                             failed.clone()
                         };
                         let m = if !failed.is_empty() {
-                            Some(if crate::wifi::is_wireless(&key.serial) {
+                            // (the words of "the connection dropped" only where
+                            // a row's own failure says the link was lost: a page
+                            // that is not recognised is not a dropped link)
+                            let lost = r.rows.iter().any(|(_, s)| {
+                                matches!(s, RowState::Failed(t)
+                                    if crate::nextstep::names_a_lost_connection(t))
+                            });
+                            Some(if lost && crate::wifi::is_wireless(&key.serial) {
                                 crate::nextstep::Msg::FetchLinkLost(String::new())
                             } else {
                                 crate::nextstep::Msg::FetchFailed(String::new())

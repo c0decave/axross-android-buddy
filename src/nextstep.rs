@@ -41,6 +41,8 @@ pub enum Act {
     Recheck,
     /// A fetch again.
     FetchAgain,
+    /// Go to the phone's own page (the card that asks is there).
+    OpenPhonePage,
 }
 
 impl Act {
@@ -57,6 +59,7 @@ impl Act {
             Act::CancelPairing => "Cancel",
             Act::Recheck => "Check again",
             Act::FetchAgain => "Fetch again",
+            Act::OpenPhonePage => "Open its page",
         }
     }
 }
@@ -128,6 +131,16 @@ pub enum Msg {
     FetchInstalled,
     /// The user cancelled a fetch: nothing is lost, and it goes on.
     FetchCancelled,
+    // -- the state of a phone, wherever the window shows it (review net-4) ---
+    /// The phone's connection has a question to answer first (the gate).
+    PhoneWaitsForAnswer,
+    /// The phone is being opened.
+    PhoneOpening,
+    /// The phone is not in the list any more.
+    PhoneGone { wireless: bool },
+    /// The phone is listed, but cannot be used (offline, unauthorized, ...):
+    /// the state's name.
+    PhoneUnusable(String),
     // -- the modes that have no network --------------------------------------
     UsbOnly(String),
 }
@@ -175,12 +188,16 @@ impl Msg {
             Msg::FetchInstalled,
             Msg::FetchCancelled,
             Msg::UsbOnly(s()),
+            Msg::PhoneWaitsForAnswer,
+            Msg::PhoneOpening,
+            Msg::PhoneGone { wireless: true },
+            Msg::PhoneUnusable(s()),
         ]
     }
 
     /// The number of kinds, and each one's place: the test checks
     /// `all()` holds every place once.
-    pub const COUNT: usize = 34;
+    pub const COUNT: usize = 38;
 
     pub fn index(&self) -> usize {
         match self {
@@ -218,6 +235,10 @@ impl Msg {
             Msg::UsbOnly(_) => 31,
             Msg::InputNeeded(_) => 32,
             Msg::FetchCancelled => 33,
+            Msg::PhoneWaitsForAnswer => 34,
+            Msg::PhoneOpening => 35,
+            Msg::PhoneGone { .. } => 36,
+            Msg::PhoneUnusable(_) => 37,
         }
     }
 
@@ -229,6 +250,8 @@ impl Msg {
                 | Msg::RestartedOverNetwork
                 | Msg::FetchInstalled
                 | Msg::FetchCancelled
+                | Msg::PhoneWaitsForAnswer
+                | Msg::PhoneOpening
         )
     }
 
@@ -254,6 +277,11 @@ impl Msg {
             | Msg::FetchRefused(t)
             | Msg::InputNeeded(t)
             | Msg::UsbOnly(t) => t.clone(),
+            Msg::PhoneWaitsForAnswer => "This phone waits for your answer about its connection: nothing is sent to it, and nothing is read from it, until you give it.".into(),
+            Msg::PhoneOpening => "The phone is being opened.".into(),
+            Msg::PhoneGone { wireless: true } => "The phone is disconnected: its pages come back when it is connected again (a phone on Wi-Fi, Bluetooth or a hotspot does not come back by itself).".into(),
+            Msg::PhoneGone { wireless: false } => "The phone is disconnected: its pages come back when it does.".into(),
+            Msg::PhoneUnusable(state) => format!("The phone is {state}."),
             Msg::RestartedOverNetwork => "The phone is restarting: its connection ended.".into(),
             Msg::ServerStartDisabled => "The adb server is not running, and starting it by itself is switched off in the settings.".into(),
             Msg::ServerStartNotFound => "The adb server is not running, and the adb program was not found.".into(),
@@ -296,7 +324,7 @@ impl Msg {
                 Step::Do(OlderWay),
                 Step::Do(Retry),
                 say(
-                    "Connect the phone by cable once so its Android version can be read, or say it is Android 10 or older in the older-way tab (that is your word, shown as such).",
+                    "Connect the phone by cable once so its Android version can be read, or say it is Android 10 or older in the older-way tab. That is your word, shown as such: a phone that hides its version can use it to get the plaintext way, so say it only for a phone you know.",
                 ),
             ],
             Msg::NotThePhone(_) => vec![
@@ -472,6 +500,35 @@ impl Msg {
             Msg::FetchInstalled => vec![say(
                 "Use Export APK for that app: it copies the installed APKs here without installing or removing anything.",
             )],
+            Msg::PhoneWaitsForAnswer => vec![
+                Step::Do(OpenPhonePage),
+                say(
+                    "Open the phone's page and answer its question there (Continue anyway, or Yes, this is my phone); the phone is used by this view after that. On the phone itself nothing needs to be tapped for this.",
+                ),
+            ],
+            Msg::PhoneOpening => vec![
+                Step::Do(Doctor),
+                say(
+                    "Wait a moment: the phone's details are read now. If it does not open within a minute, unlock the phone and keep it awake, then use the connection doctor.",
+                ),
+            ],
+            Msg::PhoneGone { wireless: true } => vec![
+                Step::Do(KnownPhones),
+                Step::Do(Doctor),
+                say(
+                    "Press Connect for the phone in Known phones. If it does not come back: on the phone switch Wireless debugging off and on again (its port changes), or connect the cable once; the connection doctor says what stops it.",
+                ),
+            ],
+            Msg::PhoneGone { wireless: false } => vec![say(
+                "Plug the phone in again (try another cable or port), unlock it, and allow USB debugging for this computer if it asks.",
+            )],
+            Msg::PhoneUnusable(_) => vec![
+                Step::Do(Doctor),
+                Step::Do(KnownPhones),
+                say(
+                    "Unlock the phone and tap Allow on the debugging question (Always allow from this computer). A phone on Wi-Fi or Bluetooth: press Connect in Known phones, or pair again; on a cable: unplug and plug in again, or restart the adb server in the connection doctor.",
+                ),
+            ],
             Msg::UsbOnly(_) => vec![say(
                 "Connect the phone by cable first (this action needs USB: the bootloader, fastboot and recovery have no network), then do it again.",
             )],
@@ -536,6 +593,71 @@ pub fn gate_msg(g: crate::ui::wifi::Gate) -> Option<Msg> {
     }
 }
 
+/// Where a phone stands, as every surface that shows a phone sees it
+/// (the page's banner, the several-phones view, the Files tab's other
+/// pane, the phone list): ONE enumeration, so a state never reaches a
+/// screen without its words and steps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PhoneState {
+    Ready,
+    /// Open, and its connection waits for the user's answer ([`gate_msg`]).
+    WaitingForAnswer,
+    Opening,
+    /// Not in the adb server's list.
+    Gone { wireless: bool },
+    /// In the list, in a state no service can be opened in.
+    Unusable(String),
+}
+
+impl PhoneState {
+    /// What to show where the phone is not usable (None: it is).
+    pub fn msg(&self) -> Option<Msg> {
+        match self {
+            PhoneState::Ready => None,
+            PhoneState::WaitingForAnswer => Some(Msg::PhoneWaitsForAnswer),
+            PhoneState::Opening => Some(Msg::PhoneOpening),
+            PhoneState::Gone { wireless } => Some(Msg::PhoneGone {
+                wireless: *wireless,
+            }),
+            PhoneState::Unusable(s) => Some(Msg::PhoneUnusable(s.clone())),
+        }
+    }
+
+    /// Every state once (a sample each), for the tests.
+    pub fn samples() -> Vec<PhoneState> {
+        vec![
+            PhoneState::Ready,
+            PhoneState::WaitingForAnswer,
+            PhoneState::Opening,
+            PhoneState::Gone { wireless: true },
+            PhoneState::Gone { wireless: false },
+            PhoneState::Unusable("offline".into()),
+        ]
+    }
+}
+
+/// Whether a fetch's failure text names a lost connection (the link, the
+/// adb server's transport) and not something the page or the phone said:
+/// only then are the words about reconnecting right.
+pub fn names_a_lost_connection(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    [
+        "closed",
+        "timed out",
+        "timeout",
+        "connection",
+        "broken pipe",
+        "reset by peer",
+        "unreachable",
+        "no route",
+        "offline",
+        "device not found",
+        "no answer",
+    ]
+    .iter()
+    .any(|w| t.contains(w))
+}
+
 /// A fetch's failure as the message it is (exhaustive: a new kind needs
 /// its steps).
 pub fn fetch_msg(e: &crate::fetchapk::FetchError, wireless: bool) -> Msg {
@@ -544,7 +666,7 @@ pub fn fetch_msg(e: &crate::fetchapk::FetchError, wireless: bool) -> Msg {
         FetchError::Refused(m) => Msg::FetchRefused(m.clone()),
         FetchError::Installed => Msg::FetchInstalled,
         FetchError::Cancelled => Msg::FetchCancelled,
-        FetchError::Failed(m) if wireless => Msg::FetchLinkLost(m.clone()),
+        FetchError::Failed(m) if wireless && names_a_lost_connection(m) => Msg::FetchLinkLost(m.clone()),
         FetchError::Failed(m) => Msg::FetchFailed(m.clone()),
     }
 }

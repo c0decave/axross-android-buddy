@@ -600,7 +600,18 @@ impl App {
             .map(|(k, s)| {
                 let twin = dups.contains(&k.serial);
                 let (model, tag) = phones::tag_of(k, &s.entry.model, twin);
+                let waiting = wifi::needs_plain_ack(self, &k.serial);
+                let state = if !s.entry.state.usable() {
+                    crate::nextstep::PhoneState::Unusable(s.entry.state.label().to_owned())
+                } else if s.ready().is_none() {
+                    crate::nextstep::PhoneState::Opening
+                } else if waiting {
+                    crate::nextstep::PhoneState::WaitingForAnswer
+                } else {
+                    crate::nextstep::PhoneState::Ready
+                };
                 phones::PhoneTag {
+                    state,
                     key: k.clone(),
                     model,
                     tag,
@@ -618,6 +629,48 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    /// A phone's state in words with its first step, for a notice (never a
+    /// bare "not ready").
+    pub fn state_words(&self, k: &DeviceKey) -> String {
+        let m = self
+            .tags()
+            .into_iter()
+            .find(|t| &t.key == k)
+            .and_then(|t| t.why_not_ready())
+            .unwrap_or_else(|| {
+                crate::nextstep::Msg::PhoneGone {
+                    wireless: crate::wifi::is_wireless(&k.serial),
+                }
+            });
+        let step = m.steps().into_iter().find_map(|s| match s {
+            crate::nextstep::Step::Say(t) => Some(t),
+            crate::nextstep::Step::Do(_) => None,
+        });
+        format!("{} {}", m.text(), step.unwrap_or_default())
+    }
+
+    /// A phone's state that stops its pages, as a banner with its words and
+    /// next steps (the buttons run at the next frame: [`wifi::logic`]).
+    fn state_banner(
+        ui: &mut egui::Ui,
+        kind: kit::Banner,
+        state: &crate::nextstep::PhoneState,
+        serial: &str,
+        wifi_panel: &mut wifi::WifiPanel,
+    ) {
+        let Some(m) = state.msg() else { return };
+        kit::banner(ui, kind, &m.text(), &[], false);
+        // (a cable phone's steps are words; a network phone also gets the buttons)
+        let acts: &[crate::nextstep::Act] = if crate::wifi::is_wireless(serial) {
+            &[crate::nextstep::Act::KnownPhones, crate::nextstep::Act::Doctor]
+        } else {
+            &[crate::nextstep::Act::Doctor]
+        };
+        if let Some(a) = wifi::draw_steps(ui, &m, acts) {
+            wifi_panel.pending_act = Some((a, serial.to_owned()));
+        }
     }
 
     /// Everything but drawing: events, streams, debounced work.
@@ -2262,22 +2315,14 @@ impl App {
             }
         });
         if !s.present {
-            kit::banner(
-                ui,
-                kit::Banner::Bad,
-                "The phone is disconnected: its pages come back when it does.",
-                &[],
-                false,
-            );
+            let state = crate::nextstep::PhoneState::Gone {
+                wireless: crate::wifi::is_wireless(&key.serial),
+            };
+            Self::state_banner(ui, kit::Banner::Bad, &state, &key.serial, &mut self.wifi);
             s.files.kept_editors_ui(ui, &jobs, &key);
         } else if !s.entry.state.usable() && s.entry.state != buddy_adb::DeviceState::Sideload {
-            kit::banner(
-                ui,
-                kit::Banner::Warn,
-                &format!("The phone is {}.", s.entry.state.label()),
-                &[],
-                false,
-            );
+            let state = crate::nextstep::PhoneState::Unusable(s.entry.state.label().to_owned());
+            Self::state_banner(ui, kit::Banner::Warn, &state, &key.serial, &mut self.wifi);
         }
         if let Some(e) = &s.open_error {
             if kit::banner(
@@ -2316,7 +2361,19 @@ impl App {
                 .as_ref()
                 .is_some_and(|h| h.sealed.load(std::sync::atomic::Ordering::SeqCst));
         if plain_ask && wifi::tab_is_private(s.tab) && !sealed {
-            if wifi::plain_card(ui, s.tab, gate) == Some(true) {
+            let claim = s
+                .identity
+                .as_ref()
+                .map(|i| (s.entry.model.replace('_', " "), i.serialno.clone()));
+            let typed = self.wifi.gate_typed.entry(key.serial.clone()).or_default();
+            if wifi::plain_card(
+                ui,
+                s.tab,
+                gate,
+                claim.as_ref().map(|(m, s)| (m.as_str(), s.as_str())),
+                typed,
+            ) == Some(true)
+            {
                 wifi::acknowledge(self, &key.serial);
             }
             return;
@@ -2658,16 +2715,16 @@ impl App {
                 .and_then(|o| Some((o.ready().cloned()?, o.generation)));
             let why = if dups.contains(&k.serial) {
                 Some(
-                    "Another device has that phone's serial: changes that lose data are off until only one is attached.",
+                    "Another device has that phone's serial: changes that lose data are off until only one is attached.".to_owned(),
                 )
             } else if ready.is_none() {
-                Some("The other phone is not ready: nothing was done.")
+                Some(format!("{} Nothing was done.", self.state_words(k)))
             } else {
                 None
             };
             if let Some(why) = why {
                 if let Some(s) = self.sessions.get_mut(key) {
-                    s.notice = Some((why.into(), true));
+                    s.notice = Some((why, true));
                 }
                 return;
             }
@@ -2684,6 +2741,7 @@ impl App {
                 dev,
             ));
         }
+        let unready = self.state_words(key);
         let Some(s) = self.sessions.get_mut(key) else {
             return;
         };
@@ -2695,7 +2753,7 @@ impl App {
             return;
         }
         let Some(dev) = s.ready().cloned() else {
-            s.notice = Some(("The phone is not ready: nothing was done.".into(), true));
+            s.notice = Some((format!("{unready} Nothing was done."), true));
             return;
         };
         if s.identity.is_none() {
@@ -2762,12 +2820,24 @@ impl App {
             .collect();
         // (the rows that do not run, and why)
         let refused = |t: &phones::PhoneTag| -> Option<String> {
-            if t.dev.is_none() {
-                Some("not ready: nothing was done".into())
-            } else if plain.contains(&t.key.serial)
-                && !matches!(act, crate::multi::MultiAct::Reboot(_))
+            // (a restart is allowed for a phone that waits for its answer:
+            // it carries no private data)
+            if let Some(m) = t.why_not_ready()
+                && !(plain.contains(&t.key.serial)
+                    && t.state == crate::nextstep::PhoneState::WaitingForAnswer
+                    && matches!(act, crate::multi::MultiAct::Reboot(_)))
             {
-                Some("its connection is not encrypted: open its page and continue there first - nothing was done".into())
+                // (the state's words and its first instruction: a phone
+                // that waits for its answer says where to give it)
+                let step = m
+                    .steps()
+                    .into_iter()
+                    .find_map(|s| match s {
+                        crate::nextstep::Step::Say(t) => Some(t),
+                        crate::nextstep::Step::Do(_) => None,
+                    })
+                    .unwrap_or_default();
+                Some(format!("{} {step} Nothing was done.", m.text()))
             } else if t.twin && act.loses_data() {
                 Some("same serial twice: nothing that loses data runs on it (twin rules)".into())
             } else {
@@ -2789,7 +2859,7 @@ impl App {
                 go.len(),
                 if go.len() < picked.len() {
                     format!(
-                        " {} of the checked phones are left out (not ready, or a twin).",
+                        " {} of the checked phones are left out (each one's row says why and what to do, or it is a twin).",
                         picked.len() - go.len()
                     )
                 } else {
@@ -2861,15 +2931,13 @@ impl App {
     /// "allow older version" (asked first, gate B).
     pub fn install_on(&mut self, from: &DeviceKey, target: &DeviceKey, src: ops::ApkSource) {
         let jobs = self.jobs.clone();
+        let unready = self.state_words(target);
         let Some(t) = self.sessions.get_mut(target) else {
             return;
         };
         let Some(dev) = t.ready().cloned() else {
             if let Some(s) = self.sessions.get_mut(from) {
-                s.notice = Some((
-                    "That phone is not ready: nothing was installed.".into(),
-                    true,
-                ));
+                s.notice = Some((format!("{unready} Nothing was installed."), true));
             }
             return;
         };

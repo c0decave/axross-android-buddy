@@ -22,7 +22,7 @@ identity checks, remembering a phone - is the [wireless debugging](PHONES.md#wir
 | Switch Bluetooth tethering (or the hotspot) on, on the phone. | Nothing: it never switches tethering, joins a network, changes a route or touches either side's network settings. |
 | Pair the phone with the computer and join its network (or its Wi-Fi). | Reads the computer's own interface and route tables once a time **Detect phone network** is pressed (and when the tab opens, and once when a network phone appears): read-only, on a worker, nothing sent. |
 | Press **Connect** (and pair once, on Android 11+, with the pairing code). | Offers what it found with the reasons; fills in the phone's address; checks the route; connects through the adb server; checks it is the phone as any wireless phone is; remembers it by its ID. |
-| Press **Switch to port 5555 and connect** (only where TLS is proven impossible, with your opt-in, on the cable once). | `adb tcpip`, then the connect at the phone's address on that network. |
+| Press **Switch to port 5555 and connect** (only where Wireless debugging is shown not to run for this phone on this link, with your opt-in, on the cable once). | `adb tcpip`, then the connect at the phone's address on that network. |
 
 Nothing connects by itself because a network looked right: detection only **offers**.
 
@@ -83,7 +83,7 @@ What it says:
   mDNS if it sees the phone there, else the port you type).
 - **Older phones, or a link where Wireless debugging cannot run:** `adb tcpip` over the cable once (the
   computer on the phone's network at the same time), then the phone's address - offered only after
-  [TLS is proven impossible](#tls-first), with your opt-in for that phone. The same checks follow: its serial
+  [Wireless debugging is shown not to run](#tls-first), with your opt-in for that phone. The same checks follow: its serial
   and the hash of its Android ID (taken over the cable) must come back.
 - **Identity** is the Wi-Fi code's: remembered by ID/serial, never by address; a phone at a remembered
   address must have the remembered serial *and* the remembered Android ID (a hash is kept, never the ID);
@@ -123,7 +123,12 @@ What it says:
   session, or the identity check of a remembered phone (serial and Android ID) - protects against an
   **active attacker** pretending to be the phone. The header shows both marks. A transport the server made
   itself, named `adb-<serial>-<x>._adb-tls-connect._tcp`, is **not** verified by its name (the name is public
-  in mDNS): the name starts the check, and until the check passes it is "Is this your phone?".
+  in mDNS): the name starts the check, and until the check passes it is "Is this your phone?". That card is
+  not a blind click: it shows the model and the **end of the serial** the connection reported, and opens only when
+  you type the last four characters of the serial from the phone's own screen (Settings, About phone). It tells a
+  different device from yours; a relay to your own phone is only stopped by the companion's pinned key. The
+  doctor probes only addresses of the **selected phone's** announcements (its remembered service name or its
+  own serial in the name) on private or link-local addresses - never an arbitrary announcement.
 
 ## TLS first
 
@@ -262,7 +267,10 @@ Bluetooth tethering manages about 1-3 Mbit/s.
   never anybody else's - not another phone's, not the adb server's own probes - and never twice over. The
   companion's heartbeat, its input expiry, the live view's staleness, the Fetch APK waits stretch the same
   way, and a big transfer on the same wire does not close the companion's session: a late answer while
-  other streams of the phone move bytes is a busy link, not a dead one.
+  other streams of the phone move bytes is a busy link, not a dead one. What counts as a sign of life is what
+  comes **from** the phone, and a push or pull that is under way (a chunk and its ack can take longer than the
+  heartbeat's timeout at 1 Mbit/s); what this computer writes into a half-open link proves nothing. The excuse is
+  bounded (twelve late answers in a row), so a dead companion behind a busy link is still found.
 - **The header** says how the phone is connected: *USB*, *Wi-Fi*, *Bluetooth network*, *Phone hotspot*,
   with ", slow link" where it is.
 - **The live view** starts small (720 pixels, up to 10 pictures a second, 0.6 Mbit/s; screenshots no

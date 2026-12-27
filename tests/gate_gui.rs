@@ -192,6 +192,31 @@ fn every_private_tab_asks(serial: &str, title: &str, yes: &str) {
     // the answer, on the Tools tab (the bug report): the card goes
     app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Tools;
     step(&mut h);
+    if title == "Is this your phone?" {
+        // (net-4 N10: no blind click - the card says what the connection
+        // claims and wants the end of the serial from the phone's own
+        // screen; the wrong one does not open it)
+        step(&mut h);
+        assert!(has_text(&h, "whose serial number ends in 2345"));
+        app_mut(&mut h)
+            .wifi
+            .gate_typed
+            .insert(serial.to_owned(), "9999".into());
+        step(&mut h);
+        step(&mut h);
+        h.get_by_role_and_label(egui::accesskit::Role::Button, yes)
+            .click_accesskit();
+        step(&mut h);
+        step(&mut h);
+        assert!(has_text(&h, title), "a wrong tail opened the tab");
+        assert!(!axross_android_buddy::linkgate::private_adb_ok(serial));
+        app_mut(&mut h)
+            .wifi
+            .gate_typed
+            .insert(serial.to_owned(), "2345".into());
+        step(&mut h);
+        step(&mut h);
+    }
     h.get_by_role_and_label(egui::accesskit::Role::Button, yes)
         .click_accesskit();
     step(&mut h);
@@ -293,5 +318,85 @@ fn the_messages_tab_does_not_read_google_messages_over_a_connection_that_asked()
             .iter()
             .any(|(w, t)| w == "Google Messages" && t.contains("not been accepted"))
     });
+    set_override(None);
+}
+
+/// Net-4 R4-4: a phone that waits for its answer is not "not ready" with
+/// no step: the several-phones view and the Files tab's pane say it waits,
+/// where the answer is given, and offer the phone's page.
+#[test]
+fn a_phone_that_waits_for_its_answer_says_so_with_its_step_everywhere() {
+    use axross_android_buddy::multi::MultiAct;
+    use axross_android_buddy::nextstep::{Act, PhoneState, Step};
+    let _turn = turn();
+    set_override(Some(wifi_net()));
+    let f = FakeServer::start();
+    phone_at(&f, PLAIN, false);
+    let mut h = harness(f.addr, home("waits"));
+    let key = opened(&mut h);
+    let tags = app(&h).tags();
+    let t = tags.iter().find(|t| t.key == key).unwrap();
+    assert_eq!(t.state, PhoneState::WaitingForAnswer);
+    let m = t.why_not_ready().expect("it waits");
+    assert!(m.steps().contains(&Step::Do(Act::OpenPhonePage)));
+    // the several-phones view: the row says it, with the step
+    app_mut(&mut h).multi.checked.insert(key.clone());
+    app_mut(&mut h).multi_run(MultiAct::Screenshot(std::env::temp_dir()));
+    let rows: Vec<String> = app(&h)
+        .multi
+        .runs
+        .iter()
+        .flat_map(|r| r.rows.iter())
+        .filter_map(|r| match &r.result {
+            Some(Err(e)) => Some(e.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(rows[0].contains("waits for your answer"), "{}", rows[0]);
+    assert!(rows[0].contains("Open the phone's page"), "{}", rows[0]);
+    assert!(!rows[0].starts_with("not ready"), "{}", rows[0]);
+    // after the answer the same phone is ready
+    axross_android_buddy::ui::wifi::acknowledge(app_mut(&mut h), PLAIN);
+    step(&mut h);
+    let tags = app(&h).tags();
+    assert_eq!(
+        tags.iter().find(|t| t.key == key).unwrap().state,
+        PhoneState::Ready
+    );
+    set_override(None);
+}
+
+/// Net-4 R4-6: the page of a network phone that is gone says how to get it
+/// back (Known phones, the doctor, switching Wireless debugging off and on).
+#[test]
+fn a_lost_network_phone_says_how_to_get_it_back() {
+    let _turn = turn();
+    set_override(Some(wifi_net()));
+    let f = FakeServer::start();
+    phone_at(&f, PLAIN, false);
+    let mut h = harness(f.addr, home("lost"));
+    let key = opened(&mut h);
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().present = false;
+    step(&mut h);
+    step(&mut h);
+    assert!(has_text(&h, "does not come back by itself"));
+    assert!(has_text(&h, "Wireless debugging"));
+    assert!(
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Known phones")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Connection doctor")
+            .next()
+            .is_some()
+    );
+    // the doctor button opens the doctor for that address
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Connection doctor")
+        .click_accesskit();
+    step(&mut h);
+    step(&mut h);
+    assert!(app(&h).wifi.open);
     set_override(None);
 }

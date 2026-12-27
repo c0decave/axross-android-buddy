@@ -410,7 +410,7 @@ fn a_phone_unplugged_under_a_left_pane_job_cancels_it_and_the_gui_goes_on() {
             .dev
             .is_none()
     );
-    assert!(has(&h, "This phone is not ready"));
+    assert!(has(&h, "The phone is disconnected"));
 }
 
 /// Three phones for the several-phones view; C fails its install and has

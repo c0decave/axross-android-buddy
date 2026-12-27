@@ -12,6 +12,10 @@
 //!   without one, and this test walks each variant's sample;
 //! - the doctor's causes are enumerated ([`Cause::ALL`], an exhaustive
 //!   `sample_facts`) and each yields a diagnosis with steps;
+//! - every STATE a phone can be in on a screen (`PhoneState`, an
+//!   enumeration of states, not of screens) has words and steps, and no
+//!   window source words a phone's state itself: see
+//!   `no_screen_words_a_phones_state_on_its_own`;
 //! - the sources of the windows are scanned: no error line without a step
 //!   (a `said(.., true)` or an `error_label` whose text has no "Next:").
 
@@ -143,7 +147,7 @@ fn every_fetch_failure_has_steps_also_on_a_network_phone() {
         FetchError::Refused("x".into()),
         FetchError::Installed,
         FetchError::Cancelled,
-        FetchError::Failed("x".into()),
+        FetchError::Failed("the connection was closed".into()),
     ] {
         for wireless in [false, true] {
             assert!(real(&nextstep::fetch_msg(&e, wireless).steps()), "{e:?}");
@@ -151,7 +155,7 @@ fn every_fetch_failure_has_steps_also_on_a_network_phone() {
     }
     // a lost link has its own words
     assert!(matches!(
-        nextstep::fetch_msg(&FetchError::Failed("x".into()), true),
+        nextstep::fetch_msg(&FetchError::Failed("the connection was closed".into()), true),
         Msg::FetchLinkLost(_)
     ));
 }
@@ -350,4 +354,108 @@ fn a_note_set_as_an_error_has_its_steps_beside_it() {
         }
     }
     let _ = Act::Doctor;
+}
+
+/// Net-4 (R4-4, R4-6): the states a phone can be in are ONE enumeration,
+/// not a list of screens: each not-usable state has words, steps, and the
+/// words that say what is waited for.
+#[test]
+fn every_phone_state_has_words_and_real_steps() {
+    use axross_android_buddy::nextstep::PhoneState;
+    let all = PhoneState::samples();
+    assert!(all.iter().any(|s| *s == PhoneState::Ready));
+    for st in &all {
+        match st.msg() {
+            None => assert_eq!(*st, PhoneState::Ready),
+            Some(m) => {
+                assert!(real(&m.steps()), "{st:?}: {m:?}");
+                assert!(m.text().len() > 15, "{st:?}");
+            }
+        }
+    }
+    // the gate's wait says where the answer is given
+    let w = PhoneState::WaitingForAnswer.msg().unwrap();
+    assert!(w.steps().contains(&Step::Do(Act::OpenPhonePage)));
+    assert!(
+        w.steps().iter().any(|s| matches!(s, Step::Say(t) if t.contains("answer"))),
+        "{w:?}"
+    );
+    // a lost network phone: the way back, as a button and in words
+    let g = PhoneState::Gone { wireless: true }.msg().unwrap();
+    assert!(g.steps().contains(&Step::Do(Act::KnownPhones)));
+    assert!(g.steps().contains(&Step::Do(Act::Doctor)));
+    assert!(
+        g.steps()
+            .iter()
+            .any(|s| matches!(s, Step::Say(t) if t.contains("Wireless debugging"))),
+        "{g:?}"
+    );
+    // a phone listed but unusable (unauthorized, offline)
+    let u = PhoneState::Unusable("unauthorized".into()).msg().unwrap();
+    assert!(u.text().contains("unauthorized"));
+    assert!(u.steps().contains(&Step::Do(Act::Doctor)));
+}
+
+/// No window words a phone's state on its own: a phrase of the state
+/// ("not ready", "is disconnected", "The phone is offline") in the windows'
+/// sources must come from `nextstep` (the one place that has its steps).
+#[test]
+fn no_screen_words_a_phones_state_on_its_own() {
+    let mut bad = Vec::new();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui");
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_none_or(|x| x != "rs") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&p).unwrap();
+        for (n, l) in text.lines().enumerate() {
+            let t = l.trim_start();
+            if t.starts_with("//") {
+                continue;
+            }
+            // a string literal that names a state: "...not ready..." or
+            // "The phone is disconnected" in code
+            if l.contains('"')
+                && (l.contains("not ready")
+                    || l.contains("is disconnected")
+                    || l.contains("is not ready"))
+            {
+                bad.push(format!("{}:{}: {}", p.display(), n + 1, t));
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "a phone's state is worded in nextstep::PhoneState (with its steps), not on a screen:\n{}",
+        bad.join("\n")
+    );
+}
+
+/// Every surface that shows a phone's state reads it from the tag's
+/// `PhoneState` (the several-phones view, the Files pane's other phone, the
+/// banner of the phone's page): the call is there in each source.
+#[test]
+fn every_surface_that_shows_a_phone_state_uses_the_catalog() {
+    for (f, needle) in [
+        ("src/ui/multi.rs", "why_not_ready"),
+        ("src/ui/files.rs", "state.msg()"),
+        ("src/ui/mod.rs", "state_banner"),
+        ("src/ui/mod.rs", "PhoneState::WaitingForAnswer"),
+    ] {
+        assert!(read(f).contains(needle), "{f} does not use {needle}");
+    }
+    // the fetch window says "the connection dropped" only for a lost
+    // connection, never for a page it did not recognise
+    use axross_android_buddy::fetchapk::FetchError;
+    let page = FetchError::Failed("the store page was not recognised".into());
+    assert!(matches!(
+        nextstep::fetch_msg(&page, true),
+        Msg::FetchFailed(_)
+    ));
+    let lost = FetchError::Failed("the connection was closed".into());
+    assert!(matches!(
+        nextstep::fetch_msg(&lost, true),
+        Msg::FetchLinkLost(_)
+    ));
 }

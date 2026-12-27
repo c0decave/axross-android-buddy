@@ -53,6 +53,8 @@ pub enum MultiOut {
     Run(MultiAct),
     /// Back to the selected phone.
     Close,
+    /// Go to this phone's own page (where its question is answered).
+    Open(DeviceKey),
 }
 
 pub struct MultiPane {
@@ -239,8 +241,9 @@ impl MultiPane {
             ui.label(format!("Acting on {} phone(s):", picked.len()));
             for t in &picked {
                 phones::label(ui, t.colour, &t.name());
-                if t.dev.is_none() {
-                    ui.label(RichText::new("(not ready)").small().color(pal.warn));
+                if let Some(m) = t.why_not_ready() {
+                    // (the state in words, never a bare "not ready")
+                    ui.label(RichText::new(format!("({})", m.text())).small().color(pal.warn));
                 }
                 if t.twin {
                     ui.label(RichText::new("(same serial twice)").small().color(pal.bad))
@@ -248,6 +251,19 @@ impl MultiPane {
                 }
             }
         });
+        // each phone that cannot be acted on yet: what to do about it
+        for t in &picked {
+            if let Some(m) = t.why_not_ready() {
+                ui.horizontal_wrapped(|ui| {
+                    phones::label(ui, t.colour, &t.name());
+                    if let Some(crate::nextstep::Act::OpenPhonePage) =
+                        super::wifi::draw_steps(ui, &m, &[crate::nextstep::Act::OpenPhonePage])
+                    {
+                        out.push(MultiOut::Open(t.key.clone()));
+                    }
+                });
+            }
+        }
         if picked.is_empty() {
             ui.label("Check phones in the list on the left (the box beside each).");
         }

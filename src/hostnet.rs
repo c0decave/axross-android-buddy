@@ -333,6 +333,7 @@ pub fn system_tool(name: &str) -> Option<std::path::PathBuf> {
 fn run_tool(name: &str, args: &[&str], within: Duration) -> Result<String, String> {
     let program = system_tool(name).ok_or_else(|| format!("{name} is not on this system"))?;
     let mut cmd = Command::new(&program);
+    crate::detach::no_window(&mut cmd);
     cmd.args(args)
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
@@ -352,7 +353,6 @@ fn run_tool(name: &str, args: &[&str], within: Duration) -> Result<String, Strin
             sys.join("WindowsPowerShell").join("v1.0").join("Modules"),
         );
     }
-    crate::detach::no_window(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("{name} could not be started: {e}"))?;
@@ -1455,9 +1455,21 @@ Wireless LAN adapter Wi-Fi:
         let fr = "Carte Ethernet Connexion réseau Bluetooth :\n\n   Adresse IPv4. . . . . . . . . . . . . .: 192.168.44.37(préféré)\n   Masque de sous-réseau. . . . . . . . . : 255.255.255.0\n   Passerelle par défaut. . . . . . . . . : 192.168.44.1\n   Serveur DHCP . . . . . . . . . . . . . : 192.168.44.1\n";
         let es = "Adaptador de Ethernet Conexión de red Bluetooth:\n\n   Dirección IPv4. . . . . . . . . . . . . . : 192.168.44.37(Preferido)\n   Puerta de enlace predeterminada . . . . . : 192.168.44.1\n";
         let ru = "Ethernet адаптер Сетевое подключение Bluetooth:\n\n   IPv4-адрес. . . . . . . . . . . . : 192.168.44.37(Основной)\n   Основной шлюз. . . . . . . . . : 192.168.44.1\n";
-        let ja = "イーサネット アダプター Bluetooth ネットワーク接続:\n\n   IPv4 アドレス . . . . . . . . . . . .: 192.168.44.37(優先)\n   デフォルト ゲートウェイ . . . . . . . . . : 192.168.44.1\n";
-        let zh = "以太网适配器 蓝牙网络连接:\n\n   IPv4 地址 . . . . . . . . . . . . : 192.168.44.37(首选)\n   默认网关. . . . . . . . . . . . . : 192.168.44.1\n";
-        for (what, t) in [("fr", fr), ("es", es), ("ru", ru), ("ja", ja), ("zh", zh)] {
+        // ja and zh come from a data file: the glyph test reads code only
+        let mut samples = vec![
+            ("fr".to_string(), fr.to_string()),
+            ("es".to_string(), es.to_string()),
+            ("ru".to_string(), ru.to_string()),
+        ];
+        for l in include_str!("ipconfig_samples.tsv")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+        {
+            let (k, t) = l.split_once('\t').unwrap();
+            samples.push((k.to_string(), t.replace("\\n", "\n")));
+        }
+        assert_eq!(samples.len(), 5);
+        for (what, t) in samples.iter().map(|(a, b)| (a.as_str(), b.as_str())) {
             let i = parse_ipconfig(t);
             assert_eq!(i.len(), 1, "{what}");
             assert_eq!(

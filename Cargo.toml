@@ -21,6 +21,8 @@ include = [
     # (the Play Store word tables: src/playstore.rs include_str!s them)
     "/src/playstore_labels.tsv",
     "/src/playstore_words.tsv",
+    # (ipconfig samples of the host-network tests: src/hostnet.rs)
+    "/src/ipconfig_samples.tsv",
     # (the Windows program's icon: build.rs links it in)
     "/build.rs",
     "/packaging/windows/res.rs",

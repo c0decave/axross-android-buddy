@@ -1,0 +1,4 @@
+# ipconfig /all samples in scripts the program's fonts do not carry (test data: never drawn; tests/glyphs.rs reads code only)
+# lang<TAB>text, newline written \n
+ja	イーサネット アダプター Bluetooth ネットワーク接続:\n\n   IPv4 アドレス . . . . . . . . . . . .: 192.168.44.37(優先)\n   デフォルト ゲートウェイ . . . . . . . . . : 192.168.44.1\n
+zh	以太网适配器 蓝牙网络连接:\n\n   IPv4 地址 . . . . . . . . . . . . : 192.168.44.37(首选)\n   默认网关. . . . . . . . . . . . . : 192.168.44.1\n

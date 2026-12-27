@@ -32,7 +32,7 @@ pub const USAGE: &str = "usage:
   axross-android-buddy fetch-apk --install-tool      (shows the download, asks)
   axross-android-buddy fetch-apk --sign-in --email ADDRESS   (the token is read from standard input)
   axross-android-buddy fetch-apk --forget-pin PKG
-  axross-android-buddy fetch-apk --reset-state       (only for a damaged signer file: it is kept as a copy, every pin is forgotten)
+  axross-android-buddy fetch-apk --reset-state [--yes]   (only for a damaged signer file: it is kept as a copy, every pin is forgotten; asks on a terminal, needs --yes without one)
 PKG is a package name or a Play link. Exit: 0 done, 1 failed, 2 usage.";
 
 /// The terminal the command talks to (a test brings its own).
@@ -79,7 +79,11 @@ impl Term for Std {
             None
         };
         let mut s = String::new();
+        #[cfg(unix)]
+        PROMPTING.store(true, std::sync::atomic::Ordering::SeqCst);
         let n = std::io::stdin().lock().read_line(&mut s).ok();
+        #[cfg(unix)]
+        PROMPTING.store(false, std::sync::atomic::Ordering::SeqCst);
         #[cfg(unix)]
         if let Some(old) = saved {
             // SAFETY: puts back the settings read above
@@ -103,20 +107,48 @@ impl Term for Std {
 
 #[cfg(unix)]
 static INTERRUPTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Signals received so far.
+#[cfg(unix)]
+static SIGNALS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The command waits for the person at the terminal right now.
+#[cfg(unix)]
+static PROMPTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a signal does: ends the command the plain way (the system's own
+/// action) when it waits at a prompt - there is nothing to clean up, and a
+/// read that restarts after a signal would make `kill` do nothing - or when
+/// it is the second one (the first is still cleaning up and the person
+/// wants out); the first one during the work asks for a clean stop.
+#[cfg(unix)]
+fn signal_ends_now(earlier: usize, prompting: bool) -> bool {
+    earlier > 0 || prompting
+}
 
 #[cfg(unix)]
-extern "C" fn on_int(_: libc::c_int) {
-    INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
+extern "C" fn on_int(sig: libc::c_int) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let earlier = SIGNALS.fetch_add(1, SeqCst);
+    if signal_ends_now(earlier, PROMPTING.load(SeqCst)) {
+        // (async-signal-safe: back to the default action, and again)
+        // SAFETY: signal and raise are async-signal-safe
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        return;
+    }
+    INTERRUPTED.store(true, SeqCst);
 }
 
 /// Ctrl-C, closing the terminal (SIGHUP) and `kill` (SIGTERM) all stop the
 /// download the same way: the tool's process group is killed and its
-/// staging folder removed before this command ends.
+/// staging folder removed before this command ends. At a prompt, and for a
+/// second signal, they end the command at once.
 // gui-worker: the command line has no GUI thread; this one only polls a flag
 #[cfg(unix)]
 fn watch_signals(cancel: &Cancel) {
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        // SAFETY: the handler only sets an atomic flag
+        // SAFETY: the handler only touches atomics and async-signal-safe calls
         unsafe {
             libc::signal(sig, on_int as *const () as libc::sighandler_t);
         }
@@ -137,10 +169,15 @@ fn watch_signals(cancel: &Cancel) {
 /// The real command: the user's folders, this terminal, Ctrl-C = Cancel.
 pub fn main(args: &[String]) -> i32 {
     let env = PlayEnv::system(crate::settings::path().with_file_name("fetch-play.json"));
+    main_with(args, &env)
+}
+
+/// [`main`] with the given environment (a test brings its own).
+pub fn main_with(args: &[String], env: &PlayEnv) -> i32 {
     let cancel = Cancel::new();
     #[cfg(unix)]
     watch_signals(&cancel);
-    run(args, &mut Std, &env, &cancel)
+    run(args, &mut Std, env, &cancel)
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +196,7 @@ struct Opts {
     forget: Option<String>,
     accept_terms: bool,
     reset_state: bool,
+    yes: bool,
     help: bool,
 }
 
@@ -214,6 +252,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
             }
             "--accept-terms" => o.accept_terms = true,
             "--reset-state" => o.reset_state = true,
+            "--yes" | "-y" => o.yes = true,
             _ if a.starts_with('-') => return Err(format!("{a}: not an option")),
             _ => {
                 if o.pkg.is_some() {
@@ -247,6 +286,9 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         return Err(
             "--sign-in needs --email ADDRESS (the token is read from standard input)".into(),
         );
+    }
+    if o.yes && !o.reset_state {
+        return Err("--yes goes with --reset-state".into());
     }
     if o.email.is_some() && !o.sign_in {
         return Err("--email goes with --sign-in".into());
@@ -321,6 +363,23 @@ pub fn run(args: &[String], term: &mut dyn Term, env: &PlayEnv, cancel: &Cancel)
         return 0;
     }
     if o.reset_state {
+        // (every pinned signer is lost: asked, never silently)
+        const LOST: &str = "Resetting forgets every pinned signer of every app (the damaged file is kept as a copy beside it); each app asks for its signer again";
+        if !o.yes {
+            if !term.is_tty() {
+                return fail(
+                    term,
+                    &format!("{LOST}. Run again with --yes to do it without a question."),
+                );
+            }
+            term.err(&format!("{LOST}. Reset it? [y/N]: "));
+            let yes = term
+                .read_line(false)
+                .is_some_and(|l| matches!(l.trim().to_lowercase().as_str(), "y" | "yes"));
+            if !yes {
+                return fail(term, "not confirmed: nothing was reset");
+            }
+        }
         return match State::reset_damaged(&env.state_file) {
             Ok(to) => {
                 term.err(&format!(
@@ -516,4 +575,16 @@ fn sign_in(term: &mut dyn Term, env: &PlayEnv, cancel: &Cancel, email: &str) -> 
 #[allow(dead_code)]
 fn flush() {
     let _ = std::io::stderr().flush();
+}
+
+#[cfg(all(test, unix))]
+mod signal_tests {
+    use super::*;
+
+    #[test]
+    fn a_second_signal_and_a_prompt_end_the_command_at_once() {
+        assert!(!signal_ends_now(0, false), "the first one stops cleanly");
+        assert!(signal_ends_now(1, false), "the second one ends it");
+        assert!(signal_ends_now(0, true), "at a prompt there is nothing to clean");
+    }
 }

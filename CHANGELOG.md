@@ -49,12 +49,12 @@ Still needs the companion 0.4.1.
   The page asks app by app (a list, one tick each, asked again at every fetch); the command line needs
   `--add-to-library`.
 - **The signer pins are safe:** a damaged state file is kept in place and refuses every fetch until you
-  reset it (*Reset the signer list*, `--reset-state`; a copy is kept), and every change is made on the
+  reset it (*Reset the signer list*, which asks once more; `--reset-state`, which asks on a terminal and needs `--yes` without one; a copy is kept), and every change is made on the
   file as it is under a lock with a decision time per pin, so a second window or a long job never
   overwrites a newer pin or brings a forgotten one back.
 - **Quit and kill:** quitting (or SIGTERM, SIGHUP, Ctrl-C of the command line) kills apkeep's process
   group and removes the staging folder at once; on Linux the tool also dies if buddy is killed; leftovers
-  of an earlier crash are swept at the next start; a tool that writes more than the limit is stopped when
+  of an earlier crash are swept at the next start (only folders whose owner lock nobody holds, so a live fetch of another window is never touched; quitting does not wait for the removal); at a prompt, and for a second signal, the command line ends at once; a tool that writes more than the limit is stopped when
   it passes it. An `.apks` that cannot be made (a plain ZIP holds 4 GiB) no longer costs the download.
 - **A connected phone** is optional and only suggests the device profile (ABI, locale, time zone; the
   SDK level and density are recorded): read only, nothing installed, no tap.

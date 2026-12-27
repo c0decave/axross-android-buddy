@@ -43,7 +43,7 @@ a pull of base and splits; no install, no uninstall, no tap; USB, Wi-Fi or BT-PA
 | A swapped or tampered tool | pinned SHA-256; folder owner/mode re-checked every run; Linux: the file is copied **while hashed** into a sealed `memfd` and that is executed (never the name); elsewhere a private 0700 copy hashed again |
 | The token leaking | never on argv (stdin), never in the environment, never in a file, never in logs / crash.log / debug / clipboard / UI after entry; texts are scrubbed of the token shapes (`aas_et/`, `oauth2_4/`, `ya29.`) and of the values in use |
 | A hostile tool output | strict parsing: exact success line and exit 0; only the file names apkeep makes are taken (regular files, no links, size limits); anything else deletes the staging folder |
-| A tool that hangs or floods | minimal environment (private HOME), own process group, time limit, bounded output, Cancel kills the group; the group is also killed when the download's size passes the limit, when buddy quits (window or SIGTERM/SIGHUP/SIGINT of the command line), and, on Linux, when buddy is killed (`PR_SET_PDEATHSIG`); staging folders of dead runs are swept at the next start |
+| A tool that hangs or floods | minimal environment (private HOME), own process group, time limit, bounded output, Cancel kills the group; the group is also killed when the download's size passes the limit, when buddy quits (window or SIGTERM/SIGHUP/SIGINT of the command line), and, on Linux, when buddy is killed (`PR_SET_PDEATHSIG`); staging folders of dead runs (those whose owner lock nobody holds) are swept at the next start; the command line ends at once on a signal while it waits at a prompt, and on a second signal |
 | A wrong app / a swapped signer | package name from the manifest, one signer, signer pin per package (TOFU, change refused) |
 | Spending money, DRM | nothing is bought: apkeep's request for a paid app is refused by Google; copy protection is never touched |
 
@@ -74,7 +74,7 @@ asked. The command line asks per invocation with `--add-to-library` (one package
   decision time per pin: a window that was open longer never overwrites a newer pin and never brings a
   forgotten one back (a changed signer decided elsewhere meanwhile is refused with a message).
   **A damaged file** stays where it is and refuses every fetch, on every load, until you reset it (the page's
-  *Reset the signer list*, or `fetch-apk --reset-state`); a copy `fetch-play.json.damaged-N` is kept, nothing
+  *Reset the signer list*, which asks once more, or `fetch-apk --reset-state`, which asks on a terminal and needs `--yes` without one); a copy `fetch-play.json.damaged-N` is kept, nothing
   is deleted, and after the reset every app asks for its signer again.
 - The command line is described in [APPS](APPS.md#fetch-apk); it shares every check above.
 

@@ -366,3 +366,38 @@ fn the_old_install_flow_is_gone_from_the_window() {
     }
     assert!(has(&h, "No phone is needed"));
 }
+
+/// Review 2, L-D: "Reset the signer list" asks once more, says what is
+/// lost, and only the second button does it.
+#[test]
+fn resetting_the_signer_list_asks_once_more_and_says_what_is_lost() {
+    let f = FakeServer::start().with_small_buffers();
+    let t = scenario("gui-reset", "ok");
+    std::fs::write(&t.env.state_file, b"{ not json").unwrap();
+    let mut h = open(&f, &t, tmpdir("gui-reset-home"));
+    until(&mut h, "the damage is shown", |h| {
+        h.query_by_label("Reset the signer list").is_some()
+    });
+    h.get_by_label("Reset the signer list").click();
+    settle(&mut h);
+    assert!(has(&h, "Really reset?"));
+    assert!(has(&h, "Every pinned signer of every app is forgotten"));
+    assert_eq!(
+        std::fs::read(&t.env.state_file).unwrap(),
+        b"{ not json",
+        "one click moves nothing"
+    );
+    h.get_by_label("Cancel").click();
+    settle(&mut h);
+    assert!(!has(&h, "Really reset?"));
+    assert!(t.env.state_file.exists());
+    h.get_by_label("Reset the signer list").click();
+    settle(&mut h);
+    h.get_by_label("Yes, reset the signer list").click();
+    let t0 = Instant::now();
+    while t.env.state_file.exists() {
+        assert!(t0.elapsed() < Duration::from_secs(20), "never reset");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

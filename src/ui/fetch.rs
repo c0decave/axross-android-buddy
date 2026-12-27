@@ -73,6 +73,8 @@ pub struct PlayPane {
     // setup
     terms_box: bool,
     confirm_install: bool,
+    /// "Reset the signer list" was pressed once: the second press does it.
+    confirm_reset: bool,
     install: Option<Install>,
     email: String,
     token: String,
@@ -114,6 +116,7 @@ impl Default for PlayPane {
             status_asked: false,
             terms_box: false,
             confirm_install: false,
+            confirm_reset: false,
             install: None,
             email: String::new(),
             token: String::new(),
@@ -432,8 +435,20 @@ impl PlayPane {
                 {
                     super::error_label(ui, &format!("The signer pins' file is damaged: {d}. Nothing is fetched until it is dealt with."));
                     ui.add(egui::Label::new(RichText::new("The file is kept as it is and copied beside it. Repair it by hand, or reset it: every pinned signer is forgotten and each app asks for its signer again.").small().color(pal.muted)).wrap());
-                    if ui.button("Reset the signer list").clicked() {
-                        reset_state = true;
+                    if self.confirm_reset {
+                        // (review 2, L-D: says what is lost, asks once more)
+                        ui.add(egui::Label::new(RichText::new("Really reset? Every pinned signer of every app is forgotten: each app asks for its signer again, and a changed signer would no longer be noticed until it is pinned again. The damaged file stays as a copy beside it.").strong().color(pal.warn)).wrap());
+                        ui.horizontal(|ui| {
+                            if ui.button("Yes, reset the signer list").clicked() {
+                                reset_state = true;
+                                self.confirm_reset = false;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                self.confirm_reset = false;
+                            }
+                        });
+                    } else if ui.button("Reset the signer list").clicked() {
+                        self.confirm_reset = true;
                     }
                 }
                 // 1. terms

@@ -25,7 +25,12 @@ fn prompt_child_helper() {
 #[test]
 fn kill_ends_the_command_at_a_prompt() {
     let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["prompt_child_helper", "--exact", "--nocapture", "--test-threads=1"])
+        .args([
+            "prompt_child_helper",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("BUDDY_SIGNAL_CHILD", "1")
         // (a pipe that stays open and says nothing: the read waits)
         .stdin(std::process::Stdio::piped())
@@ -42,7 +47,9 @@ fn kill_ends_the_command_at_a_prompt() {
             if n == 0 {
                 break;
             }
-            s2.lock().unwrap().push_str(&String::from_utf8_lossy(&b[..n]));
+            s2.lock()
+                .unwrap()
+                .push_str(&String::from_utf8_lossy(&b[..n]));
         }
     });
     let t = Instant::now();

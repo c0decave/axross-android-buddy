@@ -652,7 +652,7 @@ const OWNER: &str = ".owner";
 struct Staging {
     path: PathBuf,
     /// (the lock lives as long as this)
-    owner: Option<std::fs::File>,
+    owner: Option<std::fs::File>, // gui-ok: a type only (the staging is the worker's)
 }
 
 impl Staging {
@@ -716,7 +716,7 @@ pub fn abort_all() {
 
 fn live_stages() -> Vec<PathBuf> {
     LIVE_STAGES
-        .lock()
+        .lock() // gui-ok: held for a copy only, by either side
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
@@ -724,11 +724,7 @@ fn live_stages() -> Vec<PathBuf> {
 /// Removes the folders on a thread of their own; waits for it `budget` at
 /// most.
 // gui-worker: waits a little at most
-fn remove_stages(
-    stages: &[PathBuf],
-    remove: impl Fn(PathBuf) + Send + 'static,
-    budget: Duration,
-) {
+fn remove_stages(stages: &[PathBuf], remove: impl Fn(PathBuf) + Send + 'static, budget: Duration) {
     if stages.is_empty() {
         return;
     }

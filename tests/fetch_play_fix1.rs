@@ -401,7 +401,10 @@ fn m6_stale_staging_folders_are_swept_at_the_next_start() {
     let r = req(&t, PKG);
     let _ = one(&t, &r, PKG);
     assert!(!dead.exists(), "the folder nobody holds is gone");
-    assert!(held.join("keep.apk").exists(), "a held folder is left alone");
+    assert!(
+        held.join("keep.apk").exists(),
+        "a held folder is left alone"
+    );
     assert!(making.exists(), "a folder in the making is left alone");
     drop(lock);
     // (the owner ended: the next start sweeps it)

@@ -8,7 +8,6 @@
 //! here have no `Debug` that prints it.
 
 use std::collections::BTreeMap;
-#[cfg(unix)]
 use std::fs::File as LockFile;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

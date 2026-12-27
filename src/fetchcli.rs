@@ -585,6 +585,9 @@ mod signal_tests {
     fn a_second_signal_and_a_prompt_end_the_command_at_once() {
         assert!(!signal_ends_now(0, false), "the first one stops cleanly");
         assert!(signal_ends_now(1, false), "the second one ends it");
-        assert!(signal_ends_now(0, true), "at a prompt there is nothing to clean");
+        assert!(
+            signal_ends_now(0, true),
+            "at a prompt there is nothing to clean"
+        );
     }
 }

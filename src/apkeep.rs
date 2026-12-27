@@ -915,7 +915,7 @@ fn no_window(c: &mut Command) {
 /// Whether the process that started us is gone: a child whose parent is
 /// no longer the one recorded before the fork was re-parented (to init,
 /// or to a subreaper). Not "the parent is 1": buddy may be PID 1 itself.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn parent_gone(recorded: i32, now: i32) -> bool {
     now != recorded
 }
@@ -1100,8 +1100,7 @@ pub fn run(
             });
         }
     }
-    let mut child =
-        spawn_retry(|| c.spawn()).map_err(|e| RunError::Start(e.to_string()))?;
+    let mut child = spawn_retry(|| c.spawn()).map_err(|e| RunError::Start(e.to_string()))?;
     let mut live = Some(Live::new(child.id()));
     let out = Arc::new(Mutex::new((Vec::new(), false)));
     let err = Arc::new(Mutex::new((Vec::new(), false)));
@@ -1523,12 +1522,14 @@ mod memfd_tests {
     }
 }
 
+// gui-worker: tests
 #[cfg(all(test, unix))]
 mod start_tests {
     use super::*;
 
     /// Review 2, L-C: buddy as PID 1 of a container is the real parent of
     /// its tool; only a changed parent means buddy ended.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_parent_that_is_pid_1_is_not_a_dead_parent() {
         assert!(!parent_gone(1, 1), "buddy is PID 1: its child is fine");

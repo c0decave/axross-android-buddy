@@ -397,7 +397,11 @@ fn a_damaged_state_file_names_the_reset_and_the_reset_keeps_a_copy() {
     // (review 2, L-D: not without a question; no terminal and no --yes: refused)
     let mut f = Fake::new(false, &[]);
     assert_eq!(go(&t, &["--reset-state"], &mut f), 1);
-    assert!(errs(&f).contains("--yes") && errs(&f).contains("every pinned signer"), "{}", errs(&f));
+    assert!(
+        errs(&f).contains("--yes") && errs(&f).contains("every pinned signer"),
+        "{}",
+        errs(&f)
+    );
     assert!(t.env.state_file.exists(), "nothing was moved");
     // a terminal that says no, or nothing
     for answer in [&["n"][..], &[][..], &["yes please no"][..]] {
@@ -411,7 +415,12 @@ fn a_damaged_state_file_names_the_reset_and_the_reset_keeps_a_copy() {
     // --yes without a terminal (a script): done
     std::fs::write(&t.env.state_file, b"{ not json").unwrap();
     let mut f = Fake::new(false, &[]);
-    assert_eq!(go(&t, &["--reset-state", "--yes"], &mut f), 0, "{}", errs(&f));
+    assert_eq!(
+        go(&t, &["--reset-state", "--yes"], &mut f),
+        0,
+        "{}",
+        errs(&f)
+    );
     assert!(!t.env.state_file.exists());
     assert_eq!(
         std::fs::read(t.root.join("fetch-play.json.damaged-1")).unwrap(),

@@ -297,7 +297,7 @@ pub fn valid_timezone(s: &str) -> bool {
 
 impl Profile {
     /// apkeep's `-o` text.
-    pub fn options(&self, splits: bool) -> String {
+    pub fn apkeep_o(&self, splits: bool) -> String {
         format!(
             "device={},locale={},timezone={},split_apk={}",
             self.abi.device(),
@@ -606,6 +606,7 @@ impl Drop for Staging {
 
 // gui-worker: makes a folder
 fn private_dir(p: &Path) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -723,7 +724,7 @@ pub fn fetch_one(
         "-d".into(),
         "google-play".into(),
         "-o".into(),
-        req.profile.options(req.splits),
+        req.profile.apkeep_o(req.splits),
         "--sleep-duration".into(),
         "3000".into(),
         "-r".into(),
@@ -1011,7 +1012,7 @@ pub fn sign_in(
     token: &Secret,
     cancel: &Cancel,
 ) -> Result<Where, Failure> {
-    let email = playacct::check_email(email).map_err(|e| Failure::Destination(e))?;
+    let email = playacct::check_email(email).map_err(Failure::Destination)?;
     let kind = playacct::token_kind(token.expose()).map_err(Failure::Destination)?;
     let state = State::load(&env.state_file);
     if let Some(d) = &state.damaged {

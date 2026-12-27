@@ -60,10 +60,19 @@ sign-in page says whether this computer has other users. Pasting an AAS token av
 app is refused by Google (no delivery token), a free app is **added to the account's Play library**.
 Buddy says so before the first fetch of each app. There is no price pre-check.
 
+## Where things are kept
+
+- The tool: `<data>/axross-android-buddy/tools/apkeep-1.1.0` (0700 folder; `BUDDY_DATA_DIR` moves it).
+- The token and the address: the system keyring, entries `play-aas-token` and `play-email` of the
+  service `axross-android-buddy`. The terms answer and the signer pins: `fetch-play.json` beside
+  buddy's settings (0600; a damaged file refuses every fetch, a copy is kept).
+- Not here: a command-line `fetch-apk` (buddy has no command-line operations, only GUI options) and
+  the `.apks` ZIP of the dropped design; both can be added without changing the checks above.
+
 ## What is not verified
 
 - Google publishes no hash; the APK signature and the signer pin are the checks.
-- A v1-only (JAR-signed) APK is refused (the verifier reads v2/v3; Play delivers v2+).
+- A v1-only (JAR-signed) APK and an RSA key shorter than 2048 bits are refused (the verifier reads v2/v3; Play delivers v2+). Tested against 11 real APKs: 10 verify, the RSA-1024 one is refused.
 - apkeep's profiles are fixed presets (`px_9a` arm64-v8a, `google_kiwi_x86_64`); the phone's SDK level and density are recorded in `info.json` but cannot be applied to the preset.
 - Not run against the real Google Play without an account: the tests use a fake apkeep.
 

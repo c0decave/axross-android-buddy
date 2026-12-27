@@ -794,6 +794,19 @@ pub enum RunError {
 }
 
 /// Ends the process and everything it started.
+/// No console window on Windows (the program is a window-subsystem one),
+/// and the tool in a process group of its own there too.
+fn no_window(c: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        c.creation_flags(0x0000_0200 | 0x0800_0000);
+    }
+    #[cfg(not(windows))]
+    let _ = c;
+}
+
 // gui-worker: only workers call this (files and processes)
 fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
@@ -817,7 +830,11 @@ fn kill_group(child: &mut std::process::Child) {
 }
 
 // gui-worker: only workers call this (files and processes)
-fn pump(mut s: impl Read + Send + 'static, into: Arc<Mutex<(Vec<u8>, bool)>>, max: usize) {
+fn pump(
+    mut s: impl Read + Send + 'static,
+    into: Arc<Mutex<(Vec<u8>, bool)>>,
+    max: usize,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut buf = [0u8; 16 * 1024];
         while let Ok(n) = s.read(&mut buf) {
@@ -831,7 +848,7 @@ fn pump(mut s: impl Read + Send + 'static, into: Arc<Mutex<(Vec<u8>, bool)>>, ma
                 g.1 = true;
             }
         }
-    });
+    })
 }
 
 /// Runs the prepared tool. `tick` is called about every 300 ms (progress);
@@ -846,6 +863,7 @@ pub fn run(
     stop_when: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<RunOut, RunError> {
     let mut c = Command::new(&prep.program);
+    no_window(&mut c);
     c.args(&spec.args)
         .env_clear()
         .envs(spec.env.iter().map(|(k, v)| (k, v)))
@@ -872,20 +890,15 @@ pub fn run(
             }
         }
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        // CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
-        c.creation_flags(0x0000_0200 | 0x0800_0000);
-    }
     let mut child = c.spawn().map_err(|e| RunError::Start(e.to_string()))?;
     let out = Arc::new(Mutex::new((Vec::new(), false)));
     let err = Arc::new(Mutex::new((Vec::new(), false)));
+    let mut readers = Vec::new();
     if let Some(s) = child.stdout.take() {
-        pump(s, out.clone(), MAX_OUTPUT);
+        readers.push(pump(s, out.clone(), MAX_OUTPUT));
     }
     if let Some(s) = child.stderr.take() {
-        pump(s, err.clone(), MAX_OUTPUT);
+        readers.push(pump(s, err.clone(), MAX_OUTPUT));
     }
     if let Some(mut si) = child.stdin.take() {
         let data = spec.stdin.clone();
@@ -936,8 +949,12 @@ pub fn run(
     if !stopped {
         kill_group(&mut child);
     }
-    // (the readers end when the pipes close)
-    std::thread::sleep(Duration::from_millis(60));
+    // (the readers end when the pipes close: all that was written is read;
+    // a process that escaped the group and holds a pipe costs 2 s at most)
+    let wait = Instant::now();
+    while readers.iter().any(|r| !r.is_finished()) && wait.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let take = |m: &Arc<Mutex<(Vec<u8>, bool)>>| {
         let g = m.lock().unwrap_or_else(|e| e.into_inner());
         (String::from_utf8_lossy(&g.0).into_owned(), g.1)

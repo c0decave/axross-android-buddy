@@ -250,7 +250,12 @@ fn a_chunk_longer_than_the_ping_timeout_at_one_mbit_keeps_the_session() {
     let started = Instant::now();
     let h = push(&r, 500_000);
     while started.elapsed() < Duration::from_secs(3) {
-        assert!(s.is_open(), "closed after {:?}: {}", started.elapsed(), s.reason());
+        assert!(
+            s.is_open(),
+            "closed after {:?}: {}",
+            started.elapsed(),
+            s.reason()
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     h.join().unwrap().unwrap();

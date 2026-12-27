@@ -343,10 +343,7 @@ fn a_silent_companion_is_shown_and_reconnected() {
         );
         assert_eq!(state, LinkState::Reconnecting);
         assert!(kept, "the last picture is gone");
-        assert!(
-            back,
-            "not streaming again after the reconnect: {trace:#?}"
-        );
+        assert!(back, "not streaming again after the reconnect: {trace:#?}");
     });
 }
 

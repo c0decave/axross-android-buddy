@@ -876,7 +876,8 @@ pub fn announced_for(
             s.kind == ServiceKind::Connect
                 && crate::wifi::plausible_peer(s.addr.ip())
                 && (guid.is_some_and(|g| s.name == g)
-                    || serial.is_some_and(|hw| buddy_adb::wifi::serial_in_guid(&s.name) == Some(hw)))
+                    || serial
+                        .is_some_and(|hw| buddy_adb::wifi::serial_in_guid(&s.name) == Some(hw)))
         })
         .map(|s| s.addr)
         .collect()

@@ -155,7 +155,10 @@ fn every_fetch_failure_has_steps_also_on_a_network_phone() {
     }
     // a lost link has its own words
     assert!(matches!(
-        nextstep::fetch_msg(&FetchError::Failed("the connection was closed".into()), true),
+        nextstep::fetch_msg(
+            &FetchError::Failed("the connection was closed".into()),
+            true
+        ),
         Msg::FetchLinkLost(_)
     ));
 }
@@ -363,7 +366,7 @@ fn a_note_set_as_an_error_has_its_steps_beside_it() {
 fn every_phone_state_has_words_and_real_steps() {
     use axross_android_buddy::nextstep::PhoneState;
     let all = PhoneState::samples();
-    assert!(all.iter().any(|s| *s == PhoneState::Ready));
+    assert!(all.contains(&PhoneState::Ready));
     for st in &all {
         match st.msg() {
             None => assert_eq!(*st, PhoneState::Ready),
@@ -377,7 +380,9 @@ fn every_phone_state_has_words_and_real_steps() {
     let w = PhoneState::WaitingForAnswer.msg().unwrap();
     assert!(w.steps().contains(&Step::Do(Act::OpenPhonePage)));
     assert!(
-        w.steps().iter().any(|s| matches!(s, Step::Say(t) if t.contains("answer"))),
+        w.steps()
+            .iter()
+            .any(|s| matches!(s, Step::Say(t) if t.contains("answer"))),
         "{w:?}"
     );
     // a lost network phone: the way back, as a button and in words

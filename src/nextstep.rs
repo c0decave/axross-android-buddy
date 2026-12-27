@@ -137,7 +137,9 @@ pub enum Msg {
     /// The phone is being opened.
     PhoneOpening,
     /// The phone is not in the list any more.
-    PhoneGone { wireless: bool },
+    PhoneGone {
+        wireless: bool,
+    },
     /// The phone is listed, but cannot be used (offline, unauthorized, ...):
     /// the state's name.
     PhoneUnusable(String),
@@ -604,7 +606,9 @@ pub enum PhoneState {
     WaitingForAnswer,
     Opening,
     /// Not in the adb server's list.
-    Gone { wireless: bool },
+    Gone {
+        wireless: bool,
+    },
     /// In the list, in a state no service can be opened in.
     Unusable(String),
 }
@@ -666,7 +670,9 @@ pub fn fetch_msg(e: &crate::fetchapk::FetchError, wireless: bool) -> Msg {
         FetchError::Refused(m) => Msg::FetchRefused(m.clone()),
         FetchError::Installed => Msg::FetchInstalled,
         FetchError::Cancelled => Msg::FetchCancelled,
-        FetchError::Failed(m) if wireless && names_a_lost_connection(m) => Msg::FetchLinkLost(m.clone()),
+        FetchError::Failed(m) if wireless && names_a_lost_connection(m) => {
+            Msg::FetchLinkLost(m.clone())
+        }
         FetchError::Failed(m) => Msg::FetchFailed(m.clone()),
     }
 }

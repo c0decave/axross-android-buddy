@@ -639,10 +639,8 @@ impl App {
             .into_iter()
             .find(|t| &t.key == k)
             .and_then(|t| t.why_not_ready())
-            .unwrap_or_else(|| {
-                crate::nextstep::Msg::PhoneGone {
-                    wireless: crate::wifi::is_wireless(&k.serial),
-                }
+            .unwrap_or_else(|| crate::nextstep::Msg::PhoneGone {
+                wireless: crate::wifi::is_wireless(&k.serial),
             });
         let step = m.steps().into_iter().find_map(|s| match s {
             crate::nextstep::Step::Say(t) => Some(t),
@@ -664,7 +662,10 @@ impl App {
         kit::banner(ui, kind, &m.text(), &[], false);
         // (a cable phone's steps are words; a network phone also gets the buttons)
         let acts: &[crate::nextstep::Act] = if crate::wifi::is_wireless(serial) {
-            &[crate::nextstep::Act::KnownPhones, crate::nextstep::Act::Doctor]
+            &[
+                crate::nextstep::Act::KnownPhones,
+                crate::nextstep::Act::Doctor,
+            ]
         } else {
             &[crate::nextstep::Act::Doctor]
         };

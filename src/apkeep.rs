@@ -912,6 +912,70 @@ fn no_window(c: &mut Command) {
     let _ = c;
 }
 
+/// Whether the process that started us is gone: a child whose parent is
+/// no longer the one recorded before the fork was re-parented (to init,
+/// or to a subreaper). Not "the parent is 1": buddy may be PID 1 itself.
+#[cfg(unix)]
+fn parent_gone(recorded: i32, now: i32) -> bool {
+    now != recorded
+}
+
+/// Starts the process; a program file that another thread holds open for
+/// writing a moment longer (ETXTBSY: its fork between the write and our
+/// exec) is tried again, a few times, with a short pause (review 2, L-A).
+// gui-worker: sleeps a little; only workers start tools
+fn spawn_retry(
+    mut start: impl FnMut() -> std::io::Result<std::process::Child>,
+) -> std::io::Result<std::process::Child> {
+    let mut tries = 0;
+    loop {
+        match start() {
+            Err(e) if tries < SPAWN_RETRIES && crate::update::busy(&e) => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(25 * tries as u64));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// How often a start that finds the program file busy is repeated.
+const SPAWN_RETRIES: u32 = 8;
+
+/// The tool has ended, said without taking its exit status: the zombie
+/// keeps its process number (and so its group's) reserved until [`reap`],
+/// so the group can still be killed safely after it (review 2, I3).
+#[cfg(unix)]
+fn has_exited(child: &std::process::Child) -> std::io::Result<bool> {
+    // SAFETY: an all-zero siginfo_t is a valid value to pass to waitid
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: waitid on our own child; WNOWAIT leaves it waitable
+    let r = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if r != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // (with WNOHANG and nothing to report si_pid stays 0)
+    // SAFETY: reading the field waitid fills in
+    Ok(unsafe { info.si_pid() } != 0)
+}
+
+/// Takes the exit status; the tool leaves the live list first (a kill of
+/// the list's groups never meets a reused number).
+fn reap(
+    child: &mut std::process::Child,
+    live: &mut Option<Live>,
+) -> std::io::Result<std::process::ExitStatus> {
+    live.take();
+    child.wait()
+}
+
 // gui-worker: only workers call this (files and processes)
 fn kill_group(child: &mut std::process::Child) {
     #[cfg(unix)]
@@ -982,6 +1046,9 @@ pub fn run_or_copy(
 }
 
 // gui-worker: starts a process
+// (The parent-death signal follows the thread that starts the tool: this
+// function must stay on the thread that waits for it, never move to a
+// short-lived helper thread.)
 pub fn run(
     prep: &Prepared,
     spec: RunSpec<'_>,
@@ -1003,6 +1070,11 @@ pub fn run(
         use std::os::unix::process::CommandExt;
         c.process_group(0);
         let mem = prep.mem_fd();
+        // (the parent as it is before the fork: buddy may itself be PID 1
+        // of a container, so "my parent is 1" does not mean "buddy ended")
+        #[cfg(target_os = "linux")]
+        // SAFETY: getpid has no preconditions
+        let parent = unsafe { libc::getpid() };
         // SAFETY: only async-signal-safe calls between fork and exec
         // (fcntl, prctl, getppid): the sealed file stays open in the child
         // (a script stand-in needs it by its path), and the child dies
@@ -1020,7 +1092,7 @@ pub fn run(
                 {
                     libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
                     // (buddy may have ended between fork and here)
-                    if libc::getppid() == 1 {
+                    if parent_gone(parent, libc::getppid()) {
                         libc::_exit(1);
                     }
                 }
@@ -1028,8 +1100,9 @@ pub fn run(
             });
         }
     }
-    let mut child = c.spawn().map_err(|e| RunError::Start(e.to_string()))?;
-    let _live = Live::new(child.id());
+    let mut child =
+        spawn_retry(|| c.spawn()).map_err(|e| RunError::Start(e.to_string()))?;
+    let mut live = Some(Live::new(child.id()));
     let out = Arc::new(Mutex::new((Vec::new(), false)));
     let err = Arc::new(Mutex::new((Vec::new(), false)));
     let mut readers = Vec::new();
@@ -1048,13 +1121,23 @@ pub fn run(
     }
     let started = Instant::now();
     let mut last_tick = Instant::now() - Duration::from_secs(1);
-    let mut stopped = false;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s.code(),
-            Ok(None) => {}
+        #[cfg(unix)]
+        let gone = has_exited(&child);
+        #[cfg(not(unix))]
+        let gone = child.try_wait().map(|s| s.is_some());
+        match gone {
+            Ok(true) => {
+                // (still a zombie: its group is killed before the number
+                // can be reused, then it is reaped)
+                kill_group(&mut child);
+                let s = reap(&mut child, &mut live).map_err(|e| RunError::Start(e.to_string()))?;
+                break s.code();
+            }
+            Ok(false) => {}
             Err(e) => {
                 kill_group(&mut child);
+                let _ = reap(&mut child, &mut live);
                 return Err(RunError::Start(e.to_string()));
             }
         }
@@ -1062,36 +1145,31 @@ pub fn run(
             last_tick = Instant::now();
             if tick() {
                 kill_group(&mut child);
-                let _ = child.wait();
+                let _ = reap(&mut child, &mut live);
                 return Err(RunError::Stopped);
             }
         }
         if cancel.is_cancelled() {
             kill_group(&mut child);
-            let _ = child.wait();
+            let _ = reap(&mut child, &mut live);
             return Err(RunError::Cancelled);
         }
         if let Some(f) = stop_when {
             let so_far = String::from_utf8_lossy(&out.lock().unwrap_or_else(|e| e.into_inner()).0)
                 .into_owned();
             if f(&so_far) {
-                stopped = true;
                 kill_group(&mut child);
-                let _ = child.wait();
+                let _ = reap(&mut child, &mut live);
                 break None;
             }
         }
         if started.elapsed() > spec.timeout {
             kill_group(&mut child);
-            let _ = child.wait();
+            let _ = reap(&mut child, &mut live);
             return Err(RunError::TimedOut(spec.timeout.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    // (whatever the tool left running ends with it)
-    if !stopped {
-        kill_group(&mut child);
-    }
     // (the readers end when the pipes close: all that was written is read;
     // a process that escaped the group and holds a pipe costs 2 s at most)
     let wait = Instant::now();
@@ -1442,5 +1520,78 @@ mod memfd_tests {
     #[test]
     fn the_exec_flag_is_the_documented_one() {
         assert_eq!(MFD_EXEC, 0x10);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod start_tests {
+    use super::*;
+
+    /// Review 2, L-C: buddy as PID 1 of a container is the real parent of
+    /// its tool; only a changed parent means buddy ended.
+    #[test]
+    fn a_parent_that_is_pid_1_is_not_a_dead_parent() {
+        assert!(!parent_gone(1, 1), "buddy is PID 1: its child is fine");
+        assert!(!parent_gone(4242, 4242));
+        assert!(parent_gone(4242, 1), "re-parented to init");
+        assert!(parent_gone(4242, 77), "re-parented to a subreaper");
+    }
+
+    /// Review 2, L-A: a busy program file is tried again, a bounded number
+    /// of times; another error is not.
+    #[test]
+    fn a_busy_program_file_is_tried_again_but_not_forever() {
+        let busy = || std::io::Error::from_raw_os_error(libc::ETXTBSY);
+        let mut n = 0;
+        let r = spawn_retry(|| {
+            n += 1;
+            if n <= 3 {
+                Err(busy())
+            } else {
+                Command::new("true").spawn()
+            }
+        });
+        let mut c = r.expect("started after three busy answers");
+        assert!(c.wait().unwrap().success());
+        assert_eq!(n, 4);
+
+        let mut n = 0;
+        let r = spawn_retry(|| {
+            n += 1;
+            Err(busy())
+        });
+        assert!(r.is_err());
+        assert_eq!(n, SPAWN_RETRIES + 1, "bounded");
+
+        let mut n = 0;
+        let r = spawn_retry(|| {
+            n += 1;
+            Command::new("/nonexistent/tool").spawn()
+        });
+        assert!(r.is_err());
+        assert_eq!(n, 1, "a missing program is not retried");
+    }
+
+    /// Review 2, I3: the end of the tool is seen without taking its exit
+    /// status: the process number stays reserved (a zombie) while the group
+    /// is signalled, and the status is still there to take afterwards.
+    #[test]
+    fn an_exit_is_seen_without_reaping_the_process_number() {
+        use std::os::unix::process::CommandExt;
+        let mut c = Command::new("sh");
+        c.args(["-c", "exit 3"]).process_group(0);
+        let mut child = c.spawn().unwrap();
+        let t = Instant::now();
+        while !has_exited(&child).unwrap() {
+            assert!(t.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // SAFETY: signal 0 only asks whether the process exists
+        let alive = unsafe { libc::kill(child.id() as i32, 0) };
+        assert_eq!(alive, 0, "still a zombie: the number is not free");
+        // seen again, still
+        assert!(has_exited(&child).unwrap());
+        let mut live = None;
+        assert_eq!(reap(&mut child, &mut live).unwrap().code(), Some(3));
     }
 }

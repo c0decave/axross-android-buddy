@@ -178,6 +178,19 @@ impl TestSigner {
     /// [`TestSigner::sign`] with its signature listed `n` times in the
     /// signer (a hostile block: each listing would read the APK again).
     pub fn sign_n(&self, files: &[File], n: usize) -> Vec<u8> {
+        self.sign_with_attrs(files, n, &[])
+    }
+
+    /// [`TestSigner::sign`] with one additional attribute in the v2
+    /// signer's signed data (`id`, `value`): what a v2 block of an APK
+    /// that also has a v3 signature carries (`0xbeeff00d`: the schemes
+    /// that must be there, as u32s).
+    pub fn sign_with_attr(&self, files: &[File], id: u32, value: &[u8]) -> Vec<u8> {
+        let attr = lp(&[&id.to_le_bytes()[..], value].concat());
+        self.sign_with_attrs(files, 1, &attr)
+    }
+
+    fn sign_with_attrs(&self, files: &[File], n: usize, attrs: &[u8]) -> Vec<u8> {
         let copies = n;
         let (body, cd, eocd) = parts(files);
         // the content digest (chunked SHA-256; the end record names the
@@ -197,7 +210,7 @@ impl TestSigner {
         top.extend_from_slice(&n.to_le_bytes());
         top.extend_from_slice(&chunks);
         let digest = ring::digest::digest(&ring::digest::SHA256, &top);
-        let block = self.sign_digest_n(digest.as_ref(), copies);
+        let block = self.sign_digest_attrs(digest.as_ref(), copies, attrs);
         let mut out = body.clone();
         out.extend_from_slice(&block);
         out.extend_from_slice(&cd);
@@ -216,10 +229,14 @@ impl TestSigner {
 
     /// [`TestSigner::sign_digest`] with the signature listed `n` times.
     pub fn sign_digest_n(&self, digest: &[u8], n: usize) -> Vec<u8> {
+        self.sign_digest_attrs(digest, n, &[])
+    }
+
+    fn sign_digest_attrs(&self, digest: &[u8], n: usize, attrs: &[u8]) -> Vec<u8> {
         let alg = 0x0201u32.to_le_bytes();
         let digests = lp(&lp(&[&alg[..], &lp(digest)].concat()));
         let certs = lp(&lp(&self.cert));
-        let signed = [digests, certs, lp(&[])].concat();
+        let signed = [digests, certs, lp(attrs)].concat();
         let rng = SystemRandom::new();
         let kp =
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &self.pkcs8, &rng).unwrap();

@@ -116,7 +116,11 @@
      "capability_process_spawn:capability_process_spawn tests/issue/issue_799.rs"
     ]
    },
-   "version": "5.19.0"
+   "version": "5.19.0",
+   "accepted_advisories": {
+    "RUSTSEC-0000-0000": "Local denial of service only: a message with an unknown header field stops zbus < 6.9.0 from reading the connection (session bus). Fixed in zbus 6.9.0 (2026-12-26), which is younger than the 14-day rule and cannot be used yet: accesskit_unix pins zbus 5. Mitigation in crates/buddy-cache/src/keyring/linux.rs: one connection per call, a deadline on every method and on the whole call, and the call is raced against Connection::closed(), so a dead connection ends the call as 'unavailable' and the next access reconnects. EXPIRES 2027-01-09 (6.9.0 is 14 days old): upgrade then; the test zbus_exception_expires (tests/zbus_exception.rs) fails after that date.",
+    "GHSA-pw6x-mf6v-82h4": "Local denial of service only: a message with an unknown header field stops zbus < 6.9.0 from reading the connection (session bus). Fixed in zbus 6.9.0 (2026-12-26), which is younger than the 14-day rule and cannot be used yet: accesskit_unix pins zbus 5. Mitigation in crates/buddy-cache/src/keyring/linux.rs: one connection per call, a deadline on every method and on the whole call, and the call is raced against Connection::closed(), so a dead connection ends the call as 'unavailable' and the next access reconnects. EXPIRES 2027-01-09 (6.9.0 is 14 days old): upgrade then; the test zbus_exception_expires (tests/zbus_exception.rs) fails after that date."
+   }
   }
  }
 }

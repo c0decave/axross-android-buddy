@@ -68,6 +68,24 @@ async fn connect() -> Result<Connection, KeyError> {
         .map_err(bus)
 }
 
+/// A call raced against its connection's end (zbus < 6.9.0: a message with
+/// an unknown header field stops the reader, RUSTSEC-0000-0000 /
+/// GHSA-pw6x-mf6v-82h4): a dead connection ends the call as "unavailable"
+/// at once instead of waiting for a deadline, and since every call makes
+/// its own connection, the next access connects again.
+pub(super) async fn race_closed<T>(
+    closed: impl std::future::Future<Output = ()>,
+    op: impl std::future::Future<Output = Result<T, KeyError>>,
+) -> Result<T, KeyError> {
+    futures_lite::future::or(op, async {
+        closed.await;
+        Err(KeyError::Unavailable(
+            "the session bus closed the connection (the next access connects again)".into(),
+        ))
+    })
+    .await
+}
+
 fn attributes(account: &str) -> HashMap<&'static str, String> {
     HashMap::from([
         (
@@ -177,6 +195,10 @@ async fn any_locked(c: &Connection) -> Result<bool, KeyError> {
 
 async fn get(account: String) -> Result<Vec<Vec<u8>>, KeyError> {
     let c = connect().await?;
+    race_closed(c.closed(), get_on(&c, account)).await
+}
+
+async fn get_on(c: &Connection, account: String) -> Result<Vec<Vec<u8>>, KeyError> {
     let (unlocked, locked) = search(&c, &account).await?;
     let any = if unlocked.is_empty() && locked.is_empty() {
         any_locked(&c).await?
@@ -217,6 +239,15 @@ async fn get(account: String) -> Result<Vec<Vec<u8>>, KeyError> {
 
 async fn set(account: String, label: String, secret: Vec<u8>) -> Result<(), KeyError> {
     let c = connect().await?;
+    race_closed(c.closed(), set_on(&c, account, label, secret)).await
+}
+
+async fn set_on(
+    c: &Connection,
+    account: String,
+    label: String,
+    secret: Vec<u8>,
+) -> Result<(), KeyError> {
     let r = c
         .call_method(
             Some(DEST),
@@ -265,6 +296,10 @@ async fn set(account: String, label: String, secret: Vec<u8>) -> Result<(), KeyE
 
 async fn delete(account: String) -> Result<(), KeyError> {
     let c = connect().await?;
+    race_closed(c.closed(), delete_on(&c, account)).await
+}
+
+async fn delete_on(c: &Connection, account: String) -> Result<(), KeyError> {
     let (unlocked, locked) = search(&c, &account).await?;
     if !locked.is_empty() {
         return Err(KeyError::Locked(
@@ -313,6 +348,21 @@ impl Keyring for SecretService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A dead connection ends a call at once, a live one does not.
+    #[test]
+    fn a_closed_connection_ends_the_call_and_a_live_one_does_not() {
+        let r: Result<(), KeyError> = async_io::block_on(race_closed(
+            std::future::ready(()),
+            std::future::pending::<Result<(), KeyError>>(),
+        ));
+        assert!(matches!(r, Err(KeyError::Unavailable(m)) if m.contains("connects again")));
+        let ok = async_io::block_on(race_closed(
+            std::future::pending::<()>(),
+            std::future::ready(Ok::<_, KeyError>(7)),
+        ));
+        assert_eq!(ok, Ok(7));
+    }
 
     /// Nothing found while a collection is locked: locked, never "none"
     /// (the cache would make a new key and wipe its file).

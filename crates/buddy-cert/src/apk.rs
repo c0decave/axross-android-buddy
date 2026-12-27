@@ -125,6 +125,11 @@ fn verify_sig(alg: u32, spki: &[u8], msg: &[u8], sig: &[u8]) -> Result<()> {
     let (oid, param, key) = spki_parts(spki)?;
     let rsa = oid == "1.2.840.113549.1.1.1";
     let ec_p256 = oid == "1.2.840.10045.2.1" && param.as_deref() == Some("1.2.840.10045.3.1.7");
+    // (an RSA modulus of 2048 bits makes a public key of about 270 bytes of
+    // DER; 1024 bits about 140: said as what it is, never "does not verify")
+    if rsa && key.len() < 256 {
+        return Err("the signing key is an RSA key shorter than 2048 bits: refused".into());
+    }
     let algo: &dyn s::VerificationAlgorithm = match (alg, rsa, ec_p256) {
         (0x0101, true, _) => &s::RSA_PSS_2048_8192_SHA256,
         (0x0102, true, _) => &s::RSA_PSS_2048_8192_SHA512,

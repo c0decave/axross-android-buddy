@@ -199,9 +199,9 @@ async fn get(account: String) -> Result<Vec<Vec<u8>>, KeyError> {
 }
 
 async fn get_on(c: &Connection, account: String) -> Result<Vec<Vec<u8>>, KeyError> {
-    let (unlocked, locked) = search(&c, &account).await?;
+    let (unlocked, locked) = search(c, &account).await?;
     let any = if unlocked.is_empty() && locked.is_empty() {
-        any_locked(&c).await?
+        any_locked(c).await?
     } else {
         false
     };
@@ -215,7 +215,7 @@ async fn get_on(c: &Connection, account: String) -> Result<Vec<Vec<u8>>, KeyErro
         }
         Found::None => return Ok(Vec::new()),
     }
-    let s = session(&c).await?;
+    let s = session(c).await?;
     let r = c
         .call_method(
             Some(DEST),
@@ -226,7 +226,7 @@ async fn get_on(c: &Connection, account: String) -> Result<Vec<Vec<u8>>, KeyErro
         )
         .await
         .map_err(unavailable);
-    close(&c, &s).await;
+    close(c, &s).await;
     let all: HashMap<OwnedObjectPath, Secret> = r?.body().deserialize().map_err(unavailable)?;
     // (every item's secret, in the search's order: the cache tries each
     // against its file - one left in another collection is no wipe)
@@ -264,7 +264,7 @@ async fn set_on(
             "the Secret Service has no default collection (create a keyring first)".into(),
         ));
     }
-    let s = session(&c).await?;
+    let s = session(c).await?;
     let attrs = attributes(&account);
     let mut props: HashMap<&str, Value<'_>> = HashMap::new();
     props.insert(
@@ -283,7 +283,7 @@ async fn set_on(
         )
         .await
         .map_err(unavailable);
-    close(&c, &s).await;
+    close(c, &s).await;
     let (item, prompt): (OwnedObjectPath, OwnedObjectPath) =
         r?.body().deserialize().map_err(unavailable)?;
     if item.as_str() == "/" || prompt.as_str() != "/" {
@@ -300,7 +300,7 @@ async fn delete(account: String) -> Result<(), KeyError> {
 }
 
 async fn delete_on(c: &Connection, account: String) -> Result<(), KeyError> {
-    let (unlocked, locked) = search(&c, &account).await?;
+    let (unlocked, locked) = search(c, &account).await?;
     if !locked.is_empty() {
         return Err(KeyError::Locked(
             "the cache's key is in a locked collection: unlock the keyring, then retry".into(),

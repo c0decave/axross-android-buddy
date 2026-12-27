@@ -877,17 +877,17 @@ fn a_new_transport_under_an_old_address_does_not_inherit_its_identity() {
 #[test]
 fn ipv6_transports_connect_and_are_listed() {
     let f = FakeServer::start();
-    f.wifi_phone(GUID, "[fe80::1]", 37123, phone("R58M12345"));
+    f.wifi_phone(GUID, "[fd00::1]", 37123, phone("R58M12345"));
     f.set_paired(GUID, true);
     f.set_auto_connect(false);
     let mut g = Gui::new(&f, "v6");
-    g.app.wifi.connect_addr = "[fe80::1]:37123".into();
+    g.app.wifi.connect_addr = "[fd00::1]:37123".into();
     wifi::connect_typed(&mut g.app);
     g.until(Duration::from_secs(15), "connected over IPv6", |a| {
         a.wifi.busy.is_none()
             && a.devices
                 .iter()
-                .any(|e| e.serial == "[fe80::1]:37123" && e.state.usable())
+                .any(|e| e.serial == "[fd00::1]:37123" && e.state.usable())
     });
     assert!(
         status(&g.app).starts_with("Connected"),
@@ -1095,10 +1095,13 @@ fn a_legacy_entry_never_takes_a_claimants_proof() {
     g.app.wifi.connect_addr = "192.168.1.50:5555".into();
     wifi::connect_typed(&mut g.app);
     g.until(Duration::from_secs(20), "told", |a| {
-        a.wifi.mismatch.is_some()
+        a.wifi
+            .status
+            .as_ref()
+            .is_some_and(|s| s.0.contains("Next: pair the companion"))
     });
-    let t = g.app.wifi.mismatch.clone().unwrap();
-    assert!(t.contains("Next:") && t.contains("companion"), "{t}");
+    let t = status(&g.app);
+    assert!(t.contains("not taken for that phone"), "{t}");
     assert_eq!(g.app.settings.wifi_phones, vec![known], "nothing adopted");
     assert!(!g.app.wifi.origin["192.168.1.50:5555"].verified);
     // a frame stays within the freeze budgets

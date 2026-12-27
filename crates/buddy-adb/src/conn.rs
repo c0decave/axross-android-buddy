@@ -9,7 +9,7 @@
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -69,7 +69,9 @@ pub struct Conn {
     /// A bulk write is a transfer under way until the peer says something
     /// (its ack, its answer) or the connection ends: the data is still on
     /// the wire when the write returns.
-    transfer: Option<(crate::ctl::Busy, Instant)>,
+    /// (shared by a stream's clones: the reader half's answer ends what
+    /// the writer half began, review net-6 R6-1)
+    transfer: Arc<Mutex<Option<(crate::ctl::Busy, Instant)>>>,
 }
 
 /// A write of at least this many bytes is a transfer: it keeps the link
@@ -152,7 +154,7 @@ impl Conn {
             noting: None,
             activity: None,
             busy: None,
-            transfer: None,
+            transfer: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -180,6 +182,7 @@ impl Conn {
         c.noting = self.noting.clone();
         c.activity = self.activity.clone();
         c.busy = self.busy.clone();
+        c.transfer = self.transfer.clone();
         let ctl = c.ctl.for_link(c.link_factor());
         c.set_ctl_raw(ctl);
         Ok(c)
@@ -236,6 +239,13 @@ impl Conn {
         self.ctl = ctl;
     }
 
+    /// The peer said something: no bulk write of this stream (or its
+    /// clones) is unanswered any more.
+    fn end_transfer(&self) {
+        let mut t = self.transfer.lock().unwrap_or_else(|e| e.into_inner());
+        *t = None;
+    }
+
     fn moved(&self) {
         if let Some(a) = &self.activity {
             crate::ctl::mark_activity(a);
@@ -290,7 +300,7 @@ impl Conn {
                 Ok(n) => {
                     if n > 0 {
                         self.last = Instant::now();
-                        self.transfer = None;
+                        self.end_transfer();
                         self.moved();
                         self.alive();
                         return Ok(n);
@@ -352,16 +362,16 @@ impl Conn {
         // no silence. A half-open link still ends: the excuse is capped by
         // the heartbeat and the stall limit ends the transfer.)
         if let Some(cell) = &self.busy {
+            let mut t = self.transfer.lock().unwrap_or_else(|e| e.into_inner());
             if buf.len() >= BULK {
-                if self.transfer.is_none() {
-                    self.transfer = Some((crate::ctl::Busy::begin(cell), Instant::now()));
+                if t.is_none() {
+                    *t = Some((crate::ctl::Busy::begin(cell), Instant::now()));
                 }
-            } else if self
-                .transfer
+            } else if t
                 .as_ref()
                 .is_some_and(|(_, since)| since.elapsed() > TRANSFER_MAX)
             {
-                self.transfer = None;
+                *t = None;
             }
         }
         let r = self.write_all_inner(buf);

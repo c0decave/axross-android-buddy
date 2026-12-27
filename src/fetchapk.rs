@@ -526,6 +526,8 @@ pub struct Request {
     pub accept_signers: BTreeMap<String, String>,
     /// Pass `--accept-tos` (Google's terms, accepted by the user).
     pub accept_google_terms: bool,
+    /// Also one `PKG-VERSION.apks`: a plain ZIP of base.apk and the splits.
+    pub apks: bool,
 }
 
 impl Request {
@@ -538,6 +540,7 @@ impl Request {
             library_ok: false,
             accept_signers: BTreeMap::new(),
             accept_google_terms: false,
+            apks: false,
         }
     }
 }
@@ -546,6 +549,8 @@ impl Request {
 #[derive(Clone, Debug)]
 pub struct Fetched {
     pub dir: PathBuf,
+    /// The `.apks` file, when asked for.
+    pub apks: Option<PathBuf>,
     pub package: String,
     pub version_name: String,
     pub version_code: u64,
@@ -868,7 +873,17 @@ pub fn fetch_one(
             && sha256_file(&p.join("base.apk")).ok().as_deref() == Some(base_sha.as_str())
         {
             // (the same app, fetched before)
+            let names: Vec<String> = files.iter().map(|(f, _, _)| f.name.clone()).collect();
+            let apks = if req.apks {
+                Some(
+                    make_apks(&p, &format!("{package}-{version}+{code}.apks"), &names)
+                        .map_err(Failure::Destination)?,
+                )
+            } else {
+                None
+            };
             return Ok(Fetched {
+                apks,
                 dir: p,
                 package: package.to_owned(),
                 version_name: version,
@@ -889,6 +904,7 @@ pub fn fetch_one(
     }
     let dir =
         final_dir.ok_or_else(|| Failure::Destination("too many folders of this version".into()))?;
+    let mut apks_made: Option<PathBuf> = None;
     let moved = (|| -> Result<(), String> {
         for (f, _, _) in &files {
             std::fs::rename(drop_dir.join(&f.rel), dir.join(&f.name)).map_err(|e| e.to_string())?;
@@ -930,13 +946,23 @@ pub fn fetch_one(
             dir.join("info.json"),
             serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if req.apks {
+            let names: Vec<String> = files.iter().map(|(f, _, _)| f.name.clone()).collect();
+            apks_made = Some(make_apks(
+                &dir,
+                &format!("{package}-{version}+{code}.apks"),
+                &names,
+            )?);
+        }
+        Ok(())
     })();
     if let Err(e) = moved {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(Failure::Destination(e));
     }
     Ok(Fetched {
+        apks: apks_made,
         dir,
         package: package.to_owned(),
         version_name: version,
@@ -945,6 +971,130 @@ pub fn fetch_one(
         signer,
         note: String::new(),
     })
+}
+
+// ------------------------------------------------------------ the .apks file
+
+fn crc_table() -> &'static [u32; 256] {
+    static T: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for (i, e) in t.iter_mut().enumerate() {
+            let mut c = i as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 {
+                    0xedb8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+            }
+            *e = c;
+        }
+        t
+    })
+}
+
+/// CRC-32 (ZIP's) of `data` continued from `crc` (start: 0).
+pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    let t = crc_table();
+    let mut c = !crc;
+    for b in data {
+        c = t[((c ^ u32::from(*b)) & 0xff) as usize] ^ (c >> 8);
+    }
+    !c
+}
+
+/// `<dir>/<name>`: a plain ZIP with the given files of `dir` stored at its
+/// root (APKs are compressed already): what installers that take a split
+/// APK set from a ZIP (SAI and the like) accept. It has no `toc.pb`, so it
+/// is not a bundletool `.apks` set. An existing file is replaced.
+// gui-worker: writes files
+pub fn make_apks(dir: &Path, name: &str, parts: &[String]) -> Result<PathBuf, String> {
+    let out = dir.join(name);
+    let part = dir.join(format!("{name}.part"));
+    let r = write_zip(&part, dir, parts)
+        .and_then(|()| std::fs::rename(&part, &out).map_err(|e| e.to_string()));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r.map(|()| out)
+}
+
+// gui-worker: writes files
+fn write_zip(out: &Path, dir: &Path, parts: &[String]) -> Result<(), String> {
+    use std::io::Write;
+    let big = "too large for a plain .apks file (4 GiB)";
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
+    let mut central = Vec::new();
+    let mut at: u64 = 0;
+    for name in parts {
+        let path = dir.join(name);
+        let (mut crc, mut size) = (0u32, 0u64);
+        let mut f = std::fs::File::open(&path).map_err(|e| format!("{name}: {e}"))?;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            crc = crc32(crc, &buf[..n]);
+            size += n as u64;
+        }
+        let size32 = u32::try_from(size).map_err(|_| big.to_owned())?;
+        let off32 = u32::try_from(at).map_err(|_| big.to_owned())?;
+        let nlen = u16::try_from(name.len()).map_err(|_| "a name too long".to_owned())?;
+        let mut h = Vec::new();
+        h.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        h.extend_from_slice(&[20, 0, 0, 0, 0, 0]); // version, flags, stored
+        h.extend_from_slice(&0u16.to_le_bytes()); // time
+        h.extend_from_slice(&0x0021u16.to_le_bytes()); // date: 1980-01-01
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&size32.to_le_bytes());
+        h.extend_from_slice(&size32.to_le_bytes());
+        h.extend_from_slice(&nlen.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(name.as_bytes());
+        w.write_all(&h).map_err(|e| e.to_string())?;
+        f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let mut left = size;
+        while left > 0 {
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 || n as u64 > left {
+                return Err(format!("{name} changed while it was packed"));
+            }
+            w.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            left -= n as u64;
+        }
+        at += h.len() as u64 + size;
+        let mut c = Vec::new();
+        c.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        c.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0]);
+        c.extend_from_slice(&0u16.to_le_bytes());
+        c.extend_from_slice(&0x0021u16.to_le_bytes());
+        c.extend_from_slice(&crc.to_le_bytes());
+        c.extend_from_slice(&size32.to_le_bytes());
+        c.extend_from_slice(&size32.to_le_bytes());
+        c.extend_from_slice(&nlen.to_le_bytes());
+        // extra, comment, disk, internal attributes (2 each), external (4)
+        c.extend_from_slice(&[0u8; 12]);
+        c.extend_from_slice(&off32.to_le_bytes());
+        c.extend_from_slice(name.as_bytes());
+        central.extend_from_slice(&c);
+    }
+    let cd_off = u32::try_from(at).map_err(|_| big.to_owned())?;
+    let cd_len = u32::try_from(central.len()).map_err(|_| big.to_owned())?;
+    let count = u16::try_from(parts.len()).map_err(|_| "too many files".to_owned())?;
+    w.write_all(&central).map_err(|e| e.to_string())?;
+    let mut e = Vec::new();
+    e.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    e.extend_from_slice(&[0, 0, 0, 0]);
+    e.extend_from_slice(&count.to_le_bytes());
+    e.extend_from_slice(&count.to_le_bytes());
+    e.extend_from_slice(&cd_len.to_le_bytes());
+    e.extend_from_slice(&cd_off.to_le_bytes());
+    e.extend_from_slice(&0u16.to_le_bytes());
+    w.write_all(&e).map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())
 }
 
 fn judge_out(out: &RunOut, package: &str, secrets: &[&str]) -> Result<(), Failure> {
@@ -983,8 +1133,19 @@ pub fn run_job(env: &PlayEnv, req: &Request, cancel: &Cancel, emit: &mut dyn FnM
                 ok += 1;
                 emit(PlayEv::Log(format!("{pkg}: saved to {}", f.dir.display())));
                 RowState::Done {
+                    note: match &f.apks {
+                        Some(a) => format!(
+                            "{} (and {})",
+                            f.note,
+                            a.file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("the .apks")
+                        )
+                        .trim()
+                        .to_owned(),
+                        None => f.note,
+                    },
                     dir: f.dir,
-                    note: f.note,
                 }
             }
             Err(Failure::Cancelled) => RowState::Cancelled,

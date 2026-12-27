@@ -744,3 +744,93 @@ fn the_private_copy_way_works_too_and_leaves_nothing_behind() {
     apkeep::FORCE_PRIVATE_COPY.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(left, ["apkeep-1.1.0"], "a private copy is left: {left:?}");
 }
+
+fn u16le(b: &[u8], i: usize) -> usize {
+    u16::from_le_bytes([b[i], b[i + 1]]) as usize
+}
+fn u32le(b: &[u8], i: usize) -> usize {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize
+}
+
+/// The entries of a ZIP of stored files: (name, data, crc as written).
+fn read_stored_zip(b: &[u8]) -> Vec<(String, Vec<u8>, u32)> {
+    let e = b.len() - 22;
+    assert_eq!(u32le(b, e), 0x0605_4b50);
+    let (n, mut at) = (u16le(b, e + 10), u32le(b, e + 16));
+    let mut out = Vec::new();
+    for _ in 0..n {
+        assert_eq!(u32le(b, at), 0x0201_4b50);
+        let (crc, size, nlen, off) = (
+            u32le(b, at + 16) as u32,
+            u32le(b, at + 24),
+            u16le(b, at + 28),
+            u32le(b, at + 42),
+        );
+        let name = String::from_utf8(b[at + 46..at + 46 + nlen].to_vec()).unwrap();
+        assert_eq!(u32le(b, off), 0x0403_4b50);
+        assert_eq!(u16le(b, off + 8), 0, "stored");
+        let (ln, le) = (u16le(b, off + 26), u16le(b, off + 28));
+        let data = b[off + 30 + ln + le..off + 30 + ln + le + size].to_vec();
+        out.push((name, data, crc));
+        at += 46 + nlen;
+    }
+    out
+}
+
+#[test]
+fn crc32_is_zips() {
+    assert_eq!(fetchapk::crc32(0, b"123456789"), 0xCBF4_3926);
+    assert_eq!(
+        fetchapk::crc32(fetchapk::crc32(0, b"1234"), b"56789"),
+        0xCBF4_3926
+    );
+}
+
+#[test]
+fn the_apks_file_is_a_plain_zip_of_the_parts_and_only_when_asked() {
+    let (t, _) = world("apks", "ok");
+    let mut r = request(&t);
+    let f = first_fetch(&t, &mut r);
+    assert!(f.apks.is_none());
+    assert!(!t.files().iter().any(|n| n.ends_with(".apks")));
+    // asked for: also on a version fetched before
+    r.apks = true;
+    let f = run_one(&t, &r).unwrap();
+    let a = f.apks.expect("the .apks file");
+    assert_eq!(
+        a.file_name().unwrap().to_str().unwrap(),
+        format!("{PKG}-1.7+7.apks")
+    );
+    let zip = std::fs::read(&a).unwrap();
+    let entries = read_stored_zip(&zip);
+    let names: Vec<&str> = entries.iter().map(|(n, _, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "base.apk",
+            "split_config.arm64_v8a.apk",
+            "split_config.de.apk"
+        ]
+    );
+    for (n, data, crc) in &entries {
+        assert_eq!(&std::fs::read(f.dir.join(n)).unwrap(), data, "{n}");
+        assert_eq!(fetchapk::crc32(0, data), *crc, "{n}");
+    }
+    // the APKs inside are the verified ones: each still verifies
+    for (_, data, _) in &entries {
+        buddy_cert::apk::verify(data).expect("verifies");
+    }
+    // no part file left
+    assert!(!t.files().iter().any(|n| n.ends_with(".part")));
+}
+
+#[test]
+fn the_apks_file_on_a_fresh_fetch() {
+    let (t, _) = world("apks-fresh", "ok");
+    let mut r = request(&t);
+    r.apks = true;
+    let f = first_fetch(&t, &mut r);
+    let a = f.apks.expect("the .apks file");
+    assert!(a.starts_with(&f.dir) && a.is_file());
+    assert_eq!(read_stored_zip(&std::fs::read(&a).unwrap()).len(), 3);
+}

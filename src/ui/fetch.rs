@@ -85,6 +85,7 @@ pub struct PlayPane {
     input: String,
     dest: String,
     splits: bool,
+    apks: bool,
     library_ok: bool,
     google_terms: bool,
     use_phone: bool,
@@ -120,6 +121,7 @@ impl Default for PlayPane {
             input: String::new(),
             dest: String::new(),
             splits: true,
+            apks: false,
             library_ok: false,
             google_terms: false,
             use_phone: true,
@@ -178,6 +180,10 @@ impl PlayPane {
     pub fn set_sign_in_fields(&mut self, email: &str, token: &str) {
         self.email = email.to_owned();
         self.token = token.to_owned();
+    }
+
+    pub fn set_apks(&mut self, on: bool) {
+        self.apks = on;
     }
 
     pub fn set_library_ok(&mut self, on: bool) {
@@ -332,6 +338,7 @@ impl PlayPane {
         let mut req = Request::new(packages, PathBuf::from(self.dest.trim()));
         req.profile = self.profile();
         req.splits = self.splits;
+        req.apks = self.apks;
         req.library_ok = self.library_ok;
         req.accept_google_terms = self.google_terms;
         req.accept_signers = self.accepted.clone();
@@ -635,6 +642,7 @@ impl PlayPane {
                             });
                         });
                         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.splits, "Also the split APKs Google Play lists for the profile"));
+                        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.apks, "Also one .apks file: base.apk and the splits in a plain ZIP (for installers that take a split set; not a bundletool set)"));
                         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.google_terms, "Accept Google's Terms of Service for the account (apkeep --accept-tos), if Google asks"));
                     });
                 ui.add_enabled(

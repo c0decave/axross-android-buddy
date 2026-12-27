@@ -16,7 +16,7 @@ use buddy_adb::Cancel;
 use buddy_device::Device;
 use egui::RichText;
 
-use crate::apkeep::{self, ToolState, Unsupported};
+use crate::apkeep::{ToolState, Unsupported};
 use crate::fetchapk::{self, Abi, Failure, PlayEnv, PlayEv, Profile, Request, RowState, Status};
 use crate::jobs::{DeviceKey, Jobs};
 use crate::nextstep::Next;
@@ -807,6 +807,3 @@ pub fn tool_line(s: &ToolState) -> String {
         ToolState::Unsupported(u) => u.to_string(),
     }
 }
-
-#[allow(dead_code)]
-fn unused(_: &apkeep::Tool) {}

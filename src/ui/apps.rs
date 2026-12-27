@@ -72,8 +72,6 @@ pub struct AppsPane {
     /// The selected app's details (package, what dumpsys said).
     pub details: Option<(String, Result<Details, String>)>,
     details_for: Option<String>,
-    /// The selected app's part, as tall as it was the last frame.
-    details_h: Option<f32>,
     /// "Install APK…": the browser, while open.
     pub picker: Option<ApkPicker>,
     /// The browser's last folder on this computer and on the phone (kept
@@ -103,6 +101,10 @@ pub struct BatchView {
     /// Its summary, once it ended.
     pub summary: Option<String>,
 }
+
+/// The height kept below the list for the app's actions and details, in rows
+/// (a constant: see the list's height).
+const DETAILS_ROWS: f32 = 12.0;
 
 impl BatchView {
     pub fn running(&self) -> bool {
@@ -1449,11 +1451,12 @@ impl AppsPane {
         // scroll area cut by the window's own can't bring a row into view)
         let seen = (ui.clip_rect().bottom() - ui.cursor().top()).max(row_h * 2.0);
         let min_list = (row_h * 4.0).min(avail * 0.5).min(seen);
-        let details_h = if !self.picked.is_empty() {
-            self.details_h.unwrap_or(row_h * 6.0)
-        } else {
-            row_h
-        };
+        // (a height of its own for what is below the list, the same in
+        // every frame: it came from the last frame's measured details, and
+        // the buttons moved tens of pixels under a click aimed at them -
+        // review net-6 R6-2. What does not fit is reached by the window's
+        // own scroll.)
+        let details_h = row_h * DETAILS_ROWS;
 
         let mut clicked: Option<(String, egui::Modifiers)> = None;
         egui::ScrollArea::vertical()
@@ -1541,15 +1544,7 @@ impl AppsPane {
         }
         ui.separator();
         if self.picked.len() > 1 {
-            let want = ui
-                .scope(|ui| self.many_ui(ui, jobs, key, dev))
-                .response
-                .rect
-                .height();
-            if self.details_h.is_none_or(|h| (h - want).abs() > 0.5) {
-                self.details_h = Some(want);
-                ui.ctx().request_repaint();
-            }
+            ui.scope(|ui| self.many_ui(ui, jobs, key, dev));
             return;
         }
         let Some(name) = self.selected.clone() else {
@@ -1562,15 +1557,7 @@ impl AppsPane {
         // (no scroll area of its own: one inside the window's own would
         // keep "scroll to it" from reaching it - when it does not fit
         // beside the list's few rows, the window's scroll area scrolls)
-        let want = ui
-            .scope(|ui| self.selected_ui(ui, jobs, key, dev, pc_folder, ask, &name))
-            .response
-            .rect
-            .height();
-        if self.details_h.is_none_or(|h| (h - want).abs() > 0.5) {
-            self.details_h = Some(want);
-            ui.ctx().request_repaint();
-        }
+        ui.scope(|ui| self.selected_ui(ui, jobs, key, dev, pc_folder, ask, &name));
     }
 
     /// Several apps picked: how many, and what can be done to all of them.

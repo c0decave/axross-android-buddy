@@ -734,3 +734,56 @@ fn a_picked_app_the_search_hides_is_left_out() {
     }
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The y of a label's rect.
+fn top_of(h: &Harness<'_, State>, label: &str) -> Option<f32> {
+    h.query_by_label(label).map(|n| n.rect().top())
+}
+
+/// Review net-6 R6-2: the details block must not shift after it was seen
+/// (the list's height came from the previous frame's measured details: the
+/// "Uninstall…" button moved tens of pixels a few frames after the click and
+/// a click aimed at it hit "Enabled" or "Back up"). Once a row is picked,
+/// the action buttons keep their place from one frame to the next, while
+/// the details load and the filter changes.
+#[test]
+fn the_action_buttons_do_not_move_between_frames_when_details_appear() {
+    let a = TestSigner::new("a");
+    let mut phone = Phone::new("Pixel_9");
+    for p in [A, B] {
+        phone = phone.with_app(&[base(p, 1, &a)], &[0]);
+    }
+    let f = FakeServer::start().with_small_buffers();
+    f.add_phone("MGUISHIFT", phone);
+    let home = tmpdir("shift");
+    let mut h = open(&f, home.clone());
+    // one app picked, then two: the buttons' places over every frame
+    h.get_by_label_contains(&row(A)).click();
+    let mut seen: Vec<Option<f32>> = Vec::new();
+    for _ in 0..40 {
+        h.step();
+        seen.push(top_of(&h, "Uninstall…"));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let first = seen.iter().position(|y| y.is_some()).expect("no button");
+    let ys: Vec<f32> = seen[first..].iter().flatten().copied().collect();
+    assert!(
+        ys.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+        "the button moved between frames (single): {ys:?}"
+    );
+    h.get_by_label_contains(&row(B))
+        .click_modifiers(Modifiers::COMMAND);
+    let mut seen: Vec<Option<f32>> = Vec::new();
+    for _ in 0..40 {
+        h.step();
+        seen.push(top_of(&h, "Uninstall 2 apps…"));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let first = seen.iter().position(|y| y.is_some()).expect("no button");
+    let ys: Vec<f32> = seen[first..].iter().flatten().copied().collect();
+    assert!(
+        ys.windows(2).all(|w| (w[0] - w[1]).abs() < 0.5),
+        "the button moved between frames (several): {ys:?}"
+    );
+    let _ = std::fs::remove_dir_all(&home);
+}

@@ -940,14 +940,16 @@ pub fn plain_guard(r: &Reached, want: &Expect) -> Result<(), String> {
 
 /// The link kind of the interface a zone (index) names, where provable:
 /// only a Bluetooth network.
-pub fn link_of_zone(scope: u32, snap: &crate::hostnet::Snapshot) -> Option<crate::netlink::detect::LinkKind> {
+pub fn link_of_zone(
+    scope: u32,
+    snap: &crate::hostnet::Snapshot,
+) -> Option<crate::netlink::detect::LinkKind> {
     let name = zone_name(scope)?;
     snap.ifaces
         .iter()
         .find(|i| i.name == name && i.kind == crate::hostnet::IfaceKind::Bluetooth)
         .map(|_| crate::netlink::detect::LinkKind::BluetoothNet)
 }
-
 
 /// The transport `serial` waited for in the list, then read - and, where
 /// the phone is to be a known one (`expect`: its serial, `proof`: the hash

@@ -1094,7 +1094,9 @@ fn a_legacy_entry_never_takes_a_claimants_proof() {
     g.app.settings.wifi_phones.push(known.clone());
     g.app.wifi.connect_addr = "192.168.1.50:5555".into();
     wifi::connect_typed(&mut g.app);
-    g.until(Duration::from_secs(20), "told", |a| a.wifi.mismatch.is_some());
+    g.until(Duration::from_secs(20), "told", |a| {
+        a.wifi.mismatch.is_some()
+    });
     let t = g.app.wifi.mismatch.clone().unwrap();
     assert!(t.contains("Next:") && t.contains("companion"), "{t}");
     assert_eq!(g.app.settings.wifi_phones, vec![known], "nothing adopted");

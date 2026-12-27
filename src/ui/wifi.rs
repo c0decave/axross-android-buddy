@@ -1515,8 +1515,7 @@ fn expire_origins(app: &mut App, now: Instant) {
         .collect();
     let ack_id = app.wifi.ack_id.clone();
     app.wifi.plain_ack.retain(|a| {
-        listed.contains(a)
-            && ack_holds(ack_id.get(a).copied(), now_ids.get(a).copied())
+        listed.contains(a) && ack_holds(ack_id.get(a).copied(), now_ids.get(a).copied())
     });
     let kept = app.wifi.plain_ack.clone();
     app.wifi.ack_id.retain(|a, _| kept.contains(a));

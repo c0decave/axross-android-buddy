@@ -20,7 +20,10 @@ const DEV: Trust = Trust {
 /// (time to close after a half-open cut, silence before it)
 fn run(serial: &str, big: bool) -> (Duration, Duration) {
     let f = FakeServer::start();
-    let id = f.add_phone(serial, Phone::default().with_companion(FakeCompanion::new()));
+    let id = f.add_phone(
+        serial,
+        Phone::default().with_companion(FakeCompanion::new()),
+    );
     let px = ChaosProxy::start(f.addr);
     let adb = Adb::new(Server::new(px.addr).unwrap());
     let t = Transport {

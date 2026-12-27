@@ -78,7 +78,10 @@ mod zones {
     #[test]
     fn a_zone_is_stored_by_the_interfaces_name() {
         let s = wifi::stable_addr("[fe80::1%1]:5555");
-        assert!(s.starts_with("[fe80::1%") && !s.starts_with("[fe80::1%1]"), "{s}");
+        assert!(
+            s.starts_with("[fe80::1%") && !s.starts_with("[fe80::1%1]"),
+            "{s}"
+        );
         // (it connects to the same place)
         assert_eq!(
             buddy_adb::wifi::parse_addr(&s),

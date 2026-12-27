@@ -17,7 +17,8 @@ fn no_global_override_is_set_before_the_lock_is_taken() {
         let text = std::fs::read_to_string(&p).unwrap();
         let lines: Vec<&str> = text.lines().collect();
         for (i, l) in lines.iter().enumerate() {
-            let takes = l.contains("Gui::alone(") || l.contains("Gui::new(") || l.contains("Gui::shared(");
+            let takes =
+                l.contains("Gui::alone(") || l.contains("Gui::new(") || l.contains("Gui::shared(");
             if !takes || l.trim_start().starts_with("//") {
                 continue;
             }

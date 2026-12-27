@@ -350,7 +350,10 @@ pub fn exec_with_input(
         }
         c.write_all(&buf[..n])?;
         sent += n as u64;
-        progress(sent);
+        // (never the whole before the phone's answer: the last bytes are
+        // still on the wire, and the installer has not said yes - review
+        // net-6 R6-7)
+        progress(sent.min(size.saturating_sub(1)));
     }
     // (the input must not be longer than said: the command would read it as
     // the next thing)
@@ -358,7 +361,9 @@ pub fn exec_with_input(
     if input.read(&mut extra).map(|n| n > 0).unwrap_or(false) {
         return Err(AdbError::Io("the input grew while it was sent".into()));
     }
-    c.read_to_end(64 * 1024, "the command's answer")
+    let out = c.read_to_end(64 * 1024, "the command's answer")?;
+    progress(size);
+    Ok(out)
 }
 
 fn open_exec(adb: &Adb, t: &Transport, cmd: &[u8], ctl: &Ctl) -> Result<Conn> {

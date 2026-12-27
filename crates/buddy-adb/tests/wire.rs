@@ -284,6 +284,30 @@ fn install_streams_exactly_its_size() {
     assert_eq!(f.phone(id).lock().unwrap().installed, vec![apk]);
 }
 
+/// Review net-6 R6-7: the progress is never the whole before the phone's
+/// answer is in.
+#[test]
+fn install_progress_is_whole_only_after_the_answer() {
+    let f = FakeServer::start();
+    let id = f.add_phone("S1", Phone::default());
+    let apk = b"PK\x03\x04 fake apk bytes".to_vec();
+    let size = apk.len() as u64;
+    let mut seen: Vec<u64> = Vec::new();
+    shell::exec_with_input(
+        &adb(&f),
+        &transport("S1", id),
+        format!("cmd package install -S {} -r", apk.len()).as_bytes(),
+        &ctl(),
+        &mut apk.as_slice(),
+        size,
+        &mut |n| seen.push(n),
+    )
+    .unwrap();
+    assert_eq!(seen.last(), Some(&size), "{seen:?}");
+    assert!(seen.len() >= 2, "no value before the answer: {seen:?}");
+    assert!(seen[..seen.len() - 1].iter().all(|n| *n < size), "{seen:?}");
+}
+
 #[test]
 fn local_abstract_without_forward() {
     let f = FakeServer::start();

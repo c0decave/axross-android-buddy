@@ -321,10 +321,18 @@ fn a_silent_companion_is_shown_and_reconnected() {
         let state = g.app.sessions[&key].screen.state;
         let kept = g.app.sessions[&key].screen.has_picture();
         // ... and the supervisor connects again: streaming anew
+        let t0 = Instant::now();
+        let mut trace: Vec<String> = Vec::new();
+        let mut last = String::new();
         let back = noticed
             && g.watch(Duration::from_secs(25), |a| {
-                a.sessions[&key].screen.state == LinkState::Streaming
-                    && a.sessions[&key].screen.frames_shown > shown + 3
+                let sc = &a.sessions[&key].screen;
+                let line = format!("{:?}: {}", sc.state, sc.detail);
+                if last != line {
+                    trace.push(format!("{:.1?} {line}", t0.elapsed()));
+                    last = line;
+                }
+                sc.state == LinkState::Streaming && sc.frames_shown > shown + 3
             });
         drop(g);
         drop(px);
@@ -335,7 +343,10 @@ fn a_silent_companion_is_shown_and_reconnected() {
         );
         assert_eq!(state, LinkState::Reconnecting);
         assert!(kept, "the last picture is gone");
-        assert!(back, "not streaming again after the reconnect");
+        assert!(
+            back,
+            "not streaming again after the reconnect: {trace:#?}"
+        );
     });
 }
 

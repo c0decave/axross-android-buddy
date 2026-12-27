@@ -334,7 +334,10 @@ impl Conn {
                 Ok(n) => {
                     buf = &buf[n..];
                     self.last = Instant::now();
-                    self.moved();
+                    // (no `moved()` here: a byte written into a half-open
+                    // link proves nothing about the phone - the heartbeat's
+                    // own ping would excuse itself; what comes back does,
+                    // and a transfer under way is `ctl::Busy`)
                 }
                 Err(e)
                     if matches!(
@@ -446,6 +449,23 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         (addr, std::thread::spawn(move || l.accept().unwrap().0))
+    }
+
+    /// R4 chaos flake: what this side writes is not the phone's sign of
+    /// life (the heartbeat's own ping, written into a half-open link,
+    /// excused its own silence); what the phone sends is.
+    #[test]
+    fn only_what_comes_from_the_phone_marks_the_link_alive() {
+        let (addr, server) = silent();
+        let mut c = Conn::connect(addr, &Ctl::timeout(Duration::from_secs(5))).unwrap();
+        let mut peer = server.join().unwrap();
+        c.note_for("192.168.77.1:5555");
+        c.write_all(b"ping").unwrap();
+        assert!(crate::ctl::since_activity("192.168.77.1:5555").is_none());
+        std::io::Write::write_all(&mut peer, b"pong").unwrap();
+        let mut b = [0u8; 4];
+        c.read_some(&mut b).unwrap();
+        assert!(crate::ctl::since_activity("192.168.77.1:5555").is_some());
     }
 
     /// A cancel ends a blocked read at once (the socket is shut down: the

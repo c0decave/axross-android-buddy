@@ -684,7 +684,7 @@ impl AppsPane {
                                 RowState::Asked => {
                                     ("installed already - asked about".to_owned(), pal.warn)
                                 }
-                                RowState::Failed(t) => (format!("failed: {t}"), pal.bad),
+                                RowState::Failed(t) | RowState::LinkLost(t) => (format!("failed: {t}"), pal.bad),
                                 RowState::Skipped(t) => (t.clone(), pal.muted),
                             };
                             ui.horizontal_wrapped(|ui| {

@@ -71,6 +71,27 @@ pub fn classify(serial: &str, tcpip: bool, tls_proven: bool) -> Security {
 /// answering. Only "verified" says who answered.
 pub const TLS_MEANS: &str = "Encrypted (TLS) protects against eavesdropping: what goes over it cannot be read on the way. It does not prove who answered - the adb server accepts any certificate the other end shows, so a device that answers at the address is encrypted to as well. Only \"verified\" (the phone's pinned companion key, or the identity check of a remembered phone) protects against an active attacker pretending to be the phone.";
 
+/// The mark for an encrypted transport and where that rests (review net-5
+/// R5-5): a transport the adb server made itself from its mDNS (its serial
+/// is `adb-...._adb-tls-connect._tcp`) is TLS by the server's own doing; an
+/// `ip:port` is called TLS because the address answered STLS - twice, once
+/// before the server connected and once after - when this program asked
+/// with a connection of its own, which is the peer's word, not the
+/// transport's.
+pub fn tls_mark(serial: &str) -> (&'static str, &'static str) {
+    if guid_of_serial(serial).is_some() {
+        (
+            "encrypted (TLS)",
+            "The adb server made this transport itself from the phone's Wireless debugging announcement.",
+        )
+    } else {
+        (
+            "TLS (answered STLS when asked)",
+            "This address answered the TLS upgrade (STLS) twice to this program's own check, before and after the adb server connected. The server's own connection is a separate one: that is the peer's word, not a proof about the transport.",
+        )
+    }
+}
+
 /// The mark next to "encrypted": whether anything proved who answered.
 pub fn verified_word(verified: bool) -> &'static str {
     if verified { "verified" } else { "not verified" }
@@ -90,35 +111,31 @@ pub const UNVERIFIED_TITLE: &str = "Is this your phone?";
 /// The words of that card.
 pub fn unverified_card_text(what: &str) -> String {
     format!(
-        "{what} would go to whatever answered at this address. The connection is encrypted, but the adb server accepts any certificate the other end shows, so \"encrypted\" means encrypted to whoever answered - on a network with strangers that can be another device, not your phone. This program has not checked it (a known phone's identity check, or the companion's pinned key, would have). If you set this connection up yourself just now, on your own network, say so; otherwise connect by cable, or pair the companion's key on a connection you trust."
+        "{what} would go to whatever answered at this address. The connection is encrypted, but the adb server accepts any certificate the other end shows, so \"encrypted\" means encrypted to whoever answered - on a network with strangers that can be another device, not your phone. This program has not checked it: a known phone's identity check, or the companion's pinned key, would have. Pair the companion's key, or use a cable; going on without is possible, and then it is not verified."
     )
 }
 
-/// The last four characters of a serial (what the phone's own screen shows
-/// as the end of its serial number).
-pub fn serial_tail(serial: &str) -> String {
-    let c: Vec<char> = serial.trim().chars().collect();
-    c[c.len().saturating_sub(4)..].iter().collect()
-}
-
-/// Whether what the user typed from the phone's own screen is the end of
-/// the serial the connection reported (case and spaces do not matter; four
-/// characters at least, so one letter does not pass).
-pub fn tail_matches(reported: &str, typed: &str) -> bool {
-    let t: String = typed.chars().filter(|c| !c.is_whitespace()).collect();
-    let r = reported.trim();
-    t.chars().count() >= 4.min(r.chars().count())
-        && !t.is_empty()
-        && r.to_ascii_lowercase().ends_with(&t.to_ascii_lowercase())
-}
-
-/// The part of the card that states what the connection claims to be, and
-/// asks to compare it with the phone in the user's hand.
+/// What the connection says it is: the answer of the thing in doubt. The
+/// serial is public (the phone announces it on the network and the adb
+/// server puts it in the transport's name), so neither it nor a part of it
+/// is a proof, and no check is built on it (review net-5 R5-3).
 pub fn claim_text(model: &str, serial: &str) -> String {
     format!(
-        "This connection says it is a {model} whose serial number ends in {}. Take the phone you mean in your hand: Settings, About phone shows its model and serial number. Type the last four characters of the serial from the phone's own screen below - it must match. That tells a different device from yours; it does not stop someone relaying the connection to your phone, only the companion's pinned key does.",
-        serial_tail(serial)
+        "What it says about itself: a {model}, serial {serial}. That is its own word, and the serial is not secret (the phone announces it on the network): it proves nothing either way."
     )
+}
+
+/// The proof that exists, in words: the companion's pinned key, compared
+/// on both screens. `pinned` is the fingerprint of the key pinned for this
+/// phone, if one is; without one this is a first contact with no verified
+/// key of the phone, and the card says so.
+pub fn proof_text(pinned: Option<&str>) -> String {
+    match pinned {
+        Some(fp) => format!(
+            "A companion key is pinned for this phone (fingerprint {fp}). It has not proved itself on this connection yet: it does when the companion connects (Companion tab), and this question goes away. If it cannot (the companion is not running), pair again."
+        ),
+        None => "No key of this phone is known to this program: this is a first contact. The proof is to pair the companion's key - this program and the phone each show the same short number, you compare them, and it is pinned from then on. (A phone paired in this program with the Wireless debugging pairing code, or one that a cable brought here, is checked by what was kept then.)".to_owned(),
+    }
 }
 
 /// The words of the plaintext card.
@@ -135,17 +152,13 @@ mod tests {
     /// How an `ip:port` is judged: plaintext unless something proves TLS; a
     /// cable is a cable; the connect service's name is TLS.
     #[test]
-    fn the_serials_end_is_compared_with_the_phones_own_screen() {
-        assert_eq!(serial_tail("R58M12345"), "2345");
-        assert_eq!(serial_tail("ab"), "ab");
-        assert!(tail_matches("R58M12345", "2345"));
-        assert!(tail_matches("R58M12345", " 23 45 "));
-        assert!(tail_matches("r58m1abcd", "ABCD"));
-        assert!(!tail_matches("R58M12345", "2346"));
-        assert!(!tail_matches("R58M12345", "5"));
-        assert!(!tail_matches("R58M12345", ""));
-        assert!(!tail_matches("R58M12345", "R58M"));
-        assert!(tail_matches("abc", "abc"));
+    fn nothing_the_peer_says_is_a_check() {
+        let t = claim_text("Pixel 7", "R58M12345");
+        assert!(t.contains("proves nothing"));
+        // (no hint of an answer to type: the old "ends in" is gone)
+        assert!(!t.contains("ends in"));
+        assert!(proof_text(None).contains("first contact"));
+        assert!(proof_text(Some("ab12cd34ef56")).contains("ab12cd34ef56"));
     }
 
     #[test]

@@ -115,6 +115,11 @@ pub struct KnownPhone {
     /// warning, because TLS was proven impossible for it. Without it a
     /// `tcpip` phone is never reconnected by itself: TLS is first.
     pub plain_ok: bool,
+    /// This phone was reached over TLS (Wireless debugging) at least once:
+    /// it has it. From then on a plain-adb answer at its address is never
+    /// taken for the phone on a self-reported Android version
+    /// ([`effective_sdk`], review net-5 R5-4).
+    pub tls_seen: bool,
 }
 
 /// The most networks kept per phone.
@@ -175,6 +180,8 @@ impl KnownPhone {
             },
             grant: None,
             sdk_claim: None,
+            stored_sdk: self.sdk,
+            tls_seen: self.tls_seen,
         }
     }
 }
@@ -636,6 +643,7 @@ fn after_pairing(adb: &Adb, guid: Option<String>, cancel: &Cancel) -> PairDone {
                 },
                 None,
                 cancel,
+                None,
             )
         {
             return PairDone {
@@ -699,6 +707,39 @@ pub struct Expect {
     /// The Android API level the user confirmed where it could not be read
     /// (review net-3 N4): the phone's own answer comes first.
     pub sdk_claim: Option<u32>,
+    /// The Android API level remembered for a known phone, and whether it
+    /// was ever reached over TLS: what a peer's own report is held against
+    /// ([`effective_sdk`]).
+    pub stored_sdk: Option<u32>,
+    pub tls_seen: bool,
+}
+
+/// The Android version the plaintext decision is made on (review net-5
+/// R5-4). The peer's report is its own word: it may not lower what is
+/// known. For a phone that was seen with TLS, or with Android 11 or newer,
+/// a lower report is refused (a phone does not get older, and a device
+/// that says so is not it), the user's "it is Android 10" confirmation is
+/// not taken, and the version is never below 11 - so plaintext needs the
+/// per-phone opt-in, the finding and the warning like for any Android 11+.
+/// A phone nothing is known of keeps its report (the card says it is the
+/// phone's word).
+pub fn effective_sdk(reported: Option<u32>, want: &Expect) -> Result<Option<u32>, String> {
+    let modern = want.tls_seen || want.stored_sdk.is_some_and(|s| s >= crate::tlsplan::FIRST_TLS_SDK);
+    if !modern {
+        return Ok(reported.or(want.sdk_claim));
+    }
+    if let Some(r) = reported.filter(|r| *r < crate::tlsplan::FIRST_TLS_SDK) {
+        return Err(format!(
+            "{}this address speaks plain adb and says the phone is Android (API {r}), but this phone was reached with Wireless debugging (encrypted) before, or as a newer Android: a phone does not become older, so what answers is not trusted as it. It was disconnected again. Next: connect by cable to check the phone, or use Wireless debugging (pairing) again.",
+            crate::tlsplan::PLAIN_REFUSED
+        ));
+    }
+    Ok(Some(
+        reported
+            .or(want.stored_sdk)
+            .unwrap_or(crate::tlsplan::FIRST_TLS_SDK)
+            .max(crate::tlsplan::FIRST_TLS_SDK),
+    ))
 }
 
 pub fn connect(jobs: &Jobs, adb: Adb, seq: u64, addr: String, who: Expect, cancel: Cancel) {
@@ -758,11 +799,19 @@ pub fn connect_checked_within(
     {
         let _ = adb.disconnect(addr, &ctl);
     }
+    // (TLS is asked of the address twice, around the server's own connect:
+    // one probe is a separate connection from the server's, and a peer that
+    // answers STLS to it and plain adb to the server must not read as TLS -
+    // review net-5 R5-5. A transport the server names itself needs none.)
+    let before = (buddy_adb::wifi::guid_of_serial(addr).is_none())
+        .then(|| buddy_adb::wifi::parse_addr(addr))
+        .flatten()
+        .map(|a| probes_tls(a, cancel));
     adb.connect(addr, &ctl).map_err(|e| match e {
         ConnectError::Adb(AdbError::Cancelled) => "cancelled".to_owned(),
         e => e.to_string(),
     })?;
-    let r = reached(adb, addr, want, Some(addr), cancel)?;
+    let r = reached(adb, addr, want, Some(addr), cancel, before)?;
     // (the last word on plaintext, for every way in - typed, known, a
     // reconnect, a Bluetooth connect: review net-3 N2)
     if let Err(e) = plain_guard(&r, want) {
@@ -792,7 +841,8 @@ pub fn plain_guard(r: &Reached, want: &Expect) -> Result<(), String> {
                 .ok()
                 .and_then(|s| crate::netlink::detect::analyze(&s).kind_of(ip))
         });
-    crate::tlsplan::guard(r.sdk.or(want.sdk_claim), link, want.grant.as_ref())
+    let sdk = effective_sdk(r.sdk, want)?;
+    crate::tlsplan::guard(sdk, link, want.grant.as_ref())
 }
 
 /// The transport `serial` waited for in the list, then read - and, where
@@ -814,6 +864,7 @@ fn reached(
     want: &Expect,
     addr: Option<&str>,
     cancel: &Cancel,
+    before: Option<bool>,
 ) -> Result<Reached, String> {
     let (expect, guid, proof) = (
         want.serial.as_deref(),
@@ -854,7 +905,7 @@ fn reached(
         }
         return Ok(Reached {
             checked: false,
-            tls: tls_of(adb, serial, addr, cancel),
+            tls: tls_of(adb, serial, addr, cancel, before),
             net: None,
             bt_addr: None,
             sdk: None,
@@ -968,7 +1019,7 @@ fn reached(
             .filter(|f| f.kind == crate::hostnet::IfaceKind::Bluetooth)
             .and_then(|f| f.peer_mac.clone()),
         checked: proof.is_some() && now.is_some() && !hw.is_empty(),
-        tls: tls_of(adb, serial, addr, cancel),
+        tls: tls_of(adb, serial, addr, cancel, before),
         proof: now,
         sdk,
         serial: serial.to_owned(),
@@ -1004,13 +1055,31 @@ fn net_facts_of(addr: &str) -> Option<crate::hostnet::NetFacts> {
 /// Neither says *who* answered (the server accepts any certificate): that
 /// is the companion's key and the "is this your phone" check.
 // gui-worker: called from wifi jobs only
-fn tls_of(_adb: &Adb, serial: &str, addr: Option<&str>, cancel: &Cancel) -> bool {
+fn tls_of(
+    _adb: &Adb,
+    serial: &str,
+    addr: Option<&str>,
+    cancel: &Cancel,
+    before: Option<bool>,
+) -> bool {
     if buddy_adb::wifi::guid_of_serial(serial).is_some() {
         return true;
     }
     let Some(addr) = addr.and_then(buddy_adb::wifi::parse_addr) else {
         return false;
     };
+    // (the same peer must have said STLS both times)
+    if before == Some(false) {
+        return false;
+    }
+    probes_tls(addr, cancel)
+}
+
+/// Whether the address answers STLS (read again once where it was no
+/// answer; anything that cannot be told is "no": plaintext is the safe
+/// assumption).
+// gui-worker: called from wifi jobs only
+fn probes_tls(addr: std::net::SocketAddr, cancel: &Cancel) -> bool {
     for n in 0..2 {
         match crate::tlsprobe::probe(addr, Duration::from_secs(3), cancel) {
             crate::tlsprobe::Probe::Tls => return true,
@@ -1097,7 +1166,7 @@ fn reconnect_now(
                 .iter()
                 .any(|e| e.serial.trim_end_matches('.') == by_name && e.state.usable())
         {
-            return reached(adb, &by_name, &k.expect(false), None, cancel);
+            return reached(adb, &by_name, &k.expect(false), None, cancel, None);
         }
         match adb.mdns_services(&ctl) {
             Ok(services) => {

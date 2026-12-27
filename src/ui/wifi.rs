@@ -167,9 +167,6 @@ pub struct WifiPanel {
     /// A step pressed on a banner of the phone's page (run at the next
     /// frame's logic): the step and the transport it is about.
     pub pending_act: Option<(Act, String)>,
-    /// What the user typed from a phone's own screen to answer "Is this
-    /// your phone?" (the end of its serial), per transport.
-    pub gate_typed: HashMap<String, String>,
     /// Phones restarted over the network by this program, with when: the
     /// loss of the transport is then the restart, and is said so.
     pub rebooting: HashMap<String, Instant>,
@@ -250,7 +247,6 @@ impl Default for WifiPanel {
             msg: None,
             last_known: None,
             pending_act: None,
-            gate_typed: HashMap::new(),
             rebooting: HashMap::new(),
             claimed_old: HashSet::new(),
             tcpip_port: buddy_adb::wifi::TCPIP_PORT,
@@ -616,7 +612,6 @@ pub fn acknowledge(app: &mut App, serial: &str) {
         .iter()
         .find(|e| e.serial == serial)
         .and_then(|e| e.transport_id);
-    app.wifi.gate_typed.remove(serial);
     app.wifi.plain_ack.insert(serial.to_owned());
     app.wifi.ack_id.insert(serial.to_owned(), id);
 }
@@ -706,6 +701,7 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
         // (the opt-in is for the old way only: given with its warning, in
         // the window, before the switch)
         plain_ok: plain && app.wifi.plain_optin.contains(&hw),
+        tls_seen: r.tls || buddy_adb::wifi::guid_of_serial(&r.serial).is_some(),
     });
     let at = k.as_ref().filter(|k| k.valid()).and_then(|k| {
         app.settings
@@ -795,9 +791,11 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
             if k.bt_addr.is_some() {
                 x.bt_addr = k.bt_addr.clone();
             }
+            // (never lowered: a phone does not become older - R5-4)
             if k.sdk.is_some() {
-                x.sdk = k.sdk;
+                x.sdk = x.sdk.max(k.sdk);
             }
+            x.tls_seen = x.tls_seen || k.tls_seen;
             x.plain_ok = x.plain_ok || k.plain_ok;
             // (a connect over TLS ends the old way for this phone: the
             // opt-in was for plaintext, and the phone does not need it now)
@@ -1479,6 +1477,27 @@ fn expected_phone(
         .find(has_pin)
 }
 
+/// The fingerprint of the companion key pinned for the phone this
+/// transport is believed to be, if any (what the gate card shows).
+pub fn pinned_fingerprint(app: &App, serial: &str) -> Option<String> {
+    use buddy_companion::secure::PublicKey;
+    let pins: Vec<buddy_companion::secure::Pin> = app
+        .settings
+        .companion_pins
+        .iter()
+        .filter_map(|(phone, p)| {
+            Some(buddy_companion::secure::Pin {
+                phone: phone.clone(),
+                key: PublicKey::from_pin_string(p)?,
+            })
+        })
+        .collect();
+    let phone = expected_phone(app, serial, &pins)?;
+    pins.iter()
+        .find(|p| p.phone == phone)
+        .map(|p| p.key.fingerprint())
+}
+
 /// Whether the companion on this transport proved its pinned key in its
 /// last session: its channel is encrypted and authenticated.
 pub fn companion_authenticated(serial: &str) -> bool {
@@ -1621,12 +1640,13 @@ fn watch_tick(app: &mut App, now: Instant) {
             None => app.conn_log.push(
                 None,
                 format!(
-                    "{}: the Wi-Fi connection was lost - reconnecting",
+                    "{}: the Wi-Fi connection was {}",
                     if k.model.is_empty() {
                         "a phone"
                     } else {
                         &k.model
-                    }
+                    },
+                    nextstep::RowState::Lost.words()
                 ),
             ),
             Some(()) => {
@@ -1715,8 +1735,9 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
             } else {
                 // (honest: encrypted is against eavesdropping, verified is
                 // against an active attacker - review net-3)
-                ui.label(RichText::new("encrypted (TLS)").small().color(pal.cool))
-                    .on_hover_text(crate::linksec::TLS_MEANS);
+                let (mark, basis) = crate::linksec::tls_mark(&e.serial);
+                ui.label(RichText::new(mark).small().color(pal.cool))
+                    .on_hover_text(format!("{basis} {}", crate::linksec::TLS_MEANS));
             }
             let ok = verified(app, &e.serial) || companion_authenticated(&e.serial);
             if !ok {
@@ -1864,15 +1885,28 @@ pub fn tab_is_private(tab: super::Tab) -> bool {
     )
 }
 
-/// The card shown in place of a private tab over a plaintext connection.
-/// `Some(true)`: the user accepts it for this phone, this session.
+/// What the user chose on the gate card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardAnswer {
+    /// Go on for this phone, this session (said for what it is: not
+    /// verified, or not encrypted).
+    Continue,
+    /// Go to the Companion tab to pair the companion's key (the proof).
+    PairKey,
+}
+
+/// The card shown in place of a private tab over a plaintext connection,
+/// or an encrypted one nothing verified.
+/// `claim`: model and serial the connection reports - the peer's own
+/// words, shown as such; `pinned`: the fingerprint of the companion key
+/// pinned for this phone, if one is (review net-5 R5-3).
 pub fn plain_card(
     ui: &mut Ui,
     tab: super::Tab,
     gate: Gate,
     claim: Option<(&str, &str)>,
-    typed: &mut String,
-) -> Option<bool> {
+    pinned: Option<&str>,
+) -> Option<CardAnswer> {
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
         super::Tab::Messages => "Messages, calls and contacts",
@@ -1886,7 +1920,7 @@ pub fn plain_card(
         super::Tab::Health => "The health history",
         _ => "This tab",
     };
-    let mut out = None;
+    let mut out: Option<CardAnswer> = None;
     let pal = crate::theme::palette(ui.ctx());
     ui.add_space(8.0);
     ui.group(|ui| {
@@ -1904,50 +1938,41 @@ pub fn plain_card(
         ui.label(RichText::new(title).strong().color(pal.bad));
         ui.label(text);
         ui.add_space(4.0);
-        // (an encrypted connection nobody verified: what it claims, to be
-        // compared with the phone in the hand - a click alone proves nothing)
-        let claimed = match (gate, claim) {
-            (Gate::Unverified, Some((_, serial))) if !serial.trim().is_empty() => {
-                Some(serial)
+        if gate == Gate::Unverified {
+            // (what it says is the answer of the thing in doubt: shown, not
+            // trusted - and no hint of a check the answer could pass)
+            if let Some((model, serial)) = claim {
+                ui.label(crate::linksec::claim_text(
+                    if model.is_empty() { "phone" } else { model },
+                    serial,
+                ));
             }
-            _ => None,
-        };
-        let mut matches = true;
-        if let (Some(serial), Some((model, _))) = (claimed, claim) {
-            ui.label(crate::linksec::claim_text(
-                if model.is_empty() { "phone" } else { model },
-                serial,
-            ));
-            ui.horizontal(|ui| {
-                ui.label("Last four characters of the serial, from the phone:");
-                ui.add(egui::TextEdit::singleline(typed).desired_width(80.0).char_limit(32));
-            });
-            matches = crate::linksec::tail_matches(serial, typed);
-            if !matches && !typed.trim().is_empty() {
-                ui.label(
-                    RichText::new(
-                        "That is not the end of the serial this connection reported: it may not be your phone. Check the phone's screen again, or connect by cable.",
-                    )
-                    .color(pal.bad),
-                );
+            ui.label(crate::linksec::proof_text(pinned));
+            ui.add_space(4.0);
+            if ui
+                .button("Pair the companion's key (the proof)")
+                .on_hover_text(
+                    "Opens the Companion tab: this program and the phone each show the same short number - compare them, then confirm on both",
+                )
+                .clicked()
+            {
+                out = Some(CardAnswer::PairKey);
             }
+            ui.add_space(4.0);
         }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .add_enabled(
-                    matches,
-                    egui::Button::new(if gate == Gate::Unverified {
-                        "Yes, this is my phone (this session)"
-                    } else {
-                        "Continue anyway (this phone, this session)"
-                    }),
-                )
+                .add(egui::Button::new(if gate == Gate::Unverified {
+                    "Continue without verification (this session)"
+                } else {
+                    "Continue anyway (this phone, this session)"
+                }))
                 .on_hover_text(
                     "Asked once for this connection; again after it is lost or buddy restarts",
                 )
                 .clicked()
             {
-                out = Some(true);
+                out = Some(CardAnswer::Continue);
             }
         });
         // (the way out, in words - from the catalog: no card without one)
@@ -2418,15 +2443,15 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
                 }
             });
             let status = match (&entry, seen) {
-                (Some(e), _) if e.state.usable() => "connected over Wi-Fi".to_owned(),
-                (Some(e), _) => format!("listed: {}", e.state.label()),
-                (None, Some(s)) => format!("on the network at {}", s.addr),
+                (Some(e), _) if e.state.usable() => nextstep::RowState::Connected,
+                (Some(e), _) => nextstep::RowState::Listed(e.state.label().to_owned()),
+                (None, Some(s)) => nextstep::RowState::OnNetwork(s.addr.to_string()),
                 (None, None) if app.wifi.watch.get(&k.id()).is_some_and(|w| w.wanted) => {
-                    "lost - reconnecting".to_owned()
+                    nextstep::RowState::Lost
                 }
-                (None, None) => "not seen on the network".to_owned(),
+                (None, None) => nextstep::RowState::NotSeen,
             };
-            ui.label(RichText::new(status).small());
+            ui.label(RichText::new(status.words()).small());
             // TLS first: what a phone reached with adb tcpip is held to, and
             // the proposal to switch when TLS can run (review net-2 Part B)
             if k.tcpip {

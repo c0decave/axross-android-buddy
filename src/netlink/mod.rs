@@ -523,6 +523,9 @@ pub struct ConnectPlan {
     pub opted_in: bool,
     /// The Android API level the user confirmed where it could not be read.
     pub sdk_claim: Option<u32>,
+    /// What is remembered of the known phone ([`crate::wifi::effective_sdk`]).
+    pub stored_sdk: Option<u32>,
+    pub tls_seen: bool,
 }
 
 /// Connects at the phone's address on its own network: the route is
@@ -589,6 +592,8 @@ fn connect_now(adb: &Adb, plan: &ConnectPlan, cancel: &Cancel) -> Result<Reached
                     },
                 }),
                 sdk_claim: plan.sdk_claim,
+                stored_sdk: plan.stored_sdk,
+                tls_seen: plan.tls_seen,
             },
             cancel,
         ) {

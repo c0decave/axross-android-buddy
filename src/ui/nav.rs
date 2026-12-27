@@ -673,7 +673,10 @@ fn switcher(app: &mut App, ui: &mut Ui) {
         }
         (None, Some(s)) => {
             let state = if !s.present {
-                "disconnected".to_owned()
+                crate::nextstep::PhoneState::Gone {
+                    wireless: crate::wifi::is_wireless(&s.entry.serial),
+                }
+                .short()
             } else if s.entry.state.usable() {
                 super::netlink::label(app, &s.entry.serial)
             } else {

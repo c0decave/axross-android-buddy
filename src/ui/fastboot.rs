@@ -265,7 +265,13 @@ impl FbPane {
                 ui.label(RichText::new(format!("usb {}", self.key.usb)).weak());
             }
             if !self.present {
-                error_label(ui, "disconnected");
+                error_label(
+                    ui,
+                    &crate::nextstep::PhoneState::Gone { wireless: false }
+                        .msg()
+                        .map(|m| m.with_next())
+                        .unwrap_or_default(),
+                );
             }
             delayed_spinner(ui, self.vars_since);
         });

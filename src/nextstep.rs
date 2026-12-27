@@ -143,6 +143,8 @@ pub enum Msg {
     /// The phone is listed, but cannot be used (offline, unauthorized, ...):
     /// the state's name.
     PhoneUnusable(String),
+    /// Opening the phone failed (its error's words).
+    PhoneOpenFailed(String),
     // -- the modes that have no network --------------------------------------
     UsbOnly(String),
 }
@@ -194,12 +196,13 @@ impl Msg {
             Msg::PhoneOpening,
             Msg::PhoneGone { wireless: true },
             Msg::PhoneUnusable(s()),
+            Msg::PhoneOpenFailed(s()),
         ]
     }
 
     /// The number of kinds, and each one's place: the test checks
     /// `all()` holds every place once.
-    pub const COUNT: usize = 38;
+    pub const COUNT: usize = 39;
 
     pub fn index(&self) -> usize {
         match self {
@@ -241,6 +244,7 @@ impl Msg {
             Msg::PhoneOpening => 35,
             Msg::PhoneGone { .. } => 36,
             Msg::PhoneUnusable(_) => 37,
+            Msg::PhoneOpenFailed(_) => 38,
         }
     }
 
@@ -284,6 +288,7 @@ impl Msg {
             Msg::PhoneGone { wireless: true } => "The phone is disconnected: its pages come back when it is connected again (a phone on Wi-Fi, Bluetooth or a hotspot does not come back by itself).".into(),
             Msg::PhoneGone { wireless: false } => "The phone is disconnected: its pages come back when it does.".into(),
             Msg::PhoneUnusable(state) => format!("The phone is {state}."),
+            Msg::PhoneOpenFailed(why) => format!("The phone could not be opened: {why}"),
             Msg::RestartedOverNetwork => "The phone is restarting: its connection ended.".into(),
             Msg::ServerStartDisabled => "The adb server is not running, and starting it by itself is switched off in the settings.".into(),
             Msg::ServerStartNotFound => "The adb server is not running, and the adb program was not found.".into(),
@@ -304,6 +309,19 @@ impl Msg {
 
     /// What to do next. Never empty (the match has no wildcard: a new kind
     /// must say).
+    /// The words and, after them, the steps said in words (for a line
+    /// where there is no room for buttons).
+    pub fn with_next(&self) -> String {
+        let mut out = self.text();
+        for s in self.steps() {
+            if let Step::Say(t) = s {
+                out.push(' ');
+                out.push_str(&t);
+            }
+        }
+        out
+    }
+
     pub fn steps(&self) -> Vec<Step> {
         use Act::*;
         match self {
@@ -399,13 +417,12 @@ impl Msg {
                     "Install Android's platform-tools and put adb on the PATH, set the adb program's path in the settings, or run `adb start-server` yourself in a terminal; then press Check again.",
                 ),
             ],
-            // (the card has its own button: "Continue anyway" / "Yes, this is my
-            // phone" - this phone, this session; the words say the rest)
+            // (the card has its own button: "Continue anyway" / "Continue without verification" - this phone, this session; the words say the rest)
             Msg::GatePlain => vec![say(
                 "Press Continue anyway if this connection is fine for what the tab shows (this phone, this session). Safer: connect by cable, or use Wireless debugging (encrypted) where the phone is on Wi-Fi; on a Bluetooth or hotspot link Wireless debugging usually does not run - use the cable, or put the phone on Wi-Fi.",
             )],
             Msg::GateUnverified => vec![say(
-                "If you set this connection up yourself just now on your own network, press Yes, this is my phone. Otherwise connect by cable, or pair the companion's key on a connection you trust (Companion tab): encryption alone does not show who answered.",
+                "Press Pair the companion's key: this program and the phone show the same number, compare them - that is the proof. Or connect by cable. Only if neither is possible, press Continue without verification (this session): encryption alone does not show who answered.",
             )],
             Msg::PhoneForgotKey => vec![
                 Step::Do(PairKey),
@@ -505,7 +522,7 @@ impl Msg {
             Msg::PhoneWaitsForAnswer => vec![
                 Step::Do(OpenPhonePage),
                 say(
-                    "Open the phone's page and answer its question there (Continue anyway, or Yes, this is my phone); the phone is used by this view after that. On the phone itself nothing needs to be tapped for this.",
+                    "Open the phone's page and answer its question there (Continue anyway, or Continue without verification, or Pair the companion's key); the phone is used by this view after that. On the phone itself nothing needs to be tapped for this.",
                 ),
             ],
             Msg::PhoneOpening => vec![
@@ -529,6 +546,12 @@ impl Msg {
                 Step::Do(KnownPhones),
                 say(
                     "Unlock the phone and tap Allow on the debugging question (Always allow from this computer). A phone on Wi-Fi or Bluetooth: press Connect in Known phones, or pair again; on a cable: unplug and plug in again, or restart the adb server in the connection doctor.",
+                ),
+            ],
+            Msg::PhoneOpenFailed(_) => vec![
+                Step::Do(Doctor),
+                say(
+                    "Press Try again on the phone's page. If it fails again: unlock the phone and keep it awake, check that the connection is still there (a phone on Wi-Fi or Bluetooth: Known phones, Connect), then use the connection doctor.",
                 ),
             ],
             Msg::UsbOnly(_) => vec![say(
@@ -611,9 +634,98 @@ pub enum PhoneState {
     },
     /// In the list, in a state no service can be opened in.
     Unusable(String),
+    /// Opening it failed (the error's words): not "being opened" for ever.
+    OpenFailed(String),
 }
 
+/// One kind per [`PhoneState`] variant, for the tests: [`PhoneState::kind`]
+/// and [`PhoneKind::samples`] are matches WITHOUT a wildcard, so a new
+/// state does not compile until it has a kind and a sample - and
+/// `no_dead_ends` walks every sample (review net-5 R5-6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhoneKind {
+    Ready,
+    WaitingForAnswer,
+    Opening,
+    Gone,
+    Unusable,
+    OpenFailed,
+}
+
+impl PhoneKind {
+    /// Every kind (the position is checked against [`PhoneKind::index`]).
+    pub const ALL: [PhoneKind; 6] = [
+        PhoneKind::Ready,
+        PhoneKind::WaitingForAnswer,
+        PhoneKind::Opening,
+        PhoneKind::Gone,
+        PhoneKind::Unusable,
+        PhoneKind::OpenFailed,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            PhoneKind::Ready => 0,
+            PhoneKind::WaitingForAnswer => 1,
+            PhoneKind::Opening => 2,
+            PhoneKind::Gone => 3,
+            PhoneKind::Unusable => 4,
+            PhoneKind::OpenFailed => 5,
+        }
+    }
+
+    /// The states of this kind to walk (exhaustive: no wildcard).
+    pub fn samples(self) -> Vec<PhoneState> {
+        match self {
+            PhoneKind::Ready => vec![PhoneState::Ready],
+            PhoneKind::WaitingForAnswer => vec![PhoneState::WaitingForAnswer],
+            PhoneKind::Opening => vec![PhoneState::Opening],
+            PhoneKind::Gone => vec![
+                PhoneState::Gone { wireless: true },
+                PhoneState::Gone { wireless: false },
+            ],
+            PhoneKind::Unusable => vec![PhoneState::Unusable("offline".into())],
+            PhoneKind::OpenFailed => vec![PhoneState::OpenFailed("no answer".into())],
+        }
+    }
+}
+
+// (the list is in the order of the indexes, and as long as the last one)
+const _: () = {
+    let mut i = 0;
+    while i < PhoneKind::ALL.len() {
+        assert!(PhoneKind::ALL[i].index() == i);
+        i += 1;
+    }
+    assert!(PhoneKind::ALL.len() == PhoneKind::OpenFailed.index() + 1);
+};
+
 impl PhoneState {
+    /// This state's kind (exhaustive).
+    pub fn kind(&self) -> PhoneKind {
+        match self {
+            PhoneState::Ready => PhoneKind::Ready,
+            PhoneState::WaitingForAnswer => PhoneKind::WaitingForAnswer,
+            PhoneState::Opening => PhoneKind::Opening,
+            PhoneState::Gone { .. } => PhoneKind::Gone,
+            PhoneState::Unusable(_) => PhoneKind::Unusable,
+            PhoneState::OpenFailed(_) => PhoneKind::OpenFailed,
+        }
+    }
+
+    /// The state in a word or two, for a row or a switcher line where the
+    /// steps are on the page (exhaustive).
+    pub fn short(&self) -> String {
+        match self {
+            PhoneState::Ready => "ready".into(),
+            PhoneState::WaitingForAnswer => "waits for your answer".into(),
+            PhoneState::Opening => "opening".into(),
+            PhoneState::Gone { .. } => "disconnected".into(),
+            PhoneState::Unusable(s) => s.clone(),
+            PhoneState::OpenFailed(_) => "could not be opened".into(),
+        }
+    }
+
     /// What to show where the phone is not usable (None: it is).
     pub fn msg(&self) -> Option<Msg> {
         match self {
@@ -624,42 +736,55 @@ impl PhoneState {
                 wireless: *wireless,
             }),
             PhoneState::Unusable(s) => Some(Msg::PhoneUnusable(s.clone())),
+            PhoneState::OpenFailed(s) => Some(Msg::PhoneOpenFailed(s.clone())),
         }
     }
 
-    /// Every state once (a sample each), for the tests.
+    /// Every state, a sample each, for the tests: built from
+    /// [`PhoneKind::ALL`] and [`PhoneKind::samples`] (exhaustive).
     pub fn samples() -> Vec<PhoneState> {
-        vec![
-            PhoneState::Ready,
-            PhoneState::WaitingForAnswer,
-            PhoneState::Opening,
-            PhoneState::Gone { wireless: true },
-            PhoneState::Gone { wireless: false },
-            PhoneState::Unusable("offline".into()),
-        ]
+        PhoneKind::ALL.iter().flat_map(|k| k.samples()).collect()
     }
 }
 
-/// Whether a fetch's failure text names a lost connection (the link, the
-/// adb server's transport) and not something the page or the phone said:
-/// only then are the words about reconnecting right.
-pub fn names_a_lost_connection(text: &str) -> bool {
-    let t = text.to_ascii_lowercase();
-    [
-        "closed",
-        "timed out",
-        "timeout",
-        "connection",
-        "broken pipe",
-        "reset by peer",
-        "unreachable",
-        "no route",
-        "offline",
-        "device not found",
-        "no answer",
-    ]
-    .iter()
-    .any(|w| t.contains(w))
+/// What a known phone's row says of its connection (Known phones). The
+/// row has its own buttons (Connect, Forget, Doctor); the words come from
+/// here, so no screen words a connection's state on its own (review net-5
+/// R5-6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowState {
+    Connected,
+    /// Listed by the adb server in a state it cannot be used in.
+    Listed(String),
+    /// Announced on the network at this address.
+    OnNetwork(String),
+    /// Out of the list; it is reconnected by itself.
+    Lost,
+    /// Not seen at all.
+    NotSeen,
+}
+
+impl RowState {
+    pub fn words(&self) -> String {
+        match self {
+            RowState::Connected => "connected over Wi-Fi".into(),
+            RowState::Listed(state) => format!("listed: {state}"),
+            RowState::OnNetwork(addr) => format!("on the network at {addr}"),
+            RowState::Lost => "lost - reconnecting".into(),
+            RowState::NotSeen => "not seen on the network".into(),
+        }
+    }
+
+    /// Every state once, for the tests.
+    pub fn samples() -> Vec<RowState> {
+        vec![
+            RowState::Connected,
+            RowState::Listed("offline".into()),
+            RowState::OnNetwork("192.168.1.2:37000".into()),
+            RowState::Lost,
+            RowState::NotSeen,
+        ]
+    }
 }
 
 /// A fetch's failure as the message it is (exhaustive: a new kind needs
@@ -670,10 +795,8 @@ pub fn fetch_msg(e: &crate::fetchapk::FetchError, wireless: bool) -> Msg {
         FetchError::Refused(m) => Msg::FetchRefused(m.clone()),
         FetchError::Installed => Msg::FetchInstalled,
         FetchError::Cancelled => Msg::FetchCancelled,
-        FetchError::Failed(m) if wireless && names_a_lost_connection(m) => {
-            Msg::FetchLinkLost(m.clone())
-        }
-        FetchError::Failed(m) => Msg::FetchFailed(m.clone()),
+        FetchError::LinkLost(m) if wireless => Msg::FetchLinkLost(m.clone()),
+        FetchError::Failed(m) | FetchError::LinkLost(m) => Msg::FetchFailed(m.clone()),
     }
 }
 

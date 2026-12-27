@@ -1082,3 +1082,100 @@ fn the_pair_flow_failures_have_steps() {
     assert!(m.steps().contains(&nextstep::Step::Do(Act::Doctor)));
     let _ = doctor::Cause::Ready;
 }
+
+// --- net-5 R5-4, R5-5 -----------------------------------------------------------------------
+
+/// R5-5: the probe and the server's own connect are two connections. A peer
+/// that says STLS to one and not the other is not "TLS": it is asked twice,
+/// around the server's connect, and both must say STLS.
+#[test]
+fn a_peer_that_says_stls_once_and_plain_the_next_time_is_not_tls() {
+    let f = FakeServer::start();
+    f.set_mdns(MdnsMode::Off);
+    f.wifi_phone(GUID, "192.168.1.20", 37125, phone_sdk("R58M12345", "34"));
+    f.set_paired(GUID, true);
+    tlsprobe::set_override_sequence("192.168.1.20:37125", vec![Probe::Tls, Probe::Plain]);
+    tlsprobe::set_override("192.168.1.20:37125", Some(Probe::Plain));
+    let mut g = Gui::new(&f, "r55-flip");
+    typed(&mut g, "192.168.1.20:37125");
+    done(&mut g, "the answer");
+    tlsprobe::set_override("192.168.1.20:37125", None);
+    let t = status(&g.app);
+    assert!(
+        t.starts_with(tlsplan::PLAIN_REFUSED),
+        "an Android 14 phone that flips is refused as plain: {t}"
+    );
+    assert!(g.app.settings.wifi_phones.is_empty());
+}
+
+/// The label says what the "TLS" of an address rests on.
+#[test]
+fn an_address_is_called_tls_by_what_it_answered_not_by_encrypted_alone() {
+    let (m, why) = axross_android_buddy::linksec::tls_mark("192.168.1.20:37125");
+    assert!(m.contains("answered STLS"), "{m}");
+    assert!(why.contains("peer's word"));
+    let (m, _) = axross_android_buddy::linksec::tls_mark(BY_NAME);
+    assert_eq!(m, "encrypted (TLS)");
+}
+
+fn want(stored: Option<u32>, seen: bool, claim: Option<u32>) -> axross_android_buddy::wifi::Expect {
+    axross_android_buddy::wifi::Expect {
+        stored_sdk: stored,
+        tls_seen: seen,
+        sdk_claim: claim,
+        ..Default::default()
+    }
+}
+
+/// R5-4: what the peer says of its Android never lowers what is known.
+#[test]
+fn a_self_reported_old_android_does_not_open_plaintext_for_a_phone_seen_with_tls() {
+    use axross_android_buddy::wifi::effective_sdk;
+    // a phone nothing is known of: its word stands (the card says so)
+    assert_eq!(effective_sdk(Some(29), &want(None, false, None)), Ok(Some(29)));
+    assert_eq!(effective_sdk(None, &want(None, false, Some(29))), Ok(Some(29)));
+    // seen with TLS, or as Android 11+: a lower report is refused with the cable step
+    for w in [want(None, true, None), want(Some(34), false, None)] {
+        let e = effective_sdk(Some(29), &w).unwrap_err();
+        assert!(e.starts_with(tlsplan::PLAIN_REFUSED), "{e}");
+        assert!(e.contains("cable"), "{e}");
+    }
+    // the user's "it is Android 10" does not outweigh a phone seen with TLS
+    assert_eq!(effective_sdk(None, &want(None, true, Some(29))), Ok(Some(30)));
+    assert_eq!(effective_sdk(None, &want(Some(34), false, None)), Ok(Some(34)));
+    assert_eq!(effective_sdk(Some(35), &want(Some(34), true, None)), Ok(Some(35)));
+}
+
+/// ... end to end: a known phone (Android 14, seen with TLS) whose address
+/// is answered by a plain port that says "Android 10" is disconnected, not
+/// accepted.
+#[test]
+fn a_plain_port_that_claims_android_10_at_a_known_phones_address_is_refused() {
+    let f = FakeServer::start();
+    let _p = tcpip_phone(&f, "R58M12345", "29");
+    let _g = Gui::new(&f, "r54-known");
+    let addr = f.addr;
+    // (a worker's call: the window's thread may not block on adb)
+    std::thread::spawn(move || {
+        let adb = Adb::new(Server::new(addr).unwrap());
+        let cancel = buddy_adb::Cancel::new();
+        let r = axross_android_buddy::wifi::connect_checked(
+            &adb,
+            "192.168.1.50:5555",
+            &want(Some(34), true, None),
+            &cancel,
+        );
+        let e = r.unwrap_err();
+        assert!(e.starts_with(tlsplan::PLAIN_REFUSED), "{e}");
+        // and a phone nothing is known of is let in on its word (Android 10 has no TLS)
+        let r = axross_android_buddy::wifi::connect_checked(
+            &adb,
+            "192.168.1.50:5555",
+            &want(None, false, None),
+            &cancel,
+        );
+        assert!(r.is_ok(), "{r:?}");
+    })
+    .join()
+    .unwrap();
+}

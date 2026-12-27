@@ -172,6 +172,10 @@ fn every_private_tab_asks(serial: &str, title: &str, yes: &str) {
         Tab::Backup,
     ];
     for tab in tabs {
+        if title == "Is this your phone?" && tab == Tab::Companion {
+            // (the way to the proof: open, see below)
+            continue;
+        }
         assert!(
             axross_android_buddy::ui::wifi::tab_is_private(tab),
             "{tab:?} is not gated"
@@ -193,29 +197,48 @@ fn every_private_tab_asks(serial: &str, title: &str, yes: &str) {
     app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Tools;
     step(&mut h);
     if title == "Is this your phone?" {
-        // (net-4 N10: no blind click - the card says what the connection
-        // claims and wants the end of the serial from the phone's own
-        // screen; the wrong one does not open it)
+        // (net-5 R5-3: nothing to type, nothing printed to copy: the card
+        // says what the connection says as its own word, and leads with
+        // the proof - the companion's key)
         step(&mut h);
-        assert!(has_text(&h, "whose serial number ends in 2345"));
-        app_mut(&mut h)
-            .wifi
-            .gate_typed
-            .insert(serial.to_owned(), "9999".into());
+        assert!(has_text(&h, "proves nothing either way"));
+        assert!(has_text(&h, "first contact"));
+        assert!(
+            !has_text(&h, "ends in"),
+            "the card must not print an answer to type"
+        );
+        assert!(
+            h.query_all_by_role_and_label(
+                egui::accesskit::Role::Button,
+                "Pair the companion's key (the proof)"
+            )
+            .next()
+            .is_some()
+        );
+        assert!(
+            h.query_all_by_role(egui::accesskit::Role::TextInput)
+                .next()
+                .is_none(),
+            "no field to type a serial into"
+        );
+        // the proof's button leads to the Companion tab, which is open
+        h.get_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Pair the companion's key (the proof)",
+        )
+        .click_accesskit();
         step(&mut h);
         step(&mut h);
-        h.get_by_role_and_label(egui::accesskit::Role::Button, yes)
-            .click_accesskit();
+        assert_eq!(app(&h).sessions[&key].tab, Tab::Companion);
+        step(&mut h);
+        assert!(
+            !has_text(&h, title),
+            "the Companion tab is the way to the proof: no card in front of it"
+        );
+        app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Tools;
         step(&mut h);
         step(&mut h);
-        assert!(has_text(&h, title), "a wrong tail opened the tab");
-        assert!(!axross_android_buddy::linkgate::private_adb_ok(serial));
-        app_mut(&mut h)
-            .wifi
-            .gate_typed
-            .insert(serial.to_owned(), "2345".into());
-        step(&mut h);
-        step(&mut h);
+        assert!(has_text(&h, title));
     }
     h.get_by_role_and_label(egui::accesskit::Role::Button, yes)
         .click_accesskit();
@@ -243,7 +266,7 @@ fn over_an_encrypted_connection_nobody_verified_every_private_tab_asks_is_this_y
     every_private_tab_asks(
         TLS_NAMED,
         "Is this your phone?",
-        "Yes, this is my phone (this session)",
+        "Continue without verification (this session)",
     );
 }
 

@@ -33,6 +33,9 @@ pub enum RowState {
     /// Held: its app is installed already - its own question asks.
     Asked,
     Failed(String),
+    /// Failed because the connection to the phone was lost (typed: the
+    /// words about reconnecting are for this).
+    LinkLost(String),
     /// Not done (cancelled, or left out): why.
     Skipped(String),
 }

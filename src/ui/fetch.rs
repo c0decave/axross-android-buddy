@@ -388,7 +388,9 @@ impl FetchPane {
                             RowState::Running(w) => (format!("{w}…"), pal.ink_2),
                             RowState::Done(t) => (t.clone(), pal.ok),
                             RowState::Asked => ("installed already: Export APK is offered".to_owned(), pal.warn),
-                            RowState::Failed(t) => (format!("failed: {t}"), pal.bad),
+                            RowState::Failed(t) | RowState::LinkLost(t) => {
+                                (format!("failed: {t}"), pal.bad)
+                            }
                             RowState::Skipped(t) => (t.clone(), pal.muted),
                         };
                         ui.horizontal_wrapped(|ui| {
@@ -402,7 +404,7 @@ impl FetchPane {
                         let failed: Vec<String> = r
                             .rows
                             .iter()
-                            .filter(|(_, s)| matches!(s, RowState::Failed(_)))
+                            .filter(|(_, s)| matches!(s, RowState::Failed(_) | RowState::LinkLost(_)))
                             .map(|(n, _)| n.clone())
                             .collect();
                         let refused = r
@@ -424,10 +426,10 @@ impl FetchPane {
                             // (the words of "the connection dropped" only where
                             // a row's own failure says the link was lost: a page
                             // that is not recognised is not a dropped link)
-                            let lost = r.rows.iter().any(|(_, s)| {
-                                matches!(s, RowState::Failed(t)
-                                    if crate::nextstep::names_a_lost_connection(t))
-                            });
+                            let lost = r
+                                .rows
+                                .iter()
+                                .any(|(_, s)| matches!(s, RowState::LinkLost(_)));
                             Some(if lost && crate::wifi::is_wireless(&key.serial) {
                                 crate::nextstep::Msg::FetchLinkLost(String::new())
                             } else {

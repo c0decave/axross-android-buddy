@@ -147,7 +147,7 @@ fn every_fetch_failure_has_steps_also_on_a_network_phone() {
         FetchError::Refused("x".into()),
         FetchError::Installed,
         FetchError::Cancelled,
-        FetchError::Failed("the connection was closed".into()),
+        FetchError::LinkLost("the connection was closed".into()),
     ] {
         for wireless in [false, true] {
             assert!(real(&nextstep::fetch_msg(&e, wireless).steps()), "{e:?}");
@@ -156,7 +156,7 @@ fn every_fetch_failure_has_steps_also_on_a_network_phone() {
     // a lost link has its own words
     assert!(matches!(
         nextstep::fetch_msg(
-            &FetchError::Failed("the connection was closed".into()),
+            &FetchError::LinkLost("the connection was closed".into()),
             true
         ),
         Msg::FetchLinkLost(_)
@@ -376,6 +376,22 @@ fn every_phone_state_has_words_and_real_steps() {
             }
         }
     }
+    // every kind of state is among the samples (the enumeration is
+    // exhaustive at compile time: PhoneState::kind and PhoneKind::samples
+    // are matches without a wildcard)
+    for k in nextstep::PhoneKind::ALL {
+        assert!(
+            all.iter().any(|s| s.kind() == k),
+            "no sample of {k:?}"
+        );
+    }
+    for st in &all {
+        assert!(!st.short().is_empty(), "{st:?}");
+        assert!(st.msg().is_some() || *st == PhoneState::Ready);
+    }
+    for r in nextstep::RowState::samples() {
+        assert!(r.words().len() > 5, "{r:?}");
+    }
     // the gate's wait says where the answer is given
     let w = PhoneState::WaitingForAnswer.msg().unwrap();
     assert!(w.steps().contains(&Step::Do(Act::OpenPhonePage)));
@@ -422,9 +438,9 @@ fn no_screen_words_a_phones_state_on_its_own() {
             // a string literal that names a state: "...not ready..." or
             // "The phone is disconnected" in code
             if l.contains('"')
-                && (l.contains("not ready")
-                    || l.contains("is disconnected")
-                    || l.contains("is not ready"))
+                && ["not ready", "is disconnected", "is not ready", "\"disconnected\"", "lost - reconnecting", "not seen on the network", "listed: "]
+                    .iter()
+                    .any(|w| l.contains(w))
             {
                 bad.push(format!("{}:{}: {}", p.display(), n + 1, t));
             }
@@ -458,9 +474,31 @@ fn every_surface_that_shows_a_phone_state_uses_the_catalog() {
         nextstep::fetch_msg(&page, true),
         Msg::FetchFailed(_)
     ));
-    let lost = FetchError::Failed("the connection was closed".into());
+    let lost = FetchError::LinkLost("the connection was closed".into());
     assert!(matches!(
         nextstep::fetch_msg(&lost, true),
         Msg::FetchLinkLost(_)
+    ));
+}
+
+/// Review net-5 R5-7: "the connection was lost" is a TYPE of the failure,
+/// not a word in its text: a store page that says "connection" or "closed"
+/// is not a dropped link, and a lost link with other words still is one.
+#[test]
+fn a_lost_link_is_a_typed_fetch_error_not_a_word() {
+    use axross_android_buddy::fetchapk::FetchError;
+    let store = FetchError::Failed("the store refused the connection from this country".into());
+    assert!(matches!(nextstep::fetch_msg(&store, true), Msg::FetchFailed(_)));
+    let closed = FetchError::Failed("the closed testing track needs an invite".into());
+    assert!(matches!(nextstep::fetch_msg(&closed, true), Msg::FetchFailed(_)));
+    let lost = FetchError::from(AdbError::Io("no devices/emulators found".into()));
+    assert!(matches!(lost, FetchError::LinkLost(_)), "{lost:?}");
+    assert!(matches!(nextstep::fetch_msg(&lost, true), Msg::FetchLinkLost(_)));
+    assert!(matches!(nextstep::fetch_msg(&lost, false), Msg::FetchFailed(_)));
+    let t = FetchError::from(AdbError::Timeout);
+    assert!(matches!(t, FetchError::LinkLost(_)), "{t:?}");
+    assert!(matches!(
+        FetchError::from(AdbError::Fail("DELETE_FAILED".into())),
+        FetchError::Failed(_)
     ));
 }

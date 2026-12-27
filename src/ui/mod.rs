@@ -604,7 +604,10 @@ impl App {
                 let state = if !s.entry.state.usable() {
                     crate::nextstep::PhoneState::Unusable(s.entry.state.label().to_owned())
                 } else if s.ready().is_none() {
-                    crate::nextstep::PhoneState::Opening
+                    match &s.open_error {
+                        Some(e) if !s.opening => crate::nextstep::PhoneState::OpenFailed(e.clone()),
+                        _ => crate::nextstep::PhoneState::Opening,
+                    }
                 } else if waiting {
                     crate::nextstep::PhoneState::WaitingForAnswer
                 } else {
@@ -2301,6 +2304,7 @@ impl App {
         let gate = wifi::gate(self, &key.serial);
         let plain_ask = gate != wifi::Gate::Open;
         let plain_now = wifi::security(self, &key.serial).plain();
+        let pinned = wifi::pinned_fingerprint(self, &key.serial);
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -2361,21 +2365,31 @@ impl App {
                 .handle
                 .as_ref()
                 .is_some_and(|h| h.sealed.load(std::sync::atomic::Ordering::SeqCst));
-        if plain_ask && wifi::tab_is_private(s.tab) && !sealed {
+        // (the Companion tab stays open over an encrypted connection nobody
+        // verified: pairing the key there IS the proof, and its channel
+        // proves the key - a card in front of it would be a dead end)
+        let pairing_way = gate == wifi::Gate::Unverified && s.tab == Tab::Companion;
+        if plain_ask && wifi::tab_is_private(s.tab) && !sealed && !pairing_way {
             let claim = s
                 .identity
                 .as_ref()
                 .map(|i| (s.entry.model.replace('_', " "), i.serialno.clone()));
-            let typed = self.wifi.gate_typed.entry(key.serial.clone()).or_default();
-            if wifi::plain_card(
+            let tab = s.tab;
+            let answer = wifi::plain_card(
                 ui,
-                s.tab,
+                tab,
                 gate,
                 claim.as_ref().map(|(m, s)| (m.as_str(), s.as_str())),
-                typed,
-            ) == Some(true)
-            {
-                wifi::acknowledge(self, &key.serial);
+                pinned.as_deref(),
+            );
+            match answer {
+                Some(wifi::CardAnswer::Continue) => wifi::acknowledge(self, &key.serial),
+                Some(wifi::CardAnswer::PairKey) => {
+                    if let Some(s) = self.sessions.get_mut(&key) {
+                        s.tab = Tab::Companion;
+                    }
+                }
+                None => {}
             }
             return;
         }

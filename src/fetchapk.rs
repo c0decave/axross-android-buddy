@@ -210,12 +210,26 @@ pub enum FetchError {
     Installed,
     Cancelled,
     Failed(String),
+    /// The connection to the phone was lost (a typed kind: the words
+    /// about reconnecting are for this, not for any text that happens to
+    /// contain "connection" - review net-5 R5-7).
+    LinkLost(String),
+}
+
+impl FetchError {
+    /// The same kind of failure with other words.
+    fn with_text(&self, t: String) -> FetchError {
+        match self {
+            FetchError::LinkLost(_) => FetchError::LinkLost(t),
+            _ => FetchError::Failed(t),
+        }
+    }
 }
 
 impl std::fmt::Display for FetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FetchError::Refused(m) | FetchError::Failed(m) => f.write_str(m),
+            FetchError::Refused(m) | FetchError::Failed(m) | FetchError::LinkLost(m) => f.write_str(m),
             FetchError::Installed => f.write_str("the app is on the phone already: use Export APK"),
             FetchError::Cancelled => f.write_str("cancelled"),
         }
@@ -257,6 +271,9 @@ impl From<AdbError> for FetchError {
     fn from(e: AdbError) -> FetchError {
         match e {
             AdbError::Cancelled => FetchError::Cancelled,
+            e if e.is_connection() || matches!(e, AdbError::Timeout) => {
+                FetchError::LinkLost(e.to_string())
+            }
             e => FetchError::Failed(e.to_string()),
         }
     }
@@ -1417,7 +1434,7 @@ impl Flow<'_> {
     fn read_abort(&self, e: &ReadErr) -> Option<FetchError> {
         match e {
             ReadErr::Adb(AdbError::Cancelled) => Some(FetchError::Cancelled),
-            ReadErr::Adb(e) if e.is_connection() => Some(FetchError::Failed(format!(
+            ReadErr::Adb(e) if e.is_connection() => Some(FetchError::LinkLost(format!(
                 "The connection to the phone was lost ({e}): what happened on the phone is unknown."
             ))),
             _ if self.cancel.is_cancelled() => Some(FetchError::Cancelled),
@@ -1533,7 +1550,7 @@ impl Flow<'_> {
                 None => Ok(()),
             },
             Err(AdbError::Cancelled) => Err(FetchError::Cancelled),
-            Err(e) if e.is_connection() => Err(FetchError::Failed(format!(
+            Err(e) if e.is_connection() => Err(FetchError::LinkLost(format!(
                 "The connection to the phone was lost ({e})."
             ))),
             Err(_) => Ok(()),
@@ -2020,6 +2037,7 @@ pub fn run(
             }
             Err(FetchError::Refused(m)) => RowState::Skipped(m.clone()),
             Err(FetchError::Failed(m)) => RowState::Failed(m.clone()),
+            Err(FetchError::LinkLost(m)) => RowState::LinkLost(m.clone()),
         };
         emit(FetchEv::Row(i, row));
         if let Err(e) = &r {
@@ -2125,10 +2143,10 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
                 if also.is_none() {
                     e
                 } else {
-                    FetchError::Failed(head)
+                    e.with_text(head)
                 }
             } else {
-                FetchError::Failed(format!("{head}; {}", n.join("; ")))
+                e.with_text(format!("{head}; {}", n.join("; ")))
             });
         }
         (Err(e), Err(why)) => {
@@ -2136,7 +2154,7 @@ fn fetch_one(f: &mut Flow<'_>, pkg: &str, row: usize) -> Result<Exported, FetchE
                 FetchError::Cancelled => FetchError::Failed(format!(
                     "cancelled, but {why}: remove {pkg} from the phone yourself"
                 )),
-                e => FetchError::Failed(format!(
+                e => e.with_text(format!(
                     "{}; and {why}: remove {pkg} from the phone yourself",
                     tail(&e)
                 )),

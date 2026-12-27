@@ -745,6 +745,8 @@ pub fn start_connect(app: &mut App) {
             .is_some_and(|k| app.wifi.tls_absent_for(&k.serial, link)),
         opted_in: who.as_ref().is_some_and(|k| k.plain_ok),
         sdk_claim: None,
+        stored_sdk: who.as_ref().and_then(|k| k.sdk),
+        tls_seen: who.as_ref().is_some_and(|k| k.tls_seen),
     };
     netlink::connect(
         &app.jobs,
@@ -889,6 +891,8 @@ pub fn start_tcpip(app: &mut App) {
                 .then(|| r.sdk())
                 .flatten()
         }),
+        stored_sdk: None,
+        tls_seen: false,
     };
     netlink::tcpip(
         &app.jobs,

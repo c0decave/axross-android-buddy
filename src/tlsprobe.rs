@@ -71,6 +71,17 @@ pub fn set_override(addr: &str, p: Option<Probe>) {
     }
 }
 
+static SEQUENCE: Mutex<Vec<(String, Vec<Probe>)>> = Mutex::new(Vec::new());
+
+/// The next probes of `addr` answer these, in order, before any override
+/// (a peer that answers differently each time).
+#[doc(hidden)]
+pub fn set_override_sequence(addr: &str, answers: Vec<Probe>) {
+    let mut g = SEQUENCE.lock().unwrap_or_else(|e| e.into_inner()); // gui-ok: tests only, never called by the window
+    g.retain(|(a, _)| a != addr);
+    g.push((addr.to_owned(), answers));
+}
+
 fn header(command: u32, arg0: u32, arg1: u32, len: u32) -> [u8; 24] {
     let mut h = [0u8; 24];
     for (i, v) in [command, arg0, arg1, len, 0, command ^ 0xffff_ffff]
@@ -88,6 +99,15 @@ pub fn probe(addr: SocketAddr, within: Duration, cancel: &Cancel) -> Probe {
     // (an address named, else the "*" the tests may set for every address
     // of their fakes: a probe of an address no network has costs its whole
     // time)
+    if let Some(p) = {
+        let mut g = SEQUENCE.lock().unwrap_or_else(|e| e.into_inner());
+        let a = addr.to_string();
+        g.iter_mut()
+            .find(|(x, q)| *x == a && !q.is_empty())
+            .map(|(_, q)| q.remove(0))
+    } {
+        return p;
+    }
     if let Some(p) = {
         let g = OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
         let a = addr.to_string();

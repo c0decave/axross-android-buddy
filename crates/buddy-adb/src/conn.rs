@@ -10,7 +10,7 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ctl::{Ctl, HookGuard};
@@ -61,7 +61,24 @@ pub struct Conn {
     /// Where this stream's bytes are counted as the phone's link being
     /// alive ([`crate::ctl::since_activity`]).
     activity: Option<Arc<AtomicU64>>,
+    /// The phone's count of transfers under way: every bulk write of this
+    /// stream (whatever path it is - install, backup, restore, sync, a
+    /// screen or shell stream) holds it, so a new long path is covered by
+    /// being written through [`Conn::write_all`] (review net-5 R5-1).
+    busy: Option<Arc<AtomicU32>>,
+    /// A bulk write is a transfer under way until the peer says something
+    /// (its ack, its answer) or the connection ends: the data is still on
+    /// the wire when the write returns.
+    transfer: Option<(crate::ctl::Busy, Instant)>,
 }
+
+/// A write of at least this many bytes is a transfer: it keeps the link
+/// busy and a late answer to a ping behind it is the transfer's traffic.
+const BULK: usize = 4096;
+
+/// A bulk write nobody answered is no transfer after this long (a small
+/// write ends it; a stalled one ends by its stall limit anyway).
+const TRANSFER_MAX: Duration = Duration::from_secs(60);
 
 /// Shuts `stream` down when any token of `ctl` is cancelled.
 fn shutdown_on_cancel(stream: &Arc<TcpStream>, ctl: &Ctl) -> Vec<HookGuard> {
@@ -134,6 +151,8 @@ impl Conn {
             read_slice: Arc::new(AtomicU64::new(SLICE.as_millis() as u64)),
             noting: None,
             activity: None,
+            busy: None,
+            transfer: None,
         }
     }
 
@@ -160,6 +179,7 @@ impl Conn {
         c.read_slice = self.read_slice.clone();
         c.noting = self.noting.clone();
         c.activity = self.activity.clone();
+        c.busy = self.busy.clone();
         let ctl = c.ctl.for_link(c.link_factor());
         c.set_ctl_raw(ctl);
         Ok(c)
@@ -202,6 +222,7 @@ impl Conn {
     pub(crate) fn note_for(&mut self, serial: &str) {
         self.noting = Some(serial.to_owned());
         self.activity = Some(crate::ctl::activity_cell(serial));
+        self.busy = Some(crate::ctl::busy_cell(serial));
     }
 
     /// The factor of the link this stream leads over (1: none known).
@@ -269,6 +290,7 @@ impl Conn {
                 Ok(n) => {
                     if n > 0 {
                         self.last = Instant::now();
+                        self.transfer = None;
                         self.moved();
                         self.alive();
                         return Ok(n);
@@ -324,7 +346,35 @@ impl Conn {
         }
     }
 
-    pub fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+    pub fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        // (a bulk write is a transfer under way while it lasts, and counts
+        // as activity when a chunk is through: the gap to the next chunk is
+        // no silence. A half-open link still ends: the excuse is capped by
+        // the heartbeat and the stall limit ends the transfer.)
+        if let Some(cell) = &self.busy {
+            if buf.len() >= BULK {
+                if self.transfer.is_none() {
+                    self.transfer = Some((crate::ctl::Busy::begin(cell), Instant::now()));
+                }
+            } else if self
+                .transfer
+                .as_ref()
+                .is_some_and(|(_, since)| since.elapsed() > TRANSFER_MAX)
+            {
+                self.transfer = None;
+            }
+        }
+        let r = self.write_all_inner(buf);
+        if buf.len() >= BULK
+            && r.is_ok()
+            && let Some(a) = &self.activity
+        {
+            crate::ctl::mark_activity(a);
+        }
+        r
+    }
+
+    fn write_all_inner(&mut self, mut buf: &[u8]) -> Result<()> {
         while !buf.is_empty() {
             self.check()?;
             match (&*self.stream).write(buf) {

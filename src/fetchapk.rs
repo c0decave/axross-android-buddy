@@ -22,7 +22,7 @@
 //! device profile ([`probe_phone`]): its properties are read, nothing is
 //! installed and nothing is tapped.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -84,8 +84,16 @@ pub enum Failure {
     },
     /// The state file is damaged: nothing can be checked against it.
     StateDamaged(String),
-    /// The user did not confirm that free apps join the account's library.
+    /// The user did not confirm that this app joins the account's library.
     LibraryNotConfirmed,
+    /// Another window changed the signer of this app while this one ran.
+    StateChanged(String),
+    /// The state file could not be written.
+    StateWrite(String),
+    /// Something typed is not right (an address, a token, a locale).
+    Input(String),
+    /// The keyring would not answer.
+    Keyring(String),
     /// The destination or a file could not be written.
     Destination(String),
     Cancelled,
@@ -184,11 +192,27 @@ impl Failure {
             ),
             Failure::StateDamaged(why) => Msg::new(
                 format!("The file that holds the signer pins is damaged ({why}); a signer cannot be checked, so nothing is fetched."),
-                Next::Fix("delete or repair that file (a copy was kept) and fetch again".into()),
+                Next::Fix("press Reset the signer list on the Fetch APK page (or run fetch-apk --reset-state): the damaged file is kept as a copy next to it, and every app asks for its signer again. Repair it by hand first if you can".into()),
+            ),
+            Failure::StateChanged(why) => Msg::new(
+                format!("{why}."),
+                Next::Fix("press Fetch again: the signer is compared with what the other window pinned".into()),
+            ),
+            Failure::StateWrite(why) => Msg::new(
+                format!("The signer pins could not be saved ({why}); the app was not kept."),
+                Next::Fix("free disk space or fix the permissions of the settings folder, then fetch again".into()),
+            ),
+            Failure::Input(why) => Msg::new(
+                format!("That input is not accepted: {why}."),
+                Next::Fix("correct that field and try again".into()),
+            ),
+            Failure::Keyring(why) => Msg::new(
+                format!("The system keyring did not answer ({why})."),
+                Next::Fix("unlock or start the keyring (Secret Service, Keychain, Credential Manager), or sign in again".into()),
             ),
             Failure::LibraryNotConfirmed => Msg::new(
-                "A free app fetched from Google Play is added to the account's Google Play library.",
-                Next::Fix("tick the box that says so, then press Fetch".into()),
+                "A free app fetched from Google Play is added to the account's Google Play library, and this app was not confirmed.",
+                Next::Fix("press Fetch and tick this app in the list that asks; nothing was fetched".into()),
             ),
             Failure::Destination(why) => Msg::new(
                 format!("The folder could not be written: {why}."),
@@ -507,6 +531,8 @@ pub enum PlayEv {
     SignedIn(Result<Where, Failure>),
     SignedOut(Result<(), String>),
     TermsAccepted(Result<(), String>),
+    /// The damaged state file was moved aside (to where) or could not be.
+    StateReset(Result<String, String>),
     Phone {
         serial: String,
         result: Result<Profile, String>,
@@ -520,14 +546,19 @@ pub struct Request {
     pub dest: PathBuf,
     pub profile: Profile,
     pub splits: bool,
-    /// The user confirmed that free apps join the account's library.
-    pub library_ok: bool,
+    /// The apps the user confirmed one by one: a free app fetched from
+    /// Google Play joins the account's library. An app the account got
+    /// before needs no question; every other one needs its own yes.
+    pub library_confirmed: BTreeSet<String>,
     /// package -> the signer fingerprint the user accepted.
     pub accept_signers: BTreeMap<String, String>,
     /// Pass `--accept-tos` (Google's terms, accepted by the user).
     pub accept_google_terms: bool,
     /// Also one `PKG-VERSION.apks`: a plain ZIP of base.apk and the splits.
     pub apks: bool,
+    /// The most a plain `.apks` file may hold (ZIP32: 4 GiB; the tests
+    /// lower it). Past it the `.apks` is not made, the folder is kept.
+    pub apks_max: u64,
 }
 
 impl Request {
@@ -537,11 +568,18 @@ impl Request {
             dest,
             profile: Profile::default(),
             splits: true,
-            library_ok: false,
+            library_confirmed: BTreeSet::new(),
             accept_signers: BTreeMap::new(),
             accept_google_terms: false,
             apks: false,
+            apks_max: u64::from(u32::MAX),
         }
+    }
+
+    /// Says yes for every package of this request (the command line asks
+    /// for one package at a time, with `--add-to-library`; the tests).
+    pub fn confirm_library_for_all(&mut self) {
+        self.library_confirmed = self.packages.iter().cloned().collect();
     }
 }
 
@@ -599,14 +637,97 @@ fn dir_size(p: &Path) -> u64 {
     total
 }
 
+/// The staging folders of the jobs running now (so quitting can remove
+/// them at once).
+static LIVE_STAGES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
 /// Removes a folder when dropped (the staging folder, whatever happens).
 struct Staging(PathBuf);
+
+impl Staging {
+    // gui-worker: a lock
+    fn new(p: PathBuf) -> Staging {
+        LIVE_STAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(p.clone());
+        Staging(p)
+    }
+}
 
 impl Drop for Staging {
     // gui-worker: removes files
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+        LIVE_STAGES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| *p != self.0);
     }
+}
+
+/// Ends every download now: apkeep and what it started are killed (their
+/// process groups) and the staging folders are removed. Called when buddy
+/// quits; a job that is still running then ends as cancelled.
+// gui-worker: kills processes and removes folders; called from on_exit, which waits for nothing
+pub fn abort_all() {
+    apkeep::kill_live();
+    let stages: Vec<PathBuf> = LIVE_STAGES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    for d in stages {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// Removes staging folders a dead buddy left behind: of a process that is
+/// gone, or older than an hour (a recycled process number is no reason to
+/// keep gigabytes).
+// gui-worker: files
+fn clean_stale_staging(root: &Path) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(".fetch-") else {
+            continue;
+        };
+        let path = e.path();
+        if LIVE_STAGES
+            .lock()
+            .unwrap_or_else(|x| x.into_inner())
+            .contains(&path)
+            || !e.file_type().is_ok_and(|t| t.is_dir())
+        {
+            continue;
+        }
+        let pid: Option<u32> = rest.split('-').next().and_then(|p| p.parse().ok());
+        let gone = pid.is_some_and(|p| p != std::process::id() && !process_alive(p));
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a > Duration::from_secs(3600));
+        if gone || old || pid.is_none() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_alive(pid: u32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists
+    let r = unsafe { libc::kill(pid as i32, 0) };
+    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: u32) -> bool {
+    // (only the age rule applies)
+    true
 }
 
 // gui-worker: makes a folder
@@ -619,19 +740,6 @@ fn private_dir(p: &Path) -> std::io::Result<()> {
         b.mode(0o700);
     }
     b.create(p)
-}
-
-// gui-worker: reads a folder
-fn previously_fetched(dest: &Path, package: &str) -> bool {
-    std::fs::read_dir(dest.join("google-play"))
-        .map(|rd| {
-            rd.flatten().any(|e| {
-                e.file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(&format!("{package}-")))
-            })
-        })
-        .unwrap_or(false)
 }
 
 fn safe_part(s: &str, max: usize) -> String {
@@ -654,6 +762,7 @@ fn map_run_error(e: RunError) -> Failure {
     match e {
         RunError::Cancelled => Failure::Cancelled,
         RunError::TimedOut(s) => Failure::TimedOut(s),
+        RunError::Stopped => Failure::BadOutput("larger than the limit".into()),
         RunError::Start(s) => Failure::ToolFailed(format!(
             "it could not be started: {}",
             apkeep::scrub(&s, &[])
@@ -667,6 +776,10 @@ fn ready(env: &PlayEnv, state: &State) -> Result<(), Failure> {
     if let Some(d) = &state.damaged {
         return Err(Failure::StateDamaged(d.clone()));
     }
+    // (a system with no build is told first: no terms, no sign-in)
+    if let Some(f) = unsupported(env) {
+        return Err(f);
+    }
     if !state.terms_accepted(&env.tool.pin.version) {
         return Err(Failure::TermsNotAccepted);
     }
@@ -674,6 +787,20 @@ fn ready(env: &PlayEnv, state: &State) -> Result<(), Failure> {
         ToolState::Ready => Ok(()),
         ToolState::NotInstalled => Err(Failure::ToolMissing),
         ToolState::Unsupported(u) => Err(Failure::ToolUnsupported(u)),
+    }
+}
+
+/// The failure for a system that has no apkeep build.
+// gui-worker: reads the system
+pub fn unsupported(env: &PlayEnv) -> Option<Failure> {
+    env.tool.support().err().map(Failure::ToolUnsupported)
+}
+
+fn state_failure(e: playacct::StateError) -> Failure {
+    match e {
+        playacct::StateError::Damaged(s) => Failure::StateDamaged(s),
+        playacct::StateError::Changed(s) => Failure::StateChanged(s),
+        playacct::StateError::Write(s) => Failure::StateWrite(s),
     }
 }
 
@@ -687,32 +814,41 @@ pub fn fetch_one(
     cancel: &Cancel,
     emit: &mut dyn FnMut(PlayEv),
 ) -> Result<Fetched, Failure> {
+    // (what another window pinned meanwhile is seen before anything is compared)
+    state.refresh();
     ready(env, state)?;
     if cancel.is_cancelled() {
         return Err(Failure::Cancelled);
     }
-    req.profile.check().map_err(Failure::Destination)?;
+    req.profile.check().map_err(Failure::Input)?;
     if !req.dest.is_absolute() {
         return Err(Failure::Destination("not a full path".into()));
     }
     let held = match env.accounts.held() {
         Ok(Some(h)) => h,
         Ok(None) => return Err(Failure::NotSignedIn),
-        Err(e) => return Err(Failure::ToolFailed(format!("the keyring: {}", e.0))),
+        Err(e) => return Err(Failure::Keyring(e.0)),
     };
-    if !req.library_ok && !previously_fetched(&req.dest, package) {
+    // (the question is per app; an app this account got before is in its
+    // library already)
+    if !req.library_confirmed.contains(package) && !state.in_library(&held.email, package) {
         return Err(Failure::LibraryNotConfirmed);
     }
     let root = req.dest.join("google-play");
     std::fs::create_dir_all(&root).map_err(|e| Failure::Destination(e.to_string()))?;
+    clean_stale_staging(&root);
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let stage = root.join(format!(
-        ".fetch-{}-{}",
+        ".fetch-{}-{}-{:x}",
         std::process::id(),
-        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
     ));
     private_dir(&stage).map_err(|e| Failure::Destination(e.to_string()))?;
-    let _stage = Staging(stage.clone());
+    let _stage = Staging::new(stage.clone());
     let (drop_dir, home) = (stage.join("drop"), stage.join("home"));
     for d in [&drop_dir, &home] {
         private_dir(d).map_err(|e| Failure::Destination(e.to_string()))?;
@@ -722,7 +858,7 @@ pub fn fetch_one(
         "Checking {} {}",
         env.tool.pin.name, env.tool.pin.version
     )));
-    let prep = apkeep::prepare(&env.tool)?;
+    let mut prep = apkeep::prepare(&env.tool)?;
     let mut args = vec![
         "-a".to_owned(),
         package.to_owned(),
@@ -748,15 +884,19 @@ pub fn fetch_one(
     let stdin = format!("{}\n{}\n", held.email, held.token.expose()).into_bytes();
     let secrets = [held.email.as_str(), held.token.expose()];
     let mut last = u64::MAX;
+    let max_total = env.limits.max_total;
     let mut tick = || {
         let n = dir_size(&drop_dir);
         if n != last {
             last = n;
             emit(PlayEv::Progress(n));
         }
+        // (a tool that floods the disk is stopped at the limit, not when it ends)
+        n > max_total
     };
-    let out = apkeep::run(
-        &prep,
+    let out = apkeep::run_or_copy(
+        &env.tool,
+        &mut prep,
         RunSpec {
             args,
             env: apkeep::minimal_env(&home),
@@ -772,6 +912,10 @@ pub fn fetch_one(
     let tool_sha = prep.sha256.clone();
     drop(prep);
     judge_out(&out, package, &secrets)?;
+    // (Google Play handed the app to this account: it is in its library now)
+    if let Err(e) = state.note_library(&held.email, package) {
+        emit(PlayEv::Log(format!("The library note was not saved: {e}")));
+    }
     emit(PlayEv::Log("Checking what was downloaded".into()));
     let found = apkeep::collect(&drop_dir, package, env.limits).map_err(|e| match e {
         apkeep::CollectError::BadEntry(s) => Failure::BadOutput(s),
@@ -782,7 +926,10 @@ pub fn fetch_one(
     let mut signer: Option<String> = None;
     let mut base_meta = None;
     let mut files = Vec::new();
-    for f in &found {
+    // (the base APK first: every part is compared with it)
+    let mut order: Vec<&apkeep::Found> = found.iter().collect();
+    order.sort_by_key(|f| !f.base);
+    for f in order {
         if cancel.is_cancelled() {
             return Err(Failure::Cancelled);
         }
@@ -849,19 +996,14 @@ pub fn fetch_one(
         Some(_) => (false, false),
     };
     if first_use || changed {
-        state
-            .pin_signer(package, &signer)
-            .map_err(Failure::StateDamaged)?;
+        state.pin_signer(package, &signer).map_err(state_failure)?;
     }
     // the folder
     let version = safe_part(manifest.version_name.as_deref().unwrap_or("unknown"), 60);
     let code = manifest.version_code.unwrap_or(0);
     let stem = format!("{package}-{version}+{code}");
-    let base_sha = files
-        .iter()
-        .find(|(f, _, _)| f.base)
-        .map(|(_, s, _)| s.clone())
-        .unwrap_or_default();
+    let apks_name = format!("{stem}.apks");
+    let names: Vec<String> = files.iter().map(|(f, _, _)| f.name.clone()).collect();
     let mut final_dir = None;
     for n in 1..100 {
         let p = root.join(if n == 1 {
@@ -869,28 +1011,22 @@ pub fn fetch_one(
         } else {
             format!("{stem}-{n}")
         });
-        if p.join("base.apk").is_file()
-            && sha256_file(&p.join("base.apk")).ok().as_deref() == Some(base_sha.as_str())
-        {
-            // (the same app, fetched before)
-            let names: Vec<String> = files.iter().map(|(f, _, _)| f.name.clone()).collect();
-            let apks = if req.apks {
-                Some(
-                    make_apks(&p, &format!("{package}-{version}+{code}.apks"), &names)
-                        .map_err(Failure::Destination)?,
-                )
-            } else {
-                None
-            };
+        if p.is_dir() && same_set(&p, &files) {
+            // (the same app with the same parts, fetched before: the folder
+            // already holds exactly this set, which is what is reported)
+            let (apks, note) = apks_or_note(req, &p, &apks_name, &names);
             return Ok(Fetched {
                 apks,
                 dir: p,
                 package: package.to_owned(),
                 version_name: version,
                 version_code: code,
-                files: files.iter().map(|(f, _, _)| f.name.clone()).collect(),
+                files: names,
                 signer,
-                note: "this version was fetched before; the folder is unchanged".into(),
+                note: join_notes(
+                    "this version was fetched before; the folder is unchanged",
+                    &note,
+                ),
             });
         }
         match std::fs::create_dir(&p) {
@@ -904,7 +1040,6 @@ pub fn fetch_one(
     }
     let dir =
         final_dir.ok_or_else(|| Failure::Destination("too many folders of this version".into()))?;
-    let mut apks_made: Option<PathBuf> = None;
     let moved = (|| -> Result<(), String> {
         for (f, _, _) in &files {
             std::fs::rename(drop_dir.join(&f.rel), dir.join(&f.name)).map_err(|e| e.to_string())?;
@@ -947,30 +1082,75 @@ pub fn fetch_one(
             serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        if req.apks {
-            let names: Vec<String> = files.iter().map(|(f, _, _)| f.name.clone()).collect();
-            apks_made = Some(make_apks(
-                &dir,
-                &format!("{package}-{version}+{code}.apks"),
-                &names,
-            )?);
-        }
         Ok(())
     })();
     if let Err(e) = moved {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(Failure::Destination(e));
     }
+    // (the .apks is an extra: when it cannot be made, what was fetched and
+    // verified stays, and the note says so)
+    let (apks, note) = apks_or_note(req, &dir, &apks_name, &names);
     Ok(Fetched {
-        apks: apks_made,
+        apks,
         dir,
         package: package.to_owned(),
         version_name: version,
         version_code: code,
-        files: files.iter().map(|(f, _, _)| f.name.clone()).collect(),
+        files: names,
         signer,
-        note: String::new(),
+        note,
     })
+}
+
+fn join_notes(a: &str, b: &str) -> String {
+    if b.is_empty() {
+        a.to_owned()
+    } else {
+        format!("{a}; {b}")
+    }
+}
+
+/// The `.apks`, when asked for; else (or when it cannot be made) a note.
+// gui-worker: writes files
+fn apks_or_note(
+    req: &Request,
+    dir: &Path,
+    name: &str,
+    parts: &[String],
+) -> (Option<PathBuf>, String) {
+    if !req.apks {
+        return (None, String::new());
+    }
+    match make_apks(dir, name, parts, req.apks_max) {
+        Ok(p) => (Some(p), String::new()),
+        Err(e) => (
+            None,
+            format!("the .apks file was not made ({e}); the APK files are kept"),
+        ),
+    }
+}
+
+/// Whether `dir` holds exactly the parts just fetched (same names, sizes
+/// and SHA-256), not only the same base APK.
+// gui-worker: reads files
+fn same_set(dir: &Path, files: &[(apkeep::Found, String, u8)]) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut on_disk: BTreeSet<String> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+        .filter(|n| n.ends_with(".apk"))
+        .collect();
+    for (f, sha, _) in files {
+        let p = dir.join(&f.name);
+        let size_ok = std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && m.len() == f.size);
+        if !on_disk.remove(&f.name) || !size_ok || sha256_file(&p).ok().as_deref() != Some(sha) {
+            return false;
+        }
+    }
+    on_disk.is_empty()
 }
 
 // ------------------------------------------------------------ the .apks file
@@ -1009,10 +1189,10 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
 /// APK set from a ZIP (SAI and the like) accept. It has no `toc.pb`, so it
 /// is not a bundletool `.apks` set. An existing file is replaced.
 // gui-worker: writes files
-pub fn make_apks(dir: &Path, name: &str, parts: &[String]) -> Result<PathBuf, String> {
+pub fn make_apks(dir: &Path, name: &str, parts: &[String], max: u64) -> Result<PathBuf, String> {
     let out = dir.join(name);
     let part = dir.join(format!("{name}.part"));
-    let r = write_zip(&part, dir, parts)
+    let r = write_zip(&part, dir, parts, max)
         .and_then(|()| std::fs::rename(&part, &out).map_err(|e| e.to_string()));
     if r.is_err() {
         let _ = std::fs::remove_file(&part);
@@ -1021,9 +1201,10 @@ pub fn make_apks(dir: &Path, name: &str, parts: &[String]) -> Result<PathBuf, St
 }
 
 // gui-worker: writes files
-fn write_zip(out: &Path, dir: &Path, parts: &[String]) -> Result<(), String> {
+fn write_zip(out: &Path, dir: &Path, parts: &[String], max: u64) -> Result<(), String> {
     use std::io::Write;
     let big = "too large for a plain .apks file (4 GiB)";
+    let max = max.min(u64::from(u32::MAX));
     let mut w = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
     let mut central = Vec::new();
     let mut at: u64 = 0;
@@ -1039,6 +1220,9 @@ fn write_zip(out: &Path, dir: &Path, parts: &[String]) -> Result<(), String> {
             }
             crc = crc32(crc, &buf[..n]);
             size += n as u64;
+        }
+        if at.saturating_add(size) > max {
+            return Err(big.to_owned());
         }
         let size32 = u32::try_from(size).map_err(|_| big.to_owned())?;
         let off32 = u32::try_from(at).map_err(|_| big.to_owned())?;
@@ -1173,8 +1357,12 @@ pub fn sign_in(
     token: &Secret,
     cancel: &Cancel,
 ) -> Result<Where, Failure> {
-    let email = playacct::check_email(email).map_err(Failure::Destination)?;
-    let kind = playacct::token_kind(token.expose()).map_err(Failure::Destination)?;
+    // (no build for this system: nothing to sign in for)
+    if let Some(f) = unsupported(env) {
+        return Err(f);
+    }
+    let email = playacct::check_email(email).map_err(Failure::Input)?;
+    let kind = playacct::token_kind(token.expose()).map_err(Failure::Input)?;
     let state = State::load(&env.state_file);
     if let Some(d) = &state.damaged {
         return Err(Failure::StateDamaged(d.clone()));
@@ -1198,11 +1386,12 @@ pub fn sign_in(
             let _s = Staging(scratch.clone());
             let home = scratch.join("home");
             private_dir(&home).map_err(|e| Failure::Destination(e.to_string()))?;
-            let prep = apkeep::prepare(&env.tool)?;
+            let mut prep = apkeep::prepare(&env.tool)?;
             // (the one place a secret is on a command line: apkeep reads
             // --oauth-token from nowhere else; see docs/FETCH_APK_PLAY.md)
-            let out = apkeep::run(
-                &prep,
+            let out = apkeep::run_or_copy(
+                &env.tool,
+                &mut prep,
                 RunSpec {
                     args: vec![
                         "-e".into(),
@@ -1216,7 +1405,7 @@ pub fn sign_in(
                     timeout: env.exchange_timeout,
                 },
                 cancel,
-                &mut || {},
+                &mut || false,
                 Some(&|so_far: &str| apkeep::find_aas(so_far).is_some()),
             )
             .map_err(map_run_error)?;
@@ -1224,9 +1413,7 @@ pub fn sign_in(
                 .ok_or(Failure::ExchangeFailed)?
         }
     };
-    env.accounts
-        .sign_in(&email, &aas)
-        .map_err(Failure::Destination)
+    env.accounts.sign_in(&email, &aas).map_err(Failure::Input)
 }
 
 // ------------------------------------------------------------------ workers
@@ -1296,12 +1483,25 @@ pub fn start_sign_out(jobs: &Jobs, env: PlayEnv, id: u64) {
 
 pub fn start_accept_terms(jobs: &Jobs, env: PlayEnv, id: u64) {
     jobs.spawn("play-terms", move |jobs| {
-        let mut st = State::load(&env.state_file);
-        send(
-            jobs,
-            id,
-            PlayEv::TermsAccepted(st.accept_terms(&env.tool.pin.version)),
-        );
+        let r = match unsupported(&env) {
+            Some(f) => Err(f.text()),
+            None => State::load(&env.state_file)
+                .accept_terms(&env.tool.pin.version)
+                .map_err(|e| e.to_string()),
+        };
+        send(jobs, id, PlayEv::TermsAccepted(r));
+        send(jobs, id, PlayEv::Status(Box::new(status(&env))));
+    });
+}
+
+/// Moves a damaged state file aside, on the user's word (the signer pins
+/// are forgotten; the file is kept as a copy).
+pub fn start_reset_state(jobs: &Jobs, env: PlayEnv, id: u64) {
+    jobs.spawn("play-reset-state", move |jobs| {
+        let r = State::reset_damaged(&env.state_file)
+            .map(|p| p.display().to_string())
+            .map_err(|e| e.to_string());
+        send(jobs, id, PlayEv::StateReset(r));
         send(jobs, id, PlayEv::Status(Box::new(status(&env))));
     });
 }

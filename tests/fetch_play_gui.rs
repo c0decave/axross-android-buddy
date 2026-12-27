@@ -199,17 +199,20 @@ fn the_setup_and_a_fetch_by_the_buttons_with_no_phone() {
     let out = t.dest.display().to_string();
     app_mut(&mut h).play.set_fields(PKG, &out);
     settle(&mut h);
-    // (not before the library question is ticked)
+    // (the library question comes first, app by app: nothing starts
+    // before the app is ticked)
     h.get_by_label("Fetch").click();
     settle(&mut h);
+    assert!(app(&h).play.asking_library(), "the question is asked");
     assert!(
         app(&h).play.run.is_none(),
-        "Fetch is not possible before the library box is ticked"
+        "nothing is fetched before the app is ticked"
     );
-    h.get_by_label_contains("I know that a free app fetched from Google Play is added")
+    assert!(has(&h, "Add org.example.fetched to the library"));
+    h.get_by_label_contains("Add org.example.fetched to the library")
         .click();
     settle(&mut h);
-    h.get_by_label("Fetch").click();
+    h.get_by_label("Fetch the ticked apps").click();
     until(&mut h, "the job ended", |h| {
         app(h)
             .play
@@ -250,6 +253,13 @@ fn the_setup_and_a_fetch_by_the_buttons_with_no_phone() {
     // the tool got the token through standard input only
     assert!(!t.read("argv").contains("SECRET"));
     assert_eq!(t.read("stdin").lines().count(), 2);
+    // the question is not a setting that stays ticked: the next fetch asks again
+    h.get_by_label("Fetch").click();
+    settle(&mut h);
+    assert!(app(&h).play.asking_library(), "asked again");
+    h.get_by_label("Do not fetch").click();
+    settle(&mut h);
+    assert!(!app(&h).play.asking_library());
 }
 
 #[test]
@@ -267,7 +277,6 @@ fn a_missing_tool_and_no_account_each_offer_their_button() {
     app_mut(&mut h)
         .play
         .set_fields(PKG, &t.dest.display().to_string());
-    app_mut(&mut h).play.set_library_ok(true);
     settle(&mut h);
     // (Fetch itself waits for the setup: the page says so)
     assert!(has(&h, "Finish the setup above first"));

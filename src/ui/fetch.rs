@@ -9,7 +9,7 @@
 //! is pressed, the field is emptied and its editing state dropped; the
 //! page never shows it again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use buddy_adb::Cancel;
@@ -86,7 +86,10 @@ pub struct PlayPane {
     dest: String,
     splits: bool,
     apks: bool,
-    library_ok: bool,
+    /// The library question of this fetch, asked app by app: each app
+    /// with its own tick. It is gone once the job starts, so the next
+    /// fetch asks again.
+    confirm: Option<Vec<(String, bool)>>,
     google_terms: bool,
     use_phone: bool,
     abi: Abi,
@@ -122,7 +125,7 @@ impl Default for PlayPane {
             dest: String::new(),
             splits: true,
             apks: false,
-            library_ok: false,
+            confirm: None,
             google_terms: false,
             use_phone: true,
             abi: Abi::Arm64,
@@ -186,14 +189,16 @@ impl PlayPane {
         self.apks = on;
     }
 
-    pub fn set_library_ok(&mut self, on: bool) {
-        self.library_ok = on;
+    /// Whether the library question is open (the tests).
+    pub fn asking_library(&self) -> bool {
+        self.confirm.is_some()
     }
 
     pub fn busy(&self) -> bool {
         self.run.as_ref().is_some_and(Run::running)
             || self.install.is_some()
             || self.signin.is_some()
+            || self.confirm.is_some()
     }
 
     /// A job's event.
@@ -253,6 +258,17 @@ impl PlayPane {
                         ),
                         true,
                     ),
+                });
+            }
+            PlayEv::StateReset(r) => {
+                self.note = Some(match r {
+                    Ok(to) => (
+                        format!(
+                            "The damaged file was moved to {to}; every signer is forgotten, so each app asks for its signer again."
+                        ),
+                        false,
+                    ),
+                    Err(e) => (format!("The damaged file could not be moved: {e}"), true),
                 });
             }
             PlayEv::TermsAccepted(r) => {
@@ -319,7 +335,7 @@ impl PlayPane {
         }
     }
 
-    fn start_fetch(&mut self, jobs: &Jobs, packages: Vec<String>) {
+    fn start_fetch(&mut self, jobs: &Jobs, packages: Vec<String>, confirmed: BTreeSet<String>) {
         let Some(env) = self.env.clone() else { return };
         let id = crate::jobs::worker_id();
         let cancel = Cancel::new();
@@ -339,7 +355,7 @@ impl PlayPane {
         req.profile = self.profile();
         req.splits = self.splits;
         req.apks = self.apks;
-        req.library_ok = self.library_ok;
+        req.library_confirmed = confirmed;
         req.accept_google_terms = self.google_terms;
         req.accept_signers = self.accepted.clone();
         fetchapk::start_fetch(jobs, env, id, req, cancel);
@@ -391,6 +407,8 @@ impl PlayPane {
         let mut accept_terms = false;
         let mut sign_in = false;
         let mut sign_out = false;
+        let mut reset_state = false;
+        let mut start_confirmed: Option<Vec<String>> = None;
         let mut install_yes = false;
         let busy = self.busy();
         let st = self.status.clone();
@@ -412,7 +430,11 @@ impl PlayPane {
                 if let Some(s) = &st
                     && let Some(d) = &s.damaged
                 {
-                    super::error_label(ui, &format!("The signer pins' file is damaged: {d}"));
+                    super::error_label(ui, &format!("The signer pins' file is damaged: {d}. Nothing is fetched until it is dealt with."));
+                    ui.add(egui::Label::new(RichText::new("The file is kept as it is and copied beside it. Repair it by hand, or reset it: every pinned signer is forgotten and each app asks for its signer again.").small().color(pal.muted)).wrap());
+                    if ui.button("Reset the signer list").clicked() {
+                        reset_state = true;
+                    }
                 }
                 // 1. terms
                 super::kit::group_frame(ui).show(ui, |ui| {
@@ -645,24 +667,15 @@ impl PlayPane {
                         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.apks, "Also one .apks file: base.apk and the splits in a plain ZIP (for installers that take a split set; not a bundletool set)"));
                         ui.add_enabled(!busy, egui::Checkbox::new(&mut self.google_terms, "Accept Google's Terms of Service for the account (apkeep --accept-tos), if Google asks"));
                     });
-                ui.add_enabled(
-                    !busy,
-                    egui::Checkbox::new(
-                        &mut self.library_ok,
-                        "I know that a free app fetched from Google Play is added to this account's Google Play library",
-                    ),
-                );
                 ui.horizontal(|ui| {
                     let ready_setup = terms_ok && matches!(tool_state, Some(ToolState::Ready)) && st.as_ref().is_some_and(|s| s.account.is_some());
-                    let ready = parsed.is_ok() && dest_ok && !busy && ready_setup && self.library_ok;
+                    let ready = parsed.is_ok() && dest_ok && !busy && ready_setup;
                     let b = ui.add_enabled(ready, egui::Button::new("Fetch"));
                     if b.clicked() {
                         go = true;
                     }
                     if !ready_setup && st.is_some() {
                         ui.label(RichText::new("Finish the setup above first (terms, tool, account).").small().color(pal.muted));
-                    } else if !self.library_ok {
-                        ui.label(RichText::new("Tick the library box to fetch.").small().color(pal.muted));
                     }
                     if self.run.as_ref().is_some_and(Run::running) {
                         let stopping = self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled());
@@ -671,6 +684,25 @@ impl PlayPane {
                         }
                     }
                 });
+                // ---------------------------- the library question, per app
+                if let Some(apps) = &mut self.confirm {
+                    super::kit::group_frame(ui).show(ui, |ui| {
+                        ui.label(RichText::new("Add these apps to the account's Google Play library?").strong());
+                        ui.add(egui::Label::new(RichText::new("A free app taken from Google Play is added to the Google Play library of the signed-in account (it shows in that account's list of apps). Tick each app you mean; an app that stays unticked is not fetched. Nothing is bought.").color(pal.ink_2)).wrap());
+                        for (name, on) in apps.iter_mut() {
+                            ui.checkbox(on, format!("Add {name} to the library and fetch it"));
+                        }
+                        ui.horizontal(|ui| {
+                            let any = apps.iter().any(|(_, on)| *on);
+                            if ui.add_enabled(any, egui::Button::new("Fetch the ticked apps")).clicked() {
+                                start_confirmed = Some(apps.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect());
+                            }
+                            if ui.button("Do not fetch").clicked() {
+                                start_confirmed = Some(Vec::new());
+                            }
+                        });
+                    });
+                }
                 // ------------------------------------------------ results
                 if let Some(r) = &self.run {
                     ui.separator();
@@ -784,24 +816,40 @@ impl PlayPane {
             self.email.clear();
             fetchapk::start_sign_out(jobs, env, crate::jobs::worker_id());
         }
+        if reset_state && let Some(env) = self.env.clone() {
+            fetchapk::start_reset_state(jobs, env, crate::jobs::worker_id());
+        }
+        match start_confirmed {
+            Some(p) if p.is_empty() => self.confirm = None,
+            Some(p) => {
+                self.confirm = None;
+                let set: BTreeSet<String> = p.iter().cloned().collect();
+                self.start_fetch(jobs, p, set);
+            }
+            None => {}
+        }
         match act {
             Some(Act::AskInstall) => self.confirm_install = true,
             Some(Act::Focus(_)) => {}
             Some(Act::GoApps) => out = Some(PageOut::GoApps),
             Some(Act::AcceptSigner(pkg, fp)) => {
+                // (the app was handed out already, in the fetch the user
+                // confirmed: it is in the library)
                 self.accepted.insert(pkg.clone(), fp);
-                self.start_fetch(jobs, vec![pkg]);
+                let set = BTreeSet::from([pkg.clone()]);
+                self.start_fetch(jobs, vec![pkg], set);
             }
             Some(Act::Refetch) => {
+                // (asked again, app by app)
                 let p = self.last.clone();
                 if !p.is_empty() {
-                    self.start_fetch(jobs, p);
+                    self.confirm = Some(p.into_iter().map(|n| (n, false)).collect());
                 }
             }
             None => {}
         }
         if go && let Ok(p) = parse_input(&self.input) {
-            self.start_fetch(jobs, p);
+            self.confirm = Some(p.into_iter().map(|n| (n, false)).collect());
         }
         out
     }

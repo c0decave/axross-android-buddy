@@ -334,6 +334,15 @@ fn private_dir(path: &Path) -> Result<(), ToolError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // (a link in the place of the folder is not followed to change what it points to)
+        let m = std::fs::symlink_metadata(path)
+            .map_err(|e| ToolError::Io(format!("{}: {e}", path.display())))?;
+        if !m.is_dir() {
+            return Err(ToolError::Unsafe(format!(
+                "{} is not a plain folder (a link?)",
+                path.display()
+            )));
+        }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
             .map_err(|e| ToolError::Io(format!("{}: {e}", path.display())))?;
     }
@@ -459,6 +468,11 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    /// The tool runs from a sealed in-memory file.
+    pub fn is_memfd(&self) -> bool {
+        self.mem.is_some()
+    }
+
     #[cfg(unix)]
     fn mem_fd(&self) -> Option<i32> {
         use std::os::fd::AsRawFd;
@@ -610,11 +624,49 @@ fn memfd_exec_allowed() -> bool {
     if FORCE_PRIVATE_COPY.load(std::sync::atomic::Ordering::SeqCst) {
         return false;
     }
-    // (a sysctl that forbids executing memfd files: 2)
+    // (vm.memfd_noexec: 0 allows, 1 makes files without MFD_EXEC non
+    // executable - which is why MFD_EXEC is asked for below - and 2
+    // forbids executing any memfd)
     match std::fs::read_to_string("/proc/sys/vm/memfd_noexec") {
         Ok(s) => s.trim().parse::<i32>().unwrap_or(0) < 2,
         Err(_) => true,
     }
+}
+
+/// `MFD_EXEC` (Linux 6.3): this memfd is meant to be executed.
+#[cfg(target_os = "linux")]
+const MFD_EXEC: libc::c_uint = 0x0010;
+
+/// A sealable memfd that can be executed, or none when the system will
+/// not have it (the caller then uses the private copy).
+// gui-worker: a system call
+#[cfg(target_os = "linux")]
+fn exec_memfd() -> Option<MemFile> {
+    use std::os::fd::FromRawFd;
+    let make = |flags: libc::c_uint| {
+        // SAFETY: a plain system call with a NUL-terminated name
+        unsafe { libc::memfd_create(c"buddy-apkeep".as_ptr(), flags) }
+    };
+    let base = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
+    let mut fd = make(base | MFD_EXEC);
+    if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        // (before Linux 6.3 the flag is unknown, and every memfd can run)
+        fd = make(base);
+    }
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: fd is a new descriptor nobody else owns
+    Some(unsafe { MemFile::from_raw_fd(fd) })
+}
+
+/// Whether the file may be executed (a memfd the system made non
+/// executable has no execute bit, and none can be added).
+#[cfg(target_os = "linux")]
+fn can_exec(f: &MemFile) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    f.metadata()
+        .is_ok_and(|m| m.permissions().mode() & 0o100 != 0)
 }
 
 // gui-worker: only workers call this (files and processes)
@@ -624,22 +676,15 @@ fn sealed_memfd(
     want: &str,
     limit: u64,
 ) -> Result<Option<(MemFile, String)>, ToolError> {
-    use std::os::fd::FromRawFd;
     if !memfd_exec_allowed() {
         return Ok(None);
     }
-    // SAFETY: a plain system call with a NUL-terminated name
-    let fd = unsafe {
-        libc::memfd_create(
-            c"buddy-apkeep".as_ptr(),
-            libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
-        )
+    let Some(mut mem) = exec_memfd() else {
+        return Ok(None);
     };
-    if fd < 0 {
+    if !can_exec(&mem) {
         return Ok(None);
     }
-    // SAFETY: fd is a new descriptor nobody else owns
-    let mut mem = unsafe { MemFile::from_raw_fd(fd) };
     let digest = copy_hashing(src, Some(&mut mem), limit)?;
     if digest != want {
         return Err(changed());
@@ -661,13 +706,26 @@ fn sealed_memfd(
 /// are hashed are the bytes that run.
 // gui-worker: files
 pub fn prepare(tool: &Tool) -> Result<Prepared, ToolError> {
+    prepare_inner(tool, true)
+}
+
+/// Like [`prepare`], always as a private copy (where a sealed memfd cannot
+/// be started: a security module, a sysctl).
+// gui-worker: files
+pub fn prepare_private(tool: &Tool) -> Result<Prepared, ToolError> {
+    prepare_inner(tool, false)
+}
+
+// gui-worker: files
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+fn prepare_inner(tool: &Tool, allow_memfd: bool) -> Result<Prepared, ToolError> {
     let asset = tool.support().map_err(ToolError::Unsupported)?.clone();
     let path = tool.path();
     let dir = path.parent().unwrap_or(Path::new("."));
     check_folder(dir)?;
     let mut src = open_tool(&path)?;
     #[cfg(target_os = "linux")]
-    if let Some((mem, digest)) = sealed_memfd(&mut src, &asset.sha256, asset.size)? {
+    if allow_memfd && let Some((mem, digest)) = sealed_memfd(&mut src, &asset.sha256, asset.size)? {
         use std::os::fd::AsRawFd;
         let program = PathBuf::from(format!("/proc/self/fd/{}", mem.as_raw_fd()));
         return Ok(Prepared {
@@ -769,6 +827,7 @@ pub fn minimal_env(home: &Path) -> Vec<(String, String)> {
 }
 
 /// What to run.
+#[derive(Clone)]
 pub struct RunSpec<'a> {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -791,6 +850,52 @@ pub enum RunError {
     Start(String),
     Cancelled,
     TimedOut(u64),
+    /// The tick said stop (the tool wrote more than the limit).
+    Stopped,
+}
+
+/// The process groups of the tools running now: quitting kills them at
+/// once (a thread that waits for its tool may not get the time to).
+static LIVE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+struct Live(u32);
+
+impl Live {
+    // gui-worker: a lock
+    fn new(pid: u32) -> Live {
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(pid);
+        Live(pid)
+    }
+}
+
+impl Drop for Live {
+    // gui-worker: a lock
+    fn drop(&mut self) {
+        LIVE.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|p| *p != self.0);
+    }
+}
+
+/// Kills every tool that runs now, with what it started.
+// gui-worker: kills processes
+pub fn kill_live() {
+    let pids: Vec<u32> = LIVE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for pid in pids {
+        #[cfg(unix)]
+        // SAFETY: kill on the process group a tool of ours leads
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
 }
 
 /// Ends the process and everything it started.
@@ -852,14 +957,36 @@ fn pump(
 }
 
 /// Runs the prepared tool. `tick` is called about every 300 ms (progress);
+/// when it returns true the process group is ended and the result is
+/// [`RunError::Stopped`];
 /// `stop_when(stdout so far)` true ends the process group at once (the
 /// cookie exchange: the process lives no longer than it has to).
+/// [`run`], and when the system will not start the sealed in-memory file
+/// (a security module, a sysctl), once more from a private copy.
+// gui-worker: starts a process
+pub fn run_or_copy(
+    tool: &Tool,
+    prep: &mut Prepared,
+    spec: RunSpec<'_>,
+    cancel: &Cancel,
+    tick: &mut dyn FnMut() -> bool,
+    stop_when: Option<&dyn Fn(&str) -> bool>,
+) -> Result<RunOut, RunError> {
+    match run(prep, spec.clone(), cancel, tick, stop_when) {
+        Err(RunError::Start(_)) if prep.is_memfd() => {
+            *prep = prepare_private(tool).map_err(|e| RunError::Start(e.to_string()))?;
+            run(prep, spec, cancel, tick, stop_when)
+        }
+        r => r,
+    }
+}
+
 // gui-worker: starts a process
 pub fn run(
     prep: &Prepared,
     spec: RunSpec<'_>,
     cancel: &Cancel,
-    tick: &mut dyn FnMut(),
+    tick: &mut dyn FnMut() -> bool,
     stop_when: Option<&dyn Fn(&str) -> bool>,
 ) -> Result<RunOut, RunError> {
     let mut c = Command::new(&prep.program);
@@ -875,22 +1002,34 @@ pub fn run(
     {
         use std::os::unix::process::CommandExt;
         c.process_group(0);
-        if let Some(fd) = prep.mem_fd() {
-            // SAFETY: only async-signal-safe fcntl calls between fork and
-            // exec: the sealed file stays open in the child (a script
-            // stand-in needs it by its path)
-            unsafe {
-                c.pre_exec(move || {
+        let mem = prep.mem_fd();
+        // SAFETY: only async-signal-safe calls between fork and exec
+        // (fcntl, prctl, getppid): the sealed file stays open in the child
+        // (a script stand-in needs it by its path), and the child dies
+        // with buddy even when buddy is killed (the parent-death signal
+        // follows the thread that started it: this one waits for the tool)
+        unsafe {
+            c.pre_exec(move || {
+                if let Some(fd) = mem {
                     let fl = libc::fcntl(fd, libc::F_GETFD);
                     if fl >= 0 {
                         libc::fcntl(fd, libc::F_SETFD, fl & !libc::FD_CLOEXEC);
                     }
-                    Ok(())
-                });
-            }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
+                    // (buddy may have ended between fork and here)
+                    if libc::getppid() == 1 {
+                        libc::_exit(1);
+                    }
+                }
+                Ok(())
+            });
         }
     }
     let mut child = c.spawn().map_err(|e| RunError::Start(e.to_string()))?;
+    let _live = Live::new(child.id());
     let out = Arc::new(Mutex::new((Vec::new(), false)));
     let err = Arc::new(Mutex::new((Vec::new(), false)));
     let mut readers = Vec::new();
@@ -921,7 +1060,11 @@ pub fn run(
         }
         if last_tick.elapsed() > Duration::from_millis(300) {
             last_tick = Instant::now();
-            tick();
+            if tick() {
+                kill_group(&mut child);
+                let _ = child.wait();
+                return Err(RunError::Stopped);
+            }
         }
         if cancel.is_cancelled() {
             kill_group(&mut child);
@@ -1064,9 +1207,11 @@ pub enum Judged {
 pub fn judge(out: &RunOut, package: &str) -> Result<(), Judged> {
     let all = strip_ansi(&format!("{}\n{}", out.stdout, out.stderr));
     let low = all.to_lowercase();
+    // (the package name is not billing wording: org.example.payment is an app)
+    let words = low.replace(&package.to_lowercase(), "");
     let billing = ["billing", "checkout", "payment", "purchase"]
         .iter()
-        .any(|w| low.contains(w));
+        .any(|w| words.contains(w));
     if out.status == Some(0)
         && !billing
         && !out.truncated
@@ -1268,4 +1413,34 @@ fn current_uid() -> u32 {
 #[cfg(not(unix))]
 fn current_uid() -> u32 {
     u32::MAX
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod memfd_tests {
+    use super::*;
+
+    /// `vm.memfd_noexec=1` makes a memfd made without `MFD_EXEC` a file that
+    /// cannot run (review 1, L1): ours is asked to be executable, and a
+    /// file that cannot run is noticed before anything is copied into it.
+    #[test]
+    fn the_tool_memfd_is_executable_and_a_noexec_one_is_noticed() {
+        let m = exec_memfd().expect("memfd works here");
+        assert!(can_exec(&m), "asked for MFD_EXEC, it must be runnable");
+        // what the system makes of a memfd without the flag under
+        // vm.memfd_noexec=1 (Linux 6.3+; older kernels do not know the flag)
+        // SAFETY: a plain system call with a NUL-terminated name
+        let fd = unsafe { libc::memfd_create(c"buddy-test".as_ptr(), 0x0008 | libc::MFD_CLOEXEC) };
+        if fd >= 0 {
+            use std::os::fd::FromRawFd;
+            // SAFETY: a new descriptor nobody else owns
+            let noexec = unsafe { MemFile::from_raw_fd(fd) };
+            assert!(!can_exec(&noexec), "a no-exec memfd is told apart");
+        }
+    }
+
+    /// The flag is not an error on a system that knows nothing of it.
+    #[test]
+    fn the_exec_flag_is_the_documented_one() {
+        assert_eq!(MFD_EXEC, 0x10);
+    }
 }

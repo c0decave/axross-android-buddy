@@ -3482,6 +3482,9 @@ impl App {
     /// Stops the Hub and every stream (the window closes).
     pub fn shutdown(&mut self) {
         self.hub_cancel.cancel();
+        // (a download ends with the window: its tool and staging folder go now)
+        self.play.cancel();
+        crate::fetchapk::abort_all();
         for s in self.sessions.values_mut() {
             s.stop_streams();
         }

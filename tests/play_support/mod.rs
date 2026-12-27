@@ -45,7 +45,7 @@ l1=""; l2=""
 if [ $email = 0 ]; then read l1; echo "$l1" >> "$LOG.stdin"; fi
 if [ $tok = 0 ]; then read l2; echo "$l2" >> "$LOG.stdin"; fi
 case "$MODE" in
-  hang) sleep 600 & echo $! > "$LOG.child"; wait; exit 0;;
+  hang) echo $$ > "$LOG.self"; sleep 600 & echo $! > "$LOG.child"; wait; exit 0;;
   login_fail) echo "Could not log in to Google Play.  Please check your credentials and try again later. token was $l2" >&2; exit 1;;
   network) echo "Downloading $pkg from Google Play..."; echo "An error has occurred attempting to download $pkg.  Retry #1..."; echo "An error has occurred attempting to download $pkg. Skipping..."; exit 0;;
   paid) echo "Downloading $pkg from Google Play..."; echo "Invalid app response for $pkg. Skipping..."; exit 0;;
@@ -68,6 +68,7 @@ case "$MODE" in
   traversal) : > "$T/..%2f..%2fevil.apk"; : > "$T/$pkg.a..b.apk";;
   symlink) ln -s /etc/passwd "$T/$pkg.config.evil.apk";;
   huge) head -c 3000000 /dev/zero > "$T/$pkg.config.big.apk";;
+  flood) head -c 3000000 /dev/zero > "$T/$pkg.config.big.apk"; sleep 600 & echo $! > "$LOG.child"; wait; exit 0;;
   slow) sleep 600 & echo $! > "$LOG.child"; wait;;
   extra_dir) mkdir "$T/sub";;
 esac

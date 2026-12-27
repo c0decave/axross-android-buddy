@@ -180,6 +180,19 @@ fn a_fetch_prints_the_folder_and_the_signer_questions_are_flags() {
     let t = world("cli-fetch", "ok");
     t.ready();
     let out = t.dest.display().to_string();
+    // the library question is a flag, never silent (an app this account never
+    // got is asked; once fetched it is in the library and is not asked again)
+    let mut f = Fake::new(false, &[]);
+    assert_eq!(
+        go(
+            &t,
+            &[PKG, "--out", &out, "--trust-signer", &"ab".repeat(32)],
+            &mut f
+        ),
+        1
+    );
+    assert!(errs(&f).contains("--add-to-library"));
+    assert!(!t.tool_ran());
     // the first fetch of an app: refused until the fingerprint is trusted
     let mut f = Fake::new(false, &[]);
     assert_eq!(go(&t, &[PKG, "--out", &out, "--add-to-library"], &mut f), 1);
@@ -190,13 +203,6 @@ fn a_fetch_prints_the_folder_and_the_signer_questions_are_flags() {
         .trim()
         .to_owned();
     assert_eq!(fp.len(), 64, "{}", errs(&f));
-    // the library question is a flag, never silent
-    let mut f = Fake::new(false, &[]);
-    assert_eq!(
-        go(&t, &[PKG, "--out", &out, "--trust-signer", &fp], &mut f),
-        1
-    );
-    assert!(errs(&f).contains("--add-to-library"));
     // done: one line, the folder
     let mut f = Fake::new(false, &[]);
     assert_eq!(
@@ -359,4 +365,40 @@ fn the_real_binary_stays_in_the_terminal_and_exits_by_the_codes() {
     assert!(String::from_utf8_lossy(&o.stderr).contains("--accept-terms"));
     assert!(o.stdout.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_sign_in_kept_only_in_memory_is_not_a_success_of_a_command_that_ends() {
+    let t = world("cli-memory", "ok");
+    t.accept_terms();
+    t.install_tool();
+    t.keyring.set_mode(buddy_cache::keyring::Mode::Gone);
+    let mut f = Fake::new(false, &[AAS]);
+    assert_eq!(go(&t, &["--sign-in", "--email", EMAIL], &mut f), 1);
+    assert!(
+        errs(&f).contains("not kept") && errs(&f).contains("Next:"),
+        "{}",
+        errs(&f)
+    );
+}
+
+#[test]
+fn a_damaged_state_file_names_the_reset_and_the_reset_keeps_a_copy() {
+    let t = world("cli-damaged", "ok");
+    std::fs::write(&t.env.state_file, b"{ not json").unwrap();
+    let out = t.dest.display().to_string();
+    let mut f = Fake::new(false, &[]);
+    assert_eq!(go(&t, &[PKG, "--out", &out, "--add-to-library"], &mut f), 1);
+    assert!(errs(&f).contains("--reset-state"), "{}", errs(&f));
+    // (asking twice changes nothing: the file is still the damaged one)
+    let mut f = Fake::new(false, &[]);
+    assert_eq!(go(&t, &[PKG, "--out", &out, "--add-to-library"], &mut f), 1);
+    assert!(errs(&f).contains("--reset-state"));
+    let mut f = Fake::new(false, &[]);
+    assert_eq!(go(&t, &["--reset-state"], &mut f), 0, "{}", errs(&f));
+    assert!(!t.env.state_file.exists());
+    assert_eq!(
+        std::fs::read(t.root.join("fetch-play.json.damaged-1")).unwrap(),
+        b"{ not json"
+    );
 }

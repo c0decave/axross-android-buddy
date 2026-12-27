@@ -5,6 +5,7 @@
 //! fetch-apk PKG [--out DIR] [--abi ABI] [--locale L] [--apks] [--add-to-library]
 //!               [--accept-signer-change] [--trust-signer FP]
 //! fetch-apk --install-tool | --sign-in --email ADDR | --forget-pin PKG | --accept-terms
+//!           | --reset-state
 //! ```
 //!
 //! Exit codes, as in axross: 0 done, 1 a check or the network failed (one
@@ -31,6 +32,7 @@ pub const USAGE: &str = "usage:
   axross-android-buddy fetch-apk --install-tool      (shows the download, asks)
   axross-android-buddy fetch-apk --sign-in --email ADDRESS   (the token is read from standard input)
   axross-android-buddy fetch-apk --forget-pin PKG
+  axross-android-buddy fetch-apk --reset-state       (only for a damaged signer file: it is kept as a copy, every pin is forgotten)
 PKG is a package name or a Play link. Exit: 0 done, 1 failed, 2 usage.";
 
 /// The terminal the command talks to (a test brings its own).
@@ -68,6 +70,7 @@ impl Term for Std {
     fn is_tty(&self) -> bool {
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
     }
+    // gui-worker: the command line has no GUI thread; it waits for the terminal
     fn read_line(&mut self, secret: bool) -> Option<String> {
         #[cfg(unix)]
         let saved = if secret && std::io::stdin().is_terminal() {
@@ -106,27 +109,37 @@ extern "C" fn on_int(_: libc::c_int) {
     INTERRUPTED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Ctrl-C, closing the terminal (SIGHUP) and `kill` (SIGTERM) all stop the
+/// download the same way: the tool's process group is killed and its
+/// staging folder removed before this command ends.
+// gui-worker: the command line has no GUI thread; this one only polls a flag
+#[cfg(unix)]
+fn watch_signals(cancel: &Cancel) {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only sets an atomic flag
+        unsafe {
+            libc::signal(sig, on_int as *const () as libc::sighandler_t);
+        }
+    }
+    let c = cancel.clone();
+    std::thread::spawn(move || {
+        loop {
+            if INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
+                c.cancel();
+                fetchapk::abort_all();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+}
+
 /// The real command: the user's folders, this terminal, Ctrl-C = Cancel.
 pub fn main(args: &[String]) -> i32 {
     let env = PlayEnv::system(crate::settings::path().with_file_name("fetch-play.json"));
     let cancel = Cancel::new();
     #[cfg(unix)]
-    {
-        // SAFETY: the handler only sets an atomic flag
-        unsafe {
-            libc::signal(libc::SIGINT, on_int as *const () as libc::sighandler_t);
-        }
-        let c = cancel.clone();
-        std::thread::spawn(move || {
-            loop {
-                if INTERRUPTED.load(std::sync::atomic::Ordering::SeqCst) {
-                    c.cancel();
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        });
-    }
+    watch_signals(&cancel);
     run(args, &mut Std, &env, &cancel)
 }
 
@@ -145,6 +158,7 @@ struct Opts {
     email: Option<String>,
     forget: Option<String>,
     accept_terms: bool,
+    reset_state: bool,
     help: bool,
 }
 
@@ -199,6 +213,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 )
             }
             "--accept-terms" => o.accept_terms = true,
+            "--reset-state" => o.reset_state = true,
             _ if a.starts_with('-') => return Err(format!("{a}: not an option")),
             _ => {
                 if o.pkg.is_some() {
@@ -213,6 +228,7 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         o.install_tool,
         o.sign_in,
         o.forget.is_some(),
+        o.reset_state,
         o.pkg.is_some(),
     ]
     .iter()
@@ -267,6 +283,10 @@ fn cli_text(f: &Failure, pkg: &str) -> String {
             "{} Run: axross-android-buddy fetch-apk --sign-in --email ADDRESS (token on standard input)",
             f.msg().what
         ),
+        Failure::StateDamaged(_) => format!(
+            "{} Run: axross-android-buddy fetch-apk --reset-state (the damaged file is kept as a copy next to it; every app asks for its signer again)",
+            f.msg().what
+        ),
         Failure::TermsNotAccepted => format!(
             "{} Run in a terminal: axross-android-buddy fetch-apk --accept-terms",
             f.msg().what
@@ -300,8 +320,23 @@ pub fn run(args: &[String], term: &mut dyn Term, env: &PlayEnv, cancel: &Cancel)
         term.out(USAGE);
         return 0;
     }
+    if o.reset_state {
+        return match State::reset_damaged(&env.state_file) {
+            Ok(to) => {
+                term.err(&format!(
+                    "The damaged file was moved to {}; every signer is forgotten, so each app asks for its signer again.",
+                    to.display()
+                ));
+                0
+            }
+            Err(e) => fail(term, &e.to_string()),
+        };
+    }
     // the terms: only typed, on a terminal
     if o.accept_terms {
+        if let Some(f) = fetchapk::unsupported(env) {
+            return fail(term, &f.text());
+        }
         if !term.is_tty() {
             return fail(
                 term,
@@ -315,6 +350,9 @@ pub fn run(args: &[String], term: &mut dyn Term, env: &PlayEnv, cancel: &Cancel)
             return fail(term, "the terms were not accepted");
         }
         let mut st = State::load(&env.state_file);
+        if let Some(d) = &st.damaged {
+            return fail(term, &cli_text(&Failure::StateDamaged(d.clone()), ""));
+        }
         if let Err(e) = st.accept_terms(&env.tool.pin.version) {
             return fail(term, &format!("the answer could not be saved: {e}"));
         }
@@ -337,7 +375,7 @@ pub fn run(args: &[String], term: &mut dyn Term, env: &PlayEnv, cancel: &Cancel)
                 term.err(&format!("No signer is pinned for {pkg}."));
                 0
             }
-            Err(e) => fail(term, &e),
+            Err(e) => fail(term, &e.to_string()),
         };
     }
     if let Some(d) = &state.damaged {
@@ -368,7 +406,9 @@ pub fn run(args: &[String], term: &mut dyn Term, env: &PlayEnv, cancel: &Cancel)
         req.profile.locale = l.clone();
     }
     req.apks = o.apks;
-    req.library_ok = o.library;
+    if o.library {
+        req.confirm_library_for_all();
+    }
     if let Some(fp) = &o.trust {
         req.accept_signers.insert(pkg.clone(), fp.clone());
     }
@@ -461,10 +501,13 @@ fn sign_in(term: &mut dyn Term, env: &PlayEnv, cancel: &Cancel, email: &str) -> 
             0
         }
         Ok(Where::Session(why)) => {
-            term.err(&format!(
-                "Signed in for this run only: no usable keyring ({why}), so the token is not kept after this command."
-            ));
-            0
+            // (this command ends now: nothing was kept, so it did not work)
+            fail(
+                term,
+                &format!(
+                    "the token was not kept: there is no usable keyring ({why}), and this command ends right now. Next: start or unlock a Secret Service keyring, then run --sign-in again"
+                ),
+            )
         }
         Err(e) => fail(term, &cli_text(&e, "")),
     }

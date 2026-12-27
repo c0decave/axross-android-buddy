@@ -43,7 +43,7 @@ fn world(name: &str, mode: &str) -> (T, buddy_fake::zipw::TestSigner) {
 
 fn request(t: &T) -> Request {
     let mut r = Request::new(vec![PKG.into()], t.dest.clone());
-    r.library_ok = true;
+    r.confirm_library_for_all();
     r
 }
 
@@ -533,7 +533,7 @@ fn the_setup_is_checked_before_anything_runs() {
     t.sign_in();
     // the library question
     let mut r2 = r.clone();
-    r2.library_ok = false;
+    r2.library_confirmed.clear();
     assert_eq!(run_one(&t, &r2).unwrap_err(), Failure::LibraryNotConfirmed);
     assert!(!t.tool_ran());
 }
@@ -607,7 +607,7 @@ fn a_cookie_google_refuses_says_how_to_get_a_fresh_one() {
         &Cancel::new(),
     )
     .unwrap_err();
-    assert!(matches!(e, Failure::Destination(_)));
+    assert!(matches!(e, Failure::Input(_)));
     let e = fetchapk::sign_in(
         &t.env,
         "not an address",
@@ -615,7 +615,7 @@ fn a_cookie_google_refuses_says_how_to_get_a_fresh_one() {
         &Cancel::new(),
     )
     .unwrap_err();
-    assert!(matches!(e, Failure::Destination(_)));
+    assert!(matches!(e, Failure::Input(_)));
 }
 
 #[test]

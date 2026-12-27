@@ -1761,7 +1761,6 @@ impl App {
         }
         self.conn_log_window(&ctx);
         wifi::window(self, &ctx);
-        wifi::adopt_window(self, &ctx);
         update::notes_window(&ctx, self);
         self.ask_dialog(&ctx);
         let fbt = self.fastboot.clone();
@@ -2381,6 +2380,7 @@ impl App {
                 gate,
                 claim.as_ref().map(|(m, s)| (m.as_str(), s.as_str())),
                 pinned.as_deref(),
+                buddy_adb::wifi::guid_of_serial(&key.serial).is_some(),
             );
             match answer {
                 Some(wifi::CardAnswer::Continue) => wifi::acknowledge(self, &key.serial),

@@ -98,14 +98,6 @@ pub enum Basis {
     Typed,
 }
 
-/// A claimant of a known phone's identity that the known entry cannot
-/// check (no proof kept), shown to the user to decide.
-#[derive(Clone, Debug)]
-pub struct Adopt {
-    pub known_id: String,
-    pub reached: Reached,
-}
-
 /// What a network transport is, as this run learnt it - of that
 /// connection only: it goes when the transport leaves the list or comes
 /// back as another one (an address is reused by whatever phone has it).
@@ -202,7 +194,6 @@ pub struct WifiPanel {
     ack_id: HashMap<String, Option<u64>>,
     /// A phone claims a known phone's identity and the known entry has no
     /// proof yet: the user is asked (review net-1 N2).
-    pub adopt: Option<Adopt>,
     /// The last claimant of a known phone that did not match (said once).
     pub mismatch: Option<String>,
     /// Server-made (named) transports whose identity check was started, by
@@ -259,7 +250,6 @@ impl Default for WifiPanel {
             sdk_of: HashMap::new(),
             doctor: Default::default(),
             ack_id: HashMap::new(),
-            adopt: None,
             mismatch: None,
             named_checked: HashMap::new(),
             policed: HashSet::new(),
@@ -603,6 +593,20 @@ pub fn needs_plain_ack(app: &App, serial: &str) -> bool {
     gate(app, serial) != Gate::Open
 }
 
+/// Whether an acknowledgement still stands: `was` is the transport id it
+/// was given for (None: no entry; Some(None): none was known then), `now`
+/// the id the listed transport has. A given-for id must be the same; one
+/// given when no id was known does not outlive the id's appearing (the
+/// transport that was acknowledged cannot be told from another that took
+/// the address - review net-6 R6-8; the user is asked once more).
+pub fn ack_holds(was: Option<Option<u64>>, now: Option<Option<u64>>) -> bool {
+    match (was, now) {
+        (Some(Some(was)), Some(Some(now))) => was == now,
+        (Some(None), Some(Some(_))) => false,
+        _ => true,
+    }
+}
+
 /// The user's "continue" for a transport: remembered with the transport's
 /// id, so a different phone that takes the address later is asked again
 /// (review net-2 R4.6).
@@ -690,7 +694,7 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
         serial: hw.clone(),
         guid: r.guid.clone(),
         model: r.model.clone(),
-        last_addr: r.addr.clone(),
+        last_addr: r.addr.as_deref().map(crate::wifi::stable_addr),
         reconnect: true,
         tcpip,
         cache_id: None,
@@ -747,26 +751,29 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
     };
     if !verified && let Some(i) = at {
         // (the claimant of a known phone: nothing about the known phone
-        // changes. One that has no proof to hold it against asks the user,
-        // with what the claimant says of itself)
-        if app.settings.wifi_phones[i].proof.is_none() && r.proof.is_some() {
-            if app.wifi.adopt.is_none() {
-                app.wifi.adopt = Some(Adopt {
-                    known_id: app.settings.wifi_phones[i].id(),
-                    reached: r.clone(),
-                });
-            }
+        // changes)
+        // (no "is this your phone?" question: a yes would store the
+        // claimant's own Android ID as the phone's proof, a trust on first
+        // use with nothing behind it - review net-6 R6-6. The claimant stays
+        // unverified: its private tabs ask first, and the way to a proof is
+        // the companion's key)
+        let known = &app.settings.wifi_phones[i];
+        let name = if known.model.is_empty() {
+            "known phone"
         } else {
-            app.wifi.mismatch = Some(format!(
-                "A device at {} gives the serial of your {} but not its Android ID: it is not taken for it, and nothing remembered was changed. (If the phone was reset, Forget it and connect again.)",
+            &known.model
+        };
+        app.wifi.mismatch = Some(if known.proof.is_none() {
+            format!(
+                "A device at {} gives the serial of your {name}, but this entry was made before buddy kept an Android ID for its phones, so nothing can check it, and a serial is public: it is not taken for that phone and nothing remembered was changed. Next: pair the companion's key in the Companion tab (a number compared on both screens proves the phone), or connect that phone by cable once to refresh the entry - or Forget it and connect again.",
                 r.addr.as_deref().unwrap_or(&r.serial),
-                if app.settings.wifi_phones[i].model.is_empty() {
-                    "known phone"
-                } else {
-                    &app.settings.wifi_phones[i].model
-                }
-            ));
-        }
+            )
+        } else {
+            format!(
+                "A device at {} gives the serial of your {name} but not its Android ID: it is not taken for it, and nothing remembered was changed. Next: if the phone was reset, Forget it and connect again; otherwise do not use this address.",
+                r.addr.as_deref().unwrap_or(&r.serial),
+            )
+        });
         return;
     }
     let list = &mut app.settings.wifi_phones;
@@ -827,45 +834,6 @@ pub(crate) fn set_basis(app: &mut App, seq: u64, basis: Basis) {
 /// How the connect with this number was started (taken once).
 pub(crate) fn take_basis(app: &mut App, seq: u64) -> Basis {
     app.wifi.bases.remove(&seq).unwrap_or(Basis::Typed)
-}
-
-/// The user's answer to "is this your phone?" (review net-1 N2).
-pub fn adopt_answer(app: &mut App, yes: bool) {
-    let Some(a) = app.wifi.adopt.take() else {
-        return;
-    };
-    let r = a.reached;
-    if !yes {
-        // (it is let go again, and nothing about the known phone changed)
-        app.wifi.origin.remove(&r.serial);
-        app.wifi.disconnecting.insert(r.serial.clone());
-        wifi::disconnect(&app.jobs, app.adb.clone(), r.serial.clone());
-        said(app, "Disconnected: not remembered as your phone.");
-        return;
-    }
-    let Some(x) = app
-        .settings
-        .wifi_phones
-        .iter_mut()
-        .find(|k| k.id() == a.known_id)
-    else {
-        return;
-    };
-    x.proof = r.proof.clone();
-    if r.addr.is_some() {
-        x.last_addr = r.addr.clone();
-    }
-    if !r.model.is_empty() {
-        x.model = r.model.clone();
-    }
-    if let Some(o) = app.wifi.origin.get_mut(&r.serial) {
-        o.verified = true;
-    }
-    let id = a.known_id;
-    let w = app.wifi.watch.entry(id).or_insert_with(Watch::new);
-    w.wanted = true;
-    w.released = false;
-    said(app, "Remembered: this is your phone now.");
 }
 
 /// Remembers a connected phone that was not (a typed address, a phone
@@ -1548,10 +1516,7 @@ fn expire_origins(app: &mut App, now: Instant) {
     let ack_id = app.wifi.ack_id.clone();
     app.wifi.plain_ack.retain(|a| {
         listed.contains(a)
-            && match (ack_id.get(a), now_ids.get(a)) {
-                (Some(Some(was)), Some(Some(now))) => was == now,
-                _ => true,
-            }
+            && ack_holds(ack_id.get(a).copied(), now_ids.get(a).copied())
     });
     let kept = app.wifi.plain_ack.clone();
     app.wifi.ack_id.retain(|a, _| kept.contains(a));
@@ -1910,6 +1875,7 @@ pub fn plain_card(
     gate: Gate,
     claim: Option<(&str, &str)>,
     pinned: Option<&str>,
+    server_named: bool,
 ) -> Option<CardAnswer> {
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
@@ -1931,7 +1897,7 @@ pub fn plain_card(
         let (title, text) = if gate == Gate::Unverified {
             (
                 crate::linksec::UNVERIFIED_TITLE,
-                crate::linksec::unverified_card_text(what),
+                crate::linksec::unverified_card_text(what, server_named),
             )
         } else {
             (
@@ -1992,67 +1958,6 @@ pub fn plain_card(
         }
     });
     out
-}
-
-/// "Is this your phone?": a device claims a remembered phone's serial and
-/// the entry has no Android ID to hold it against. Shown whether or not the
-/// Wi-Fi window is open (review net-1 N2).
-pub fn adopt_window(app: &mut App, ctx: &egui::Context) {
-    let Some(a) = app.wifi.adopt.clone() else {
-        return;
-    };
-    let known = app
-        .settings
-        .wifi_phones
-        .iter()
-        .find(|k| k.id() == a.known_id)
-        .cloned();
-    let Some(known) = known else {
-        app.wifi.adopt = None;
-        return;
-    };
-    let mut answer = None;
-    egui::Window::new("Is this your phone?")
-        .collapsible(false)
-        .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-        .show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.label(format!(
-                "A device says it is {} (serial {}), but buddy has nothing to check that against: this entry was made before buddy kept an Android ID hash for its phones, and a serial number is public.",
-                if known.model.is_empty() { "a known phone" } else { &known.model },
-                known.serial
-            ));
-            ui.add_space(4.0);
-            ui.label(RichText::new("What answered:").strong());
-            let r = &a.reached;
-            ui.label(format!("Address: {}", r.addr.as_deref().unwrap_or(&r.serial)));
-            ui.label(format!(
-                "Model: {}",
-                if r.model.is_empty() { "(not said)" } else { &r.model }
-            ));
-            ui.label(format!("Serial: {}", r.hw_serial.as_deref().unwrap_or("(not said)")));
-            if let Some(p) = &r.proof {
-                ui.label(format!("Android ID fingerprint: {}", &p[..12]));
-            }
-            ui.label(format!(
-                "Connection: {}",
-                if r.tls { "wireless debugging (TLS)" } else { "not encrypted" }
-            ));
-            ui.add_space(4.0);
-            ui.label("Only say yes if this is your phone's address. Yes keeps this device's fingerprint for the phone from now on; no disconnects it and changes nothing.");
-            ui.horizontal(|ui| {
-                if ui.button("Yes, this is my phone").clicked() {
-                    answer = Some(true);
-                }
-                if ui.button("No, disconnect it").clicked() {
-                    answer = Some(false);
-                }
-            });
-        });
-    if let Some(y) = answer {
-        adopt_answer(app, y);
-    }
 }
 
 /// The window.

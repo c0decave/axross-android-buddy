@@ -87,7 +87,7 @@ pub fn tls_mark(serial: &str) -> (&'static str, &'static str) {
     } else {
         (
             "TLS (answered STLS when asked)",
-            "This address answered the TLS upgrade (STLS) twice to this program's own check, before and after the adb server connected. The server's own connection is a separate one: that is the peer's word, not a proof about the transport.",
+            "This address answered the TLS upgrade (STLS) twice to this program's own check, before and after the adb server connected. The adb server does not report whether its own connection is TLS, and that connection is a separate one: that is the peer's word, not a proof about the transport.",
         )
     }
 }
@@ -108,11 +108,22 @@ pub const PLAIN_TITLE: &str = "This phone's connection is not encrypted";
 /// connection nothing has shown to be the phone (review net-2 R4.5).
 pub const UNVERIFIED_TITLE: &str = "Is this your phone?";
 
-/// The words of that card.
-pub fn unverified_card_text(what: &str) -> String {
-    format!(
-        "{what} would go to whatever answered at this address. The connection is encrypted, but the adb server accepts any certificate the other end shows, so \"encrypted\" means encrypted to whoever answered - on a network with strangers that can be another device, not your phone. This program has not checked it: a known phone's identity check, or the companion's pinned key, would have. Pair the companion's key, or use a cable; going on without is possible, and then it is not verified."
-    )
+/// The words of that card. `server_named`: the adb server made the
+/// transport itself from the phone's Wireless debugging announcement - then
+/// the server's own connection is TLS. Otherwise (a typed `ip:port`) the
+/// only sign is the answer to this program's own probe, a connection the
+/// adb server did not make: nothing observed shows the server's connection
+/// is encrypted, and the card does not say so (review net-6 R6-4).
+pub fn unverified_card_text(what: &str, server_named: bool) -> String {
+    if server_named {
+        format!(
+            "{what} would go to whatever answered at this address. The connection is encrypted, but the adb server accepts any certificate the other end shows, so \"encrypted\" means encrypted to whoever answered - on a network with strangers that can be another device, not your phone. This program has not checked it: a known phone's identity check, or the companion's pinned key, would have. Pair the companion's key, or use a cable; going on without is possible, and then it is not verified."
+        )
+    } else {
+        format!(
+            "{what} would go to whatever answered at this address. This address answered the TLS request (STLS) when this program asked it, over a connection of its own - but the adb server made its connection separately, and nothing this program can observe shows that one is encrypted; a device that wants to be taken for the phone can answer the two differently. So it is not known to be encrypted, and not known to be your phone. Next: pair the companion's key (the Companion tab), or connect through the phone's Wireless debugging entry (pair it by QR code or pairing code in the Wi-Fi window: the adb server then makes the encrypted connection itself), or use a cable. Going on without is possible, and then it is neither verified nor confirmed encrypted."
+        )
+    }
 }
 
 /// What the connection says it is: the answer of the thing in doubt. The

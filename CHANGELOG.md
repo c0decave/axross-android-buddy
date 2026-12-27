@@ -48,6 +48,14 @@ Still needs the companion 0.4.1.
   SDK level and density are recorded): read only, nothing installed, no tap.
 - **Every failure names its next step** (*Install tool…*, *Sign in…*, glibc too old, no macOS build,
   paid or not owned, network, signer change).
+- **Command line:** `axross-android-buddy fetch-apk PKG ...` (also `--install-tool`, `--sign-in` with the
+  token on standard input, `--forget-pin`, `--accept-terms` on a terminal only); exit 0, 1 (failed, with
+  the next step) or 2 (usage).
+- **.apks (optional):** one `PKG-VERSION.apks`, a plain ZIP of base.apk and the splits (not a bundletool set).
+- **Secret Service:** every keyring call is raced against its connection's end (zbus advisory
+  GHSA-pw6x-mf6v-82h4: an unknown header field stops zbus before 6.9.0 from reading the connection); the
+  next access connects again. The supply-chain gate records the exception until 2027-01-09, when
+  zbus 6.9.0 is old enough to adopt.
 - **Removed:** the Play Store page automation on the phone (install, wait, pull, uninstall, the taps).
   An app that is installed on a phone is exported with **Export APK** on the Apps tab (no tap).
 - The APK verifier now says an RSA key shorter than 2048 bits as such; tested against 11 real APKs.

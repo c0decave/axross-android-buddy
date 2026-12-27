@@ -66,8 +66,7 @@ Buddy says so before the first fetch of each app. There is no price pre-check.
 - The token and the address: the system keyring, entries `play-aas-token` and `play-email` of the
   service `axross-android-buddy`. The terms answer and the signer pins: `fetch-play.json` beside
   buddy's settings (0600; a damaged file refuses every fetch, a copy is kept).
-- Not here: a command-line `fetch-apk` (buddy has no command-line operations, only GUI options) and
-  the `.apks` ZIP of the dropped design; both can be added without changing the checks above.
+- The command line is described in [APPS](APPS.md#fetch-apk); it shares every check above.
 
 ## What is not verified
 

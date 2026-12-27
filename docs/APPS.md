@@ -124,6 +124,16 @@ and **Cancel** (the tool and everything it started are stopped, what it wrote is
   refused (*Sign in…*), terms not accepted, glibc too old, no macOS build (*Export from phone*), an app
   that is paid or not owned, a network error or time-out (*Fetch again*), a signer question.
 
+**On the command line** (`axross-android-buddy fetch-apk ...`, no window, never detaches; exit 0 done, 1 a
+check or the network failed - one sentence with the next step on standard error, 2 usage; the folder is
+printed on standard output): `fetch-apk PKG [--out DIR] [--abi ABI] [--locale L] [--apks]
+[--add-to-library] [--accept-signer-change] [--trust-signer SHA256]`, `--install-tool` (shows the
+download, asks), `--sign-in --email ADDRESS` (the token is read from standard input, never an argument),
+`--forget-pin PKG`, and `--accept-terms` (prints the terms and asks, on a terminal only - the terms are
+never accepted silently). **.apks:** the page's checkbox (or `--apks`) also packs base.apk and the splits
+into `PKG-VERSION.apks`, a plain ZIP with the APKs at its root (what split installers such as SAI take);
+it has no `toc.pb`, so it is not a bundletool set.
+
 **An app that is installed on a phone: Export APK.** The app's row on the Apps tab has **Export APK**:
 a plain copy of its base and split APKs (`pm path` and a pull) - no install, no uninstall, no tap - over
 USB, Wi-Fi or BT-PAN. The Fetch APK page links to it.

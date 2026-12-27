@@ -129,9 +129,9 @@ check or the network failed - one sentence with the next step on standard error,
 printed on standard output): `fetch-apk PKG [--out DIR] [--abi ABI] [--locale L] [--apks]
 [--add-to-library] [--accept-signer-change] [--trust-signer SHA256]`, `--install-tool` (shows the
 download, asks), `--sign-in --email ADDRESS` (the token is read from standard input, never an argument),
-`--forget-pin PKG`, and `--accept-terms` (prints the terms and asks, on a terminal only - the terms are
+`--forget-pin PKG`, `--reset-state` (a damaged signer file is moved aside, a copy kept; every signer is forgotten), and `--accept-terms` (prints the terms and asks, on a terminal only - the terms are
 never accepted silently). **.apks:** the page's checkbox (or `--apks`) also packs base.apk and the splits
-into `PKG-VERSION.apks`, a plain ZIP with the APKs at its root (what split installers such as SAI take);
+into `PKG-VERSION+CODE.apks`, a plain ZIP with the APKs at its root (what split installers such as SAI take);
 it has no `toc.pb`, so it is not a bundletool set.
 
 **An app that is installed on a phone: Export APK.** The app's row on the Apps tab has **Export APK**:

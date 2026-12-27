@@ -39,11 +39,23 @@ Still needs the companion 0.4.1.
   handed to apkeep through standard input (except for the few seconds of the cookie's exchange, which
   apkeep takes on its command line - the page says who could read it). The terms warning is accepted
   once with a checkbox, and again when the pinned tool version changes.
-- **Checks:** every APK verifies (signature v2/v3), the manifests name the asked package, all parts
-  have one signer, and the signer is pinned per package on first use (accept it explicitly; a change is
-  refused until accepted); names come from buddy, never from the tool; whatever fails is deleted. Only
-  free apps or apps the account owns; nothing is bought and no copy protection is removed. The result
-  is `google-play/PKG-VERSION+CODE/` with `base.apk`, `split_*.apk` and `info.json`.
+- **Checks:** every APK verifies (signature v2/v3; a v3.1 block or a stripped v3 is refused), the
+  manifests name the asked package, all parts have one signer, and the signer is pinned per package on
+  first use (accept it explicitly; a change is refused until accepted); names come from buddy, never from
+  the tool; whatever fails is deleted. Only free apps or apps the account owns; nothing is bought and no
+  copy protection is removed. The result is `google-play/PKG-VERSION+CODE/` with `base.apk`,
+  `split_*.apk` and `info.json`; the same version with other parts gets its own folder.
+- **The library:** a free app taken from Google Play is **added to the account's Google Play library**.
+  The page asks app by app (a list, one tick each, asked again at every fetch); the command line needs
+  `--add-to-library`.
+- **The signer pins are safe:** a damaged state file is kept in place and refuses every fetch until you
+  reset it (*Reset the signer list*, `--reset-state`; a copy is kept), and every change is made on the
+  file as it is under a lock with a decision time per pin, so a second window or a long job never
+  overwrites a newer pin or brings a forgotten one back.
+- **Quit and kill:** quitting (or SIGTERM, SIGHUP, Ctrl-C of the command line) kills apkeep's process
+  group and removes the staging folder at once; on Linux the tool also dies if buddy is killed; leftovers
+  of an earlier crash are swept at the next start; a tool that writes more than the limit is stopped when
+  it passes it. An `.apks` that cannot be made (a plain ZIP holds 4 GiB) no longer costs the download.
 - **A connected phone** is optional and only suggests the device profile (ABI, locale, time zone; the
   SDK level and density are recorded): read only, nothing installed, no tap.
 - **Every failure names its next step** (*Install tool…*, *Sign in…*, glibc too old, no macOS build,
@@ -54,11 +66,16 @@ Still needs the companion 0.4.1.
 - **.apks (optional):** one `PKG-VERSION.apks`, a plain ZIP of base.apk and the splits (not a bundletool set).
 - **Secret Service:** every keyring call is raced against its connection's end (zbus advisory
   GHSA-pw6x-mf6v-82h4: an unknown header field stops zbus before 6.9.0 from reading the connection); the
-  next access connects again. The supply-chain gate records the exception until 2027-01-09, when
-  zbus 6.9.0 is old enough to adopt.
+  next access connects again. This guards buddy's own keyring calls only; the accessibility connection
+  of the window toolkit (accesskit_unix) is a separate one that is not wrapped: it runs on its own thread
+  and the window only hands it messages without waiting (`try_send` on an unbounded channel, read in its
+  source), so a dead or stuck bus cannot stall the window. The supply-chain gate records
+  the exception until 2027-01-09, when zbus 6.9.0 is old enough to adopt.
 - **Removed:** the Play Store page automation on the phone (install, wait, pull, uninstall, the taps).
   An app that is installed on a phone is exported with **Export APK** on the Apps tab (no tap).
-- The APK verifier now says an RSA key shorter than 2048 bits as such; tested against 11 real APKs.
+- The APK verifier now says an RSA key shorter than 2048 bits as such, refuses a v3.1 block, a stripped
+  v3 signature and bytes after the ZIP end record; the real-APK test (16 APKs, kept outside the
+  repository) does nothing where the corpus is absent.
 - **Play terms:** fetching this way breaks Google Play's terms of service and the account may be
   suspended; use a separate account. You are responsible for what you download.
 

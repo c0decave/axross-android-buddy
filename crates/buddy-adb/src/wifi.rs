@@ -105,6 +105,9 @@ pub fn valid_instance_name(s: &str) -> bool {
 /// an unspecified or a multicast address.
 pub fn parse_addr(s: &str) -> Option<SocketAddr> {
     let s = s.trim();
+    if s.contains('%') {
+        return parse_zoned(s);
+    }
     let a = match s.parse::<SocketAddr>() {
         Ok(a) => a,
         Err(_) => {
@@ -126,6 +129,46 @@ pub fn parse_addr(s: &str) -> Option<SocketAddr> {
         }
     };
     (a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast()).then_some(a)
+}
+
+/// `[fe80::1%wlan0]:5555` or `[fe80::1%3]:5555`: an IPv6 link-local with
+/// its zone (the interface it is on - without it the address cannot be
+/// reached at all). A numeric zone is the interface index; a name is
+/// resolved by the system's own numeric-literal lookup (no DNS: the host
+/// part is validated as an IPv6 literal first). Only link-local addresses
+/// take a zone; the zone's name is a short interface name.
+fn parse_zoned(s: &str) -> Option<SocketAddr> {
+    let rest = s.strip_prefix('[')?;
+    let (inner, port) = rest.split_once("]:")?;
+    let (ip, zone) = inner.split_once('%')?;
+    let ip: std::net::Ipv6Addr = ip.parse().ok()?;
+    if (ip.segments()[0] & 0xffc0) != 0xfe80
+        || zone.is_empty()
+        || zone.len() > 15
+        || !zone
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        || port.is_empty()
+        || !port.bytes().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let port: u16 = port.parse().ok()?;
+    let scope = match zone.parse::<u32>() {
+        Ok(n) if n != 0 => n,
+        Ok(_) => return None,
+        Err(_) => {
+            use std::net::ToSocketAddrs;
+            (format!("{ip}%{zone}").as_str(), port)
+                .to_socket_addrs()
+                .ok()?
+                .find_map(|a| match a {
+                    SocketAddr::V6(v) if v.scope_id() != 0 => Some(v.scope_id()),
+                    _ => None,
+                })?
+        }
+    };
+    (port != 0).then(|| SocketAddr::V6(std::net::SocketAddrV6::new(ip, port, 0, scope)))
 }
 
 /// The text of `host:mdns:services`. Lines that do not parse are left out
@@ -563,6 +606,38 @@ impl Adb {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review net-5 R5-8: a link-local IPv6 address with its zone.
+    #[test]
+    fn a_link_local_with_a_zone_parses_and_keeps_its_scope() {
+        let a = parse_addr("[fe80::1%3]:5555").unwrap();
+        match a {
+            SocketAddr::V6(v) => {
+                assert_eq!(v.scope_id(), 3);
+                assert_eq!(v.port(), 5555);
+            }
+            _ => panic!("{a}"),
+        }
+        // (and the text of it carries the scope: it is the same address again)
+        assert_eq!(parse_addr(&a.to_string()), Some(a));
+        // only link-local, only a short zone, only digits for the port
+        assert!(parse_addr("[2001:db8::1%3]:5555").is_none());
+        assert!(parse_addr("[fe80::1%]:5555").is_none());
+        assert!(parse_addr("[fe80::1%0]:5555").is_none());
+        assert!(parse_addr("[fe80::1%a b]:5555").is_none());
+        assert!(parse_addr("[fe80::1%averyveryverylongname]:5555").is_none());
+        assert!(parse_addr("[fe80::1%3]:0").is_none());
+        assert!(parse_addr("fe80::1%3:5555").is_none());
+        assert!(parse_addr("[fe80::1%3]:+5").is_none());
+        // a name of an interface this machine has (the loopback has an index everywhere)
+        #[cfg(target_os = "linux")]
+        {
+            let a = parse_addr("[fe80::1%lo]:5555").unwrap();
+            assert!(matches!(a, SocketAddr::V6(v) if v.scope_id() != 0));
+        }
+        // an interface that does not exist is no address
+        assert!(parse_addr("[fe80::1%nosuchif0]:5555").is_none());
+    }
 
     #[test]
     fn services_parse() {

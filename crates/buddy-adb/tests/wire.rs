@@ -445,3 +445,39 @@ fn stat_many_matches_stat() {
         assert!(s.usable());
     }
 }
+
+/// Progress of a push is what the phone is taken to have: the sync protocol
+/// answers once, at the end, so the whole count comes only with that OKAY.
+#[test]
+fn a_push_is_not_complete_before_the_phones_okay() {
+    let f = FakeServer::start();
+    let id = f.add_phone("S1", Phone::default());
+    let a = adb(&f);
+    let t = transport("S1", id);
+    let feats = a.features(&t, &ctl()).unwrap();
+    let mut s = Sync::open(&a, &t, &feats, &ctl()).unwrap();
+    let body = vec![1u8; 200_000];
+    let mut seen = Vec::new();
+    let sent = s
+        .send(
+            b"/sdcard/Download/p.bin",
+            0o644,
+            1_700_000_123,
+            &mut body.as_slice(),
+            &mut |n| seen.push(n),
+        )
+        .unwrap();
+    assert_eq!(sent, 200_000);
+    assert_eq!(seen.last(), Some(&200_000), "the OKAY completes it");
+    assert!(
+        seen[..seen.len() - 1].iter().all(|n| *n < 200_000),
+        "never whole before the OKAY: {seen:?}"
+    );
+    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "monotonic: {seen:?}");
+    // a push of one chunk shows nothing until the phone says so
+    let mut one = Vec::new();
+    s.send(b"/sdcard/Download/q.bin", 0o644, 1_700_000_123, &mut &b"abc"[..], &mut |n| one.push(n))
+        .unwrap();
+    assert_eq!(one.last(), Some(&3));
+    assert!(one[..one.len() - 1].iter().all(|n| *n == 0), "{one:?}");
+}

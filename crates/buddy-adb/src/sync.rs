@@ -496,7 +496,9 @@ impl Sync {
     }
 
     /// Writes `input` to `path` with the permission bits `mode` (e.g. 0o644)
-    /// and the modification time `mtime` (seconds since the epoch). adbd
+    /// and the modification time `mtime` (seconds since the epoch). `progress`
+    /// gets the bytes the phone is taken to have - never the whole before its
+    /// OKAY (the only acknowledgement the protocol has), then the whole. adbd
     /// sets exactly this time: 0 dates the file 1970 (see [`now_mtime`]).
     pub fn send(
         &mut self,
@@ -535,8 +537,13 @@ impl Sync {
                 break;
             }
             self.request(b"DATA", &buf[..n])?;
-            total += n as u64;
+            // (progress is what the phone can be said to have: the sync
+            // protocol answers once, at the end, so the chunk just written
+            // - and what the link still holds of the ones before - is not
+            // counted until then: the bar cannot read 100 % over a link
+            // that stalled with the data in its buffers, review net-5)
             progress(total);
+            total += n as u64;
         }
         // DONE carries the time where other requests carry a length
         let mut done = b"DONE".to_vec();
@@ -549,7 +556,11 @@ impl Sync {
         self.conn.read_exact(&mut head)?;
         let len = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
         match &head[..4] {
-            b"OKAY" => Ok(total),
+            b"OKAY" => {
+                // (the phone said so: all of it counts now)
+                progress(total);
+                Ok(total)
+            }
             b"FAIL" => Err(self.fail_text(len)),
             _ => Err(AdbError::Protocol(
                 "neither OKAY nor FAIL after DONE".into(),

@@ -7,6 +7,22 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Network mode, review round 5 (install on a slow link, a real proof, no steering by the peer)
+
+- **A bulk write is a transfer under way (R5-1):** an APK install, a backup, a restore or any stream that writes
+  4 KiB or more holds the phone's busy count until the phone answers, centrally in the connection; the companion
+  session is no longer closed in the middle of an install on a slow link. A half-open link still ends in bounded time.
+- **No serial typing as a proof (R5-3):** "Is this your phone?" leads with pairing the companion's key (the same
+  number on both screens); the Companion tab stays open for it; "Continue without verification" is the explicit
+  last way. Documented in docs/PHONE-NETWORK.md.
+- **The peer cannot steer plaintext (R5-4, R5-5):** a self-reported lower Android never lowers what is known; a
+  phone seen with TLS is never taken as Android 10; "TLS" of an address needs STLS before and after the connect,
+  and the header says what it rests on.
+- **Exhaustive phone states, typed lost-link error, IPv6 zones (R5-6..R5-8):** a new state cannot slip past the
+  no-dead-ends test; a failed open is its own state; Fetch's "connection lost" is a type; `[fe80::1%wlan0]:5555` works.
+- **Push progress counts what the phone has**: never 100 % before its OKAY.
+- Secret Service: each call races the connection's end (zbus advisory GHSA-pw6x-mf6v-82h4), gate exception until 2027-01-09.
+
 ### Network mode, review round 3 (TLS by probe, no plaintext for Android 11+, forgetting the key, no dead ends)
 
 - **A TLS port found by its address is TLS (N1):** this program's own STLS probe is the signal for a typed

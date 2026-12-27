@@ -342,7 +342,9 @@ fn a_push_cut_half_open_ends_the_session_and_the_push_in_bounded_time() {
             0o644,
             buddy_adb::sync::now_mtime(),
             &mut body.as_slice(),
-            &mut |_| {},
+            &mut |n| {
+                SEEN.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+            },
         )
     });
     std::thread::sleep(Duration::from_millis(1500));
@@ -354,4 +356,12 @@ fn a_push_cut_half_open_ends_the_session_and_the_push_in_bounded_time() {
     assert!(!s.is_open(), "the session outlived the cut");
     assert!(h.is_finished(), "the push outlived the stall limit");
     assert!(h.join().unwrap().is_err());
+    // the bar never read "done": the phone never said OKAY
+    let seen = SEEN.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        seen < 5_000_000,
+        "progress reached {seen} of 5000000 before any OKAY"
+    );
 }
+
+static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

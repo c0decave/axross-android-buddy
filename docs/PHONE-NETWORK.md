@@ -124,11 +124,66 @@ What it says:
   **active attacker** pretending to be the phone. The header shows both marks. A transport the server made
   itself, named `adb-<serial>-<x>._adb-tls-connect._tcp`, is **not** verified by its name (the name is public
   in mDNS): the name starts the check, and until the check passes it is "Is this your phone?". That card is
-  not a blind click: it shows the model and the **end of the serial** the connection reported, and opens only when
-  you type the last four characters of the serial from the phone's own screen (Settings, About phone). It tells a
-  different device from yours; a relay to your own phone is only stopped by the companion's pinned key. The
+  not a check you can pass by typing: nothing public is asked for (see "Who answered: the proof" below).
   doctor probes only addresses of the **selected phone's** announcements (its remembered service name or its
   own serial in the name) on private or link-local addresses - never an arbitrary announcement.
+
+## Who answered: the proof
+
+The adb server does the TLS and accepts any certificate the other end shows, so buddy never sees a
+certificate of the phone it could pin; and a serial - or a part of it - is public (it is in the phone's mDNS
+name, on its box, in `getprop`), and what the peer reports of itself is the answer of the thing in doubt.
+So the card **"Is this your phone?"** asks for no serial characters. What exists, strongest first:
+
+1. **The companion's pinned key.** Pair it once (Companion tab, which stays open over an unverified encrypted
+   connection for exactly this): this program and the phone each show the same short number (the SAS of
+   the key exchange), the user compares and confirms on both, and the key is pinned for that phone. From then
+   on the companion proves the key on every connection, and the transport is **verified**. The card's first
+   button goes to this. When a key is pinned already, the card shows its fingerprint and says the companion has
+   not proved it on this connection yet.
+2. **What was kept when the user brought the phone here**: a cable, or a Wireless debugging pairing code
+   or QR code typed or scanned in this program. The hash of the Android ID read then (not public) is kept, and a
+   later connection must give the same one (the identity check of a known phone; "verified" in the header).
+3. **Nothing** - a first contact over the network with no key of the phone known. The card says so
+   ("No key of this phone is known to this program: this is a first contact"), and the way on is (1), or a cable,
+   or **"Continue without verification (this session)"**: an explicit, per-phone, per-session decision, shown as
+   "not verified" afterwards. Never a blind "Yes, this is my phone".
+
+Not possible, and why: showing a fingerprint of the adbd TLS key pinned at pairing needs the TLS session in
+this program; the adb server owns it. If that moves into buddy, it becomes step 1.5.
+
+### What decides plaintext, and who is believed
+
+- **TLS is the default; the peer's report of its Android version never lowers what is known.** A phone
+  that was reached with TLS once (`tls_seen`), or as Android 11 or newer, is never taken for an Android 10
+  because a plain-adb answer says so: that answer is refused (cable step), the user's "it is Android 10"
+  is not taken for it, and plaintext for it needs the opt-in, the finding "no TLS here" and the warning, like for
+  any Android 11+. The remembered version only ever goes up. A phone nothing is known of keeps its
+  report, and the card says it is the phone's word.
+- **"TLS" of an `ip:port` is asked of the address twice** - once before the adb server connects and once after
+  - and both must answer `STLS`; a peer that flips reads as plaintext (and is then refused for an Android 11+).
+  The mark in the header says what it rests on: `encrypted (TLS)` for a transport the server named itself
+  (`adb-..._adb-tls-connect._tcp`), `TLS (answered STLS when asked)` for an address. The probe is a connection
+  of its own: it is the peer's word, not a property of the server's transport.
+- Plaintext needs an explicit per-phone decision with a warning, never silently.
+
+### Long transfers and the companion session
+
+A transfer under way is the link's activity: every write of 4 KiB or more on a phone's stream - an install
+(`exec` with input), backup, restore, a file push, a screen or shell stream, anything written through
+`Conn::write_all` - holds the phone's "busy" count until the phone says something on that stream (its
+answer or an acknowledgement) or the connection ends. So a ping that waits behind the data is not a dead link.
+This is central (in `Conn`), so a new long path gets it by default. It is bounded: the heartbeat excuses at most
+`excused_misses` late pings, and the transfer ends at its stall limit; a half-open link ends both.
+A push's progress is what the phone is taken to have: the sync protocol answers once, at the end, so the
+whole count comes with the OKAY, never before.
+
+### IPv6 link-local
+
+`[fe80::1%wlan0]:5555` (a zone name) and `[fe80::1%3]:5555` (an interface index) are accepted for typed
+addresses, the doctor and the connect; the zone is resolved by the system's numeric lookup (no DNS) and kept
+as the address's scope, without which a link-local address cannot be reached. Only fe80::/10 takes a zone. An
+mDNS announcement that carries no zone is not guessed at.
 
 ## TLS first
 

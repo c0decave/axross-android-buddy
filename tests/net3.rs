@@ -305,8 +305,8 @@ fn tls_by_probe_when_mdns_is_off() {
     f.set_mdns(MdnsMode::Off);
     f.wifi_phone(GUID, "192.168.1.20", 37123, phone_sdk("R58M12345", "34"));
     f.set_paired(GUID, true);
-    tlsprobe::set_override("192.168.1.20:37123", Some(Probe::Tls));
     let mut g = Gui::new(&f, "n1-probe");
+    tlsprobe::set_override("192.168.1.20:37123", Some(Probe::Tls));
     typed(&mut g, "192.168.1.20:37123");
     done(&mut g, "connected by address");
     tlsprobe::set_override("192.168.1.20:37123", None);
@@ -332,8 +332,8 @@ fn the_doctors_connect_by_address_ends_as_tls() {
     f.set_mdns(MdnsMode::Off);
     f.wifi_phone(GUID, "192.168.1.20", 37124, phone_sdk("R58M12345", "34"));
     f.set_paired(GUID, true);
-    tlsprobe::set_override("192.168.1.20:37124", Some(Probe::Tls));
     let mut g = Gui::new(&f, "n1-doctor");
+    tlsprobe::set_override("192.168.1.20:37124", Some(Probe::Tls));
     wifi::open(&mut g.app);
     axross_android_buddy::ui::doctor::open_for(&mut g.app, None);
     g.app.wifi.doctor.addr = "192.168.1.20:37124".into();
@@ -1094,9 +1094,9 @@ fn a_peer_that_says_stls_once_and_plain_the_next_time_is_not_tls() {
     f.set_mdns(MdnsMode::Off);
     f.wifi_phone(GUID, "192.168.1.20", 37125, phone_sdk("R58M12345", "34"));
     f.set_paired(GUID, true);
+    let mut g = Gui::new(&f, "r55-flip");
     tlsprobe::set_override_sequence("192.168.1.20:37125", vec![Probe::Tls, Probe::Plain]);
     tlsprobe::set_override("192.168.1.20:37125", Some(Probe::Plain));
-    let mut g = Gui::new(&f, "r55-flip");
     typed(&mut g, "192.168.1.20:37125");
     done(&mut g, "the answer");
     tlsprobe::set_override("192.168.1.20:37125", None);

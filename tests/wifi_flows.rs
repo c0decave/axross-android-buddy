@@ -1080,10 +1080,12 @@ fn the_tcpip_mark_stays_through_a_verified_typed_connect() {
     assert!(wifi::security(&g.app, "192.168.1.50:5555").plain());
 }
 
-/// N2: a known phone without a stored proof never takes the first
-/// claimant's: the user is asked, with the claimant's details.
+/// N2 (review net-6 R6-6): a known phone without a stored proof never takes
+/// the first claimant's: no question that stores it (a yes was a trust on
+/// first use), the claimant stays unverified, and the message names the
+/// way to a proof.
 #[test]
-fn a_legacy_entry_asks_before_taking_a_claimants_proof() {
+fn a_legacy_entry_never_takes_a_claimants_proof() {
     let f = FakeServer::start();
     let imp = listening(&f, "R58M12345");
     imp.lock().unwrap().android_id = "ffffeeeeddddcccc".into();
@@ -1092,36 +1094,13 @@ fn a_legacy_entry_asks_before_taking_a_claimants_proof() {
     g.app.settings.wifi_phones.push(known.clone());
     g.app.wifi.connect_addr = "192.168.1.50:5555".into();
     wifi::connect_typed(&mut g.app);
-    g.until(Duration::from_secs(20), "asked", |a| a.wifi.adopt.is_some());
-    assert_eq!(
-        g.app.settings.wifi_phones,
-        vec![known.clone()],
-        "nothing adopted yet"
-    );
-    let a = g.app.wifi.adopt.clone().unwrap();
-    assert_eq!(a.reached.hw_serial.as_deref(), Some("R58M12345"));
-    assert_eq!(a.reached.addr.as_deref(), Some("192.168.1.50:5555"));
-    assert!(a.reached.proof.is_some());
-    // a frame with the dialog open stays within the freeze budgets
+    g.until(Duration::from_secs(20), "told", |a| a.wifi.mismatch.is_some());
+    let t = g.app.wifi.mismatch.clone().unwrap();
+    assert!(t.contains("Next:") && t.contains("companion"), "{t}");
+    assert_eq!(g.app.settings.wifi_phones, vec![known], "nothing adopted");
+    assert!(!g.app.wifi.origin["192.168.1.50:5555"].verified);
+    // a frame stays within the freeze budgets
     g.frame();
-    // no: disconnected, still nothing changed
-    wifi::adopt_answer(&mut g.app, false);
-    g.until(Duration::from_secs(10), "let go", |a| {
-        !a.devices.iter().any(|e| e.serial == "192.168.1.50:5555")
-    });
-    assert_eq!(g.app.settings.wifi_phones, vec![known]);
-    // yes: the proof is kept, from then on it is checked
-    g.app.wifi.connect_addr = "192.168.1.50:5555".into();
-    wifi::connect_typed(&mut g.app);
-    g.until(Duration::from_secs(20), "asked again", |a| {
-        a.wifi.adopt.is_some()
-    });
-    wifi::adopt_answer(&mut g.app, true);
-    assert_eq!(
-        g.app.settings.wifi_phones[0].proof,
-        axross_android_buddy::wifi::proof_of("ffffeeeeddddcccc")
-    );
-    assert!(g.app.wifi.origin["192.168.1.50:5555"].verified);
 }
 
 /// N3: a server-made `ip:port` (no origin) and a tcpip phone are plaintext;
@@ -1475,7 +1454,6 @@ fn a_remembered_address_is_not_tried_on_another_network_with_the_same_numbers() 
     let f = FakeServer::start();
     let _p = listening(&f, "R58M12345");
     let home = lan_of("Home", "10:20:30:40:50:60");
-    axross_android_buddy::hostnet::set_override(Some(home.clone()));
     let mut g = Gui::alone(&f, "samenumbers");
     axross_android_buddy::hostnet::set_override(Some(home.clone()));
     g.until(Duration::from_secs(10), "the USB phone opened", |a| {
@@ -1556,7 +1534,6 @@ fn a_bluetooth_peer_that_is_not_the_remembered_one_is_not_the_phone() {
         }];
         s
     };
-    axross_android_buddy::hostnet::set_override(Some(bt("a4:c3:f0:11:22:33")));
     let mut g = Gui::alone(&f, "btaddr");
     axross_android_buddy::hostnet::set_override(Some(bt("a4:c3:f0:11:22:33")));
     let right = axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd");

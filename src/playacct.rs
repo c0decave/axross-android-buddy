@@ -351,6 +351,19 @@ impl State {
         self.save()
     }
 
+    /// Forgets a package's pinned signer (the next fetch asks again).
+    // gui-worker: writes a file
+    pub fn forget_signer(&mut self, package: &str) -> Result<bool, String> {
+        if self.damaged.is_some() {
+            return Err("the state file is damaged".into());
+        }
+        let had = self.stored.signers.remove(package).is_some();
+        if had {
+            self.save()?;
+        }
+        Ok(had)
+    }
+
     pub fn pinned_count(&self) -> usize {
         self.stored.signers.len()
     }

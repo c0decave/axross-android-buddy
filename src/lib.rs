@@ -28,6 +28,7 @@ pub mod export;
 pub mod fastmode;
 pub mod fb;
 pub mod fetchapk;
+pub mod fetchcli;
 pub mod fileedit;
 pub mod fileops;
 pub mod fonts;

@@ -1,0 +1,1154 @@
+//! Fetch APK: an app taken straight from Google Play on this computer, no
+//! phone needed - see docs/FETCH_APK_PLAY.md for the design and the threat
+//! model; here is the flow.
+//!
+//! 1. Checks that need no network: the terms were accepted for this tool
+//!    version, the pinned apkeep is installed and verified ([`crate::apkeep`]),
+//!    an account is signed in ([`crate::playacct`]), the state file reads.
+//! 2. apkeep runs in a private staging folder below `<dest>/google-play/`
+//!    (private HOME, minimal environment, own process group, time limit);
+//!    the address and the AAS token go to it through standard input.
+//! 3. Its output is judged strictly (exit 0 and the exact success line);
+//!    only the file names it is known to make are taken.
+//! 4. Every APK is verified (signature v2/v3, [`buddy_cert::apk`]), the
+//!    manifests name the asked package, all parts have one signer, and the
+//!    signer is the one pinned for the package (first use and a change are
+//!    refused until the user accepts the fingerprint).
+//! 5. `<dest>/google-play/PKG-VERSION+CODE/` with `base.apk`, `split_*.apk`
+//!    and `info.json`; the staging folder is always removed.
+//!
+//! Names on disk come from here, never from the tool. Whatever fails a
+//! check is deleted. A phone, when one is connected, only supplies the
+//! device profile ([`probe_phone`]): its properties are read, nothing is
+//! installed and nothing is tapped.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use buddy_adb::Cancel;
+use buddy_device::Device;
+
+use crate::apkeep::{
+    self, Judged, RunError, RunOut, RunSpec, Tool, ToolError, ToolState, Unsupported,
+};
+use crate::companion_get::{Allowed, Fetch};
+use crate::jobs::{Event, Jobs};
+use crate::nextstep::{Msg, Next};
+use crate::playacct::{self, Accounts, State, TokenKind, Where};
+use crate::secret::Secret;
+
+/// What a package fetch can fail on. Every failure has a [`Msg`] with a
+/// next step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// apkeep is not installed.
+    ToolMissing,
+    /// No apkeep for this system (macOS, an old glibc, no build).
+    ToolUnsupported(Unsupported),
+    /// The tool on disk is not the pinned one, or its folder is unsafe.
+    ToolChanged(String),
+    /// The tool could not be started or installed.
+    ToolFailed(String),
+    TermsNotAccepted,
+    NotSignedIn,
+    /// Google refused the token.
+    TokenRejected,
+    /// The cookie could not be traded for an AAS token.
+    ExchangeFailed,
+    /// The app is paid, not owned, not in this country or for this device.
+    NotAvailable(String),
+    /// Google wants the account to accept its terms.
+    GoogleTerms,
+    Network(String),
+    TimedOut(u64),
+    /// The tool's output is not what it says when it works or fails.
+    Garbage,
+    /// The tool wrote something that is not an APK of this app (a name, a
+    /// link, a size).
+    BadOutput(String),
+    /// An APK that does not verify.
+    BadSignature(String),
+    /// The APK is not the requested app.
+    WrongApp(String),
+    /// The first fetch of this app: its signer, to be accepted.
+    SignerUnknown {
+        fingerprint: String,
+    },
+    /// The signer is not the one pinned before.
+    SignerChanged {
+        old: String,
+        new: String,
+    },
+    /// The state file is damaged: nothing can be checked against it.
+    StateDamaged(String),
+    /// The user did not confirm that free apps join the account's library.
+    LibraryNotConfirmed,
+    /// The destination or a file could not be written.
+    Destination(String),
+    Cancelled,
+}
+
+impl Failure {
+    /// What the user is told, and what to do next.
+    pub fn msg(&self) -> Msg {
+        match self {
+            Failure::ToolMissing => Msg::new(
+                "apkeep, the program that talks to Google Play, is not installed.",
+                Next::InstallTool,
+            ),
+            Failure::ToolUnsupported(Unsupported::NoMacBuild) => Msg::new(
+                "apkeep has no macOS build (upstream publishes none), so apps cannot be fetched from Google Play on this Mac.",
+                Next::ExportFromPhone,
+            ),
+            Failure::ToolUnsupported(u @ (Unsupported::GlibcOld { .. } | Unsupported::NotGlibc)) => {
+                Msg::new(
+                    format!("{u}."),
+                    Next::Outside(
+                        "update the system (or use a newer distribution), or export an app from a phone on the Apps tab".into(),
+                    ),
+                )
+            }
+            Failure::ToolUnsupported(u) => Msg::new(format!("{u}."), Next::ExportFromPhone),
+            Failure::ToolChanged(why) => Msg::new(
+                format!("{why}. Buddy did not run it."),
+                Next::InstallTool,
+            ),
+            Failure::ToolFailed(why) => Msg::new(format!("apkeep: {why}."), Next::InstallTool),
+            Failure::TermsNotAccepted => Msg::new(
+                "The terms of use of this feature were not accepted yet.",
+                Next::AcceptTerms,
+            ),
+            Failure::NotSignedIn => Msg::new("No Google account is signed in.", Next::SignIn),
+            Failure::TokenRejected => Msg::new(
+                "Google Play refused the sign-in: the token is invalid or expired, or the account is locked.",
+                Next::SignIn,
+            ),
+            Failure::ExchangeFailed => Msg::new(
+                "Google did not hand out a token for that cookie. The oauth_token cookie works once and for a short time.",
+                Next::Fix(
+                    "log in again at accounts.google.com/EmbeddedSetup, copy a fresh cookie and press Sign in".into(),
+                ),
+            ),
+            Failure::NotAvailable(pkg) => Msg::new(
+                format!(
+                    "Google Play did not hand {pkg} out to this account: it is paid and not owned, not available for the account's country or for the device profile, or the package name is wrong. Nothing is ever bought."
+                ),
+                Next::Fix(
+                    "check the package name, choose another device profile, or use an account that owns the app".into(),
+                ),
+            ),
+            Failure::GoogleTerms => Msg::new(
+                "Google Play wants the account to accept its Terms of Service.",
+                Next::Fix(
+                    "accept them for this account in a browser (or tick Accept Google's terms) and fetch again".into(),
+                ),
+            ),
+            Failure::Network(why) => Msg::new(
+                format!("The download did not work: {why}."),
+                Next::Retry,
+            ),
+            Failure::TimedOut(s) => Msg::new(
+                format!("apkeep did not finish within {s} s and was stopped."),
+                Next::Retry,
+            ),
+            Failure::Garbage => Msg::new(
+                "apkeep ended with output buddy does not understand; nothing was kept.",
+                Next::Retry,
+            ),
+            Failure::BadOutput(why) => Msg::new(
+                format!("apkeep wrote something that is not accepted ({why}); everything it wrote was deleted."),
+                Next::Retry,
+            ),
+            Failure::BadSignature(why) => Msg::new(
+                format!("A downloaded APK did not pass the signature check ({why}); it was deleted."),
+                Next::Retry,
+            ),
+            Failure::WrongApp(why) => Msg::new(
+                format!("The downloaded APK is not the app asked for ({why}); it was deleted."),
+                Next::Fix("check the package name and fetch again".into()),
+            ),
+            Failure::SignerUnknown { fingerprint } => Msg::new(
+                format!(
+                    "First fetch of this app: its signing certificate has the SHA-256 {fingerprint}. Google Play does not vouch for it per user."
+                ),
+                Next::AcceptSigner,
+            ),
+            Failure::SignerChanged { old, new } => Msg::new(
+                format!(
+                    "The signer changed: pinned before {old}, this download {new}. That can mean another developer or a tampered app. The APK was deleted."
+                ),
+                Next::AcceptSigner,
+            ),
+            Failure::StateDamaged(why) => Msg::new(
+                format!("The file that holds the signer pins is damaged ({why}); a signer cannot be checked, so nothing is fetched."),
+                Next::Fix("delete or repair that file (a copy was kept) and fetch again".into()),
+            ),
+            Failure::LibraryNotConfirmed => Msg::new(
+                "A free app fetched from Google Play is added to the account's Google Play library.",
+                Next::Fix("tick the box that says so, then press Fetch".into()),
+            ),
+            Failure::Destination(why) => Msg::new(
+                format!("The folder could not be written: {why}."),
+                Next::Fix("choose another folder (a full path you can write to)".into()),
+            ),
+            Failure::Cancelled => Msg::new("Cancelled; nothing was kept.", Next::Retry),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        self.msg().line()
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg().what)
+    }
+}
+
+impl From<ToolError> for Failure {
+    fn from(e: ToolError) -> Failure {
+        match e {
+            ToolError::Unsupported(u) => Failure::ToolUnsupported(u),
+            ToolError::NotInstalled => Failure::ToolMissing,
+            ToolError::Changed(s) | ToolError::Unsafe(s) => Failure::ToolChanged(s),
+            ToolError::Download(s) | ToolError::Io(s) => Failure::ToolFailed(s),
+            ToolError::Cancelled => Failure::Cancelled,
+        }
+    }
+}
+
+// --------------------------------------------------------------- the profile
+
+/// The device profile apkeep presents to Google Play.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Abi {
+    Arm64,
+    X86_64,
+}
+
+impl Abi {
+    /// apkeep's profile id.
+    pub fn device(self) -> &'static str {
+        match self {
+            Abi::Arm64 => "px_9a",
+            Abi::X86_64 => "google_kiwi_x86_64",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Abi::Arm64 => "arm64-v8a",
+            Abi::X86_64 => "x86_64",
+        }
+    }
+}
+
+/// What a connected phone said about itself (shown, and kept in
+/// `info.json`; apkeep's profiles are presets, so only the ABI, locale and
+/// time zone change what is asked for).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhoneHint {
+    pub sdk: Option<u32>,
+    pub density: Option<u32>,
+    pub abis: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub abi: Abi,
+    pub locale: String,
+    pub timezone: String,
+    pub hint: Option<PhoneHint>,
+}
+
+impl Default for Profile {
+    fn default() -> Profile {
+        Profile {
+            abi: Abi::Arm64,
+            locale: "en_US".into(),
+            timezone: "UTC".into(),
+            hint: None,
+        }
+    }
+}
+
+pub fn valid_locale(s: &str) -> bool {
+    let b = s.as_bytes();
+    (b.len() == 5 || b.len() == 6)
+        && s.split_once('_').is_some_and(|(l, r)| {
+            (2..=3).contains(&l.len())
+                && l.bytes().all(|c| c.is_ascii_lowercase())
+                && r.len() == 2
+                && r.bytes().all(|c| c.is_ascii_uppercase())
+        })
+}
+
+pub fn valid_timezone(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.contains("..")
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_+-/".contains(&c))
+}
+
+impl Profile {
+    /// apkeep's `-o` text.
+    pub fn options(&self, splits: bool) -> String {
+        format!(
+            "device={},locale={},timezone={},split_apk={}",
+            self.abi.device(),
+            self.locale,
+            self.timezone,
+            splits
+        )
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if !valid_locale(&self.locale) {
+            return Err("the locale looks like en_US".into());
+        }
+        if !valid_timezone(&self.timezone) {
+            return Err("the time zone looks like Europe/Berlin or UTC".into());
+        }
+        Ok(())
+    }
+}
+
+/// The profile a phone suggests: read-only `getprop` and `wm density`; no
+/// tap, nothing installed.
+// gui-worker: asks the phone
+pub fn probe_phone(dev: &Device) -> Result<Profile, String> {
+    use buddy_device::{Cmd, info};
+    let keys = [
+        "ro.product.cpu.abilist",
+        "ro.product.cpu.abi",
+        "ro.build.version.sdk",
+        "persist.sys.locale",
+        "ro.product.locale",
+        "persist.sys.timezone",
+    ];
+    let props = info::props(dev, &keys).map_err(|e| e.to_string())?;
+    let get = |k: &str| {
+        props
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.trim().to_owned())
+            .unwrap_or_default()
+    };
+    let abis: Vec<String> = [get("ro.product.cpu.abilist"), get("ro.product.cpu.abi")]
+        .iter()
+        .find(|l| !l.is_empty())
+        .cloned()
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let abi = match abis.first().map(String::as_str) {
+        Some("x86_64") => Abi::X86_64,
+        _ => Abi::Arm64,
+    };
+    let locale = [get("persist.sys.locale"), get("ro.product.locale")]
+        .into_iter()
+        .map(|l| l.replace('-', "_"))
+        .map(|l| l.split('_').take(2).collect::<Vec<_>>().join("_"))
+        .find(|l| valid_locale(l))
+        .unwrap_or_else(|| "en_US".into());
+    let tz = get("persist.sys.timezone");
+    let timezone = if valid_timezone(&tz) {
+        tz
+    } else {
+        "UTC".into()
+    };
+    // ("Physical density: 420", maybe "Override density: 380")
+    let density = dev.text(&Cmd::new("wm").lit("density")).ok().and_then(|t| {
+        t.lines()
+            .rev()
+            .find_map(|l| l.rsplit(':').next()?.trim().parse::<u32>().ok())
+    });
+    Ok(Profile {
+        abi,
+        locale,
+        timezone,
+        hint: Some(PhoneHint {
+            sdk: get("ro.build.version.sdk").parse().ok(),
+            density,
+            abis,
+        }),
+    })
+}
+
+// ------------------------------------------------------------ the environment
+
+/// Everything a job needs and a test replaces.
+#[derive(Clone)]
+pub struct PlayEnv {
+    pub tool: Tool,
+    pub state_file: PathBuf,
+    pub accounts: Arc<Accounts>,
+    pub http: Arc<dyn Fetch + Send + Sync>,
+    pub allowed: Allowed,
+    pub limits: apkeep::Limits,
+    /// One package's download.
+    pub timeout: Duration,
+    pub exchange_timeout: Duration,
+}
+
+/// No network in this build.
+#[cfg(not(feature = "net"))]
+struct NoNet;
+
+#[cfg(not(feature = "net"))]
+impl Fetch for NoNet {
+    fn get(&self, _url: &str) -> Result<crate::companion_get::Reply, String> {
+        Err(
+            "this build of buddy has no network access (it was built without the net feature)"
+                .into(),
+        )
+    }
+}
+
+impl PlayEnv {
+    /// The real one; `state_file` is `fetch-play.json` beside the settings.
+    pub fn system(state_file: PathBuf) -> PlayEnv {
+        #[cfg(feature = "net")]
+        let http: Arc<dyn Fetch + Send + Sync> = Arc::new(crate::companion_get::Web::with_limits(
+            true,
+            Duration::from_secs(30),
+            Duration::from_secs(900),
+        ));
+        #[cfg(not(feature = "net"))]
+        let http: Arc<dyn Fetch + Send + Sync> = Arc::new(NoNet);
+        PlayEnv {
+            tool: Tool::system(),
+            state_file,
+            // gui-ok: makes the keyring's handle, calls nothing
+            accounts: Arc::new(Accounts::new(buddy_cache::keyring::system())),
+            http,
+            allowed: Allowed::github(),
+            limits: apkeep::Limits::default(),
+            timeout: Duration::from_secs(1800),
+            exchange_timeout: apkeep::EXCHANGE_TIMEOUT,
+        }
+    }
+}
+
+/// What the page shows about the setup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Status {
+    pub tool: ToolState,
+    pub terms: bool,
+    /// The masked address when signed in, and where the token is kept.
+    pub account: Option<(String, Where)>,
+    /// Why the account could not be read (a locked keyring).
+    pub account_problem: Option<String>,
+    pub pinned: usize,
+    pub damaged: Option<String>,
+    pub keyring: &'static str,
+    pub exposure_note: String,
+    pub download: Option<apkeep::DownloadInfo>,
+}
+
+// gui-worker: files and the keyring
+pub fn status(env: &PlayEnv) -> Status {
+    let st = State::load(&env.state_file);
+    let (account, problem) = match env.accounts.held() {
+        Ok(Some(h)) => {
+            let w = if env.accounts.in_memory_only() {
+                Where::Session("no usable keyring".into())
+            } else {
+                Where::Keyring(env.accounts.keyring_name())
+            };
+            (Some((playacct::mask_email(&h.email), w)), None)
+        }
+        Ok(None) => (None, None),
+        Err(e) => (None, Some(e.0)),
+    };
+    Status {
+        tool: apkeep::status(&env.tool),
+        terms: st.terms_accepted(&env.tool.pin.version),
+        account,
+        account_problem: problem,
+        pinned: st.pinned_count(),
+        damaged: st.damaged.clone(),
+        keyring: env.accounts.keyring_name(),
+        exposure_note: apkeep::argv_exposure_note(),
+        download: apkeep::download_info(&env.tool).ok(),
+    }
+}
+
+// ------------------------------------------------------------------ the job
+
+/// One row of a job.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RowState {
+    Waiting,
+    Running(String),
+    Done { dir: PathBuf, note: String },
+    Failed(Failure),
+    Cancelled,
+}
+
+/// What a job says while it runs.
+#[derive(Clone, Debug)]
+pub enum PlayEv {
+    Status(Box<Status>),
+    Rows(Vec<String>),
+    Row(usize, RowState),
+    Log(String),
+    /// Bytes written so far by the running download.
+    Progress(u64),
+    Done(String),
+    ToolProgress(u64, u64),
+    ToolInstalled(Result<(), Failure>),
+    SignedIn(Result<Where, Failure>),
+    SignedOut(Result<(), String>),
+    TermsAccepted(Result<(), String>),
+    Phone {
+        serial: String,
+        result: Result<Profile, String>,
+    },
+}
+
+/// What to fetch.
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub packages: Vec<String>,
+    pub dest: PathBuf,
+    pub profile: Profile,
+    pub splits: bool,
+    /// The user confirmed that free apps join the account's library.
+    pub library_ok: bool,
+    /// package -> the signer fingerprint the user accepted.
+    pub accept_signers: BTreeMap<String, String>,
+    /// Pass `--accept-tos` (Google's terms, accepted by the user).
+    pub accept_google_terms: bool,
+}
+
+impl Request {
+    pub fn new(packages: Vec<String>, dest: PathBuf) -> Request {
+        Request {
+            packages,
+            dest,
+            profile: Profile::default(),
+            splits: true,
+            library_ok: false,
+            accept_signers: BTreeMap::new(),
+            accept_google_terms: false,
+        }
+    }
+}
+
+/// A finished fetch.
+#[derive(Clone, Debug)]
+pub struct Fetched {
+    pub dir: PathBuf,
+    pub package: String,
+    pub version_name: String,
+    pub version_code: u64,
+    pub files: Vec<String>,
+    pub signer: String,
+    pub note: String,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+// gui-worker: reads a file
+fn sha256_file(p: &Path) -> std::io::Result<String> {
+    let mut f = std::fs::File::open(p)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    Ok(hex(ctx.finish().as_ref()))
+}
+
+// gui-worker: reads a folder
+fn dir_size(p: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![p.to_owned()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if let Ok(m) = e.metadata() {
+                if m.is_dir() {
+                    stack.push(e.path());
+                } else {
+                    total += m.len();
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Removes a folder when dropped (the staging folder, whatever happens).
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    // gui-worker: removes files
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// gui-worker: makes a folder
+fn private_dir(p: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(p)
+}
+
+// gui-worker: reads a folder
+fn previously_fetched(dest: &Path, package: &str) -> bool {
+    std::fs::read_dir(dest.join("google-play"))
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&format!("{package}-")))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn safe_part(s: &str, max: usize) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._+-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(max)
+        .collect();
+    let t = t.trim_start_matches('.').to_owned();
+    if t.is_empty() { "unknown".into() } else { t }
+}
+
+fn map_run_error(e: RunError) -> Failure {
+    match e {
+        RunError::Cancelled => Failure::Cancelled,
+        RunError::TimedOut(s) => Failure::TimedOut(s),
+        RunError::Start(s) => Failure::ToolFailed(format!(
+            "it could not be started: {}",
+            apkeep::scrub(&s, &[])
+        )),
+    }
+}
+
+/// The checks that need no network, shared by sign-in and fetch.
+// gui-worker: files
+fn ready(env: &PlayEnv, state: &State) -> Result<(), Failure> {
+    if let Some(d) = &state.damaged {
+        return Err(Failure::StateDamaged(d.clone()));
+    }
+    if !state.terms_accepted(&env.tool.pin.version) {
+        return Err(Failure::TermsNotAccepted);
+    }
+    match apkeep::status(&env.tool) {
+        ToolState::Ready => Ok(()),
+        ToolState::NotInstalled => Err(Failure::ToolMissing),
+        ToolState::Unsupported(u) => Err(Failure::ToolUnsupported(u)),
+    }
+}
+
+/// Fetches one package. The staging folder is gone when this returns.
+// gui-worker: runs a process and writes files
+pub fn fetch_one(
+    env: &PlayEnv,
+    state: &mut State,
+    req: &Request,
+    package: &str,
+    cancel: &Cancel,
+    emit: &mut dyn FnMut(PlayEv),
+) -> Result<Fetched, Failure> {
+    ready(env, state)?;
+    if cancel.is_cancelled() {
+        return Err(Failure::Cancelled);
+    }
+    req.profile.check().map_err(Failure::Destination)?;
+    if !req.dest.is_absolute() {
+        return Err(Failure::Destination("not a full path".into()));
+    }
+    let held = match env.accounts.held() {
+        Ok(Some(h)) => h,
+        Ok(None) => return Err(Failure::NotSignedIn),
+        Err(e) => return Err(Failure::ToolFailed(format!("the keyring: {}", e.0))),
+    };
+    if !req.library_ok && !previously_fetched(&req.dest, package) {
+        return Err(Failure::LibraryNotConfirmed);
+    }
+    let root = req.dest.join("google-play");
+    std::fs::create_dir_all(&root).map_err(|e| Failure::Destination(e.to_string()))?;
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stage = root.join(format!(
+        ".fetch-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    private_dir(&stage).map_err(|e| Failure::Destination(e.to_string()))?;
+    let _stage = Staging(stage.clone());
+    let (drop_dir, home) = (stage.join("drop"), stage.join("home"));
+    for d in [&drop_dir, &home] {
+        private_dir(d).map_err(|e| Failure::Destination(e.to_string()))?;
+    }
+    // the tool, verified and run from what was hashed
+    emit(PlayEv::Log(format!(
+        "Checking {} {}",
+        env.tool.pin.name, env.tool.pin.version
+    )));
+    let prep = apkeep::prepare(&env.tool)?;
+    let mut args = vec![
+        "-a".to_owned(),
+        package.to_owned(),
+        "-d".into(),
+        "google-play".into(),
+        "-o".into(),
+        req.profile.options(req.splits),
+        "--sleep-duration".into(),
+        "3000".into(),
+        "-r".into(),
+        "1".into(),
+    ];
+    if req.accept_google_terms {
+        args.push("--accept-tos".into());
+    }
+    args.push(drop_dir.display().to_string());
+    emit(PlayEv::Log(format!(
+        "Asking Google Play for {package} ({} profile)",
+        req.profile.abi.label()
+    )));
+    // (the address and the token go through standard input: not on the
+    // command line, not in the environment, not in a file)
+    let stdin = format!("{}\n{}\n", held.email, held.token.expose()).into_bytes();
+    let secrets = [held.email.as_str(), held.token.expose()];
+    let mut last = u64::MAX;
+    let mut tick = || {
+        let n = dir_size(&drop_dir);
+        if n != last {
+            last = n;
+            emit(PlayEv::Progress(n));
+        }
+    };
+    let out = apkeep::run(
+        &prep,
+        RunSpec {
+            args,
+            env: apkeep::minimal_env(&home),
+            cwd: &stage,
+            stdin,
+            timeout: env.timeout,
+        },
+        cancel,
+        &mut tick,
+        None,
+    )
+    .map_err(map_run_error)?;
+    let tool_sha = prep.sha256.clone();
+    drop(prep);
+    judge_out(&out, package, &secrets)?;
+    emit(PlayEv::Log("Checking what was downloaded".into()));
+    let found = apkeep::collect(&drop_dir, package, env.limits).map_err(|e| match e {
+        apkeep::CollectError::BadEntry(s) => Failure::BadOutput(s),
+        apkeep::CollectError::TooBig => Failure::BadOutput("larger than the limit".into()),
+        apkeep::CollectError::NoBase => Failure::BadOutput("no base APK".into()),
+    })?;
+    // every APK: signature, package, one signer
+    let mut signer: Option<String> = None;
+    let mut base_meta = None;
+    let mut files = Vec::new();
+    for f in &found {
+        if cancel.is_cancelled() {
+            return Err(Failure::Cancelled);
+        }
+        let path = drop_dir.join(&f.rel);
+        let file = std::fs::File::open(&path).map_err(|e| Failure::Destination(e.to_string()))?;
+        let s = buddy_cert::apk::verify_file(file).map_err(Failure::BadSignature)?;
+        let fp = hex(&s.cert_sha256);
+        match &signer {
+            None => signer = Some(fp.clone()),
+            Some(prev) if *prev != fp => {
+                return Err(Failure::BadSignature(
+                    "the parts of the app are signed by different certificates".into(),
+                ));
+            }
+            _ => {}
+        }
+        let meta = crate::apkinfo::inspect_local(&path)
+            .map_err(|e| Failure::WrongApp(format!("its manifest does not read: {e}")))?;
+        if meta.manifest.package != package {
+            return Err(Failure::WrongApp(
+                "its manifest names another package".into(),
+            ));
+        }
+        if f.base == meta.manifest.split.is_some() {
+            return Err(Failure::WrongApp(
+                "a base APK that is a split, or a split that is not".into(),
+            ));
+        }
+        if let Some((_, code)) = &base_meta
+            && *code != meta.manifest.version_code
+        {
+            return Err(Failure::WrongApp(
+                "the parts have different version codes".into(),
+            ));
+        }
+        if f.base {
+            base_meta = Some((meta.manifest.clone(), meta.manifest.version_code));
+        }
+        let sha = sha256_file(&path).map_err(|e| Failure::Destination(e.to_string()))?;
+        files.push((f.clone(), sha, s.scheme));
+    }
+    let signer = signer.ok_or(Failure::Garbage)?;
+    let (manifest, _) = base_meta.ok_or(Failure::Garbage)?;
+    // the signer, pinned per package on first use
+    let accepted = req
+        .accept_signers
+        .get(package)
+        .map(|s| s.to_lowercase().replace(':', ""));
+    let (first_use, changed) = match state.signer(package).map(str::to_owned) {
+        None => {
+            if accepted.as_deref() != Some(signer.as_str()) {
+                return Err(Failure::SignerUnknown {
+                    fingerprint: signer,
+                });
+            }
+            (true, false)
+        }
+        Some(old) if old != signer => {
+            if accepted.as_deref() != Some(signer.as_str()) {
+                return Err(Failure::SignerChanged { old, new: signer });
+            }
+            (false, true)
+        }
+        Some(_) => (false, false),
+    };
+    if first_use || changed {
+        state
+            .pin_signer(package, &signer)
+            .map_err(Failure::StateDamaged)?;
+    }
+    // the folder
+    let version = safe_part(manifest.version_name.as_deref().unwrap_or("unknown"), 60);
+    let code = manifest.version_code.unwrap_or(0);
+    let stem = format!("{package}-{version}+{code}");
+    let base_sha = files
+        .iter()
+        .find(|(f, _, _)| f.base)
+        .map(|(_, s, _)| s.clone())
+        .unwrap_or_default();
+    let mut final_dir = None;
+    for n in 1..100 {
+        let p = root.join(if n == 1 {
+            stem.clone()
+        } else {
+            format!("{stem}-{n}")
+        });
+        if p.join("base.apk").is_file()
+            && sha256_file(&p.join("base.apk")).ok().as_deref() == Some(base_sha.as_str())
+        {
+            // (the same app, fetched before)
+            return Ok(Fetched {
+                dir: p,
+                package: package.to_owned(),
+                version_name: version,
+                version_code: code,
+                files: files.iter().map(|(f, _, _)| f.name.clone()).collect(),
+                signer,
+                note: "this version was fetched before; the folder is unchanged".into(),
+            });
+        }
+        match std::fs::create_dir(&p) {
+            Ok(()) => {
+                final_dir = Some(p);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(Failure::Destination(e.to_string())),
+        }
+    }
+    let dir =
+        final_dir.ok_or_else(|| Failure::Destination("too many folders of this version".into()))?;
+    let moved = (|| -> Result<(), String> {
+        for (f, _, _) in &files {
+            std::fs::rename(drop_dir.join(&f.rel), dir.join(&f.name)).map_err(|e| e.to_string())?;
+        }
+        let info = serde_json::json!({
+            "source": "google-play",
+            "package": package,
+            "version_name": manifest.version_name,
+            "version_code": code,
+            "source_url": format!("https://play.google.com/store/apps/details?id={package}"),
+            "files": files.iter().map(|(f, sha, _)| serde_json::json!({
+                "name": f.name, "size": f.size, "sha256": sha,
+                "role": if f.base { "base" } else { "split" },
+            })).collect::<Vec<_>>(),
+            "signer_sha256": signer,
+            "signature_schemes": files.iter().map(|(_, _, s)| *s).collect::<std::collections::BTreeSet<_>>(),
+            "verified": {
+                "apk_signature": true,
+                "one_signer": true,
+                "signer_pinned": !first_use && !changed,
+                "signer_first_use_accepted": first_use,
+                "signer_change_accepted": changed,
+                "note": "Google Play publishes no hash; the APK signatures were verified and all parts share one signer",
+            },
+            "tool": {
+                "name": env.tool.pin.name, "version": env.tool.pin.version,
+                "sha256": tool_sha, "licence": env.tool.pin.licence,
+            },
+            "account": { "kind": "google-account-aas-token" },
+            "device_profile": {
+                "id": req.profile.abi.device(), "abi": req.profile.abi.label(),
+                "locale": req.profile.locale, "timezone": req.profile.timezone,
+                "phone": req.profile.hint.as_ref().map(|h| serde_json::json!({
+                    "sdk": h.sdk, "density": h.density, "abis": h.abis,
+                })),
+            },
+        });
+        std::fs::write(
+            dir.join("info.json"),
+            serde_json::to_vec_pretty(&info).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
+    })();
+    if let Err(e) = moved {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(Failure::Destination(e));
+    }
+    Ok(Fetched {
+        dir,
+        package: package.to_owned(),
+        version_name: version,
+        version_code: code,
+        files: files.iter().map(|(f, _, _)| f.name.clone()).collect(),
+        signer,
+        note: String::new(),
+    })
+}
+
+fn judge_out(out: &RunOut, package: &str, secrets: &[&str]) -> Result<(), Failure> {
+    apkeep::judge(out, package).map_err(|j| match j {
+        Judged::NotAvailable => Failure::NotAvailable(package.to_owned()),
+        Judged::LoginRefused => Failure::TokenRejected,
+        Judged::GoogleTerms => Failure::GoogleTerms,
+        Judged::Network => {
+            Failure::Network("Google Play or the network reported an error for this app".to_owned())
+        }
+        Judged::Garbage => {
+            let _ = secrets;
+            Failure::Garbage
+        }
+    })
+}
+
+/// The whole job: one row per package, one after another.
+// gui-worker: runs processes
+pub fn run_job(env: &PlayEnv, req: &Request, cancel: &Cancel, emit: &mut dyn FnMut(PlayEv)) {
+    emit(PlayEv::Rows(req.packages.clone()));
+    let mut state = State::load(&env.state_file);
+    let (mut ok, mut failed) = (0, 0);
+    for (i, pkg) in req.packages.iter().enumerate() {
+        if cancel.is_cancelled() {
+            emit(PlayEv::Row(i, RowState::Cancelled));
+            continue;
+        }
+        emit(PlayEv::Row(
+            i,
+            RowState::Running("fetching from Google Play".into()),
+        ));
+        let r = fetch_one(env, &mut state, req, pkg, cancel, emit);
+        let row = match r {
+            Ok(f) => {
+                ok += 1;
+                emit(PlayEv::Log(format!("{pkg}: saved to {}", f.dir.display())));
+                RowState::Done {
+                    dir: f.dir,
+                    note: f.note,
+                }
+            }
+            Err(Failure::Cancelled) => RowState::Cancelled,
+            Err(e) => {
+                failed += 1;
+                emit(PlayEv::Log(format!("{pkg}: {}", e.text())));
+                RowState::Failed(e)
+            }
+        };
+        emit(PlayEv::Row(i, row));
+    }
+    emit(PlayEv::Done(if cancel.is_cancelled() {
+        format!("Cancelled. {ok} fetched, {failed} failed.")
+    } else {
+        format!("{ok} fetched, {failed} failed.")
+    }));
+}
+
+/// Signs in: an AAS token is kept as it is; the one-time cookie is traded
+/// for one first.
+// gui-worker: runs a process and the keyring
+pub fn sign_in(
+    env: &PlayEnv,
+    email: &str,
+    token: &Secret,
+    cancel: &Cancel,
+) -> Result<Where, Failure> {
+    let email = playacct::check_email(email).map_err(|e| Failure::Destination(e))?;
+    let kind = playacct::token_kind(token.expose()).map_err(Failure::Destination)?;
+    let state = State::load(&env.state_file);
+    if let Some(d) = &state.damaged {
+        return Err(Failure::StateDamaged(d.clone()));
+    }
+    if !state.terms_accepted(&env.tool.pin.version) {
+        return Err(Failure::TermsNotAccepted);
+    }
+    let aas = match kind {
+        TokenKind::Aas => token.expose().trim().to_owned(),
+        TokenKind::Cookie => {
+            ready(env, &state)?;
+            let scratch = std::env::temp_dir().join(format!(
+                "buddy-apkeep-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            private_dir(&scratch).map_err(|e| Failure::Destination(e.to_string()))?;
+            let _s = Staging(scratch.clone());
+            let home = scratch.join("home");
+            private_dir(&home).map_err(|e| Failure::Destination(e.to_string()))?;
+            let prep = apkeep::prepare(&env.tool)?;
+            // (the one place a secret is on a command line: apkeep reads
+            // --oauth-token from nowhere else; see docs/FETCH_APK_PLAY.md)
+            let out = apkeep::run(
+                &prep,
+                RunSpec {
+                    args: vec![
+                        "-e".into(),
+                        email.clone(),
+                        "--oauth-token".into(),
+                        token.expose().trim().to_owned(),
+                    ],
+                    env: apkeep::minimal_env(&home),
+                    cwd: &scratch,
+                    stdin: Vec::new(),
+                    timeout: env.exchange_timeout,
+                },
+                cancel,
+                &mut || {},
+                Some(&|so_far: &str| apkeep::find_aas(so_far).is_some()),
+            )
+            .map_err(map_run_error)?;
+            apkeep::find_aas(&format!("{}\n{}", out.stdout, out.stderr))
+                .ok_or(Failure::ExchangeFailed)?
+        }
+    };
+    env.accounts
+        .sign_in(&email, &aas)
+        .map_err(Failure::Destination)
+}
+
+// ------------------------------------------------------------------ workers
+
+fn send(jobs: &Jobs, id: u64, ev: PlayEv) {
+    jobs.send(Event::Play { id, ev }, None);
+}
+
+/// The status page's facts, on a worker.
+pub fn start_status(jobs: &Jobs, env: PlayEnv, id: u64) {
+    jobs.spawn("play-status", move |jobs| {
+        send(jobs, id, PlayEv::Status(Box::new(status(&env))));
+    });
+}
+
+/// The fetch job.
+pub fn start_fetch(jobs: &Jobs, env: PlayEnv, id: u64, req: Request, cancel: Cancel) {
+    jobs.spawn("play-fetch", move |jobs| {
+        let mut emit = |ev: PlayEv| send(jobs, id, ev);
+        run_job(&env, &req, &cancel, &mut emit);
+        send(jobs, id, PlayEv::Status(Box::new(status(&env))));
+    });
+}
+
+/// The tool's install (call only after the user confirmed the download).
+pub fn start_install(jobs: &Jobs, env: PlayEnv, id: u64, cancel: Cancel) {
+    jobs.spawn("play-install", move |jobs| {
+        let mut last = 0u64;
+        let r = apkeep::install(&env.tool, &*env.http, &env.allowed, &cancel, &mut |d, t| {
+            if d == t || d >= last + (256 << 10) {
+                last = d;
+                send(jobs, id, PlayEv::ToolProgress(d, t));
+            }
+        });
+        send(
+            jobs,
+            id,
+            PlayEv::ToolInstalled(r.map(|_| ()).map_err(Failure::from)),
+        );
+        send(jobs, id, PlayEv::Status(Box::new(status(&env))));
+    });
+}
+
+/// Signs in on a worker; the token is wiped when the job ends.
+pub fn start_sign_in(
+    jobs: &Jobs,
+    env: PlayEnv,
+    id: u64,
+    email: String,
+    token: Secret,
+    cancel: Cancel,
+) {
+    jobs.spawn("play-signin", move |jobs| {
+        let r = sign_in(&env, &email, &token, &cancel);
+        drop(token);
+        send(jobs, id, PlayEv::SignedIn(r));
+        send(jobs, id, PlayEv::Status(Box::new(status(&env))));
+    });
+}
+
+pub fn start_sign_out(jobs: &Jobs, env: PlayEnv, id: u64) {
+    jobs.spawn("play-signout", move |jobs| {
+        send(jobs, id, PlayEv::SignedOut(env.accounts.sign_out()));
+        send(jobs, id, PlayEv::Status(Box::new(status(&env))));
+    });
+}
+
+pub fn start_accept_terms(jobs: &Jobs, env: PlayEnv, id: u64) {
+    jobs.spawn("play-terms", move |jobs| {
+        let mut st = State::load(&env.state_file);
+        send(
+            jobs,
+            id,
+            PlayEv::TermsAccepted(st.accept_terms(&env.tool.pin.version)),
+        );
+        send(jobs, id, PlayEv::Status(Box::new(status(&env))));
+    });
+}
+
+/// Reads the connected phone's device profile (no tap, nothing installed).
+pub fn start_probe(jobs: &Jobs, dev: Device, serial: String, id: u64) {
+    jobs.spawn("play-probe", move |jobs| {
+        let result = probe_phone(&dev);
+        send(jobs, id, PlayEv::Phone { serial, result });
+    });
+}

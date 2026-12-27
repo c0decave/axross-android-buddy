@@ -46,6 +46,9 @@ pub struct AppsPane {
     pub list: Vec<Package>,
     /// "App shell (run-as)" asked for this app: the Shell tab opens it.
     pub shell_for: Option<String>,
+    /// "Fetch APK…" was pressed: the page of that name opens (it needs no
+    /// phone: Google Play is reached from this computer).
+    pub want_fetch: bool,
     loading_since: Option<Instant>,
     error: Option<String>,
     filter: String,
@@ -89,8 +92,6 @@ pub struct AppsPane {
     /// Privacy mode (App::sync_privacy): the recent folders are neither
     /// shown nor kept (review 0.2.1 L5).
     pub privacy: bool,
-    /// "Fetch APK…" (src/fetchapk.rs): its window and the leftover question.
-    pub fetch: super::fetch::FetchPane,
 }
 
 /// A job on several apps, as the Apps tab shows it: a row per app.
@@ -1305,7 +1306,6 @@ impl AppsPane {
             self.load(jobs, key, dev);
         }
         self.picker_ui(&ui.ctx().clone(), jobs, key, dev);
-        self.fetch.ui(&ui.ctx().clone(), jobs, key, dev);
         if let Some(a) = self.pending_ask.take() {
             *ask = Some(a);
         }
@@ -1333,10 +1333,10 @@ impl AppsPane {
             }
             if ui
                 .button("Fetch APK…")
-                .on_hover_text("Take an app that is not installed from Google Play through this phone and save its APK files here - the app is not started and does not stay on the phone")
+                .on_hover_text("Take an app straight from Google Play and save its APK files on this computer - no phone is used, nothing is installed on one")
                 .clicked()
             {
-                self.fetch.open(pc_folder);
+                self.want_fetch = true;
             }
             let l = ui.label("or its path:");
             ui.add(

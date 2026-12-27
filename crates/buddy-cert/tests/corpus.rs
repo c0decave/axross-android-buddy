@@ -38,12 +38,22 @@ fn real_apks_verify_and_a_flipped_byte_does_not() {
         let f = std::fs::File::open(p).unwrap();
         match buddy_cert::apk::verify_file(f) {
             Ok(s) => {
-                eprintln!("ok   {name}: v{} {}", s.scheme, s.cert_sha256.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                eprintln!(
+                    "ok   {name}: v{} {}",
+                    s.scheme,
+                    s.cert_sha256
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect::<String>()
+                );
                 // (a byte flipped in the first entry's data)
                 let mut b = std::fs::read(p).unwrap();
                 if b.len() > 200 {
                     b[100] ^= 0x01;
-                    assert!(buddy_cert::apk::verify(&b).is_err(), "{name}: flipped byte accepted");
+                    assert!(
+                        buddy_cert::apk::verify(&b).is_err(),
+                        "{name}: flipped byte accepted"
+                    );
                 }
             }
             // (k9mail's test APK is signed with an RSA-1024 key: refused as a

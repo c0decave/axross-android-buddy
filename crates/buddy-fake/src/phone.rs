@@ -174,8 +174,6 @@ pub struct Phone {
     pub rssi: Option<i32>,
     /// The lock screen (None: `input` is only recorded, as before).
     pub keyguard: Option<crate::FakeKeyguard>,
-    /// The Play Store's screen and downloads (crate::play), when faked.
-    pub play: Option<crate::play::FakePlay>,
     /// `installerPackageName` of apps installed by a store (package ->
     /// installer), as `dumpsys package` says.
     pub installers: BTreeMap<String, String>,
@@ -567,7 +565,6 @@ impl Phone {
             sync_open: 0,
             sync_peak: 0,
             keyguard: None,
-            play: None,
             installers: BTreeMap::new(),
             install_times: BTreeMap::new(),
             secure_settings: BTreeMap::new(),

@@ -1,48 +1,45 @@
-//! Apps tab, "Fetch APK…": the window of src/fetchapk.rs - a package name
-//! or Play link per line (validated as typed), the folder the export goes
-//! to, the `.apks` option, what will happen on the phone, the job's rows,
-//! its log, Cancel - and, at the start of a phone's session, the question
-//! about what an interrupted earlier run left on it.
+//! "Fetch APK" - a page of its own ("this computer": no phone needed):
+//! the setup (terms, apkeep, the Google account), the packages to fetch,
+//! the device profile, the rows of the job with Cancel, and for every
+//! failure the next step as a button (src/nextstep.rs).
 //!
-//! Everything that touches the phone or a file runs on a worker
-//! (fetchapk::start*); this file draws and keeps the events.
+//! Everything that touches the network, a file, the keyring or a process
+//! runs on a worker (src/fetchapk.rs); this file draws and keeps the
+//! events. The token typed in is moved into a `Secret` the moment Sign in
+//! is pressed, the field is emptied and its editing state dropped; the
+//! page never shows it again.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use buddy_adb::Cancel;
 use buddy_device::Device;
 use egui::RichText;
 
-use crate::appbatch::RowState;
-use crate::fetchapk::{self, FetchEv, Pending, Request, Timing};
+use crate::apkeep::{self, ToolState, Unsupported};
+use crate::fetchapk::{self, Abi, Failure, PlayEnv, PlayEv, Profile, Request, RowState, Status};
 use crate::jobs::{DeviceKey, Jobs};
-use crate::playstore;
+use crate::nextstep::Next;
+use crate::playacct::{self, Where};
+use crate::secret::Secret;
 
-/// The window's title: a visible Beta label.
-pub const TITLE: &str = "Fetch APK (Beta)";
+pub const TITLE: &str = "Fetch APK";
 
-/// The one sentence under the title.
-pub const BETA_NOTE: &str = "BETA: the Play Store page rules are unverified on real phones; buddy asks you to tap Install yourself whenever it is unsure.";
+/// What the page asks its caller to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PageOut {
+    /// The Apps tab (its Export APK takes an app that is on a phone).
+    GoApps,
+}
 
-/// A job as the window shows it.
+/// A job as the page shows it.
 pub struct Run {
     pub id: u64,
     pub rows: Vec<(String, RowState)>,
     pub log: Vec<String>,
-    pub progress: Option<u8>,
+    pub bytes: u64,
     pub cancel: Cancel,
     pub summary: Option<String>,
-    /// The user is asked to tap Install on the phone (why).
-    pub manual: Option<String>,
-    /// Apps that are on the phone already: "Export APK" is offered.
-    pub installed: Vec<String>,
-    /// Apps whose job ended on a screen buddy would not press: "continue
-    /// anyway, I tap myself" is offered (buddy taps nothing then).
-    pub can_continue: Vec<String>,
-    /// Packages the store installed during the fetch besides the requested
-    /// one: kept on the phone; Remove / Keep is offered for each.
-    pub strays: Vec<Pending>,
-    pub export_only: bool,
 }
 
 impl Run {
@@ -51,26 +48,92 @@ impl Run {
     }
 }
 
-#[derive(Default)]
-pub struct FetchPane {
-    /// The pending journal's file (set when the phone opens).
-    pub journal: Option<PathBuf>,
-    pub open: bool,
+struct Install {
+    id: u64,
+    cancel: Cancel,
+    done: u64,
+    total: u64,
+}
+
+/// What a button of a failure's banner does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Act {
+    AskInstall,
+    Focus(&'static str),
+    GoApps,
+    AcceptSigner(String, String),
+    Refetch,
+}
+
+pub struct PlayPane {
+    /// The environment of the jobs (a test sets one; else made on first use).
+    pub env: Option<PlayEnv>,
+    pub status: Option<Status>,
+    status_asked: bool,
+    // setup
+    terms_box: bool,
+    confirm_install: bool,
+    install: Option<Install>,
+    email: String,
+    token: String,
+    token_gen: u32,
+    signin: Option<u64>,
+    signin_cancel: Option<Cancel>,
+    /// The last thing the setup said: (text, is an error).
+    pub note: Option<(String, bool)>,
+    // fetch
     input: String,
     dest: String,
-    zip: bool,
-    /// Debug: save the screen dumps, redacted, below the export folder.
-    debug: bool,
+    splits: bool,
+    library_ok: bool,
+    google_terms: bool,
+    use_phone: bool,
+    abi: Abi,
+    locale: String,
+    timezone: String,
+    /// What the connected phone suggested: (its serial, the profile).
+    pub phone: Option<(String, Profile)>,
+    probe_asked: Option<String>,
+    probe_error: Option<String>,
     pub run: Option<Run>,
-    /// What an earlier run left on this phone.
-    pub leftovers: Vec<Pending>,
-    /// The answer to the last leftover question: (text, is an error).
-    pub leftover_note: Option<(String, bool)>,
-    /// Leftover questions being answered (a worker is on them).
-    busy: Vec<String>,
-    /// Leftovers the phone says look like a different install (package ->
-    /// why): removing them takes the second, separate question.
-    different: Vec<(String, String)>,
+    /// Signers the user accepted for the next fetch of a package.
+    accepted: BTreeMap<String, String>,
+    /// The packages of the last request (for "fetch again").
+    last: Vec<String>,
+}
+
+impl Default for PlayPane {
+    fn default() -> PlayPane {
+        PlayPane {
+            env: None,
+            status: None,
+            status_asked: false,
+            terms_box: false,
+            confirm_install: false,
+            install: None,
+            email: String::new(),
+            token: String::new(),
+            token_gen: 0,
+            signin: None,
+            signin_cancel: None,
+            note: None,
+            input: String::new(),
+            dest: String::new(),
+            splits: true,
+            library_ok: false,
+            google_terms: false,
+            use_phone: true,
+            abi: Abi::Arm64,
+            locale: "en_US".into(),
+            timezone: "UTC".into(),
+            phone: None,
+            probe_asked: None,
+            probe_error: None,
+            run: None,
+            accepted: BTreeMap::new(),
+            last: Vec::new(),
+        }
+    }
 }
 
 /// The packages the field names, or the first line's problem.
@@ -80,7 +143,7 @@ pub fn parse_input(text: &str) -> Result<Vec<String>, String> {
         if l.trim().is_empty() {
             continue;
         }
-        let p = playstore::parse_target(l).map_err(|e| format!("Line {}: {e}", n + 1))?;
+        let p = playacct::parse_target(l).map_err(|e| format!("Line {}: {e}", n + 1))?;
         if !out.contains(&p) {
             out.push(p);
         }
@@ -94,210 +157,413 @@ pub fn parse_input(text: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-impl FetchPane {
-    /// Opens the window (the folder it exports to: `folder` at first).
-    pub fn open(&mut self, folder: &Path) {
-        if self.dest.is_empty() {
-            self.dest = folder.display().to_string();
-        }
-        self.open = true;
-    }
+fn button_for(next: &Next) -> Option<(&'static str, Act)> {
+    Some(match next {
+        Next::InstallTool => ("Install tool…", Act::AskInstall),
+        Next::SignIn => ("Sign in…", Act::Focus("signin")),
+        Next::AcceptTerms => ("Read the terms", Act::Focus("terms")),
+        Next::ExportFromPhone => ("Export from phone", Act::GoApps),
+        Next::Retry => ("Fetch again", Act::Refetch),
+        Next::AcceptSigner | Next::Fix(_) | Next::Outside(_) => return None,
+    })
+}
 
+impl PlayPane {
     /// The fields as typed (the tests).
-    pub fn set_fields(&mut self, input: &str, dest: &str, zip: bool) {
+    pub fn set_fields(&mut self, input: &str, dest: &str) {
         self.input = input.to_owned();
         self.dest = dest.to_owned();
-        self.zip = zip;
+    }
+
+    pub fn set_sign_in_fields(&mut self, email: &str, token: &str) {
+        self.email = email.to_owned();
+        self.token = token.to_owned();
+    }
+
+    pub fn set_library_ok(&mut self, on: bool) {
+        self.library_ok = on;
+    }
+
+    pub fn busy(&self) -> bool {
+        self.run.as_ref().is_some_and(Run::running)
+            || self.install.is_some()
+            || self.signin.is_some()
     }
 
     /// A job's event.
-    pub fn event(&mut self, id: u64, ev: FetchEv) {
-        let Some(r) = self.run.as_mut().filter(|r| r.id == id) else {
-            return;
-        };
+    pub fn event(&mut self, id: u64, ev: PlayEv) {
         match ev {
-            FetchEv::Rows(names) => {
-                r.rows = names.into_iter().map(|n| (n, RowState::Waiting)).collect();
+            PlayEv::Status(s) => {
+                self.status = Some(*s);
             }
-            FetchEv::Row(i, st) => {
-                if let Some(x) = r.rows.get_mut(i) {
-                    x.1 = st;
-                }
-                // (the user's own tap is over once the row moves on)
-                if r.rows
-                    .iter()
-                    .all(|x| !matches!(&x.1, RowState::Running(w) if w.contains("your tap")))
-                {
-                    r.manual = None;
+            PlayEv::ToolProgress(d, t) => {
+                if let Some(i) = self.install.as_mut().filter(|i| i.id == id) {
+                    i.done = d;
+                    i.total = t;
                 }
             }
-            FetchEv::Log(l) => {
-                if r.log.len() >= 500 {
-                    r.log.remove(0);
-                }
-                r.log.push(l);
-            }
-            FetchEv::Progress(p) => r.progress = p,
-            FetchEv::Manual(why) => r.manual = Some(why),
-            FetchEv::Installed(p) => {
-                if !r.installed.contains(&p) {
-                    r.installed.push(p);
-                }
-            }
-            FetchEv::CanContinue(p) => {
-                if !r.can_continue.contains(&p) {
-                    r.can_continue.push(p);
+            PlayEv::ToolInstalled(r) => {
+                if self.install.as_ref().is_some_and(|i| i.id == id) {
+                    self.install = None;
+                    self.note = Some(match r {
+                        Ok(()) => (
+                            "apkeep is installed and checked against its pin.".into(),
+                            false,
+                        ),
+                        Err(Failure::Cancelled) => ("The download was cancelled.".into(), false),
+                        Err(f) => (f.text(), true),
+                    });
                 }
             }
-            FetchEv::Stray(p) => {
-                if !r.strays.iter().any(|q| q.package == p.package) {
-                    r.strays.push(p);
+            PlayEv::SignedIn(r) => {
+                if self.signin == Some(id) {
+                    self.signin = None;
+                    self.signin_cancel = None;
+                    self.note = Some(match r {
+                        Ok(Where::Keyring(k)) => (
+                            format!("Signed in. The token is kept in the system keyring ({k})."),
+                            false,
+                        ),
+                        Ok(Where::Session(why)) => (
+                            format!(
+                                "Signed in, but there is no usable keyring ({why}): the token is kept in memory until buddy ends."
+                            ),
+                            false,
+                        ),
+                        Err(Failure::Cancelled) => ("Sign-in cancelled.".into(), false),
+                        Err(f) => (f.text(), true),
+                    });
                 }
             }
-            FetchEv::Done(s) => {
-                r.summary = Some(s);
-                r.manual = None;
-                r.progress = None;
+            PlayEv::SignedOut(r) => {
+                self.note = Some(match r {
+                    Ok(()) => (
+                        "Signed out: the token and the address are deleted.".into(),
+                        false,
+                    ),
+                    Err(e) => (
+                        format!(
+                            "The keyring would not delete the token: {e}. Remove the entry \"axross-android-buddy\" in your keyring manager."
+                        ),
+                        true,
+                    ),
+                });
+            }
+            PlayEv::TermsAccepted(r) => {
+                if let Err(e) = r {
+                    self.note = Some((format!("The answer could not be saved: {e}"), true));
+                }
+            }
+            PlayEv::Phone { serial, result } => match result {
+                Ok(p) => {
+                    self.probe_error = None;
+                    self.phone = Some((serial, p));
+                }
+                Err(e) => self.probe_error = Some(e),
+            },
+            ev => {
+                let Some(r) = self.run.as_mut().filter(|r| r.id == id) else {
+                    return;
+                };
+                match ev {
+                    PlayEv::Rows(names) => {
+                        r.rows = names.into_iter().map(|n| (n, RowState::Waiting)).collect();
+                    }
+                    PlayEv::Row(i, st) => {
+                        if let Some(x) = r.rows.get_mut(i) {
+                            x.1 = st;
+                        }
+                    }
+                    PlayEv::Log(l) => {
+                        if r.log.len() >= 500 {
+                            r.log.remove(0);
+                        }
+                        r.log.push(l);
+                    }
+                    PlayEv::Progress(b) => r.bytes = b,
+                    PlayEv::Done(s) => r.summary = Some(s),
+                    _ => {}
+                }
             }
         }
     }
 
-    pub fn leftovers_found(&mut self, found: Vec<Pending>, warning: Option<String>) {
-        if let Some(w) = warning {
-            self.leftover_note = Some((w, true));
-        }
-        for p in found {
-            if !self.leftovers.iter().any(|q| {
-                q.package == p.package && q.serial == p.serial && q.android_id == p.android_id
-            }) {
-                self.leftovers.push(p);
-            }
-        }
-    }
-
-    pub fn leftover_done(&mut self, package: &str, result: Result<String, String>) {
-        self.busy.retain(|b| b != package);
-        self.different.retain(|(p, _)| p != package);
-        if result.is_ok() {
-            self.leftovers.retain(|p| p.package != package);
-            if let Some(r) = self.run.as_mut() {
-                r.strays.retain(|p| p.package != package);
-            }
-        } else if let Err(e) = &result
-            && (e.starts_with(fetchapk::DIFFERENT_INSTALL)
-                || e.starts_with(fetchapk::IDENTITY_UNCONFIRMED))
-        {
-            self.different.push((package.to_owned(), e.clone()));
-        }
-        self.leftover_note = Some(match result {
-            Ok(t) => (t, false),
-            Err(e) => (e, true),
-        });
-    }
-
-    /// Stops a running job (the window's Cancel; the tests).
+    /// Stops what runs (the page's Cancel; the tests).
     pub fn cancel(&self) {
         if let Some(r) = self.run.as_ref().filter(|r| r.running()) {
             r.cancel.cancel();
         }
+        if let Some(i) = &self.install {
+            i.cancel.cancel();
+        }
+        if let Some(c) = &self.signin_cancel {
+            c.cancel();
+        }
     }
 
-    fn start(
-        &mut self,
-        jobs: &Jobs,
-        key: &DeviceKey,
-        dev: &Device,
-        pkgs: Vec<String>,
-        export_only: bool,
-        manual_only: bool,
-    ) {
-        let Some(journal) = self.journal.clone() else {
-            return;
-        };
+    fn profile(&self) -> Profile {
+        match (&self.phone, self.use_phone) {
+            (Some((_, p)), true) => p.clone(),
+            _ => Profile {
+                abi: self.abi,
+                locale: self.locale.clone(),
+                timezone: self.timezone.clone(),
+                hint: None,
+            },
+        }
+    }
+
+    fn start_fetch(&mut self, jobs: &Jobs, packages: Vec<String>) {
+        let Some(env) = self.env.clone() else { return };
         let id = crate::jobs::worker_id();
         let cancel = Cancel::new();
         self.run = Some(Run {
             id,
-            rows: pkgs
+            rows: packages
                 .iter()
                 .map(|p| (p.clone(), RowState::Waiting))
                 .collect(),
             log: Vec::new(),
-            progress: None,
+            bytes: 0,
             cancel: cancel.clone(),
             summary: None,
-            manual: None,
-            installed: Vec::new(),
-            can_continue: Vec::new(),
-            strays: Vec::new(),
-            export_only,
         });
-        let req = Request {
-            serial: key.serial.clone(),
-            packages: pkgs,
-            dest: PathBuf::from(self.dest.trim()),
-            zip: self.zip,
-            journal,
-            timing: Timing::default(),
-            manual_fallback: true,
-            manual_only,
-            debug_dumps: self
-                .debug
-                .then(|| PathBuf::from(self.dest.trim()).join("buddy-fetch-debug")),
-        };
-        fetchapk::start(jobs, key.clone(), dev.clone(), id, req, cancel, export_only);
+        self.last = packages.clone();
+        let mut req = Request::new(packages, PathBuf::from(self.dest.trim()));
+        req.profile = self.profile();
+        req.splits = self.splits;
+        req.library_ok = self.library_ok;
+        req.accept_google_terms = self.google_terms;
+        req.accept_signers = self.accepted.clone();
+        fetchapk::start_fetch(jobs, env, id, req, cancel);
     }
 
-    /// The window, and the leftover question.
-    pub fn ui(&mut self, ctx: &egui::Context, jobs: &Jobs, key: &DeviceKey, dev: &Device) {
-        if !self.open {
-            return;
+    /// The page. `phone` is a connected, opened phone (its profile is read
+    /// once, read-only); `folder` the default destination.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        jobs: &Jobs,
+        state_file: &Path,
+        phone: Option<(&DeviceKey, &Device)>,
+        folder: &Path,
+    ) -> Option<PageOut> {
+        let pal = crate::theme::palette(ui.ctx());
+        if self.env.is_none() {
+            self.env = Some(PlayEnv::system(state_file.to_owned()));
         }
-        let pal = crate::theme::palette(ctx);
-        let mut open = true;
-        let mut go: Option<(Vec<String>, bool, bool)> = None;
-        let mut settle: Option<(Pending, fetchapk::Settle)> = None;
-        egui::Window::new(TITLE)
-            .id(egui::Id::unique("fetch-apk"))
-            .open(&mut open)
-            .default_size([640.0, 560.0])
-            .collapsible(false)
-            .show(ctx, |ui| {
-              egui::ScrollArea::vertical().id_salt("fetch-window").auto_shrink([false, true]).show(ui, |ui| {
-                let busy = self.run.as_ref().is_some_and(Run::running);
+        if self.dest.is_empty() {
+            self.dest = folder.display().to_string();
+        }
+        if !self.status_asked {
+            self.status_asked = true;
+            if let Some(env) = self.env.clone() {
+                fetchapk::start_status(jobs, env, crate::jobs::worker_id());
+            }
+        }
+        // (a connected phone: its profile, read once; nothing is tapped)
+        if let Some((k, dev)) = phone
+            && self.probe_asked.as_deref() != Some(k.serial.as_str())
+        {
+            self.probe_asked = Some(k.serial.clone());
+            fetchapk::start_probe(
+                jobs,
+                dev.clone(),
+                k.serial.clone(),
+                crate::jobs::worker_id(),
+            );
+        }
+        if phone.is_none() && self.phone.is_some() {
+            self.phone = None;
+            self.probe_asked = None;
+        }
+        let mut out: Option<PageOut> = None;
+        let mut act: Option<Act> = None;
+        let mut go = false;
+        let mut accept_terms = false;
+        let mut sign_in = false;
+        let mut sign_out = false;
+        let mut install_yes = false;
+        let busy = self.busy();
+        let st = self.status.clone();
+        egui::ScrollArea::vertical()
+            .id_salt("fetch-page")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(BETA_NOTE).small().strong().color(pal.warn),
+                        RichText::new("Takes an app straight from Google Play and saves its APK files on this computer. No phone is needed, nothing is installed or tapped on one. Only free apps, or apps the account already owns.")
+                            .color(pal.ink_2),
                     )
                     .wrap(),
                 );
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(
-                            "Takes an app that is NOT on the phone from Google Play through the connected phone and saves its APK files on this computer. The app is never started and does not stay on the phone.",
-                        )
-                        .color(pal.ink_2),
-                    )
-                    .wrap(),
-                );
-                // (closed: the results below must stay in view; the Beta note and
-                // the one-line description above are always shown)
-                egui::CollapsingHeader::new("What happens on the phone (read this first)")
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        for l in [
-                            "1. Buddy checks that the phone is unlocked (it never unlocks it), the Play Store is there and the app is not installed.",
-                            "2. The Play Store opens on the app's page; buddy proves it is that app's page and presses its free Install button, only when it can prove it - never a price, update, sign-in, age or payment button.",
-                            "3. The download is waited for, even if the screen locks meanwhile. If the page is not recognised you tap Install yourself and buddy goes on.",
-                            "4. The APKs (base and splits) are copied here and checked, then the app is uninstalled and the phone goes back to the home screen.",
-                            "Buddy never launches the app (Android keeps a freshly installed app in the stopped state until something starts it). Free or already-owned apps only.",
-                            "On your Google account the install shows up in the library and the install history, and Play Protect may scan the app. If you Cancel, or something goes wrong, buddy force-stops the Play Store - that also ends any other download or update running in it. You are responsible for the store's terms.",
-                            "The screen tables (button words, ids) are NOT verified against real phones yet. Buddy taps only a button it can prove is the requested app's own Install; whenever it cannot, it taps nothing and asks you to tap Install yourself.",
-                        ] {
-                            ui.add(egui::Label::new(RichText::new(l).small().color(pal.muted)).wrap());
+                ui.add_space(6.0);
+                // ---------------------------------------------------- setup
+                let terms_ok = st.as_ref().is_some_and(|s| s.terms);
+                let tool_state = st.as_ref().map(|s| s.tool.clone());
+                if let Some(s) = &st
+                    && let Some(d) = &s.damaged
+                {
+                    super::error_label(ui, &format!("The signer pins' file is damaged: {d}"));
+                }
+                // 1. terms
+                super::kit::group_frame(ui).show(ui, |ui| {
+                    ui.label(RichText::new("1. Terms of use").strong());
+                    if terms_ok {
+                        ui.label(RichText::new("Accepted for this version of apkeep.").small().color(pal.ok));
+                    } else {
+                        ui.add(egui::Label::new(RichText::new(playacct::TERMS).color(pal.warn)).wrap());
+                        ui.checkbox(&mut self.terms_box, "I understand and use a separate account");
+                        if ui
+                            .add_enabled(self.terms_box && st.is_some(), egui::Button::new("Accept"))
+                            .clicked()
+                        {
+                            accept_terms = true;
                         }
-                    });
-                ui.add_space(4.0);
+                    }
+                });
+                // 2. the tool
+                super::kit::group_frame(ui).show(ui, |ui| {
+                    ui.label(RichText::new("2. The tool").strong());
+                    match &tool_state {
+                        None => {
+                            ui.label(RichText::new("Looking…").small().color(pal.muted));
+                        }
+                        Some(ToolState::Ready) => {
+                            ui.label(RichText::new("apkeep 1.1.0 (EFF, MIT) is installed; it is checked against its pinned SHA-256 before every run.").small().color(pal.ok));
+                        }
+                        Some(ToolState::Unsupported(u)) => {
+                            let m = Failure::ToolUnsupported(u.clone()).msg();
+                            if let Some(i) = super::kit::banner(
+                                ui,
+                                super::kit::Banner::Warn,
+                                &m.line(),
+                                if *u == Unsupported::NoMacBuild || matches!(u, Unsupported::NoBuild(_)) {
+                                    &["Export from phone"]
+                                } else {
+                                    &[]
+                                },
+                                false,
+                            ) && i == 0
+                            {
+                                act = Some(Act::GoApps);
+                            }
+                        }
+                        Some(ToolState::NotInstalled) => {
+                            ui.label("apkeep, the program that talks to Google Play, is not installed. Buddy does not ship it: it is downloaded from its own GitHub release after you confirm, and checked against a pinned SHA-256.");
+                            if let Some(d) = st.as_ref().and_then(|s| s.download.clone()) {
+                                if self.confirm_install {
+                                    super::kit::group_frame(ui).show(ui, |ui| {
+                                        for (k, v) in [
+                                            ("Name", format!("{} {}", d.name, d.version)),
+                                            ("Licence", d.licence.clone()),
+                                            ("Size", format!("{:.1} MB", d.size as f64 / 1e6)),
+                                            ("From", d.url.clone()),
+                                            ("SHA-256", d.sha256.clone()),
+                                        ] {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(RichText::new(k).small().color(pal.muted));
+                                                ui.label(RichText::new(v).small().monospace());
+                                            });
+                                        }
+                                        ui.horizontal(|ui| {
+                                            if ui.add_enabled(!busy, egui::Button::new("Download and install")).clicked() {
+                                                install_yes = true;
+                                            }
+                                            if ui.button("Not now").clicked() {
+                                                self.confirm_install = false;
+                                            }
+                                        });
+                                    });
+                                } else if ui
+                                    .add_enabled(!busy && terms_ok, egui::Button::new("Install tool…"))
+                                    .on_hover_text("Shows what is downloaded first; nothing is fetched before you confirm")
+                                    .clicked()
+                                {
+                                    act = Some(Act::AskInstall);
+                                }
+                            }
+                            if !terms_ok {
+                                ui.label(RichText::new("Accept the terms (1) first.").small().color(pal.muted));
+                            }
+                        }
+                    }
+                    if let Some(i) = &self.install {
+                        let f = if i.total > 0 { i.done as f32 / i.total as f32 } else { 0.0 };
+                        ui.add(egui::ProgressBar::new(f).text(format!("download {:.0}%", f * 100.0)));
+                        if ui.button("Cancel").clicked() {
+                            i.cancel.cancel();
+                        }
+                    }
+                });
+                // 3. the account
+                super::kit::group_frame(ui).show(ui, |ui| {
+                    ui.label(RichText::new("3. Google account").strong());
+                    match st.as_ref().and_then(|s| s.account.clone()) {
+                        Some((who, wh)) => {
+                            ui.label(
+                                RichText::new(match &wh {
+                                    Where::Keyring(k) => format!("Signed in as {who}. The token is in the system keyring ({k})."),
+                                    Where::Session(_) => format!("Signed in as {who}. No usable keyring: the token is kept in memory until buddy ends."),
+                                })
+                                .color(pal.ok),
+                            );
+                            if ui.add_enabled(!busy, egui::Button::new("Sign out")).clicked() {
+                                sign_out = true;
+                            }
+                        }
+                        None => {
+                            if let Some(p) = st.as_ref().and_then(|s| s.account_problem.clone()) {
+                                super::error_label(ui, &format!("The keyring could not be read: {p}. Unlock it, then reopen this page."));
+                            }
+                            ui.add(egui::Label::new(RichText::new("Log in with an ordinary browser, on a SEPARATE account, at accounts.google.com/EmbeddedSetup. Open the developer tools, tab Network, take the last request to accounts.google.com, tab Cookies, and copy the value of the cookie oauth_token (it starts with oauth2_4/). Paste it here with the account's address. It works once and only for a short time; buddy trades it for the long-lived token and keeps only that, in the system keyring. Your password is never asked for. An AAS token (aas_et/...) you already have can be pasted instead.").small().color(pal.muted)).wrap());
+                            let note = st.as_ref().map(|s| s.exposure_note.clone()).unwrap_or_default();
+                            if !note.is_empty() {
+                                ui.add(egui::Label::new(RichText::new(note).small().color(pal.warn)).wrap());
+                            }
+                            let l = ui.label("Account address:");
+                            ui.add_enabled(
+                                !busy,
+                                egui::TextEdit::singleline(&mut self.email).desired_width(320.0),
+                            )
+                            .labelled_by(l.id);
+                            let l = ui.label("oauth_token cookie or AAS token:");
+                            let id = ui.make_persistent_id(("play-token", self.token_gen));
+                            ui.add_enabled(
+                                !busy,
+                                egui::TextEdit::singleline(&mut self.token)
+                                    .id(id)
+                                    .password(true)
+                                    .desired_width(320.0),
+                            )
+                            .labelled_by(l.id);
+                            let ready = !self.token.trim().is_empty() && !self.email.trim().is_empty();
+                            if ui
+                                .add_enabled(ready && !busy && terms_ok, egui::Button::new("Sign in"))
+                                .clicked()
+                            {
+                                sign_in = true;
+                            }
+                            if !terms_ok {
+                                ui.label(RichText::new("Accept the terms (1) first.").small().color(pal.muted));
+                            }
+                            if self.signin.is_some() {
+                                ui.label(RichText::new("Signing in…").small().color(pal.muted));
+                                if ui.button("Cancel").clicked()
+                                    && let Some(c) = &self.signin_cancel
+                                {
+                                    c.cancel();
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some((t, bad)) = &self.note {
+                    ui.add(egui::Label::new(RichText::new(t).color(if *bad { pal.bad } else { pal.ok })).wrap());
+                }
+                ui.add_space(6.0);
+                // ---------------------------------------------- the fetch
                 let l = ui.label("Package names or Play links (one per line):");
                 ui.add_enabled(
                     !busy,
@@ -325,131 +591,138 @@ impl FetchPane {
                 }
                 ui.horizontal(|ui| {
                     let l = ui.label("Save to folder:");
-                    ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut self.dest).desired_width(360.0),
-                    )
-                    .labelled_by(l.id);
+                    ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.dest).desired_width(360.0))
+                        .labelled_by(l.id);
                 });
-                ui.add_enabled(!busy, egui::Checkbox::new(&mut self.zip, "Also one .apks file (a ZIP of all parts)"));
-                ui.add_enabled(
-                    !busy,
-                    egui::Checkbox::new(&mut self.debug, "Debug: save the structure of the store's screens in the folder (every text is replaced by <redacted>, except the store's button words; the home screen is never saved) - read the files before sending them"),
-                );
                 let dest_ok = !self.dest.trim().is_empty() && Path::new(self.dest.trim()).is_absolute();
                 if !dest_ok && !self.dest.trim().is_empty() {
                     super::error_label(ui, "The folder must be a full path.");
                 }
-                ui.horizontal(|ui| {
-                    let ready = parsed.is_ok() && dest_ok && !busy && self.journal.is_some();
-                    if ui
-                        .add_enabled(ready, egui::Button::new("Fetch"))
-                        .on_hover_text("Install through the Play Store on the phone, copy the APKs here, uninstall")
-                        .clicked()
-                        && let Ok(p) = &parsed
-                    {
-                        go = Some((p.clone(), false, false));
-                    }
-                    if busy {
-                        let stopping = self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled());
-                        if ui
-                            .add_enabled(!stopping, egui::Button::new("Cancel"))
-                            .on_hover_text("Stops, presses back to the home screen and removes the app if it got installed")
-                            .clicked()
-                        {
-                            self.cancel();
+                // the device profile
+                egui::CollapsingHeader::new("Device profile")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        if let Some((_, p)) = &self.phone {
+                            let h = p.hint.clone().unwrap_or_default();
+                            ui.checkbox(
+                                &mut self.use_phone,
+                                format!(
+                                    "Use the connected phone's profile: {}, Android SDK {}, {} dpi, {}",
+                                    p.abi.label(),
+                                    h.sdk.map_or("?".into(), |n| n.to_string()),
+                                    h.density.map_or("?".into(), |n| n.to_string()),
+                                    p.locale
+                                ),
+                            );
+                            ui.label(RichText::new("Read from the phone (read only). Google Play gets one of apkeep's preset profiles: the ABI, locale and time zone are applied; the SDK level and density are only recorded in info.json.").small().color(pal.muted));
+                        } else if let Some(e) = &self.probe_error {
+                            ui.label(RichText::new(format!("The phone's profile could not be read ({e}); choose it here.")).small().color(pal.warn));
+                        } else {
+                            ui.label(RichText::new("No phone connected: choose the profile here (a phone, when connected, suggests it).").small().color(pal.muted));
                         }
-                        if stopping {
-                            ui.label(RichText::new("cancelling - cleaning up the phone…").small().color(pal.muted));
+                        let from_phone = self.phone.is_some() && self.use_phone;
+                        ui.add_enabled_ui(!from_phone && !busy, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("ABI:");
+                                ui.selectable_value(&mut self.abi, Abi::Arm64, "arm64-v8a");
+                                ui.selectable_value(&mut self.abi, Abi::X86_64, "x86_64");
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Locale:");
+                                ui.add(egui::TextEdit::singleline(&mut self.locale).desired_width(80.0));
+                                ui.label("Time zone:");
+                                ui.add(egui::TextEdit::singleline(&mut self.timezone).desired_width(160.0));
+                            });
+                        });
+                        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.splits, "Also the split APKs Google Play lists for the profile"));
+                        ui.add_enabled(!busy, egui::Checkbox::new(&mut self.google_terms, "Accept Google's Terms of Service for the account (apkeep --accept-tos), if Google asks"));
+                    });
+                ui.add_enabled(
+                    !busy,
+                    egui::Checkbox::new(
+                        &mut self.library_ok,
+                        "I know that a free app fetched from Google Play is added to this account's Google Play library",
+                    ),
+                );
+                ui.horizontal(|ui| {
+                    let ready_setup = terms_ok && matches!(tool_state, Some(ToolState::Ready)) && st.as_ref().is_some_and(|s| s.account.is_some());
+                    let ready = parsed.is_ok() && dest_ok && !busy && ready_setup && self.library_ok;
+                    let b = ui.add_enabled(ready, egui::Button::new("Fetch"));
+                    if b.clicked() {
+                        go = true;
+                    }
+                    if !ready_setup && st.is_some() {
+                        ui.label(RichText::new("Finish the setup above first (terms, tool, account).").small().color(pal.muted));
+                    } else if !self.library_ok {
+                        ui.label(RichText::new("Tick the library box to fetch.").small().color(pal.muted));
+                    }
+                    if self.run.as_ref().is_some_and(Run::running) {
+                        let stopping = self.run.as_ref().is_some_and(|r| r.cancel.is_cancelled());
+                        if ui.add_enabled(!stopping, egui::Button::new("Cancel")).on_hover_text("Stops the download and deletes what it wrote so far").clicked() {
+                            self.cancel();
                         }
                     }
                 });
+                // ------------------------------------------------ results
                 if let Some(r) = &self.run {
                     ui.separator();
-                    if let Some(why) = &r.manual {
-                        super::kit::group_frame(ui).show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(format!(
-                                        "Please tap Install on the phone yourself: {why}. Buddy taps nothing now and goes on when the app appears."
-                                    ))
-                                    .color(pal.warn),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    }
-                    for (name, st) in &r.rows {
-                        let (word, c) = match st {
-                            RowState::Waiting => ("waiting".to_owned(), pal.muted),
-                            RowState::Running(w) => (format!("{w}…"), pal.ink_2),
-                            RowState::Done(t) => (t.clone(), pal.ok),
-                            RowState::Asked => ("installed already: Export APK is offered".to_owned(), pal.warn),
-                            RowState::Failed(t) => (format!("failed: {t}"), pal.bad),
-                            RowState::Skipped(t) => (t.clone(), pal.muted),
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new(name).color(pal.ink));
-                            ui.label(RichText::new(word).small().color(c));
-                        });
-                    }
-                    if let Some(p) = r.progress {
-                        ui.add(egui::ProgressBar::new(f32::from(p) / 100.0).text(format!("download {p}%")));
-                    }
-                    for p in r.installed.clone() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("{p} is on the phone already."));
-                            if ui
-                                .add_enabled(!busy && dest_ok, egui::Button::new("Export APK"))
-                                .on_hover_text("A plain copy of its APKs: nothing is installed or uninstalled")
-                                .clicked()
-                            {
-                                go = Some((vec![p.clone()], true, false));
+                    for (name, row) in &r.rows {
+                        match row {
+                            RowState::Waiting => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(name).color(pal.ink));
+                                    ui.label(RichText::new("waiting").small().color(pal.muted));
+                                });
                             }
-                        });
-                    }
-                    for p in r.can_continue.clone() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("{p}: buddy would not press anything on this screen."));
-                            if ui
-                                .add_enabled(!busy && dest_ok, egui::Button::new("Continue anyway - I tap Install myself"))
-                                .on_hover_text("Buddy opens the page and taps nothing; you tap Install on the phone. If the app costs money, do not. Buddy goes on when the app appears, copies its APKs and removes it.")
-                                .clicked()
-                            {
-                                go = Some((vec![p.clone()], false, true));
+                            RowState::Running(w) => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(name).color(pal.ink));
+                                    ui.label(RichText::new(format!("{w}… {:.1} MB", r.bytes as f64 / 1e6)).small().color(pal.ink_2));
+                                });
                             }
-                        });
+                            RowState::Done { dir, note } => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(name).color(pal.ink));
+                                    ui.label(RichText::new(format!("saved to {} {note}", dir.display())).small().color(pal.ok));
+                                });
+                            }
+                            RowState::Cancelled => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(name).color(pal.ink));
+                                    ui.label(RichText::new("cancelled").small().color(pal.muted));
+                                });
+                            }
+                            RowState::Failed(f) => {
+                                ui.label(RichText::new(name).color(pal.ink));
+                                let m = f.msg();
+                                let (label, a) = match (&m.next, f) {
+                                    (Next::AcceptSigner, Failure::SignerUnknown { fingerprint })
+                                    | (Next::AcceptSigner, Failure::SignerChanged { new: fingerprint, .. }) => (
+                                        Some("Accept this signer and fetch again"),
+                                        Some(Act::AcceptSigner(name.clone(), fingerprint.clone())),
+                                    ),
+                                    (n, _) => match button_for(n) {
+                                        Some((l, a)) => (Some(l), Some(a)),
+                                        None => (None, None),
+                                    },
+                                };
+                                let labels: Vec<&str> = label.into_iter().collect();
+                                if let Some(0) = super::kit::banner(ui, super::kit::Banner::Bad, &m.line(), &labels, false) {
+                                    act = a;
+                                }
+                            }
+                        }
+                    }
+                    if r.running() {
+                        ui.add(egui::ProgressBar::new(0.0).animate(true).text(format!("{:.1} MB written", r.bytes as f64 / 1e6)));
                     }
                     if let Some(s) = &r.summary {
                         ui.add(egui::Label::new(RichText::new(s).color(pal.ink)).wrap());
                     }
-                    for p in &r.strays {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(format!(
-                                    "Also installed during this fetch: {} (installed by the Play Store). Buddy kept it on the phone: it may be a dependency of the app or a download you queued.",
-                                    p.package
-                                ))
-                                .color(pal.warn),
-                            )
-                            .wrap(),
-                        );
-                        if let Some(how) = settle_buttons(
-                            ui,
-                            &pal,
-                            p,
-                            &self.different,
-                            self.busy.contains(&p.package),
-                            "Remove it from the phone",
-                        ) {
-                            settle = Some((p.clone(), how));
-                        }
-                        ui.separator();
-                    }
                     ui.label(RichText::new("Job log").small().color(pal.muted));
                     egui::ScrollArea::vertical()
                         .id_salt("fetch-log")
-                        .max_height(180.0)
+                        .max_height(160.0)
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             for l in &r.log {
@@ -457,152 +730,83 @@ impl FetchPane {
                             }
                         });
                 }
-              });
-            });
-        if let Some((p, export, manual)) = go {
-            self.start(jobs, key, dev, p, export, manual);
-        }
-        if let (Some((p, how)), Some(journal)) = (settle, self.journal.clone()) {
-            self.busy.push(p.package.clone());
-            fetchapk::start_leftover(jobs, key.clone(), dev.clone(), journal, p, how);
-        }
-        if !open && !self.run.as_ref().is_some_and(Run::running) {
-            self.open = false;
-        }
-    }
-
-    /// The question about a run that never ended (any tab).
-    pub fn leftovers_ui(
-        &mut self,
-        ctx: &egui::Context,
-        jobs: &Jobs,
-        key: &DeviceKey,
-        dev: &Device,
-    ) {
-        if self.leftovers.is_empty() && self.leftover_note.is_none() {
-            return;
-        }
-        let pal = crate::theme::palette(ctx);
-        let mut act: Option<(Pending, fetchapk::Settle)> = None;
-        let mut close_note = false;
-        egui::Window::new("Fetch APK: left on the phone")
-            .id(egui::Id::unique("fetch-leftover"))
-            .collapsible(false)
-            .resizable(false)
-            .show(ctx, |ui| {
-                for p in &self.leftovers {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "A fetch of {} on this phone began {} and did not end: the app may still be installed.",
-                                p.package,
-                                fetchapk::iso_utc(p.started)
-                            ))
-                            .color(pal.ink),
-                        )
-                        .wrap(),
-                    );
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new("Buddy removes it only if it is the app its own tap installed (installed by the store after that tap, on this phone). Nothing else is touched.")
-                                .small()
-                                .color(pal.muted),
-                        )
-                        .wrap(),
-                    );
-                    if let Some(how) = settle_buttons(
-                        ui,
-                        &pal,
-                        p,
-                        &self.different,
-                        self.busy.contains(&p.package),
-                        "Remove it from the phone",
-                    ) {
-                        act = Some((p.clone(), how));
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("An app that is already installed on a phone: Apps tab, Export APK (a plain copy of its APKs, no install, no tap).").small().color(pal.muted));
+                    if ui.small_button("Go to the Apps tab").clicked() {
+                        out = Some(PageOut::GoApps);
                     }
-                    ui.separator();
-                }
-                if let Some((t, bad)) = &self.leftover_note {
-                    ui.add(
-                        egui::Label::new(RichText::new(t).color(if *bad { pal.bad } else { pal.ok })).wrap(),
-                    );
-                    if self.leftovers.is_empty() && ui.button("Close").clicked() {
-                        close_note = true;
-                    }
-                }
+                });
             });
-        if close_note {
-            self.leftover_note = None;
+        // -------------------------------------------------------- actions
+        let env = self.env.clone();
+        if accept_terms && let Some(env) = env.clone() {
+            fetchapk::start_accept_terms(jobs, env, crate::jobs::worker_id());
         }
-        if let (Some((p, how)), Some(journal)) = (act, self.journal.clone()) {
-            self.busy.push(p.package.clone());
-            fetchapk::start_leftover(jobs, key.clone(), dev.clone(), journal, p, how);
+        if install_yes && let Some(env) = env.clone() {
+            let id = crate::jobs::worker_id();
+            let cancel = Cancel::new();
+            self.install = Some(Install {
+                id,
+                cancel: cancel.clone(),
+                done: 0,
+                total: 0,
+            });
+            self.confirm_install = false;
+            self.note = None;
+            fetchapk::start_install(jobs, env, id, cancel);
         }
+        if sign_in && let Some(env) = env.clone() {
+            let id = crate::jobs::worker_id();
+            let cancel = Cancel::new();
+            // (the token leaves the field at once: moved, not copied)
+            let token = Secret::new(std::mem::take(&mut self.token));
+            let email = self.email.trim().to_owned();
+            let old = ui.make_persistent_id(("play-token", self.token_gen));
+            ui.ctx().data_mut(|d| {
+                d.remove::<egui::text_edit::TextEditState>(old);
+            });
+            self.token_gen += 1;
+            self.signin = Some(id);
+            self.signin_cancel = Some(cancel.clone());
+            self.note = None;
+            fetchapk::start_sign_in(jobs, env, id, email, token, cancel);
+        }
+        if sign_out && let Some(env) = env {
+            self.email.clear();
+            fetchapk::start_sign_out(jobs, env, crate::jobs::worker_id());
+        }
+        match act {
+            Some(Act::AskInstall) => self.confirm_install = true,
+            Some(Act::Focus(_)) => {}
+            Some(Act::GoApps) => out = Some(PageOut::GoApps),
+            Some(Act::AcceptSigner(pkg, fp)) => {
+                self.accepted.insert(pkg.clone(), fp);
+                self.start_fetch(jobs, vec![pkg]);
+            }
+            Some(Act::Refetch) => {
+                let p = self.last.clone();
+                if !p.is_empty() {
+                    self.start_fetch(jobs, p);
+                }
+            }
+            None => {}
+        }
+        if go && let Ok(p) = parse_input(&self.input) {
+            self.start_fetch(jobs, p);
+        }
+        out
     }
 }
 
-/// The Remove / Keep buttons of one package the phone may still have - and,
-/// after a refusal, the reasons and the second (different install) or third
-/// (phone identity unconfirmed) question.
-fn settle_buttons(
-    ui: &mut egui::Ui,
-    pal: &crate::theme::Palette,
-    p: &Pending,
-    different: &[(String, String)],
-    busy: bool,
-    remove_label: &str,
-) -> Option<fetchapk::Settle> {
-    use fetchapk::Settle;
-    let why = different
-        .iter()
-        .find(|(q, _)| *q == p.package)
-        .map(|(_, why)| why.clone());
-    let third = why
-        .as_deref()
-        .is_some_and(|w| w.starts_with(fetchapk::IDENTITY_UNCONFIRMED));
-    if let Some(why) = &why {
-        ui.add(egui::Label::new(RichText::new(why).color(pal.bad)).wrap());
-        ui.add(
-            egui::Label::new(
-                RichText::new(if third {
-                    "The phone's identity is NOT confirmed: buddy cannot tell this is the phone the note was made on. Only if you are sure, remove it anyway:"
-                } else {
-                    "Only if you are sure this app is not one you installed yourself, and you want it gone anyway:"
-                })
-                .small()
-                .color(pal.muted),
-            )
-            .wrap(),
-        );
+/// The tool's own words for the Settings page and tests.
+pub fn tool_line(s: &ToolState) -> String {
+    match s {
+        ToolState::Ready => "installed".into(),
+        ToolState::NotInstalled => "not installed".into(),
+        ToolState::Unsupported(u) => u.to_string(),
     }
-    let mut out = None;
-    ui.horizontal(|ui| {
-        let (label, how) = if third {
-            (
-                "I understand the phone's identity is unconfirmed - remove it anyway",
-                Settle::RemoveUnconfirmedPhone,
-            )
-        } else if why.is_some() {
-            (
-                "Remove it anyway - it is not mine",
-                Settle::RemoveEvenIfDifferent,
-            )
-        } else {
-            (remove_label, Settle::Remove)
-        };
-        let mut b = ui.add_enabled(!busy, egui::Button::new(label));
-        if why.is_none() {
-            b = b.on_hover_text("Buddy checks first that it is the app its own tap installed");
-        }
-        if b.clicked() {
-            out = Some(how);
-        }
-        if ui
-            .add_enabled(!busy, egui::Button::new("Keep it (forget this note)"))
-            .clicked()
-        {
-            out = Some(Settle::Forget);
-        }
-    });
-    out
 }
+
+#[allow(dead_code)]
+fn unused(_: &apkeep::Tool) {}

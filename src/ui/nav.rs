@@ -351,6 +351,7 @@ pub fn page_is_phone(app: &App) -> bool {
         && !app.multi.open
         && app.selected_fb.is_none()
         && !app.pc_modem_shown
+        && !app.pc_fetch_shown
         && app.selected.is_some()
 }
 
@@ -370,6 +371,7 @@ pub fn pick_phone(app: &mut App, k: DeviceKey) {
     app.selected = Some(k);
     app.selected_fb = None;
     app.pc_modem_shown = false;
+    app.pc_fetch_shown = false;
     app.multi.open = false;
     app.appearance.settings_open = false;
     app.nav.picker_open = false;
@@ -380,6 +382,7 @@ pub fn go(app: &mut App, t: Tab) {
     app.appearance.settings_open = false;
     app.multi.open = false;
     app.pc_modem_shown = false;
+    app.pc_fetch_shown = false;
     app.selected_fb = None;
     if app.selected.is_none() {
         // (no phone chosen: the first usable one)
@@ -450,6 +453,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         app.appearance.settings_open = false;
         app.selected_fb = None;
         app.pc_modem_shown = false;
+        app.pc_fetch_shown = false;
     }
     let fastboot = app.selected_fb.is_some() && !app.appearance.settings_open;
     let session = app.selected.clone().and_then(|k| app.sessions.get(&k));
@@ -487,6 +491,10 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             if app.pc_modem_shown {
                 section_label(ui, "This computer");
                 nav_row(ui, Icon::Modem, "Serial modems", true, true, None, None);
+            }
+            if app.pc_fetch_shown {
+                section_label(ui, "This computer");
+                nav_row(ui, Icon::Apps, "Fetch APK", true, true, None, None);
             }
             for (name, tabs) in SECTIONS {
                 section_label(ui, name);
@@ -903,6 +911,7 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
         app.appearance.settings_open = false;
         app.selected_fb = None;
         app.pc_modem_shown = false;
+        app.pc_fetch_shown = false;
         *close = true;
     }
     if kit::icon_text_button(ui, Icon::Modem, "Serial modems (this computer)")
@@ -910,6 +919,7 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
         .clicked()
     {
         app.pc_modem_shown = true;
+        app.pc_fetch_shown = false;
         app.selected_fb = None;
         app.multi.open = false;
         app.appearance.settings_open = false;
@@ -922,6 +932,7 @@ fn picker(app: &mut App, ui: &mut Ui, close: &mut bool) {
     if let Some(k) = choose_fb {
         app.selected_fb = Some(k);
         app.pc_modem_shown = false;
+        app.pc_fetch_shown = false;
         app.multi.open = false;
         app.appearance.settings_open = false;
         *close = true;
@@ -1039,6 +1050,7 @@ pub enum Act {
     Keys,
     Quit,
     Modems,
+    FetchApk,
 }
 
 /// Every entry: (what it says, a hint, what it does).
@@ -1084,6 +1096,11 @@ pub fn entries(app: &App) -> Vec<(String, String, Act)> {
         "Tools".into(),
         Act::Modems,
     ));
+    v.push((
+        "Fetch APK from Google Play (this computer)".into(),
+        "Tools".into(),
+        Act::FetchApk,
+    ));
     v.push(("Connection log".into(), "Window".into(), Act::ConnLog));
     v.push(("Keyboard shortcuts".into(), "Window · F1".into(), Act::Keys));
     v.push(("Quit".into(), "Window · Ctrl+Q".into(), Act::Quit));
@@ -1123,8 +1140,16 @@ pub fn run(app: &mut App, ctx: &egui::Context, a: Act) {
         Act::ConnLog => app.conn_log_open = true,
         Act::Keys => app.nav.keys_open = true,
         Act::Quit => app.request_quit(ctx),
+        Act::FetchApk => {
+            app.pc_fetch_shown = true;
+            app.pc_modem_shown = false;
+            app.multi.open = false;
+            app.selected_fb = None;
+            app.appearance.settings_open = false;
+        }
         Act::Modems => {
             app.pc_modem_shown = true;
+            app.pc_fetch_shown = false;
             app.multi.open = false;
             app.selected_fb = None;
             app.appearance.settings_open = false;

@@ -143,24 +143,10 @@ pub enum Event {
     },
     /// The selected apps read for the question before an uninstall of
     /// several (`seq`: that read's own number).
-    /// Fetch APK's job (crate::fetchapk): its rows, log and end.
-    Fetch {
-        key: DeviceKey,
+    /// Fetch APK's jobs (crate::fetchapk): setup, rows, log, end - no phone.
+    Play {
         id: u64,
-        ev: crate::fetchapk::FetchEv,
-    },
-    /// Fetch APK's leftovers of an earlier run on this phone.
-    FetchLeftovers {
-        key: DeviceKey,
-        found: Vec<crate::fetchapk::Pending>,
-        /// The pending file was damaged and set aside, or unreadable.
-        warning: Option<String>,
-    },
-    /// A leftover settled (removed, or forgotten), or why not.
-    FetchLeftover {
-        key: DeviceKey,
-        package: String,
-        result: Result<String, String>,
+        ev: crate::fetchapk::PlayEv,
     },
     UninstallPlan {
         key: DeviceKey,

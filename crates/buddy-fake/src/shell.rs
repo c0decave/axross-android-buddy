@@ -430,10 +430,6 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
     if let Some(ms) = delay.filter(|ms| *ms > 0) {
         thread::sleep(Duration::from_millis(ms));
     }
-    // (the Play Store's page, taps and downloads: crate::play)
-    if let Some(r) = crate::play::run(slot, &name, args, sink) {
-        return r;
-    }
     // (the switches, the screen-off helper, bug reports: crate::tools)
     if let Some(r) = crate::tools::run(slot, &name, args, sink) {
         return r;
@@ -784,27 +780,12 @@ fn run_one(slot: &Slot, words: &[Vec<u8>], sink: &mut dyn Sink) -> io::Result<i3
             Ok(0)
         }
         "uiautomator" if args.first().map(|a| a.as_slice()) == Some(b"dump") => {
-            let idle = ph.lock().unwrap().play.as_mut().is_some_and(|pl| {
-                let f = pl.idle_fails > 0;
-                pl.idle_fails = pl.idle_fails.saturating_sub(1);
-                f
-            });
-            if idle {
-                // (DumpCommand.java: the error text, then `return` - the
-                // tool ends with status 0)
-                sink.err(b"ERROR: could not get idle state.\n")?;
-                return Ok(0);
-            }
             let dump = {
-                let mut p = ph.lock().unwrap();
-                match crate::play::ui_dump(&mut p) {
-                    Some(d) => d,
-                    None => p
-                        .keyguard
-                        .as_ref()
-                        .map(|k| k.ui_dump())
-                        .unwrap_or_else(|| Some("<hierarchy/>".into())),
-                }
+                let p = ph.lock().unwrap();
+                p.keyguard
+                    .as_ref()
+                    .map(|k| k.ui_dump())
+                    .unwrap_or_else(|| Some("<hierarchy/>".into()))
             };
             let Some(xml) = dump else {
                 sink.err(b"ERROR: null root node returned by UiTestAutomationBridge.\n")?;

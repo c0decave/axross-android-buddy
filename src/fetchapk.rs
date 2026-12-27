@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use buddy_adb::Cancel;
 use buddy_device::Device;
@@ -641,49 +641,114 @@ fn dir_size(p: &Path) -> u64 {
 /// them at once).
 static LIVE_STAGES: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
+/// The file in a staging folder that its owner holds locked for as long
+/// as the folder is in use (review 2, L-F): a process that ends, however
+/// it ends, releases it. What the lock says is truer than a process number
+/// (which is recycled, and means nothing on another machine that shares
+/// the folder).
+const OWNER: &str = ".owner";
+
 /// Removes a folder when dropped (the staging folder, whatever happens).
-struct Staging(PathBuf);
+struct Staging {
+    path: PathBuf,
+    /// (the lock lives as long as this)
+    owner: Option<std::fs::File>,
+}
 
 impl Staging {
-    // gui-worker: a lock
-    fn new(p: PathBuf) -> Staging {
+    /// Makes the folder and takes its owner lock, which says "in use".
+    // gui-worker: a folder and a lock file
+    fn create(p: PathBuf) -> std::io::Result<Staging> {
+        private_dir(&p)?;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(p.join(OWNER))?;
+        f.lock()?;
+        // (written after the lock: a folder whose owner file is still empty
+        // is a new one, not an abandoned one)
+        std::io::Write::write_all(&mut f, format!("{}\n", std::process::id()).as_bytes())?;
         LIVE_STAGES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(p.clone());
-        Staging(p)
+        Ok(Staging {
+            path: p,
+            owner: Some(f),
+        })
     }
 }
 
 impl Drop for Staging {
     // gui-worker: removes files
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        // (the lock file closes first: a folder with an open file cannot go on Windows)
+        self.owner.take();
+        let _ = std::fs::remove_dir_all(&self.path);
         LIVE_STAGES
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|p| *p != self.0);
+            .retain(|p| *p != self.path);
     }
 }
+
+/// How long quitting waits for the folders to go.
+const QUIT_REMOVE_BUDGET: Duration = Duration::from_millis(500);
 
 /// Ends every download now: apkeep and what it started are killed (their
-/// process groups) and the staging folders are removed. Called when buddy
-/// quits; a job that is still running then ends as cancelled.
-// gui-worker: kills processes and removes folders; called from on_exit, which waits for nothing
+/// process groups, which is quick) and the staging folders are removed -
+/// by another thread, which quitting waits for only briefly: a folder of
+/// gigabytes on a slow disk is not worth a frozen window, and what is left
+/// is swept at the next start. Called when buddy quits; a job that is
+/// still running then ends as cancelled.
+// gui-worker: kills processes; the folders go on a thread of their own
 pub fn abort_all() {
     apkeep::kill_live();
-    let stages: Vec<PathBuf> = LIVE_STAGES
+    remove_stages(
+        &live_stages(),
+        |d| {
+            let _ = std::fs::remove_dir_all(d);
+        },
+        QUIT_REMOVE_BUDGET,
+    );
+}
+
+fn live_stages() -> Vec<PathBuf> {
+    LIVE_STAGES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    for d in stages {
-        let _ = std::fs::remove_dir_all(d);
+        .clone()
+}
+
+/// Removes the folders on a thread of their own; waits for it `budget` at
+/// most.
+// gui-worker: waits a little at most
+fn remove_stages(
+    stages: &[PathBuf],
+    remove: impl Fn(PathBuf) + Send + 'static,
+    budget: Duration,
+) {
+    if stages.is_empty() {
+        return;
+    }
+    let stages = stages.to_vec();
+    let h = std::thread::spawn(move || {
+        for d in stages {
+            remove(d);
+        }
+    });
+    let t = Instant::now();
+    while !h.is_finished() && t.elapsed() < budget {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
-/// Removes staging folders a dead buddy left behind: of a process that is
-/// gone, or older than an hour (a recycled process number is no reason to
-/// keep gigabytes).
+/// Removes staging folders a dead buddy left behind: those whose owner
+/// lock nobody holds. A folder without a written owner file (just being
+/// made, or from an older version) goes only when it is older than an
+/// hour. A live fetch of another window or machine holds its lock and is
+/// never touched, whatever its age or process number.
 // gui-worker: files
 fn clean_stale_staging(root: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else {
@@ -691,43 +756,46 @@ fn clean_stale_staging(root: &Path) {
     };
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix(".fetch-") else {
-            continue;
-        };
-        let path = e.path();
-        if LIVE_STAGES
-            .lock()
-            .unwrap_or_else(|x| x.into_inner())
-            .contains(&path)
-            || !e.file_type().is_ok_and(|t| t.is_dir())
-        {
+        if !name.starts_with(".fetch-") {
             continue;
         }
-        let pid: Option<u32> = rest.split('-').next().and_then(|p| p.parse().ok());
-        let gone = pid.is_some_and(|p| p != std::process::id() && !process_alive(p));
-        let old = e
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|a| a > Duration::from_secs(3600));
-        if gone || old || pid.is_none() {
+        let path = e.path();
+        if live_stages().contains(&path) || !e.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if abandoned(&path) {
             let _ = std::fs::remove_dir_all(&path);
         }
     }
 }
 
-#[cfg(unix)]
-fn process_alive(pid: u32) -> bool {
-    // SAFETY: signal 0 only asks whether the process exists
-    let r = unsafe { libc::kill(pid as i32, 0) };
-    r == 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-}
-
-#[cfg(not(unix))]
-fn process_alive(_pid: u32) -> bool {
-    // (only the age rule applies)
-    true
+/// Nobody holds this staging folder.
+// gui-worker: files
+fn abandoned(dir: &Path) -> bool {
+    let old = || {
+        std::fs::metadata(dir)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|a| a > Duration::from_secs(3600))
+    };
+    let Ok(f) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(OWNER))
+    else {
+        return old();
+    };
+    match f.try_lock() {
+        // (held by a live owner)
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(_) => old(),
+        Ok(()) => {
+            // (the owner writes its token after it locks: an empty file is a
+            // folder in the making)
+            f.metadata().is_ok_and(|m| m.len() > 0) || old()
+        }
+    }
 }
 
 // gui-worker: makes a folder
@@ -847,8 +915,7 @@ pub fn fetch_one(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     ));
-    private_dir(&stage).map_err(|e| Failure::Destination(e.to_string()))?;
-    let _stage = Staging::new(stage.clone());
+    let _stage = Staging::create(stage.clone()).map_err(|e| Failure::Destination(e.to_string()))?;
     let (drop_dir, home) = (stage.join("drop"), stage.join("home"));
     for d in [&drop_dir, &home] {
         private_dir(d).map_err(|e| Failure::Destination(e.to_string()))?;
@@ -1382,8 +1449,8 @@ pub fn sign_in(
                     .map(|d| d.as_nanos())
                     .unwrap_or(0)
             ));
-            private_dir(&scratch).map_err(|e| Failure::Destination(e.to_string()))?;
-            let _s = Staging(scratch.clone());
+            let _s = Staging::create(scratch.clone())
+                .map_err(|e| Failure::Destination(e.to_string()))?;
             let home = scratch.join("home");
             private_dir(&home).map_err(|e| Failure::Destination(e.to_string()))?;
             let mut prep = apkeep::prepare(&env.tool)?;
@@ -1512,4 +1579,41 @@ pub fn start_probe(jobs: &Jobs, dev: Device, serial: String, id: u64) {
         let result = probe_phone(&dev);
         send(jobs, id, PlayEv::Phone { serial, result });
     });
+}
+
+#[cfg(test)]
+mod quit_tests {
+    use super::*;
+
+    /// Review 2, L-F: quitting does not wait for a slow removal of the
+    /// staging folders (they are on a thread of their own).
+    #[test]
+    fn quitting_does_not_wait_for_a_slow_removal() {
+        let t = Instant::now();
+        remove_stages(
+            &[PathBuf::from("/nonexistent/a")],
+            |_| std::thread::sleep(Duration::from_secs(4)),
+            Duration::from_millis(300),
+        );
+        assert!(
+            t.elapsed() < Duration::from_secs(2),
+            "waited {:?}",
+            t.elapsed()
+        );
+    }
+
+    /// ... and a quick one is done when it returns.
+    #[test]
+    fn a_quick_removal_is_done_when_quitting_goes_on() {
+        let d = std::env::temp_dir().join(format!("buddy-quit-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("x")).unwrap();
+        remove_stages(
+            std::slice::from_ref(&d),
+            |p| {
+                let _ = std::fs::remove_dir_all(p);
+            },
+            Duration::from_secs(5),
+        );
+        assert!(!d.exists());
+    }
 }

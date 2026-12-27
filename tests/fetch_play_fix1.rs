@@ -327,6 +327,46 @@ fn m5_a_refetch_with_other_splits_gets_its_own_folder_and_a_true_list() {
     assert!(!f1.dir.join("split_config.x86_64.apk").exists());
 }
 
+/// Review 2, L-B: a smaller set (`--no-splits` after a fetch with splits)
+/// is not "the same" as the bigger one in the folder: it gets its own
+/// folder, the bigger one keeps all its parts.
+#[test]
+fn m5_a_smaller_set_does_not_land_in_a_folder_that_holds_a_bigger_one() {
+    let s = signer("dev");
+    let a = write_apks(
+        &scratch("m5d"),
+        PKG,
+        7,
+        &s,
+        &["config.arm64_v8a", "config.de"],
+    );
+    let t = T::new("m5d", &header("ok", &a));
+    t.ready();
+    let mut r = req(&t, PKG);
+    let f1 = fetch_accepting(&t, &mut r, PKG);
+    assert_eq!(f1.files.len(), 3);
+    let b = write_apks(&scratch("m5e"), PKG, 7, &s, &[]);
+    std::fs::copy(&a.base, &b.base).unwrap();
+    let mut t2 = T::new("m5d-b", &header("ok", &b));
+    t2.env.state_file = t.env.state_file.clone();
+    t2.env.accounts = t.env.accounts.clone();
+    t2.dest = t.dest.clone();
+    t2.install_tool();
+    let mut r2 = req(&t2, PKG);
+    r2.accept_signers = r.accept_signers.clone();
+    let f2 = one(&t2, &r2, PKG).expect("fetched");
+    assert_eq!(f2.files, vec!["base.apk".to_owned()]);
+    assert_ne!(f2.dir, f1.dir, "the smaller set has its own folder");
+    assert!(
+        !f2.note.contains("fetched before"),
+        "not reported as the same: {}",
+        f2.note
+    );
+    // the bigger set is untouched
+    assert!(f1.dir.join("split_config.arm64_v8a.apk").is_file());
+    assert!(f1.dir.join("split_config.de.apk").is_file());
+}
+
 #[test]
 fn m5_the_very_same_set_is_reported_as_fetched_before() {
     let (t, _) = world("m5c", "ok", PKG, &["config.de"]);
@@ -343,28 +383,42 @@ fn m5_the_very_same_set_is_reported_as_fetched_before() {
 fn m6_stale_staging_folders_are_swept_at_the_next_start() {
     let (t, _) = world("m6", "ok", PKG, &[]);
     let root = t.dest.join("google-play");
-    // a dead buddy's folder (no such process), one with a nonsense name, and a live other one
+    // a dead buddy's folder (its owner file is unlocked), a folder whose
+    // owner is alive (it holds the lock) although the number in its name is
+    // dead and the folder is old, and one that is still being made
     let dead = root.join(".fetch-4000000-0-0");
-    let junk = root.join(".fetch-x");
     std::fs::create_dir_all(dead.join("drop")).unwrap();
     std::fs::write(dead.join("drop").join("big.apk"), vec![0u8; 1000]).unwrap();
-    std::fs::create_dir_all(&junk).unwrap();
-    let live = root.join(".fetch-1-0-0"); // (pid 1 lives)
-    std::fs::create_dir_all(&live).unwrap();
+    std::fs::write(dead.join(".owner"), "4000000\n").unwrap();
+    let held = root.join(".fetch-4000001-0-0");
+    std::fs::create_dir_all(&held).unwrap();
+    let lock = std::fs::File::create(held.join(".owner")).unwrap();
+    lock.lock().unwrap();
+    std::fs::write(held.join(".owner"), "4000001\n").unwrap();
+    std::fs::write(held.join("keep.apk"), b"x").unwrap();
+    let making = root.join(".fetch-1-0-0"); // (no owner file yet)
+    std::fs::create_dir_all(&making).unwrap();
     let r = req(&t, PKG);
     let _ = one(&t, &r, PKG);
-    assert!(!dead.exists(), "the folder of a dead process is gone");
-    assert!(!junk.exists());
-    assert!(live.exists(), "a folder of a live process is left alone");
-    std::fs::remove_dir_all(live).unwrap();
+    assert!(!dead.exists(), "the folder nobody holds is gone");
+    assert!(held.join("keep.apk").exists(), "a held folder is left alone");
+    assert!(making.exists(), "a folder in the making is left alone");
+    drop(lock);
+    // (the owner ended: the next start sweeps it)
+    let _ = one(&t, &r, PKG);
+    assert!(!held.exists(), "the folder of an owner that ended is gone");
+    std::fs::remove_dir_all(making).unwrap();
 }
 
 #[test]
 fn m6_a_recycled_process_number_does_not_block_a_fetch() {
-    // (names are not only pid-n any more: nothing collides)
+    // (the name is pid-counter-random: the first names the counter gives
+    // with no random part are taken, and nothing collides)
     let (t, _) = world("m6b", "ok", PKG, &[]);
     let root = t.dest.join("google-play");
-    std::fs::create_dir_all(root.join(format!(".fetch-{}-0", std::process::id()))).unwrap();
+    for n in 0..500 {
+        std::fs::create_dir_all(root.join(format!(".fetch-{}-{n}-0", std::process::id()))).unwrap();
+    }
     let r = req(&t, PKG);
     assert!(matches!(
         one(&t, &r, PKG),

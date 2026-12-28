@@ -1,5 +1,13 @@
 //! What a connection is made of, as to who can read and forge it (review
-//! net-1 N3, N4).
+//! net-1 N3, N4, net-7 R7-1).
+//!
+//! Policy (net-7): the host adb never insists on TLS and reports no TLS
+//! state, for a typed `ip:port` and for a server-named transport alike (a
+//! device on the LAN can announce a name and answer plain adb). So buddy
+//! never calls an adb transport "encrypted". The only thing it calls
+//! "encrypted and verified" is its own companion secure channel after the
+//! comparison of the short number. For adb it says what is known and names
+//! the next step: use the companion channel for private data.
 //!
 //! How the adb server tells them apart (it does not, in `host:devices-l`):
 //! a phone the server connected through its mDNS is listed as
@@ -28,8 +36,10 @@ use buddy_adb::wifi::{guid_of_serial, is_wireless_serial};
 pub enum Security {
     /// A cable (or an emulator): nobody on a network reads it.
     Usb,
-    /// Wireless debugging: TLS to the phone; the phone is not proven.
-    Encrypted,
+    /// An adb connection announced as (or answering like) Wireless
+    /// debugging. Encryption is NOT confirmed: the adb server reports no
+    /// TLS state. The phone is not proven either.
+    Wireless,
     /// `adb tcpip`, or an `ip:port` nothing proves to be TLS: readable and
     /// changeable by anyone on the path.
     Plaintext,
@@ -43,7 +53,7 @@ impl Security {
     pub fn label(self) -> &'static str {
         match self {
             Security::Usb => "USB",
-            Security::Encrypted => "encrypted (TLS)",
+            Security::Wireless => "adb connection, encryption not confirmed",
             Security::Plaintext => "not encrypted",
         }
     }
@@ -60,33 +70,32 @@ pub fn classify(serial: &str, tcpip: bool, tls_proven: bool) -> Security {
         return Security::Plaintext;
     }
     if guid_of_serial(serial).is_some() || tls_proven {
-        Security::Encrypted
+        Security::Wireless
     } else {
         Security::Plaintext
     }
 }
 
-/// What "encrypted (TLS)" does and does not say (review net-3, the STLS
-/// wording): protection against someone listening - not against someone
-/// answering. Only "verified" says who answered.
-pub const TLS_MEANS: &str = "Encrypted (TLS) protects against eavesdropping: what goes over it cannot be read on the way. It does not prove who answered - the adb server accepts any certificate the other end shows, so a device that answers at the address is encrypted to as well. Only \"verified\" (the phone's pinned companion key, or the identity check of a remembered phone) protects against an active attacker pretending to be the phone.";
+/// What the Wireless debugging mark does and does not say (review net-7
+/// R7-1): where the mark comes from, and that no adb signal proves TLS.
+pub const TLS_MEANS: &str = "buddy cannot confirm that this adb connection is encrypted: the adb program on this computer does not insist on TLS and does not report whether it used it, so a device that answers at the address (or announces the phone's name) can speak plain adb. It does not prove who answered either. For private data use the companion's secure channel (Companion tab: pair the key, compare the short number) - that is the only connection buddy calls encrypted and verified.";
 
-/// The mark for an encrypted transport and where that rests (review net-5
-/// R5-5): a transport the adb server made itself from its mDNS (its serial
-/// is `adb-...._adb-tls-connect._tcp`) is TLS by the server's own doing; an
-/// `ip:port` is called TLS because the address answered STLS - twice, once
-/// before the server connected and once after - when this program asked
-/// with a connection of its own, which is the peer's word, not the
-/// transport's.
+/// The mark of a Wireless-debugging-like transport and where that rests
+/// (review net-5 R5-5, net-7 R7-1): a transport the adb server made from
+/// its mDNS (serial `adb-...._adb-tls-connect._tcp`) is named so by the
+/// announcement - anyone on the network can announce a name; an `ip:port`
+/// is marked because the address answered STLS twice to this program's own
+/// probe - the peer's word about a connection of this program's, not about
+/// the adb server's.
 pub fn tls_mark(serial: &str) -> (&'static str, &'static str) {
     if guid_of_serial(serial).is_some() {
         (
-            "encrypted (TLS)",
-            "The adb server made this transport itself from the phone's Wireless debugging announcement.",
+            "adb, announced as Wireless debugging",
+            "The adb server made this transport from a Wireless debugging announcement. Anyone on the network can make such an announcement, and the adb server does not report whether its connection is TLS.",
         )
     } else {
         (
-            "TLS (answered STLS when asked)",
+            "adb, answered STLS when asked",
             "This address answered the TLS upgrade (STLS) twice to this program's own check, before and after the adb server connected. The adb server does not report whether its own connection is TLS, and that connection is a separate one: that is the peer's word, not a proof about the transport.",
         )
     }
@@ -104,26 +113,26 @@ pub const PLAIN_HOVER: &str = "This connection is not encrypted: anyone on the n
 /// over a plaintext connection.
 pub const PLAIN_TITLE: &str = "This phone's connection is not encrypted";
 
-/// The title of the card shown in place of a tab over an encrypted
-/// connection nothing has shown to be the phone (review net-2 R4.5).
-pub const UNVERIFIED_TITLE: &str = "Is this your phone?";
+/// The title of the card shown in place of a tab over an adb connection
+/// nothing has shown to be the phone, and nothing confirms as encrypted
+/// (review net-2 R4.5, net-7 R7-1).
+pub const UNVERIFIED_TITLE: &str = "Is this your phone? Not known to be encrypted";
 
 /// The words of that card. `server_named`: the adb server made the
-/// transport itself from the phone's Wireless debugging announcement - then
-/// the server's own connection is TLS. Otherwise (a typed `ip:port`) the
-/// only sign is the answer to this program's own probe, a connection the
-/// adb server did not make: nothing observed shows the server's connection
-/// is encrypted, and the card does not say so (review net-6 R6-4).
+/// transport itself from a Wireless debugging announcement; otherwise it is
+/// a typed `ip:port` that answered this program's own probe. Neither is
+/// encrypted as far as buddy can tell: the adb server reports no TLS state
+/// and never insists on it, so a device can announce the phone's name, or
+/// answer the probe, and speak plain adb (review net-7 R7-1).
 pub fn unverified_card_text(what: &str, server_named: bool) -> String {
-    if server_named {
-        format!(
-            "{what} would go to whatever answered at this address. The connection is encrypted, but the adb server accepts any certificate the other end shows, so \"encrypted\" means encrypted to whoever answered - on a network with strangers that can be another device, not your phone. This program has not checked it: a known phone's identity check, or the companion's pinned key, would have. Pair the companion's key, or use a cable; going on without is possible, and then it is not verified."
-        )
+    let basis = if server_named {
+        "This transport was made from a Wireless debugging announcement - which any device on the network can make."
     } else {
-        format!(
-            "{what} would go to whatever answered at this address. This address answered the TLS request (STLS) when this program asked it, over a connection of its own - but the adb server made its connection separately, and nothing this program can observe shows that one is encrypted; a device that wants to be taken for the phone can answer the two differently. So it is not known to be encrypted, and not known to be your phone. Next: pair the companion's key (the Companion tab), or connect through the phone's Wireless debugging entry (pair it by QR code or pairing code in the Wi-Fi window: the adb server then makes the encrypted connection itself), or use a cable. Going on without is possible, and then it is neither verified nor confirmed encrypted."
-        )
-    }
+        "This address answered the TLS request (STLS) when this program asked it, over a connection of its own - but the adb server made its connection separately, and a device that wants to be taken for the phone can answer the two differently."
+    };
+    format!(
+        "{what} would go to whatever answered at this address. {basis} The adb connection is not confirmed to be encrypted (the adb server does not report it) and it is not known to be your phone. Next: pair the companion's key (the Companion tab) and use the companion's secure channel for private data - the only connection this program calls encrypted and verified; or use a cable. Going on over this adb connection is possible, and then it is neither verified nor confirmed encrypted."
+    )
 }
 
 /// What the connection says it is: the answer of the thing in doubt. The
@@ -179,11 +188,11 @@ mod tests {
         // a USB serial with a colon in it is no address
         assert_eq!(classify("abc:def", false, false), Security::Usb);
         let by_name = "adb-R58M12345-AbCdEf._adb-tls-connect._tcp";
-        assert_eq!(classify(by_name, false, false), Security::Encrypted);
+        assert_eq!(classify(by_name, false, false), Security::Wireless);
         // (a trailing dot some platform-tools builds add)
         assert_eq!(
             classify(&format!("{by_name}."), false, false),
-            Security::Encrypted
+            Security::Wireless
         );
         // an address nothing proves: plaintext - the safe reading
         assert_eq!(
@@ -197,7 +206,7 @@ mod tests {
         // announced as a TLS connect service: TLS
         assert_eq!(
             classify("192.168.1.50:37123", false, true),
-            Security::Encrypted
+            Security::Wireless
         );
         // adb tcpip is plaintext whatever else is said
         assert_eq!(
@@ -205,7 +214,7 @@ mod tests {
             Security::Plaintext
         );
         assert!(
-            Security::Plaintext.plain() && !Security::Encrypted.plain() && !Security::Usb.plain()
+            Security::Plaintext.plain() && !Security::Wireless.plain() && !Security::Usb.plain()
         );
     }
 

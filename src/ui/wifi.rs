@@ -480,7 +480,7 @@ fn rebooting_tick(app: &mut App, now: Instant) {
 /// The server's own transports named for a remembered phone's GUID, which
 /// this run has not checked: each is checked once (per transport id) by the
 /// reconnect's identity checks, which give it an origin - until then it is
-/// encrypted and unverified (the "Is this your phone?" card).
+/// unverified and not confirmed encrypted (the "Is this your phone?" card).
 fn verify_named(app: &mut App) {
     let todo: Vec<(String, Option<u64>, KnownPhone)> = app
         .devices
@@ -543,9 +543,11 @@ pub fn verified_hw_serial(app: &App, serial: &str) -> Option<String> {
         .flatten()
 }
 
-/// How the transport's bytes travel (review net-1 N3): over a cable, TLS
-/// (wireless debugging) or in the clear. A network transport nothing
-/// proves to be TLS - `adb tcpip`, a server-made `ip:port` - is plaintext.
+/// How the transport's bytes travel (review net-1 N3): over a cable, an adb
+/// connection announced as Wireless debugging (encryption not confirmed:
+/// no adb signal proves TLS) or in the clear. A network transport nothing
+/// even announces as Wireless debugging - `adb tcpip`, a server-made
+/// `ip:port` - is plaintext.
 pub fn security(app: &App, serial: &str) -> crate::linksec::Security {
     let o = app.wifi.origin.get(serial);
     let proven = o.is_some_and(|o| o.reached.tls);
@@ -560,9 +562,10 @@ pub enum Gate {
     /// Not encrypted: what the tab shows would cross the network in the
     /// clear.
     Plain,
-    /// Encrypted, but nothing has shown that what answered is the phone:
-    /// the adb server's TLS accepts any certificate (review net-2 R2), so
-    /// "encrypted" is encrypted to whoever answered.
+    /// An adb connection nothing has shown to be the phone, and nothing
+    /// confirms as encrypted: the adb server reports no TLS state and
+    /// never insists on it (review net-7 R7-1). Shown for a typed address
+    /// that passed the probe and for a server-named transport alike.
     Unverified,
 }
 
@@ -578,12 +581,12 @@ pub fn gate(app: &App, serial: &str) -> Gate {
         Security::Usb => Gate::Open,
         Security::Plaintext if acked => Gate::Open,
         Security::Plaintext => Gate::Plain,
-        Security::Encrypted
+        Security::Wireless
             if acked || verified(app, serial) || companion_authenticated(serial) =>
         {
             Gate::Open
         }
-        Security::Encrypted => Gate::Unverified,
+        Security::Wireless => Gate::Unverified,
     }
 }
 
@@ -765,7 +768,7 @@ pub(crate) fn remember(app: &mut App, r: &Reached, tcpip: bool, basis: Basis) {
         };
         app.wifi.mismatch = Some(if known.proof.is_none() {
             format!(
-                "A device at {} gives the serial of your {name}, but this entry was made before buddy kept an Android ID for its phones, so nothing can check it, and a serial is public: it is not taken for that phone and nothing remembered was changed. Next: pair the companion's key in the Companion tab (a number compared on both screens proves the phone), or connect that phone by cable once to refresh the entry - or Forget it and connect again.",
+                "A device at {} gives the serial of your {name}, but this entry was made before buddy kept an Android ID for its phones, so nothing can check it, and a serial is public: it is not taken for that phone and nothing remembered was changed. Next: pair the companion's key in the Companion tab (a number compared on both screens proves the phone), or connect that phone by cable and press \"Switch to Wi-Fi\" (that refreshes the entry), or pair it again with Wireless debugging - or Forget it and connect again.",
                 r.addr.as_deref().unwrap_or(&r.serial),
             )
         } else {
@@ -1701,8 +1704,8 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
                     crate::linksec::PLAIN_HOVER,
                 );
             } else {
-                // (honest: encrypted is against eavesdropping, verified is
-                // against an active attacker - review net-3)
+                // (honest: no adb signal proves TLS, so no "encrypted" -
+                // review net-7 R7-1)
                 let (mark, basis) = crate::linksec::tls_mark(&e.serial);
                 ui.label(RichText::new(mark).small().color(pal.cool))
                     .on_hover_text(format!("{basis} {}", crate::linksec::TLS_MEANS));
@@ -1710,9 +1713,9 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
             let ok = verified(app, &e.serial) || companion_authenticated(&e.serial);
             if !ok {
                 ui.label(RichText::new(crate::linksec::verified_word(false)).small().color(pal.warn)).on_hover_text(
-                    "Nothing proves this is the phone it says it is: it is not taken for a remembered phone, and it changed nothing remembered. Encryption does not change that - see \"encrypted (TLS)\".",
+                    "Nothing proves this is the phone it says it is: it is not taken for a remembered phone, and it changed nothing remembered. Encryption would not change that - see the mark next to it for what is known about the connection.",
                 );
-            } else if security(app, &e.serial) == crate::linksec::Security::Encrypted {
+            } else if security(app, &e.serial) == crate::linksec::Security::Wireless {
                 ui.label(RichText::new(crate::linksec::verified_word(true)).small().color(pal.ok)).on_hover_text(
                     "This program checked the phone (its serial and Android ID, or its companion proved the pinned key): an active attacker pretending to be it would not pass.",
                 );

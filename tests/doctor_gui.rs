@@ -31,8 +31,9 @@ type State = Option<App>;
 /// tests of this binary take turns.
 static TURN: Mutex<()> = Mutex::new(());
 
-fn turn() -> std::sync::MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(|e| e.into_inner())
+fn turn() -> (std::sync::MutexGuard<'static, ()>, axross_android_buddy::hostnet::Turn) {
+    let g = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    (g, axross_android_buddy::hostnet::Turn::hold())
 }
 
 const GUID: &str = "adb-R58M12345-AbCdEf";
@@ -175,7 +176,7 @@ fn phone() -> Arc<Mutex<Phone>> {
 /// headline, and every step - a button for an action, the words for an
 /// instruction - and at least one of them.
 fn assert_actionable(h: &Harness<'_, State>, d: &doctor::Diagnosis) {
-    assert!(has_text(h, "Encrypted connection (TLS):"), "{d:?}");
+    assert!(has_text(h, "Wireless debugging (adb connection):"), "{d:?}");
     assert!(has_text(h, &d.headline), "headline {d:?}");
     assert!(has_text(h, "Next:"), "{d:?}");
     assert!(!d.steps.is_empty());

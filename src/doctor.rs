@@ -90,6 +90,10 @@ pub struct Facts {
     /// address with no interface (review net-6 R6-5): not probed and not
     /// connected - such an address cannot be reached as it stands.
     pub scopeless: Vec<SocketAddr>,
+    /// The names of this computer's network interfaces (loopback left out),
+    /// offered as the zone of a scope-less link-local address (review net-7
+    /// R7-3).
+    pub zones: Vec<String>,
     /// A pairing dialog is open on a phone (service listed).
     pub pairing_open: bool,
     /// The address this phone was last reached at, or the one typed.
@@ -125,6 +129,7 @@ impl Facts {
             mdns: MdnsFact::Working,
             connect_services: Vec::new(),
             scopeless: Vec::new(),
+            zones: Vec::new(),
             pairing_open: false,
             target: None,
             target_probe: None,
@@ -342,7 +347,7 @@ pub enum TlsState {
 impl TlsState {
     pub fn word(self) -> &'static str {
         match self {
-            TlsState::Working => "working (encrypted; not a proof of who answered)",
+            TlsState::Working => "working (adb connected; encryption not confirmed, who answered not proven)",
             TlsState::Ready => "can be connected now",
             TlsState::Impossible => "cannot run here",
             TlsState::Failing => "not working yet",
@@ -455,7 +460,7 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
             Cause::Working,
             TlsState::Working,
             "Wireless debugging is working",
-            "This phone is connected over TLS (Wireless debugging): encrypted against eavesdropping. Whether it is your phone is a separate question: \"verified\" in its row says so (a pinned companion key, or the identity check of a known phone).".into(),
+            "This phone is connected through the adb server as a Wireless debugging phone. The adb server does not report whether its connection is TLS, so buddy cannot confirm that it is encrypted, and whether it is your phone is a separate question: \"verified\" in its row says so (a pinned companion key, or the identity check of a known phone). For private data use the companion's secure channel.".into(),
             vec![Step::say(
                 "Nothing to fix. If something else is slow, the link's speed is shown in the phone's row.",
             )],
@@ -575,7 +580,7 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
                 format!("The phone announces Wireless debugging at {a}."),
                 vec![Step::act(
                     format!("Connect to {a}"),
-                    "Encrypted (TLS: against eavesdropping; who answered is checked by the connect, not by TLS)",
+                    "The adb server makes the connection; it does not report whether it is encrypted, and who answered is checked by the connect, not by TLS",
                     Action::Connect(a),
                 )],
             );
@@ -592,14 +597,27 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
         return d(
             Cause::AnnouncedWithoutInterface,
             TlsState::Failing,
-            "The phone is announced without its network interface",
+            "The address needs the network interface it is on",
             format!(
-                "The server lists the phone at [{ip}]:{port}, a link-local IPv6 address. Such an address only works with the interface it is on (the part after the % sign), and the list does not say which. It was not tried, so this is not a sign that the phone or the network is broken."
+                "[{ip}]:{port} is a link-local IPv6 address. Such an address only works with the interface it is on (the part after the % sign), and nothing says which. It was not tried, so this is not a sign that the phone or the network is broken."
             ),
             vec![
-                Step::say(format!(
-                    "Type the address with this computer's interface name, for example [{ip}%wlan0]:{port} (on Linux the name is in `ip link`; on macOS `ifconfig`; on Windows the number from `netsh interface ipv6 show interface`), or"
-                )),
+                Step::say(if f.zones.is_empty() {
+                    format!(
+                        "Type the address with this computer's interface name, for example [{ip}%wlan0]:{port} (on Linux the name is in `ip link`; on macOS `ifconfig`; on Windows the number from `netsh interface ipv6 show interface`), or"
+                    )
+                } else {
+                    let list: Vec<String> = f
+                        .zones
+                        .iter()
+                        .map(|z| format!("[{ip}%{z}]:{port}"))
+                        .collect();
+                    format!(
+                        "Type the address with the interface the phone is on - this computer's interfaces are: {}. Choose the Wi-Fi, USB-tethering or Bluetooth one the phone is connected through, for example {}; or",
+                        f.zones.join(", "),
+                        list[0]
+                    )
+                }),
                 Step::say(
                     "use the phone's IPv4 address from Settings > Developer options > Wireless debugging (the address and port shown there): it needs no interface name.",
                 ),
@@ -930,6 +948,21 @@ pub fn scopeless(a: &SocketAddr) -> bool {
     }
 }
 
+/// The interface names a scope-less link-local address may be typed with.
+pub fn zone_choices(s: &crate::hostnet::Snapshot) -> Vec<String> {
+    let mut v: Vec<String> = s
+        .ifaces
+        .iter()
+        .map(|i| i.name.clone())
+        .filter(|n| n != "lo")
+        .filter(|n| !n.is_empty() && n.len() <= 15 && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+        .collect();
+    let mut seen = std::collections::HashSet::new();
+    v.retain(|n| seen.insert(n.clone()));
+    v.truncate(8);
+    v
+}
+
 /// The phone's own announced connect services that [`scopeless`] holds back.
 pub fn scopeless_for(
     list: &[buddy_adb::wifi::MdnsService],
@@ -982,6 +1015,18 @@ pub fn collect(adb: &Adb, input: &Input, cancel: &Cancel) -> Facts {
     }
     f.target = input.addr.as_deref().and_then(buddy_adb::wifi::parse_addr);
     let within = Duration::from_secs(3);
+    // (a typed link-local IPv6 address without its interface cannot be
+    // connected: not probed - "invalid argument" is no sign of the network -
+    // and held like an announced one, review net-7 R7-3)
+    if let Some(t) = f.target.filter(scopeless) {
+        if !f.scopeless.contains(&t) {
+            f.scopeless.push(t);
+        }
+        f.target = None;
+        f.zones = crate::hostnet::collect()
+            .map(|s| zone_choices(&s))
+            .unwrap_or_default();
+    }
     f.target_probe = f.target.map(|t| crate::tlsprobe::probe(t, within, cancel));
     f.announced_probe = f
         .connect_services
@@ -1328,6 +1373,7 @@ mod tests {
                                                     mdns: mdns.clone(),
                                                     connect_services: services.clone(),
                                                     scopeless: Vec::new(),
+                                                    zones: Vec::new(),
                                                     pairing_open: n % 7 == 0,
                                                     target: (n % 3 != 0).then_some(a),
                                                     target_probe: tp.clone(),

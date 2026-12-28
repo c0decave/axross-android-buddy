@@ -840,6 +840,27 @@ pub fn connect_checked_within(
     Ok(r)
 }
 
+/// Why a remembered address cannot be used (review net-7 R7-4): a stored
+/// link-local address names its interface (`[fe80::1%usb0]:5555`); when that
+/// interface is not on this computer now the name does not resolve - say
+/// so, with the way on.
+pub fn unparsable_remembered(addr: &str) -> String {
+    let zone = addr
+        .strip_prefix('[')
+        .and_then(|r| r.split_once("]:"))
+        .and_then(|(inner, _)| inner.split_once('%'))
+        .map(|(_, z)| z)
+        .filter(|z| !z.is_empty() && z.parse::<u32>().is_err());
+    match zone {
+        Some(z) => format!(
+            "the remembered address {addr} is on the network interface \"{z}\", which is not on this computer now. Next: plug the phone's USB tethering or Bluetooth network (or the adapter) in again so \"{z}\" comes back, or Forget this phone in Known phones and connect it again (that finds its interface anew)."
+        ),
+        None => format!(
+            "the remembered address ({addr}) is not an address. Next: Forget this phone in Known phones and connect it again."
+        ),
+    }
+}
+
 /// The text to connect to for an announced service: a link-local IPv6
 /// address without its interface cannot be connected (the system says
 /// "invalid argument"), so it is refused with the step to take (review
@@ -1303,7 +1324,7 @@ fn reconnect_now(
     // this computer is on that network - anywhere else a click is asked
     // for. Review wifi F1/F6)
     let ip = buddy_adb::wifi::parse_addr(&addr)
-        .ok_or_else(|| "the remembered address is not an address".to_owned())?
+        .ok_or_else(|| unparsable_remembered(&addr))?
         .ip();
     let net = crate::hostnet::collect()
         .map_err(|e| format!("this computer's network could not be read ({e})"))?;

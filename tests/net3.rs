@@ -105,6 +105,7 @@ struct Gui {
     app: App,
     frames: u32,
     _net: NetGuard,
+    _turn: axross_android_buddy::hostnet::Turn,
 }
 
 impl Gui {
@@ -124,6 +125,7 @@ impl Gui {
         } else {
             NetGuard::Shared(NET.read().unwrap_or_else(|e| e.into_inner()))
         };
+        let turn = axross_android_buddy::hostnet::Turn::hold();
         // (the fakes' phones are at 192.168.1.x: this computer is on that
         // network, as far as the reconnect's check of a remembered address
         // asks - review wifi F1)
@@ -146,6 +148,7 @@ impl Gui {
             app,
             frames: 0,
             _net: net,
+            _turn: turn,
         };
         for _ in 0..3 {
             g.run();
@@ -320,7 +323,7 @@ fn tls_by_probe_when_mdns_is_off() {
     assert!(o.reached.tls, "the probe is the signal");
     assert_eq!(
         wifi::security(&g.app, "192.168.1.20:37123"),
-        axross_android_buddy::linksec::Security::Encrypted
+        axross_android_buddy::linksec::Security::Wireless
     );
 }
 
@@ -360,7 +363,7 @@ fn the_doctors_connect_by_address_ends_as_tls() {
     assert!(g.listed("192.168.1.20:37124"), "{}", status(&g.app));
     assert_eq!(
         wifi::security(&g.app, "192.168.1.20:37124"),
-        axross_android_buddy::linksec::Security::Encrypted,
+        axross_android_buddy::linksec::Security::Wireless,
         "the button ends as TLS"
     );
     assert!(!wifi::security(&g.app, "192.168.1.20:37124").plain());
@@ -1115,7 +1118,7 @@ fn an_address_is_called_tls_by_what_it_answered_not_by_encrypted_alone() {
     assert!(m.contains("answered STLS"), "{m}");
     assert!(why.contains("peer's word"));
     let (m, _) = axross_android_buddy::linksec::tls_mark(BY_NAME);
-    assert_eq!(m, "encrypted (TLS)");
+    assert_eq!(m, "adb, announced as Wireless debugging");
 }
 
 fn want(stored: Option<u32>, seen: bool, claim: Option<u32>) -> axross_android_buddy::wifi::Expect {

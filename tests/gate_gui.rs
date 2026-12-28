@@ -25,8 +25,9 @@ type State = Option<App>;
 /// tests of this binary take turns.
 static TURN: Mutex<()> = Mutex::new(());
 
-fn turn() -> std::sync::MutexGuard<'static, ()> {
-    TURN.lock().unwrap_or_else(|e| e.into_inner())
+fn turn() -> (std::sync::MutexGuard<'static, ()>, axross_android_buddy::hostnet::Turn) {
+    let g = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    (g, axross_android_buddy::hostnet::Turn::hold())
 }
 
 const PLAIN: &str = "192.168.77.9:5555";
@@ -172,7 +173,7 @@ fn every_private_tab_asks(serial: &str, title: &str, yes: &str) {
         Tab::Backup,
     ];
     for tab in tabs {
-        if title == "Is this your phone?" && tab == Tab::Companion {
+        if title == axross_android_buddy::linksec::UNVERIFIED_TITLE && tab == Tab::Companion {
             // (the way to the proof: open, see below)
             continue;
         }
@@ -196,7 +197,7 @@ fn every_private_tab_asks(serial: &str, title: &str, yes: &str) {
     // the answer, on the Tools tab (the bug report): the card goes
     app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Tools;
     step(&mut h);
-    if title == "Is this your phone?" {
+    if title == axross_android_buddy::linksec::UNVERIFIED_TITLE {
         // (net-5 R5-3: nothing to type, nothing printed to copy: the card
         // says what the connection says as its own word, and leads with
         // the proof - the companion's key)
@@ -265,7 +266,7 @@ fn over_an_encrypted_connection_nobody_verified_every_private_tab_asks_is_this_y
     // (a server-made TLS name nobody remembers: encrypted to whoever answered)
     every_private_tab_asks(
         TLS_NAMED,
-        "Is this your phone?",
+        axross_android_buddy::linksec::UNVERIFIED_TITLE,
         "Continue without verification (this session)",
     );
 }

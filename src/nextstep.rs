@@ -419,15 +419,15 @@ impl Msg {
             ],
             // (the card has its own button: "Continue anyway" / "Continue without verification" - this phone, this session; the words say the rest)
             Msg::GatePlain => vec![say(
-                "Press Continue anyway if this connection is fine for what the tab shows (this phone, this session). Safer: connect by cable, or use Wireless debugging (encrypted) where the phone is on Wi-Fi; on a Bluetooth or hotspot link Wireless debugging usually does not run - use the cable, or put the phone on Wi-Fi.",
+                "Press Continue anyway if this connection is fine for what the tab shows (this phone, this session). Safer: connect by cable, or use Wireless debugging (designed to be encrypted; buddy cannot confirm it) where the phone is on Wi-Fi; on a Bluetooth or hotspot link Wireless debugging usually does not run - use the cable, or put the phone on Wi-Fi.",
             )],
             Msg::GateUnverified => vec![say(
-                "Press Pair the companion's key: this program and the phone show the same number, compare them - that is the proof. Or connect by cable. Only if neither is possible, press Continue without verification (this session): encryption alone does not show who answered.",
+                "Press Pair the companion's key: this program and the phone show the same number, compare them - that is the proof. Or connect by cable. Only if neither is possible, press Continue without verification (this session): buddy cannot confirm this adb connection is encrypted, and nothing shows who answered.",
             )],
             Msg::PhoneForgotKey => vec![
                 Step::Do(PairKey),
                 say(
-                    "Pair again: a number is shown here and on the phone; compare, then confirm on both. Over a cable or an encrypted connection. Until then nothing is sent to this phone's companion.",
+                    "Pair again: a number is shown here and on the phone; compare, then confirm on both. Over a cable is safest. Until then nothing is sent to this phone's companion.",
                 ),
             ],
             Msg::PhoneHoldsKey => vec![

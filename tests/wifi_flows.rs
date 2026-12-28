@@ -108,6 +108,7 @@ struct Gui {
     app: App,
     frames: u32,
     _net: NetGuard,
+    _turn: axross_android_buddy::hostnet::Turn,
 }
 
 impl Gui {
@@ -127,6 +128,7 @@ impl Gui {
         } else {
             NetGuard::Shared(NET.read().unwrap_or_else(|e| e.into_inner()))
         };
+        let turn = axross_android_buddy::hostnet::Turn::hold();
         // (the fakes' phones are at 192.168.1.x: this computer is on that
         // network, as far as the reconnect's check of a remembered address
         // asks - review wifi F1)
@@ -150,6 +152,7 @@ impl Gui {
             app,
             frames: 0,
             _net: net,
+            _turn: turn,
         };
         for _ in 0..3 {
             g.run();
@@ -1102,6 +1105,11 @@ fn a_legacy_entry_never_takes_a_claimants_proof() {
     });
     let t = status(&g.app);
     assert!(t.contains("not taken for that phone"), "{t}");
+    // (review net-7 R7-6: the ways out are the actions that really refresh
+    // the entry - plugging a cable in alone changes nothing)
+    assert!(t.contains("Switch to Wi-Fi"), "{t}");
+    assert!(t.contains("Forget it"), "{t}");
+    assert!(!t.contains("by cable once"), "{t}");
     assert_eq!(g.app.settings.wifi_phones, vec![known], "nothing adopted");
     assert!(!g.app.wifi.origin["192.168.1.50:5555"].verified);
     // a frame stays within the freeze budgets
@@ -1139,7 +1147,7 @@ fn plaintext_transports_are_found_and_ask_once() {
     );
     assert_eq!(
         wifi::security(&g.app, BY_NAME),
-        axross_android_buddy::linksec::Security::Encrypted
+        axross_android_buddy::linksec::Security::Wireless
     );
     for tab in [
         axross_android_buddy::ui::Tab::Screen,

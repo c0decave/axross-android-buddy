@@ -98,7 +98,7 @@ What it says:
   the same numbers in a café or on another phone's hotspot (every Android hotspot is 192.168.43.0/24) are
   not it. A click on *Connect* can override. **On a Bluetooth network the phone's Bluetooth address**
   (the neighbour table's, which the Bluetooth pairing authenticates) is kept and held to.
-- **Encryption:** a connection is called Wireless debugging (TLS) when this program's own probe of its
+- **Wireless debugging or plaintext:** a connection is treated as Wireless debugging (not as `adb tcpip`; encryption still not confirmed, see below) when this program's own probe of its
   address gets the TLS upgrade (`STLS`, as the adb server reads it - a plaintext port answers `AUTH`), or when
   its name is the server's own mDNS form (it makes that only by connecting to an instance it knows from
   pairing). The probe alone is the signal for an address you type: the server's mDNS does not have to list it
@@ -108,20 +108,20 @@ What it says:
   connection says "not encrypted" in every header and list, and the tabs that carry private data - the
   screen and typing, Messages, Files, Backup, Apps and installs, the shell, Logcat, the modem, Companion,
   **and** the bug report and quick switches (Tools), Network, Device info and Health - ask once per phone and
-  session before they open. An encrypted connection that nothing has verified asks too ("Is this your
-  phone?"): the adb server's TLS client accepts any certificate, so encrypted means encrypted to whoever
-  answered. Messages go through the companion's sealed channel without asking once its key is paired - but
+  session before they open. An adb connection announced as Wireless debugging that nothing has verified asks too ("Is this your phone? Not known to be encrypted"): the host adb never insists on TLS and reports no TLS state, so this program never calls an adb transport encrypted. Messages go through the companion's sealed channel without asking once its key is paired - but
   what the tab still does over ADB itself (reading Google Messages' database, opening a conversation on the
   phone) is held by the same question, in the workers too (`linkgate`), and so is the other pane of Files.
   Everything sent over plaintext (files, typed text, an unlock PIN) can be read on the network. Bluetooth
   tethering is a link between your computer and the phone only; a hotspot is shared with whoever has its
   password. The unlock dialog asks before a PIN goes over it.
-- **What "encrypted (TLS)" says, and what "verified" says.** *Encrypted* protects against **eavesdropping**:
-  what goes over it cannot be read on the way. It does not say who answered: the adb server accepts any
-  certificate the other end shows, and answering `STLS` takes one 24-byte packet, so a device on the network
-  can answer at the address and be encrypted to. Only *verified* - the companion's pinned key proved in a
-  session, or the identity check of a remembered phone (serial and Android ID) - protects against an
-  **active attacker** pretending to be the phone. The header shows both marks. A transport the server made
+- **What this program calls "encrypted", and what "verified" says (net-7 R7-1).** No adb signal proves TLS: the
+  host adb connects in plain adb unless the peer asks for the upgrade, never insists on TLS, and neither
+  `host:devices-l` nor mDNS says what a connection used - for a typed `ip:port` and for a transport the server
+  named itself alike. So an adb transport is labelled "adb connection, encryption not confirmed" (header marks:
+  `adb, announced as Wireless debugging`, `adb, answered STLS when asked`). The only thing called **encrypted and
+  verified** is the companion's own secure channel after the short number was compared (its pinned key).
+  *Verified* for an adb transport - the identity check of a remembered phone (serial and Android ID) - protects
+  against a device pretending to be the phone, not against a listener. A transport the server made
   itself, named `adb-<serial>-<x>._adb-tls-connect._tcp`, is **not** verified by its name (the name is public
   in mDNS): the name starts the check, and until the check passes it is "Is this your phone?". That card is
   not a check you can pass by typing: nothing public is asked for (see "Who answered: the proof" below).
@@ -162,22 +162,23 @@ this program; the adb server owns it. If that moves into buddy, it becomes step 
   report, and the card says it is the phone's word.
 - **"TLS" of an `ip:port` is asked of the address twice** - once before the adb server connects and once after
   - and both must answer `STLS`; a peer that flips reads as plaintext (and is then refused for an Android 11+).
-  The mark in the header says what it rests on: `encrypted (TLS)` for a transport the server named itself
-  (`adb-..._adb-tls-connect._tcp`), `TLS (answered STLS when asked)` for an address. The probe is a connection
+  The mark in the header says what it rests on: `adb, announced as Wireless debugging` for a transport the
+  server named itself (`adb-..._adb-tls-connect._tcp`), `adb, answered STLS when asked` for an address. The probe is a connection
   of its own: it is the peer's word, not a property of the server's transport.
 - **Whether the adb server's own connection is TLS cannot be read** (review net-6 R6-4): `host:devices-l`,
   `host:features` and the transport list say nothing of it, and this program has no way to watch the
-  server's socket. So for a typed `ip:port` the program says only what it saw: the card for such a connection
-  does **not** say "The connection is encrypted"; it says the address answered the TLS request when asked,
-  that nothing shows the server's connection is encrypted, and what to do (pair the companion's key; connect
-  through the phone's Wireless debugging entry, which the adb server names and encrypts itself; or a cable).
-  The connect is still accepted - refusing every typed address would keep a real Wireless debugging port
-  from ever connecting - but nothing about it counts as proof: its private tabs ask first, and the plaintext
-  opt-in is never lifted by it. The transport the server named itself (`adb-..._adb-tls-connect._tcp`) is
-  the only one the card calls encrypted.
+  server's socket. So for **every** adb transport the program says only what it
+  knows: the card ("Is this your phone? Not known to be encrypted") says what the connection rests on (an
+  announcement, or an answer to the program's own probe), that encryption is not confirmed, and the next step:
+  pair the companion's key and use its secure channel for private data, or a cable. The connect itself is
+  accepted - refusing every address would keep a real Wireless debugging port from connecting. For an Android
+  11+ phone the plaintext refusal (`plain_guard`) **does not apply** to a typed address that passed the
+  probe, nor to a server-named transport: for them the per-session card is the only gate, so it is shown
+  for both (a device can spoof a name as well as a probe), and nothing is sent before "Continue".
 - **A legacy remembered phone (no Android ID kept) is never adopted by a click** (R6-6): the old "Is this your
   phone?" window stored the claimant's own Android ID, a trust on first use. A claimant of such an entry stays
-  unverified; the message names the companion's key (a number compared on both screens) or a cable.
+  unverified; the message names the companion's key (a number compared on both screens), a cable, or the
+  actions that really refresh the entry: "Switch to Wi-Fi" from a cable connection, or pairing it again.
 - Plaintext needs an explicit per-phone decision with a warning, never silently.
 
 ### Long transfers and the companion session
@@ -308,7 +309,7 @@ chosen - a remembered one, or an address typed - it reads, on a worker, the adb 
 (working? which services?), a probe of the phone's last or typed address and of its announced one
 (`STLS`, `AUTH`, refused, no answer), the router (does it answer?), and the link kind - and shows:
 
-**Link** · **Encrypted connection (TLS)**: *working / can be connected now / cannot run here / not working
+**Link** · **Wireless debugging (adb connection)**: *working / can be connected now / cannot run here / not working
 yet* · **why** · **Next**: one or more buttons or exact instructions. Every outcome has at least one; a test
 runs every combination of the facts (more than ten thousand) and asserts it.
 

@@ -1,18 +1,16 @@
 //! Review net-6 regressions that need no phone.
 use axross_android_buddy::linksec;
 
-/// R6-4: a typed `ip:port` is "encrypted" only by this program's own probe,
-/// a connection the adb server did not make: the card must not say the
-/// connection is encrypted, and must name a next step.
+/// R6-4 / net-7 R7-1: neither card says the connection is encrypted, and
+/// both name a next step (the companion's secure channel).
 #[test]
-fn the_card_for_a_typed_address_does_not_claim_encryption() {
-    let t = linksec::unverified_card_text("Files", false);
-    assert!(!t.contains("The connection is encrypted"), "{t}");
-    assert!(t.contains("not known to be encrypted"), "{t}");
-    assert!(t.contains("Next:"), "{t}");
-    // (the server's own transport: TLS by its doing)
-    let t = linksec::unverified_card_text("Files", true);
-    assert!(t.contains("The connection is encrypted"), "{t}");
+fn the_card_never_claims_encryption() {
+    for named in [false, true] {
+        let t = linksec::unverified_card_text("Files", named);
+        assert!(!t.contains("The connection is encrypted"), "{t}");
+        assert!(t.contains("not confirmed to be encrypted"), "{t}");
+        assert!(t.contains("Next:"), "{t}");
+    }
 }
 
 /// R6-8: an acknowledgement given while no transport id was known does not

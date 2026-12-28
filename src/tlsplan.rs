@@ -125,7 +125,7 @@ pub fn plan(sdk: Option<u32>, link: LinkKind, tls_absent_here: bool) -> Plan {
             ),
         },
         _ => Plan::TlsRequired {
-            next: "Use Wireless debugging: switch it on in the phone's Developer options (the phone and this computer on the same Wi-Fi) and pair with the QR code or the pairing code. It is encrypted (against eavesdropping; who answered is a separate check), and it is how this phone is reached.".into(),
+            next: "Use Wireless debugging: switch it on in the phone's Developer options (the phone and this computer on the same Wi-Fi) and pair with the QR code or the pairing code. It is designed to be encrypted (buddy cannot confirm it for a given connection; who answered is a separate check), and it is how this phone is reached.".into(),
         },
     }
 }
@@ -170,7 +170,7 @@ pub fn proposal(sdk: Option<u32>, link: LinkKind, plain_now: bool) -> Option<Str
     }
     match plan(sdk, link, false) {
         Plan::TlsRequired { .. } if matches!(link, LinkKind::Wifi) && sdk.is_none_or(|s| s >= FIRST_TLS_SDK) => Some(
-            "This phone can use Wireless debugging now (it is on Wi-Fi and its Android has it). It is encrypted; adb tcpip is not. Switch: turn Wireless debugging on in its Developer options and pair it (QR or code), then \"Back to USB\" for the old connection."
+            "This phone can use Wireless debugging now (it is on Wi-Fi and its Android has it). It is designed to be encrypted; adb tcpip is not. Switch: turn Wireless debugging on in its Developer options and pair it (QR or code), then \"Back to USB\" for the old connection."
                 .into(),
         ),
         _ => None,

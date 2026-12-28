@@ -291,7 +291,7 @@ pub fn draw(ui: &mut Ui, d: &Diagnosis, pal: &crate::theme::Palette) -> Option<A
         doctor::TlsState::Failing => pal.bad,
     };
     ui.label(
-        RichText::new(format!("Encrypted connection (TLS): {}", d.tls.word()))
+        RichText::new(format!("Wireless debugging (adb connection): {}", d.tls.word()))
             .strong()
             .color(colour),
     );

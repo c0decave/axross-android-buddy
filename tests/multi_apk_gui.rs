@@ -38,10 +38,14 @@ impl egui::DroppedFile for Dropped {
     }
 }
 
-fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
+fn harness_sized(
+    addr: std::net::SocketAddr,
+    home: PathBuf,
+    size: [f32; 2],
+) -> Harness<'static, State> {
     buddy_adb::conn::set_connect_hook(buddy_fake::small_buffers);
     Harness::builder()
-        .with_size([1400.0, 900.0])
+        .with_size(size)
         // (a frame's time as a window's at 60 Hz: the confirm's dwell is in
         // the window's time)
         .with_step_dt(1.0 / 60.0)
@@ -113,7 +117,17 @@ fn tmpdir(name: &str) -> PathBuf {
 
 /// The window with the phone opened on its Apps tab, the list read.
 fn open(f: &FakeServer, home: PathBuf) -> Harness<'static, State> {
-    let mut h = harness(f.addr, home);
+    open_sized(f, home, [1400.0, 900.0], 1.0)
+}
+
+fn open_sized(
+    f: &FakeServer,
+    home: PathBuf,
+    size: [f32; 2],
+    zoom: f32,
+) -> Harness<'static, State> {
+    let mut h = harness_sized(f.addr, home, size);
+    h.ctx.set_zoom_factor(zoom);
     until(&mut h, "opened", |h| {
         h.state()
             .as_ref()
@@ -786,4 +800,188 @@ fn the_action_buttons_do_not_move_between_frames_when_details_appear() {
         "the button moved between frames (several): {ys:?}"
     );
     let _ = std::fs::remove_dir_all(&home);
+}
+
+fn many_apps(n: usize, tag: &str) -> (FakeServer, PathBuf) {
+    let a = TestSigner::new("a");
+    let mut phone = Phone::new("Pixel_9");
+    for i in 0..n {
+        phone = phone.with_app(&[base(&format!("org.example.p{i:02}"), 1, &a)], &[0]);
+    }
+    let f = FakeServer::start();
+    f.add_phone("MLAYOUT7", phone);
+    (f, tmpdir(tag))
+}
+
+fn p_row(i: usize) -> String {
+    row(&format!("org.example.p{i:02}"))
+}
+
+/// Rows of the list lying fully inside the window.
+fn rows_on_screen(h: &Harness<'_, State>, n: usize) -> usize {
+    let screen = h.ctx.content_rect();
+    (0..n)
+        .filter(|i| {
+            h.query_by_label_contains(&p_row(*i)).is_some_and(|node| {
+                let r = node.rect();
+                r.top() >= screen.top() && r.bottom() <= screen.bottom()
+            })
+        })
+        .count()
+}
+
+/// Review net-7 R7-2: with nothing picked the list takes the room (the
+/// details' reserve is for a picked app only): at 1400x900 well over the
+/// 7 rows the fixed reserve left.
+#[test]
+fn the_list_keeps_its_room_when_nothing_is_picked() {
+    let (f, home) = many_apps(30, "room");
+    let mut h = open(&f, home.clone());
+    for _ in 0..5 {
+        h.step();
+    }
+    let n = rows_on_screen(&h, 30);
+    assert!(n >= 12, "only {n} rows are on screen with nothing picked");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// Scroll the central area (wheel over its edge) until part of `want` lies
+/// inside what the central area shows (right of `origin_x`, above the
+/// status bar), and return where to click on it; None when it never does. A
+/// control wider than the window can only be reached that way.
+fn scroll_to(
+    h: &mut Harness<'static, State>,
+    want: &str,
+    origin_x: f32,
+) -> Option<egui::Pos2> {
+    let screen = h.ctx.content_rect();
+    // (what the central panel shows: the window less the sidebar and the
+    // status bar - which wraps and grows in a narrow window - less the
+    // panel's margin and its scrollbar)
+    let bar_top = h
+        .query_all_by_label_contains("device(s)")
+        .map(|n| n.rect().top())
+        .fold(screen.bottom(), f32::min);
+    let shown = egui::Rect::from_min_max(
+        egui::pos2(origin_x + 4.0, screen.top()),
+        egui::pos2(screen.right() - 28.0, bar_top - 8.0),
+    );
+    let (mut dx, mut dy) = (-30.0f32, -30.0f32);
+    let mut seen = false;
+    for i in 0..200 {
+        // (a wheel's scroll glides: let it settle before looking)
+        for _ in 0..25 {
+            h.step();
+        }
+        match h.query_by_label(want).or_else(|| h.query_by_label_contains(want)) {
+            Some(n) => {
+                seen = true;
+                let r = n.rect();
+                            let vis = r.intersect(shown);
+                if vis.width() >= 24.0 && vis.height() >= 16.0 {
+                    // (the near edge: the part of a wide control the window shows)
+                    return Some(egui::pos2(vis.left() + 8.0, vis.center().y));
+                }
+                // (towards it, a step at a time: one that overshoots would
+                // take the row out of the drawn range)
+                // (a wide control needs only its near part in: no sideways
+                // scroll while any of it is across)
+                dx = if r.left() > shown.right() - 24.0 { -30.0 } else if r.right() < shown.left() + 24.0 { 30.0 } else { 0.0 };
+                dy = if r.top() > shown.bottom() - 16.0 { -30.0 } else if r.bottom() < shown.top() + 16.0 { 30.0 } else { 0.0 };
+            }
+            // (not drawn: it was passed - go back; or not reached yet)
+            None if seen => {
+                dx = -dx;
+                dy = -dy;
+            }
+            None => {}
+        }
+        // (over the central area's own edge, which a list's scroll does not
+        // take: the pointer alternates between two places)
+        let px = if i % 2 == 0 { screen.right() - 12.0 } else { screen.right() - 40.0 };
+        h.event(egui::Event::PointerMoved(egui::pos2(px, screen.center().y)));
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(dx, dy),
+            modifiers: Modifiers::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+    }
+    None
+}
+
+/// A primary-button click at `pos` (a point inside the window, which
+/// `click()` on a node wider than the window would not give).
+fn click_pos(h: &mut Harness<'static, State>, pos: egui::Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    h.step();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        });
+        h.step();
+    }
+    h.step();
+}
+
+/// Review net-7 R7-2: at the minimum window and at 200 % zoom every control
+/// can be brought into the window and clicked: the first row of the list,
+/// then the details' last buttons ("Uninstall…" opens its confirmation).
+fn reach_all(size: [f32; 2], zoom: f32, tag: &str, pointer: bool) {
+    let (f, home) = many_apps(30, tag);
+    let mut h = open_sized(&f, home.clone(), size, zoom);
+    for _ in 0..5 {
+        h.step();
+    }
+    // (where the central area starts: the left edge of a row, unscrolled)
+    let first = "org.example.notes   v";
+    let origin_x = h.get_by_label_contains(first).rect().left();
+    let at = scroll_to(&mut h, first, origin_x)
+        .unwrap_or_else(|| panic!("the first row of the list cannot be brought into the window ({tag})"));
+    if pointer {
+        click_pos(&mut h, at);
+    } else {
+        h.get_by_label_contains(first).click_accesskit();
+        h.step();
+    }
+    until(&mut h, "picked", |h| {
+        session(h).apps.picked() == vec!["org.example.notes".to_string()]
+    });
+    let mut at = None;
+    for last in ["Back up", "Uninstall…"] {
+        at = Some(scroll_to(&mut h, last, origin_x).unwrap_or_else(|| {
+            panic!("{last} cannot be brought into the window ({tag})")
+        }));
+    }
+    if pointer {
+        click_pos(&mut h, at.unwrap());
+    } else {
+        h.get_by_label("Uninstall…").click_accesskit();
+        h.step();
+    }
+    until(&mut h, "the confirmation", |h| {
+        app(h)
+            .ask
+            .as_ref()
+            .is_some_and(|q| matches!(q.action, AskAction::UninstallMany(_)))
+    });
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn every_control_is_reachable_at_the_minimum_window() {
+    reach_all([720.0, 480.0], 1.0, "reach-min", true);
+}
+
+#[test]
+fn every_control_is_reachable_at_200_percent_zoom() {
+    // (at 200 % the central area is a sliver ~50 points wide: egui scrolls a
+    // 550-point row sideways when a press focuses it, so the pointer's
+    // release misses; every control is still brought into view by the
+    // scroll, and the activation is the screen reader's)
+    reach_all([720.0, 480.0], 2.0, "reach-z2", false);
 }

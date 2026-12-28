@@ -103,7 +103,7 @@ pub struct BatchView {
 }
 
 /// The height kept below the list for the app's actions and details, in rows
-/// (a constant: see the list's height).
+/// while an app is picked (see the list's height).
 const DETAILS_ROWS: f32 = 12.0;
 
 impl BatchView {
@@ -1450,13 +1450,22 @@ impl AppsPane {
         // (the list's few rows stay within what is seen of the window: a
         // scroll area cut by the window's own can't bring a row into view)
         let seen = (ui.clip_rect().bottom() - ui.cursor().top()).max(row_h * 2.0);
-        let min_list = (row_h * 4.0).min(avail * 0.5).min(seen);
+        let min_list = (row_h * 4.0).min(avail * 0.5).min(seen).max(row_h * 2.0);
         // (a height of its own for what is below the list, the same in
         // every frame: it came from the last frame's measured details, and
         // the buttons moved tens of pixels under a click aimed at them -
         // review net-6 R6-2. What does not fit is reached by the window's
         // own scroll.)
-        let details_h = row_h * DETAILS_ROWS;
+        // (kept only while something is picked - with nothing picked the
+        // list takes the room; and at most 40 % of the height, so a small
+        // window or a big zoom keeps rows in the list - review net-7 R7-2.
+        // The reserve depends on the pick, never on what has loaded.)
+        let reserved = !self.picked.is_empty();
+        let details_h = if self.picked.is_empty() {
+            row_h
+        } else {
+            (row_h * DETAILS_ROWS).min(avail * 0.4)
+        };
 
         let mut clicked: Option<(String, egui::Modifiers)> = None;
         egui::ScrollArea::vertical()
@@ -1543,6 +1552,14 @@ impl AppsPane {
             self.click_row(&name, m, &shown);
         }
         ui.separator();
+        // (the pick changed in this frame: the list was laid out for the old
+        // state, so what is below it would sit where the next frame moves it
+        // from - it is drawn from the next frame on, never twice in two
+        // places; review net-6 R6-2)
+        if reserved != !self.picked.is_empty() {
+            ui.ctx().request_repaint();
+            return;
+        }
         if self.picked.len() > 1 {
             ui.scope(|ui| self.many_ui(ui, jobs, key, dev));
             return;

@@ -64,7 +64,7 @@ pub fn tool_candidates(tool: &str, env_var: &str, setting: Option<&Path>) -> Vec
     let mut out = tool_candidates_all(tool, env_var, setting);
     // (a test binary only ever looks at the tool a test made itself)
     if real_tools_forbidden() {
-        out.retain(|p| under_temp(p));
+        out.retain(|p| may_run_in_tests(p));
     }
     out
 }
@@ -159,11 +159,21 @@ fn under_temp(p: &Path) -> bool {
     p.starts_with(&t) || canon(p).starts_with(canon(&t))
 }
 
+/// What a test binary may run: a fake under the temporary folder, or one of
+/// this workspace's own fakes (`fake-adb`, `fake-fastboot`, built by cargo
+/// beside the tests).
+fn may_run_in_tests(p: &Path) -> bool {
+    under_temp(p)
+        || p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("fake-"))
+}
+
 static VIOLATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// Whether `program` may be run now: `Err` names why not (and counts it).
 pub fn check_spawn(program: &Path) -> std::result::Result<(), String> {
-    if real_tools_forbidden() && !under_temp(program) {
+    if real_tools_forbidden() && !may_run_in_tests(program) {
         VIOLATIONS.fetch_add(1, Ordering::SeqCst);
         return Err(format!(
             "a test ran a program of this machine's ({}): point BUDDY_ADB / BUDDY_FASTBOOT at a fake under the temporary folder",
@@ -231,6 +241,12 @@ pub(crate) fn command(program: &Path) -> Command {
     if let Err(e) = check_spawn(program) {
         panic!("{e}");
     }
+    command_unchecked(program)
+}
+
+/// [`command`] for a program the caller has checked (or that only runs
+/// another one that was: the journaled run's `sh`).
+fn command_unchecked(program: &Path) -> Command {
     let mut c = Command::new(program);
     c.stdin(Stdio::null());
     #[cfg(unix)]
@@ -532,7 +548,11 @@ impl Fastboot {
         // The script is fixed; the program, the journal and the token are
         // its arguments, never text in it.
         let script = r#"j="$1"; t="$2"; shift 2; "$@" >>"$j" 2>&1; rc=$?; printf 'BUDDY-EXIT %s %s\n' "$t" "$rc" >>"$j"; exit $rc"#;
-        let mut child = command(Path::new("/bin/sh"))
+        // (the shell runs the tool: it is the tool that is checked)
+        if let Err(e) = check_spawn(&self.path) {
+            panic!("{e}");
+        }
+        let mut child = command_unchecked(Path::new("/bin/sh"))
             .arg("-c")
             .arg(script)
             .arg("buddy-fastboot")

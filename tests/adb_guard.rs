@@ -108,8 +108,11 @@ fn running_a_real_program_panics_and_is_counted() {
     assert_eq!(run::violations(), before + 1);
     assert!(run::check_spawn(Path::new("/usr/bin/adb")).is_err());
     assert!(run::check_spawn(&std::env::temp_dir().join("adb")).is_ok());
+    // (the workspace's own fakes, built beside the tests)
+    assert!(run::check_spawn(Path::new("/x/target/debug/fake-fastboot")).is_ok());
+    assert!(run::check_spawn(Path::new("/x/target/debug/not-fake-fastboot")).is_err());
     // (taken back: this test asked on purpose)
-    assert_eq!(run::take_violations(), before + 2);
+    assert_eq!(run::take_violations(), before + 3);
 }
 
 /// The backstops at the end of a binary, seen from outside: the binary

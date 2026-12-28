@@ -472,7 +472,10 @@ fn over_plaintext_the_card_offers_the_companions_key_and_its_tab_is_open() {
         .is_none(),
         "no \"Continue anyway\" needed to reach the pairing"
     );
-    assert!(has_text(&h, "protected by the number you compare"));
+    // (the page's note comes with the probe's answer: as long as it takes)
+    until(&mut h, "the pairing's note", |h| {
+        has_text(h, "protected by the number you compare")
+    });
     // (and nothing else was opened by it: the workers' gate is still shut)
     assert!(!axross_android_buddy::linkgate::private_adb_ok(PLAIN));
     set_override(None);

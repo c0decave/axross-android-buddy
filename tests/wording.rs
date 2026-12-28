@@ -16,8 +16,17 @@
 //! crates/*/README.md). Text is normalised first: case, hyphens, runs of
 //! white space and markdown marks do not hide a claim.
 //!
-//! Not covered (said so): a claim assembled from separate `const`s at run
-//! time, or by text read from a file at run time.
+//! Review net-10 R10-8 closed three more ways round it: the consts used in
+//! a text are resolved (`format!("{A} {B}")`, `[A, B].concat()`, `A + B`,
+//! also over several lines); in a text that is about adb ANYWHERE (a
+//! paragraph, a tooltip, a literal) every sentence that names a protection
+//! must be approved - the topic in one sentence and the claim in the next
+//! no longer separates them; and a sentence about "the connection", "the
+//! link" or "the transport" that names a protection is judged like one
+//! about adb, with no adb word near it.
+//!
+//! Not covered (said so): text read from a file at run time, or built from
+//! pieces that no `const`, literal or call joins in the source.
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -314,6 +323,20 @@ fn sentences(t: &str) -> Vec<String> {
         .collect()
 }
 
+/// Words that make a sentence about a connection without saying adb
+/// (review net-10 R10-8c): such a sentence is judged like an adb one.
+const LINK_WORDS: &[&str] = &[
+    "connection",
+    "link",
+    "transport",
+    "wi fi",
+    "wifi",
+    "bluetooth",
+    "hotspot",
+    "tethering",
+    "tunnel",
+];
+
 fn has_word_start(l: &str, stem: &str) -> bool {
     let mut from = 0;
     while let Some(p) = l[from..].find(stem) {
@@ -329,6 +352,35 @@ fn has_word_start(l: &str, stem: &str) -> bool {
 
 fn about_adb(l: &str) -> bool {
     TOPIC.iter().any(|w| has_word_start(l, w))
+}
+
+/// The claims judged for a sentence BESIDE one about adb, or about a
+/// connection with no adb word (review net-10 R10-8): the plain words of a
+/// protection, not the stems that also name a local feature ("security.md",
+/// "a verified copy", "a protected screen").
+const NEAR_CLAIM: &[&str] = &[
+    "encrypt",
+    "secure",
+    "safe",
+    "private",
+    "protected",
+    "authenticated",
+    "sealed",
+    "confidential",
+    "tamper",
+    "eavesdrop",
+    "end to end",
+    "nobody can read",
+    "no one can read",
+    "unreadable",
+];
+
+fn near_claim(l: &str) -> bool {
+    NEAR_CLAIM.iter().any(|w| has_word_start(l, w))
+}
+
+fn about_a_link(l: &str) -> bool {
+    LINK_WORDS.iter().any(|w| has_word_start(l, w))
 }
 
 fn makes_a_claim(l: &str) -> bool {
@@ -352,13 +404,23 @@ fn approved() -> BTreeSet<String> {
 fn overclaims_with(text: &str, approved: &BTreeSet<String>) -> Vec<String> {
     let mut bad = Vec::new();
     let n = normalise(text);
-    for s in sentences(&n) {
+    let all = sentences(&n);
+    // (the topic in one sentence, the claim in the next - or the one before:
+    // a sentence beside one about adb is judged as one about adb; and a
+    // sentence about "the connection" or "the link" needs no adb word)
+    for (i, s) in all.iter().enumerate() {
         if FORBIDDEN.iter().any(|w| s.contains(w)) {
             bad.push(s.clone());
             continue;
         }
-        if about_adb(&s) && makes_a_claim(&s) && !approved.contains(&s) {
-            bad.push(s);
+        let beside = (i > 0 && about_adb(&all[i - 1])) || all.get(i + 1).is_some_and(|n| about_adb(n));
+        let claims = if about_adb(s) {
+            makes_a_claim(s)
+        } else {
+            (beside || about_a_link(s)) && near_claim(s)
+        };
+        if claims && !approved.contains(s) {
+            bad.push(s.clone());
         }
     }
     bad
@@ -391,9 +453,163 @@ fn cut_claims(lits: &[String], approved: &BTreeSet<String>) -> Vec<String> {
     }
 }
 
-/// Every claim of a Rust source: each literal's sentences, and each macro
-/// call's pieces together.
-fn rust_overclaims(src: &str, approved: &BTreeSet<String>) -> Vec<String> {
+/// The `const`/`static` strings of a source: name to the literals of its
+/// initialiser, joined (review net-10 R10-8a).
+fn string_consts(src: &str) -> std::collections::BTreeMap<String, Vec<String>> {
+    let lits = literals_at(src);
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for kw in ["const ", "static "] {
+        let mut from = 0;
+        while let Some(p) = src[from..].find(kw) {
+            let at = from + p;
+            from = at + kw.len();
+            if at > 0 && src.as_bytes()[at - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let rest = &src[from..];
+            let Some(colon) = rest.find(':') else { continue };
+            let name = rest[..colon].trim();
+            if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                continue;
+            }
+            let Some(eq) = rest.find('=') else { continue };
+            if !rest[colon..eq].contains("str") {
+                continue;
+            }
+            let Some(semi) = rest[eq..].find(';') else { continue };
+            let (a, b) = (from + eq, from + eq + semi);
+            // (the initialiser may hold a `;` inside a literal: the literal
+            // offsets decide)
+            let joined: Vec<String> = lits
+                .iter()
+                .filter(|(o, _)| *o > a && *o < b)
+                .map(|(_, s)| s.clone())
+                .collect();
+            if !joined.is_empty() {
+                out.entry(name.to_owned()).or_default().push(joined.join(" "));
+            }
+        }
+    }
+    out
+}
+
+/// The pieces of one expression, in order: its literals, and the value of
+/// every const it names (a `{NAME}` in a template too).
+fn pieces(
+    expr: &str,
+    consts: &std::collections::BTreeMap<String, Vec<String>>,
+) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let mut from_const = false;
+    let lits = literals_at(expr);
+    let b = expr.as_bytes();
+    let (mut i, mut next_lit) = (0, 0);
+    while i < b.len() {
+        // (inside a literal: its text, with `{NAME}` resolved)
+        if next_lit < lits.len() && lits[next_lit].0 == i {
+            let t = &lits[next_lit].1;
+            let mut text = t.clone();
+            for (name, vals) in consts {
+                let ph = format!("{{{name}}}");
+                if text.contains(&ph) {
+                    from_const = true;
+                    out.extend(vals.iter().cloned());
+                    text = text.replace(&ph, " ");
+                }
+            }
+            out.push(text);
+            // (skip to the end of the literal: find where the next token
+            // after it starts - the literal's own length in the source is not
+            // known here, so scan the quote)
+            let mut j = i + 1;
+            let raw = b[i] == b'r';
+            if raw {
+                while j < b.len() && b[j] != b'"' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            while j < b.len() {
+                if !raw && b[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if b[j] == b'"' {
+                    break;
+                }
+                j += 1;
+            }
+            i = j + 1;
+            next_lit += 1;
+            continue;
+        }
+        if b[i].is_ascii_uppercase() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            let mut j = i;
+            while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_') {
+                j += 1;
+            }
+            // (a whole identifier: not the start of a word)
+            let whole = b.get(j).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+            if whole && let Some(vals) = consts.get(&expr[i..j]) {
+                from_const = true;
+                out.extend(vals.iter().cloned());
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    (out, from_const)
+}
+
+/// The statements of a source for the const scan: runs of lines that end
+/// at a line ending in `;`, `{`, `}` or `,` (a chain of `+` over several
+/// lines stays together).
+fn statements(src: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for l in src.lines() {
+        let t = l.trim();
+        if t.starts_with("//") {
+            continue;
+        }
+        cur.push_str(l);
+        cur.push('\n');
+        if t.ends_with(';') || t.ends_with('{') || t.ends_with('}') || t.ends_with(',') {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    out.push(cur);
+    out
+}
+
+/// As [`cut_claims`] for consts a function names among others: only a piece
+/// that is about adb and claims nothing, beside a piece that claims and is
+/// not about adb, makes a new claim (two pieces that each say their own
+/// approved sentence do not).
+fn cut_claims_strict(lits: &[String], approved: &BTreeSet<String>) -> Vec<String> {
+    let norm: Vec<String> = lits.iter().map(|l| normalise(l)).collect();
+    let topic_only = norm.iter().any(|a| about_adb(a) && !makes_a_claim(a));
+    let claim_only = norm.iter().any(|b| makes_a_claim(b) && !about_adb(b));
+    if !(topic_only && claim_only) {
+        return Vec::new();
+    }
+    let joined = normalise(&lits.join(" ").replace(['.', '?', '!', ';', ':', '|'], " "));
+    if approved.contains(&joined) {
+        Vec::new()
+    } else {
+        vec![joined]
+    }
+}
+
+/// Every claim of a Rust source: each literal's sentences, each macro
+/// call's pieces together, and each statement's pieces with the consts it
+/// names resolved (`consts`: the names visible to this source).
+fn rust_overclaims_with(
+    src: &str,
+    approved: &BTreeSet<String>,
+    consts: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
     let mut bad: Vec<String> = literals(src)
         .iter()
         .flat_map(|t| overclaims_with(t, approved))
@@ -401,7 +617,85 @@ fn rust_overclaims(src: &str, approved: &BTreeSet<String>) -> Vec<String> {
     for lits in macro_literals(src) {
         bad.extend(cut_claims(&lits, approved));
     }
+    // (a const's own text is judged where it is declared; here the texts
+    // that JOIN pieces: a statement naming a const and another piece)
+    for st in statements(src) {
+        let is_decl = {
+            let t = st.trim_start();
+            t.starts_with("const ")
+                || t.starts_with("pub const ")
+                || t.starts_with("static ")
+                || t.starts_with("pub static ")
+                || t.starts_with("pub(crate) const ")
+        };
+        if is_decl {
+            continue;
+        }
+        // (pieces of literals alone are the macro scan's: a const is what
+        // this scan adds)
+        let (ps, from_const) = pieces(&st, consts);
+        if from_const && ps.len() > 1 {
+            bad.extend(cut_claims(&ps, approved));
+        }
+    }
+    // (a function that names several consts and puts them together by
+    // `+=`, `push_str` or in a vector: its consts, together - a text built
+    // over several statements)
+    let mut group = String::new();
+    let mut groups = Vec::new();
+    for l in src.lines() {
+        let t = l.trim_start();
+        if (t.starts_with("fn ") || t.starts_with("pub fn ") || t.starts_with("pub(crate) fn "))
+            && !group.is_empty()
+        {
+            groups.push(std::mem::take(&mut group));
+        }
+        group.push_str(l);
+        group.push('\n');
+    }
+    groups.push(group);
+    for g in groups {
+        let names = const_names_in(&g, consts);
+        if names.len() > 1 {
+            let vals: Vec<String> = names.iter().flat_map(|n| consts[n].clone()).collect();
+            bad.extend(cut_claims_strict(&vals, approved));
+        }
+    }
+    bad.sort();
+    bad.dedup();
     bad
+}
+
+/// The const names (of `consts`) a piece of source mentions as whole
+/// identifiers.
+fn const_names_in(
+    src: &str,
+    consts: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
+    let b = src.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_uppercase() && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            let mut j = i;
+            while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_') {
+                j += 1;
+            }
+            let whole = b.get(j).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == b'_'));
+            let name = &src[i..j];
+            if whole && consts.contains_key(name) && !out.iter().any(|n| n == name) {
+                out.push(name.to_owned());
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn rust_overclaims(src: &str, approved: &BTreeSet<String>) -> Vec<String> {
+    rust_overclaims_with(src, approved, &string_consts(src))
 }
 
 fn scan_tree(approved: &BTreeSet<String>) -> Vec<String> {
@@ -409,9 +703,17 @@ fn scan_tree(approved: &BTreeSet<String>) -> Vec<String> {
     let mut rs = Vec::new();
     files(&root().join("src"), &["rs"], true, &mut rs);
     files(&root().join("crates"), &["rs"], true, &mut rs);
+    // (the consts of every file: a const is `use`d across modules)
+    let mut consts: std::collections::BTreeMap<String, Vec<String>> = Default::default();
     for f in &rs {
         let src = std::fs::read_to_string(f).unwrap();
-        for s in rust_overclaims(&src, approved) {
+        for (k, v) in string_consts(&src) {
+            consts.entry(k).or_default().extend(v);
+        }
+    }
+    for f in &rs {
+        let src = std::fs::read_to_string(f).unwrap();
+        for s in rust_overclaims_with(&src, approved, &consts) {
             bad.push(format!(
                 "{}: {s}",
                 f.strip_prefix(root()).unwrap().display()
@@ -553,6 +855,52 @@ fn planted_overclaims_are_all_caught() {
     assert!(overclaims_with("The shell runs over adb.", &ok).is_empty());
 }
 
+/// Review net-10 R10-8: the three bypasses, each planted. Each must be
+/// caught; the plain sentences next to them must not be.
+#[test]
+fn net10_the_bypasses_are_closed() {
+    let none = BTreeSet::new();
+    // (a) a claim assembled from consts
+    let consts_src = [
+        "const A: &str = \"Wireless debugging is\";\nconst B: &str = \"encrypted\";\nfn f() -> String { format!(\"{A} {B}\") }\n",
+        "const A: &str = \"Wireless debugging is\";\nconst B: &str = \"encrypted\";\nfn f() -> String { [A, B].concat() }\n",
+        "const A: &str = \"Wireless debugging is \";\nconst B: &str = \"encrypted\";\nfn f() -> String { A.to_owned() + B }\n",
+        "const A: &str = \"Wireless debugging is \";\nconst B: &str = \"encrypted\";\nfn f() -> String {\n    let mut s = String::new();\n    s += A;\n    s += B;\n    s\n}\n",
+        "const A: &str = \"Wireless debugging is\";\nfn f() -> String { format!(\"{A} encrypted\") }\n",
+        "const A: &str = \"Wireless debugging is\";\nconst B: &str = \"safe\";\nfn f() -> String {\n    A.to_owned()\n        + \" \"\n        + B\n}\n",
+    ];
+    for src in consts_src {
+        let bad = rust_overclaims(src, &none);
+        assert!(!bad.is_empty(), "a const assembly was not caught: {src}");
+    }
+    // (the consts alone, each honest, are not a claim)
+    let alone = "const A: &str = \"Wireless debugging is\";\nconst B: &str = \"on\";\nfn f() -> String { format!(\"{A} {B}\") }\n";
+    assert!(rust_overclaims(alone, &none).is_empty());
+    // (b) the topic in one sentence, the claim in the next of the same text
+    for t in [
+        "Wireless debugging is on. It is encrypted.",
+        "Wireless debugging is on.\n\nIt is safe. Use it.",
+        "Connect with adb. Everything is private.",
+        "The shell runs over adb. Nobody can read it.",
+    ] {
+        assert!(!overclaims_with(t, &none).is_empty(), "cross-sentence not caught: {t:?}");
+    }
+    // (c) no adb word at all: a claim about the connection
+    for t in [
+        "This connection is secure.",
+        "The phone link is private.",
+        "The transport is encrypted.",
+        "Your Wi-Fi connection is safe.",
+        "Bluetooth tethering is protected.",
+    ] {
+        assert!(!overclaims_with(t, &none).is_empty(), "topic-less not caught: {t:?}");
+    }
+    // (the honest neighbours stand)
+    for t in ["Wireless debugging is on. Use a cable.", "The shell runs over adb.", "Use a cable."] {
+        assert!(overclaims_with(t, &none).is_empty(), "{t:?}");
+    }
+}
+
 #[test]
 fn no_string_in_the_program_says_an_adb_connection_is_encrypted_or_safe() {
     let bad = scan_tree(&approved());
@@ -583,6 +931,12 @@ fn every_approved_sentence_is_still_said_somewhere() {
     let mut rs = Vec::new();
     files(&root().join("src"), &["rs"], true, &mut rs);
     files(&root().join("crates"), &["rs"], true, &mut rs);
+    let mut all_consts: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for f in &rs {
+        for (k, v) in string_consts(&std::fs::read_to_string(f).unwrap()) {
+            all_consts.entry(k).or_default().extend(v);
+        }
+    }
     for f in &rs {
         let src = std::fs::read_to_string(f).unwrap();
         texts.extend(literals(&src));
@@ -590,6 +944,14 @@ fn every_approved_sentence_is_still_said_somewhere() {
         // joins them)
         for lits in macro_literals(&src) {
             texts.push(lits.join(" ").replace(['.', '?', '!', ';', ':', '|'], " "));
+        }
+        // (and the texts the const scan joins: a statement's pieces, a
+        // function's consts)
+        for st in statements(&src) {
+            let (ps, _) = pieces(&st, &all_consts);
+            if ps.len() > 1 {
+                texts.push(ps.join(" ").replace(['.', '?', '!', ';', ':', '|'], " "));
+            }
         }
     }
     let mut docs = vec![

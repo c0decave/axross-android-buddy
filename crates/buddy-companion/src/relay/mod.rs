@@ -8,10 +8,18 @@
 //! - [`mux`]: streams, credit, late frames, liveness - no sockets, no clock;
 //! - [`enable`]: the `relay.enable` request and answer;
 //! - [`end`]: why a relay ended, and the rule about reconnecting;
+//! - [`listener`] and [`peer`]: the localhost listener the adb server
+//!   connects to, and who may connect;
+//! - [`host`]: the runtime (threads and sockets) around a [`mux::Mux`] and a
+//!   [`host::Carrier`].
 //!
 //! The gate, the supervisor and the UI that use it are not here.
 
 pub mod codec;
 pub mod enable;
 pub mod end;
+pub mod host;
+pub mod listener;
 pub mod mux;
+pub mod peer;
+pub mod sock;

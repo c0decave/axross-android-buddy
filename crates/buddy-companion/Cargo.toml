@@ -28,6 +28,12 @@ log = "0.4.34"
 ring = "0.17.14"
 serde_json = { version = "1.0.157", features = ["raw_value"] }
 
+# (the relay's sockets are aborted with SO_LINGER 0 - a reset, never a clean
+# end - which std cannot set yet; already in the lock for the workspace's
+# other crates)
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.186"
+
 [dev-dependencies]
 buddy-fake.workspace = true
 axross-buddy-media.workspace = true

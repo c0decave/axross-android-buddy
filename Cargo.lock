@@ -531,6 +531,7 @@ dependencies = [
  "axross-buddy-media",
  "buddy-fake",
  "crossbeam-channel",
+ "libc",
  "log",
  "ring",
  "serde_json",

@@ -1,0 +1,916 @@
+//! The relay's runtime with real sockets: the computer's host and the
+//! phone's half (the same runtime, in the phone's role) over an in-memory
+//! carrier, a fake adbd on loopback behind the phone, and a client standing
+//! for the adb server in front of the computer. Flow control with a stalled
+//! adbd, many streams, a reset in the middle, the carrier cut without a
+//! FIN, every end reason, a hostile companion. No adb server and no adb
+//! binary is ever started.
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use buddy_companion::relay::codec::{self, First, Frame, RstCode};
+use buddy_companion::relay::enable::Agreed;
+use buddy_companion::relay::end::{EndCause, EndReason, Reconnect};
+use buddy_companion::relay::host::{
+    Carrier, Connector, HostConfig, HostEvent, OnCnxn, RelayEnd, RelayHost, StreamEnd, memory,
+};
+use buddy_companion::relay::listener::Accepted;
+use buddy_companion::relay::mux::MuxError;
+use buddy_companion::relay::peer::Checked;
+use buddy_companion::relay::sock;
+use crossbeam_channel::{Sender, unbounded};
+
+const SEC: Duration = Duration::from_secs(1);
+
+fn bytes(n: usize, salt: usize) -> Vec<u8> {
+    (0..n)
+        .map(|i| (i.wrapping_mul(31).wrapping_add(salt * 17) / 3) as u8)
+        .collect()
+}
+
+/// How a fake adbd connection ended, as it saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Saw {
+    Eof,
+    Reset,
+}
+
+#[derive(Clone)]
+enum Adbd {
+    /// Writes back what it reads.
+    Echo,
+    /// Takes nothing until released.
+    Stall(Arc<AtomicBool>),
+    /// Reads `n` bytes, then resets the connection.
+    ResetAfter(usize),
+    /// Reads everything and counts it.
+    Count,
+}
+
+struct FakeAdbd {
+    addr: SocketAddr,
+    received: Arc<AtomicU64>,
+    ended: Arc<Mutex<Vec<Saw>>>,
+}
+
+fn fake_adbd(kind: Adbd) -> FakeAdbd {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let received = Arc::new(AtomicU64::new(0));
+    let ended = Arc::new(Mutex::new(Vec::new()));
+    let (r2, e2) = (received.clone(), ended.clone());
+    thread::spawn(move || {
+        for c in l.incoming() {
+            let Ok(mut c) = c else { return };
+            let (kind, received, ended) = (kind.clone(), r2.clone(), e2.clone());
+            thread::spawn(move || {
+                let mut buf = vec![0u8; 8192];
+                let mut total = 0usize;
+                if let Adbd::Stall(go) = &kind {
+                    while !go.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                loop {
+                    match c.read(&mut buf) {
+                        Ok(0) => {
+                            ended.lock().unwrap().push(Saw::Eof);
+                            let _ = c.shutdown(Shutdown::Write);
+                            return;
+                        }
+                        Ok(n) => {
+                            total += n;
+                            received.fetch_add(n as u64, Ordering::SeqCst);
+                            if matches!(kind, Adbd::Echo) && c.write_all(&buf[..n]).is_err() {
+                                ended.lock().unwrap().push(Saw::Reset);
+                                return;
+                            }
+                            if let Adbd::ResetAfter(limit) = kind {
+                                if total >= limit {
+                                    sock::reset_on_close(&c);
+                                    return;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            ended.lock().unwrap().push(Saw::Reset);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    FakeAdbd {
+        addr,
+        received,
+        ended,
+    }
+}
+
+/// A carrier that can lose what is sent through it (a half-open link).
+struct Lossy {
+    inner: Arc<memory::MemoryCarrier>,
+    lose_sends: AtomicBool,
+}
+
+impl Carrier for Lossy {
+    fn send(&self, frame: &[u8]) -> std::io::Result<()> {
+        if self.lose_sends.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.inner.send(frame)
+    }
+    fn recv(&self) -> std::io::Result<Vec<u8>> {
+        self.inner.recv()
+    }
+    fn close(&self) {
+        self.inner.close()
+    }
+}
+
+fn agreed(window: u32) -> Agreed {
+    Agreed {
+        max_streams: 4,
+        silence: Duration::from_secs(10),
+        window,
+    }
+}
+
+fn to_adbd(addr: SocketAddr, first: First) -> Connector {
+    Box::new(move |_port| {
+        TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .map(|s| (s, first))
+            .map_err(|e| (RstCode::Refused, e.to_string()))
+    })
+}
+
+struct Rig {
+    host: RelayHost,
+    phone: RelayHost,
+    accept: Sender<Accepted>,
+    adbd: FakeAdbd,
+    events: Vec<HostEvent>,
+    lossy: Arc<Lossy>,
+}
+
+impl Rig {
+    fn new(window: u32, kind: Adbd) -> Rig {
+        let adbd = fake_adbd(kind);
+        let connector = to_adbd(adbd.addr, First::Auth);
+        Rig::with(window, adbd, connector, OnCnxn::Refuse)
+    }
+
+    fn with(window: u32, adbd: FakeAdbd, connector: Connector, on_cnxn: OnCnxn) -> Rig {
+        let (a, b) = memory::pair();
+        let lossy = Arc::new(Lossy {
+            inner: a,
+            lose_sends: AtomicBool::new(false),
+        });
+        let (tx, rx) = unbounded();
+        let host = RelayHost::computer(
+            lossy.clone(),
+            HostConfig {
+                agreed: agreed(window),
+                adbd_port: 5555,
+                on_cnxn,
+                gate: None,
+            },
+            rx,
+        );
+        let phone = RelayHost::phone(b, agreed(window), connector);
+        Rig {
+            host,
+            phone,
+            accept: tx,
+            adbd,
+            events: vec![],
+            lossy,
+        }
+    }
+
+    /// The adb server connects: the client end.
+    fn connect(&self) -> TcpStream {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, peer) = l.accept().unwrap();
+        self.accept
+            .send(Accepted {
+                stream: s,
+                peer,
+                checked: Checked::Unchecked("test"),
+            })
+            .unwrap();
+        c
+    }
+
+    /// Waits for an event of the computer's host.
+    fn wait_for(
+        &mut self,
+        what: &str,
+        f: impl Fn(&HostEvent) -> bool,
+        within: Duration,
+    ) -> HostEvent {
+        let end = Instant::now() + within;
+        loop {
+            if let Some(e) = self.events.iter().find(|e| f(e)) {
+                return e.clone();
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            match self
+                .host
+                .events()
+                .recv_timeout(left.max(Duration::from_millis(1)))
+            {
+                Ok(e) => self.events.push(e),
+                Err(_) => panic!("no event: {what}; seen {:?}", self.events),
+            }
+        }
+    }
+}
+
+fn read_all(mut c: TcpStream, n: usize) -> std::io::Result<Vec<u8>> {
+    c.set_read_timeout(Some(30 * SEC)).unwrap();
+    let mut v = vec![0u8; n];
+    c.read_exact(&mut v)?;
+    Ok(v)
+}
+
+/// The next read of a client whose connection the relay ended: a reset,
+/// never a clean end of file.
+fn expect_reset(c: &mut TcpStream) {
+    c.set_read_timeout(Some(10 * SEC)).unwrap();
+    let mut b = [0u8; 4096];
+    loop {
+        match c.read(&mut b) {
+            Ok(0) => {
+                panic!("a clean end of file: the adb server would take it for a finished transfer")
+            }
+            Ok(_) => continue,
+            Err(e) => {
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                    ),
+                    "{e:?}"
+                );
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn bytes_go_through_both_ways_and_memory_stays_bounded() {
+    let w = 65536;
+    let mut rig = Rig::new(w, Adbd::Echo);
+    let c = rig.connect();
+    let e = rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    assert_eq!(
+        e,
+        HostEvent::Opened {
+            sid: 1,
+            first: First::Auth
+        }
+    );
+    let data = bytes(3 << 20, 1);
+    let reader = {
+        let c = c.try_clone().unwrap();
+        let n = data.len();
+        thread::spawn(move || read_all(c, n))
+    };
+    let mut wr = c.try_clone().unwrap();
+    let d2 = data.clone();
+    let writer = thread::spawn(move || wr.write_all(&d2));
+    let mut worst = 0;
+    while !reader.is_finished() {
+        worst = worst.max(rig.host.held_cost()).max(rig.phone.held_cost());
+        thread::sleep(Duration::from_millis(2));
+    }
+    writer.join().unwrap().unwrap();
+    assert_eq!(reader.join().unwrap().unwrap(), data);
+    assert!(
+        worst <= 8 * w as u64,
+        "held {worst} above 4 streams * window * 2"
+    );
+    let st = rig.host.stats();
+    assert!(st.data_out >= data.len() as u64 && st.data_in >= data.len() as u64);
+    // a clean end: FIN both ways, no reset anywhere
+    c.shutdown(Shutdown::Write).unwrap();
+    rig.wait_for(
+        "done",
+        |e| {
+            matches!(
+                e,
+                HostEvent::StreamEnded {
+                    how: StreamEnd::Done,
+                    ..
+                }
+            )
+        },
+        5 * SEC,
+    );
+    assert_eq!(rig.adbd.ended.lock().unwrap().as_slice(), [Saw::Eof]);
+}
+
+#[test]
+fn a_stalled_adbd_holds_the_sender_back_and_nothing_is_lost() {
+    let w = 16384;
+    let go = Arc::new(AtomicBool::new(false));
+    let mut rig = Rig::new(w, Adbd::Stall(go.clone()));
+    let mut c = rig.connect();
+    rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    // the adb server writes as much as it can for 1.5 s: the socket buffers and one
+    // window absorb a few MiB, then the write blocks (TCP backpressure all the way)
+    c.set_write_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let chunk = bytes(64 * 1024, 2);
+    let mut written = 0usize;
+    let start = Instant::now();
+    let mut worst = 0;
+    'w: while start.elapsed() < Duration::from_millis(1500) && written < (128 << 20) {
+        let mut off = 0;
+        while off < chunk.len() {
+            match c.write(&chunk[off..]) {
+                Ok(n) => off += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    worst = worst.max(rig.host.held_cost()).max(rig.phone.held_cost());
+                    if start.elapsed() > Duration::from_millis(1500) {
+                        written += off;
+                        break 'w;
+                    }
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        written += off;
+    }
+    assert!(
+        written < (64 << 20),
+        "the sender was never held back ({written} bytes taken)"
+    );
+    assert!(worst <= 8 * w as u64);
+    // adbd wakes up: every byte the adb server was allowed to write arrives
+    go.store(true, Ordering::SeqCst);
+    c.shutdown(Shutdown::Write).unwrap();
+    let end = Instant::now() + 30 * SEC;
+    while rig.adbd.received.load(Ordering::SeqCst) < written as u64 {
+        assert!(
+            Instant::now() < end,
+            "{} of {written}",
+            rig.adbd.received.load(Ordering::SeqCst)
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(rig.adbd.received.load(Ordering::SeqCst), written as u64);
+}
+
+#[test]
+fn eight_connections_at_once_four_live_and_the_rest_wait() {
+    let mut rig = Rig::new(65536, Adbd::Echo);
+    let mut clients = vec![];
+    for _ in 0..8 {
+        clients.push(rig.connect());
+    }
+    let mut jobs = vec![];
+    for (i, c) in clients.into_iter().enumerate() {
+        let data = bytes(150_000 + i * 1000, i + 10);
+        jobs.push(thread::spawn(move || {
+            let mut w = c.try_clone().unwrap();
+            let d2 = data.clone();
+            let t = thread::spawn(move || {
+                w.write_all(&d2).unwrap();
+                w.shutdown(Shutdown::Write).unwrap();
+            });
+            let mut c = c;
+            c.set_read_timeout(Some(30 * SEC)).unwrap();
+            let mut got = vec![];
+            c.read_to_end(&mut got).unwrap();
+            t.join().unwrap();
+            got == data
+        }));
+    }
+    let mut max_live = 0;
+    while jobs.iter().any(|j| !j.is_finished()) {
+        max_live = max_live.max(rig.host.live_streams());
+        thread::sleep(Duration::from_millis(2));
+    }
+    for j in jobs {
+        assert!(j.join().unwrap(), "a stream's bytes came back changed");
+    }
+    assert!(max_live <= 4, "{max_live} streams live at once");
+    let mut opened = 0;
+    while let Ok(e) = rig.host.events().recv_timeout(Duration::from_millis(200)) {
+        rig.events.push(e);
+    }
+    for e in &rig.events {
+        if matches!(e, HostEvent::Opened { .. }) {
+            opened += 1;
+        }
+    }
+    assert_eq!(opened, 8);
+}
+
+#[test]
+fn adbd_resetting_in_the_middle_is_a_reset_for_the_adb_server_and_the_session_goes_on() {
+    let mut rig = Rig::new(65536, Adbd::ResetAfter(100_000));
+    let mut c = rig.connect();
+    rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    let data = bytes(1 << 20, 3);
+    let mut c2 = c.try_clone().unwrap();
+    let t = thread::spawn(move || {
+        let _ = c2.write_all(&data);
+    });
+    expect_reset(&mut c);
+    let e = rig.wait_for(
+        "ended",
+        |e| matches!(e, HostEvent::StreamEnded { .. }),
+        5 * SEC,
+    );
+    assert!(
+        matches!(
+            e,
+            HostEvent::StreamEnded {
+                how: StreamEnd::PeerReset { .. },
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    t.join().unwrap();
+    // the session is alive: a new connection opens a new stream (the id is new)
+    let _c = rig.connect();
+    let e = rig.wait_for(
+        "second",
+        |e| matches!(e, HostEvent::Opened { sid: 2, .. }),
+        5 * SEC,
+    );
+    assert_eq!(
+        e,
+        HostEvent::Opened {
+            sid: 2,
+            first: First::Auth
+        }
+    );
+    assert!(rig.host.is_running() && rig.phone.is_running());
+}
+
+#[test]
+fn the_adb_server_resetting_reaches_adbd_as_a_reset() {
+    let mut rig = Rig::new(65536, Adbd::Count);
+    let c = rig.connect();
+    rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    (&c).write_all(&bytes(50_000, 4)).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    sock::reset_on_close(&c);
+    drop(c);
+    let end = Instant::now() + 5 * SEC;
+    loop {
+        if let Some(s) = rig.adbd.ended.lock().unwrap().first() {
+            assert_eq!(*s, Saw::Reset, "adbd must see a reset, not a clean end");
+            break;
+        }
+        assert!(Instant::now() < end, "adbd never saw the end");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_carrier_that_ends_without_fin_is_a_reset_and_may_be_retried() {
+    let mut rig = Rig::new(65536, Adbd::Count);
+    let mut c = rig.connect();
+    rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    (&c).write_all(&bytes(10_000, 5)).unwrap();
+    // the app is killed: the carrier's stream closes, no frame
+    rig.lossy.close();
+    expect_reset(&mut c);
+    let e = rig.wait_for("end", |e| matches!(e, HostEvent::Ended(_)), 5 * SEC);
+    let HostEvent::Ended(RelayEnd { cause, .. }) = e else {
+        unreachable!()
+    };
+    assert_eq!(cause, EndCause::TransportEnded);
+    let mut r = Reconnect::new();
+    r.ended(&cause, Duration::from_secs(1));
+    assert!(r.may_auto_connect());
+}
+
+#[test]
+fn every_end_reason_the_phone_gives_and_the_rule_about_reconnecting() {
+    for reason in EndReason::ALL {
+        let mut rig = Rig::new(65536, Adbd::Count);
+        let mut c = rig.connect();
+        rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+        rig.phone.stop_with(reason);
+        // (the phone then tells the session layer: session.closing relay_<reason>)
+        rig.host.note_closing(&format!("relay_{}", reason.word()));
+        expect_reset(&mut c);
+        let e = rig.wait_for("end", |e| matches!(e, HostEvent::Ended(_)), 5 * SEC);
+        let HostEvent::Ended(RelayEnd { cause, .. }) = e else {
+            unreachable!()
+        };
+        assert_eq!(cause, EndCause::Phone(reason), "{reason:?}");
+        let mut r = Reconnect::new();
+        r.ended(&cause, Duration::from_secs(30));
+        let must_wait = matches!(
+            reason,
+            EndReason::StoppedByUser | EndReason::SwitchedOff | EndReason::Forgotten
+        );
+        assert_eq!(r.may_auto_connect(), !must_wait, "{reason:?}");
+        if must_wait {
+            // however long we wait and however often the carrier or timers fail: held
+            assert_eq!(r.next_delay(), None);
+            r.ended(&EndCause::TransportEnded, Duration::from_secs(0));
+            assert!(!r.may_auto_connect());
+            r.user_acted();
+            assert!(r.may_auto_connect());
+        }
+    }
+}
+
+#[test]
+fn the_reason_comes_from_the_streams_text_without_the_closing_event_too() {
+    let mut rig = Rig::new(65536, Adbd::Count);
+    let c = rig.connect();
+    rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    rig.phone.stop_with(EndReason::StoppedByUser);
+    drop(c);
+    let e = rig.wait_for("end", |e| matches!(e, HostEvent::Ended(_)), 5 * SEC);
+    let HostEvent::Ended(RelayEnd { cause, .. }) = e else {
+        unreachable!()
+    };
+    assert_eq!(cause, EndCause::Phone(EndReason::StoppedByUser));
+    // an unknown reason of a newer phone is a plain shutdown
+    let (a, b) = memory::pair();
+    let (_tx, rx) = unbounded();
+    let host = RelayHost::computer(
+        a,
+        HostConfig {
+            agreed: agreed(65536),
+            adbd_port: 5555,
+            on_cnxn: OnCnxn::Refuse,
+            gate: None,
+        },
+        rx,
+    );
+    let _ = b;
+    host.note_closing("relay_from_the_future");
+    drop(host);
+}
+
+#[test]
+fn an_adbd_without_authentication_is_refused_unless_told_to_warn() {
+    let adbd = fake_adbd(Adbd::Count);
+    let addr = adbd.addr;
+    let mut rig = Rig::with(65536, adbd, to_adbd(addr, First::Cnxn), OnCnxn::Refuse);
+    let mut c = rig.connect();
+    expect_reset(&mut c);
+    let e = rig.wait_for(
+        "ended",
+        |e| matches!(e, HostEvent::StreamEnded { .. }),
+        5 * SEC,
+    );
+    assert!(
+        matches!(
+            e,
+            HostEvent::StreamEnded {
+                how: StreamEnd::Reset(_),
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(rig.host.is_running());
+    // warn: the stream opens and says CNXN
+    let adbd = fake_adbd(Adbd::Count);
+    let addr = adbd.addr;
+    let mut rig = Rig::with(65536, adbd, to_adbd(addr, First::Cnxn), OnCnxn::Warn);
+    let _c = rig.connect();
+    let e = rig.wait_for("opened", |e| matches!(e, HostEvent::Opened { .. }), 5 * SEC);
+    assert_eq!(
+        e,
+        HostEvent::Opened {
+            sid: 1,
+            first: First::Cnxn
+        }
+    );
+}
+
+#[test]
+fn a_refused_connect_is_a_reset_and_the_next_open_waits() {
+    let connector: Connector = Box::new(|_| Err((RstCode::Refused, "connection refused".into())));
+    let adbd = fake_adbd(Adbd::Count);
+    let mut rig = Rig::with(65536, adbd, connector, OnCnxn::Refuse);
+    let mut c = rig.connect();
+    expect_reset(&mut c);
+    let t0 = Instant::now();
+    rig.wait_for(
+        "refused",
+        |e| {
+            matches!(
+                e,
+                HostEvent::StreamEnded {
+                    how: StreamEnd::PeerReset {
+                        code: RstCode::Refused,
+                        ..
+                    },
+                    ..
+                }
+            )
+        },
+        5 * SEC,
+    );
+    let mut c2 = rig.connect();
+    expect_reset(&mut c2);
+    rig.wait_for(
+        "second refused",
+        |e| matches!(e, HostEvent::StreamEnded { sid: 2, .. }),
+        8 * SEC,
+    );
+    assert!(
+        t0.elapsed() >= Duration::from_millis(1800),
+        "the second OPEN did not wait: {:?}",
+        t0.elapsed()
+    );
+}
+
+/// The computer's host against a hand-driven peer: what a hostile companion can try.
+struct Evil {
+    host: RelayHost,
+    peer: Arc<memory::MemoryCarrier>,
+    client: TcpStream,
+    events: Vec<HostEvent>,
+}
+
+impl Evil {
+    fn new(window: u32) -> Evil {
+        let (a, b) = memory::pair();
+        let (tx, rx) = unbounded();
+        let host = RelayHost::computer(
+            a,
+            HostConfig {
+                agreed: agreed(window),
+                adbd_port: 5555,
+                on_cnxn: OnCnxn::Refuse,
+                gate: None,
+            },
+            rx,
+        );
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, peer) = l.accept().unwrap();
+        tx.send(Accepted {
+            stream: s,
+            peer,
+            checked: Checked::Unchecked("test"),
+        })
+        .unwrap();
+        // (the computer asks to open sid 1)
+        let first = b.recv().unwrap();
+        assert!(
+            matches!(codec::decode(&first), Ok(Frame::Open { sid: 1, port: 5555, credit }) if credit == window)
+        );
+        std::mem::forget(tx);
+        Evil {
+            host,
+            peer: b,
+            client,
+            events: vec![],
+        }
+    }
+
+    fn send(&self, f: &Frame) {
+        self.peer.send(&codec::encode(f)).unwrap();
+    }
+
+    fn opened(&self, credit: u32) {
+        self.send(&Frame::Opened {
+            sid: 1,
+            first: First::Auth,
+            credit,
+        });
+    }
+
+    /// The session must end with `protocol_error`, every socket aborted.
+    fn must_end_protocol_error(mut self, what: &str) {
+        let end = Instant::now() + 5 * SEC;
+        let cause = loop {
+            let left = end.saturating_duration_since(Instant::now());
+            match self
+                .host
+                .events()
+                .recv_timeout(left.max(Duration::from_millis(1)))
+            {
+                Ok(HostEvent::Ended(e)) => break e.cause,
+                Ok(e) => self.events.push(e),
+                Err(_) => panic!("{what}: the session did not end; {:?}", self.events),
+            }
+        };
+        assert!(
+            matches!(cause, EndCause::Mux(MuxError::Protocol(_))),
+            "{what}: ended as {cause:?}"
+        );
+        if !what.contains("FIN") {
+            // (a FIN the peer sent first is a half-close the client saw as such)
+            expect_reset(&mut self.client);
+        }
+    }
+}
+
+#[test]
+fn a_hostile_companion_cannot_make_the_computer_hold_or_do_what_the_rules_forbid() {
+    let raw = |t: u8, sid: u16, body: &[u8]| {
+        let mut v = vec![t];
+        v.extend_from_slice(&sid.to_be_bytes());
+        v.extend_from_slice(body);
+        v
+    };
+    // oversized frames: a DATA of 16385 bytes, a payload longer than any frame
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.peer.send(&raw(3, 1, &vec![0u8; 16385])).unwrap();
+    e.must_end_protocol_error("DATA of 16385 bytes");
+
+    let e = Evil::new(16384);
+    e.peer.send(&vec![3u8; 70_000]).unwrap();
+    e.must_end_protocol_error("a 70 kB payload");
+
+    // credit overflow: OPENED above the window, below one frame's cost
+    let e = Evil::new(16384);
+    e.opened(16385);
+    e.must_end_protocol_error("OPENED credit above the window");
+    let e = Evil::new(16384);
+    e.peer.send(&raw(2, 1, &[2, 0, 0, 0, 255])).unwrap();
+    e.must_end_protocol_error("OPENED credit 255");
+
+    // CREDIT for bytes never sent (nothing was sent yet), then after real data one byte too many
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.send(&Frame::Credit { sid: 1, n: 1 });
+    e.must_end_protocol_error("CREDIT for nothing");
+
+    // DATA beyond the grant: 16384 granted, 17000 sent in frames
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.send(&Frame::Data {
+        sid: 1,
+        data: vec![1; 16384],
+    });
+    e.send(&Frame::Data {
+        sid: 1,
+        data: vec![1; 1],
+    });
+    e.must_end_protocol_error("DATA beyond the credit");
+
+    // DATA before OPENED
+    let e = Evil::new(16384);
+    e.send(&Frame::Data {
+        sid: 1,
+        data: vec![1; 10],
+    });
+    e.must_end_protocol_error("DATA before OPENED");
+
+    // unknown stream ids
+    for f in [
+        Frame::Data {
+            sid: 9,
+            data: vec![1],
+        },
+        Frame::Credit { sid: 9, n: 256 },
+        Frame::Fin { sid: 9 },
+        Frame::rst(9, RstCode::Reset, "x"),
+        Frame::Opened {
+            sid: 9,
+            first: First::Auth,
+            credit: 256,
+        },
+    ] {
+        let e = Evil::new(16384);
+        e.opened(16384);
+        e.send(&f);
+        e.must_end_protocol_error(&format!("{f:?} for an unknown stream"));
+    }
+
+    // frames the computer may never get
+    let e = Evil::new(16384);
+    e.send(&Frame::Open {
+        sid: 2,
+        port: 5555,
+        credit: 256,
+    });
+    e.must_end_protocol_error("OPEN to the computer");
+
+    // a second OPENED, a second FIN, DATA after FIN, a frame for an ended stream
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.opened(16384);
+    e.must_end_protocol_error("OPENED twice");
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.send(&Frame::Fin { sid: 1 });
+    e.send(&Frame::Fin { sid: 1 });
+    e.must_end_protocol_error("FIN twice");
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.send(&Frame::Fin { sid: 1 });
+    e.send(&Frame::Data {
+        sid: 1,
+        data: vec![1],
+    });
+    e.must_end_protocol_error("DATA after FIN");
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.send(&Frame::rst(1, RstCode::Reset, "gone"));
+    e.send(&Frame::Data {
+        sid: 1,
+        data: vec![1],
+    });
+    e.must_end_protocol_error("DATA after the peer's RST");
+
+    // frames that do not decode
+    for (name, p) in [
+        ("unknown type", raw(9, 1, &[])),
+        ("PING on a stream", raw(7, 1, &[0; 8])),
+        (
+            "a control character in an RST text",
+            raw(6, 1, &[6, b'a', 0x0a]),
+        ),
+        ("RST code 10", raw(6, 1, &[10])),
+        ("an empty payload", vec![]),
+    ] {
+        let e = Evil::new(16384);
+        e.peer.send(&p).unwrap();
+        e.must_end_protocol_error(name);
+    }
+}
+
+#[test]
+fn an_honest_peer_after_its_own_reset_is_not_punished_for_what_was_in_flight() {
+    let e = Evil::new(16384);
+    e.opened(16384);
+    e.send(&Frame::Data {
+        sid: 1,
+        data: vec![7; 100],
+    });
+    // the computer's side resets the stream (the client goes away); frames of the peer in flight are fine
+    sock::reset_on_close(&e.client);
+    let c = e.client.try_clone().unwrap();
+    drop(c);
+    let end = Instant::now() + 5 * SEC;
+    // (the computer's RST goes out; whatever the peer sent meanwhile is within the late bounds)
+    let mut saw_rst = false;
+    while Instant::now() < end && !saw_rst {
+        if let Ok(f) = e.peer.recv() {
+            saw_rst |= matches!(codec::decode(&f), Ok(Frame::Rst { sid: 1, .. }));
+        }
+        e.send(&Frame::Data {
+            sid: 1,
+            data: vec![7; 100],
+        });
+        if saw_rst {
+            break;
+        }
+    }
+    thread::sleep(Duration::from_millis(300));
+    assert!(
+        e.host.is_running(),
+        "the late DATA within the grant ended the session"
+    );
+    let _ = e.events.len();
+}
+
+#[test]
+fn a_silent_phone_ends_the_relay_in_about_22_seconds_and_every_socket_is_reset() {
+    // the peer opens the stream and then says nothing, ever
+    let mut e = Evil::new(65536);
+    e.opened(65536);
+    let t0 = Instant::now();
+    let end = loop {
+        match e.host.events().recv_timeout(40 * SEC) {
+            Ok(HostEvent::Ended(x)) => break x,
+            Ok(_) => {}
+            Err(_) => panic!("the silent phone was never given up on"),
+        }
+    };
+    let took = t0.elapsed();
+    assert_eq!(end.cause, EndCause::Mux(MuxError::DeadPeer));
+    assert!(
+        took >= Duration::from_secs(18) && took <= Duration::from_secs(28),
+        "dead after {took:?}"
+    );
+    expect_reset(&mut e.client);
+    // it may be retried by itself: nobody said "not now"
+    let mut r = Reconnect::new();
+    r.ended(&end.cause, Duration::from_secs(5));
+    assert!(r.may_auto_connect());
+}

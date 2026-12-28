@@ -98,6 +98,8 @@ pub enum EndCause {
     Mux(MuxError),
     /// The carrier ended with no word: the app was killed, the link broke.
     TransportEnded,
+    /// 65535 stream ids used: a new relay session starts at once.
+    IdsUsed,
 }
 
 impl EndCause {
@@ -108,6 +110,7 @@ impl EndCause {
             EndCause::Local => "stopped_here",
             EndCause::Mux(e) => e.reason(),
             EndCause::TransportEnded => "transport_ended",
+            EndCause::IdsUsed => "ids_used",
         }
     }
 }

@@ -20,7 +20,10 @@
 use std::time::{Duration, Instant};
 
 /// The most a frame may be blocked (sleeping, waiting for a lock, I/O).
-pub const BLOCKED_MAX: Duration = Duration::from_millis(100);
+/// (the harness itself waits up to about 100 ms in some frames, and a machine
+/// with a dozen CPU-bound processes per CPU adds up to 100 ms more by waking
+/// the threads the frame waits for late.)
+pub const BLOCKED_MAX: Duration = Duration::from_millis(300);
 /// Wall time that is a stall on any machine.
 pub const WALL_CATCH_ALL: Duration = Duration::from_secs(10);
 

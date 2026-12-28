@@ -42,7 +42,7 @@ fn a_sleeping_frame_is_blocked() {
     assert!(panics_with(
         || {
             frame("sleep", CPU_MAX, || {
-                std::thread::sleep(Duration::from_millis(300))
+                std::thread::sleep(Duration::from_millis(700))
             });
         },
         "was blocked"
@@ -114,7 +114,7 @@ fn a_stall_under_load_is_still_blocked() {
     let blocked = panics_with(
         || {
             frame("sleep under load", CPU_MAX, || {
-                std::thread::sleep(Duration::from_millis(400))
+                std::thread::sleep(Duration::from_millis(800))
             });
         },
         "was blocked",

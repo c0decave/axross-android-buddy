@@ -11,6 +11,7 @@
 // test window's fold; what is asserted is unchanged)
 #![cfg(unix)]
 
+mod common;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -124,7 +125,7 @@ fn until(h: &mut Harness<'_, State>, what: &str, done: impl Fn(&App) -> bool) {
 
 fn steps(h: &mut Harness<'_, State>, n: usize) {
     for _ in 0..n {
-        let f = Instant::now();
+        let f = common::Wall::now();
         h.step();
         assert!(f.elapsed() < FRAME_BUDGET, "a frame took {:?}", f.elapsed());
     }

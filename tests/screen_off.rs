@@ -7,6 +7,7 @@
 //! budget throughout, and a kittest run that ticks the real toolbar toggle.
 #![cfg(unix)]
 
+mod common;
 use std::time::{Duration, Instant};
 
 use axross_android_buddy::App;
@@ -69,7 +70,7 @@ impl Gui {
             )),
             ..Default::default()
         };
-        let t = Instant::now();
+        let t = common::Wall::now();
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
@@ -348,7 +349,7 @@ mod kittest_ui {
     type State = Option<App>;
 
     fn step(h: &mut Harness<'_, State>) {
-        let t = Instant::now();
+        let t = common::Wall::now();
         h.step();
         assert!(t.elapsed() < FRAME_WALL, "a frame took {:?}", t.elapsed());
         std::thread::sleep(Duration::from_millis(15));

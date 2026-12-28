@@ -7,6 +7,7 @@
 //! window's frames meanwhile.
 #![cfg(unix)]
 
+mod common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -96,7 +97,7 @@ fn until_in(
     let mut slowest = Duration::ZERO;
     while !h.state().as_ref().is_some_and(&done) {
         assert!(t.elapsed() < limit, "not within {limit:?}: {what}");
-        let f = Instant::now();
+        let f = common::Wall::now();
         h.step();
         slowest = slowest.max(f.elapsed());
         std::thread::sleep(Duration::from_millis(15));
@@ -112,7 +113,7 @@ fn for_time(h: &mut Harness<'_, State>, d: Duration) -> Duration {
     let t = Instant::now();
     let mut slowest = Duration::ZERO;
     while t.elapsed() < d {
-        let f = Instant::now();
+        let f = common::Wall::now();
         h.step();
         slowest = slowest.max(f.elapsed());
         std::thread::sleep(Duration::from_millis(15));
@@ -323,7 +324,7 @@ fn the_phones_sound_plays_here_and_stops_cleanly() {
     assert!(rms < 1e-4, "volume 0: RMS {rms}");
 
     // off: the stream and the helper end, quickly, without the window waiting
-    let t = Instant::now();
+    let t = common::Wall::now();
     l.tick();
     assert!(t.elapsed() < Duration::from_millis(500), "the click waited");
     let out = l.out.clone();

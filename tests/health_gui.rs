@@ -8,6 +8,8 @@
 // test window's fold; what is asserted is unchanged)
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,17 +29,6 @@ type State = Option<App>;
 const FRAME_WALL: Duration = Duration::from_millis(300);
 /// The most CPU time a frame's GUI thread may use.
 const FRAME_CPU: Duration = Duration::from_millis(60);
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 fn tmpdir(name: &str) -> PathBuf {
     let base = std::env::var_os("TMPDIR")
@@ -94,9 +85,9 @@ fn session_mut<'a>(h: &'a mut Harness<'_, State>) -> &'a mut axross_android_budd
 /// One frame, within the budgets.
 fn step(h: &mut Harness<'_, State>) {
     let t = Instant::now();
-    let c = thread_cpu();
+    let (c, rq) = (thread_cpu(), common::thread_runq());
     h.step();
-    let (wall, cpu) = (t.elapsed(), thread_cpu().saturating_sub(c));
+    let (wall, cpu) = common::unloaded(t.elapsed(), thread_cpu().saturating_sub(c), rq);
     assert!(wall < FRAME_WALL, "a frame took {wall:?}");
     assert!(cpu < FRAME_CPU, "a frame used {cpu:?} of CPU");
     std::thread::sleep(Duration::from_millis(10));

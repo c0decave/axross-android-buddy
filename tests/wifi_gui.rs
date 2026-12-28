@@ -6,6 +6,8 @@
 //! rule's budgets (wall clock and this thread's CPU time).
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,17 +23,6 @@ type State = Option<App>;
 const GUID: &str = "adb-R58M12345-AbCdEf";
 const STEP_WALL: Duration = Duration::from_millis(250);
 const STEP_CPU: Duration = Duration::from_millis(50);
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 fn harness(addr: std::net::SocketAddr, home: PathBuf) -> Harness<'static, State> {
     Harness::builder()
@@ -68,9 +59,9 @@ fn app_mut<'a>(h: &'a mut Harness<'_, State>) -> &'a mut App {
 /// counted).
 fn step(h: &mut Harness<'_, State>, n: &mut u32) {
     let t = Instant::now();
-    let cpu = thread_cpu();
+    let (cpu, rq) = (thread_cpu(), common::thread_runq());
     h.step();
-    let (wall, cpu) = (t.elapsed(), thread_cpu().saturating_sub(cpu));
+    let (wall, cpu) = common::unloaded(t.elapsed(), thread_cpu().saturating_sub(cpu), rq);
     *n += 1;
     if *n > 3 {
         assert!(wall < STEP_WALL, "step {n} took {wall:?}");

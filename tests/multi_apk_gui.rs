@@ -6,6 +6,7 @@
 //! the apps installed already asked about one after another, "Skip all".
 #![cfg(unix)]
 
+mod common;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -94,7 +95,7 @@ fn until(
             "not within {:?}: {what}",
             Duration::from_secs(10) * WAIT_SLACK
         );
-        let s = Instant::now();
+        let s = common::Wall::now();
         h.step();
         assert!(
             s.elapsed() < Duration::from_millis(750) * WAIT_SLACK,

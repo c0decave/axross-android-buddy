@@ -9,6 +9,8 @@
 //! and the log: no code, no password, no address.
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -24,17 +26,6 @@ const GUID: &str = "adb-R58M12345-AbCdEf";
 const BY_NAME: &str = "adb-R58M12345-AbCdEf._adb-tls-connect._tcp";
 const FRAME_WALL: Duration = Duration::from_millis(250);
 const FRAME_CPU: Duration = Duration::from_millis(50);
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 /// This computer on 192.168.1.0/24 (what the reconnect asks of it).
 fn lan() -> axross_android_buddy::hostnet::Snapshot {
@@ -155,14 +146,14 @@ impl Gui {
             ..Default::default()
         };
         let t = Instant::now();
-        let cpu = thread_cpu();
+        let (cpu, rq) = (thread_cpu(), common::thread_runq());
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
         });
         out.textures_delta.clear();
-        (t.elapsed(), thread_cpu().saturating_sub(cpu))
+        common::unloaded(t.elapsed(), thread_cpu().saturating_sub(cpu), rq)
     }
 
     fn frame(&mut self) {

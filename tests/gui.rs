@@ -4,6 +4,8 @@
 //! floods the log, or devices come and go - and the debug guard in
 //! buddy-adb panics if a frame reaches a blocking call at all.
 
+mod common;
+use common::thread_cpu;
 use std::time::{Duration, Instant};
 
 use axross_android_buddy::App;
@@ -25,24 +27,6 @@ const FRAME_WALL: Duration = Duration::from_millis(250);
 const FRAME_CPU: Duration = Duration::from_millis(50);
 /// 95 of 100 frames use less CPU than this.
 const FRAME_CPU_P95: Duration = Duration::from_millis(16);
-
-/// CPU time of this thread (wall time where there is no such clock).
-fn thread_cpu() -> Duration {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: a valid timespec to write into, a clock id libc defines
-        let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        if r == 0 {
-            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
-        }
-    }
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed()
-}
 
 struct Gui {
     ctx: egui::Context,
@@ -107,13 +91,13 @@ impl Gui {
             ..Default::default()
         };
         let t = Instant::now();
-        let cpu = thread_cpu();
+        let (cpu, rq) = (thread_cpu(), common::thread_runq());
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
         });
-        let took = (t.elapsed(), thread_cpu().saturating_sub(cpu));
+        let took = common::unloaded(t.elapsed(), thread_cpu().saturating_sub(cpu), rq);
         // (no renderer here: the font atlas and screenshots are let go)
         out.textures_delta.clear();
         took

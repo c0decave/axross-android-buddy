@@ -7,6 +7,8 @@
 //! timed: the GUI never waits for a phone, however slow it answers.
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -28,17 +30,6 @@ const FRAME_CPU: Duration = Duration::from_millis(300);
 /// ... and its wall time (a loaded machine's scheduling included); the
 /// phones here answer in no less than 400 ms a request.
 const FRAME_WALL: Duration = Duration::from_millis(1500);
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 fn tmpdir(name: &str) -> PathBuf {
     let base = std::env::var_os("TMPDIR")
@@ -83,9 +74,9 @@ fn app_mut<'a>(h: &'a mut Harness<'_, State>) -> &'a mut App {
 
 /// One frame, timed: its CPU time on this thread and its wall time.
 fn step(h: &mut Harness<'_, State>) {
-    let (c, t) = (thread_cpu(), Instant::now());
+    let (c, t, rq) = (thread_cpu(), Instant::now(), common::thread_runq());
     h.step();
-    let (cpu, wall) = (thread_cpu() - c, t.elapsed());
+    let (cpu, wall) = common::unloaded_swapped(t.elapsed(), thread_cpu() - c, rq);
     assert!(cpu < FRAME_CPU, "a frame took {cpu:?} of CPU");
     assert!(wall < FRAME_WALL, "a frame took {wall:?}: the GUI waited");
 }

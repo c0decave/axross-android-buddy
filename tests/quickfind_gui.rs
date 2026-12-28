@@ -23,6 +23,7 @@
 //!   while a search runs.
 #![cfg(unix)]
 
+mod common;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -981,7 +982,7 @@ fn the_type_ahead_in_100k_entries_keeps_the_frame_budget() {
     let mut worst = Duration::ZERO;
     for c in ["f", "f", "i", "l", "e", "_", "0", "9", "z"] {
         h.event(egui::Event::Text(c.into()));
-        let t = Instant::now();
+        let t = common::Wall::now();
         h.step();
         worst = worst.max(t.elapsed());
     }
@@ -1025,7 +1026,7 @@ fn the_gui_never_waits_for_a_search() {
             t0.elapsed() < Duration::from_secs(60),
             "the search never ended"
         );
-        let t = Instant::now();
+        let t = common::Wall::now();
         h.step();
         worst = worst.max(t.elapsed());
         std::thread::sleep(Duration::from_millis(10));

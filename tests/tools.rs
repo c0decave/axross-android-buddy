@@ -6,6 +6,8 @@
 //! and a kittest run that clicks the real buttons.
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -21,17 +23,6 @@ use buddy_fake::{FakeServer, Phone};
 /// the GUI thread's CPU.
 const FRAME_WALL: Duration = Duration::from_millis(250);
 const FRAME_CPU: Duration = Duration::from_millis(50);
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 struct Gui {
     ctx: egui::Context,
@@ -68,14 +59,14 @@ impl Gui {
             ..Default::default()
         };
         let t = Instant::now();
-        let cpu = thread_cpu();
+        let (cpu, rq) = (thread_cpu(), common::thread_runq());
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
         });
         out.textures_delta.clear();
-        (t.elapsed(), thread_cpu().saturating_sub(cpu))
+        common::unloaded(t.elapsed(), thread_cpu().saturating_sub(cpu), rq)
     }
 
     fn frame(&mut self) {
@@ -769,7 +760,7 @@ mod kittest_ui {
                 t.elapsed() < Duration::from_secs(20),
                 "not within 20 s: {what}"
             );
-            let f = Instant::now();
+            let f = common::Wall::now();
             h.step();
             assert!(f.elapsed() < FRAME_WALL, "a frame took {:?}", f.elapsed());
             std::thread::sleep(Duration::from_millis(15));
@@ -778,7 +769,7 @@ mod kittest_ui {
 
     fn steps(h: &mut Harness<'_, State>, n: usize) {
         for _ in 0..n {
-            let f = Instant::now();
+            let f = common::Wall::now();
             h.step();
             assert!(f.elapsed() < FRAME_WALL, "a frame took {:?}", f.elapsed());
             std::thread::sleep(Duration::from_millis(15));

@@ -8,6 +8,8 @@
 //! release build.
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::time::{Duration, Instant};
 
 use axross_android_buddy::App;
@@ -21,17 +23,6 @@ use buddy_messages::{Contact, Message, Thread};
 /// a release build).
 const FRAME_CPU: Duration = Duration::from_millis(60);
 const N: usize = 5_000;
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 fn raw(scroll: f32) -> egui::RawInput {
     let mut r = egui::RawInput {

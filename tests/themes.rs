@@ -6,6 +6,7 @@
 // (it checks the theme module's colours, so it names them)
 #![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 
+mod common;
 use std::time::{Duration, Instant};
 
 /// `#rrggbb` (the theme module's own parser is private to it).
@@ -404,7 +405,7 @@ fn frame(ctx: &egui::Context, app: &mut App, system: Option<egui::Theme>) -> Dur
         system_theme: system,
         ..Default::default()
     };
-    let t = Instant::now();
+    let t = common::Wall::now();
     let mut out = ctx.run_ui(raw, |ui| {
         app.logic(ui.ctx());
         app.ui(ui);

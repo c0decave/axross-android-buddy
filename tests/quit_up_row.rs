@@ -7,6 +7,8 @@
 //! turns it off and is kept between runs. Every frame within its budget.
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -20,17 +22,6 @@ use egui::{Key, Modifiers};
 const FRAME_CPU: Duration = Duration::from_millis(50);
 const FRAME_WALL: Duration = Duration::from_millis(400);
 const WAIT: Duration = Duration::from_secs(40);
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 struct G {
     ctx: egui::Context,
@@ -66,14 +57,14 @@ impl G {
             )),
             ..Default::default()
         };
-        let (t, cpu) = (Instant::now(), thread_cpu());
+        let (t, cpu, rq) = (Instant::now(), thread_cpu(), common::thread_runq());
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
         });
         out.textures_delta.clear();
-        let (wall, cpu) = (t.elapsed(), thread_cpu().saturating_sub(cpu));
+        let (wall, cpu) = common::unloaded(t.elapsed(), thread_cpu().saturating_sub(cpu), rq);
         self.closed = out.viewport_output.values().any(|v| {
             v.commands
                 .iter()

@@ -23,6 +23,7 @@
 //!   screen-off helper's APK replaced before its start - the jar, said.
 #![cfg(unix)]
 
+mod common;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -669,7 +670,7 @@ impl Gui {
             )),
             ..Default::default()
         };
-        let t = Instant::now();
+        let t = common::Wall::now();
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());

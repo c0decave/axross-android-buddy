@@ -9,6 +9,8 @@
 //! run on workers.
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::time::{Duration, Instant};
 
 use axross_android_buddy::App;
@@ -29,17 +31,6 @@ const FRAME_CPU: Duration = Duration::from_millis(60);
 const FRAME_WALL: Duration = Duration::from_millis(400);
 /// A wait on the workers fails only after this (a loaded machine).
 const WAIT: Duration = Duration::from_secs(40);
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 fn harness(addr: std::net::SocketAddr) -> Harness<'static, State> {
     Harness::builder()
@@ -64,9 +55,9 @@ fn harness(addr: std::net::SocketAddr) -> Harness<'static, State> {
 
 /// One frame, timed (the first frames build the fonts: not counted).
 fn step(h: &mut Harness<'_, State>, n: &mut u32) {
-    let (t, cpu) = (Instant::now(), thread_cpu());
+    let (t, cpu, rq) = (Instant::now(), thread_cpu(), common::thread_runq());
     h.step();
-    let (wall, cpu) = (t.elapsed(), thread_cpu().saturating_sub(cpu));
+    let (wall, cpu) = common::unloaded(t.elapsed(), thread_cpu().saturating_sub(cpu), rq);
     *n += 1;
     if *n > 3 {
         assert!(cpu < FRAME_CPU, "a frame used {cpu:?} of CPU");

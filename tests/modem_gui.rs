@@ -6,6 +6,7 @@
 //! budget while unsolicited codes flood in.
 #![cfg(unix)]
 
+mod common;
 use std::time::{Duration, Instant};
 
 use axross_android_buddy::App;
@@ -52,8 +53,8 @@ impl Gui {
         g
     }
 
-    /// One frame; its wall time.
-    fn frame(&mut self) -> Duration {
+    /// One frame; what it took (CPU, blocked, the wait for a CPU).
+    fn frame(&mut self) -> common::Frame {
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -61,13 +62,13 @@ impl Gui {
             )),
             ..Default::default()
         };
-        let t = Instant::now();
+        let clock = common::FrameClock::start();
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
         });
-        let took = t.elapsed();
+        let took = clock.stop();
         out.textures_delta.clear();
         std::thread::sleep(Duration::from_millis(10));
         took
@@ -586,12 +587,13 @@ fn a_flood_of_unsolicited_codes_stays_within_the_frame_budget() {
     m.urc = Some((1, "+CREG: 1,\"00C3\",\"0000A1B2\",7".into()));
     let mut g = connected(&f, m);
     let t = Instant::now();
-    let mut worst = Duration::ZERO;
+    // (the freeze rule: no frame computes long or blocks - the wall time
+    // of a frame on a busy machine says nothing of that)
     while t.elapsed() < Duration::from_secs(4) {
-        worst = worst.max(g.frame());
+        g.frame()
+            .check("a flood of codes", Duration::from_millis(100));
     }
     assert!(g.pane().entries.len() > 3, "the codes came in");
-    assert!(worst < Duration::from_millis(250), "a frame took {worst:?}");
 }
 
 // --- kittest: the tab as the user sees it ---
@@ -603,29 +605,30 @@ mod kittest {
 
     type State = Option<App>;
 
-    /// A frame's wall time: the busy machine's, a GPU-less renderer's.
-    const STEP_WALL: Duration = Duration::from_millis(500);
-    /// A frame's CPU time on the GUI thread.
+    /// A frame's CPU time on the GUI thread (its blocked time is held to
+    /// common::BLOCKED_MAX; a busy machine's wait for a CPU is neither).
     const STEP_CPU: Duration = Duration::from_millis(60);
-
-    fn thread_cpu() -> Duration {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: a valid timespec to write into, a clock id libc defines
-        let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-        assert_eq!(r, 0);
-        Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-    }
 
     /// One frame, within the time budget.
     fn step(h: &mut Harness<'static, State>) {
-        let (w, c) = (Instant::now(), thread_cpu());
+        let clock = crate::common::FrameClock::start();
         h.step();
-        let (wall, cpu) = (w.elapsed(), thread_cpu() - c);
-        assert!(wall < STEP_WALL, "a frame took {wall:?}");
-        assert!(cpu < STEP_CPU, "a frame used {cpu:?} of CPU");
+        clock.stop().check("a frame", STEP_CPU);
+    }
+
+    /// The guard still fires: a frame that sleeps (a blocked GUI thread,
+    /// a wait on a worker or a lock) fails, a busy machine does not.
+    #[test]
+    #[should_panic(expected = "a frame was blocked")]
+    fn a_stalled_frame_is_caught() {
+        let f = FakeServer::start();
+        let mut h = harness(f.addr);
+        h.step();
+        h.step();
+        let clock = crate::common::FrameClock::start();
+        std::thread::sleep(Duration::from_millis(300));
+        h.step();
+        clock.stop().check("a frame", STEP_CPU);
     }
 
     fn harness(addr: std::net::SocketAddr) -> Harness<'static, State> {

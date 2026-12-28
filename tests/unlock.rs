@@ -7,6 +7,8 @@
 //! command is shown with it hidden. Every frame within its budgets.
 #![cfg(unix)]
 
+mod common;
+use common::thread_cpu;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -24,17 +26,6 @@ const WAIT: Duration = Duration::from_secs(40);
 const PIN: &str = "48151623";
 const WRONG: &str = "90210377";
 const PASSWORD: &str = "Kx7!qPLANTED";
-
-fn thread_cpu() -> Duration {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: a valid timespec to write into, a clock id libc defines
-    let r = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    assert_eq!(r, 0);
-    Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32)
-}
 
 /// The log at its most (trace), into a folder of this binary's own: every
 /// test checks its secrets are not in it.
@@ -103,14 +94,14 @@ impl G {
             )),
             ..Default::default()
         };
-        let (t, cpu) = (Instant::now(), thread_cpu());
+        let (t, cpu, rq) = (Instant::now(), thread_cpu(), common::thread_runq());
         let app = &mut self.app;
         let mut out = self.ctx.run_ui(raw, |ui| {
             app.logic(ui.ctx());
             app.ui(ui);
         });
         out.textures_delta.clear();
-        let (wall, cpu) = (t.elapsed(), thread_cpu().saturating_sub(cpu));
+        let (wall, cpu) = common::unloaded(t.elapsed(), thread_cpu().saturating_sub(cpu), rq);
         self.frames += 1;
         if self.frames > 3 {
             assert!(cpu < FRAME_CPU, "frame {} used {cpu:?}", self.frames);

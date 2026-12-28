@@ -3,6 +3,9 @@
 //! tests/gui.rs), and the fixture H.264 decoder in OpenH264's place.
 #![allow(dead_code)]
 
+#[path = "../common/mod.rs"]
+mod common;
+pub use common::thread_cpu;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,21 +16,6 @@ use buddy_fake::{BenchScreen, FakeServer};
 
 /// The most CPU time any frame's GUI thread may use (as tests/gui.rs).
 pub const FRAME_CPU: Duration = Duration::from_millis(50);
-
-pub fn thread_cpu() -> Duration {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: a valid timespec to write into, a clock id libc defines
-        if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
-            return Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
-        }
-    }
-    Duration::ZERO
-}
 
 /// This thread's kernel CPU time and its page faults that read from disk
 /// so far (Linux; zero elsewhere): a frame stretched by the machine

@@ -493,6 +493,11 @@ typed text, no file contents; the home folder is written as `~`.
   (files, the shell, installs, the PIN dialog's `input`), and the helper jars
   of the fast mode and the views, which keep their own sockets - they stay
   readable on a plaintext connection.
+  Every page that still runs over adb on a network connection carries the
+  mark "Over adb (encryption not confirmed)", also after the companion proved
+  its key, because that key secures the companion's channel and not adb
+  (docs/PHONE-NETWORK.md, "Which channel carries a page"; the plan to carry
+  them over the sealed channel is there too).
 - **Which signal says "TLS", and what it does not say** (review net-2 R2;
   the AOSP sources are in docs/PHONE-NETWORK.md). The adb server's list
   carries no transport type: `host:devices-l` has the serial, state,

@@ -13,7 +13,9 @@ identity checks, remembering a phone - is the [wireless debugging](PHONES.md#wir
 [Detection](#detection) · [Connecting](#connecting) · [TLS first](#tls-first) ·
 [What Wireless debugging needs](#what-wireless-debugging-needs-aosp) · [The connection doctor](#the-connection-doctor) ·
 [A slow link](#a-slow-link) · [When it does not work](#when-it-does-not-work) ·
-[Every feature on every link](#every-feature-on-every-link)
+[Every feature on every link](#every-feature-on-every-link) ·
+[Which channel carries a page](#which-channel-carries-a-page) ·
+[Planned: private features over the companion channel](#planned-private-features-over-the-companion-channel)
 
 ## What buddy does and what you do
 
@@ -408,6 +410,60 @@ link yet.**
 
 "USB only" is said in words ("Needs a USB cable: this phone is connected over the network…"): those modes
 have no network, so the phone would leave and nothing could bring it back.
+
+## Which channel carries a page
+
+Over a network connection (not a cable) a page's data goes over one of two channels, and the window says which:
+
+| Channel | Pages | What the window shows |
+|---|---|---|
+| The companion's sealed channel (encrypted and verified after the key is paired and has proved itself) | Companion, Messages, the live view's companion stream, typed text through the companion | nothing extra: this is the one claim buddy makes |
+| adb only | Files, Shell, Apps, Backup, Logcat, Device info, Network, Certificates, Health, Quick tools, Modem/AT | the mark **Over adb (encryption not confirmed)** on the page, with a tooltip and the next step |
+| Both | Screen: the companion's stream is sealed; the adb fast mode, the helper jars and the unlock PIN's `input` go over adb | the same mark, with a line saying which part is which |
+
+The mark stays after the companion proved its key: the key secures the companion's channel, not adb. Over a plaintext
+link (adb `tcpip`, Android 10 and older, the usual Bluetooth-network case) the card in front of a private page leads
+with **Pair the companion's key**, and the Companion tab stays open behind no card, so the encrypted channel is
+reachable without "Continue anyway".
+
+## Planned: private features over the companion channel
+
+*Not built.* Today a network user who wants an encrypted and verified path gets it for the companion's own features
+only; everything in the adb-only row above rides on an adb connection buddy cannot confirm as encrypted. This is the
+design for closing that gap, so that every feature has an encrypted and verified path once the key is paired.
+
+**What moves.** A sealed stream service inside the companion channel (which is already sealed per frame and already an
+adb stream through the server). Buddy opens named streams through it instead of `shell:`/`sync:` over plain adb:
+
+- `exec` and `shell` (a command, or a PTY): Shell, Logcat, Device info, Network, Certificates, Health, Quick tools,
+  Modem/AT, the unlock PIN, `pm` installs and the bug report.
+- `sync` (list, stat, pull, push): Files, backup and restore, Apps export, Fetch APK.
+- `socket` (the helper jars' own sockets): the Screen fast mode, camera mirror, app window, HID.
+
+**Where the commands run.** The companion app runs as its own uid and cannot do what the adb shell does (`dumpsys`,
+`pm`, `input`). The helper jars already run as the shell uid (started with `app_process`). The plan: the companion
+hands the helper a fresh session key over a local socket on the phone (never over the network), and the helper serves
+the sealed streams to the companion's channel. What crosses the network is only sealed frames. Starting the helper
+needs one adb command line, which is public code and carries no secret; a rogue answering at the address that starts a
+different helper gets no session key and is refused by the companion, so buddy never uses it.
+
+**Protocol sketch.** Frames inside the existing sealed session: `OPEN(stream, kind, args)`, `DATA(stream, bytes)`,
+`WINDOW(stream, credits)` (flow control, so a slow Bluetooth link does not stall other streams), `EXIT(stream, code)`,
+`CLOSE(stream)`. Each kind is allowed by a policy on the phone (some kinds, like `shell`, ask on the phone the first
+time per paired computer). Stream ids are per session; the channel's counters already stop replay and reordering.
+
+**Threat model.** In scope: a passive listener and an active attacker on the link (Wi-Fi, hotspot, Bluetooth network)
+who can read, change, drop, replay or answer in place of the phone - they see sealed frames only, cannot inject, and a
+phone that does not hold the pinned key is refused. Out of scope: a compromised phone or computer; the local adb server
+on this computer (a loopback component the user started); sizes and timing of frames (they leak what kind of work is
+going on). Downgrade: with the service available buddy refuses plain adb for private pages unless the user answers the
+card, and says so ("Over adb") when it is the only path - never silently.
+
+**Effort.** About 12 person-weeks for one engineer (range 10 to 15): the stream service and flow control in the
+companion and in buddy (2), `exec`/`shell` with the helper bridge and the PTY (3), `sync` for Files, backup and
+Fetch APK (3), the helper sockets for the screen, camera and HID (2), the fakes, chaos and slow-link tests and the
+phone's policy screen (1 to 2), and two review rounds (1 to 2). It needs real-phone work on Android 8 to 15 for the
+helper bridge, which this repository cannot do without a phone.
 
 ## Not verified on real hardware
 

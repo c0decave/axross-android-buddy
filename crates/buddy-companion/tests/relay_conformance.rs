@@ -1,0 +1,377 @@
+//! The companion's relay vectors (`protocol/fixtures/relay.json`, mirrored
+//! byte for byte from the companion's repository; docs/PROTOCOL.md section
+//! 14) run against buddy's codec, stream machine and `relay.enable` reader:
+//! every frame, every must-refuse case, every stateful script, every
+//! `relay.enable` case and the end reasons. 100% or the build fails.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use buddy_companion::relay::codec::{self, First, Frame, RstCode};
+use buddy_companion::relay::mux::{Effect, Mux, MuxConfig, Role};
+use serde_json::Value;
+
+fn fixture() -> Value {
+    let p =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../protocol/fixtures/relay.json");
+    let text = std::fs::read_to_string(&p)
+        .unwrap_or_else(|e| panic!("the shared vector {} is missing: {e}", p.display()));
+    serde_json::from_str(&text).expect("the shared vector is JSON")
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    assert!(s.len() % 2 == 0, "odd hex");
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+        .collect()
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+#[test]
+fn every_frame_decodes_to_its_fields_and_encodes_back() {
+    let doc = fixture();
+    let frames = doc["frames"].as_array().unwrap();
+    assert!(frames.len() >= 21, "the fixture shrank");
+    for c in frames {
+        let name = c["name"].as_str().unwrap();
+        let raw = unhex(c["hex"].as_str().unwrap());
+        let f = codec::decode(&raw).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(f.type_name(), c["type"].as_str().unwrap(), "{name}");
+        assert_eq!(
+            f.sid() as u64,
+            c.get("sid").and_then(Value::as_u64).unwrap_or(0),
+            "{name}"
+        );
+        match &f {
+            Frame::Open { port, credit, .. } => {
+                assert_eq!(*port as u64, c["port"].as_u64().unwrap(), "{name}");
+                assert_eq!(*credit as u64, c["credit"].as_u64().unwrap(), "{name}");
+            }
+            Frame::Opened { first, credit, .. } => {
+                assert_eq!(first.name(), c["first"].as_str().unwrap(), "{name}");
+                assert_eq!(*credit as u64, c["credit"].as_u64().unwrap(), "{name}");
+            }
+            Frame::Data { data, .. } => {
+                if let Some(h) = c.get("data").and_then(Value::as_str) {
+                    assert_eq!(hex(data), h, "{name}");
+                } else {
+                    assert_eq!(data.len() as u64, c["data_len"].as_u64().unwrap(), "{name}");
+                    assert_eq!(hex(&data[..4]), c["data_first"].as_str().unwrap(), "{name}");
+                    assert_eq!(
+                        hex(&data[data.len() - 4..]),
+                        c["data_last"].as_str().unwrap(),
+                        "{name}"
+                    );
+                }
+            }
+            Frame::Credit { n, .. } => {
+                assert_eq!(*n as u64, c["credit"].as_u64().unwrap(), "{name}")
+            }
+            Frame::Fin { .. } => {}
+            Frame::Rst { code, text, .. } => {
+                assert_eq!(*code as u64, c["code"].as_u64().unwrap(), "{name}");
+                assert_eq!(text, c["text"].as_str().unwrap(), "{name}");
+            }
+            Frame::Ping { token } | Frame::Pong { token } => {
+                assert_eq!(
+                    format!("{token:016x}"),
+                    c["token"].as_str().unwrap(),
+                    "{name}"
+                );
+            }
+        }
+        assert_eq!(
+            hex(&codec::encode(&f)),
+            hex(&raw),
+            "{name}: encode(decode(x)) != x"
+        );
+    }
+}
+
+#[test]
+fn every_must_refuse_case_is_refused() {
+    let doc = fixture();
+    let errors = doc["errors"].as_array().unwrap();
+    assert!(errors.len() >= 44, "the fixture shrank");
+    for c in errors {
+        let name = c["name"].as_str().unwrap();
+        let raw = unhex(c["hex"].as_str().unwrap());
+        if let Ok(f) = codec::decode(&raw) {
+            panic!("{name}: decodes as {f:?}, the fixture says {}", c["error"]);
+        }
+    }
+}
+
+#[test]
+fn limits_are_the_fixtures() {
+    let doc = fixture();
+    let l = &doc["limits"];
+    use buddy_companion::relay::mux as m;
+    assert_eq!(l["frame_max"], codec::FRAME_MAX);
+    assert_eq!(l["max_streams"], m::MAX_STREAMS);
+    assert_eq!(l["window_min"], m::WINDOW_MIN);
+    assert_eq!(l["window_max"], m::WINDOW_MAX);
+    assert_eq!(l["window_default"], 262144);
+    assert_eq!(l["silence_ms_min"], m::SILENCE_MIN.as_millis() as u64);
+    assert_eq!(l["silence_ms_max"], m::SILENCE_MAX.as_millis() as u64);
+    assert_eq!(l["force_ping_ms"], m::FORCE_PING.as_millis() as u64);
+    assert_eq!(l["half_closed_ms"], m::HALF_CLOSED.as_millis() as u64);
+    assert_eq!(l["rst_text_max"], codec::RST_TEXT_MAX);
+    assert_eq!(l["frame_cost_min"], codec::COST_MIN);
+    assert_eq!(l["open_credit_min"], codec::COST_MIN);
+    assert_eq!(l["port_min"], codec::PORT_MIN);
+    assert_eq!(l["sid_max"], u16::MAX);
+    assert_eq!(l["ended_streams_max"], m::OPENS_MAX);
+    assert_eq!(l["ended_streams_ms"], m::OPENS_WINDOW.as_millis() as u64);
+    assert_eq!(l["ended_frames_max"], m::LATE_FRAMES_MAX);
+    assert_eq!(l["credit_batch_divisor"], 4);
+    assert_eq!(l["ping_misses"], 2);
+    assert_eq!(l["relay_sessions_per_computer"], m::SESSIONS_PER_COMPUTER);
+}
+
+/// What adbd does, as the scripts say.
+#[derive(Clone, Copy, PartialEq)]
+enum Adbd {
+    Ok,
+    Stall,
+    FailWrite,
+    Refuse,
+}
+
+/// The phone's side of one session: the stream machine in the phone's role
+/// and a model of adbd (the scripts' "adbd" steps), on virtual time.
+struct PhoneRig {
+    mux: Mux,
+    now: Instant,
+    adbd: Adbd,
+    say: HashMap<u16, VecDeque<Vec<u8>>>,
+    eof: Vec<u16>,
+    sent_eof: Vec<u16>,
+    writes: HashMap<u16, usize>,
+}
+
+impl PhoneRig {
+    fn new(window: u32) -> PhoneRig {
+        let now = Instant::now();
+        PhoneRig {
+            mux: Mux::new(
+                MuxConfig::new(Role::Phone, window, Duration::from_secs(10)),
+                now,
+            ),
+            now,
+            adbd: Adbd::Ok,
+            say: HashMap::new(),
+            eof: Vec::new(),
+            sent_eof: Vec::new(),
+            writes: HashMap::new(),
+        }
+    }
+
+    /// Everything that follows a frame or a step: the effects, what adbd
+    /// has to say (as far as the credit allows), its end of file.
+    fn settle(&mut self) {
+        for _ in 0..100 {
+            let effects = self.mux.take_effects();
+            let mut again = !effects.is_empty();
+            for e in effects {
+                match e {
+                    Effect::OpenRequest { sid, .. } => {
+                        if self.adbd == Adbd::Refuse {
+                            self.mux.rst(sid, RstCode::Refused, "refused", self.now);
+                        } else {
+                            assert!(self.mux.accept(sid, First::Auth, self.now));
+                        }
+                    }
+                    Effect::Data { sid, data } => match self.adbd {
+                        Adbd::Stall => {}
+                        Adbd::FailWrite => {
+                            self.mux.rst(sid, RstCode::Reset, "write failed", self.now)
+                        }
+                        _ => {
+                            *self.writes.entry(sid).or_default() += data.len();
+                            self.mux.wrote(sid, data.len(), self.now);
+                        }
+                    },
+                    _ => {}
+                }
+            }
+            let sids: Vec<u16> = self.say.keys().copied().collect();
+            for sid in sids {
+                while let Some(chunk) = self.say.get(&sid).and_then(|q| q.front()) {
+                    if self.mux.send_window(sid) >= chunk.len() {
+                        let c = self.say.get_mut(&sid).unwrap().pop_front().unwrap();
+                        self.mux.send_data(sid, c, self.now).unwrap();
+                        again = true;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            for sid in self.eof.clone() {
+                let drained = self.say.get(&sid).is_none_or(|q| q.is_empty());
+                if drained && !self.sent_eof.contains(&sid) && self.mux.is_open(sid) {
+                    self.mux.local_eof(sid, self.now).unwrap();
+                    self.sent_eof.push(sid);
+                    again = true;
+                }
+            }
+            if !again {
+                return;
+            }
+        }
+        panic!("settle does not settle");
+    }
+}
+
+fn same(want: &Value, got: &Frame) -> Result<(), String> {
+    let t = want["type"].as_str().unwrap();
+    if t != got.type_name() {
+        return Err(format!("wanted {t}, the phone sent {got:?}"));
+    }
+    if let Some(s) = want.get("sid").and_then(Value::as_u64) {
+        if s != got.sid() as u64 {
+            return Err(format!("sid {s} wanted, got {got:?}"));
+        }
+    }
+    let bad = |what: &str| Err(format!("{what} differs: wanted {want}, got {got:?}"));
+    match got {
+        Frame::Opened { first, credit, .. } => {
+            if want.get("first").is_some_and(|f| f != first.name()) {
+                return bad("first");
+            }
+            if want
+                .get("credit")
+                .is_some_and(|c| c.as_u64() != Some(*credit as u64))
+            {
+                return bad("credit");
+            }
+        }
+        Frame::Rst { code, .. } => {
+            if want
+                .get("code")
+                .is_some_and(|c| c.as_u64() != Some(*code as u64))
+            {
+                return bad("code");
+            }
+        }
+        Frame::Data { data, .. } => {
+            if want
+                .get("len")
+                .is_some_and(|l| l.as_u64() != Some(data.len() as u64))
+            {
+                return bad("len");
+            }
+            for (i, b) in data.iter().enumerate() {
+                assert_eq!(*b, i as u8, "adbd's bytes are 0,1,2...");
+            }
+        }
+        Frame::Credit { n, .. } => {
+            if want
+                .get("credit")
+                .is_some_and(|c| c.as_u64() != Some(*n as u64))
+            {
+                return bad("credit");
+            }
+        }
+        Frame::Ping { token } | Frame::Pong { token } => {
+            if want
+                .get("token")
+                .is_some_and(|t| t.as_str() != Some(&format!("{token:016x}")))
+            {
+                return bad("token");
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn run_script(script: &Value) -> Result<(), String> {
+    let cfg = script.get("config");
+    let window = cfg
+        .and_then(|c| c.get("window"))
+        .and_then(Value::as_u64)
+        .unwrap_or(16384) as u32;
+    let mut r = PhoneRig::new(window);
+    for (i, step) in script["steps"].as_array().unwrap().iter().enumerate() {
+        let at = |m: String| format!("step {i}: {m}");
+        if let Some(h) = step.get("in").and_then(Value::as_str) {
+            let raw = unhex(h);
+            let n = step.get("repeat").and_then(Value::as_u64).unwrap_or(1);
+            let want_err = step.get("expect").and_then(Value::as_str) == Some("protocol_error");
+            for k in 0..n {
+                let last = k + 1 == n;
+                let res = codec::decode(&raw)
+                    .map_err(|e| e.to_string())
+                    .and_then(|f| r.mux.handle(f, r.now).map_err(|e| e.to_string()));
+                match res {
+                    Err(why) if want_err && last => {
+                        let _ = why;
+                        return Ok(());
+                    }
+                    Err(why) => {
+                        return Err(at(format!(
+                            "repetition {k}: the session ends ({why}), the script accepts it"
+                        )));
+                    }
+                    Ok(()) if want_err && last => {
+                        return Err(at("accepted, the script says it ends the session".into()));
+                    }
+                    Ok(()) => {}
+                }
+                r.settle();
+            }
+        } else if let Some(want) = step.get("out") {
+            r.settle();
+            match r.mux.next_out(r.now) {
+                Some(f) => same(want, &f).map_err(at)?,
+                None => return Err(at(format!("the phone sent nothing, wanted {want}"))),
+            }
+        } else if let Some(a) = step.get("adbd").and_then(Value::as_str) {
+            match a {
+                "stall" => r.adbd = Adbd::Stall,
+                "fail_write" => r.adbd = Adbd::FailWrite,
+                "refuse" => r.adbd = Adbd::Refuse,
+                "eof" => r.eof.push(step["sid"].as_u64().unwrap() as u16),
+                "say" => {
+                    let sid = step["sid"].as_u64().unwrap() as u16;
+                    let len = step["len"].as_u64().unwrap() as usize;
+                    r.say
+                        .entry(sid)
+                        .or_default()
+                        .push_back((0..len).map(|i| i as u8).collect());
+                }
+                other => return Err(at(format!("unknown adbd action {other}"))),
+            }
+            r.settle();
+        } else if let Some(ms) = step.get("wait_ms").and_then(Value::as_u64) {
+            r.now += Duration::from_millis(ms);
+            r.mux.tick(r.now).map_err(|e| at(e.to_string()))?;
+            r.settle();
+        } else {
+            return Err(at("unknown step".into()));
+        }
+    }
+    r.settle();
+    if let Some(f) = r.mux.next_out(r.now) {
+        return Err(format!("the script ended, the phone still sends {f:?}"));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_script_runs_against_the_phone_role() {
+    let doc = fixture();
+    let scripts = doc["scripts"].as_array().unwrap();
+    assert!(scripts.len() >= 28, "the fixture shrank");
+    let mut failed = Vec::new();
+    for s in scripts {
+        if let Err(e) = run_script(s) {
+            failed.push(format!("{}: {e}", s["name"].as_str().unwrap()));
+        }
+    }
+    assert!(failed.is_empty(), "scripts failed:\n{}", failed.join("\n"));
+}

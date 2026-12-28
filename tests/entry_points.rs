@@ -205,6 +205,8 @@ fn the_command_line_has_no_phone_verb() {
         "--no-adb-autostart",
         "--version",
         "-V",
+        // (the macOS Finder's launch argument, ignored)
+        "-psn_",
         "-f",
         "-h",
     ];

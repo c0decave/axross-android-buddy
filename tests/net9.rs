@@ -505,3 +505,22 @@ fn r9_1_a_confirmed_dialog_over_a_shut_link_does_nothing() {
     });
     set_override(None);
 }
+
+/// R9-3: the pages that are both - Screen, Messages, Companion - are exactly
+/// the ones that say which part runs over adb; no other page has such a line.
+#[test]
+fn r9_3_the_mixed_pages_say_which_part_runs_over_adb() {
+    use axross_android_buddy::ui::wifi::{Channel, adb_part, tab_channel};
+    let mixed: Vec<Tab> = Tab::ALL
+        .into_iter()
+        .filter(|t| tab_channel(*t) == Channel::Mixed)
+        .collect();
+    assert_eq!(mixed, [Tab::Screen, Tab::Messages, Tab::Companion]);
+    for t in Tab::ALL {
+        assert_eq!(
+            tab_channel(t) == Channel::Mixed,
+            !adb_part(t).is_empty(),
+            "{t:?}"
+        );
+    }
+}

@@ -757,13 +757,18 @@ fn companion_world(f: &FakeServer, name: &str, pin_here: bool) -> World {
             &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
         )
         .unwrap();
+    // (the fake's adbd restarts after `tcpip:` and comes back under a new id:
+    // wait for it, not for a lucky moment - review net-10 R10-9)
+    let back = f
+        .wait_listed_anew("R58M12345", id, Duration::from_secs(20))
+        .expect("adbd came back after tcpip");
     // paired once, over the cable's plain session
     let adb = Adb::new(Server::new(f.addr).unwrap());
     let dev = buddy_device::Device::open(
         &adb,
         &buddy_adb::Transport {
             serial: "R58M12345".into(),
-            transport_id: f.transport_of("R58M12345"),
+            transport_id: Some(back),
         },
         &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
     )

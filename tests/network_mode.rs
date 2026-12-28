@@ -111,6 +111,9 @@ fn open_measured(g: &mut Gui) -> DeviceKey {
     // with private data asks first - the user's word for this session,
     // review net-1 N3)
     g.app.wifi.plain_ack.insert(key.serial.clone());
+    // (and the adb layer's own: the test's threads call the phone before
+    // the next frame says it)
+    buddy_adb::gate::set(&key.serial, true);
     key
 }
 
@@ -344,6 +347,9 @@ fn the_terminal_works_over_the_network() {
     let f = bt_server();
     f.add_phone(PHONE, Phone::default());
     let adb = buddy_adb::Adb::new(buddy_adb::Server::new(f.addr).unwrap());
+    // (the user's answer is given: this test is about the terminal - review
+    // net-10 R10-1, the adb layer's gate)
+    buddy_adb::gate::set(PHONE, true);
     std::thread::spawn(move || {
         let e = adb
             .devices(&buddy_adb::Ctl::timeout(Duration::from_secs(5)))

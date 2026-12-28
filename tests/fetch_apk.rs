@@ -57,6 +57,9 @@ fn setup_on(name: &str, phone: Phone, link: Option<(Duration, u64)>) -> T {
         f = f.with_link(lat, bps).with_shared_link();
     }
     let id = f.add_phone(name, phone);
+    // (the user's answer is given: these tests are about the flow, not the
+    // question - review net-10 R10-1, the adb layer's gate)
+    buddy_adb::gate::set(name, true);
     let dev = Device::open(
         &Adb::new(Server::new(f.addr).unwrap()),
         &Transport {

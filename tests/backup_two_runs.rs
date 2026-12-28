@@ -13,6 +13,9 @@ use buddy_device::Device;
 use buddy_fake::{FakeServer, Node, Phone};
 
 fn device_at(addr: std::net::SocketAddr, serial: &str, id: u64) -> Device {
+    // (the user's answer is given: this test is about two runs, not the
+    // question - review net-10 R10-1, the adb layer's gate)
+    buddy_adb::gate::set(serial, true);
     let adb = Adb::new(Server::new(addr).unwrap());
     Device::open(
         &adb,

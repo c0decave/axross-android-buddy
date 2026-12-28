@@ -1242,6 +1242,10 @@ fn listening_with_companion(
             &buddy_adb::Ctl::timeout(Duration::from_secs(5)),
         )
         .unwrap();
+    // (adbd restarts after `tcpip:` and comes back under a new id: wait for
+    // it - review net-10 R10-9)
+    f.wait_listed_anew(serial, id, Duration::from_secs(20))
+        .expect("adbd came back after tcpip");
     p
 }
 

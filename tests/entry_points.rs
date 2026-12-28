@@ -3,15 +3,14 @@
 //! A source scan (like the wording scan) so that a NEW entry point cannot be
 //! added without one of these failing and saying what to do:
 //!
-//! * a session's device for an action that moves data comes from
-//!   `Session::acting()` (the gate), never from `Session::ready()` - the
-//!   `.ready()` call sites are listed with why each is allowed;
+//! * the adb layer asks the gate for every service it opens (net-10 R10-1:
+//!   what a closed link may carry is its allow-list, proved in
+//!   tests/net10.rs);
 //! * the window's drop handler asks the gate itself;
 //! * the workers that write to a phone (changes, installs, the companion's
 //!   install and update) ask the gate's worker half;
 //! * the command box and the keyboard only navigate (every `Act`);
 //! * the command line has no phone verb.
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
@@ -58,61 +57,33 @@ fn body_of<'a>(src: &'a str, signature: &str) -> &'a str {
     &rest[..end]
 }
 
-/// Where `Session::ready()` may still be used, and why. Anything else that
-/// moves data takes `Session::acting()`.
-const READY_SITES: &[(&str, usize, &str)] = &[
-    (
-        "src/ui/mod.rs",
-        10,
-        "acting() itself; the phones' state tags and words; the page header; the page's own draw (behind the card); the drop handler (which asks the gate on the next lines); the identity reads of a question (no phone data); the notice that tells a shut gate from a gone phone",
-    ),
-    ("src/ui/nav.rs", 1, "the sidebar's 'ready' dot: state only"),
-    (
-        "src/ui/netlink.rs",
-        1,
-        "the link measurement's random test traffic: no phone data",
-    ),
-    ("src/ui/wifi.rs", 1, "the Wi-Fi signal read: a number"),
-    (
-        "src/ui/files.rs",
-        1,
-        "the text editor's own ready(), not a session's",
-    ),
-    (
-        "src/ui/editor.rs",
-        5,
-        "the text editor's own ready(), not a session's",
-    ),
-    (
-        "src/ops.rs",
-        3,
-        "a progress throttle's ready(), not a session's",
-    ),
-];
-
+/// Review net-10 R10-1: the count of `.ready()` call sites that stood here
+/// (a ratchet blind to `s.device`) is gone. What it was after is now held at
+/// the lowest layer - `buddy_adb::gate`, asked by `Adb::open` for every
+/// service of every stream - and proved by driving the window against the
+/// fake adb server and recording what it receives before the answer:
+/// `tests/net10.rs` (`r10_1_*`). What is left here are the scans that name
+/// the entry points a person adds to.
 #[test]
-fn a_session_device_for_an_action_comes_from_the_gate() {
+fn the_lowest_layer_asks_the_gate_for_every_service() {
+    let src = read("crates/buddy-adb/src/host.rs");
+    let body = body_of(&src, "    pub fn open(&self, t: &Transport");
+    let check = body
+        .find("crate::gate::check(")
+        .expect("Adb::open does not ask buddy_adb::gate: the lowest layer is open");
+    let conn = body.find("Conn::connect").expect("Adb::open moved");
+    assert!(check < conn, "the gate is asked after the connection is made");
+    // (and nothing else in the adb crate opens a device stream by itself)
     let mut files = Vec::new();
-    rs_files(&root().join("src"), &mut files);
-    rs_files(&root().join("crates"), &mut files);
-    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    rs_files(&root().join("crates/buddy-adb/src"), &mut files);
     for f in files {
-        let n = std::fs::read_to_string(&f)
-            .unwrap()
-            .matches(".ready()")
-            .count();
-        if n > 0 {
-            seen.insert(f.strip_prefix(root()).unwrap().display().to_string(), n);
+        let t = std::fs::read_to_string(&f).unwrap();
+        for (i, l) in t.lines().enumerate() {
+            if l.contains("switch_request()") && !f.ends_with("host.rs") && !f.ends_with("devices.rs") {
+                panic!("{}:{}: a device stream opened outside Adb::open", f.display(), i + 1);
+            }
         }
     }
-    let want: BTreeMap<String, usize> = READY_SITES
-        .iter()
-        .map(|(f, n, _)| ((*f).to_owned(), *n))
-        .collect();
-    assert_eq!(
-        seen, want,
-        "a use of `.ready()` was added or removed: a Session's device for anything that moves data over adb must come from `Session::acting()` (it asks the connection's gate); if this use only reads state, update READY_SITES with the reason"
-    );
 }
 
 #[test]

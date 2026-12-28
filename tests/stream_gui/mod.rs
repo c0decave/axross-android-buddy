@@ -161,6 +161,10 @@ impl Gui {
                 .is_some_and(|s| s.device.is_some())
         });
         let key = self.app.selected.clone().unwrap();
+        // (a network phone's question, answered: these tests are about the
+        // stream - review net-10 R10-1, the adb layer's gate)
+        self.app.wifi.plain_ack.insert(key.serial.clone());
+        buddy_adb::gate::set(&key.serial, true);
         let s = self.app.sessions.get_mut(&key).unwrap();
         s.tab = Tab::Screen;
         s.screen.allow_unpinned = true;

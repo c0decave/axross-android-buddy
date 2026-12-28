@@ -1510,7 +1510,7 @@
     }
   ],
   "enable": {
-    "about": "The answers of relay.enable (docs/PROTOCOL.md section 14, 'relay.enable'), in the order the first matching rule applies: not authenticated (handshake_required), the request's own parameters (bad_request, 'field'), not sealed, or sealed with a key that is no longer the pinned one (denied), already enabled on this session (busy, reason already_enabled), the phone's switch off (opt_in_required, optin relay), adbd not asking for authentication (unavailable, reason adbd_not_secure), notifications blocked (unavailable, reason notifications_off), two other relay sessions of this computer already (busy, reason relay_sessions), else ok. 'state' lists only what differs from the default (authenticated, sealed, pin_current, switch on, adbd secure, no relay yet, no other relay session). 'expect' is 'ok' or the error code; 'field' (bad_request) and 'data' (the error's data) are compared when given. silence_ms and window are integers 0..2147483647 (clamped to their ranges); anything else is bad_request. The phone derives adbd_secure from Build.TYPE only: 'eng' is not secure (unavailable), 'user' and 'userdebug' are allowed (on userdebug adbd may run without authentication and the phone cannot tell; OPENED.first 3 is the truth).",
+    "about": "The answers of relay.enable (docs/PROTOCOL.md section 14, 'relay.enable'), in the order the first matching rule applies: not authenticated (handshake_required), the request's own parameters (bad_request, 'field'), not sealed, or sealed with a key that is no longer the pinned one (denied), already enabled on this session (busy, reason already_enabled), the phone's switch off (opt_in_required, optin relay), adbd not asking for authentication (unavailable, reason adbd_not_secure), notifications blocked (unavailable, reason notifications_off), two other relay sessions of this computer already (busy, reason relay_sessions), else ok. every adjacent pair of rules has a case in which both fail (the order is pinned); 'state' lists only what differs from the default (authenticated, sealed, pin_current, switch on, adbd secure, no relay yet, no other relay session). 'expect' is 'ok' or the error code; 'field' (bad_request) and 'data' (the error's data) are compared when given. silence_ms and window are integers 0..2147483647 (clamped to their ranges); anything else is bad_request. The phone derives adbd_secure from Build.TYPE only: 'eng' is not secure (unavailable), 'user' and 'userdebug' are allowed (on userdebug adbd may run without authentication and the phone cannot tell; OPENED.first 3 is the truth). A reader takes the state by key name and accepts keys it does not know (pin_current and notifications are state of the phone).",
     "default_state": {
       "authenticated": true,
       "sealed": true,
@@ -1689,6 +1689,42 @@
           "ver": 1
         },
         "expect": "denied"
+      },
+      {
+        "name": "an unsealed session whose pin is gone too: denied either way (sealed before pin_current)",
+        "state": {
+          "sealed": false,
+          "pin_current": false
+        },
+        "request": {
+          "ver": 1
+        },
+        "expect": "denied"
+      },
+      {
+        "name": "sealed before the forget on a session that is a relay already: denied first (pin_current before already_enabled)",
+        "state": {
+          "pin_current": false,
+          "relay_enabled": true
+        },
+        "request": {
+          "ver": 1
+        },
+        "expect": "denied"
+      },
+      {
+        "name": "a relay already and the switch off: already_enabled first",
+        "state": {
+          "relay_enabled": true,
+          "switch": false
+        },
+        "request": {
+          "ver": 1
+        },
+        "expect": "busy",
+        "data": {
+          "reason": "already_enabled"
+        }
       },
       {
         "name": "notifications are off on the phone",
@@ -1878,6 +1914,42 @@
         "phone": "any other orderly end (the service stops)",
         "no_auto_reconnect": false
       }
-    ]
+    ],
+    "closing_non_relay": {
+      "about": "A sealed session that is NOT a relay (a control session) is closed by a forget with the bare reason, no relay_ prefix and no streams. A client treats it as 'forgotten': no automatic reconnect. Also sent after the computer's own pair.forget (the answer first, then the close).",
+      "closing": [
+        "forgotten"
+      ],
+      "treat_as": "forgotten",
+      "no_auto_reconnect": true
+    },
+    "rst_policy": {
+      "about": "RST(policy), code 4, refuses that one OPEN and says nothing about why: the switch, the session's pairing, the notifications, the port, the OPEN rate or the stream limit. It never ends the relay; when the relay ends, session.closing carries the reason. The text is for humans and is not parsed, except 'retry in N s', which is waited out.",
+      "code": 4,
+      "ends_session": false,
+      "causes": [
+        "switch_off",
+        "pairing_gone",
+        "notifications_off",
+        "port",
+        "rate",
+        "max_streams"
+      ],
+      "computer_may_conclude_switch_off": false,
+      "min_wait_before_next_open_s": 2,
+      "tell_user_after_policy_refusals_in_a_row": 3
+    },
+    "fgs_timeout_backoff": {
+      "about": "What the computer may do after fgs_timeout (docs/PROTOCOL.md section 14, 'The backoff after fgs_timeout'): restart by itself after 30 s, 120 s, 600 s, at most 3 tries in a row; a try fails when the start is refused, relay.enable answers unavailable, or the relay ends with fgs_timeout again within 60 s of relay.enable; then it stops by itself and waits for the user. A user's command is never delayed and starts the schedule again; the count starts again after a relay that stayed up 600 s.",
+      "delays_s": [
+        30,
+        120,
+        600
+      ],
+      "max_tries": 3,
+      "failed_if_ends_within_s": 60,
+      "reset_after_up_s": 600,
+      "user_command_delayed": false
+    }
   }
 }

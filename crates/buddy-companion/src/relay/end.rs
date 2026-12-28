@@ -54,10 +54,14 @@ impl EndReason {
             .unwrap_or(EndReason::Shutdown)
     }
 
-    /// From `session.closing`'s `reason`: `relay_<word>`. Other reasons
-    /// (`forgotten` of another sealed session, `protocol_error`...) are not
-    /// a relay end: `None`.
+    /// From `session.closing`'s `reason`: `relay_<word>` of a relay session,
+    /// or the bare `forgotten` of a sealed session that is not a relay (a
+    /// forget closes every sealed session; both mean `forgotten`). Other
+    /// reasons (`protocol_error`...) are not a relay end: `None`.
     pub fn from_closing(reason: &str) -> Option<EndReason> {
+        if reason == "forgotten" {
+            return Some(EndReason::Forgotten);
+        }
         reason.strip_prefix("relay_").map(EndReason::parse)
     }
 
@@ -76,7 +80,8 @@ impl EndReason {
         match self {
             EndReason::StoppedByUser => "The relay was stopped on the phone (Stop).",
             EndReason::SwitchedOff => "The relay was switched off on the phone.",
-            EndReason::Forgotten => "The phone forgot this computer.",
+            // (by the user on the phone, or by this computer itself: not said)
+            EndReason::Forgotten => "This computer is no longer paired with the phone.",
             EndReason::FgsTimeout => "Android ended the app's service time on the phone.",
             EndReason::NotificationsOff => {
                 "Notifications were turned off on the phone; the relay needs its notice."
@@ -121,11 +126,39 @@ pub const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(30);
 pub const STABLE: Duration = Duration::from_secs(60);
 
+/// After `fgs_timeout`: the waits before the first, second and third try
+/// (PROTOCOL.md section 14, "The backoff after fgs_timeout"). Never faster.
+pub const FGS_DELAYS: [Duration; 3] = [
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
+/// A try failed when the relay ends with `fgs_timeout` again within this
+/// of its `relay.enable`.
+pub const FGS_FAILED_WITHIN: Duration = Duration::from_secs(60);
+/// The count starts again after a relay that stayed up this long.
+pub const FGS_RESET_AFTER_UP: Duration = Duration::from_secs(600);
+
+/// Whether the supervisor may bring the relay up by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Auto {
+    Allowed,
+    /// The user said "not now" on the phone: until the user acts again.
+    Held(EndReason),
+    /// Three tries after `fgs_timeout` failed: "Android limits the phone's
+    /// service for now". Until the user acts again.
+    FgsExhausted,
+}
+
 /// The supervisor's memory of why it must not retry, and its backoff.
 #[derive(Clone, Debug, Default)]
 pub struct Reconnect {
     held: Option<EndReason>,
     next: Option<Duration>,
+    /// The last end was `fgs_timeout`: its schedule applies.
+    fgs: bool,
+    /// Tries after `fgs_timeout` that failed, in a row.
+    fgs_failed: usize,
 }
 
 impl Reconnect {
@@ -133,22 +166,54 @@ impl Reconnect {
         Reconnect::default()
     }
 
-    /// The relay ended; `up_for` is how long it had been up.
+    /// The relay ended; `up_for` is how long it had been up since its
+    /// `relay.enable`.
     pub fn ended(&mut self, cause: &EndCause, up_for: Duration) {
         if up_for >= STABLE {
             self.next = None;
         }
-        if let EndCause::Phone(r) = cause
-            && !r.auto_reconnect()
-        {
-            self.held = Some(*r);
+        if up_for >= FGS_RESET_AFTER_UP {
+            self.fgs_failed = 0;
+        }
+        let after_try = self.fgs;
+        self.fgs = false;
+        if let EndCause::Phone(r) = cause {
+            if !r.auto_reconnect() {
+                self.held = Some(*r);
+            }
+            if *r == EndReason::FgsTimeout {
+                // (ending again soon after a try is that try failing; the
+                // first end is no try)
+                if after_try && up_for < FGS_FAILED_WITHIN {
+                    self.fgs_failed += 1;
+                }
+                self.fgs = true;
+            }
+        }
+    }
+
+    /// A try after `fgs_timeout` failed before a relay was up: the service
+    /// start was refused, or `relay.enable` answered `unavailable`.
+    pub fn try_failed(&mut self) {
+        if self.fgs {
+            self.fgs_failed += 1;
+        }
+    }
+
+    pub fn auto(&self) -> Auto {
+        if let Some(r) = self.held {
+            Auto::Held(r)
+        } else if self.fgs && self.fgs_failed >= FGS_DELAYS.len() {
+            Auto::FgsExhausted
+        } else {
+            Auto::Allowed
         }
     }
 
     /// Whether the supervisor may bring the relay up by itself. Only the
     /// user's next act ([`Reconnect::user_acted`]) lifts a hold.
     pub fn may_auto_connect(&self) -> bool {
-        self.held.is_none()
+        self.auto() == Auto::Allowed
     }
 
     /// Why it may not, for the Companion tab.
@@ -157,17 +222,21 @@ impl Reconnect {
     }
 
     /// The user asked for adb through the phone, or started the relay by
-    /// hand: the hold ends.
+    /// hand: every hold and every schedule ends, and the command itself is
+    /// never delayed by a backoff.
     pub fn user_acted(&mut self) {
-        self.held = None;
-        self.next = None;
+        *self = Reconnect::default();
     }
 
-    /// The wait before the next automatic try: 1, 2, 4 ... 30 s. `None`
-    /// while held.
+    /// The wait before the next automatic try: 1, 2, 4 ... 30 s, or after
+    /// `fgs_timeout` 30 s, 120 s, 600 s (three tries). `None` while held or
+    /// exhausted.
     pub fn next_delay(&mut self) -> Option<Duration> {
-        if self.held.is_some() {
+        if !self.may_auto_connect() {
             return None;
+        }
+        if self.fgs {
+            return Some(FGS_DELAYS[self.fgs_failed.min(FGS_DELAYS.len() - 1)]);
         }
         let d = self.next.unwrap_or(BACKOFF_FIRST);
         self.next = Some((d * 2).min(BACKOFF_MAX));
@@ -222,7 +291,60 @@ mod tests {
             EndReason::from_closing("relay_future"),
             Some(EndReason::Shutdown)
         );
-        assert_eq!(EndReason::from_closing("forgotten"), None);
+        // (a forget closes the sealed sessions that are not relays with the bare word)
+        assert_eq!(
+            EndReason::from_closing("forgotten"),
+            Some(EndReason::Forgotten)
+        );
+        assert_eq!(EndReason::from_closing("protocol_error"), None);
+    }
+
+    #[test]
+    fn after_fgs_timeout_the_schedule_is_30_120_600_and_three_tries_at_most() {
+        let mut c = Reconnect::new();
+        // the service's time ran out after two hours: the first try after 30 s
+        c.ended(
+            &EndCause::Phone(EndReason::FgsTimeout),
+            Duration::from_secs(7200),
+        );
+        assert!(c.may_auto_connect());
+        assert_eq!(c.next_delay(), Some(Duration::from_secs(30)));
+        // it ends with fgs_timeout again soon after relay.enable: that try failed
+        c.ended(
+            &EndCause::Phone(EndReason::FgsTimeout),
+            Duration::from_secs(5),
+        );
+        assert_eq!(c.next_delay(), Some(Duration::from_secs(120)));
+        // a start that is refused is a failed try too
+        c.try_failed();
+        assert_eq!(c.next_delay(), Some(Duration::from_secs(600)));
+        c.try_failed();
+        assert_eq!(c.auto(), Auto::FgsExhausted);
+        assert_eq!(c.next_delay(), None);
+        // the user's command lifts it and starts the schedule again, undelayed
+        c.user_acted();
+        assert!(c.may_auto_connect());
+        c.ended(
+            &EndCause::Phone(EndReason::FgsTimeout),
+            Duration::from_secs(20),
+        );
+        assert_eq!(
+            c.next_delay(),
+            Some(Duration::from_secs(30)),
+            "the first end is no failed try"
+        );
+        c.ended(
+            &EndCause::Phone(EndReason::FgsTimeout),
+            Duration::from_secs(20),
+        );
+        assert_eq!(
+            c.next_delay(),
+            Some(Duration::from_secs(120)),
+            "one failed try"
+        );
+        // a relay that stayed up for ten minutes starts the count again
+        c.ended(&EndCause::Phone(EndReason::FgsTimeout), FGS_RESET_AFTER_UP);
+        assert_eq!(c.next_delay(), Some(Duration::from_secs(30)));
     }
 
     #[test]

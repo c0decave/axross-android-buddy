@@ -484,3 +484,96 @@ fn the_end_reasons_are_the_fixtures_and_the_rule_holds() {
         );
     }
 }
+
+#[test]
+fn the_displayed_fingerprint_is_the_fixtures() {
+    use buddy_companion::secure::fingerprint_display;
+    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../protocol/fixtures/fingerprint.json");
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+    let vectors = doc["vectors"].as_array().unwrap();
+    assert!(vectors.len() >= 3);
+    for v in vectors {
+        let key = unhex(v["key"].as_str().unwrap());
+        assert_eq!(key.len(), 65);
+        assert_eq!(
+            fingerprint_display(&key),
+            v["display"].as_str().unwrap(),
+            "{}",
+            v["name"]
+        );
+        // (the hex the program shows elsewhere is the same twelve characters)
+        let sha = v["sha256"].as_str().unwrap();
+        assert!(v["display"].as_str().unwrap().replace(' ', "") == sha[..12]);
+    }
+}
+
+#[test]
+fn the_closing_of_a_session_that_is_not_a_relay_is_a_forget_too() {
+    use buddy_companion::relay::end::{EndCause, EndReason, Reconnect};
+    let doc = fixture();
+    let n = &doc["end_reasons"]["closing_non_relay"];
+    assert_eq!(n["treat_as"], "forgotten");
+    for word in n["closing"].as_array().unwrap() {
+        let r = EndReason::from_closing(word.as_str().unwrap()).expect("a forget");
+        assert_eq!(r.word(), n["treat_as"].as_str().unwrap());
+        let mut c = Reconnect::new();
+        c.ended(&EndCause::Phone(r), Duration::from_secs(1));
+        assert_eq!(
+            c.may_auto_connect(),
+            !n["no_auto_reconnect"].as_bool().unwrap()
+        );
+    }
+}
+
+#[test]
+fn the_policy_refusal_and_the_fgs_backoff_are_the_fixtures() {
+    use buddy_companion::relay::end::{
+        Auto, EndCause, EndReason, FGS_DELAYS, FGS_FAILED_WITHIN, FGS_RESET_AFTER_UP, Reconnect,
+    };
+    use buddy_companion::relay::host::POLICY_IN_A_ROW;
+    let doc = fixture();
+    let p = &doc["end_reasons"]["rst_policy"];
+    assert_eq!(p["code"], RstCode::Policy as u8);
+    assert_eq!(p["ends_session"], false);
+    assert_eq!(p["computer_may_conclude_switch_off"], false);
+    assert_eq!(
+        p["tell_user_after_policy_refusals_in_a_row"],
+        POLICY_IN_A_ROW
+    );
+    assert_eq!(p["min_wait_before_next_open_s"], 2);
+    let b = &doc["end_reasons"]["fgs_timeout_backoff"];
+    let delays: Vec<u64> = b["delays_s"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        delays,
+        FGS_DELAYS.iter().map(|d| d.as_secs()).collect::<Vec<_>>()
+    );
+    assert_eq!(b["max_tries"], FGS_DELAYS.len());
+    assert_eq!(b["failed_if_ends_within_s"], FGS_FAILED_WITHIN.as_secs());
+    assert_eq!(b["reset_after_up_s"], FGS_RESET_AFTER_UP.as_secs());
+    assert_eq!(b["user_command_delayed"], false);
+    // the schedule, as the fixture states it: three failed tries and then it waits for the user
+    let mut c = Reconnect::new();
+    c.ended(
+        &EndCause::Phone(EndReason::FgsTimeout),
+        Duration::from_secs(3600),
+    );
+    for (i, d) in delays.iter().enumerate() {
+        assert_eq!(
+            c.next_delay().map(|d| d.as_secs()),
+            Some(*d),
+            "try {}",
+            i + 1
+        );
+        c.try_failed();
+    }
+    assert_eq!(c.auto(), Auto::FgsExhausted);
+    assert_eq!(c.next_delay(), None);
+    c.user_acted();
+    assert_eq!(c.auto(), Auto::Allowed);
+}

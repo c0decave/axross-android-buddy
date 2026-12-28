@@ -42,6 +42,9 @@ use super::sock;
 const TICK: Duration = Duration::from_millis(100);
 /// After a refused OPEN the next one waits at least this long.
 const OPEN_BACKOFF: Duration = Duration::from_secs(2);
+/// After this many `RST(policy)` in a row the user is told, and the
+/// computer waits for the user.
+pub const POLICY_IN_A_ROW: u32 = 3;
 /// The longest a stop waits for the RSTs to go out.
 const STOP_FLUSH: Duration = Duration::from_millis(500);
 
@@ -100,6 +103,12 @@ pub enum HostEvent {
         sid: u16,
         how: StreamEnd,
     },
+    /// Three `RST(policy)` in a row for connections that were not made, and
+    /// no `session.closing`: "the phone refuses connections". The relay lives,
+    /// but no further connection is opened until [`RelayHost::user_acted`].
+    /// Nothing may be concluded about the cause (the switch, the pairing...):
+    /// the text of a policy refusal says nothing.
+    PhoneRefuses,
     /// Whatever the cause, every socket is aborted and the carrier closed.
     Ended(RelayEnd),
 }
@@ -143,6 +152,12 @@ struct Inner {
     phone_reason: Option<EndReason>,
     ended: bool,
     first: HashMap<u16, First>,
+    /// `RST(policy)` for an OPEN, in a row.
+    policy_in_row: u32,
+    /// Three of them: waiting for the user.
+    paused: bool,
+    /// The pump holds a frame it has not finished sending (a stop waits for it).
+    sending: bool,
 }
 
 struct Shared {
@@ -252,6 +267,7 @@ impl Shared {
                 Effect::OpenRequest { sid, port, .. } => self.connect(sid, port),
                 Effect::Opened { sid, first } => {
                     g.opening.remove(&sid);
+                    g.policy_in_row = 0;
                     if first == First::Cnxn && self.on_cnxn == OnCnxn::Refuse {
                         self.reset(g, sid, RstCode::Policy, "adbd asks for no authentication");
                         continue;
@@ -278,6 +294,15 @@ impl Shared {
                         // (a refused OPEN: the next one waits)
                         let wait = retry_in(&text).unwrap_or_default().max(OPEN_BACKOFF);
                         g.hold_until = Some(now + wait);
+                        if code == RstCode::Policy {
+                            g.policy_in_row += 1;
+                            if g.policy_in_row == POLICY_IN_A_ROW {
+                                g.paused = true;
+                                self.event(HostEvent::PhoneRefuses);
+                            }
+                        } else {
+                            g.policy_in_row = 0;
+                        }
                     }
                     self.stream_gone(g, sid, true);
                     self.event(HostEvent::StreamEnded {
@@ -491,6 +516,16 @@ impl Shared {
 
     /// Computer role: takes the listener's connections and opens streams.
     fn open_pending(self: &Arc<Self>, g: &mut Inner, now: Instant) {
+        if g.paused {
+            // (the phone refuses: the adb server's connections are reset until the user acts)
+            for a in g.pending.drain(..) {
+                sock::reset_on_close(&a.stream);
+                if let Some(gate) = &self.gate {
+                    gate.connection_ended();
+                }
+            }
+            return;
+        }
         while !g.pending.is_empty() {
             if g.hold_until.is_some_and(|t| now < t) {
                 return;
@@ -567,6 +602,7 @@ impl Shared {
                         return;
                     }
                     if let Some(f) = g.mux.next_out(Instant::now()) {
+                        g.sending = true;
                         break f;
                     }
                     let (ng, _) = self
@@ -583,6 +619,7 @@ impl Shared {
                 return;
             }
             // (a frame out may free the next; the flush of a stop waits on this)
+            self.lock().sending = false;
             self.cv.notify_all();
         }
     }
@@ -681,6 +718,9 @@ impl RelayHost {
                 phone_reason: None,
                 ended: false,
                 first: HashMap::new(),
+                policy_in_row: 0,
+                paused: false,
+                sending: false,
             }),
             cv: Condvar::new(),
             gate,
@@ -739,6 +779,16 @@ impl RelayHost {
         !self.sh.lock().ended
     }
 
+    /// The user acted again on the computer (asked for adb through the
+    /// phone, started the relay by hand): connections are opened again after
+    /// the phone's refusals.
+    pub fn user_acted(&self) {
+        let mut g = self.sh.lock();
+        g.paused = false;
+        g.policy_in_row = 0;
+        g.hold_until = None;
+    }
+
     /// The carrier's `session.closing` event said `reason` (`relay_<word>`):
     /// the phone's word for why it ended. Without a word, an end of the
     /// carrier is [`EndCause::TransportEnded`].
@@ -771,7 +821,7 @@ impl RelayHost {
         }
         self.sh.cv.notify_all();
         let until = now + STOP_FLUSH;
-        while g.mux.has_out() && !g.ended && Instant::now() < until {
+        while (g.mux.has_out() || g.sending) && !g.ended && Instant::now() < until {
             let (ng, _) = self
                 .sh
                 .cv

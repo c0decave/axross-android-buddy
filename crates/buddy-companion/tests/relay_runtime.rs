@@ -650,6 +650,7 @@ struct Evil {
     peer: Arc<memory::MemoryCarrier>,
     client: TcpStream,
     events: Vec<HostEvent>,
+    tx: Sender<Accepted>,
 }
 
 impl Evil {
@@ -680,13 +681,28 @@ impl Evil {
         assert!(
             matches!(codec::decode(&first), Ok(Frame::Open { sid: 1, port: 5555, credit }) if credit == window)
         );
-        std::mem::forget(tx);
         Evil {
+            tx,
             host,
             peer: b,
             client,
             events: vec![],
         }
+    }
+
+    /// Another connection of the adb server.
+    fn connect(&self) -> TcpStream {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, peer) = l.accept().unwrap();
+        self.tx
+            .send(Accepted {
+                stream: s,
+                peer,
+                checked: Checked::Unchecked("test"),
+            })
+            .unwrap();
+        c
     }
 
     fn send(&self, f: &Frame) {
@@ -913,4 +929,85 @@ fn a_silent_phone_ends_the_relay_in_about_22_seconds_and_every_socket_is_reset()
     let mut r = Reconnect::new();
     r.ended(&end.cause, Duration::from_secs(5));
     assert!(r.may_auto_connect());
+}
+
+#[test]
+fn three_policy_refusals_in_a_row_stop_the_opening_until_the_user_acts() {
+    let e = Evil::new(16384);
+    let t0 = Instant::now();
+    // the phone refuses the OPEN of sid 1, 2 and 3 (what it says is not read)
+    e.send(&Frame::rst(1, RstCode::Policy, "the switch is off"));
+    let mut keep = vec![];
+    for sid in 2..=3u16 {
+        keep.push(e.connect());
+        let f = codec::decode(&e.peer.recv().unwrap()).unwrap();
+        assert!(matches!(f, Frame::Open { sid: s, .. } if s == sid), "{f:?}");
+        assert!(
+            t0.elapsed() >= Duration::from_millis(1800) * (sid as u32 - 1),
+            "OPEN {sid} came after {:?}: at least 2 s between refused OPENs",
+            t0.elapsed()
+        );
+        e.send(&Frame::rst(sid, RstCode::Policy, "retry in 1 s"));
+    }
+    let end = Instant::now() + 5 * SEC;
+    loop {
+        match e.host.events().recv_timeout(5 * SEC) {
+            Ok(HostEvent::PhoneRefuses) => break,
+            Ok(HostEvent::Ended(x)) => panic!("a policy refusal ended the relay: {x:?}"),
+            Ok(_) => {}
+            Err(_) => panic!("the user was never told"),
+        }
+        assert!(Instant::now() < end);
+    }
+    assert!(e.host.is_running(), "RST(policy) never ends the session");
+    // a fourth connection is reset and no OPEN goes out, however long we wait
+    let mut c4 = e.connect();
+    expect_reset(&mut c4);
+    let (tx, rx) = unbounded();
+    let p = e.peer.clone();
+    thread::spawn(move || {
+        while let Ok(f) = p.recv() {
+            let _ = tx.send(f);
+        }
+    });
+    let until = Instant::now() + Duration::from_millis(1500);
+    while let Ok(f) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        // (a PING may come; an OPEN may not)
+        assert!(
+            !matches!(codec::decode(&f), Ok(Frame::Open { .. })),
+            "an OPEN went out while the phone refuses"
+        );
+    }
+    e.host.stop();
+    let _ = e.events.len();
+}
+
+#[test]
+fn after_the_users_next_act_the_phone_is_asked_again() {
+    let e = Evil::new(16384);
+    for sid in 1..=3u16 {
+        if sid > 1 {
+            let _c = e.connect();
+            let f = codec::decode(&e.peer.recv().unwrap()).unwrap();
+            assert!(matches!(f, Frame::Open { sid: s, .. } if s == sid), "{f:?}");
+        }
+        e.send(&Frame::rst(sid, RstCode::Policy, "no"));
+    }
+    loop {
+        if let Ok(HostEvent::PhoneRefuses) = e.host.events().recv_timeout(10 * SEC) {
+            break;
+        }
+    }
+    e.host.user_acted();
+    let _c = e.connect();
+    // the next frame the phone gets that is an OPEN names sid 4
+    let end = Instant::now() + 6 * SEC;
+    loop {
+        let f = codec::decode(&e.peer.recv().unwrap()).unwrap();
+        if let Frame::Open { sid, .. } = f {
+            assert_eq!(sid, 4);
+            break;
+        }
+        assert!(Instant::now() < end, "no OPEN after the user acted");
+    }
 }

@@ -53,6 +53,14 @@ pub const KIND_SEALED: u8 = 4;
 const LABEL: &str = "axross-companion-ake-1";
 const SAS_LABEL: &str = "axross-companion-sas-2";
 
+/// The fingerprint of a raw public key as the companion shows it: the first
+/// 12 lowercase hex characters of SHA-256 over the raw key bytes (the 65-byte
+/// point, not hex text, no wrapper), in three groups of four.
+pub fn fingerprint_display(raw: &[u8]) -> String {
+    let h = hex(&digest::digest(&digest::SHA256, raw).as_ref()[..6]);
+    format!("{} {} {}", &h[..4], &h[4..8], &h[8..12])
+}
+
 pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -154,6 +162,13 @@ impl PublicKey {
     /// shows to tell keys apart.
     pub fn fingerprint(&self) -> String {
         hex(&digest::digest(&digest::SHA256, &self.bytes).as_ref()[..6])
+    }
+
+    /// The same, as the phone's screen and the relay's notice write it
+    /// (PROTOCOL.md section 13, "The fingerprint"): `3f2a 91bc 07de`. A label
+    /// to tell computers apart, never something to compare as a check.
+    pub fn fingerprint_display(&self) -> String {
+        fingerprint_display(&self.bytes)
     }
 
     pub fn verify(&self, msg: &[u8], sig: &[u8]) -> bool {

@@ -92,22 +92,10 @@ fn logs() -> &'static PathBuf {
     })
 }
 
-/// The network this computer is on is the process's (hostnet's override):
-/// the tests that keep to the fakes' LAN share it, the one that moves the
-/// computer elsewhere has it alone.
-static NET: std::sync::RwLock<()> = std::sync::RwLock::new(());
-
-#[allow(dead_code)]
-enum NetGuard {
-    Shared(std::sync::RwLockReadGuard<'static, ()>),
-    Alone(std::sync::RwLockWriteGuard<'static, ()>),
-}
-
 struct Gui {
     ctx: egui::Context,
     app: App,
     frames: u32,
-    _net: NetGuard,
     _turn: axross_android_buddy::hostnet::Turn,
 }
 
@@ -123,12 +111,14 @@ impl Gui {
 
     fn build(f: &FakeServer, name: &str, alone: bool) -> Gui {
         logs();
-        let net = if alone {
-            NetGuard::Alone(NET.write().unwrap_or_else(|e| e.into_inner()))
+        // (the network this computer is on is the process's: the tests that
+        // keep to the fakes' LAN share the lock, the one that moves the
+        // computer elsewhere has it alone)
+        let turn = if alone {
+            axross_android_buddy::hostnet::Turn::exclusive()
         } else {
-            NetGuard::Shared(NET.read().unwrap_or_else(|e| e.into_inner()))
+            axross_android_buddy::hostnet::Turn::shared()
         };
-        let turn = axross_android_buddy::hostnet::Turn::hold();
         // (the fakes' phones are at 192.168.1.x: this computer is on that
         // network, as far as the reconnect's check of a remembered address
         // asks - review wifi F1)
@@ -151,7 +141,6 @@ impl Gui {
             ctx,
             app,
             frames: 0,
-            _net: net,
             _turn: turn,
         };
         for _ in 0..3 {
@@ -1718,4 +1707,108 @@ fn a_tcpip_phone_is_not_reconnected_by_itself_unless_opted_in_and_tls_cannot_run
                 .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
         },
     );
+}
+
+// ===================== net-8 probes =====================
+fn tcpip_known(proof: Option<String>) -> KnownPhone {
+    KnownPhone {
+        serial: "R58M12345".into(),
+        guid: None,
+        model: "Pixel 8".into(),
+        last_addr: Some("192.168.1.50:5555".into()),
+        reconnect: true,
+        tcpip: true,
+        cache_id: None,
+        proof,
+        sdk: Some(29),
+        plain_ok: true,
+        ..Default::default()
+    }
+}
+
+/// Review net-8 R8-1: a network transport the adb server lists under a HOST
+/// NAME (`adb connect phone.lan:5555` typed in a terminal), `localhost`, or a
+/// zone that no longer parses is a network transport: a card, plaintext,
+/// not trusted - never a cable that opens every private tab.
+#[test]
+fn host_named_and_unparsable_serials_are_not_a_cable() {
+    let serials = [
+        "phone.lan:5555",
+        "pixel.local:5555",
+        "localhost:5555",
+        "myphone:5555",
+        "[fe80::1%gone0]:5555",
+    ];
+    let f = FakeServer::start();
+    for s in serials {
+        f.add(s, "device", phone("R58M12345"));
+    }
+    f.add("USBSERIAL1", "device", phone("USBSERIAL1"));
+    let mut g = Gui::new(&f, "n8host");
+    g.until(Duration::from_secs(10), "listed", |a| a.devices.len() >= 6);
+    for s in serials {
+        assert!(axross_android_buddy::wifi::is_wireless(s), "{s}");
+        assert_eq!(
+            wifi::security(&g.app, s),
+            axross_android_buddy::linksec::Security::Plaintext,
+            "{s}"
+        );
+        assert_eq!(wifi::gate(&g.app, s), wifi::Gate::Plain, "{s}: private tabs open in the clear");
+        assert!(!wifi::trusted(&g.app, s), "{s} is trusted as a cable");
+        assert!(!buddy_adb::wifi::is_wireless_serial("USBSERIAL1"));
+    }
+    assert_eq!(wifi::gate(&g.app, "USBSERIAL1"), wifi::Gate::Open, "a cable stays open");
+    // (and the worker's gate: no private adb until the question is answered)
+    for s in serials {
+        assert!(!axross_android_buddy::linkgate::private_adb_ok(s), "{s}");
+    }
+}
+
+/// R7-6 probe: "Switch to Wi-Fi" refreshes a proof-less legacy entry (the way
+/// out the message names).
+#[test]
+fn switch_to_wifi_refreshes_a_proofless_legacy_entry() {
+    let f = FakeServer::start();
+    let p = phone("R58M12345");
+    p.lock().unwrap().android_id = "aaaabbbbccccdddd".into();
+    f.add("R58M12345", "device", p.clone());
+    let mut g = Gui::new(&f, "n8sw");
+    g.until(Duration::from_secs(10), "usb opened", |a| {
+        a.selected.as_ref().and_then(|k| a.sessions.get(k)).is_some_and(|s| s.device.is_some())
+    });
+    g.app.settings.wifi_phones.push(tcpip_known(None));
+    wifi::open(&mut g.app);
+    g.app.wifi.tab = WifiTab::Tcpip;
+    g.frame();
+    assert!(g.app.wifi.tcpip_phone.is_some());
+    g.app.wifi.plain_optin.insert("R58M12345".into());
+    wifi::switch_tcpip(&mut g.app);
+    g.until(Duration::from_secs(25), "connected over Wi-Fi", |a| {
+        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+    });
+    g.for_time(Duration::from_millis(400));
+    let k = g.app.settings.wifi_phones.clone();
+    let want = axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd");
+    assert_eq!(k.len(), 1, "one entry");
+    assert_eq!(k[0].proof, want, "the proof-less entry got the cable's proof");
+    assert!(g.app.wifi.origin["192.168.1.50:5555"].verified, "and the transport is verified");
+}
+
+/// R7-6 probe: connect through the fake to a zoned link-local address.
+#[test]
+fn zoned_link_local_connects_end_to_end() {
+    use axross_android_buddy::hostnet::{Iface, IfaceKind, Snapshot, set_override};
+    let f = FakeServer::start();
+    f.wifi_phone(GUID, "[fe80::1%1]", 37123, phone("R58M12345"));
+    f.set_paired(GUID, true);
+    f.set_auto_connect(false);
+    let mut g = Gui::alone(&f, "n8zone");
+    set_override(Some(Snapshot {
+        ifaces: vec![Iface { name: "lo".into(), label: String::new(), kind: IfaceKind::Wifi, addrs: vec![], gateway_serves: false, ssid: Some("x".into()) }],
+        ..Default::default()
+    }));
+    g.app.wifi.connect_addr = "[fe80::1%lo]:37123".into();
+    wifi::connect_typed(&mut g.app);
+    g.for_time(Duration::from_secs(4));
+    assert!(g.app.devices.iter().any(|e| e.serial.contains("fe80") && e.state.usable()), "{}", status(&g.app));
 }

@@ -113,7 +113,7 @@ struct Gui {
 impl Gui {
     fn new(f: &FakeServer, name: &str, net: Snapshot) -> Gui {
         let guard = NET.lock().unwrap_or_else(|e| e.into_inner());
-        let turn = axross_android_buddy::hostnet::Turn::hold();
+        let turn = axross_android_buddy::hostnet::Turn::exclusive();
         axross_android_buddy::tlsprobe::set_override(
             "*",
             Some(axross_android_buddy::tlsprobe::Probe::Plain),

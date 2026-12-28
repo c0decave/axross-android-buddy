@@ -125,7 +125,7 @@ impl Gui {
         } else {
             NetGuard::Shared(NET.read().unwrap_or_else(|e| e.into_inner()))
         };
-        let turn = axross_android_buddy::hostnet::Turn::hold();
+        let turn = axross_android_buddy::hostnet::Turn::exclusive();
         // (the fakes' phones are at 192.168.1.x: this computer is on that
         // network, as far as the reconnect's check of a remembered address
         // asks - review wifi F1)

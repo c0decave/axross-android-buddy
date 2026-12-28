@@ -138,7 +138,7 @@ fn the_no_shared_wifi_tab_guides_detects_and_connects() {
     // (the computer's network is the process's: this test holds its turn)
     static NET: Mutex<()> = Mutex::new(());
     let _net = NET.lock().unwrap_or_else(|e| e.into_inner());
-    let _turn = axross_android_buddy::hostnet::Turn::hold();
+    let _turn = axross_android_buddy::hostnet::Turn::exclusive();
     set_override(Some(bluetooth()));
     let f = FakeServer::start();
     let mut p = Phone::new("Pixel_8");

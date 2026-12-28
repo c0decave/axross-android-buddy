@@ -95,7 +95,7 @@ fn no_ui_string_claims_encryption_for_an_adb_transport() {
 /// interface and offers the ones found.
 #[test]
 fn a_typed_scopeless_link_local_address_asks_for_an_interface() {
-    let _turn = Turn::hold();
+    let _turn = Turn::exclusive();
     let iface = |n: &str, kind| Iface {
         name: n.into(),
         label: String::new(),

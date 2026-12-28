@@ -158,10 +158,24 @@ pub fn proof_text(pinned: Option<&str>) -> String {
     }
 }
 
+/// The mark of a page that runs over adb on a network connection (review
+/// net-8 R8-5): consistent on every adb-only page, with or without the
+/// companion's proof.
+pub const OVER_ADB_MARK: &str = "Over adb (encryption not confirmed)";
+
+/// The hover of that mark.
+pub const OVER_ADB_HOVER: &str = "This page runs over the adb connection. The adb program does not report whether that connection is encrypted and does not insist on it, so buddy cannot confirm it - even when the companion has proved its key (that key secures the companion's own channel, not adb). The pages that go through the companion are marked as such.";
+
+/// What the plaintext card offers first (review net-8 R8-2): the way to an
+/// encrypted and verified connection that does not need the cable or Wi-Fi.
+pub fn plain_pair_text() -> &'static str {
+    "The way to an encrypted and verified connection here: pair the companion's key. Pairing is protected by a short number you compare on both screens, so it is safe on this link; afterwards the companion's channel (the live view, typed text, messages) is encrypted and verified."
+}
+
 /// The words of the plaintext card.
 pub fn plain_card_text(what: &str) -> String {
     format!(
-        "{what} would go over a connection that is not encrypted (adb tcpip, or an address nothing shows to be wireless debugging). Anyone on this network can read all of it - the screen, typed text and PINs, messages, files, backups - and can change it or answer as the phone. A cable or Wireless debugging (pairing) is safe from that."
+        "{what} would go over a connection that is not encrypted (adb tcpip, or an address nothing shows to be wireless debugging). Anyone on this network can read all of it - the screen, typed text and PINs, messages, files, backups - and can change it or answer as the phone. Next: pair the companion's key (the Companion tab) - its secure channel is the only encrypted and verified connection on this link; or use a cable, which needs no encryption; or put the phone on Wi-Fi and use Wireless debugging (designed to be encrypted; buddy cannot confirm it). Going on anyway sends all of it in the clear."
     )
 }
 

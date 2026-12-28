@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn the_override_stands_in_for_the_network() {
-        let _turn = crate::hostnet::Turn::hold();
+        let _turn = crate::hostnet::Turn::exclusive();
         set_override("192.168.99.1:37000", Some(Probe::Tls));
         let c = Cancel::new();
         assert_eq!(

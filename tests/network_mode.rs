@@ -32,7 +32,7 @@ static NET: Mutex<()> = Mutex::new(());
 
 fn on_bluetooth() -> (MutexGuard<'static, ()>, axross_android_buddy::hostnet::Turn) {
     let g = NET.lock().unwrap_or_else(|e| e.into_inner());
-    let turn = axross_android_buddy::hostnet::Turn::hold();
+    let turn = axross_android_buddy::hostnet::Turn::exclusive();
     set_override(Some(Snapshot {
         ifaces: vec![Iface {
             name: "bnep0".into(),

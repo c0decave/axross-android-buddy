@@ -36,7 +36,7 @@ fn turn() -> (
     axross_android_buddy::hostnet::Turn,
 ) {
     let g = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    (g, axross_android_buddy::hostnet::Turn::hold())
+    (g, axross_android_buddy::hostnet::Turn::exclusive())
 }
 
 const GUID: &str = "adb-R58M12345-AbCdEf";

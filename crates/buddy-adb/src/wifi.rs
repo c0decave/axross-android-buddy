@@ -243,9 +243,23 @@ pub fn serial_in_guid(guid: &str) -> Option<&str> {
         .then_some(serial)
 }
 
-/// A serial that is a network transport: `ip:port`, or an mDNS service's.
+/// A serial that is a network transport: an mDNS service's, or anything of
+/// a network's SHAPE (review net-8 R8-1): a `:port` (`ip:port`,
+/// `phone.lan:5555`, `localhost:5555`, `[v6%zone]:port`), a bracket, a zone
+/// mark. It is decided by shape and never by whether the text parses as an
+/// address: an `adb connect phone.lan:5555` made in a terminal is a network
+/// transport the server lists under that name, and a zone that no longer
+/// parses is one too. Fail closed: only what is provably not a network
+/// name is a cable. adb's USB serials (`R58M12345`, `0123456789ABCDEF`) and
+/// an emulator's (`emulator-5554`) have no colon; adb lists the USB bus
+/// path (`usb:1-2`) as a field of the line, never as a serial. (A phone whose
+/// own serial holds a colon is a network transport to this program: it is
+/// asked once, which is the safe side.)
 pub fn is_wireless_serial(serial: &str) -> bool {
-    guid_of_serial(serial).is_some() || tcp_addr(serial).is_some()
+    guid_of_serial(serial).is_some()
+        || serial.contains(':')
+        || serial.starts_with('[')
+        || serial.contains('%')
 }
 
 /// The address in an `ip:port` serial.
@@ -699,6 +713,37 @@ z\t_adb-tls-connect._tcp\t0.0.0.0:5\n\
             Some("192.168.1.20:5555".parse().unwrap())
         );
         assert_eq!(guid_of_serial("R58M12345"), None);
+    }
+
+    /// Review net-8 R8-1: a network transport is known by its shape, not by
+    /// parsing as an address.
+    #[test]
+    fn network_serials_are_decided_by_shape_and_fail_closed() {
+        for s in [
+            "phone.lan:5555",
+            "pixel.local:5555",
+            "localhost:5555",
+            "myphone:5555",
+            "[fe80::1%gone0]:5555",
+            "[fe80::1]:5555",
+            "fe80::1%wlan0",
+            "fe80::1",
+            "10.0.0.1:5555",
+            "phone.lan:",
+            "host:port",
+            "garbage:%%",
+        ] {
+            assert!(is_wireless_serial(s), "{s} must be a network transport");
+        }
+        for s in [
+            "R58M12345",
+            "0123456789ABCDEF",
+            "emulator-5554",
+            "1234-ABCD_x.y",
+            "HT7A91A02345",
+        ] {
+            assert!(!is_wireless_serial(s), "{s} must be a cable");
+        }
     }
 
     #[test]

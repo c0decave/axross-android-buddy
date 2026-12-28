@@ -263,31 +263,79 @@ impl Snapshot {
     }
 }
 
-thread_local! {
-    static TURNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+/// The test binary's serialising lock for everything process-wide a test
+/// may override (the computer's network, a probe's answer). One per
+/// binary, because a test binary is one process.
+static TURN_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[allow(dead_code)] // (held for their Drop)
+enum Held {
+    Shared(std::sync::RwLockReadGuard<'static, ()>),
+    Exclusive(std::sync::RwLockWriteGuard<'static, ()>),
 }
 
-/// Proof that the current thread holds its test binary's serialising lock
-/// (review net-7 R7-5). A test that takes the lock takes one of these with
-/// it ([`Turn::hold`]), kept as long as the lock is; every process-wide
-/// test override ([`set_override`], the probe overrides) asserts one is
-/// held by the thread that sets it, so an override set before the lock is
-/// taken - which replaces the network of a test that runs under it - panics
-/// at once instead of being a flake. Not `Send`: it belongs to one thread.
+thread_local! {
+    /// This thread's hold on [`TURN_LOCK`] and how many [`Turn`]s share it
+    /// (nested ones - a helper inside a test - do not lock twice).
+    static HELD: std::cell::RefCell<(u32, Option<Held>)> = const { std::cell::RefCell::new((0, None)) };
+}
+
+/// The real serialising lock of a test binary (review net-7 R7-5, net-8
+/// R8-8): a `Turn` is the guard of [`TURN_LOCK`] itself - taken by
+/// [`Turn::shared`] or [`Turn::exclusive`], the only ways to make one - and
+/// the lock is released with the last `Turn` of the thread. Every
+/// process-wide test override ([`set_override`], the probe overrides)
+/// asserts the thread holds one, so an override set without the lock - which
+/// replaces the network of a test that runs under it - panics at once
+/// instead of being a flake, and a test cannot fake the proof. Tests that
+/// hold it shared must set the same override as the others; one that moves
+/// the computer elsewhere takes it exclusive. Not `Send`: it belongs to one
+/// thread.
 #[doc(hidden)]
 pub struct Turn(std::marker::PhantomData<*const ()>);
 
 impl Turn {
-    /// Call right after the serialising lock is taken, on the same thread.
-    pub fn hold() -> Turn {
-        TURNS.with(|t| t.set(t.get() + 1));
+    /// Take the lock together with other shared holders (they leave the
+    /// network as it is).
+    pub fn shared() -> Turn {
+        Turn::take(false)
+    }
+
+    /// Take the lock alone (this test may change the computer's network).
+    pub fn exclusive() -> Turn {
+        Turn::take(true)
+    }
+
+    fn take(exclusive: bool) -> Turn {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if h.0 == 0 {
+                h.1 = Some(if exclusive {
+                    Held::Exclusive(TURN_LOCK.write().unwrap_or_else(|e| e.into_inner()))
+                } else {
+                    Held::Shared(TURN_LOCK.read().unwrap_or_else(|e| e.into_inner()))
+                });
+            } else {
+                assert!(
+                    !(exclusive && matches!(h.1, Some(Held::Shared(_)))),
+                    "an exclusive Turn was asked for by a thread that holds the lock shared: take the exclusive one first"
+                );
+            }
+            h.0 += 1;
+        });
         Turn(std::marker::PhantomData)
     }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        TURNS.with(|t| t.set(t.get().saturating_sub(1)));
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            h.0 = h.0.saturating_sub(1);
+            if h.0 == 0 {
+                h.1 = None;
+            }
+        });
     }
 }
 
@@ -296,8 +344,8 @@ impl Drop for Turn {
 #[doc(hidden)]
 pub fn assert_turn(what: &str) {
     assert!(
-        TURNS.with(std::cell::Cell::get) > 0,
-        "{what} was called without the test binary's serialising lock held by this thread: take the lock (and a hostnet::Turn) first, or the override replaces the network of a test that runs under it"
+        HELD.with(|h| h.borrow().0) > 0,
+        "{what} was called without the test binary's serialising lock held by this thread: take a hostnet::Turn first, or the override replaces the network of a test that runs under it"
     );
 }
 
@@ -1780,7 +1828,7 @@ wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n",
 
     #[test]
     fn the_override_serves_the_tests() {
-        let _turn = Turn::hold();
+        let _turn = Turn::exclusive();
         set_override(Some(Snapshot::default()));
         assert_eq!(collect().unwrap(), Snapshot::default());
         set_override(None);

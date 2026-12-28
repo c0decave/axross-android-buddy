@@ -339,13 +339,24 @@ impl Drop for Turn {
     }
 }
 
-/// Panics unless this thread holds a [`Turn`]: `what` is the override that
-/// was set without the lock.
+/// Panics unless this thread holds the EXCLUSIVE [`Turn`] (review net-9
+/// R8-8): `what` is the override that was written without it. A shared
+/// holder does not pass - it would race the other shared holders, which
+/// run at the same time on the process-wide value - so a test that writes
+/// an override takes [`Turn::exclusive`]; a shared one only reads.
 #[doc(hidden)]
 pub fn assert_turn(what: &str) {
+    let (n, exclusive) = HELD.with(|h| {
+        let h = h.borrow();
+        (h.0, matches!(h.1, Some(Held::Exclusive(_))))
+    });
     assert!(
-        HELD.with(|h| h.borrow().0) > 0,
+        n > 0,
         "{what} was called without the test binary's serialising lock held by this thread: take a hostnet::Turn first, or the override replaces the network of a test that runs under it"
+    );
+    assert!(
+        exclusive,
+        "{what} was called by a thread that holds the test binary's lock only shared: a shared holder runs beside the others and must not write a process-wide override - take hostnet::Turn::exclusive()"
     );
 }
 

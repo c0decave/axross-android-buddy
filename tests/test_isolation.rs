@@ -87,6 +87,30 @@ fn a_turn_is_the_real_lock() {
     );
 }
 
+/// Review net-9 R8-8: where an override is written the holder must be the
+/// exclusive one; a shared holder does not pass, a shared turn nested in an
+/// exclusive one does (the exclusive lock is the thread's).
+#[test]
+fn a_shared_holder_may_not_write_an_override() {
+    assert!(panics(|| {
+        let _t = Turn::shared();
+        hostnet::set_override(None);
+    }));
+    assert!(panics(|| {
+        let _t = Turn::shared();
+        tlsprobe::set_override("192.0.2.1:1", None);
+    }));
+    assert!(panics(|| {
+        let _t = Turn::shared();
+        tlsprobe::set_override_sequence("192.0.2.1:1", vec![]);
+    }));
+    assert!(!panics(|| {
+        let _x = Turn::exclusive();
+        let _s = Turn::shared();
+        hostnet::set_override(None);
+    }));
+}
+
 #[test]
 fn nested_turns_do_not_deadlock_and_release_with_the_last() {
     let a = Turn::exclusive();

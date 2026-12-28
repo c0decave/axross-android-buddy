@@ -111,14 +111,11 @@ impl Gui {
 
     fn build(f: &FakeServer, name: &str, alone: bool) -> Gui {
         logs();
-        // (the network this computer is on is the process's: the tests that
-        // keep to the fakes' LAN share the lock, the one that moves the
-        // computer elsewhere has it alone)
-        let turn = if alone {
-            axross_android_buddy::hostnet::Turn::exclusive()
-        } else {
-            axross_android_buddy::hostnet::Turn::shared()
-        };
+        // (the network this computer is on is the process's, and every
+        // test here writes it - the override below - so each takes the lock
+        // alone: a shared holder may not write one, review net-9 R8-8)
+        let _ = alone;
+        let turn = axross_android_buddy::hostnet::Turn::exclusive();
         // (the fakes' phones are at 192.168.1.x: this computer is on that
         // network, as far as the reconnect's check of a remembered address
         // asks - review wifi F1)

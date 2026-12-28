@@ -199,8 +199,17 @@ mod tests {
     fn the_type_of_a_transport() {
         assert_eq!(classify("R58M12345", false, false), Security::Usb);
         assert_eq!(classify("emulator-5554", false, false), Security::Usb);
-        // a USB serial with a colon in it is no address
-        assert_eq!(classify("abc:def", false, false), Security::Usb);
+        // (review net-8 R8-1: a colon makes it a network transport - a host
+        // name is no cable - and an unproven one is plaintext)
+        assert_eq!(classify("abc:def", false, false), Security::Plaintext);
+        assert_eq!(
+            classify("phone.lan:5555", false, false),
+            Security::Plaintext
+        );
+        assert_eq!(
+            classify("[fe80::1%gone0]:5555", false, false),
+            Security::Plaintext
+        );
         let by_name = "adb-R58M12345-AbCdEf._adb-tls-connect._tcp";
         assert_eq!(classify(by_name, false, false), Security::Wireless);
         // (a trailing dot some platform-tools builds add)

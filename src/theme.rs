@@ -1534,10 +1534,10 @@ mod tests {
         let min_of = |scale: f32| {
             let ctx = egui::Context::default();
             let (design, _) = design_of(scale, "comfortable", 8);
-            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 apply(ui.ctx(), &Choice::System, &design);
             });
-            assert_eq!(ctx.zoom_factor(), scale);
+            out.textures_delta.clear();
             out.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .iter()

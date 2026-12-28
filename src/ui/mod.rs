@@ -2455,10 +2455,8 @@ impl App {
         }
         // (a page that still runs over adb on a network connection says so,
         // the same on every such page - review net-8 R8-5)
-        if over_adb {
-            if wifi::over_adb_strip(ui, s.tab, companion_proved) {
-                s.tab = Tab::Companion;
-            }
+        if over_adb && wifi::over_adb_strip(ui, s.tab, companion_proved) {
+            s.tab = Tab::Companion;
         }
         // (the radio is read only while the tab is shown)
         if s.tab != Tab::Modem {

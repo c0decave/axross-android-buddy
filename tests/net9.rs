@@ -460,3 +460,48 @@ fn r9_3_messages_marks_its_adb_part_and_shuts_it_with_the_question() {
     assert!(app(&h).sessions[&key].messages.adb_open);
     set_override(None);
 }
+
+/// R9-1: a confirmed dialog (a restart asked and said yes to) is another way
+/// into an action: with the question open it does nothing and says why; after
+/// the answer the same dialog restarts the phone.
+#[test]
+fn r9_1_a_confirmed_dialog_over_a_shut_link_does_nothing() {
+    let _t = turn();
+    set_override(Some(wifi_net()));
+    let f = FakeServer::start();
+    let p = phone_at(&f, PLAIN, false);
+    let mut h = harness(f.addr, home("p9ask"));
+    let key = opened(&mut h);
+    let ask = || {
+        (
+            "Restart the phone".to_owned(),
+            "Restart into: System.".to_owned(),
+            "Restart".to_owned(),
+            axross_android_buddy::ui::AskAction::Reboot(buddy_adb::RebootTarget::System),
+        )
+    };
+    app_mut(&mut h).open_ask(&key, ask());
+    step(&mut h);
+    app_mut(&mut h).ask_yes();
+    for _ in 0..30 {
+        step(&mut h);
+    }
+    assert!(p.lock().unwrap().reboots.is_empty(), "a restart was sent");
+    assert!(
+        app(&h).sessions[&key]
+            .notice
+            .as_ref()
+            .is_some_and(|(t, _)| t.contains("Nothing was done")),
+        "{:?}",
+        app(&h).sessions[&key].notice
+    );
+    axross_android_buddy::ui::wifi::acknowledge(app_mut(&mut h), PLAIN);
+    step(&mut h);
+    app_mut(&mut h).open_ask(&key, ask());
+    step(&mut h);
+    app_mut(&mut h).ask_yes();
+    until(&mut h, "the restart after the answer", |_| {
+        !p.lock().unwrap().reboots.is_empty()
+    });
+    set_override(None);
+}

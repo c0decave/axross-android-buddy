@@ -204,7 +204,10 @@ extern "C" fn at_exit_check() {
             let Some(rest) = stat.rsplit_once(')').map(|x| x.1) else {
                 continue;
             };
-            let ppid = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+            let ppid = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok());
             let comm = stat
                 .split_once('(')
                 .and_then(|x| x.1.rsplit_once(')'))

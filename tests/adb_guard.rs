@@ -23,7 +23,8 @@ fn exe_file(dir: &Path, rel: &str, body: &str) -> PathBuf {
 
 /// A folder that is not the temporary one (a real adb lives in none of it).
 fn outside() -> Option<PathBuf> {
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("adbguard-{}", std::process::id()));
+    let d =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("adbguard-{}", std::process::id()));
     let t = std::env::temp_dir();
     if d.starts_with(&t) {
         return None;
@@ -71,7 +72,11 @@ fn a_real_adb_is_not_found_and_a_fake_one_is() {
         std::env::set_var("PATH", out.join("sdk/platform-tools"));
         std::env::set_var("BUDDY_ADB", &real);
     }
-    assert_eq!(adbstart::locate(None), None, "ANDROID_HOME, PATH and BUDDY_ADB");
+    assert_eq!(
+        adbstart::locate(None),
+        None,
+        "ANDROID_HOME, PATH and BUDDY_ADB"
+    );
     assert_eq!(adbstart::locate(Some(&real)), None, "the chosen path");
     assert!(buddy_fastboot::run::Fastboot::find(Some(&real)).is_none());
     // SAFETY: as above

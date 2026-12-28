@@ -489,7 +489,10 @@ fn r11_3_the_words_say_what_crosses_in_the_clear() {
     }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let doc = std::fs::read_to_string(root.join("docs/PHONE-NETWORK.md")).unwrap();
-    assert!(!doc.contains("(not public)"), "the doc calls the Android ID not public");
+    assert!(
+        !doc.contains("(not public)"),
+        "the doc calls the Android ID not public"
+    );
     assert!(
         !doc.contains("Exactly this list"),
         "the doc says the list is all that crosses"

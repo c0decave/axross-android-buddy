@@ -436,7 +436,9 @@ mod tests {
         ] {
             assert!(is_apk_path(ok), "{ok}");
         }
-        assert!(!is_apk_path("/data/app/io.github.c0decave.axross.companion.debug/base.apk"));
+        assert!(!is_apk_path(
+            "/data/app/io.github.c0decave.axross.companion.debug/base.apk"
+        ));
         assert!(classify(b"exec:head '-c' '4194304' '/dev/zero'").is_some());
         assert!(classify(b"exec:head '-c' '4194305' '/dev/zero'").is_none());
     }

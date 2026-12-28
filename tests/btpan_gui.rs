@@ -198,12 +198,14 @@ fn the_no_shared_wifi_tab_guides_detects_and_connects() {
     until(&mut h, &mut n, "connected", |h| {
         has_text(h, "through the Bluetooth network")
     });
-    assert!(
-        app(&h)
+    // (the list of phones is the adb server's, read a moment after the
+    // connect: waited for, as a busy machine reads it later)
+    until(&mut h, &mut n, "the phone listed", |h| {
+        app(h)
             .devices
             .iter()
             .any(|e| e.serial == "192.168.44.1:5555")
-    );
+    });
     // the phone's header says how it is connected
     assert!(
         axross_android_buddy::ui::netlink::label(app(&h), "192.168.44.1:5555")

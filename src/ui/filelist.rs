@@ -1491,6 +1491,24 @@ mod tests {
         assert!(hidden(b"a/.b/c") && !hidden(b"a/b"));
     }
 
+    /// This thread's CPU time (the wall clock where there is no such
+    /// clock): the waits of a busy machine are not the algorithm's.
+    fn cpu_now() -> std::time::Duration {
+        #[cfg(unix)]
+        {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            // SAFETY: a valid timespec to write into, a clock id libc defines
+            if unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) } == 0 {
+                return std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32);
+            }
+        }
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START.get_or_init(std::time::Instant::now).elapsed()
+    }
+
     /// The type-ahead on 100,000 entries: the folded names are made once
     /// per listing (on the worker), a key costs one pass - well inside a
     /// frame, the worst case (no match) too.
@@ -1516,13 +1534,13 @@ mod tests {
                 .iter()
                 .enumerate()
             {
-                let t = std::time::Instant::now();
+                let t = cpu_now();
                 l.type_ahead(text, k as f64 * 0.1);
-                run = run.max(t.elapsed());
+                run = run.max(cpu_now().saturating_sub(t));
             }
-            let t = std::time::Instant::now();
+            let t = cpu_now();
             assert_eq!(l.type_ahead("q", 100.0), Some(false));
-            run = run.max(t.elapsed());
+            run = run.max(cpu_now().saturating_sub(t));
             worst = worst.min(run);
         }
         // (debug build on a loaded CI machine: still far below a frame's

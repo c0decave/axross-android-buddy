@@ -3806,6 +3806,8 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         self.shutdown();
+        // (the answers this window said go with it)
+        buddy_adb::gate::forget_owner(self.gate_owner);
     }
 }
 

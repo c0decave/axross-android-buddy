@@ -113,6 +113,11 @@ pub fn retain_for(owner: Owner, listed: &std::collections::HashSet<&String>) {
     with(|m| m.retain(|(o, k), _| *o != owner || listed.contains(k)));
 }
 
+/// What a window said, forgotten when the window ends.
+pub fn forget_owner(owner: Owner) {
+    with(|m| m.retain(|(o, _), _| *o != owner));
+}
+
 /// Every answer forgotten (a test starting clean).
 pub fn forget_all() {
     with(|m| m.clear());

@@ -597,9 +597,10 @@ pub enum Gate {
 
 /// Whether a private tab may open on `serial` now, and if not why.
 /// Open when: a cable; or the user accepted this transport for this
-/// session; or - for TLS - this program verified the phone (the checks of
-/// a connect to a known phone) or its companion proved its pinned key on
-/// this transport.
+/// session; or - for a Wireless-debugging transport - this program verified
+/// the phone (the checks of a connect to a known phone). A proved companion
+/// key does not open it (review net-10 R10-5): only the user answers the adb
+/// question; the key opens the companion's own pages ([`open_on_the_key`]).
 pub fn gate(app: &App, serial: &str) -> Gate {
     use crate::linksec::Security;
     let acked = app.wifi.plain_ack.contains(serial);
@@ -607,9 +608,10 @@ pub fn gate(app: &App, serial: &str) -> Gate {
         Security::Usb => Gate::Open,
         Security::Plaintext if acked => Gate::Open,
         Security::Plaintext => Gate::Plain,
-        Security::Wireless if acked || verified(app, serial) || companion_authenticated(serial) => {
-            Gate::Open
-        }
+        // (a proved companion key does not answer the adb question: it
+        // secures the companion's channel, not adb - review net-10 R10-5;
+        // what it opens is `open_on_the_key`)
+        Security::Wireless if acked || verified(app, serial) => Gate::Open,
         Security::Wireless => Gate::Unverified,
     }
 }
@@ -1552,9 +1554,9 @@ fn expire_origins(app: &mut App, now: Instant) {
     // (the workers' half of the same gate: what each network transport may
     // carry over ADB itself, linkgate)
     for e in app.devices.iter() {
-        crate::linkgate::set(&e.serial, !needs_plain_ack(app, &e.serial));
+        crate::linkgate::set(app.gate_owner, &e.serial, !needs_plain_ack(app, &e.serial));
     }
-    crate::linkgate::retain(&listed);
+    crate::linkgate::retain(app.gate_owner, &listed);
 }
 
 /// Known phones that were connected over Wi-Fi in this run: a drop is
@@ -1668,7 +1670,9 @@ fn signal_tick(app: &mut App, now: Instant) {
         if !wifi::is_wireless(&s.key.serial) || app.wifi.signal_busy.contains(&s.key) {
             continue;
         }
-        let Some(d) = s.ready() else { continue };
+        // (the gate's device: `cmd wifi status` carries the network's name
+        // and is not on the pre-answer list - review net-10 R10-1)
+        let Some(d) = s.acting() else { continue };
         let due = app
             .wifi
             .signal
@@ -2042,6 +2046,7 @@ pub fn plain_card(
     pinned: Option<&str>,
     server_named: bool,
     companion_proved: bool,
+    backup_waits: bool,
 ) -> Option<CardAnswer> {
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
@@ -2074,6 +2079,16 @@ pub fn plain_card(
         ui.label(RichText::new(title).strong().color(pal.bad));
         ui.label(text);
         ui.add_space(4.0);
+        // (the Screen tab: why the key does not open it, what the encrypted
+        // way is, the next step - review net-10 R10-4)
+        if tab == super::Tab::Screen {
+            ui.add(egui::Label::new(crate::linksec::screen_text(companion_proved)).wrap());
+            ui.add_space(4.0);
+        }
+        if backup_waits {
+            ui.add(egui::Label::new(RichText::new(crate::linksec::BACKUP_WAITS).weak()).wrap());
+            ui.add_space(4.0);
+        }
         if gate == Gate::Plain && companion_proved {
             // (the key is proved: no second pairing is offered - what the
             // proof opened is said, and why this page is not one of them)
@@ -2592,7 +2607,7 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .button("Connection doctor")
-                    .on_hover_text("Which link it is on, whether the encrypted connection works, why not, and the next step")
+                    .on_hover_text("Which link it is on, whether Wireless debugging works, why not, and the next step")
                     .clicked()
                 {
                     doctor_for = Some(k.id());

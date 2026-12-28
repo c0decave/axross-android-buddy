@@ -113,7 +113,15 @@ pub struct Probe {
     pub sms_default: Option<String>,
     /// What could not be read (said in the tab, never guessed).
     pub notes: Vec<String>,
+    /// The settings reads (accessibility, notification listeners, battery
+    /// exemption, default SMS app) were left out because the connection's
+    /// question is open: the tab reads again once it is answered (review
+    /// net-10 R10-3).
+    pub held_back: bool,
 }
+
+/// Said in the tab where the settings reads wait for the answer.
+pub const HELD_BACK: &str = "the accessibility service, the notification listener, the battery exemption and the default SMS app are read from the phone's settings, and this connection is not confirmed encrypted: they are read once you answer the connection's question (the button at the top of this page) - or by cable";
 
 impl Probe {
     /// The installed version is older than the one this program needs:
@@ -327,6 +335,7 @@ fn read(dev: &Device, trust: Trust) -> Result<Probe, String> {
     };
     let sdk = p.sdk.unwrap_or(0);
     let package = p.install.package().map(str::to_owned);
+    let open = buddy_adb::gate::is_open(&dev.t.serial);
     match &package {
         Some(pkg) => match buddy_device::packages::details(dev, pkg) {
             Ok(d) => {
@@ -360,6 +369,13 @@ fn read(dev: &Device, trust: Trust) -> Result<Probe, String> {
                 p.permissions.push(((*short).to_owned(), Perm::Unknown));
             }
         }
+    }
+    if !open {
+        // (the phone's settings are private: not read over a connection
+        // whose question is open - review net-10 R10-3)
+        p.held_back = true;
+        p.notes.push(HELD_BACK.into());
+        return Ok(p);
     }
     if let Some(pkg) = &package {
         // (read from dumpsys: the accessibility setting itself is never

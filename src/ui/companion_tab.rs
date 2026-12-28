@@ -308,7 +308,10 @@ impl CompanionPane {
 
     /// The first read, when the tab (or the Device info's line) is shown.
     pub fn ensure(&mut self, jobs: &Jobs, key: &DeviceKey, dev: &Device, trust: Trust) {
-        if !self.started || self.stale {
+        // (the settings reads that waited for the connection's answer: now)
+        let held = self.probe.as_ref().is_some_and(|p| p.held_back)
+            && buddy_adb::gate::is_open(&key.serial);
+        if !self.started || self.stale || held {
             self.refresh(jobs, key, dev, trust);
         }
     }
@@ -1014,7 +1017,7 @@ impl CompanionPane {
                 });
                 if v.pinned.is_some() {
                     ui.label(
-                        RichText::new("Forgetting the key tells the phone to forget this program's key too (over the sealed channel), then drops the phone's key here. Then pair again - over a cable or an encrypted connection - and compare the number on both screens. If the phone cannot be reached it keeps this program's key and refuses this computer until you tap \"Forget the paired computer\" in its companion app.")
+                        RichText::new("Forgetting the key tells the phone to forget this program's key too (over the sealed channel), then drops the phone's key here. Then pair again - over a cable, or on this link, where the number on both screens protects the pairing - and compare it on both screens. If the phone cannot be reached it keeps this program's key and refuses this computer until you tap \"Forget the paired computer\" in its companion app.")
                             .weak(),
                     );
                 }

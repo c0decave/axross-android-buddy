@@ -149,6 +149,11 @@ pub struct Session {
     pub device: Option<Device>,
     pub identity: Option<Identity>,
     pub opening: bool,
+    /// What follows the open (the Files listing, the leftover check of Fetch
+    /// APK, the backup state, the sweep of old private copies) was started.
+    /// A phone whose connection question is open starts none of it until the
+    /// answer (review net-10 R10-1): [`App::begin_work`].
+    pub work_started: bool,
     pub open_error: Option<String>,
     pub tab: Tab,
     pub files: files::FilesPane,
@@ -186,6 +191,7 @@ impl Session {
             device: None,
             identity: None,
             opening: false,
+            work_started: false,
             open_error: None,
             tab: Tab::Files,
             files: files::FilesPane::new(home),
@@ -425,6 +431,8 @@ pub struct App {
     /// How many of a phone's held installs were asked about in this run.
     install_shown: HashMap<DeviceKey, usize>,
     marked: bool,
+    /// Whose answers of the adb layer's gate this window says ([`buddy_adb::gate`]).
+    pub gate_owner: u64,
     // fastboot
     pub fastboot: Option<buddy_fastboot::Fastboot>,
     pub fb_devices: Vec<buddy_fastboot::FbDevice>,
@@ -569,6 +577,7 @@ impl App {
             install_questions: std::collections::VecDeque::new(),
             install_shown: HashMap::new(),
             marked: false,
+            gate_owner: buddy_adb::gate::new_owner(),
             fastboot: None,
             fb_devices: Vec::new(),
             fb_panes: BTreeMap::new(),
@@ -740,12 +749,10 @@ impl App {
         for s in self.sessions.values_mut() {
             // (the phone's display off while its view runs, or back on:
             // crate::display - whichever tab shows)
-            let dev = if s.present && s.entry.state.usable() {
-                s.device.as_ref()
-            } else {
-                None
-            };
-            s.screen.tick_screen_off(&self.jobs, dev);
+            // (the gate's device: a phone whose question is open is not
+            // asked to turn its display off or on - review net-10 R10-1)
+            let dev = s.acting().cloned();
+            s.screen.tick_screen_off(&self.jobs, dev.as_ref());
             // (input kept for room in the link's queue goes on, whichever
             // tab shows)
             s.screen.flush_input();
@@ -778,9 +785,17 @@ impl App {
                 ctx.request_repaint_after(d.max(Duration::from_millis(250)));
             }
         }
+        // (the backup on connect that waited for the connection's answer)
+        for s in self.sessions.values_mut() {
+            let dev = s.acting().cloned();
+            s.backup.tick(&self.jobs, &s.key, dev.as_ref());
+        }
         self.dropped_files(ctx);
         update::poll(self);
         wifi::logic(self);
+        // (the gate was just said for every transport: what waited for an
+        // answer starts now)
+        self.begin_pending_work();
         netlink::logic(self);
         companion_update::tick(self);
         if let Some(size) = ctx
@@ -833,6 +848,47 @@ impl App {
         }
     }
 
+    /// What follows a phone's open: the Files listing, Fetch APK's
+    /// leftover check, the sweep of
+    /// old private copies. All of it moves the phone's data over adb, so it
+    /// starts only through the gate ([`Session::acting`]): on a network phone
+    /// whose question is open it waits and is retried every frame
+    /// ([`Self::begin_pending_work`]) - review net-10 R10-1.
+    fn begin_work(&mut self, key: &DeviceKey) {
+        let Some(s) = self.sessions.get_mut(key) else {
+            return;
+        };
+        if s.work_started {
+            return;
+        }
+        let Some(dev) = s.acting().cloned() else {
+            return;
+        };
+        s.work_started = true;
+        s.files.start(&self.jobs, key, &dev);
+        // (Fetch APK: what an interrupted run left here)
+        let journal = self.settings_file.with_file_name("fetch-pending.json");
+        s.apps.fetch.journal = Some(journal.clone());
+        crate::fetchapk::start_leftover_check(&self.jobs, key.clone(), dev.clone(), journal);
+        // (what a cut cable, a quit or a crash left on this phone, removed at
+        // its connect - review 0.2.0 privacy M3 and L5, robustness M2 and L7)
+        ops::sweep_leftovers(&self.jobs, dev);
+    }
+
+    /// The sessions whose open work waited for an answer, started the frame
+    /// the gate opens.
+    fn begin_pending_work(&mut self) {
+        let keys: Vec<DeviceKey> = self
+            .sessions
+            .values()
+            .filter(|s| s.device.is_some() && !s.work_started && s.acting().is_some())
+            .map(|s| s.key.clone())
+            .collect();
+        for k in keys {
+            self.begin_work(&k);
+        }
+    }
+
     fn handle(&mut self, ev: Event) {
         match ev {
             Event::Devices(list) => self.devices_changed(list),
@@ -880,7 +936,12 @@ impl App {
                             let mut k = 0;
                             while k < self.overlay_pending.len() {
                                 let (pi, _) = &self.overlay_pending[k];
-                                if pi.serialno == i.serialno && pi.fingerprint == i.fingerprint {
+                                // (the read goes through the gate: a closed
+                                // connection keeps it pending - net-10 R10-1)
+                                if pi.serialno == i.serialno
+                                    && pi.fingerprint == i.fingerprint
+                                    && crate::linkgate::private_adb_ok(&key.serial)
+                                {
                                     let (pi, p) = self.overlay_pending.remove(k);
                                     let same_boot = pi.boot_id == i.boot_id;
                                     crate::ops::overlay_recheck(
@@ -898,29 +959,29 @@ impl App {
                             s.device = Some(d);
                             s.identity = Some(i);
                             s.open_error = None;
+                            s.work_started = false;
                             self.follow_up(&key);
                             self.adopt_editors(&key);
+                            // (its backup settings are read from this computer
+                            // at once - nothing is asked of the phone but its
+                            // identity, which is on the pre-answer list; a run
+                            // on connect where the user turned it on waits for
+                            // the answer, BackupPane::tick - net-10 R10-2)
                             let s = self.sessions.get_mut(&key).unwrap();
-                            s.files.start(&self.jobs, &key, s.device.as_ref().unwrap());
-                            // (Fetch APK: what an interrupted run left here)
-                            let journal = self.settings_file.with_file_name("fetch-pending.json");
-                            s.apps.fetch.journal = Some(journal.clone());
-                            crate::fetchapk::start_leftover_check(
-                                &self.jobs,
-                                key.clone(),
-                                s.device.clone().unwrap(),
-                                journal,
-                            );
-                            // (its backup settings read; a run on connect
-                            // where the user turned it on)
                             let serialno = s.identity.as_ref().map(|i| i.serialno.clone());
-                            s.backup.opened(
-                                &self.jobs,
-                                &key,
-                                s.device.as_ref().unwrap(),
-                                serialno.as_deref(),
-                                &s.entry.model,
-                            );
+                            if let Some(dev) = s.device.clone() {
+                                s.backup.opened(
+                                    &self.jobs,
+                                    &key,
+                                    &dev,
+                                    serialno.as_deref(),
+                                    &s.entry.model,
+                                );
+                            }
+                            // (a cable: the rest at once; a network phone whose
+                            // question is open: at the answer, from the frame
+                            // loop)
+                            self.begin_work(&key);
                         }
                         Err(e) => s.open_error = Some(e),
                     }
@@ -999,8 +1060,8 @@ impl App {
                 let jobs = self.jobs.clone();
                 if let Some(s) = self.row_session(&key, id) {
                     let k = s.key.clone();
-                    s.files
-                        .transfer_done(&jobs, &k, s.device.as_ref(), id, result);
+                    let dev = s.acting().cloned();
+                    s.files.transfer_done(&jobs, &k, dev.as_ref(), id, result);
                 }
             }
             Event::Packages { key, result } => {
@@ -1092,12 +1153,15 @@ impl App {
                         Err(e) => format!("{what}: {e}"),
                     };
                     s.notice = Some((text, result.is_err()));
+                    // (what follows an action reads the phone again: only through
+                    // the gate, a refused action reads nothing - net-10 R10-1)
+                    let dev = s.acting().cloned();
                     match pane {
-                        Pane::Files => s.files.refresh_both(&self.jobs, &key, s.device.as_ref()),
-                        Pane::Apps => s.apps.after_action(&self.jobs, &key, s.device.as_ref()),
+                        Pane::Files => s.files.refresh_both(&self.jobs, &key, dev.as_ref()),
+                        Pane::Apps => s.apps.after_action(&self.jobs, &key, dev.as_ref()),
                         Pane::Messages => {
                             s.messages
-                                .granted(&self.jobs, &key, s.device.as_ref(), &what, &result)
+                                .granted(&self.jobs, &key, dev.as_ref(), &what, &result)
                         }
                         Pane::Companion => {
                             // (an uninstall: the last install's outcome is
@@ -1109,7 +1173,7 @@ impl App {
                             s.companion.after(
                                 &self.jobs,
                                 &key,
-                                s.device.as_ref(),
+                                dev.as_ref(),
                                 trust,
                                 &what,
                                 &result,
@@ -1179,7 +1243,7 @@ impl App {
                 then_edit,
             } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    let (jobs, dev) = (self.jobs.clone(), s.device.clone());
+                    let (jobs, dev) = (self.jobs.clone(), s.acting().cloned());
                     s.files
                         .file_made(&jobs, &key, dev.as_ref(), result, then_edit);
                 }
@@ -2413,6 +2477,7 @@ impl App {
                 pinned.as_deref(),
                 buddy_adb::wifi::guid_of_serial(&key.serial).is_some(),
                 companion_paired,
+                s.backup.waits_for_answer(),
             );
             match answer {
                 Some(wifi::CardAnswer::Continue) => wifi::acknowledge(self, &key.serial),

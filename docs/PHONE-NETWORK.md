@@ -135,8 +135,8 @@ certificate of the phone it could pin; and a serial - or a part of it - is publi
 name, on its box, in `getprop`), and what the peer reports of itself is the answer of the thing in doubt.
 So the card **"Is this your phone?"** asks for no serial characters. What exists, strongest first:
 
-1. **The companion's pinned key.** Pair it once (Companion tab, which stays open over an unverified encrypted
-   connection for exactly this): this program and the phone each show the same short number (the SAS of
+1. **The companion's pinned key.** Pair it once (Companion tab, which stays open over a connection nobody has verified
+   for exactly this): this program and the phone each show the same short number (the SAS of
    the key exchange), the user compares and confirms on both, and the key is pinned for that phone. From then
    on the companion proves the key on every connection, and the transport is **verified**. The card's first
    button goes to this. When a key is pinned already, the card shows its fingerprint and says the companion has
@@ -174,7 +174,7 @@ this program; the adb server owns it. If that moves into buddy, it becomes step 
   accepted - refusing every address would keep a real Wireless debugging port from connecting. For an Android
   11+ phone the plaintext refusal (`plain_guard`) **does not apply** to a typed address that passed the
   probe, nor to a server-named transport: for them the per-session card is the only gate, so it is shown
-  for both (a device can spoof a name as well as a probe), and nothing is sent before "Continue".
+  for both (a device can spoof a name as well as a probe), and nothing private is sent before "Continue" (only what the list in the state model below names).
 - **A legacy remembered phone (no Android ID kept) is never adopted by a click** (R6-6): the old "Is this your
   phone?" window stored the claimant's own Android ID, a trust on first use. A claimant of such an entry stays
   unverified; the message names the companion's key (a number compared on both screens), a cable, or the
@@ -422,17 +422,47 @@ The mark stays after the companion's key is paired: the key secures the companio
 
 **The state model (net-9).**
 
-- *The adb question* (the card) is answered per phone and per session, by the user alone. Nothing the companion does
-  answers it. Until it is answered, no adb action runs: not from the page, not from a drop on the window, not from a
-  timer, not from a confirmed dialog, not from the companion's install or update (`Session::acting`, `linkgate`; a
-  source scan, `tests/entry_points.rs`, lists every way into an action).
+- *The adb question* (the card) is answered per phone and per session, by the user alone. On a plaintext link nothing
+  the companion does answers it; on a Wireless-debugging transport a proved key does not either (review net-10 R10-5:
+  the key secures the companion's channel, not adb - only the user's answer, or this program's own check of a phone it
+  knows, opens it). Until it is answered, no private data is read from or sent to the phone over adb: not from a page,
+  not from a drop on the window, not from a timer, a refresh after an action, the open of the session or a confirmed
+  dialog, not from the companion's install or update. This is held at the lowest layer (`buddy_adb::gate`, asked by
+  `Adb::open` for every shell, `exec:`, `sync:` and `localabstract:` stream), not by the callers: a service that is not
+  on the list below is refused there, whoever asks. `tests/net10.rs` drives the window against the fake adb server and
+  records everything it receives before the answer - through a start, a remembered phone, a reconnect and a switch from
+  the cable.
+
+**What does cross before you answer (net-10 R10-1).** Exactly this list, in the clear, and nothing else - each item with
+the reason the card or the companion needs it. No file name, message, package list, setting or screen is on it:
+
+| Sent before the answer | Why |
+|---|---|
+| `true` (a command that does nothing) | the liveness ping and the round-trip time of the link; no data moves |
+| `getprop ro.serialno`, `getprop ro.build.fingerprint`, the phone's boot id (`/proc/sys/kernel/random/boot_id`) | who the phone is: the card asks "is this the phone you meant?" and a later action checks it is still the same phone |
+| `settings get secure android_id` | tells two phones with one serial apart and proves a known phone again; only a hash of it is kept |
+| `getprop` of the model, manufacturer, device name, Android release and SDK level | the card names the phone and the Android version the advice depends on |
+| `head -c <n> /dev/zero` (test bytes, nothing of the phone's) | the link measurement: whether the link is fast enough for the live view |
+| the companion's own package: `pm path`, `sha256sum` of its APK, `dumpsys package` of it, `am get-current-user` | the Companion tab and Messages find and check the companion before they start it; they say only whether it is installed and which build |
+| `am start-foreground-service` / `am start` of the companion's own components, with its start token or the name of one of its switches | starts the companion on the phone; everything after is its sealed stream |
+| the stream `localabstract:axross-companion` | the companion's sealed channel (its own key and pairing: the numbers on both screens); pairing is possible on any link |
+| `usb:` (adbd back to the cable) | leaving the network mode must never wait for a question |
+
+Waiting for the answer, and started the moment it is given: the Files listing, Fetch APK's leftover check, the backup
+state and "Backup on connect" (the card says it waits), the sweep of old private copies on the phone, the Wi-Fi signal
+(`cmd wifi status` carries the network's name), the Companion tab's reads of the accessibility service, the
+notification listener, the battery exemption and the default SMS app (the tab says so).
+
 - *The companion's key* is **paired** when it is pinned for the phone the transport is believed to be, and **proved**
   while a companion session on the transport has proved it. Paired is enough to open the pages that go through the
   companion's own channel: **Messages and the Companion tab**. Their sessions refuse a peer that cannot prove the key,
   so the page being open gives a stranger nothing. Their adb part stays shut and says so, with a button that answers
   the question explicitly ("Allow adb here (this phone, this session; in the clear)").
 - *Everything else* - the live view included, because its fast mode, helpers, keys and screenshots ride on adb -
-  keeps the card until the question is answered; the card says the key is paired and offers no second pairing.
+  keeps the card until the question is answered; the card says the key is paired and offers no second pairing. On the
+  Screen tab the card says why (the picture and the input go through the companion; starting it, the fast mode, the
+  helpers, keys sent as input and the unlock PIN go over adb), that there is no encrypted-only live view today (net-10
+  R10-4: a decision for a later release, not a gap in the card), and the next step: a cable, or Continue.
 - *The companion's install, update, uninstall and grants* cross adb and are shut like the rest: an attacker on the link
   could swap the APK, and anything that checks it afterwards crosses the same link. The Companion tab says so and names
   the cable or the phone itself (F-Droid, the GitHub release) as the way; "Install or change over this link anyway"

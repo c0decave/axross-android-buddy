@@ -84,6 +84,10 @@ pub struct BackupPane {
     pub load_error: Option<String>,
     /// The automatic run was looked at for this connection.
     auto_checked: bool,
+    /// "Backup on connect" is on but the connection's question is open: the
+    /// run waits for the answer (true: it resumes an interrupted one) -
+    /// review net-10 R10-2.
+    auto_waiting: Option<bool>,
     target_text: String,
     add_label: String,
     add_path: String,
@@ -138,9 +142,34 @@ impl BackupPane {
         model: &str,
     ) {
         self.auto_checked = false;
+        self.auto_waiting = None;
         self.detected = false;
         self.who = serialno.map(|s| (s.to_owned(), model.to_owned()));
         self.load(jobs, key, dev);
+    }
+
+    /// The run on connect that waited for the connection's answer starts
+    /// the frame the gate opens (`dev`: the gate's device).
+    pub fn tick(&mut self, jobs: &Jobs, key: &DeviceKey, dev: Option<&Device>) {
+        let (Some(resume), Some(dev)) = (self.auto_waiting, dev) else {
+            return;
+        };
+        if self.state.is_none() {
+            return;
+        }
+        self.auto_waiting = None;
+        self.auto_checked = true;
+        log::info!(
+            "backup: runs on connect after the answer{}",
+            if resume { " (resuming)" } else { "" }
+        );
+        self.start(jobs, key, dev, false);
+    }
+
+    /// Whether the run on connect waits for the connection's answer: the
+    /// card says so.
+    pub fn waits_for_answer(&self) -> bool {
+        self.auto_waiting.is_some()
     }
 
     /// The phone's backup state, read from this computer only (the phone
@@ -243,13 +272,19 @@ impl BackupPane {
                         // (run on connect, opt-in; an interrupted run is
                         // resumed by the same switch)
                         if !self.auto_checked {
-                            self.auto_checked = true;
-                            if auto && let Some(dev) = dev {
-                                log::info!(
-                                    "backup: runs on connect{}",
-                                    if resume { " (resuming)" } else { "" }
-                                );
-                                self.start(jobs, key, dev, false);
+                            match (auto, dev) {
+                                (true, Some(dev)) => {
+                                    self.auto_checked = true;
+                                    log::info!(
+                                        "backup: runs on connect{}",
+                                        if resume { " (resuming)" } else { "" }
+                                    );
+                                    self.start(jobs, key, dev, false);
+                                }
+                                // (the gate is shut: not dropped - it waits for
+                                // the answer and is said, net-10 R10-2)
+                                (true, None) => self.auto_waiting = Some(resume),
+                                (false, _) => self.auto_checked = true,
                             }
                         }
                     }

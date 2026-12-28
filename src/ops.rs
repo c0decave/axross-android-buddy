@@ -59,17 +59,20 @@ pub fn open_device(jobs: &Jobs, adb: Adb, key: DeviceKey) {
         };
         let result =
             Device::open_with_identity(&adb, &t, &Ctl::timeout(Duration::from_secs(10))).map_err(s);
-        let dev = result.as_ref().ok().map(|(d, _)| d.clone());
         jobs.send(Event::Opened { key, result }, None);
-        // (what a cut cable, a quit or a crash left on this phone, removed
-        // at its connect - review 0.2.0 privacy M3 and L5, robustness M2
-        // and L7: the private copies of a root read, old recordings and
-        // staged installs, and a contacts file handed to the Contacts app
-        // more than an hour ago)
-        if let Some(dev) = dev {
-            let _ = buddy_device::files::sweep_tmp(&dev, &Cancel::new());
-            crate::export::sweep_pushed(&dev, false);
-        }
+    });
+}
+
+/// What a cut cable, a quit or a crash left on this phone, removed at its
+/// connect - review 0.2.0 privacy M3 and L5, robustness M2 and L7: the
+/// private copies of a root read, old recordings and staged installs, and
+/// a contacts file handed to the Contacts app more than an hour ago. Started
+/// by the window once the phone's connection is open for it (review net-10
+/// R10-1: not before the answer on a network phone).
+pub fn sweep_leftovers(jobs: &Jobs, dev: Device) {
+    jobs.spawn("sweep-leftovers", move |_| {
+        let _ = buddy_device::files::sweep_tmp(&dev, &Cancel::new());
+        crate::export::sweep_pushed(&dev, false);
     });
 }
 

@@ -10,30 +10,22 @@
 //! before it moves private data over ADB. A transport nobody has said
 //! anything about is closed (fail closed); a cable or an emulator is
 //! always open.
-
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-static OPEN: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
-
-fn with<R>(f: impl FnOnce(&mut HashMap<String, bool>) -> R) -> R {
-    let mut g = OPEN.lock().unwrap_or_else(|e| e.into_inner()); // gui-ok: a short lock, nothing held across a call
-    f(g.get_or_insert_with(HashMap::new))
-}
+//!
+//! The answer lives in `buddy_adb::gate`, where the adb layer enforces it
+//! for every service it opens (review net-10 R10-1).
 
 /// The window's answer for a transport: open once its question was
-/// answered (or there was none to ask).
-pub fn set(serial: &str, open: bool) {
-    with(|m| {
-        if m.len() < 256 || m.contains_key(serial) {
-            m.insert(serial.to_owned(), open);
-        }
-    });
+/// answered (or there was none to ask). The answer is kept by the adb
+/// layer itself ([`buddy_adb::gate`]), which refuses a service that is not
+/// on its pre-answer list - so the workers' half and the lowest layer
+/// cannot disagree.
+pub fn set(owner: u64, serial: &str, open: bool) {
+    buddy_adb::gate::set_for(owner, serial, open);
 }
 
-/// A transport that is gone is forgotten.
-pub fn retain(listed: &std::collections::HashSet<&String>) {
-    with(|m| m.retain(|k, _| listed.contains(k)));
+/// A transport that is gone is forgotten (this window's answers).
+pub fn retain(owner: u64, listed: &std::collections::HashSet<&String>) {
+    buddy_adb::gate::retain_for(owner, listed);
 }
 
 /// Whether private data may go over ADB on this transport now.
@@ -43,10 +35,7 @@ pub fn retain(listed: &std::collections::HashSet<&String>) {
 /// what it has not said anything about is closed when it looks like a
 /// network one, open when it looks like a cable or an emulator.
 pub fn private_adb_ok(serial: &str) -> bool {
-    with(|m| match m.get(serial) {
-        Some(open) => *open,
-        None => !buddy_adb::wifi::is_wireless_serial(serial),
-    })
+    buddy_adb::gate::is_open(serial)
 }
 
 /// What the window says when a drop on it is refused (review net-9 R9-1):
@@ -73,11 +62,11 @@ mod tests {
         assert!(private_adb_ok("R58M12345"));
         let a = "192.168.50.7:5555";
         assert!(!private_adb_ok(a), "nobody said: closed");
-        set(a, true);
+        set(7, a, true);
         assert!(private_adb_ok(a));
-        set(a, false);
+        set(7, a, false);
         assert!(!private_adb_ok(a));
-        retain(&std::collections::HashSet::new());
+        retain(7, &std::collections::HashSet::new());
         assert!(!private_adb_ok(a));
     }
 }

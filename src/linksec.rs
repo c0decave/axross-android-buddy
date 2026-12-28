@@ -212,6 +212,24 @@ pub const ADB_PART_SHUT: &str = "The adb part of this page is shut until you ans
 /// R9-4).
 pub const COMPANION_ADB_TEXT: &str = "Installing, updating, removing or granting permissions to the companion goes over adb, which is not encrypted here: anyone on this link could swap the app for another. Install the companion by cable, or on the phone itself (F-Droid or the GitHub release), then pair it here. If you must install over this link, the button below sends it in the clear.";
 
+/// What the card says on the Screen tab (review net-10 R10-4): why the
+/// live view needs the adb answer although the companion's key is paired,
+/// what the encrypted way is (none for this tab today), and the next step.
+pub fn screen_text(companion_proved: bool) -> String {
+    let key = if companion_proved {
+        "The companion's key is paired, and the picture and your touch and typing go through its channel (encrypted and verified). But the live view also uses adb for things that channel does not carry yet: starting it, the fast mode, its helpers, keys sent as input, and the unlock PIN. Over this link adb is not encrypted."
+    } else {
+        "The picture and your touch and typing go through the companion's channel (encrypted and verified once its key is paired). But the live view also uses adb for things that channel does not carry yet: starting it, the fast mode, its helpers, keys sent as input, and the unlock PIN. Over this link adb is not encrypted."
+    };
+    format!(
+        "Why this page waits for your answer: {key} There is no encrypted-only live view today (an encrypted path for those parts is planned, not built). Next: use a cable for the live view; or continue below, which sends those adb parts in the clear."
+    )
+}
+
+/// Said on the card while a run of "Backup on connect" waits for the answer
+/// (review net-10 R10-2).
+pub const BACKUP_WAITS: &str = "Backup on connect is on for this phone: it waits for your answer and starts right after it. Nothing is read from the phone until then.";
+
 /// The words of the plaintext card.
 pub fn plain_card_text(what: &str) -> String {
     format!(

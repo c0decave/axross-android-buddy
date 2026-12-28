@@ -291,9 +291,12 @@ pub fn draw(ui: &mut Ui, d: &Diagnosis, pal: &crate::theme::Palette) -> Option<A
         doctor::TlsState::Failing => pal.bad,
     };
     ui.label(
-        RichText::new(format!("Wireless debugging (adb connection): {}", d.tls.word()))
-            .strong()
-            .color(colour),
+        RichText::new(format!(
+            "Wireless debugging (adb connection): {}",
+            d.tls.word()
+        ))
+        .strong()
+        .color(colour),
     );
     ui.add_space(4.0);
     ui.label(RichText::new(d.headline.as_str()).strong());

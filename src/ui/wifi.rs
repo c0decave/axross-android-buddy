@@ -581,9 +581,7 @@ pub fn gate(app: &App, serial: &str) -> Gate {
         Security::Usb => Gate::Open,
         Security::Plaintext if acked => Gate::Open,
         Security::Plaintext => Gate::Plain,
-        Security::Wireless
-            if acked || verified(app, serial) || companion_authenticated(serial) =>
-        {
+        Security::Wireless if acked || verified(app, serial) || companion_authenticated(serial) => {
             Gate::Open
         }
         Security::Wireless => Gate::Unverified,

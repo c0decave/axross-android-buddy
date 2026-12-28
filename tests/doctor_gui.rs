@@ -31,7 +31,10 @@ type State = Option<App>;
 /// tests of this binary take turns.
 static TURN: Mutex<()> = Mutex::new(());
 
-fn turn() -> (std::sync::MutexGuard<'static, ()>, axross_android_buddy::hostnet::Turn) {
+fn turn() -> (
+    std::sync::MutexGuard<'static, ()>,
+    axross_android_buddy::hostnet::Turn,
+) {
     let g = TURN.lock().unwrap_or_else(|e| e.into_inner());
     (g, axross_android_buddy::hostnet::Turn::hold())
 }

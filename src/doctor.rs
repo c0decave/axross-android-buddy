@@ -347,7 +347,9 @@ pub enum TlsState {
 impl TlsState {
     pub fn word(self) -> &'static str {
         match self {
-            TlsState::Working => "working (adb connected; encryption not confirmed, who answered not proven)",
+            TlsState::Working => {
+                "working (adb connected; encryption not confirmed, who answered not proven)"
+            }
             TlsState::Ready => "can be connected now",
             TlsState::Impossible => "cannot run here",
             TlsState::Failing => "not working yet",
@@ -955,7 +957,12 @@ pub fn zone_choices(s: &crate::hostnet::Snapshot) -> Vec<String> {
         .iter()
         .map(|i| i.name.clone())
         .filter(|n| n != "lo")
-        .filter(|n| !n.is_empty() && n.len() <= 15 && n.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+        .filter(|n| {
+            !n.is_empty()
+                && n.len() <= 15
+                && n.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
         .collect();
     let mut seen = std::collections::HashSet::new();
     v.retain(|n| seen.insert(n.clone()));

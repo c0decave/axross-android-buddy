@@ -15,12 +15,17 @@ fn claims_encryption(t: &str) -> Option<String> {
         let at = from + i;
         let before = &l[at.saturating_sub(48)..at];
         let after = &l[at..(at + 30).min(l.len())];
-        let ok = ["not ", "cannot", "never", "no ", "only", "designed", "confirm", "whether"]
-            .iter()
-            .any(|w| before.contains(w))
+        let ok = [
+            "not ", "cannot", "never", "no ", "only", "designed", "confirm", "whether",
+        ]
+        .iter()
+        .any(|w| before.contains(w))
             || after.contains("not confirmed");
         if !ok {
-            return Some(format!("...{}...", &l[at.saturating_sub(48)..(at + 20).min(l.len())]));
+            return Some(format!(
+                "...{}...",
+                &l[at.saturating_sub(48)..(at + 20).min(l.len())]
+            ));
         }
         from = at + 7;
     }
@@ -47,7 +52,12 @@ fn no_ui_string_claims_encryption_for_an_adb_transport() {
         all.push(m.into());
         all.push(why.into());
     }
-    for w in [TlsState::Working, TlsState::Ready, TlsState::Impossible, TlsState::Failing] {
+    for w in [
+        TlsState::Working,
+        TlsState::Ready,
+        TlsState::Impossible,
+        TlsState::Failing,
+    ] {
         all.push(w.word().into());
     }
     // the doctor's words for a phone that is connected, or can be
@@ -122,7 +132,10 @@ fn a_typed_scopeless_link_local_address_asks_for_an_interface() {
     let text = format!("{} {} {:?}", d.headline, d.why, d.steps);
     assert!(text.contains("wlan0") && text.contains("usb0"), "{text}");
     assert!(text.contains("[fe80::1%wlan0]:5555"), "{text}");
-    assert!(!text.contains("did not answer") && !text.contains("asleep"), "{text}");
+    assert!(
+        !text.contains("did not answer") && !text.contains("asleep"),
+        "{text}"
+    );
 }
 
 /// R7-4: a remembered link-local address whose interface is gone names the

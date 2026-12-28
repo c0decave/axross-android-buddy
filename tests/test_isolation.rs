@@ -13,7 +13,10 @@ fn panics(f: impl FnOnce() + Send + 'static) -> bool {
 fn an_override_without_the_lock_panics() {
     assert!(panics(|| hostnet::set_override(None)));
     assert!(panics(|| tlsprobe::set_override("192.0.2.1:1", None)));
-    assert!(panics(|| tlsprobe::set_override_sequence("192.0.2.1:1", vec![])));
+    assert!(panics(|| tlsprobe::set_override_sequence(
+        "192.0.2.1:1",
+        vec![]
+    )));
 }
 
 #[test]

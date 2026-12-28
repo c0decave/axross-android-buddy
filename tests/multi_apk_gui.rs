@@ -120,12 +120,7 @@ fn open(f: &FakeServer, home: PathBuf) -> Harness<'static, State> {
     open_sized(f, home, [1400.0, 900.0], 1.0)
 }
 
-fn open_sized(
-    f: &FakeServer,
-    home: PathBuf,
-    size: [f32; 2],
-    zoom: f32,
-) -> Harness<'static, State> {
+fn open_sized(f: &FakeServer, home: PathBuf, size: [f32; 2], zoom: f32) -> Harness<'static, State> {
     let mut h = harness_sized(f.addr, home, size);
     h.ctx.set_zoom_factor(zoom);
     until(&mut h, "opened", |h| {
@@ -849,11 +844,7 @@ fn the_list_keeps_its_room_when_nothing_is_picked() {
 /// inside what the central area shows (right of `origin_x`, above the
 /// status bar), and return where to click on it; None when it never does. A
 /// control wider than the window can only be reached that way.
-fn scroll_to(
-    h: &mut Harness<'static, State>,
-    want: &str,
-    origin_x: f32,
-) -> Option<egui::Pos2> {
+fn scroll_to(h: &mut Harness<'static, State>, want: &str, origin_x: f32) -> Option<egui::Pos2> {
     let screen = h.ctx.content_rect();
     // (what the central panel shows: the window less the sidebar and the
     // status bar - which wraps and grows in a narrow window - less the
@@ -873,11 +864,14 @@ fn scroll_to(
         for _ in 0..25 {
             h.step();
         }
-        match h.query_by_label(want).or_else(|| h.query_by_label_contains(want)) {
+        match h
+            .query_by_label(want)
+            .or_else(|| h.query_by_label_contains(want))
+        {
             Some(n) => {
                 seen = true;
                 let r = n.rect();
-                            let vis = r.intersect(shown);
+                let vis = r.intersect(shown);
                 if vis.width() >= 24.0 && vis.height() >= 16.0 {
                     // (the near edge: the part of a wide control the window shows)
                     return Some(egui::pos2(vis.left() + 8.0, vis.center().y));
@@ -886,8 +880,20 @@ fn scroll_to(
                 // take the row out of the drawn range)
                 // (a wide control needs only its near part in: no sideways
                 // scroll while any of it is across)
-                dx = if r.left() > shown.right() - 24.0 { -30.0 } else if r.right() < shown.left() + 24.0 { 30.0 } else { 0.0 };
-                dy = if r.top() > shown.bottom() - 16.0 { -30.0 } else if r.bottom() < shown.top() + 16.0 { 30.0 } else { 0.0 };
+                dx = if r.left() > shown.right() - 24.0 {
+                    -30.0
+                } else if r.right() < shown.left() + 24.0 {
+                    30.0
+                } else {
+                    0.0
+                };
+                dy = if r.top() > shown.bottom() - 16.0 {
+                    -30.0
+                } else if r.bottom() < shown.top() + 16.0 {
+                    30.0
+                } else {
+                    0.0
+                };
             }
             // (not drawn: it was passed - go back; or not reached yet)
             None if seen => {
@@ -898,7 +904,11 @@ fn scroll_to(
         }
         // (over the central area's own edge, which a list's scroll does not
         // take: the pointer alternates between two places)
-        let px = if i % 2 == 0 { screen.right() - 12.0 } else { screen.right() - 40.0 };
+        let px = if i % 2 == 0 {
+            screen.right() - 12.0
+        } else {
+            screen.right() - 40.0
+        };
         h.event(egui::Event::PointerMoved(egui::pos2(px, screen.center().y)));
         h.event(egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
@@ -940,8 +950,9 @@ fn reach_all(size: [f32; 2], zoom: f32, tag: &str, pointer: bool) {
     // (where the central area starts: the left edge of a row, unscrolled)
     let first = "org.example.notes   v";
     let origin_x = h.get_by_label_contains(first).rect().left();
-    let at = scroll_to(&mut h, first, origin_x)
-        .unwrap_or_else(|| panic!("the first row of the list cannot be brought into the window ({tag})"));
+    let at = scroll_to(&mut h, first, origin_x).unwrap_or_else(|| {
+        panic!("the first row of the list cannot be brought into the window ({tag})")
+    });
     if pointer {
         click_pos(&mut h, at);
     } else {
@@ -953,9 +964,10 @@ fn reach_all(size: [f32; 2], zoom: f32, tag: &str, pointer: bool) {
     });
     let mut at = None;
     for last in ["Back up", "Uninstall…"] {
-        at = Some(scroll_to(&mut h, last, origin_x).unwrap_or_else(|| {
-            panic!("{last} cannot be brought into the window ({tag})")
-        }));
+        at = Some(
+            scroll_to(&mut h, last, origin_x)
+                .unwrap_or_else(|| panic!("{last} cannot be brought into the window ({tag})")),
+        );
     }
     if pointer {
         click_pos(&mut h, at.unwrap());

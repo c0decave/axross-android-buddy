@@ -286,3 +286,75 @@ pub fn register(
     }
     r.map(|c| (serial, c))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn only_127_0_0_1_may_connect() {
+        let g = Gate::new();
+        g.set_up(true);
+        g.open_window(Instant::now());
+        for p in [
+            "10.0.0.5:4000",
+            "192.168.1.9:4000",
+            "[::1]:4000",
+            "127.0.0.2:4000",
+            "0.0.0.0:1",
+        ] {
+            assert_eq!(
+                g.take(addr(p), Instant::now()),
+                Err(Refused::NotLocal),
+                "{p}"
+            );
+        }
+        assert!(!g.is_live(), "a refusal takes no slot");
+        assert_eq!(g.take(addr("127.0.0.1:4000"), Instant::now()), Ok(()));
+    }
+
+    #[test]
+    fn the_window_is_used_up_by_one_connection_and_runs_out() {
+        let now = Instant::now();
+        let g = Gate::new();
+        assert_eq!(g.take(addr("127.0.0.1:1"), now), Err(Refused::NoWindow));
+        g.open_window(now);
+        assert_eq!(
+            g.take(addr("127.0.0.1:2"), now + Duration::from_secs(9)),
+            Ok(())
+        );
+        assert_eq!(
+            g.take(addr("127.0.0.1:3"), now + Duration::from_secs(9)),
+            Err(Refused::Busy)
+        );
+        g.connection_ended();
+        // (used up: not open for a second connection)
+        assert_eq!(
+            g.take(addr("127.0.0.1:4"), now + Duration::from_secs(9)),
+            Err(Refused::NoWindow)
+        );
+        g.open_window(now);
+        assert_eq!(
+            g.take(addr("127.0.0.1:5"), now + Duration::from_secs(11)),
+            Err(Refused::NoWindow)
+        );
+    }
+
+    #[test]
+    fn while_up_the_servers_own_reconnect_is_taken_once_nothing_is_live() {
+        let now = Instant::now();
+        let g = Gate::new();
+        g.set_up(true);
+        assert_eq!(g.take(addr("127.0.0.1:1"), now), Ok(()));
+        assert_eq!(g.take(addr("127.0.0.1:2"), now), Err(Refused::Busy));
+        g.connection_ended();
+        assert_eq!(g.take(addr("127.0.0.1:3"), now), Ok(()));
+        g.connection_ended();
+        g.set_up(false);
+        assert_eq!(g.take(addr("127.0.0.1:4"), now), Err(Refused::NoWindow));
+    }
+}

@@ -136,17 +136,30 @@ mod imp {
     }
 
     pub fn check(policy: PeerPolicy, local: SocketAddr, peer: SocketAddr) -> Verdict {
-        let (Some((lip, lport)), Some((pip, pport))) = (v4(local), v4(peer)) else {
-            return Verdict::Allowed(Checked::Unchecked("not an IPv4 connection"));
-        };
         let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
             return Verdict::Allowed(Checked::Unchecked("/proc/net/tcp is not readable"));
         };
         let Some(me) = own_uid() else {
             return Verdict::Allowed(Checked::Unchecked("this process's uid is not readable"));
         };
+        judge(&table, policy, local, peer, me, &pid_of_inode)
+    }
+
+    /// The decision, from the table's text, this process's uid and a lookup
+    /// of the process that has a socket inode open.
+    pub(super) fn judge(
+        table: &str,
+        policy: PeerPolicy,
+        local: SocketAddr,
+        peer: SocketAddr,
+        me: u32,
+        pid_of: &dyn Fn(u64) -> Option<u32>,
+    ) -> Verdict {
+        let (Some((lip, lport)), Some((pip, pport))) = (v4(local), v4(peer)) else {
+            return Verdict::Allowed(Checked::Unchecked("not an IPv4 connection"));
+        };
         // (the connecting end: its local address is the peer's)
-        let Some(row) = find_row(&table, &hex(pip, pport), &hex(lip, lport)) else {
+        let Some(row) = find_row(table, &hex(pip, pport), &hex(lip, lport)) else {
             return Verdict::Denied("the connecting socket is not in the system's table".into());
         };
         if row.uid != me {
@@ -156,7 +169,7 @@ mod imp {
             ));
         }
         let pid = match policy {
-            PeerPolicy::SameUserAndProcess(want) => match pid_of_inode(row.inode) {
+            PeerPolicy::SameUserAndProcess(want) => match pid_of(row.inode) {
                 Some(p) if p == want => Some(p),
                 Some(p) => {
                     return Verdict::Denied(format!(
@@ -197,6 +210,79 @@ mod imp {
             assert_eq!((r.uid, r.inode), (1001, 222));
             assert!(find_row(TABLE, "0100007F:C351", "0100007F:3A99").is_none());
             assert_eq!(hex(Ipv4Addr::LOCALHOST, 0x3a99), "0100007F:3A99");
+        }
+
+        fn sa(s: &str) -> SocketAddr {
+            s.parse().unwrap()
+        }
+
+        #[test]
+        fn another_users_socket_is_denied_and_the_adb_servers_process_is_named() {
+            let local = sa("127.0.0.1:15001");
+            let peer = sa("127.0.0.1:50000");
+            // (uid 1001 owns the connecting socket, inode 222)
+            let none = |_: u64| None;
+            let v = judge(TABLE, PeerPolicy::SameUser, local, peer, 1000, &none);
+            assert!(
+                matches!(&v, Verdict::Denied(m) if m.contains("another user")),
+                "{v:?}"
+            );
+            // the same user: allowed, and with a process demanded the inode's owner must match
+            let v = judge(TABLE, PeerPolicy::SameUser, local, peer, 1001, &none);
+            assert_eq!(
+                v,
+                Verdict::Allowed(Checked::Owner {
+                    uid: 1001,
+                    pid: None
+                })
+            );
+            let pid = |i: u64| (i == 222).then_some(4242);
+            let v = judge(
+                TABLE,
+                PeerPolicy::SameUserAndProcess(4242),
+                local,
+                peer,
+                1001,
+                &pid,
+            );
+            assert_eq!(
+                v,
+                Verdict::Allowed(Checked::Owner {
+                    uid: 1001,
+                    pid: Some(4242)
+                })
+            );
+            let v = judge(
+                TABLE,
+                PeerPolicy::SameUserAndProcess(7),
+                local,
+                peer,
+                1001,
+                &pid,
+            );
+            assert!(
+                matches!(&v, Verdict::Denied(m) if m.contains("not the adb server")),
+                "{v:?}"
+            );
+            let v = judge(
+                TABLE,
+                PeerPolicy::SameUserAndProcess(4242),
+                local,
+                peer,
+                1001,
+                &none,
+            );
+            assert!(matches!(v, Verdict::Denied(_)));
+            // a connection the table does not show is refused
+            let v = judge(
+                TABLE,
+                PeerPolicy::SameUser,
+                local,
+                sa("127.0.0.1:50001"),
+                1001,
+                &none,
+            );
+            assert!(matches!(v, Verdict::Denied(_)));
         }
     }
 }

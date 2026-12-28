@@ -1715,7 +1715,7 @@ pub fn row(app: &App, ui: &mut Ui, e: &DeviceEntry) -> Option<RowAction> {
                 );
             } else if security(app, &e.serial) == crate::linksec::Security::Wireless {
                 ui.label(RichText::new(crate::linksec::verified_word(true)).small().color(pal.ok)).on_hover_text(
-                    "This program checked the phone (its serial and Android ID, or its companion proved the pinned key): an active attacker pretending to be it would not pass.",
+                    "This program checked the phone: its serial and Android ID match what was kept, or its companion proved the pinned key. The serial and the Android ID are a consistency check, not a proof - a computer that once had a session with the phone knows them; only the companion's pinned key is a proof. Buddy cannot confirm that the adb connection is encrypted.",
                 );
             }
             let busy = app.wifi.disconnecting.contains(&e.serial);
@@ -1854,6 +1854,80 @@ pub fn tab_is_private(tab: super::Tab) -> bool {
     )
 }
 
+/// What carries a tab's data on a network connection (review net-8 R8-5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// Only adb: encryption not confirmed whatever the companion proved.
+    Adb,
+    /// Mostly the companion's sealed channel (the Companion tab itself,
+    /// Messages).
+    Companion,
+    /// Some of it through the companion, some over adb (the live view: the
+    /// companion's stream, but the adb fast mode, the helpers and the
+    /// unlock PIN's `input` ride on adb).
+    Mixed,
+}
+
+/// Which channel carries `tab`'s data.
+pub fn tab_channel(tab: super::Tab) -> Channel {
+    use super::Tab;
+    match tab {
+        Tab::Companion | Tab::Messages => Channel::Companion,
+        Tab::Screen => Channel::Mixed,
+        _ => Channel::Adb,
+    }
+}
+
+/// Whether the page of `tab` on `serial` carries the "over adb" mark: a
+/// network connection (not a cable) and a page that still runs over adb.
+pub fn over_adb_mark(app: &App, serial: &str, tab: super::Tab) -> bool {
+    security(app, serial) != crate::linksec::Security::Usb
+        && tab != super::Tab::Boot
+        && tab_is_private(tab)
+        && tab_channel(tab) != Channel::Companion
+}
+
+/// The strip on such a page: the mark, its hover and the next step. Same
+/// words on every adb-only page, with or without the companion's proof.
+pub fn over_adb_strip(ui: &mut Ui, tab: super::Tab, companion_proved: bool) -> bool {
+    let mut pair = false;
+    let pal = crate::theme::palette(ui.ctx());
+    let msg = Msg::OverAdb { companion_proved };
+    let hover = format!(
+        "{} {}{}",
+        crate::linksec::OVER_ADB_HOVER,
+        msg.steps()
+            .iter()
+            .find_map(|s| match s {
+                nextstep::Step::Say(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .unwrap_or_default(),
+        if tab_channel(tab) == Channel::Mixed {
+            " On this page the live view goes through the companion when it is on; the adb fast mode, the helpers and the unlock PIN go over adb."
+        } else {
+            ""
+        }
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            RichText::new(crate::linksec::OVER_ADB_MARK)
+                .small()
+                .color(pal.warn),
+        )
+        .on_hover_text(hover.clone());
+        if !companion_proved
+            && ui
+                .small_button("Pair the companion's key")
+                .on_hover_text(hover)
+                .clicked()
+        {
+            pair = true;
+        }
+    });
+    pair
+}
+
 /// What the user chose on the gate card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CardAnswer {
@@ -1908,6 +1982,19 @@ pub fn plain_card(
         ui.label(RichText::new(title).strong().color(pal.bad));
         ui.label(text);
         ui.add_space(4.0);
+        if gate == Gate::Plain {
+            ui.label(crate::linksec::plain_pair_text());
+            if ui
+                .button("Pair the companion's key (encrypted and verified)")
+                .on_hover_text(
+                    "Opens the Companion tab: this program and the phone each show the same short number - compare them, then confirm on both. Pairing is protected by that number, so it is safe on this link; afterwards the companion's channel is encrypted and verified",
+                )
+                .clicked()
+            {
+                out = Some(CardAnswer::PairKey);
+            }
+            ui.add_space(4.0);
+        }
         if gate == Gate::Unverified {
             // (what it says is the answer of the thing in doubt: shown, not
             // trusted - and no hint of a check the answer could pass)
@@ -2566,12 +2653,12 @@ fn known_tab(app: &mut App, ui: &mut Ui) {
 fn tcpip_tab(app: &mut App, ui: &mut Ui) {
     steps(
         ui,
-        "For Android 10 and older, where Wireless debugging does not exist: the phone is connected by USB now and on the same Wi-Fi as this computer. It is switched to listen on the network, then connected over Wi-Fi; the cable can go after. On Android 11 and newer this is not offered: Wireless debugging (QR code or pairing code) is encrypted and is the way.",
+        "For Android 10 and older, where Wireless debugging does not exist: the phone is connected by USB now and on the same Wi-Fi as this computer. It is switched to listen on the network, then connected over Wi-Fi; the cable can go after. On Android 11 and newer this is not offered: Wireless debugging (QR code or pairing code) is designed to be encrypted (buddy cannot confirm it) and is the way.",
     );
     let pal = crate::theme::palette(ui.ctx());
     ui.label(
         RichText::new(
-            "Careful: adb tcpip is not encrypted, and the phone does not prove itself to this computer. Everything sent over it - files, typed text, an unlock PIN - can be read by a device on the network, and such a device can pretend to be the phone or take the connection over. The phone also accepts ADB connections on this port from the whole network until it restarts (it asks \"Allow USB debugging?\" for a computer it does not know - allow only your own). Use it only on a network you trust - not on a hotspot or a Wi-Fi shared with strangers - and switch back to USB when done. Wireless debugging (QR code or pairing code) is encrypted: prefer it where the phone has it.",
+            "Careful: adb tcpip is not encrypted, and the phone does not prove itself to this computer. Everything sent over it - files, typed text, an unlock PIN - can be read by a device on the network, and such a device can pretend to be the phone or take the connection over. The phone also accepts ADB connections on this port from the whole network until it restarts (it asks \"Allow USB debugging?\" for a computer it does not know - allow only your own). Use it only on a network you trust - not on a hotspot or a Wi-Fi shared with strangers - and switch back to USB when done. Wireless debugging (QR code or pairing code) is designed to be encrypted (buddy cannot confirm it): prefer it where the phone has it.",
         )
         .color(pal.bad),
     );

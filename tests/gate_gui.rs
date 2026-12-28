@@ -30,7 +30,7 @@ fn turn() -> (
     axross_android_buddy::hostnet::Turn,
 ) {
     let g = TURN.lock().unwrap_or_else(|e| e.into_inner());
-    (g, axross_android_buddy::hostnet::Turn::hold())
+    (g, axross_android_buddy::hostnet::Turn::exclusive())
 }
 
 const PLAIN: &str = "192.168.77.9:5555";
@@ -176,8 +176,9 @@ fn every_private_tab_asks(serial: &str, title: &str, yes: &str) {
         Tab::Backup,
     ];
     for tab in tabs {
-        if title == axross_android_buddy::linksec::UNVERIFIED_TITLE && tab == Tab::Companion {
-            // (the way to the proof: open, see below)
+        if tab == Tab::Companion {
+            // (the way to the proof, over either card: open, see below and
+            // the plaintext test)
             continue;
         }
         assert!(
@@ -425,5 +426,122 @@ fn a_lost_network_phone_says_how_to_get_it_back() {
     step(&mut h);
     step(&mut h);
     assert!(app(&h).wifi.open);
+    set_override(None);
+}
+
+/// Review net-8 R8-2: over a plaintext link the card leads with pairing the
+/// companion's key - the way to the encrypted channel that is not "Continue
+/// anyway" - and the Companion tab opens behind no card.
+#[test]
+fn over_plaintext_the_card_offers_the_companions_key_and_its_tab_is_open() {
+    let _turn = turn();
+    set_override(Some(wifi_net()));
+    let f = FakeServer::start();
+    phone_at(&f, PLAIN, true);
+    let mut h = harness(f.addr, home("plainpair"));
+    let key = opened(&mut h);
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Tools;
+    step(&mut h);
+    step(&mut h);
+    assert!(has_text(&h, "This phone's connection is not encrypted"));
+    assert!(
+        has_text(&h, "only encrypted and verified")
+            || has_text(&h, "an encrypted and verified connection here"),
+        "the card names the way"
+    );
+    // the way is a button, and it leads to the Companion tab without a card
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        "Pair the companion's key (encrypted and verified)",
+    )
+    .click_accesskit();
+    step(&mut h);
+    step(&mut h);
+    step(&mut h);
+    assert_eq!(app(&h).sessions[&key].tab, Tab::Companion);
+    assert!(
+        !has_text(&h, "This phone's connection is not encrypted"),
+        "no card in front of the pairing"
+    );
+    assert!(
+        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Continue anyway (this phone, this session)")
+            .next()
+            .is_none(),
+        "no \"Continue anyway\" needed to reach the pairing"
+    );
+    assert!(has_text(&h, "Pairing is still safe here"));
+    // (and nothing else was opened by it: the workers' gate is still shut)
+    assert!(!axross_android_buddy::linkgate::private_adb_ok(PLAIN));
+    set_override(None);
+}
+
+/// Review net-8 R8-5: a page that runs over adb on a network connection
+/// carries the same mark - also after the companion proved its key - and a
+/// page of the companion's own, or a cable, does not.
+#[test]
+fn adb_only_pages_carry_the_over_adb_mark_even_after_the_companion_proved_its_key() {
+    use axross_android_buddy::linksec::OVER_ADB_MARK;
+    let _turn = turn();
+    set_override(Some(wifi_net()));
+    let f = FakeServer::start();
+    phone_at(&f, PLAIN, true);
+    let mut h = harness(f.addr, home("overadb"));
+    let key = opened(&mut h);
+    axross_android_buddy::ui::wifi::acknowledge(app_mut(&mut h), PLAIN);
+    let adb_only = [
+        Tab::Files,
+        Tab::Shell,
+        Tab::Apps,
+        Tab::Backup,
+        Tab::Logcat,
+        Tab::Info,
+        Tab::Network,
+        Tab::Certs,
+        Tab::Health,
+        Tab::Tools,
+        Tab::Modem,
+        Tab::Screen,
+    ];
+    let pk = buddy_companion::secure::PublicKey::new(buddy_companion::secure::Alg::Ed25519, vec![7; 32])
+        .expect("a key");
+    for proved in [false, true] {
+        let _guard = proved.then(|| {
+            buddy_companion::secure::note_authenticated(
+                PLAIN,
+                buddy_companion::secure::Authenticated {
+                    phone: "R58M12345".into(),
+                    key: pk.clone(),
+                },
+            )
+        });
+        for tab in adb_only {
+            app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = tab;
+            step(&mut h);
+            step(&mut h);
+            assert!(has_text(&h, OVER_ADB_MARK), "{tab:?} (proved: {proved}): no mark");
+        }
+        for tab in [Tab::Messages, Tab::Companion] {
+            app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = tab;
+            step(&mut h);
+            step(&mut h);
+            assert!(!has_text(&h, OVER_ADB_MARK), "{tab:?} goes through the companion");
+        }
+    }
+    set_override(None);
+}
+
+#[test]
+fn a_cable_carries_no_over_adb_mark() {
+    use axross_android_buddy::linksec::OVER_ADB_MARK;
+    let _turn = turn();
+    set_override(Some(wifi_net()));
+    let f = FakeServer::start();
+    phone_at(&f, "R58M12345", false);
+    let mut h = harness(f.addr, home("cable"));
+    let key = opened(&mut h);
+    app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = Tab::Files;
+    step(&mut h);
+    step(&mut h);
+    assert!(!has_text(&h, OVER_ADB_MARK));
     set_override(None);
 }

@@ -145,6 +145,13 @@ pub enum Msg {
     PhoneUnusable(String),
     /// Opening the phone failed (its error's words).
     PhoneOpenFailed(String),
+    /// A tab that still runs over adb on a network connection: adb's
+    /// encryption is not confirmed (review net-8 R8-5). `companion_proved`:
+    /// the companion's key proved itself, so its own channel is sealed - this
+    /// tab just does not use it yet.
+    OverAdb {
+        companion_proved: bool,
+    },
     // -- the modes that have no network --------------------------------------
     UsbOnly(String),
 }
@@ -197,12 +204,15 @@ impl Msg {
             Msg::PhoneGone { wireless: true },
             Msg::PhoneUnusable(s()),
             Msg::PhoneOpenFailed(s()),
+            Msg::OverAdb {
+                companion_proved: false,
+            },
         ]
     }
 
     /// The number of kinds, and each one's place: the test checks
     /// `all()` holds every place once.
-    pub const COUNT: usize = 39;
+    pub const COUNT: usize = 40;
 
     pub fn index(&self) -> usize {
         match self {
@@ -245,6 +255,7 @@ impl Msg {
             Msg::PhoneGone { .. } => 36,
             Msg::PhoneUnusable(_) => 37,
             Msg::PhoneOpenFailed(_) => 38,
+            Msg::OverAdb { .. } => 39,
         }
     }
 
@@ -258,6 +269,7 @@ impl Msg {
                 | Msg::FetchCancelled
                 | Msg::PhoneWaitsForAnswer
                 | Msg::PhoneOpening
+                | Msg::OverAdb { .. }
         )
     }
 
@@ -285,6 +297,7 @@ impl Msg {
             | Msg::UsbOnly(t) => t.clone(),
             Msg::PhoneWaitsForAnswer => "This phone waits for your answer about its connection: nothing is sent to it, and nothing is read from it, until you give it.".into(),
             Msg::PhoneOpening => "The phone is being opened.".into(),
+            Msg::OverAdb { .. } => crate::linksec::OVER_ADB_MARK.into(),
             Msg::PhoneGone { wireless: true } => "The phone is disconnected: its pages come back when it is connected again (a phone on Wi-Fi, Bluetooth or a hotspot does not come back by itself).".into(),
             Msg::PhoneGone { wireless: false } => "The phone is disconnected: its pages come back when it does.".into(),
             Msg::PhoneUnusable(state) => format!("The phone is {state}."),
@@ -419,7 +432,7 @@ impl Msg {
             ],
             // (the card has its own button: "Continue anyway" / "Continue without verification" - this phone, this session; the words say the rest)
             Msg::GatePlain => vec![say(
-                "Press Continue anyway if this connection is fine for what the tab shows (this phone, this session). Safer: connect by cable, or use Wireless debugging (designed to be encrypted; buddy cannot confirm it) where the phone is on Wi-Fi; on a Bluetooth or hotspot link Wireless debugging usually does not run - use the cable, or put the phone on Wi-Fi.",
+                "Press Pair the companion's key: this program and the phone show the same number, compare them - the companion's secure channel is the only encrypted and verified connection on this link, and it comes up from the Companion tab (which stays open here; pairing is protected by the number). Or connect by cable (nothing to encrypt), or put the phone on Wi-Fi and use Wireless debugging (designed to be encrypted; buddy cannot confirm it). Only if none of these is possible, press Continue anyway: everything the tab shows then crosses the network in the clear (this phone, this session).",
             )],
             Msg::GateUnverified => vec![say(
                 "Press Pair the companion's key: this program and the phone show the same number, compare them - that is the proof. Or connect by cable. Only if neither is possible, press Continue without verification (this session): buddy cannot confirm this adb connection is encrypted, and nothing shows who answered.",
@@ -523,6 +536,19 @@ impl Msg {
                 Step::Do(OpenPhonePage),
                 say(
                     "Open the phone's page and answer its question there (Continue anyway, or Continue without verification, or Pair the companion's key); the phone is used by this view after that. On the phone itself nothing needs to be tapped for this.",
+                ),
+            ],
+            Msg::OverAdb {
+                companion_proved: true,
+            } => vec![say(
+                "The companion's channel is encrypted and verified, but this page does not use it: what it shows or sends goes over the adb connection, whose encryption buddy cannot confirm. Next: for private data use a cable, or the pages that go through the companion (the live view, Messages, typed text). Carrying every page through the companion is planned (docs/PHONE-NETWORK.md).",
+            )],
+            Msg::OverAdb {
+                companion_proved: false,
+            } => vec![
+                Step::Do(PairKey),
+                say(
+                    "What this page shows or sends goes over the adb connection, whose encryption buddy cannot confirm. Next: pair the companion's key (Companion tab) for the pages that use its encrypted and verified channel, and use a cable for what only adb carries (files, the shell, backups, installs).",
                 ),
             ],
             Msg::PhoneOpening => vec![

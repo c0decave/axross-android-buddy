@@ -2304,6 +2304,11 @@ impl App {
         let plain_ask = gate != wifi::Gate::Open;
         let plain_now = wifi::security(self, &key.serial).plain();
         let pinned = wifi::pinned_fingerprint(self, &key.serial);
+        let companion_proved = wifi::companion_authenticated(&key.serial);
+        let over_adb = self
+            .sessions
+            .get(&key)
+            .is_some_and(|s| wifi::over_adb_mark(self, &key.serial, s.tab));
         let Some(s) = self.sessions.get_mut(&key) else {
             return;
         };
@@ -2367,7 +2372,11 @@ impl App {
         // (the Companion tab stays open over an encrypted connection nobody
         // verified: pairing the key there IS the proof, and its channel
         // proves the key - a card in front of it would be a dead end)
-        let pairing_way = gate == wifi::Gate::Unverified && s.tab == Tab::Companion;
+        // (the same over a plaintext link, where it is the ONLY way to an
+        // encrypted connection: pairing is protected by the committed number
+        // - review net-8 R8-2)
+        let pairing_way =
+            matches!(gate, wifi::Gate::Unverified | wifi::Gate::Plain) && s.tab == Tab::Companion;
         if plain_ask && wifi::tab_is_private(s.tab) && !sealed && !pairing_way {
             let claim = s
                 .identity
@@ -2442,6 +2451,13 @@ impl App {
                     }
                 }
                 _ => {}
+            }
+        }
+        // (a page that still runs over adb on a network connection says so,
+        // the same on every such page - review net-8 R8-5)
+        if over_adb {
+            if wifi::over_adb_strip(ui, s.tab, companion_proved) {
+                s.tab = Tab::Companion;
             }
         }
         // (the radio is read only while the tab is shown)

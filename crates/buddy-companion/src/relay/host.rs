@@ -269,7 +269,12 @@ impl Shared {
                     g.opening.remove(&sid);
                     g.policy_in_row = 0;
                     if first == First::Cnxn && self.on_cnxn == OnCnxn::Refuse {
-                        self.reset(g, sid, RstCode::Policy, "adbd asks for no authentication");
+                        self.reset(
+                            g,
+                            sid,
+                            RstCode::Policy,
+                            "the debug port answered without asking for a key",
+                        );
                         continue;
                     }
                     g.first.insert(sid, first);

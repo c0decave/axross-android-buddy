@@ -140,7 +140,7 @@ impl EnableError {
                 "Turn the axross app's notifications on: the relay needs its notice and Stop button."
             }
             EnableError::AdbdNotSecure => {
-                "This phone's adb does not ask for authentication (an engineering build): the relay is not offered."
+                "This phone is an engineering build: the relay is not offered."
             }
             EnableError::Denied => {
                 "The phone does not hold this computer's key: pair again (compare the number on both screens)."

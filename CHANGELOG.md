@@ -7,6 +7,29 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Network mode, review round 10 (nothing private crosses before the answer, held at the lowest layer)
+
+- **The answer comes first, for real (R10-1):** opening a phone's session listed `/sdcard`, read the Fetch APK leftovers
+  and the backup state and ran the old-copy sweep before the card was answered. The adb layer itself
+  (`buddy_adb::gate`, asked by `Adb::open`) now refuses every service to a network phone whose question is open except
+  a short allow-list the card and the companion need (who the phone is, model and Android version, a speed test, the
+  companion's own package and its sealed channel, going back to the cable); the list, with a reason for each item, is
+  in docs/PHONE-NETWORK.md. Everything else waits and starts at the answer. The earlier "nothing is sent to it" was
+  wrong: the allow-list is what is sent. A test drives the window against the fake adb server through a start, a restart
+  with the phone remembered, a reconnect and a switch from the cable and fails on anything off the list.
+- **Backup on connect is not lost (R10-2):** on a network phone it waits for the answer (the card says so) and runs right
+  after it.
+- **The Companion tab's settings reads (R10-3):** accessibility, notification listeners, battery exemption and default
+  SMS app are read after the answer; before it the tab says so.
+- **A proved key no longer answers the adb question (R10-5):** on a Wireless-debugging transport too only the user (or
+  this program's own check of a known phone) opens the adb pages; the key opens the companion's pages.
+- **Pairing advice (R10-6):** no link is called encrypted where it cannot be: "over a cable, or on this link, where the
+  number on both screens protects the pairing".
+- **The Screen card explains (R10-4):** why the live view needs the answer with a paired key, that there is no
+  encrypted-only live view today, and the next step.
+- **The wording test (R10-8):** consts used in a text are resolved, a text about adb has every protection claim
+  checked whatever sentence it is in, and a claim about "the connection" or "the link" is judged like one about adb.
+
 ### Network mode, review round 9 (one gate for every way in, what the paired key opens, the companion's install behind the question)
 
 - **A drop is held by the question (R9-1):** a file dropped on the window while a phone's connection card is up is not
@@ -131,7 +154,7 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   hash; the phone serves only sealed sessions once paired and can forget the pairing from its own screen.
   SECURITY.md says exactly what the pin does and does not refuse.
 - **Gates (R4):** Tools (bug report, quick switches), Network, Info and Health ask like the other private tabs;
-  an encrypted connection nothing verified asks "Is this your phone?"; the Messages tab's sealed word is its
+  a Wireless-debugging connection nothing verified (encryption not confirmed) asks "Is this your phone?"; the Messages tab's sealed word is its
   own session's and what it still does over ADB (the Google Messages database, open-on-the-phone) and the other
   Files pane are held by the same question, in the workers too; an acknowledgement belongs to its transport id.
 - **Smaller:** an unreadable key file is an error with a way out, never a silent new key (atomic create, a

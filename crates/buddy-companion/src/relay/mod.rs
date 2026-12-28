@@ -6,8 +6,12 @@
 //!
 //! - [`codec`]: the frames, strictly;
 //! - [`mux`]: streams, credit, late frames, liveness - no sockets, no clock;
+//! - [`enable`]: the `relay.enable` request and answer;
+//! - [`end`]: why a relay ended, and the rule about reconnecting;
 //!
 //! The gate, the supervisor and the UI that use it are not here.
 
 pub mod codec;
+pub mod enable;
+pub mod end;
 pub mod mux;

@@ -375,3 +375,113 @@ fn every_script_runs_against_the_phone_role() {
     }
     assert!(failed.is_empty(), "scripts failed:\n{}", failed.join("\n"));
 }
+
+#[test]
+fn every_relay_enable_case_gets_the_documents_answer() {
+    use buddy_companion::relay::enable::{self, EnableError, PhoneState};
+    let doc = fixture();
+    let cases = doc["enable"]["cases"].as_array().unwrap();
+    assert!(cases.len() >= 28, "the fixture shrank");
+    for c in cases {
+        let name = c["name"].as_str().unwrap();
+        let mut st = PhoneState::default();
+        let want_default = &doc["enable"]["default_state"];
+        assert_eq!(want_default["switch"], true);
+        for (k, v) in c["state"].as_object().unwrap() {
+            match k.as_str() {
+                "authenticated" => st.authenticated = v.as_bool().unwrap(),
+                "sealed" => st.sealed = v.as_bool().unwrap(),
+                "pin_current" => st.pin_current = v.as_bool().unwrap(),
+                "relay_enabled" => st.relay_enabled = v.as_bool().unwrap(),
+                "switch" => st.switch = v.as_bool().unwrap(),
+                "adbd_secure" => st.adbd_secure = v.as_bool().unwrap(),
+                "notifications" => st.notifications = v.as_bool().unwrap(),
+                "other_relay_sessions" => st.other_relay_sessions = v.as_u64().unwrap() as u32,
+                other => panic!("{name}: unknown state {other}"),
+            }
+        }
+        let got = enable::decide(&st, &c["request"]);
+        match c["expect"].as_str().unwrap() {
+            "ok" => {
+                let a = got.unwrap_or_else(|e| panic!("{name}: refused {e:?}"));
+                // (the reader takes what the phone says, and the clamped numbers are in range)
+                assert_eq!(
+                    enable::read_answer(&enable::answer(&a)).unwrap(),
+                    a,
+                    "{name}"
+                );
+            }
+            code => {
+                let e = got.expect_err(name);
+                assert_eq!(e.code, code, "{name}");
+                if let Some(f) = c.get("field").and_then(Value::as_str) {
+                    assert_eq!(e.field, Some(f), "{name}");
+                }
+                if let Some(d) = c.get("data") {
+                    assert_eq!(&e.data, d, "{name}");
+                }
+                // (and the computer's reader tells it from the others)
+                let r = EnableError::from_remote(code, &e.data);
+                assert!(
+                    !matches!(r, EnableError::Other { .. } | EnableError::BadAnswer(_)),
+                    "{name}: {r:?}"
+                );
+                if code == "bad_request" {
+                    assert_eq!(
+                        r,
+                        EnableError::BadRequest {
+                            field: c["field"].as_str().unwrap().into()
+                        },
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn what_this_side_asks_the_phone_accepts() {
+    use buddy_companion::relay::enable::{self, PhoneState};
+    for (s, w) in [
+        (10, 16384u32),
+        (20, 65536),
+        (120, 1_048_576),
+        (5, 1),
+        (500, 1 << 30),
+    ] {
+        let req = enable::request(Duration::from_secs(s), w);
+        let a = enable::decide(&PhoneState::default(), &req).unwrap();
+        assert!((16384..=1_048_576).contains(&a.window));
+        assert!((10..=120).contains(&a.silence.as_secs()));
+    }
+}
+
+#[test]
+fn the_end_reasons_are_the_fixtures_and_the_rule_holds() {
+    use buddy_companion::relay::end::{EndCause, EndReason, Reconnect};
+    let doc = fixture();
+    let reasons = doc["end_reasons"]["reasons"].as_array().unwrap();
+    assert_eq!(reasons.len(), EndReason::ALL.len());
+    for r in reasons {
+        let word = r["reason"].as_str().unwrap();
+        let e = EndReason::parse(r["rst_text"].as_str().unwrap());
+        assert_eq!(e.word(), word);
+        assert_eq!(
+            EndReason::from_closing(r["closing"].as_str().unwrap()),
+            Some(e)
+        );
+        assert_eq!(
+            e.auto_reconnect(),
+            !r["no_auto_reconnect"].as_bool().unwrap(),
+            "{word}"
+        );
+        let mut c = Reconnect::new();
+        c.ended(&EndCause::Phone(e), Duration::from_secs(1));
+        assert_eq!(
+            c.may_auto_connect(),
+            !r["no_auto_reconnect"].as_bool().unwrap(),
+            "{word}"
+        );
+    }
+}

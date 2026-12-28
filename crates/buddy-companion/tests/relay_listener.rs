@@ -335,3 +335,244 @@ fn an_adb_server_that_is_not_on_this_computer_is_not_asked() {
     // buddy's Server refuses any address that is not loopback: the relay never talks to a remote server
     assert!(Server::new("192.0.2.1:5037".parse().unwrap()).is_err());
 }
+
+// ---- fix round 1 of the review of the core (M3) -------------------------
+
+/// A child process that is killed (by its PID) when the guard goes.
+#[cfg(target_os = "linux")]
+struct Kid(std::process::Child);
+
+#[cfg(target_os = "linux")]
+impl Drop for Kid {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A `sleep` that inherits `fd` (a process that holds the same socket).
+#[cfg(target_os = "linux")]
+fn holder_of(fd: std::os::fd::RawFd) -> Kid {
+    use std::os::unix::process::CommandExt;
+    let mut c = std::process::Command::new("sleep");
+    c.arg("30");
+    // SAFETY: only an async-signal-safe call (fcntl) between fork and exec.
+    unsafe {
+        c.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Kid(c.spawn().expect("sleep"))
+}
+
+/// Review F1 (reproduced): a connection the owner check denies must not use
+/// the window up. The hostile one is a child process (bash's /dev/tcp), the
+/// real adb server is this process.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_denied_connection_does_not_shut_the_adb_server_out_of_the_window() {
+    let me = std::process::id();
+    let l = Listener::bind(PeerPolicy::SameUserAndProcess(me)).unwrap();
+    l.gate.open_window(Instant::now());
+    let port = l.addr().port();
+    let hostile = std::process::Command::new("bash")
+        .arg("-c")
+        .arg(format!("exec 3<>/dev/tcp/127.0.0.1/{port}; sleep 20"))
+        .spawn();
+    let Ok(hostile) = hostile else {
+        eprintln!("no bash: skipped");
+        return;
+    };
+    let _hostile = Kid(hostile);
+    // (wait until the owner check has said no to it)
+    let until = Instant::now() + 5 * SEC;
+    while !l
+        .gate
+        .refused()
+        .iter()
+        .any(|r| matches!(r, Refused::Peer(_)))
+    {
+        assert!(
+            Instant::now() < until,
+            "the hostile connection was not refused: {:?}",
+            l.gate.refused()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    // now the real server's connection arrives, in the same window
+    let _c = TcpStream::connect(l.addr()).unwrap();
+    l.accepted().recv_timeout(5 * SEC).unwrap_or_else(|_| {
+        panic!(
+            "the adb server was shut out by a denied connection: {:?}",
+            l.gate.refused()
+        )
+    });
+    assert!(
+        !l.gate.refused().contains(&Refused::NoWindow),
+        "{:?}",
+        l.gate.refused()
+    );
+}
+
+/// A program that keeps connecting cannot keep the window open for ever.
+#[test]
+fn a_flood_of_denied_connections_closes_the_window_and_says_so() {
+    let l = Listener::bind(PeerPolicy::SameUserAndProcess(1)).unwrap();
+    l.gate.open_window(Instant::now());
+    let mut keep = vec![];
+    for _ in 0..(listener::DENIED_PER_WINDOW + 2) {
+        keep.push(TcpStream::connect(l.addr()).unwrap());
+        thread::sleep(Duration::from_millis(60));
+    }
+    thread::sleep(Duration::from_millis(300));
+    let r = l.gate.refused();
+    assert!(r.contains(&Refused::TooManyDenied), "{r:?}");
+    assert!(r.contains(&Refused::NoWindow), "{r:?}");
+    assert!(l.accepted().try_recv().is_err());
+}
+
+/// Review F5: dropping the listener never hangs, and leaves no thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn dropping_the_listener_is_prompt_and_leaves_no_thread() {
+    let threads = || std::fs::read_dir("/proc/self/task").unwrap().count();
+    let n0 = threads();
+    for _ in 0..30 {
+        let l = Listener::bind(PeerPolicy::SameUser).unwrap();
+        l.gate.open_window(Instant::now());
+        let _c = TcpStream::connect(l.addr());
+        let _ = l.accepted().recv_timeout(SEC);
+        let t = Instant::now();
+        drop(l);
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert!(threads() <= n0 + 2, "{} -> {}", n0, threads());
+}
+
+/// Review F6: a dual-stack client (an AF_INET6 socket to ::ffff:127.0.0.1)
+/// is the same user's and is taken, not denied for a missing row.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dual_stack_client_of_this_user_is_taken() {
+    use std::os::fd::FromRawFd;
+    let l = Listener::bind(PeerPolicy::SameUser).unwrap();
+    l.gate.open_window(Instant::now());
+    // SAFETY: plain socket calls with a sockaddr_in6 that lives through them.
+    let s = unsafe {
+        let fd = libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0);
+        if fd < 0 {
+            eprintln!("no AF_INET6: skipped");
+            return;
+        }
+        let mut a: libc::sockaddr_in6 = std::mem::zeroed();
+        a.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        a.sin6_port = l.addr().port().to_be();
+        // ::ffff:127.0.0.1
+        a.sin6_addr.s6_addr = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+        let r = libc::connect(
+            fd,
+            (&a as *const libc::sockaddr_in6).cast(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        );
+        if r != 0 {
+            eprintln!("no v4-mapped connect: skipped");
+            libc::close(fd);
+            return;
+        }
+        TcpStream::from_raw_fd(fd)
+    };
+    let got = l.accepted().recv_timeout(5 * SEC);
+    drop(s);
+    let got =
+        got.unwrap_or_else(|_| panic!("a dual-stack client was denied: {:?}", l.gate.refused()));
+    assert!(
+        matches!(got.checked, Checked::Owner { .. }),
+        "{:?}",
+        got.checked
+    );
+}
+
+/// Review F7: a socket that more than one process holds is the adb
+/// server's when any holder is, whichever has the lowest pid.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_socket_held_by_two_processes_belongs_to_either_of_them() {
+    use std::os::fd::FromRawFd;
+    let me = std::process::id();
+    // (who the connecting process must be, whether it is taken)
+    for (who, taken) in [("child", true), ("parent", true), ("other", false)] {
+        // SAFETY: plain socket calls; the fd is wrapped into a TcpStream once.
+        let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+        assert!(fd >= 0);
+        // the child inherits the (still unconnected) socket: two holders
+        let kid = holder_of(fd);
+        let want = match who {
+            "child" => kid.0.id(),
+            "parent" => me,
+            _ => 1,
+        };
+        let l = Listener::bind(PeerPolicy::SameUserAndProcess(want)).unwrap();
+        l.gate.open_window(Instant::now());
+        // SAFETY: a sockaddr_in that lives through the call.
+        let client = unsafe {
+            let mut a: libc::sockaddr_in = std::mem::zeroed();
+            a.sin_family = libc::AF_INET as libc::sa_family_t;
+            a.sin_port = l.addr().port().to_be();
+            a.sin_addr.s_addr = u32::from_ne_bytes([127, 0, 0, 1]);
+            let r = libc::connect(
+                fd,
+                (&a as *const libc::sockaddr_in).cast(),
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            );
+            assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+            TcpStream::from_raw_fd(fd)
+        };
+        let got = l.accepted().recv_timeout(if taken { 5 * SEC } else { SEC });
+        match (taken, got) {
+            (true, Ok(a)) => {
+                assert!(
+                    matches!(a.checked, Checked::Owner { pid: Some(p), .. } if p == want),
+                    "{who}: {:?}",
+                    a.checked
+                );
+            }
+            (true, Err(_)) => panic!(
+                "{who} (pid {want}) holds the socket: {:?}",
+                l.gate.refused()
+            ),
+            (false, Ok(_)) => panic!("{who}: a non-holder was taken"),
+            (false, Err(_)) => assert!(
+                l.gate
+                    .refused()
+                    .iter()
+                    .any(|r| matches!(r, Refused::Peer(_)))
+            ),
+        }
+        drop(client);
+    }
+}
+
+/// Review F7: the processes that listen on a port are all named; with more
+/// than one holder `listening_pid` does not guess.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_holder_of_a_listening_socket_is_named_and_the_first_is_never_assumed() {
+    use std::os::fd::AsRawFd;
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    assert_eq!(peer::listening_pids(port), vec![std::process::id()]);
+    assert_eq!(peer::listening_pid(port), Some(std::process::id()));
+    let kid = holder_of(l.as_raw_fd());
+    let mut want = vec![std::process::id(), kid.0.id()];
+    want.sort_unstable();
+    assert_eq!(peer::listening_pids(port), want);
+    assert_eq!(peer::listening_pid(port), None, "two holders: no guess");
+}

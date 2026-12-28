@@ -13,7 +13,14 @@
 //!   of that process's descriptors. (`SO_PEERCRED` is the Unix-socket
 //!   equivalent; the kernel does not give it for TCP.) A connection the
 //!   table does not show - it was gone already, or the other owner's - is
-//!   refused. If `/proc/net/tcp` cannot be read at all (a restricted
+//!   refused. The listener is an AF_INET socket on 127.0.0.1; a client that
+//!   connects to `::ffff:127.0.0.1` from an AF_INET6 socket (a dual-stack
+//!   program) shows up in `/proc/net/tcp6` with v4-mapped addresses, and is
+//!   looked up there when `/proc/net/tcp` has no row. (`::1` never reaches
+//!   the listener.) The process is named by `/proc/<pid>/fd`: with a pid
+//!   demanded, only that process's descriptors are read, and it passes when
+//!   it is **one of** the holders of the socket (a forked child may hold it
+//!   too). If `/proc/net/tcp` cannot be read at all (a restricted
 //!   container) the owner is unchecked, and that is said ([`Checked::Unchecked`]).
 //! - **macOS and Windows**: no owner check yet. A call
 //!   (`proc_pidfdinfo`, `GetExtendedTcpTable`) is the next step; until then
@@ -60,9 +67,20 @@ pub fn check(policy: PeerPolicy, local: SocketAddr, peer: SocketAddr) -> Verdict
 }
 
 /// The pid of the process that listens on 127.0.0.1:`port` (the adb server
-/// on its port), where the OS can say.
+/// on its port), where the OS can say. `None` when it cannot be told apart:
+/// no listener, or several processes hold the socket (use
+/// [`listening_pids`] and decide; never guess the first).
 pub fn listening_pid(port: u16) -> Option<u32> {
-    imp::listening_pid(port)
+    match listening_pids(port).as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    }
+}
+
+/// Every process (of this user) that holds the listening socket on
+/// 127.0.0.1:`port`, in pid order.
+pub fn listening_pids(port: u16) -> Vec<u32> {
+    imp::listening_pids(port)
 }
 
 #[cfg(target_os = "linux")]
@@ -102,6 +120,16 @@ mod imp {
         None
     }
 
+    /// The same address as `/proc/net/tcp6` writes a v4-mapped one
+    /// (`::ffff:a.b.c.d`).
+    fn hex6_mapped(a: Ipv4Addr, port: u16) -> String {
+        let o = a.octets();
+        format!(
+            "0000000000000000FFFF0000{:02X}{:02X}{:02X}{:02X}:{:04X}",
+            o[3], o[2], o[1], o[0], port
+        )
+    }
+
     fn v4(a: SocketAddr) -> Option<(Ipv4Addr, u16)> {
         match a.ip() {
             IpAddr::V4(v) => Some((v, a.port())),
@@ -113,53 +141,71 @@ mod imp {
         std::fs::metadata("/proc/self").ok().map(|m| m.uid())
     }
 
-    /// The process (of this user) that has the socket `inode` open.
-    pub(super) fn pid_of_inode(inode: u64) -> Option<u32> {
+    fn pids() -> Vec<u32> {
+        let mut v: Vec<u32> = std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse().ok()))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Whether process `pid` has the socket `inode` open (only its own
+    /// descriptors are read).
+    pub(super) fn holds(pid: u32, inode: u64) -> bool {
         let want = format!("socket:[{inode}]");
-        for e in std::fs::read_dir("/proc").ok()?.flatten() {
-            let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()) else {
-                continue;
-            };
-            let Ok(fds) = std::fs::read_dir(e.path().join("fd")) else {
-                continue;
-            };
-            for fd in fds.flatten() {
-                if std::fs::read_link(fd.path())
-                    .ok()
-                    .is_some_and(|l| l.as_os_str() == want.as_str())
-                {
-                    return Some(pid);
-                }
-            }
-        }
-        None
+        let Ok(fds) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+            return false;
+        };
+        fds.flatten().any(|fd| {
+            std::fs::read_link(fd.path())
+                .ok()
+                .is_some_and(|l| l.as_os_str() == want.as_str())
+        })
+    }
+
+    /// Every process (of this user: the others' descriptors are unreadable)
+    /// that has the socket `inode` open.
+    pub(super) fn holders(inode: u64) -> Vec<u32> {
+        pids().into_iter().filter(|p| holds(*p, inode)).collect()
     }
 
     pub fn check(policy: PeerPolicy, local: SocketAddr, peer: SocketAddr) -> Verdict {
         let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
             return Verdict::Allowed(Checked::Unchecked("/proc/net/tcp is not readable"));
         };
+        // (absent where IPv6 is off: then there is no v4-mapped client either)
+        let table6 = std::fs::read_to_string("/proc/net/tcp6").ok();
         let Some(me) = own_uid() else {
             return Verdict::Allowed(Checked::Unchecked("this process's uid is not readable"));
         };
-        judge(&table, policy, local, peer, me, &pid_of_inode)
+        judge(&table, table6.as_deref(), policy, local, peer, me, &holds)
     }
 
-    /// The decision, from the table's text, this process's uid and a lookup
-    /// of the process that has a socket inode open.
+    /// The decision, from the tables' text (`/proc/net/tcp`, and
+    /// `/proc/net/tcp6` where there is one), this process's uid and a lookup
+    /// of whether a process has a socket inode open.
     pub(super) fn judge(
         table: &str,
+        table6: Option<&str>,
         policy: PeerPolicy,
         local: SocketAddr,
         peer: SocketAddr,
         me: u32,
-        pid_of: &dyn Fn(u64) -> Option<u32>,
+        holds: &dyn Fn(u32, u64) -> bool,
     ) -> Verdict {
         let (Some((lip, lport)), Some((pip, pport))) = (v4(local), v4(peer)) else {
             return Verdict::Allowed(Checked::Unchecked("not an IPv4 connection"));
         };
         // (the connecting end: its local address is the peer's)
-        let Some(row) = find_row(table, &hex(pip, pport), &hex(lip, lport)) else {
+        let row = find_row(table, &hex(pip, pport), &hex(lip, lport)).or_else(|| {
+            // (a dual-stack client's socket is an AF_INET6 one: its rows are
+            // v4-mapped, in the other table)
+            find_row(table6?, &hex6_mapped(pip, pport), &hex6_mapped(lip, lport))
+        });
+        let Some(row) = row else {
             return Verdict::Denied("the connecting socket is not in the system's table".into());
         };
         if row.uid != me {
@@ -169,33 +215,39 @@ mod imp {
             ));
         }
         let pid = match policy {
-            PeerPolicy::SameUserAndProcess(want) => match pid_of(row.inode) {
-                Some(p) if p == want => Some(p),
-                Some(p) => {
-                    return Verdict::Denied(format!(
-                        "the connecting process is {p}, not the adb server ({want})"
-                    ));
-                }
-                None => {
-                    return Verdict::Denied("the connecting process is not known".into());
-                }
-            },
+            // (any holder being the adb server is fine: a forked child may
+            // share the descriptor, and which of them is "first" means nothing)
+            PeerPolicy::SameUserAndProcess(want) if holds(want, row.inode) => Some(want),
+            PeerPolicy::SameUserAndProcess(want) => {
+                return Verdict::Denied(format!(
+                    "the connecting socket is not held by the adb server ({want})"
+                ));
+            }
             _ => None,
         };
         Verdict::Allowed(Checked::Owner { uid: row.uid, pid })
     }
 
-    pub fn listening_pid(port: u16) -> Option<u32> {
-        let table = std::fs::read_to_string("/proc/net/tcp").ok()?;
+    pub fn listening_pids(port: u16) -> Vec<u32> {
+        let Ok(table) = std::fs::read_to_string("/proc/net/tcp") else {
+            return vec![];
+        };
         let local = hex(Ipv4Addr::LOCALHOST, port);
         let any = hex(Ipv4Addr::UNSPECIFIED, port);
+        let mut out = vec![];
         for line in table.lines().skip(1) {
             let f: Vec<&str> = line.split_whitespace().collect();
-            if f.len() >= 10 && (f[1] == local || f[1] == any) && f[3] == "0A" {
-                return pid_of_inode(f[9].parse().ok()?);
+            if f.len() >= 10
+                && (f[1] == local || f[1] == any)
+                && f[3] == "0A"
+                && let Ok(inode) = f[9].parse()
+            {
+                out.extend(holders(inode));
             }
         }
-        None
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     #[cfg(test)]
@@ -221,14 +273,30 @@ mod imp {
             let local = sa("127.0.0.1:15001");
             let peer = sa("127.0.0.1:50000");
             // (uid 1001 owns the connecting socket, inode 222)
-            let none = |_: u64| None;
-            let v = judge(TABLE, PeerPolicy::SameUser, local, peer, 1000, &none);
+            let nobody = |_: u32, _: u64| false;
+            let v = judge(
+                TABLE,
+                None,
+                PeerPolicy::SameUser,
+                local,
+                peer,
+                1000,
+                &nobody,
+            );
             assert!(
                 matches!(&v, Verdict::Denied(m) if m.contains("another user")),
                 "{v:?}"
             );
-            // the same user: allowed, and with a process demanded the inode's owner must match
-            let v = judge(TABLE, PeerPolicy::SameUser, local, peer, 1001, &none);
+            // the same user: allowed, and with a process demanded it must hold the inode
+            let v = judge(
+                TABLE,
+                None,
+                PeerPolicy::SameUser,
+                local,
+                peer,
+                1001,
+                &nobody,
+            );
             assert_eq!(
                 v,
                 Verdict::Allowed(Checked::Owner {
@@ -236,14 +304,15 @@ mod imp {
                     pid: None
                 })
             );
-            let pid = |i: u64| (i == 222).then_some(4242);
+            let holds = |p: u32, i: u64| i == 222 && p == 4242;
             let v = judge(
                 TABLE,
+                None,
                 PeerPolicy::SameUserAndProcess(4242),
                 local,
                 peer,
                 1001,
-                &pid,
+                &holds,
             );
             assert_eq!(
                 v,
@@ -254,35 +323,134 @@ mod imp {
             );
             let v = judge(
                 TABLE,
+                None,
                 PeerPolicy::SameUserAndProcess(7),
                 local,
                 peer,
                 1001,
-                &pid,
+                &holds,
             );
             assert!(
-                matches!(&v, Verdict::Denied(m) if m.contains("not the adb server")),
+                matches!(&v, Verdict::Denied(m) if m.contains("not held by the adb server")),
                 "{v:?}"
             );
             let v = judge(
                 TABLE,
+                None,
                 PeerPolicy::SameUserAndProcess(4242),
                 local,
                 peer,
                 1001,
-                &none,
+                &nobody,
             );
             assert!(matches!(v, Verdict::Denied(_)));
             // a connection the table does not show is refused
             let v = judge(
                 TABLE,
+                None,
                 PeerPolicy::SameUser,
                 local,
                 sa("127.0.0.1:50001"),
                 1001,
-                &none,
+                &nobody,
             );
             assert!(matches!(v, Verdict::Denied(_)));
+        }
+
+        #[test]
+        fn a_socket_held_by_several_processes_passes_when_any_is_the_adb_server() {
+            let local = sa("127.0.0.1:15001");
+            let peer = sa("127.0.0.1:50000");
+            // (inode 222 is held by 100 (a shell that forked), 4242 (the adb
+            // server) and 9000: the lowest pid is not the one wanted)
+            let holders = [100u32, 4242, 9000];
+            let holds = |p: u32, i: u64| i == 222 && holders.contains(&p);
+            for want in holders {
+                let v = judge(
+                    TABLE,
+                    None,
+                    PeerPolicy::SameUserAndProcess(want),
+                    local,
+                    peer,
+                    1001,
+                    &holds,
+                );
+                assert_eq!(
+                    v,
+                    Verdict::Allowed(Checked::Owner {
+                        uid: 1001,
+                        pid: Some(want)
+                    }),
+                    "holder {want}"
+                );
+            }
+            let v = judge(
+                TABLE,
+                None,
+                PeerPolicy::SameUserAndProcess(4243),
+                local,
+                peer,
+                1001,
+                &holds,
+            );
+            assert!(matches!(v, Verdict::Denied(_)), "a non-holder is denied");
+        }
+
+        const TABLE6: &str = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000FFFF00000100007F:C351 0000000000000000FFFF00000100007F:3A99 01 00000000:00000000 00:00000000 00000000  1001        0 333 1 0000000000000000 20 4 30 10 -1\n";
+
+        #[test]
+        fn a_dual_stack_client_is_found_in_the_v6_table() {
+            let local = sa("127.0.0.1:15001");
+            let peer = sa("127.0.0.1:50001");
+            let holds = |p: u32, i: u64| i == 333 && p == 4242;
+            // (the v4 table has no row for port 50001: the v6 one does)
+            let v = judge(
+                TABLE,
+                Some(TABLE6),
+                PeerPolicy::SameUser,
+                local,
+                peer,
+                1001,
+                &holds,
+            );
+            assert_eq!(
+                v,
+                Verdict::Allowed(Checked::Owner {
+                    uid: 1001,
+                    pid: None
+                })
+            );
+            let v = judge(
+                TABLE,
+                Some(TABLE6),
+                PeerPolicy::SameUserAndProcess(4242),
+                local,
+                peer,
+                1001,
+                &holds,
+            );
+            assert!(matches!(v, Verdict::Allowed(_)), "{v:?}");
+            // another user's v6 row is denied like a v4 one
+            let v = judge(
+                TABLE,
+                Some(TABLE6),
+                PeerPolicy::SameUser,
+                local,
+                peer,
+                1000,
+                &holds,
+            );
+            assert!(
+                matches!(&v, Verdict::Denied(m) if m.contains("another user")),
+                "{v:?}"
+            );
+            // no v6 table: not found, denied
+            let v = judge(TABLE, None, PeerPolicy::SameUser, local, peer, 1001, &holds);
+            assert!(matches!(v, Verdict::Denied(_)));
+            assert_eq!(
+                hex6_mapped(Ipv4Addr::LOCALHOST, 0x3a99),
+                "0000000000000000FFFF00000100007F:3A99"
+            );
         }
     }
 }
@@ -297,7 +465,7 @@ mod imp {
         ))
     }
 
-    pub fn listening_pid(_port: u16) -> Option<u32> {
-        None
+    pub fn listening_pids(_port: u16) -> Vec<u32> {
+        vec![]
     }
 }

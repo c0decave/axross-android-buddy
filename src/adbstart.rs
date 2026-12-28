@@ -319,6 +319,9 @@ pub fn restart_with_env(
 
 // gui-worker: only the Hub's thread (and tests) call it
 fn command(program: &Path, port: u16, envs: &[(&str, &str)]) -> Command {
+    if let Err(e) = buddy_fastboot::run::check_spawn(program) {
+        panic!("{e}");
+    }
     let mut c = Command::new(program);
     #[cfg(windows)]
     {

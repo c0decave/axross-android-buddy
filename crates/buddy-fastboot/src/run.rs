@@ -61,6 +61,15 @@ fn candidates(setting: Option<&Path>) -> Vec<PathBuf> {
 /// Homebrew and the usual home folders. Absolute paths only - never the
 /// current folder - so the one list serves every tool that runs one.
 pub fn tool_candidates(tool: &str, env_var: &str, setting: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = tool_candidates_all(tool, env_var, setting);
+    // (a test binary only ever looks at the tool a test made itself)
+    if real_tools_forbidden() {
+        out.retain(|p| under_temp(p));
+    }
+    out
+}
+
+fn tool_candidates_all(tool: &str, env_var: &str, setting: Option<&Path>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(s) = setting {
         out.push(s.to_path_buf());
@@ -102,7 +111,123 @@ pub fn tool_candidates(tool: &str, env_var: &str, setting: Option<&Path>) -> Vec
     out
 }
 
+/// Test hygiene (review net-11 R11-1): a test binary built by cargo (it
+/// is named by cargo's test layout) never runs a program of this machine's - a
+/// real `adb` starts a server that outlives the test, a real `fastboot`
+/// talks to a real phone. Only a program under the temporary folder (the
+/// fake one a test wrote) may run; looking for a tool finds no other.
+/// A program that is not is a violation: the run panics, it is counted,
+/// and the test binary exits non-zero at its end even if a worker thread
+/// swallowed the panic. The shipped program is never named so.
+pub fn real_tools_forbidden() -> bool {
+    static FORBIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORBIDDEN.get_or_init(|| {
+        let in_deps = std::env::current_exe()
+            .ok()
+            .is_some_and(|e| is_cargo_test_binary(&e));
+        if in_deps {
+            #[cfg(unix)]
+            // SAFETY: registers a plain function
+            unsafe {
+                libc::atexit(at_exit_check)
+            };
+        }
+        in_deps
+    })
+}
+
+/// A program cargo built for `cargo test` / `bench`: in a `deps` folder, or
+/// (the newer build layout) named `<name>-<16 hex digits>`.
+pub fn is_cargo_test_binary(exe: &Path) -> bool {
+    let in_deps = exe
+        .parent()
+        .and_then(|d| d.file_name())
+        .is_some_and(|n| n == "deps");
+    let hashed = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.rsplit_once('-'))
+        .is_some_and(|(stem, h)| {
+            !stem.is_empty() && h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit())
+        });
+    in_deps || hashed
+}
+
+fn under_temp(p: &Path) -> bool {
+    let t = std::env::temp_dir();
+    let canon = |x: &Path| x.canonicalize().unwrap_or_else(|_| x.to_path_buf());
+    p.starts_with(&t) || canon(p).starts_with(canon(&t))
+}
+
+static VIOLATIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Whether `program` may be run now: `Err` names why not (and counts it).
+pub fn check_spawn(program: &Path) -> std::result::Result<(), String> {
+    if real_tools_forbidden() && !under_temp(program) {
+        VIOLATIONS.fetch_add(1, Ordering::SeqCst);
+        return Err(format!(
+            "a test ran a program of this machine's ({}): point BUDDY_ADB / BUDDY_FASTBOOT at a fake under the temporary folder",
+            program.display()
+        ));
+    }
+    Ok(())
+}
+
+/// How many forbidden runs were asked for in this process.
+pub fn violations() -> u32 {
+    VIOLATIONS.load(Ordering::SeqCst)
+}
+
+/// [`violations`], counted again from zero (the test of the guard itself
+/// asks for a forbidden run on purpose and takes it back).
+pub fn take_violations() -> u32 {
+    VIOLATIONS.swap(0, Ordering::SeqCst)
+}
+
+#[cfg(unix)]
+extern "C" fn at_exit_check() {
+    let mut bad = violations() > 0;
+    if bad {
+        eprintln!("buddy test guard: a test asked to run a real adb/fastboot");
+    }
+    // (no adb program may still be a child of this test binary)
+    let me = std::process::id();
+    if let Ok(dir) = fs::read_dir("/proc") {
+        for e in dir.flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(e.path().join("stat")) else {
+                continue;
+            };
+            // pid (comm) state ppid ...
+            let Some(rest) = stat.rsplit_once(')').map(|x| x.1) else {
+                continue;
+            };
+            let ppid = rest.split_whitespace().nth(1).and_then(|s| s.parse::<u32>().ok());
+            let comm = stat
+                .split_once('(')
+                .and_then(|x| x.1.rsplit_once(')'))
+                .map(|x| x.0)
+                .unwrap_or("");
+            if ppid == Some(me) && (comm.starts_with("adb") || comm.starts_with("fastboot")) {
+                eprintln!("buddy test guard: child {pid} ({comm}) outlived the test binary");
+                // SAFETY: a signal to a process of this binary's making
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                bad = true;
+            }
+        }
+    }
+    if bad {
+        // SAFETY: ends the process at once with a failing code
+        unsafe { libc::_exit(86) };
+    }
+}
+
 pub(crate) fn command(program: &Path) -> Command {
+    if let Err(e) = check_spawn(program) {
+        panic!("{e}");
+    }
     let mut c = Command::new(program);
     c.stdin(Stdio::null());
     #[cfg(unix)]

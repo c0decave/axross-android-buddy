@@ -89,14 +89,15 @@ fn until(
     while !done(h) {
         assert!(
             t.elapsed() < Duration::from_secs(25),
-            "not within 25 s: {what}\ndoctor: {:?}\nstatus: {:?}",
+            "not within 25 s: {what}\ndoctor: {:?}\nstatus: {:?}\nnote: {:?}",
             app(h)
                 .wifi
                 .doctor
                 .diagnosis
                 .as_ref()
                 .map(|d| (&d.cause, &d.headline)),
-            app(h).wifi.status
+            app(h).wifi.status,
+            app(h).wifi.doctor.note
         );
         step(h);
     }
@@ -508,7 +509,7 @@ fn mdns_that_does_not_work_offers_both_backends_and_the_address() {
             .doctor
             .note
             .as_deref()
-            .is_some_and(|n| n.contains("adb start-server") || n.contains("runs again"))
+            .is_some_and(|n| n.contains("the adb program was not found"))
     });
     // the address typed by hand is the way without mDNS
     h.get_by_role_and_label(
@@ -557,8 +558,13 @@ fn a_dead_adb_server_is_diagnosed_and_retried_with_growing_pauses() {
             .doctor
             .note
             .as_deref()
-            .is_some_and(|n| n.contains("adb start-server"))
+            .is_some_and(|n| n.contains("the adb program was not found"))
     });
+    // (the word says what to run, and no adb of this machine started)
+    let note = app(&h).wifi.doctor.note.clone().unwrap();
+    assert!(note.contains("adb start-server"), "{note}");
+    assert!(!note.contains("runs again"), "{note}");
+    assert_eq!(buddy_fastboot::run::violations(), 0);
 }
 
 #[test]

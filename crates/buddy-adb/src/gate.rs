@@ -30,6 +30,9 @@ pub struct Item {
     pub why: &'static str,
 }
 
+/// The most transports the table holds (more stay closed, and are logged).
+const MAX_ENTRIES: usize = 256;
+
 /// The pre-answer allow-list. [`classify`] decides by the same indices;
 /// docs/PHONE-NETWORK.md prints this table (a test keeps them equal).
 pub const ALLOWED: &[Item] = &[
@@ -95,8 +98,13 @@ pub fn new_owner() -> Owner {
 pub fn set_for(owner: Owner, serial: &str, open: bool) {
     with(|m| {
         let k = (owner, serial.to_owned());
-        if m.len() < 256 || m.contains_key(&k) {
+        if m.len() < MAX_ENTRIES || m.contains_key(&k) {
             m.insert(k, open);
+        } else {
+            // (safe: a transport with no entry is closed if it is a
+            // network one - but a phone that is never opened is not found
+            // by looking at the screen: say it)
+            log::warn!("the gate's table is full ({MAX_ENTRIES}): a new transport stays closed");
         }
     });
 }

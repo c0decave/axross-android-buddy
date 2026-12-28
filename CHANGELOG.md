@@ -7,6 +7,28 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Network mode, review round 9 (one gate for every way in, what the paired key opens, the companion's install behind the question)
+
+- **A drop is held by the question (R9-1):** a file dropped on the window while a phone's connection card is up is not
+  taken on any tab (it said an APK was installed over plaintext before); every way into an action - drops, background
+  reads, confirmed dialogs, the companion's updates, the command box, the command line - goes through one gate, and a
+  source scan keeps a new entry point from skipping it.
+- **What the paired key opens (R9-2):** over a plaintext link, once the companion's key is paired, Messages and the
+  Companion tab open without "Continue anyway" (their sessions refuse a peer that cannot prove the key); the adb pages
+  keep the card, say the key is paired and offer no second pairing. State model in docs/PHONE-NETWORK.md.
+- **Messages and Companion carry the "Over adb" mark (R9-3):** the Google Messages read is shut with the question and
+  marked next to its own button.
+- **The companion's install waits for the answer (R9-4):** install, update, uninstall and grants over a link that is not
+  accepted say why (a swapped APK), name the cable or the phone itself, and offer an explicit second button; after an
+  install the APK on the phone is read back against the pinned digest and signing certificate.
+- **The adb server's `usb:` field is the proof of a cable (R8-1 refined):** a phone whose own serial holds a colon, on
+  a cable, no longer asks; no network name passes as a cable.
+- **The wording test is an allow-list (R9-6):** a sentence about adb that claims encryption, security, privacy,
+  authentication or the like is an overclaim unless it is one of the exactly approved sentences; format!/concat! pieces,
+  catalogs and crate READMEs are scanned too.
+- **The test lock (R9-7/R8-8):** writing a process-wide test override needs the exclusive turn; a shared holder panics.
+- **Sub-views at the least window (R9-9)** are a permanent test.
+
 ### Network mode, review round 8 (no cable by name, a way to the encrypted channel, honest words, layout at 125 % and 150 %)
 
 - **A host name is no cable (R8-1):** a transport listed as `phone.lan:5555`, `localhost:5555` or `[fe80::1%gone]:5555`

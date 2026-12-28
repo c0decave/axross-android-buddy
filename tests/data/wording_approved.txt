@@ -1,0 +1,100 @@
+# Sentences about adb (or Wireless debugging, TLS, tcpip) that name a protection - encrypted, secure,
+# safe, private, protected, authenticated, verified, trusted, sealed - and are APPROVED, word for word
+# (tests/wording.rs, review net-9 R9-6). One sentence per line, lower case, punctuation and brackets
+# removed, as the test normalises text. A sentence is on this list only when it is TRUE: it denies a claim
+# ("not encrypted", "buddy cannot confirm"), says "designed to be" (an intent), recommends a cable, quotes
+# a wrong sentence to say it was wrong, concerns the companion's own channel, or is about something else
+# (TLS to GitHub, a private DNS). No word makes a sentence honest by being in it: change one word of an
+# approved sentence and it needs a new line here, reviewed.
+a cable wireless debugging or any connection works the number is what protects the pairing
+a network transport is marked wireless debugging like only when its service name or the server's mdns says so a mark not a proof of encryption see round 7 and plaintext otherwise
+a proxy from all proxy https proxy or http proxy is used it is asked only for a connect to those hosts tls stays end to end
+a proxy that intercepts tls with a certificate of its own makes the download fail and the pinned sha 256 protects the apk anyway
+a sealed stream service inside the companion channel which is already sealed per frame and already an adb stream through the server
+a sentence about adb that claims encryption security privacy authentication or the like is an overclaim unless it is one of the exactly approved sentences
+a transport listed as phone.lan:5555 localhost:5555 or fe80::1%gone :5555 an adb connect made in a terminal is a network transport by its shape anything with a colon a bracket or a zone plaintext unless proven otherwise and asks before every private tab
+adb connection encryption not confirmed
+adb tcpip allowed for this phone not encrypted
+adb tcpip is not encrypted and the phone does not prove itself
+adb tcpip is not encrypted and the phone does not prove itself to this computer
+adb tcpip not encrypted is not used here
+adb tcpip not encrypted needs this phone's own opt in first
+allow adb tcpip for this phone not encrypted
+an adb connection announced as wireless debugging that nothing has verified asks too is this your phone
+android 11 and newer have wireless debugging designed to be encrypted
+buddy cannot confirm that the adb connection is encrypted
+buddy cannot confirm that this adb connection is encrypted
+buddy cannot confirm this adb connection is encrypted and nothing shows who answered
+buddy no longer calls any adb transport encrypted a wireless debugging connection is designed to be encrypted but buddy cannot confirm it
+buddy would classify the relay's own 127.0.0.1:n as sealed it made the listener and mark its pages over adb inside the companion's sealed channel
+encryption still not confirmed see below when this program's own probe of its address gets the tls upgrade stls as the adb server reads it a plaintext port answers auth or when its name is the server's own mdns form it makes that only by connecting to an instance it knows from pairing
+every page that still runs over adb on a network connection carries the mark over adb encryption not confirmed also after the companion proved its key because that key secures the companion's channel and not adb docs phone network.md which channel carries a page
+everything in the adb only row above rides on an adb connection buddy cannot confirm as encrypted
+going on over this adb connection is possible and then it is neither verified nor confirmed encrypted
+i understand that this phone's adb will not be encrypted
+installing updating removing or granting permissions to the companion goes over adb which is not encrypted here
+it does not report whether it is encrypted and who answered is checked by the connect not by tls
+it says adb connection encryption not confirmed or not encrypted
+network mode review round 2 the secure channel tls first the connection doctor
+no adb transport is called encrypted r7 1
+no string security.md readme or doc never says an adb connection wireless debugging included is encrypted safe or verified
+once the companion proved its key files shell apps backup logcat and the other tabs that still run over adb carry the mark over adb encryption not confirmed with a tooltip next steps and docs
+or connect by cable nothing to encrypt or put the phone on wi fi and use wireless debugging designed to be encrypted
+or put the phone on wi fi and use wireless debugging designed to be encrypted
+over a connection that is not encrypted adb tcpip or an ip:port nothing shows to be wireless debugging the companion's token is handed over in the clear am startservice es token crosses the adb connection so the handshake proves only that a peer saw the token
+over adb encryption not confirmed
+over raw adb shell input this is no boundary against the adb host itself the companion's docs security.md says so
+pair the companion's key companion tab for the pages that use its encrypted and verified channel and use a cable for what only adb carries files the shell backups installs
+reached with adb tcpip not encrypted
+security.md lists what the settings file holds and what wi fi adb and a foreign adb server mean
+security.md no longer says the companion's protocol authenticates on adb tcpip
+security.md#the adb fast mode
+so an adb transport is labelled adb connection encryption not confirmed header marks
+starting the helper needs one adb command line and over unprotected adb that start the command the jar's push is itself a tamper point
+tcp but adb connect ip:port lists ip:port whether the port is wireless debugging's designed to be encrypted upgraded inside the transport invisible in the list or adb tcpip's plaintext
+the adb program does not report whether that connection is encrypted and does not insist on it so buddy cannot confirm it even when the companion has proved its key that key secures the companion's own channel not adb
+the adb protocol shell sync helper sockets installs pty bug report then runs end to end between the adb server and adbd inside the sealed stream
+the adb server does not report whether its connection is tls so buddy cannot confirm that it is encrypted and whether it is your phone is a separate question
+the adb server reports no tls state and does not insist on it so a wireless debugging connection is shown as adb connection encryption not confirmed
+the adb server starts by itself when none runs adb start server on the configured port from platform tools found in safe places or the path you choose
+the architecture the adb layer the companion protocol extension the security model freeze safety and the phase plan
+the companion's pinned key keystore ecdsa on the phone one key per installation here a number on both screens at pairing over a cable or tls an authenticated ecdh exchange and aes 256 gcm sealed frames on every later session
+the companion's token alone proves nothing on a plaintext connection am startservice es token crosses it in the clear which is why the older sentence the companion's protocol authenticates was wrong for adb tcpip
+the design must start the helper once over a channel that is trusted a cable or wireless debugging the user chose and keep it until the phone restarts or ship it inside the companion and have the companion check its hash before it accepts the key
+the host adb never insists on tls and reports no tls state so this program never calls an adb transport encrypted
+the key secures the companion's channel not adb
+the live view's phone screen off off by default docs screen.md runs axross adb display a small helper from the companion's release with app process as the shell from the installed companion's apk where that is a trusted release else as its jar see helpers run from the companion's apk below
+the mark over adb encryption not confirmed on the page with a tooltip and the next step
+the messages tab's sealed word is its own session's and what it still does over adb the google messages database open on the phone and the other files pane are held by the same question in the workers too
+the older adb tcpip not encrypted is a last resort never chosen by this program on its own at connect or at reconnect while tls can run
+the phone also takes adb connections on port 5555 from the whole network until it restarts allow only your own computer use trusted networks prefer a cable or wireless debugging designed to be encrypted
+the phone's sockets proc net over adb with their apps the active network vpn and private dns
+the program never calls an adb transport encrypted
+the switches are consent shown on the phone not a boundary against the adb host which can tap them companion docs security.md
+this phone was reached with adb tcpip not encrypted and is not connected again by itself
+this phone was reached with adb tcpip not encrypted and is not connected again by itself {} or click connect to use the old way once wireless debugging can run here and it is the way known phones → the phone's row says how the old way needs your opt in for this phone first known phones
+this phone's connection is not encrypted adb tcpip or an address nothing shows to be wireless debugging
+tls runs end to end through it checked against the root certificates built into the program
+tls to github runs end to end through the tunnel and is checked against the root certificates compiled into the program mozilla's webpki roots not the system's
+use a cable for anything private wireless debugging is designed to be encrypted
+use a cable for those a cable needs no encryption or put the phone on wi fi and use wireless debugging designed to be encrypted
+use adb tcpip not encrypted
+verified for an adb transport the identity check of a remembered phone serial and android id protects against a device pretending to be the phone not against a listener
+what it shows or sends goes over the adb connection whose encryption buddy cannot confirm
+what this page does over adb and every adb page of this phone then goes over a connection that is not confirmed encrypted
+what this page shows or sends goes over the adb connection whose encryption buddy cannot confirm
+when the phone is a client of a trusted wi fi adbd listens on inaddr any daemon adb wifi.cpp https
+whether the adb server's own connection is tls cannot be read review net 6 r6 4
+which link this phone is on whether wireless debugging designed to be encrypted
+wireless debugging designed to be encrypted
+wireless debugging is designed to encrypt and the phone checks this computer's certificate pinned at pairing
+wireless debugging qr code or pairing code is designed to be encrypted buddy cannot confirm it
+wireless debugging qr code or pairing code is designed to be encrypted buddy cannot confirm it and is the way
+with real phone work on android 8 to 15 for the helper bridge the pty flow control on a slow bluetooth link backup and restore semantics adb backup is gone from android 12 so a backup over a sealed stream is a different feature and this repository's own practice of ten review and fix rounds per feature the full per feature stream is 16 to 24 person weeks
+with the service available buddy refuses plain adb for private pages unless the user answers the card and says so over adb when it is the only path never silently
+{basis} the adb connection is not confirmed to be encrypted the adb server does not report it and it is not known to be your phone
+{plain refused}this address speaks plain adb adb tcpip and the phone is android {} it has wireless debugging designed to be encrypted
+{sdk unknown}this address speaks plain adb adb tcpip not encrypted and the phone's android version could not be read so it is not known whether wireless debugging exists on it
+{t} is an adb tcpip port not encrypted not wireless debugging's
+{what} runs over adb which is not encrypted here
+{what} would go over a connection that is not encrypted adb tcpip or an address nothing shows to be wireless debugging

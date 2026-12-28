@@ -128,7 +128,7 @@ pub fn verified_word(verified: bool) -> &'static str {
 }
 
 /// The hover text of the "not encrypted" mark.
-pub const PLAIN_HOVER: &str = "This connection is not encrypted: anyone on the network path can read what goes over it (files, messages, typed text, the screen, an unlock PIN) and can change it or pretend to be the phone. Use Wireless debugging (pairing) or a cable for anything private.";
+pub const PLAIN_HOVER: &str = "This connection is not encrypted: anyone on the network path can read what goes over it (files, messages, typed text, the screen, an unlock PIN) and can change it or pretend to be the phone. Use a cable for anything private (Wireless debugging is designed to be encrypted; buddy cannot confirm it).";
 
 /// The title of the card shown in place of a tab that carries private data
 /// over a plaintext connection.

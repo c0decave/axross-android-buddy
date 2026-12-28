@@ -506,7 +506,7 @@ Two sources, chosen for safety (decision D5 in section 14):
   forwarded **from the phone** to the network's own DNS server (from `LinkProperties` of the
   underlying network) through a `protect()`ed UDP socket. The answer goes back into the TUN.
   Nothing is routed off the phone in any other way, and nothing is sent to the PC except over
-  the authenticated ADB session.
+  the ADB session.
 - Events to the client: `net.dns.query {time, uid, package, qname, qtype, rcode, answers}`. The
   uid comes from `ConnectivityManager.getConnectionOwnerUid` (API 29+).
 - **Why a separate APK** (`axross-android-companion-dns`): forwarding needs the `INTERNET`

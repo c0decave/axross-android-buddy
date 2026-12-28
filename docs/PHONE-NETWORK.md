@@ -110,9 +110,7 @@ What it says:
   connection says "not encrypted" in every header and list, and the tabs that carry private data - the
   screen and typing, Messages, Files, Backup, Apps and installs, the shell, Logcat, the modem, Companion,
   **and** the bug report and quick switches (Tools), Network, Device info and Health - ask once per phone and
-  session before they open. An adb connection announced as Wireless debugging that nothing has verified asks too ("Is this your phone? Not known to be encrypted"): the host adb never insists on TLS and reports no TLS state, so this program never calls an adb transport encrypted. Messages go through the companion's sealed channel without asking once its key is paired - but
-  what the tab still does over ADB itself (reading Google Messages' database, opening a conversation on the
-  phone) is held by the same question, in the workers too (`linkgate`), and so is the other pane of Files.
+  session before they open. An adb connection announced as Wireless debugging that nothing has verified asks too ("Is this your phone? Not known to be encrypted"): the host adb never insists on TLS and reports no TLS state, so this program never calls an adb transport encrypted. Messages and the Companion tab open without asking once the companion's key is paired for the phone (the companion's sessions refuse a peer that cannot prove it), and the adb part of those pages - Google Messages' database, opening a conversation on the phone, the companion's install, update and permission grants - is held by the same question, in the workers too (`linkgate`), as is the other pane of Files. A file dropped on the window is held by it as well.
   Everything sent over plaintext (files, typed text, an unlock PIN) can be read on the network. Bluetooth
   tethering is a link between your computer and the phone only; a hotspot is shared with whoever has its
   password. The unlock dialog asks before a PIN goes over it.
@@ -417,14 +415,32 @@ Over a network connection (not a cable) a page's data goes over one of two chann
 
 | Channel | Pages | What the window shows |
 |---|---|---|
-| The companion's sealed channel (encrypted and verified after the key is paired and has proved itself) | Companion, Messages, the live view's companion stream, typed text through the companion | nothing extra: this is the one claim buddy makes |
 | adb only | Files, Shell, Apps, Backup, Logcat, Device info, Network, Certificates, Health, Quick tools, Modem/AT | the mark **Over adb (encryption not confirmed)** on the page, with a tooltip and the next step |
-| Both | Screen: the companion's stream is sealed; the adb fast mode, the helper jars and the unlock PIN's `input` go over adb | the same mark, with a line saying which part is which |
+| Both | Screen: the companion's stream goes through the companion; the adb fast mode, the helper jars, the keys and the unlock PIN's `input` go over adb. Messages: the conversations go through the companion; Google Messages' database (RCS) and opening a chat on the phone go over adb. Companion: pairing and the switches go through the companion; install, update, uninstall and the permission grants go over adb | the same mark, with a line saying which part is which; the mark sits next to the RCS button itself |
 
-The mark stays after the companion proved its key: the key secures the companion's channel, not adb. Over a plaintext
-link (adb `tcpip`, Android 10 and older, the usual Bluetooth-network case) the card in front of a private page leads
-with **Pair the companion's key**, and the Companion tab stays open behind no card, so the encrypted channel is
-reachable without "Continue anyway".
+The mark stays after the companion's key is paired: the key secures the companion's channel, not adb.
+
+**The state model (net-9).**
+
+- *The adb question* (the card) is answered per phone and per session, by the user alone. Nothing the companion does
+  answers it. Until it is answered, no adb action runs: not from the page, not from a drop on the window, not from a
+  timer, not from a confirmed dialog, not from the companion's install or update (`Session::acting`, `linkgate`; a
+  source scan, `tests/entry_points.rs`, lists every way into an action).
+- *The companion's key* is **paired** when it is pinned for the phone the transport is believed to be, and **proved**
+  while a companion session on the transport has proved it. Paired is enough to open the pages that go through the
+  companion's own channel: **Messages and the Companion tab**. Their sessions refuse a peer that cannot prove the key,
+  so the page being open gives a stranger nothing. Their adb part stays shut and says so, with a button that answers
+  the question explicitly ("Allow adb here (this phone, this session; in the clear)").
+- *Everything else* - the live view included, because its fast mode, helpers, keys and screenshots ride on adb -
+  keeps the card until the question is answered; the card says the key is paired and offers no second pairing.
+- *The companion's install, update, uninstall and grants* cross adb and are shut like the rest: an attacker on the link
+  could swap the APK, and anything that checks it afterwards crosses the same link. The Companion tab says so and names
+  the cable or the phone itself (F-Droid, the GitHub release) as the way; "Install or change over this link anyway"
+  is the explicit second way. After an install the APK on the phone is read back: its digest must be the one that was
+  sent and its signing certificate the companion's pinned one, or the install is refused with the next step.
+- *What is a cable:* the adb server's own `usb:` field of `host:devices-l`. A listed transport with it is a cable
+  (also a phone whose own serial holds a colon); a listed transport without it, and not an emulator, is a network
+  transport whatever its name looks like. A transport the list does not mention is judged by its shape, as before.
 
 ## Planned: private features over the companion channel
 
@@ -444,8 +460,12 @@ adb stream through the server). Buddy opens named streams through it instead of 
 `pm`, `input`). The helper jars already run as the shell uid (started with `app_process`). The plan: the companion
 hands the helper a fresh session key over a local socket on the phone (never over the network), and the helper serves
 the sealed streams to the companion's channel. What crosses the network is only sealed frames. Starting the helper
-needs one adb command line, which is public code and carries no secret; a rogue answering at the address that starts a
-different helper gets no session key and is refused by the companion, so buddy never uses it.
+needs one adb command line - and over unprotected adb that start (the command, the jar's push) is itself a tamper
+point: an attacker in the middle can rewrite it and run code as the shell user on the real phone, which the companion
+cannot tell from the genuine helper (the same uid). "A rogue gets no session key" covers a rogue at the address, not a
+man in the middle of the start. The design must start the helper once over a channel that is trusted (a cable, or
+Wireless debugging the user chose) and keep it until the phone restarts, or ship it inside the companion and have the
+companion check its hash before it accepts the key.
 
 **Protocol sketch.** Frames inside the existing sealed session: `OPEN(stream, kind, args)`, `DATA(stream, bytes)`,
 `WINDOW(stream, credits)` (flow control, so a slow Bluetooth link does not stall other streams), `EXIT(stream, code)`,
@@ -459,11 +479,29 @@ on this computer (a loopback component the user started); sizes and timing of fr
 going on). Downgrade: with the service available buddy refuses plain adb for private pages unless the user answers the
 card, and says so ("Over adb") when it is the only path - never silently.
 
-**Effort.** About 12 person-weeks for one engineer (range 10 to 15): the stream service and flow control in the
-companion and in buddy (2), `exec`/`shell` with the helper bridge and the PTY (3), `sync` for Files, backup and
-Fetch APK (3), the helper sockets for the screen, camera and HID (2), the fakes, chaos and slow-link tests and the
-phone's policy screen (1 to 2), and two review rounds (1 to 2). It needs real-phone work on Android 8 to 15 for the
-helper bridge, which this repository cannot do without a phone.
+**Effort.** The estimate above (12 person-weeks) was optimistic. With real-phone work on Android 8 to 15 for the
+helper bridge, the PTY, flow control on a slow Bluetooth link, backup and restore semantics (`adb backup` is gone from
+Android 12, so a "backup" over a sealed stream is a different feature) and this repository's own practice of ten
+review and fix rounds per feature, the full per-feature stream is **16 to 24 person-weeks**. It needs real-phone work
+that this repository cannot do without a phone. Two more points of the design: a `shell` kind makes a stolen pinned
+key equal to a remote shell, so every kind that reaches the phone's files or installs (not `shell` alone) asks on the
+phone per paired computer; and the companion's channel becomes the single point of availability - when the OS battery
+manager kills the companion the window must say so with a next step, never fall back silently.
+
+**A cheaper path to the same end (reviewer's proposal, not built).** A sealed loopback relay instead of
+re-implementing the services: the companion (already sealed, per frame, with the pinned key) gets one service
+`relay.connect(port)` that opens a TCP connection from the phone to `127.0.0.1:<port>` on the phone and pipes the bytes
+through the sealed channel; buddy listens on a loopback port of its own, pipes it into the channel and runs
+`adb connect 127.0.0.1:N`. The adb protocol (shell, sync, helper sockets, installs, PTY, bug report) then runs end to
+end between the adb server and adbd *inside* the sealed stream: every feature unchanged, and the helper start, the
+jar push and the install protected too (which closes the tamper point above for everything after the relay is up).
+adbd's own key authorisation still applies. The relay needs adbd to listen on TCP, which is true on exactly the
+plaintext (`adb tcpip`) and Wireless debugging links it is for; whether an app can reach adbd on loopback on Android 8
+to 15 is **one real-phone check** that must come first. buddy would classify the relay's own `127.0.0.1:N` as sealed
+(it made the listener) and mark its pages "Over adb, inside the companion's sealed channel"; the phone's real address
+keeps the card. Estimate: **3 to 5 person-weeks** (the companion service and the relay 2, classification, gate and UI
+1, chaos, slow-link and reconnect tests with the fakes 1, the real-phone check days). Recommendation: build the relay
+first, and do not start the per-feature service until a real phone shows the relay cannot reach adbd.
 
 ## Not verified on real hardware
 

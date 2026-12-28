@@ -295,7 +295,7 @@ impl Msg {
             | Msg::FetchRefused(t)
             | Msg::InputNeeded(t)
             | Msg::UsbOnly(t) => t.clone(),
-            Msg::PhoneWaitsForAnswer => "This phone waits for your answer about its connection: no private data is read from it or sent to it until you give it. Only what the card itself needs goes over first (who the phone is, its model and Android version, a speed test, the companion's own checks); the list is in docs/PHONE-NETWORK.md.".into(),
+            Msg::PhoneWaitsForAnswer => "This phone waits for your answer about its connection: no files, messages, settings or screen are read from it or sent to it until you give it. Before that, these cross the link in the clear, readable by anyone on it: the phone's serial number, Android ID, build fingerprint, model and Android version, a speed test, and the companion's own checks. The card needs them to say which phone this is; the full list is in docs/PHONE-NETWORK.md.".into(),
             Msg::PhoneOpening => "The phone is being opened.".into(),
             Msg::OverAdb { .. } => crate::linksec::OVER_ADB_MARK.into(),
             Msg::PhoneGone { wireless: true } => "The phone is disconnected: its pages come back when it is connected again (a phone on Wi-Fi, Bluetooth or a hotspot does not come back by itself).".into(),

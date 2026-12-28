@@ -39,22 +39,22 @@ pub const ALLOWED: &[Item] = &[
     },
     Item {
         what: "`getprop ro.serialno`, `getprop ro.build.fingerprint`, the phone's boot id (`/proc/sys/kernel/random/boot_id`)",
-        why: "who the phone is: the card asks \"is this the phone you meant?\" and a later action checks it is still the same phone",
+        why: "who the phone is: the card asks \"is this the phone you meant?\" and a later action checks it is still the same phone. The serial number is the hardware's own number, the fingerprint names the exact Android build and the boot id changes at each start: a listener on the link reads all three",
     },
     Item {
         what: "`settings get secure android_id`",
-        why: "tells two phones with one serial apart and proves a known phone again; only a hash of it is kept",
+        why: "tells two phones with one serial apart and proves a known phone again. This computer keeps only a hash of it, but the Android ID itself crosses the link as it is: a listener on the link learns it, so this check tells look-alikes apart and is no proof against someone who listened before",
     },
     Item {
         what: "`getprop` of the model, manufacturer, device name, Android release and SDK level",
         why: "the card names the phone and the Android version the advice depends on",
     },
     Item {
-        what: "`head -c <n> /dev/zero` (test bytes, nothing of the phone's)",
+        what: "`head -c <n> /dev/zero` (test bytes, nothing of the phone's; at most 4 MiB)",
         why: "the link measurement: whether the link is fast enough for the live view",
     },
     Item {
-        what: "the companion's own package: `pm path`, `sha256sum` of its APK, `dumpsys package` of it, `am get-current-user`",
+        what: "the companion's own package: `pm path`, `sha256sum` of its APK (the one file under `/data/app/` that `pm path` names for it), `dumpsys package` of it, `am get-current-user`",
         why: "the Companion tab and Messages find and check the companion before they start it; they say only whether it is installed and which build",
     },
     Item {
@@ -280,6 +280,10 @@ pub const COMPANION_PACKAGES: &[&str] = &[
     "io.github.c0decave.axross.companion.debug",
 ];
 
+/// The most the link test may ask for before the answer (it asks for a
+/// quarter of a MiB).
+pub const MAX_PROBE_BYTES: u32 = 4 * 1024 * 1024;
+
 const COMPANION_CLASSES: &[&str] = &[
     "CompanionService",
     "ShellStartActivity",
@@ -287,12 +291,35 @@ const COMPANION_CLASSES: &[&str] = &[
     "ClipboardReadActivity",
 ];
 
+/// The one file `sha256sum` may read before the answer: the companion's own
+/// APK where the package manager keeps it - `/data/app/<pkg>-<x>/base.apk`
+/// or, since Android 11, `/data/app/~~<x>/<pkg>-<y>/base.apk`, with `<pkg>`
+/// one of [`COMPANION_PACKAGES`] (what `pm path` says for it); never a
+/// file of anyone else's, nor another app's `base.apk`.
 fn is_apk_path(p: &str) -> bool {
-    p.starts_with('/')
-        && p.ends_with("/base.apk")
-        && !p.contains("..")
-        && p.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"/_-.=~".contains(&c))
+    let plain = |c: &str| {
+        !c.is_empty()
+            && c != ".."
+            && c.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-.=".contains(&b))
+    };
+    let Some(rest) = p.strip_prefix("/data/app/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (random, dir, file) = match parts.as_slice() {
+        [dir, file] => (None, *dir, *file),
+        [random, dir, file] => (Some(*random), *dir, *file),
+        _ => return false,
+    };
+    file == "base.apk"
+        && random.is_none_or(|r| r.strip_prefix("~~").is_some_and(plain))
+        && plain(dir)
+        && COMPANION_PACKAGES.iter().any(|pkg| {
+            dir.strip_prefix(pkg)
+                .and_then(|r| r.strip_prefix('-'))
+                .is_some_and(|x| !x.is_empty())
+        })
 }
 
 fn companion_component(c: &str) -> bool {
@@ -324,7 +351,10 @@ fn segment(w: &[&str]) -> Option<usize> {
         ["settings", "get", "secure", "android_id"] => Some(2),
         ["getprop", k] if PROPS.contains(k) => Some(3),
         ["head", "-c", n, "/dev/zero"]
-            if !n.is_empty() && n.len() <= 8 && n.bytes().all(|c| c.is_ascii_digit()) =>
+            if !n.is_empty()
+                && n.len() <= 8
+                && n.bytes().all(|c| c.is_ascii_digit())
+                && n.parse::<u32>().is_ok_and(|n| n <= MAX_PROBE_BYTES) =>
         {
             Some(4)
         }
@@ -398,6 +428,20 @@ mod tests {
     }
 
     #[test]
+    fn only_the_companion_s_own_apk_may_be_summed() {
+        for ok in [
+            "/data/app/~~x_y-z==/io.github.c0decave.axross.companion-q9==/base.apk",
+            "/data/app/io.github.c0decave.axross.companion-1/base.apk",
+            "/data/app/io.github.c0decave.axross.companion.debug-2/base.apk",
+        ] {
+            assert!(is_apk_path(ok), "{ok}");
+        }
+        assert!(!is_apk_path("/data/app/io.github.c0decave.axross.companion.debug/base.apk"));
+        assert!(classify(b"exec:head '-c' '4194304' '/dev/zero'").is_some());
+        assert!(classify(b"exec:head '-c' '4194305' '/dev/zero'").is_none());
+    }
+
+    #[test]
     fn nothing_else_passes() {
         for s in [
             &b"sync:"[..],
@@ -425,6 +469,16 @@ mod tests {
             b"shell,v2,raw:am 'start' '-n' 'com.other/com.other.Main'",
             b"shell,v2,raw:sha256sum '--' '/sdcard/secret'",
             b"shell,v2,raw:sha256sum '--' '/data/app/../../x/base.apk'",
+            b"shell,v2,raw:sha256sum '--' '/sdcard/Download/base.apk'",
+            b"shell,v2,raw:sha256sum '--' '/data/app/com.other.app-1/base.apk'",
+            b"shell,v2,raw:sha256sum '--' '/data/app/io.github.c0decave.axross.companion/base.apk'",
+            b"shell,v2,raw:sha256sum '--' '/data/app/io.github.c0decave.axross.companion-1/other.apk'",
+            b"shell,v2,raw:sha256sum '--' '/data/app/io.github.c0decave.axross.companion-1/../x/base.apk'",
+            b"shell,v2,raw:sha256sum '--' '/data/app/~~a/b/io.github.c0decave.axross.companion-1/base.apk'",
+            b"shell,v2,raw:sha256sum '--' '/data/app/x/io.github.c0decave.axross.companion-1/base.apk'",
+            b"shell,v2,raw:sha256sum '--' '/data/data/io.github.c0decave.axross.companion-1/base.apk'",
+            b"shell,v2,raw:head '-c' '4194305' '/dev/zero'",
+            b"shell,v2,raw:head '-c' '99999999' '/dev/zero'",
             b"shell:sh -c 'ls /sdcard'; echo __BUDDY_RC_00__ $?",
             b"shell:sh -c 'true'; ls /sdcard; echo __BUDDY_RC_00__ $?",
         ] {

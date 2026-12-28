@@ -120,8 +120,10 @@ What it says:
   named itself alike. So an adb transport is labelled "adb connection, encryption not confirmed" (header marks:
   `adb, announced as Wireless debugging`, `adb, answered STLS when asked`). The only thing called **encrypted and
   verified** is the companion's own secure channel after the short number was compared (its pinned key).
-  *Verified* for an adb transport - the identity check of a remembered phone (serial and Android ID) - protects
-  against a device pretending to be the phone, not against a listener. A transport the server made
+  *Verified* for an adb transport - the identity check of a remembered phone (serial and Android ID) - tells
+  look-alikes apart (another phone at the same address, a device that only knows the name). It is no proof
+  against a listener: the serial and the Android ID cross a plaintext link in the clear (see "What does cross
+  before you answer"), so someone who listened to one connect can answer the check as the phone. A transport the server made
   itself, named `adb-<serial>-<x>._adb-tls-connect._tcp`, is **not** verified by its name (the name is public
   in mDNS): the name starts the check, and until the check passes it is "Is this your phone?". That card is
   not a check you can pass by typing: nothing public is asked for (see "Who answered: the proof" below).
@@ -142,7 +144,7 @@ So the card **"Is this your phone?"** asks for no serial characters. What exists
    button goes to this. When a key is pinned already, the card shows its fingerprint and says the companion has
    not proved it on this connection yet.
 2. **What was kept when the user brought the phone here**: a cable, or a Wireless debugging pairing code
-   or QR code typed or scanned in this program. The hash of the Android ID read then (not public) is kept, and a
+   or QR code typed or scanned in this program. The hash of the Android ID read then is kept, and a
    later connection must give the same one (the identity check of a known phone; "verified" in the header).
 3. **Nothing** - a first contact over the network with no key of the phone known. The card says so
    ("No key of this phone is known to this program: this is a first contact"), and the way on is (1), or a cable,
@@ -433,17 +435,23 @@ The mark stays after the companion's key is paired: the key secures the companio
   records everything it receives before the answer - through a start, a remembered phone, a reconnect and a switch from
   the cable.
 
-**What does cross before you answer (net-10 R10-1).** Exactly this list, in the clear, and nothing else - each item with
-the reason the card or the companion needs it. No file name, message, package list, setting or screen is on it:
+**What does cross before you answer (net-10 R10-1, net-11 R11-3).** Before your answer the phone's serial number, its
+raw Android ID, its build fingerprint, its model and Android version cross the link **in the clear**: on Bluetooth
+tethering, a hotspot and `adb tcpip` the link is not encrypted, and the card has to read them to tell you which phone
+this is and to tell two phones apart. Anyone who can listen on the link reads them (the serial is a stable number of
+the hardware; the Android ID is what the "known phone" check rests on, see above). Besides the list below, adb's own
+handshake crosses too, which buddy does not control: the phone's banner (model, device, product) and this computer's
+adb public key with its comment (normally `user@hostname`). No file name, message, package list, setting or screen is
+on the list, and nothing else is sent by buddy - each item with the reason the card or the companion needs it:
 
 | Sent before the answer | Why |
 |---|---|
 | `true` (a command that does nothing) | the liveness ping and the round-trip time of the link; no data moves |
-| `getprop ro.serialno`, `getprop ro.build.fingerprint`, the phone's boot id (`/proc/sys/kernel/random/boot_id`) | who the phone is: the card asks "is this the phone you meant?" and a later action checks it is still the same phone |
-| `settings get secure android_id` | tells two phones with one serial apart and proves a known phone again; only a hash of it is kept |
+| `getprop ro.serialno`, `getprop ro.build.fingerprint`, the phone's boot id (`/proc/sys/kernel/random/boot_id`) | who the phone is: the card asks "is this the phone you meant?" and a later action checks it is still the same phone. The serial number is the hardware's own number, the fingerprint names the exact Android build and the boot id changes at each start: a listener on the link reads all three |
+| `settings get secure android_id` | tells two phones with one serial apart and proves a known phone again. This computer keeps only a hash of it, but the Android ID itself crosses the link as it is: a listener on the link learns it, so this check tells look-alikes apart and is no proof against someone who listened before |
 | `getprop` of the model, manufacturer, device name, Android release and SDK level | the card names the phone and the Android version the advice depends on |
-| `head -c <n> /dev/zero` (test bytes, nothing of the phone's) | the link measurement: whether the link is fast enough for the live view |
-| the companion's own package: `pm path`, `sha256sum` of its APK, `dumpsys package` of it, `am get-current-user` | the Companion tab and Messages find and check the companion before they start it; they say only whether it is installed and which build |
+| `head -c <n> /dev/zero` (test bytes, nothing of the phone's; at most 4 MiB) | the link measurement: whether the link is fast enough for the live view |
+| the companion's own package: `pm path`, `sha256sum` of its APK (the one file under `/data/app/` that `pm path` names for it), `dumpsys package` of it, `am get-current-user` | the Companion tab and Messages find and check the companion before they start it; they say only whether it is installed and which build |
 | `am start-foreground-service` / `am start` of the companion's own components, with its start token or the name of one of its switches | starts the companion on the phone; everything after is its sealed stream |
 | the stream `localabstract:axross-companion` | the companion's sealed channel (its own key and pairing: the numbers on both screens); pairing is possible on any link |
 | `usb:` (adbd back to the cable) | leaving the network mode must never wait for a question |
@@ -474,7 +482,7 @@ notification listener, the battery exemption and the default SMS app (the tab sa
 
 ## Planned: private features over the companion channel
 
-*Not built.* Today a network user who wants an encrypted and verified path gets it for the companion's own features
+*Not built, and in no release yet: the reviewer's proposal, with no date.* Today a network user who wants an encrypted and verified path gets it for the companion's own features
 only; everything in the adb-only row above rides on an adb connection buddy cannot confirm as encrypted. This is the
 design for closing that gap, so that every feature has an encrypted and verified path once the key is paired.
 

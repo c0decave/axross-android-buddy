@@ -228,7 +228,7 @@ pub fn screen_text(companion_proved: bool) -> String {
 
 /// Said on the card while a run of "Backup on connect" waits for the answer
 /// (review net-10 R10-2).
-pub const BACKUP_WAITS: &str = "Backup on connect is on for this phone: it waits for your answer and starts right after it. Nothing is read from the phone until then.";
+pub const BACKUP_WAITS: &str = "Backup on connect is on for this phone: it waits for your answer and starts right after it. No files or settings are read from the phone until then.";
 
 /// The words of the plaintext card.
 pub fn plain_card_text(what: &str) -> String {

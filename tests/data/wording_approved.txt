@@ -79,7 +79,6 @@ tls to github runs end to end through the tunnel and is checked against the root
 use a cable for anything private wireless debugging is designed to be encrypted
 use a cable for those a cable needs no encryption or put the phone on wi fi and use wireless debugging designed to be encrypted
 use adb tcpip not encrypted
-verified for an adb transport the identity check of a remembered phone serial and android id protects against a device pretending to be the phone not against a listener
 what it shows or sends goes over the adb connection whose encryption buddy cannot confirm
 what this page does over adb and every adb page of this phone then goes over a connection that is not confirmed encrypted
 what this page shows or sends goes over the adb connection whose encryption buddy cannot confirm
@@ -189,3 +188,14 @@ what crosses the network is only sealed frames
 what this program calls encrypted and what verified says net 7 r7 1
 whoever holds its key can read and change their encrypted connections
 without a pinned key the companion's session is not authenticated and over a connection that is not encrypted readable by anyone on the network
+on bluetooth tethering or a hotspot the connection is not encrypted
+on bluetooth tethering a phone's hotspot and adb tcpip the connection is not encrypted
+on such a network the connection is not encrypted
+what is and is not encrypted
+only the companion's own channel messages and the companion tab is encrypted and verified there
+runs over plain adb after you answer one question per phone and session and buddy cannot confirm that the connection is encrypted
+a cable or wireless debugging designed to be encrypted
+a sealed relay that carries adb inside the companion's channel is planned with no date
+messages and the companion use their own sealed channel key pinned by comparing a number on both screens
+verified for an adb transport the identity check of a remembered phone serial and android id tells look alikes apart another phone at the same address a device that only knows the name
+on bluetooth tethering a hotspot and adb tcpip the link is not encrypted and the card has to read them to tell you which phone this is and to tell two phones apart

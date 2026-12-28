@@ -171,6 +171,9 @@ const NEVER: &[&str] = &[
     "shell,v2,TERM",
     "reboot",
     "tcpip",
+    "/Download/",
+    "/storage/",
+    "/data/data/",
 ];
 
 /// Every device service from `from` on is on the allow-list.
@@ -182,6 +185,13 @@ fn assert_only_the_allow_list(f: &FakeServer, from: usize, when: &str) {
         );
         for n in NEVER {
             assert!(!s.contains(n), "{when}: {s} carries {n}");
+        }
+        // (the one file that may be summed is the companion's own APK)
+        if s.contains("sha256sum") {
+            assert!(
+                s.contains("/data/app/") && s.contains("io.github.c0decave.axross.companion"),
+                "{when}: {s} sums a file that is not the companion's APK"
+            );
         }
     }
 }
@@ -465,6 +475,33 @@ fn r10_1_the_doc_prints_the_allow_list() {
             "{f} still says nothing is sent before the answer"
         );
     }
+}
+
+/// Review net-11 R11-3: what crosses before the answer is said as it is -
+/// in the clear, with the serial number and the Android ID named - on the
+/// card, in the doc and in the release notes; no "not public", no "nothing
+/// else".
+#[test]
+fn r11_3_the_words_say_what_crosses_in_the_clear() {
+    let card = axross_android_buddy::nextstep::Msg::PhoneWaitsForAnswer.text();
+    for w in ["in the clear", "serial number", "Android ID", "model"] {
+        assert!(card.contains(w), "the card does not say {w:?}: {card}");
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let doc = std::fs::read_to_string(root.join("docs/PHONE-NETWORK.md")).unwrap();
+    assert!(!doc.contains("(not public)"), "the doc calls the Android ID not public");
+    assert!(
+        !doc.contains("Exactly this list"),
+        "the doc says the list is all that crosses"
+    );
+    for w in ["in the clear", "raw Android ID", "adb's own", "public key"] {
+        assert!(doc.contains(w), "the doc does not say {w:?}");
+    }
+    assert!(
+        axross_android_buddy::linksec::BACKUP_WAITS.contains("No files or settings are read"),
+        "Nothing is read ... is false: the identity is"
+    );
+    assert!(!axross_android_buddy::linksec::BACKUP_WAITS.contains("Nothing is read"));
 }
 
 /// The companion's package names the gate lets through are the companion's.

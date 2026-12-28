@@ -177,6 +177,10 @@ pub struct WifiPanel {
     /// Transports whose user said, this session, that their plaintext
     /// connection is fine for what a tab shows (review net-1 N3).
     pub plain_ack: HashSet<String>,
+    /// Phones whose connection question a button outside the card answered
+    /// (a strip on a page that is open for its companion part, the
+    /// Companion tab's install): taken by [`logic`] at the next frame.
+    pub ack_requests: Vec<String>,
     /// USB serials of the phones whose user opted in to adb tcpip (not
     /// encrypted), this session ([`crate::tlsplan`]).
     pub plain_optin: HashSet<String>,
@@ -245,6 +249,7 @@ impl Default for WifiPanel {
             origin: HashMap::new(),
             bases: HashMap::new(),
             plain_ack: HashSet::new(),
+            ack_requests: Vec::new(),
             plain_optin: HashSet::new(),
             tls_absent: HashMap::new(),
             sdk_of: HashMap::new(),
@@ -551,7 +556,28 @@ pub fn verified_hw_serial(app: &App, serial: &str) -> Option<String> {
 pub fn security(app: &App, serial: &str) -> crate::linksec::Security {
     let o = app.wifi.origin.get(serial);
     let proven = o.is_some_and(|o| o.reached.tls);
-    crate::linksec::classify(serial, o.is_some_and(|o| o.tcpip), proven)
+    crate::linksec::classify(
+        serial,
+        usb_listed(app, serial),
+        o.is_some_and(|o| o.tcpip),
+        proven,
+    )
+}
+
+/// What the adb server's list says about a transport (review net-9, R8-1):
+/// `Some(true)` when it is listed with a `usb:` field - the positive proof
+/// of a cable; `Some(false)` when it is listed without one; `None` when it
+/// is not listed (or is listed twice, one without the field: the question
+/// stays open).
+pub fn usb_listed(app: &App, serial: &str) -> Option<bool> {
+    let mut seen = false;
+    for e in app.devices.iter().filter(|e| e.serial == serial) {
+        if e.usb.is_empty() {
+            return Some(false);
+        }
+        seen = true;
+    }
+    seen.then_some(true)
 }
 
 /// Why a private tab is held back on a transport (review net-2 R4).
@@ -1275,6 +1301,9 @@ fn new_qr(app: &mut App) {
 /// pairing once the phone announces it, reconnects, signals.
 pub fn logic(app: &mut App) {
     let now = Instant::now();
+    for serial in std::mem::take(&mut app.wifi.ack_requests) {
+        acknowledge(app, &serial);
+    }
     if let Some((a, serial)) = app.wifi.pending_act.take() {
         // (the banner's step is about that phone: its entry, or its address)
         if crate::wifi::is_wireless(&serial) {
@@ -1522,7 +1551,7 @@ fn expire_origins(app: &mut App, now: Instant) {
     app.wifi.ack_id.retain(|a, _| kept.contains(a));
     // (the workers' half of the same gate: what each network transport may
     // carry over ADB itself, linkgate)
-    for e in app.devices.iter().filter(|e| wifi::is_wireless(&e.serial)) {
+    for e in app.devices.iter() {
         crate::linkgate::set(&e.serial, !needs_plain_ack(app, &e.serial));
     }
     crate::linkgate::retain(&listed);
@@ -1854,17 +1883,17 @@ pub fn tab_is_private(tab: super::Tab) -> bool {
     )
 }
 
-/// What carries a tab's data on a network connection (review net-8 R8-5).
+/// What carries a tab's data on a network connection (review net-8 R8-5,
+/// net-9 R9-3): no page is the companion's alone - each still has a part
+/// that runs over adb.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Channel {
     /// Only adb: encryption not confirmed whatever the companion proved.
     Adb,
-    /// Mostly the companion's sealed channel (the Companion tab itself,
-    /// Messages).
-    Companion,
-    /// Some of it through the companion, some over adb (the live view: the
-    /// companion's stream, but the adb fast mode, the helpers and the
-    /// unlock PIN's `input` ride on adb).
+    /// Some of it through the companion's channel, some over adb: the live
+    /// view (the adb fast mode, the helpers, the unlock PIN), Messages (the
+    /// Google Messages database, opening a chat on the phone), the
+    /// Companion tab (install, update, uninstall, permission grants).
     Mixed,
 }
 
@@ -1872,29 +1901,83 @@ pub enum Channel {
 pub fn tab_channel(tab: super::Tab) -> Channel {
     use super::Tab;
     match tab {
-        Tab::Companion | Tab::Messages => Channel::Companion,
-        Tab::Screen => Channel::Mixed,
+        Tab::Companion | Tab::Messages | Tab::Screen => Channel::Mixed,
         _ => Channel::Adb,
     }
 }
 
+/// What a page's adb part is, for the mark's hover.
+pub fn adb_part(tab: super::Tab) -> &'static str {
+    use super::Tab;
+    match tab {
+        Tab::Screen => {
+            "On this page the live view goes through the companion when it is on; the adb fast mode, the helpers and the unlock PIN go over adb."
+        }
+        Tab::Messages => {
+            "On this page the conversations go through the companion's channel; Google Messages' database (RCS) and opening a chat on the phone go over adb."
+        }
+        Tab::Companion => {
+            "On this page pairing and the companion's switches go through the companion's channel; installing, updating, uninstalling and the permission grants go over adb."
+        }
+        _ => "",
+    }
+}
+
 /// Whether the page of `tab` on `serial` carries the "over adb" mark: a
-/// network connection (not a cable) and a page that still runs over adb.
+/// network connection (not a cable) and a page that still runs over adb
+/// (all of them but Boot, which needs a cable).
 pub fn over_adb_mark(app: &App, serial: &str, tab: super::Tab) -> bool {
     security(app, serial) != crate::linksec::Security::Usb
         && tab != super::Tab::Boot
         && tab_is_private(tab)
-        && tab_channel(tab) != Channel::Companion
+}
+
+/// Whether the companion's key is settled for this transport: proved by a
+/// session on it now, or paired (pinned) for the phone it is believed to be -
+/// which makes every companion session on it refuse a peer that cannot prove
+/// that key ([`buddy_companion::secure::Policy`]). Either way what goes
+/// through the companion's own channel is protected; adb is not.
+pub fn companion_paired(app: &App, serial: &str) -> bool {
+    companion_authenticated(serial) || pinned_fingerprint(app, serial).is_some()
+}
+
+/// What a page that is open on the companion's key alone is (review net-9
+/// R9-2). The state model, in one place:
+///
+/// * The adb question ([`gate`]) is answered per phone and session, by the
+///   user alone - a paired or proved companion key does not answer it: the
+///   key secures the companion's channel, not adb.
+/// * What the key opens WITHOUT that answer is the page whose own work goes
+///   through the companion's channel: Messages (its adb part - Google
+///   Messages' database, `am start` - stays shut for the worker until the
+///   answer: [`crate::linkgate`]) and the Companion tab (its install,
+///   update and grants are shut the same way). The key must be settled
+///   ([`companion_paired`]), and it need not be proved at this moment: the
+///   proof lives only while a session of the companion is open, and the
+///   Messages session is opened from its own page - the session itself
+///   refuses a peer that cannot prove the key.
+/// * Everything else (the live view too: its fast mode, helpers, keys and
+///   screenshots ride on adb) shows the card until the answer, with the
+///   key said and no second pairing offered.
+pub fn open_on_the_key(tab: super::Tab, companion_paired: bool) -> bool {
+    companion_paired && matches!(tab, super::Tab::Messages | super::Tab::Companion)
 }
 
 /// The strip on such a page: the mark, its hover and the next step. Same
 /// words on every adb-only page, with or without the companion's proof.
-pub fn over_adb_strip(ui: &mut Ui, tab: super::Tab, companion_proved: bool) -> bool {
-    let mut pair = false;
+/// `adb_closed`: the adb question is still open (the page shows only
+/// because its own work goes through the companion): a button answers it.
+pub fn over_adb_strip(
+    ui: &mut Ui,
+    tab: super::Tab,
+    companion_proved: bool,
+    adb_closed: bool,
+) -> Option<CardAnswer> {
+    let mut out = None;
     let pal = crate::theme::palette(ui.ctx());
     let msg = Msg::OverAdb { companion_proved };
     let hover = format!(
-        "{} {}{}",
+        "{} {} {}",
         crate::linksec::OVER_ADB_HOVER,
         msg.steps()
             .iter()
@@ -1903,11 +1986,7 @@ pub fn over_adb_strip(ui: &mut Ui, tab: super::Tab, companion_proved: bool) -> b
                 _ => None,
             })
             .unwrap_or_default(),
-        if tab_channel(tab) == Channel::Mixed {
-            " On this page the live view goes through the companion when it is on; the adb fast mode, the helpers and the unlock PIN go over adb."
-        } else {
-            ""
-        }
+        adb_part(tab)
     );
     ui.horizontal_wrapped(|ui| {
         ui.label(
@@ -1919,13 +1998,25 @@ pub fn over_adb_strip(ui: &mut Ui, tab: super::Tab, companion_proved: bool) -> b
         if !companion_proved
             && ui
                 .small_button("Pair the companion's key")
-                .on_hover_text(hover)
+                .on_hover_text(hover.clone())
                 .clicked()
         {
-            pair = true;
+            out = Some(CardAnswer::PairKey);
+        }
+        if adb_closed {
+            ui.label(RichText::new(crate::linksec::ADB_PART_SHUT).small().weak());
+            if ui
+                .small_button("Allow adb here (this phone, this session; in the clear)")
+                .on_hover_text(
+                    "What this page does over adb - and every adb page of this phone - then goes over a connection that is not confirmed encrypted. Asked once for this connection",
+                )
+                .clicked()
+            {
+                out = Some(CardAnswer::Continue);
+            }
         }
     });
-    pair
+    out
 }
 
 /// What the user chose on the gate card.
@@ -1950,6 +2041,7 @@ pub fn plain_card(
     claim: Option<(&str, &str)>,
     pinned: Option<&str>,
     server_named: bool,
+    companion_proved: bool,
 ) -> Option<CardAnswer> {
     let what = match tab {
         super::Tab::Screen => "The live view, what you type and the unlock PIN",
@@ -1982,12 +2074,17 @@ pub fn plain_card(
         ui.label(RichText::new(title).strong().color(pal.bad));
         ui.label(text);
         ui.add_space(4.0);
-        if gate == Gate::Plain {
+        if gate == Gate::Plain && companion_proved {
+            // (the key is proved: no second pairing is offered - what the
+            // proof opened is said, and why this page is not one of them)
+            ui.label(crate::linksec::plain_proved_text(what));
+            ui.add_space(4.0);
+        } else if gate == Gate::Plain {
             ui.label(crate::linksec::plain_pair_text());
             if ui
                 .button("Pair the companion's key (encrypted and verified)")
                 .on_hover_text(
-                    "Opens the Companion tab: this program and the phone each show the same short number - compare them, then confirm on both. Pairing is protected by that number, so it is safe on this link; afterwards the companion's channel is encrypted and verified",
+                    "Opens the Companion tab: this program and the phone each show the same short number - compare them, then confirm on both. Pairing is protected by that number (the companion being one you installed from a source you trust); afterwards the companion's channel is encrypted and verified",
                 )
                 .clicked()
             {

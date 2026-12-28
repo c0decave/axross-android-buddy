@@ -74,6 +74,11 @@ fn test_pin() -> Option<[u8; 32]> {
         .and_then(|h| buddy_companion::setup::digest_bytes(&h))
 }
 
+/// Whether a stand-in release is pinned for a test (a debug build only).
+pub fn test_pin_active() -> bool {
+    test_pin().is_some()
+}
+
 /// The SHA-256 pinned for a release.
 pub fn pinned(version: &str) -> Option<[u8; 32]> {
     if let Some(p) = test_pin() {

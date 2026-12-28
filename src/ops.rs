@@ -1141,9 +1141,18 @@ pub fn install_apks(
         } else {
             format!("Install {} APKs", names.len())
         };
-        let r = install_checked(jobs, &key, &dev, &src, opts);
+        // (the link's question: the worker's half of the gate, review net-9)
+        let r = if crate::linkgate::private_adb_ok(&dev.t.serial) {
+            install_checked(jobs, &key, &dev, &src, opts)
+        } else {
+            Err(crate::linkgate::REFUSED.to_owned())
+        };
         done(jobs, key, Pane::Apps, what, r);
     });
+}
+
+fn what_is_companion(c: &Change) -> bool {
+    matches!(c, Change::CompanionPermission { .. })
 }
 
 pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Change) {
@@ -1158,6 +1167,29 @@ pub fn change(jobs: &Jobs, key: DeviceKey, dev: Device, pane: Pane, change: Chan
     jobs.spawn("change", move |jobs| {
         let _critical = critical;
         let cancel = Cancel::new();
+        // (a change on the phone goes over adb: the link's question must be
+        // answered - the worker's half of the gate, review net-9 R9-1/R9-3)
+        if !matches!(change, Change::RenameLocal { .. } | Change::MkdirLocal(_))
+            && !crate::linkgate::private_adb_ok(&dev.t.serial)
+        {
+            let what = if matches!(change, Change::CompanionPermission { .. }) {
+                "Grant a permission to the companion".to_owned()
+            } else {
+                "Change".to_owned()
+            };
+            done(
+                &jobs.clone(),
+                key,
+                pane,
+                what,
+                Err(if what_is_companion(&change) {
+                    crate::linkgate::INSTALL_REFUSED.to_owned()
+                } else {
+                    crate::linkgate::REFUSED.to_owned()
+                }),
+            );
+            return;
+        }
         let (what, result) = match change {
             Change::Mkdir(p) => (
                 "New folder".to_owned(),
@@ -2175,6 +2207,12 @@ pub fn companion_install(jobs: &Jobs, key: DeviceKey, dev: Device, from: Compani
         use crate::companion_get as get;
         use buddy_companion::setup::NEEDED_RELEASE;
         let r = (|| -> Result<String, String> {
+            // (the link's question first: nothing is read, downloaded or
+            // pushed over a connection that is not accepted - review net-9
+            // R9-4)
+            if !crate::linkgate::private_adb_ok(&dev.t.serial) {
+                return Err(crate::linkgate::INSTALL_REFUSED.to_owned());
+            }
             // never over a newer companion (one a companion update put on,
             // verified by its signed SHA256SUMS): no downgrade, no "repair" -
             // asked before anything is read or downloaded
@@ -2204,6 +2242,14 @@ pub fn companion_install(jobs: &Jobs, key: DeviceKey, dev: Device, from: Compani
             };
             packages::install_bytes(&dev, &bytes, opts, &Cancel::new(), &mut |_, _| {})
                 .map_err(s)?;
+            // (what is on the phone now is the pinned APK, signed by the
+            // pinned certificate - or it is refused with the next step)
+            crate::companion_update::verify_installed(
+                &dev,
+                &get::sha256(&bytes),
+                &crate::companion_update::pinned_cert(),
+                &Cancel::new(),
+            )?;
             log::info!("companion: release {NEEDED_RELEASE} installed");
             Ok(format!("the companion {NEEDED_RELEASE} is installed"))
         })();

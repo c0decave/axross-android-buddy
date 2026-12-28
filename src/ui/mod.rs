@@ -227,6 +227,18 @@ impl Session {
         }
     }
 
+    /// The device for an action that MOVES the phone's data over adb (a
+    /// drop, a background read, a change the user confirmed): [`Self::ready`]
+    /// and the link's question answered ([`crate::linkgate`]). Every
+    /// entry point that acts without its page being drawn - a drop on the
+    /// window, a timer, a confirmed dialog - takes its device from here, so
+    /// a page held back by the card is held back for them too (review net-9
+    /// R9-1). A source scan (tests/entry_points.rs) keeps it so.
+    pub fn acting(&self) -> Option<&Device> {
+        self.ready()
+            .filter(|_| crate::linkgate::private_adb_ok(&self.key.serial))
+    }
+
     fn stop_streams(&mut self) {
         self.logcat.stop();
         self.shell.stop();
@@ -761,7 +773,7 @@ impl App {
             if shown.as_ref() == Some(&s.key) && s.tab == Tab::Health {
                 continue;
             }
-            let dev = s.ready().cloned();
+            let dev = s.acting().cloned();
             if let Some(d) = s.health.background(&self.jobs, &s.key, dev.as_ref()) {
                 ctx.request_repaint_after(d.max(Duration::from_millis(250)));
             }
@@ -1308,7 +1320,7 @@ impl App {
             }
             Event::Backup { key, ev } => {
                 if let Some(s) = self.sessions.get_mut(&key) {
-                    let dev = s.ready().cloned();
+                    let dev = s.acting().cloned();
                     s.backup.event(&self.jobs, &key, dev.as_ref(), ev);
                 }
             }
@@ -1617,6 +1629,13 @@ impl App {
         let Some(dev) = s.ready().cloned() else {
             return;
         };
+        // (a page held back by the connection's question is held back for
+        // a drop too: nothing goes to a phone whose link has not been
+        // accepted - review net-9 R9-1)
+        if !crate::linkgate::private_adb_ok(&key.serial) {
+            s.notice = Some((crate::linkgate::DROP_REFUSED.into(), true));
+            return;
+        }
         match s.tab {
             // the live view: files to share into a messenger (its app is
             // picked in the pane)
@@ -1756,7 +1775,7 @@ impl App {
         // the views' windows, whichever phone and page is shown
         let ctx = ui.ctx().clone();
         for s in self.sessions.values_mut() {
-            let dev = s.ready().cloned();
+            let dev = s.acting().cloned();
             s.views.show(&ctx, &self.jobs, &s.key, dev.as_ref());
         }
         self.conn_log_window(&ctx);
@@ -2304,7 +2323,7 @@ impl App {
         let plain_ask = gate != wifi::Gate::Open;
         let plain_now = wifi::security(self, &key.serial).plain();
         let pinned = wifi::pinned_fingerprint(self, &key.serial);
-        let companion_proved = wifi::companion_authenticated(&key.serial);
+        let companion_paired = wifi::companion_paired(self, &key.serial);
         let over_adb = self
             .sessions
             .get(&key)
@@ -2377,7 +2396,10 @@ impl App {
         // - review net-8 R8-2)
         let pairing_way =
             matches!(gate, wifi::Gate::Unverified | wifi::Gate::Plain) && s.tab == Tab::Companion;
-        if plain_ask && wifi::tab_is_private(s.tab) && !sealed && !pairing_way {
+        // (what the proven key opens without an answer: the page that goes
+        // through the companion's channel - review net-9 R9-2)
+        let on_the_key = wifi::open_on_the_key(s.tab, companion_paired);
+        if plain_ask && wifi::tab_is_private(s.tab) && !sealed && !pairing_way && !on_the_key {
             let claim = s
                 .identity
                 .as_ref()
@@ -2390,6 +2412,7 @@ impl App {
                 claim.as_ref().map(|(m, s)| (m.as_str(), s.as_str())),
                 pinned.as_deref(),
                 buddy_adb::wifi::guid_of_serial(&key.serial).is_some(),
+                companion_paired,
             );
             match answer {
                 Some(wifi::CardAnswer::Continue) => wifi::acknowledge(self, &key.serial),
@@ -2455,9 +2478,17 @@ impl App {
         }
         // (a page that still runs over adb on a network connection says so,
         // the same on every such page - review net-8 R8-5)
-        if over_adb && wifi::over_adb_strip(ui, s.tab, companion_proved) {
-            s.tab = Tab::Companion;
+        if over_adb {
+            match wifi::over_adb_strip(ui, s.tab, companion_paired, plain_ask) {
+                Some(wifi::CardAnswer::PairKey) => s.tab = Tab::Companion,
+                Some(wifi::CardAnswer::Continue) => self.wifi.ack_requests.push(key.serial.clone()),
+                None => {}
+            }
         }
+        // (a page whose adb part is shut: its worker half and its buttons
+        // follow the same answer - review net-9 R9-3)
+        s.messages.adb_open = !plain_ask;
+        s.messages.over_adb = over_adb;
         // (the radio is read only while the tab is shown)
         if s.tab != Tab::Modem {
             s.modem.pause();
@@ -2582,17 +2613,23 @@ impl App {
                     .map(|k| k.fingerprint());
                 v.authenticated = buddy_companion::secure::authenticated(&key.serial).is_some();
                 v.plain = plain_now;
+                v.adb_open = !plain_ask;
                 v.key = crate::companion_key::get();
                 crate::companion_key::ensure(&jobs);
                 // companion updates from this computer (src/companion_update.rs)
                 let idle = companion_update::idle(s, self.companion_busy.contains(&key));
-                match companion_update::section(
-                    ui,
-                    &self.companion_update,
-                    &mut self.settings,
-                    &key,
-                    idle,
-                ) {
+                match (!plain_ask)
+                    .then(|| {
+                        companion_update::section(
+                            ui,
+                            &self.companion_update,
+                            &mut self.settings,
+                            &key,
+                            idle,
+                        )
+                    })
+                    .flatten()
+                {
                     Some(companion_update::Out::Check) => companion_update::start_check(
                         &mut self.companion_update,
                         &jobs,
@@ -2628,6 +2665,9 @@ impl App {
                         self.companion_busy.insert(key.clone());
                         self.companion_results.remove(&key);
                         ops::companion_install(&jobs, key.clone(), dev.clone(), from);
+                    }
+                    Some(companion_tab::Out::AllowAdb) => {
+                        self.wifi.ack_requests.push(key.serial.clone())
                     }
                     Some(companion_tab::Out::Accept(d)) => {
                         // (as the Screen tab's button: this build, this
@@ -2781,7 +2821,7 @@ impl App {
             ));
             return;
         }
-        let Some(dev) = s.ready().cloned() else {
+        let Some(dev) = s.acting().cloned() else {
             s.notice = Some((format!("{unready} Nothing was done."), true));
             return;
         };
@@ -2949,7 +2989,7 @@ impl App {
             .collect();
         let (run, go) = self.multi.start_run(act.label(), rows);
         for (k, cancel) in go {
-            if let Some(dev) = self.sessions.get(&k).and_then(|s| s.ready().cloned()) {
+            if let Some(dev) = self.sessions.get(&k).and_then(|s| s.acting().cloned()) {
                 crate::multi::start(&self.jobs, run, k, dev, None, act.clone(), cancel);
             }
         }
@@ -2964,7 +3004,7 @@ impl App {
         let Some(t) = self.sessions.get_mut(target) else {
             return;
         };
-        let Some(dev) = t.ready().cloned() else {
+        let Some(dev) = t.acting().cloned() else {
             if let Some(s) = self.sessions.get_mut(from) {
                 s.notice = Some((format!("{unready} Nothing was installed."), true));
             }
@@ -3414,7 +3454,7 @@ impl App {
         for m in &ask.more {
             let ok = self.sessions.get(&m.key).and_then(|o| {
                 (o.generation == m.generation)
-                    .then(|| o.ready().cloned())
+                    .then(|| o.acting().cloned())
                     .flatten()
             });
             match (ok, &m.identity) {
@@ -3439,7 +3479,7 @@ impl App {
             let Some((dev, generation)) = self
                 .sessions
                 .get(&ask.key)
-                .and_then(|s| Some((s.ready().cloned()?, s.generation)))
+                .and_then(|s| Some((s.acting().cloned()?, s.generation)))
             else {
                 self.multi.note = Some("A phone is gone: nothing was done.".into());
                 return;
@@ -3484,8 +3524,16 @@ impl App {
         // the phone must be the one asked about: same generation, open,
         // and its identity - read when the question opened - is checked
         // again on the worker
-        let Some(dev) = s.ready().cloned() else {
-            s.notice = Some(("The phone is gone: nothing was done.".into(), true));
+        let Some(dev) = s.acting().cloned() else {
+            s.notice = Some((
+                if s.ready().is_some() {
+                    crate::linkgate::ACTION_REFUSED
+                } else {
+                    "The phone is gone: nothing was done."
+                }
+                .into(),
+                true,
+            ));
             return;
         };
         let identity = match (&ask.identity, &ask.action) {
@@ -3835,6 +3883,7 @@ fn companion_view<'a>(
         pinned: None,
         authenticated: false,
         plain: false,
+        adb_open: true,
         key: None,
     }
 }

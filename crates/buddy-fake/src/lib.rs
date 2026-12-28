@@ -972,8 +972,21 @@ fn devices_text(slots: &[Slot]) -> String {
     let mut s = String::new();
     for d in slots {
         let p = d.phone.lock().unwrap();
+        // (as the real server prints it: a USB transport has a `usb:` field,
+        // a network one and an emulator have none)
+        let network = d.serial.contains(':')
+            || d.serial.starts_with('[')
+            || d.serial.contains('%')
+            || d.serial.contains("._adb-tls-connect.");
+        let usb = if !p.usb.unwrap_or(true)
+            || (p.usb.is_none() && (network || d.serial.starts_with("emulator-")))
+        {
+            String::new()
+        } else {
+            format!("usb:1-{} ", d.transport_id)
+        };
         s.push_str(&format!(
-            "{:<22} {} product:{} model:{} device:{} transport_id:{}\n",
+            "{:<22} {} {usb}product:{} model:{} device:{} transport_id:{}\n",
             d.serial, d.state, p.product, p.model, p.device, d.transport_id
         ));
     }

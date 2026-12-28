@@ -1107,6 +1107,7 @@ pub fn install(
     // the update - the words name the version that is installed)
     match read_phone(dev, false, cancel)? {
         Some(p) if p.sha256 == v.apk_sha256 => {
+            verify_installed(dev, &v.apk_sha256, cert, cancel)?;
             log::info!("companion update: {from} → {to} installed");
             Ok(format!("the companion is updated from {from} to {to}"))
         }
@@ -1119,6 +1120,52 @@ pub fn install(
         None => Err(format!(
             "the phone answered the install, but no companion is installed now ({to} was installed)"
         )),
+    }
+}
+
+/// After an install: the companion now on the phone is signed with the
+/// pinned certificate `cert` and is the APK that was sent (`want`), or why
+/// not (review net-9 R9-3, R9-4). The words name the next step: a companion
+/// signed by anyone else is not used - it is removed on the phone and put
+/// there again from a source that can be trusted. (Checked on the phone's
+/// own APK, read back; over a link that is not encrypted the answer itself
+/// could be forged, which is why such an install asks first -
+/// [`crate::linkgate::INSTALL_REFUSED`].)
+pub fn verify_installed(
+    dev: &Device,
+    want: &[u8; 32],
+    cert: &[u8; 32],
+    cancel: &Cancel,
+) -> Result<(), String> {
+    let next = "Next: uninstall the companion on the phone (Settings, Apps), then install it again by cable or from F-Droid or the GitHub release, and pair it here";
+    let Some(p) = read_phone(dev, true, cancel)? else {
+        // (a stand-in release of a debug build's test is no package a phone
+        // lists: only there is "nothing to read back" let go)
+        if get::test_pin_active() {
+            return Ok(());
+        }
+        return Err(format!(
+            "the phone answered the install, but no companion is installed now. {next}"
+        ));
+    };
+    if p.sha256 != *want {
+        return Err(format!(
+            "the phone answered the install, but the companion on it is not the APK that was sent (SHA-256 {}). {next}",
+            update::hex(&p.sha256)
+        ));
+    }
+    match p.cert {
+        Some(Ok(c)) if c == *cert => Ok(()),
+        Some(Ok(c)) => Err(format!(
+            "the companion on the phone is signed with another certificate (SHA-256 {}), not the companion's pinned one: it is not used. {next}",
+            update::hex(&c)
+        )),
+        // (a stand-in release of a debug build's test: not an APK at all)
+        Some(Err(_)) if get::test_pin_active() => Ok(()),
+        Some(Err(e)) => Err(format!(
+            "the companion's signing certificate could not be read on the phone ({e}): it is not used. {next}"
+        )),
+        None => Err(format!("the certificate was not read. {next}")),
     }
 }
 

@@ -58,6 +58,10 @@ pub struct FakeLog {
 
 #[derive(Clone, Debug)]
 pub struct Phone {
+    /// What `devices-l` says about the transport: `Some(true)` prints a
+    /// `usb:` field (a cable), `Some(false)` none (a network transport);
+    /// None: by the serial's shape, as the real server's transports are.
+    pub usb: Option<bool>,
     pub product: String,
     pub model: String,
     pub device: String,
@@ -468,6 +472,7 @@ impl Phone {
             (b"/data/local/tmp/.keep", b""),
         ]);
         Phone {
+            usb: None,
             android_id,
             android_id_glitches: 0,
             android_id_reads: 0,

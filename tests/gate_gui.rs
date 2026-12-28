@@ -472,7 +472,7 @@ fn over_plaintext_the_card_offers_the_companions_key_and_its_tab_is_open() {
         .is_none(),
         "no \"Continue anyway\" needed to reach the pairing"
     );
-    assert!(has_text(&h, "Pairing is still safe here"));
+    assert!(has_text(&h, "protected by the number you compare"));
     // (and nothing else was opened by it: the workers' gate is still shut)
     assert!(!axross_android_buddy::linkgate::private_adb_ok(PLAIN));
     set_override(None);
@@ -480,7 +480,7 @@ fn over_plaintext_the_card_offers_the_companions_key_and_its_tab_is_open() {
 
 /// Review net-8 R8-5: a page that runs over adb on a network connection
 /// carries the same mark - also after the companion proved its key - and a
-/// page of the companion's own, or a cable, does not.
+/// cable does not (net-9 R9-3: Messages and Companion carry it too).
 #[test]
 fn adb_only_pages_carry_the_over_adb_mark_even_after_the_companion_proved_its_key() {
     use axross_android_buddy::linksec::OVER_ADB_MARK;
@@ -527,13 +527,15 @@ fn adb_only_pages_carry_the_over_adb_mark_even_after_the_companion_proved_its_ke
                 "{tab:?} (proved: {proved}): no mark"
             );
         }
+        // (review net-9 R9-3: Messages and Companion run partly over adb -
+        // the database read, the install and the grants - and say so)
         for tab in [Tab::Messages, Tab::Companion] {
             app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = tab;
             step(&mut h);
             step(&mut h);
             assert!(
-                !has_text(&h, OVER_ADB_MARK),
-                "{tab:?} goes through the companion"
+                has_text(&h, OVER_ADB_MARK),
+                "{tab:?} (proved: {proved}): no mark"
             );
         }
     }

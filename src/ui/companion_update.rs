@@ -335,6 +335,9 @@ pub fn start_install(u: &mut Updater, jobs: &Jobs, key: &DeviceKey, dev: &Device
         let env = Env::of(testing);
         let mut cached = None;
         let result = (|| -> Result<String, String> {
+            if !crate::linkgate::private_adb_ok(&dev.t.serial) {
+                return Err(crate::linkgate::INSTALL_REFUSED.to_owned());
+            }
             let want = offer.as_ref().map(|o| o.version).max(kept);
             let from_cache = env.cached().filter(|v| Some(v.version) >= want);
             let v = match (from_cache, &offer) {
@@ -435,7 +438,7 @@ pub fn tick(app: &mut super::App) {
         return;
     };
     for (key, s) in &app.sessions {
-        let Some(dev) = s.ready() else {
+        let Some(dev) = s.acting() else {
             continue;
         };
         let p = u.phones.entry(key.clone()).or_default();

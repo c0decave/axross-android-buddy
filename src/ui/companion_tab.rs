@@ -112,6 +112,11 @@ pub struct View<'a> {
     pub authenticated: bool,
     /// The connection is plaintext (a pairing is for a cable or TLS).
     pub plain: bool,
+    /// The link's question is answered (a cable, or the user's answer):
+    /// adb may carry the install, the update, the uninstall and the grants.
+    /// Closed, the tab says why and where the next step is (review net-9
+    /// R9-4).
+    pub adb_open: bool,
     /// This program's key is loaded.
     pub key: Option<std::sync::Arc<buddy_companion::secure::BuddyKey>>,
 }
@@ -128,6 +133,9 @@ pub enum PinChange {
 /// What the tab asks the window to do.
 pub enum Out {
     Install(CompanionFrom),
+    /// "Go on over this link anyway": the user's answer to the link's
+    /// question, asked for the install.
+    AllowAdb,
     /// Accept this unknown build (its SHA-256) for this phone, this run.
     Accept([u8; 32]),
 }
@@ -1012,7 +1020,7 @@ impl CompanionPane {
                 }
                 if v.plain {
                     ui.label(
-                        RichText::new("This connection is not encrypted. Pairing is still safe here - compare the number on both screens, and say no if they differ - and then the companion's own channel (messages, the live view, typed text through the companion) is authenticated and encrypted. What goes over ADB itself (files, the shell, backups, installs) stays readable on this link and is marked \"over adb\": use a cable for those (a cable needs no encryption), or put the phone on Wi-Fi and use Wireless debugging (designed to be encrypted; buddy cannot confirm it).")
+                        RichText::new("This connection is not encrypted. Pairing is protected by the number you compare on both screens (say no if they differ), once the companion on the phone is one you installed from a source you trust - not one put there over this link. Afterwards the companion's own channel (messages, the live view, typed text through the companion) is authenticated and encrypted. What goes over ADB itself (files, the shell, backups, installs) stays readable on this link and is marked \"over adb\": use a cable for those (a cable needs no encryption), or put the phone on Wi-Fi and use Wireless debugging (designed to be encrypted; buddy cannot confirm it).")
                             .color(pal.warn),
                     );
                 }
@@ -1130,6 +1138,24 @@ impl CompanionPane {
         out: &mut Option<Out>,
     ) {
         let needed = setup::NEEDED_RELEASE;
+        // (over a link whose question is open an install, an update, an
+        // uninstall and a grant would cross it unprotected: an attacker on
+        // it could swap the app - review net-9 R9-4. The next step is the
+        // cable or the phone itself; the explicit button is the second way)
+        if !v.adb_open {
+            ui.label(
+                RichText::new(crate::linksec::COMPANION_ADB_TEXT)
+                    .color(crate::theme::palette(ui.ctx()).warn),
+            );
+            if ui
+                .button("Install or change over this link anyway (in the clear)")
+                .on_hover_text("Answers this connection's question for this phone and this session: everything over adb on it, this install included, then goes in the clear")
+                .clicked()
+            {
+                *out = Some(Out::AllowAdb);
+            }
+            return;
+        }
         // (never the carried release over a newer companion - one a
         // companion update put on - and never beside the update's own
         // button as if it were the update: the user's report, "the update

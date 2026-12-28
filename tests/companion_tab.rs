@@ -327,6 +327,7 @@ fn connected_shows_revision_switches_and_sessions() {
             pinned: None,
             authenticated: false,
             plain: false,
+            adb_open: true,
             key: None,
         });
     assert!(d.contains("protocol revision: 4"), "{d}");

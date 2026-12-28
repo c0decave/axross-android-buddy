@@ -59,11 +59,32 @@ impl Security {
     }
 }
 
+/// Whether `serial` is an emulator's (`emulator-5554`): on this computer.
+pub fn is_emulator(serial: &str) -> bool {
+    serial
+        .strip_prefix("emulator-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The transport `serial`'s type: `tcpip` when this run switched it with
 /// `adb tcpip` (or the remembered phone is a tcpip one), `tls_proven` when
 /// the server's mDNS announced its address as a connect service.
-pub fn classify(serial: &str, tcpip: bool, tls_proven: bool) -> Security {
-    if !is_wireless_serial(serial) {
+///
+/// `usb` is the adb server's own word (review net-9 R8-1 refinement): the
+/// `usb:` field of `host:devices-l` is printed for USB transports and for
+/// no network one, so a listed transport WITH it is a cable whatever its
+/// serial looks like (a phone whose own serial holds a colon is on a cable)
+/// and a listed one WITHOUT it is a network transport whatever its serial
+/// looks like (no form of name passes as USB). `None`: the list says
+/// nothing about it (not listed): the serial's shape decides, as before.
+/// An emulator is on this computer.
+pub fn classify(serial: &str, usb: Option<bool>, tcpip: bool, tls_proven: bool) -> Security {
+    let network = match usb {
+        _ if is_emulator(serial) => false,
+        Some(listed_with_usb) => !listed_with_usb || guid_of_serial(serial).is_some(),
+        None => is_wireless_serial(serial),
+    };
+    if !network {
         return Security::Usb;
     }
     if tcpip {
@@ -169,8 +190,27 @@ pub const OVER_ADB_HOVER: &str = "This page runs over the adb connection. The ad
 /// What the plaintext card offers first (review net-8 R8-2): the way to an
 /// encrypted and verified connection that does not need the cable or Wi-Fi.
 pub fn plain_pair_text() -> &'static str {
-    "The way to an encrypted and verified connection here: pair the companion's key. Pairing is protected by a short number you compare on both screens, so it is safe on this link; afterwards the companion's channel (the live view, typed text, messages) is encrypted and verified."
+    "The way to an encrypted and verified connection here: pair the companion's key. Pairing is protected by a short number you compare on both screens (the companion being one you installed from a source you trust, not over this link); afterwards the companion's channel (the live view, typed text, messages) is encrypted and verified."
 }
+
+/// What the plaintext card says once the companion's key is paired for this
+/// phone (review net-9 R9-2): pairing is not offered again, the pages that
+/// go through the companion are open, and this one is said to run over adb.
+/// `what` names the page's data.
+pub fn plain_proved_text(what: &str) -> String {
+    format!(
+        "The companion's key is paired for this phone: Messages and the Companion tab are open (they go through the companion's own channel, and its session refuses a peer that cannot prove the key). {what} runs over adb, which is not encrypted here: use a cable for it, or continue below and send it in the clear."
+    )
+}
+
+/// Said beside the button that answers the adb question on a page that is
+/// open for its companion part (review net-9 R9-2, R9-3).
+pub const ADB_PART_SHUT: &str = "The adb part of this page is shut until you answer.";
+
+/// What the Companion tab says in place of its install, update, uninstall
+/// and grant buttons while the link's question is open (review net-9
+/// R9-4).
+pub const COMPANION_ADB_TEXT: &str = "Installing, updating, removing or granting permissions to the companion goes over adb, which is not encrypted here: anyone on this link could swap the app for another. Install the companion by cable, or on the phone itself (F-Droid or the GitHub release), then pair it here. If you must install over this link, the button below sends it in the clear.";
 
 /// The words of the plaintext card.
 pub fn plain_card_text(what: &str) -> String {
@@ -197,48 +237,106 @@ mod tests {
 
     #[test]
     fn the_type_of_a_transport() {
-        assert_eq!(classify("R58M12345", false, false), Security::Usb);
-        assert_eq!(classify("emulator-5554", false, false), Security::Usb);
+        assert_eq!(classify("R58M12345", None, false, false), Security::Usb);
+        assert_eq!(classify("emulator-5554", None, false, false), Security::Usb);
         // (review net-8 R8-1: a colon makes it a network transport - a host
         // name is no cable - and an unproven one is plaintext)
-        assert_eq!(classify("abc:def", false, false), Security::Plaintext);
+        assert_eq!(classify("abc:def", None, false, false), Security::Plaintext);
         assert_eq!(
-            classify("phone.lan:5555", false, false),
+            classify("phone.lan:5555", None, false, false),
             Security::Plaintext
         );
         assert_eq!(
-            classify("[fe80::1%gone0]:5555", false, false),
+            classify("[fe80::1%gone0]:5555", None, false, false),
             Security::Plaintext
         );
         let by_name = "adb-R58M12345-AbCdEf._adb-tls-connect._tcp";
-        assert_eq!(classify(by_name, false, false), Security::Wireless);
+        assert_eq!(classify(by_name, None, false, false), Security::Wireless);
         // (a trailing dot some platform-tools builds add)
         assert_eq!(
-            classify(&format!("{by_name}."), false, false),
+            classify(&format!("{by_name}."), None, false, false),
             Security::Wireless
         );
         // an address nothing proves: plaintext - the safe reading
         assert_eq!(
-            classify("192.168.1.50:5555", false, false),
+            classify("192.168.1.50:5555", None, false, false),
             Security::Plaintext
         );
         assert_eq!(
-            classify("[fe80::1]:5555", false, false),
+            classify("[fe80::1]:5555", None, false, false),
             Security::Plaintext
         );
         // announced as a TLS connect service: TLS
         assert_eq!(
-            classify("192.168.1.50:37123", false, true),
+            classify("192.168.1.50:37123", None, false, true),
             Security::Wireless
         );
         // adb tcpip is plaintext whatever else is said
         assert_eq!(
-            classify("192.168.1.50:5555", true, true),
+            classify("192.168.1.50:5555", None, true, true),
             Security::Plaintext
         );
         assert!(
             Security::Plaintext.plain() && !Security::Wireless.plain() && !Security::Usb.plain()
         );
+    }
+
+    /// Review net-9 R8-1 refinement, the probe's formats: the adb server's
+    /// `usb:` field is the positive proof of a cable; a listed transport
+    /// without it is a network one, whatever its serial looks like.
+    #[test]
+    fn the_usb_field_is_the_proof_of_a_cable() {
+        // a phone whose own serial holds a colon, on a cable
+        for s in ["00:11:22:33:44:55", "a:b", "R58:M12"] {
+            assert_eq!(classify(s, Some(true), false, false), Security::Usb, "{s}");
+            // ... and the same text listed without a usb field is a network
+            assert_eq!(
+                classify(s, Some(false), false, false),
+                Security::Plaintext,
+                "{s}"
+            );
+        }
+        // forms that looked like a cable by shape: no usb field, no cable
+        for s in [
+            "ADB-X._ADB-TLS-CONNECT._TCP",
+            "adb-R58M12345-AbCdEf",
+            "192.168.1.5",
+            "phone.local",
+            "host.example.com",
+            "serial@host",
+            "0123456789ABCDEF",
+            "localhost:5555",
+            "127.0.0.1:5555",
+            "vsock:2:5555",
+        ] {
+            assert_eq!(
+                classify(s, Some(false), false, false),
+                Security::Plaintext,
+                "{s}"
+            );
+        }
+        // an mDNS name can never be a cable, whatever a field says
+        let named = "adb-R58M12345-AbCdEf._adb-tls-connect._tcp";
+        assert_eq!(
+            classify(named, Some(true), false, false),
+            Security::Wireless
+        );
+        // an emulator is local; a lookalike is not
+        assert_eq!(
+            classify("emulator-5554", Some(false), false, false),
+            Security::Usb
+        );
+        assert_eq!(
+            classify("emulator-5554:5555", Some(false), false, false),
+            Security::Plaintext
+        );
+        assert_eq!(
+            classify("emulator-", Some(false), false, false),
+            Security::Plaintext
+        );
+        // not listed: the shape decides, as before
+        assert_eq!(classify("R58M12345", None, false, false), Security::Usb);
+        assert_eq!(classify("a:b", None, false, false), Security::Plaintext);
     }
 
     #[test]

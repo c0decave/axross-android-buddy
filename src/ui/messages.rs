@@ -132,6 +132,13 @@ pub struct MessagesPane {
     pub cache_view: Option<crate::messages::CacheView>,
     /// The tests' fakes only (BUDDY_COMPANION_UNPINNED): any build.
     pub allow_unpinned: bool,
+    /// The link's question is answered (a cable, or the user's answer):
+    /// what this tab does over adb - Google Messages' database - may run.
+    /// The window says it each frame (review net-9 R9-3).
+    pub adb_open: bool,
+    /// This phone is on a network connection: the adb part carries the
+    /// mark.
+    pub over_adb: bool,
     /// A development build the user accepted for this phone (this run).
     pub accept: Option<[u8; 32]>,
     /// The installed companion's SHA-256 when it is not a release.
@@ -420,6 +427,8 @@ impl Default for MessagesPane {
             cache_told: None,
             cache_view: None,
             allow_unpinned: buddy_companion::setup::test_unpinned(),
+            adb_open: true,
+            over_adb: false,
             accept: None,
             untrusted: None,
             missing: Vec::new(),
@@ -3645,6 +3654,7 @@ impl MessagesPane {
         };
         let src = self.source;
         let (have_rcs, loading_rcs) = (self.rcs.is_some(), self.loading_rcs);
+        let (adb_open, over_adb) = (self.adb_open, self.over_adb);
         let mut ask_root = false;
         let mut show_switch = false;
         kit::panel(
@@ -3678,18 +3688,31 @@ impl MessagesPane {
                     if ui.button("Show").clicked() {
                         pick = Some(Source::Root);
                     }
-                } else if ui
-                    .add_enabled(
-                        !loading_rcs,
-                        egui::Button::new(if loading_rcs {
-                            "Reading…"
-                        } else {
-                            "Turn on…"
-                        }),
-                    )
-                    .clicked()
-                {
-                    ask_root = true;
+                } else {
+                    // (the read goes over adb: the mark beside the button
+                    // itself, and a shut link says so - review net-9 R9-3)
+                    if over_adb {
+                        ui.label(
+                            egui::RichText::new(crate::linksec::OVER_ADB_MARK)
+                                .small()
+                                .color(p.warn),
+                        )
+                        .on_hover_text(crate::ui::wifi::adb_part(crate::ui::Tab::Messages));
+                    }
+                    if ui
+                        .add_enabled(
+                            !loading_rcs && adb_open,
+                            egui::Button::new(if loading_rcs {
+                                "Reading…"
+                            } else {
+                                "Turn on…"
+                            }),
+                        )
+                        .on_disabled_hover_text(crate::linksec::ADB_PART_SHUT)
+                        .clicked()
+                    {
+                        ask_root = true;
+                    }
                 }
             },
             |ui| {

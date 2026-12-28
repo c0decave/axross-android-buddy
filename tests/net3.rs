@@ -1050,6 +1050,10 @@ fn a_restart_over_the_network_says_how_to_come_back() {
     g.until(Duration::from_secs(10), "opened", |a| {
         a.sessions.get(&dk).is_some_and(|s| s.device.is_some())
     });
+    // (the link's question answered, as the user did on the Tools page: a
+    // restart is asked on a phone that was accepted - review net-9 R9-1)
+    wifi::acknowledge(&mut g.app, "192.168.1.50:5555");
+    g.frame();
     g.app.open_ask(
         &dk,
         (

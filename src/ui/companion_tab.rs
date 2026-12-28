@@ -1012,7 +1012,7 @@ impl CompanionPane {
                 }
                 if v.plain {
                     ui.label(
-                        RichText::new("This connection is not encrypted. Pairing is still safe here - compare the number on both screens, and say no if they differ - and then the companion's own channel (messages, the live view, typed text through the companion) is authenticated and encrypted. What goes over ADB itself (files, the shell) stays readable: a cable or Wireless debugging is the safe way for those.")
+                        RichText::new("This connection is not encrypted. Pairing is still safe here - compare the number on both screens, and say no if they differ - and then the companion's own channel (messages, the live view, typed text through the companion) is authenticated and encrypted. What goes over ADB itself (files, the shell, backups, installs) stays readable on this link and is marked \"over adb\": use a cable for those (a cable needs no encryption), or put the phone on Wi-Fi and use Wireless debugging (designed to be encrypted; buddy cannot confirm it).")
                             .color(pal.warn),
                     );
                 }

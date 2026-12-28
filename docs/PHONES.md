@@ -78,7 +78,7 @@ connections): the program puts nothing on the network itself, and all of it runs
   this computer: a device on the network can read everything sent (files, typed text, an unlock PIN -
   the unlock dialog asks first) and can pretend to be the phone or take the connection over. The phone
   also takes ADB connections on port 5555 from the whole network until it restarts - allow only your
-  own computer, use trusted networks, prefer Wireless debugging (encrypted).
+  own computer, use trusted networks, prefer a cable, or Wireless debugging (designed to be encrypted; buddy cannot confirm it).
 - **Known phones** are remembered in `settings.json` by wireless-debugging ID (`adb-<serial>-<random>`)
   or, for `adb tcpip`, by serial - never by address alone, never with a code or password.
   - A phone is **verified** when it passed that check against what was remembered, or you brought it

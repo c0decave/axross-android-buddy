@@ -742,7 +742,7 @@ pub fn effective_sdk(reported: Option<u32>, want: &Expect) -> Result<Option<u32>
     }
     if let Some(r) = reported.filter(|r| *r < crate::tlsplan::FIRST_TLS_SDK) {
         return Err(format!(
-            "{}this address speaks plain adb and says the phone is Android (API {r}), but this phone was reached with Wireless debugging (encrypted) before, or as a newer Android: a phone does not become older, so what answers is not trusted as it. It was disconnected again. Next: connect by cable to check the phone, or use Wireless debugging (pairing) again.",
+            "{}this address speaks plain adb and says the phone is Android (API {r}), but this phone was reached with Wireless debugging before, or as a newer Android: a phone does not become older, so what answers is not trusted as it. It was disconnected again. Next: connect by cable to check the phone, or use Wireless debugging (pairing) again.",
             crate::tlsplan::PLAIN_REFUSED
         ));
     }

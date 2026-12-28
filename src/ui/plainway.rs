@@ -44,7 +44,7 @@ pub fn card(app: &mut App, ui: &mut Ui, link: LinkKind) -> bool {
             ui.add(
                 egui::Label::new(
                     RichText::new(
-                        "Could not read this phone's Android version. Android 11 and newer have Wireless debugging (encrypted), which is the way; Android 10 and older have only the older way. Next: check that USB debugging is allowed on the phone's screen and try again - or, if you know it is Android 10 or older (Settings → About phone), say so.",
+                        "Could not read this phone's Android version. Android 11 and newer have Wireless debugging (designed to be encrypted; buddy cannot confirm it), which is the way; Android 10 and older have only the older way. Next: check that USB debugging is allowed on the phone's screen and try again - or, if you know it is Android 10 or older (Settings → About phone), say so.",
                     )
                     .color(pal.warn),
                 )
@@ -76,7 +76,7 @@ pub fn card(app: &mut App, ui: &mut Ui, link: LinkKind) -> bool {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "Not offered: encrypted Wireless debugging comes first. {next}"
+                        "Not offered: Wireless debugging (designed to be encrypted; buddy cannot confirm it) comes first. {next}"
                     ))
                     .color(pal.warn),
                 )

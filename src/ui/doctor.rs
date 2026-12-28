@@ -330,7 +330,7 @@ pub fn draw(ui: &mut Ui, d: &Diagnosis, pal: &crate::theme::Palette) -> Option<A
 pub fn section(app: &mut App, ui: &mut Ui) {
     let pal = crate::theme::palette(ui.ctx());
     ui.label(
-        "Which link this phone is on, whether the encrypted connection (Wireless debugging, TLS) works, why not, and what to do next.",
+        "Which link this phone is on, whether Wireless debugging (designed to be encrypted; buddy cannot confirm it) works, why not, and what to do next.",
     );
     // the phone: a remembered one, or an address
     let phones: Vec<(String, String)> = app

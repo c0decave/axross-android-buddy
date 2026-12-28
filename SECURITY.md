@@ -403,7 +403,8 @@ typed text, no file contents; the home folder is written as `~`.
   few hundred milliseconds in memory. Nothing of it is logged; the output
   device's name is not logged either (it can carry a person's name).
 - Over Wi-Fi with legacy `adb tcpip`, the sound crosses the network
-  unencrypted like everything else (see below).
+  unencrypted like everything else (see below); the sound has no
+  encrypted path other than a cable.
 
 ## The ADB connection
 
@@ -423,21 +424,26 @@ typed text, no file contents; the home folder is written as `~`.
   `--no-adb-autostart` or the setting turns it off.
 - **What kind of connection it is.** The adb server does not say: a
   wireless-debugging phone it connected itself is listed as
-  `adb-<serial>-<random>._adb-tls-connect._tcp` (TLS), but `adb connect
-  ip:port` lists `ip:port` whether the port is wireless debugging's (TLS,
-  upgraded inside the transport, invisible in the list) or `adb tcpip`'s
-  (plaintext). The program calls a network transport TLS only when
-  something proves it - the service name, or the server's mDNS announcing
-  that very address as `_adb-tls-connect` - and **plaintext otherwise**
-  (src/linksec.rs). A plaintext connection shows "not encrypted" in every
+  `adb-<serial>-<random>._adb-tls-connect._tcp`, but `adb connect
+  ip:port` lists `ip:port` whether the port is wireless debugging's
+  (designed to be encrypted, upgraded inside the transport, invisible in
+  the list) or `adb tcpip`'s (plaintext). Anything of a network's shape
+  (`:port`, a host name, an address with a zone) is a network transport,
+  never a cable - decided by the shape, not by whether it parses as an
+  address - and unless something proves otherwise it is **plaintext**
+  (src/linksec.rs). The program never calls an adb transport encrypted: it
+  says "adb connection, encryption not confirmed" or "not encrypted".
+  A plaintext connection shows "not encrypted" in every
   phone's header and list, and each tab that carries private data (the
   screen, typing and the PIN, Messages, Files, backup, installs, the shell)
-  asks once per phone and session before it opens.
-- **What TLS does and does not give.** Wireless debugging encrypts, and
-  the phone checks this computer's certificate (pinned at pairing). The
-  adb server does not pin the phone's: a TLS transport hides the traffic
-  and keeps a stranger from using the phone, but it does not prove to this
-  computer that the other end is its phone (docs/PHONES.md; this could
+  asks once per phone and session before it opens; the card offers to pair
+  the companion's key first, because that is the one encrypted and
+  verified connection on such a link.
+- **What TLS does and does not give.** Wireless debugging is designed to
+  encrypt, and the phone checks this computer's certificate (pinned at
+  pairing); buddy cannot confirm that a given adb connection used it. The
+  adb server does not pin the phone's: even a TLS transport would not prove
+  to this computer that the other end is its phone (docs/PHONES.md; this could
   not be re-checked against platform-tools where this was written - the
   documentation and the adb source are the evidence). A serial number is
   public and the hash of an Android ID is something any host that ever
@@ -491,15 +497,16 @@ typed text, no file contents; the home folder is written as `~`.
   the AOSP sources are in docs/PHONE-NETWORK.md). The adb server's list
   carries no transport type: `host:devices-l` has the serial, state,
   product, model, device and transport id, and nothing else. This program
-  calls a transport encrypted when its serial is the server's own
-  mDNS-instance form, or when the server's mDNS lists the address as a
-  connect service **and** this program's own probe of the address got the
-  TLS upgrade (`STLS`) rather than the `AUTH` a plaintext port answers with.
-  An announcement alone is never enough: anyone on the network can announce
-  one for a plaintext port. And neither says *who* answered: the adb
-  server's TLS client accepts any certificate the phone shows
-  (its certificate-verify callback is a bare `return 1`, platform-tools `transport.cpp`), so
-  "encrypted" means encrypted to whoever answered. Over such a transport the
+  marks a transport as Wireless-debugging-like when its serial is the
+  server's own mDNS-instance form, or when the server's mDNS lists the
+  address as a connect service **and** this program's own probe of the
+  address got the TLS upgrade (`STLS`) rather than the `AUTH` a plaintext
+  port answers with. That is a mark, not a proof of encryption (round 7):
+  anyone on the network can announce a name, the adb server reports no TLS
+  state and never insists on it, and its TLS client accepts any
+  certificate the phone shows (its certificate-verify callback is a bare
+  `return 1`, platform-tools `transport.cpp`) - so even where TLS is used
+  (it is designed to be) the traffic is hidden from a listener but goes to whoever answered. Over such a transport the
   private tabs ask "Is this your phone?" first, unless this program
   verified the phone (a known phone's checks) or the companion proved its
   pinned key on it.
@@ -507,8 +514,8 @@ typed text, no file contents; the home folder is written as `~`.
   address, shown by the neighbour table) is kept and held to; on any
   network the gateway's, the Wi-Fi's name and the prefix are kept as
   hashes, and a remembered address is tried by itself only there.
-  Wireless debugging with pairing (Android 11+) is TLS; USB never leaves
-  the cable.
+  Wireless debugging with pairing (Android 11+) is designed to use TLS
+  (buddy cannot confirm it); USB never leaves the cable.
 - An APK installed from the phone's shared storage is checked by its
   size, then read by Android's installer: an app with storage access
   could swap the file in between. Android's signature rules limit what a

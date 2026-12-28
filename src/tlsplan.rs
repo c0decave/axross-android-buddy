@@ -96,10 +96,10 @@ pub fn guard(
     match refusal(&p, grant.is_some_and(|g| g.opted_in)) {
         None => Ok(()),
         Some(_) if sdk.is_none() => Err(format!(
-            "{SDK_UNKNOWN}this address speaks plain adb (adb tcpip, not encrypted) and the phone's Android version could not be read, so it is not known whether Wireless debugging (encrypted) exists on it. It was disconnected again. Next: connect the phone by cable once to read it, or - if you know it is Android 10 or older - confirm that and connect again."
+            "{SDK_UNKNOWN}this address speaks plain adb (adb tcpip, not encrypted) and the phone's Android version could not be read, so it is not known whether Wireless debugging exists on it. It was disconnected again. Next: connect the phone by cable once to read it, or - if you know it is Android 10 or older - confirm that and connect again."
         )),
         Some(r) => Err(format!(
-            "{PLAIN_REFUSED}this address speaks plain adb (adb tcpip) and the phone is Android {} - it has Wireless debugging, which is encrypted. It was disconnected again. {r}",
+            "{PLAIN_REFUSED}this address speaks plain adb (adb tcpip) and the phone is Android {} - it has Wireless debugging (designed to be encrypted; buddy cannot confirm it). It was disconnected again. {r}",
             sdk.map_or_else(|| "?".to_owned(), |s| format!("(API {s})"))
         )),
     }

@@ -7,6 +7,49 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
 
 ## Unreleased
 
+### Network mode, review round 8 (no cable by name, a way to the encrypted channel, honest words, layout at 125 % and 150 %)
+
+- **A host name is no cable (R8-1):** a transport listed as `phone.lan:5555`, `localhost:5555` or `[fe80::1%gone]:5555`
+  (an `adb connect` made in a terminal) is a network transport by its shape (anything with a colon, a bracket or a zone),
+  plaintext unless proven otherwise, and asks before every private tab. Fail closed: only a serial that cannot be a
+  network name is a cable.
+- **A way to the encrypted channel on a plaintext link (R8-2):** the plaintext card offers "Pair the companion's key",
+  and the Companion tab stays open behind it - pairing is protected by the number both screens show.
+- **Adb-only tabs say so (R8-5):** once the companion proved its key, Files, Shell, Apps, Backup, Logcat and the other
+  tabs that still run over adb carry the mark "Over adb (encryption not confirmed)" with a tooltip, next steps and docs.
+  The design for carrying them over the companion channel is in docs/PHONE-NETWORK.md ("Planned").
+- **Honest words everywhere (R8-3, R8-4):** no string, SECURITY.md, README or doc never says an adb connection, Wireless
+  debugging included, is encrypted, safe or verified; the companion channel's claim is the one allowed. A test scans
+  every string literal of the program and the documents.
+- **Layout at 125 % and 150 % (R8-6):** the sidebar scales and folds to an icon rail on a narrow window (and by a
+  button), the window's minimum size follows the scale, and no tab needs sideways scrolling at the minimum window or the
+  default one; a test per tab and scale checks it with a real pointer click.
+- **The test lock is the lock (R8-8):** `hostnet::Turn` is the guard of a real lock; it cannot be made without it.
+
+### Network mode, review rounds 6 and 7 (one honest statement about adb, zones, a guard for the tests)
+
+- **No adb transport is called encrypted (R7-1):** the adb server reports no TLS state and does not insist on it, so a
+  Wireless debugging connection is shown as "adb connection, encryption not confirmed"; the card is titled "Is this your
+  phone? Not known to be encrypted"; the doctor's words follow. Only the companion channel is called encrypted and
+  verified, and only after its key proved itself.
+- **Link-local zones (R6-5, R6-8, R7-3, R7-4, R7-6):** an address announced without its interface is held back with a
+  next step; zones are stored by interface name; a typed scope-less link-local address in the doctor asks for an
+  interface; a remembered zone that is gone names the interface and the step; "Switch to Wi-Fi" refreshes an entry that
+  had no proof.
+- **Smaller fixes (R6-1..R6-4, R6-7, R7-2, R7-5):** the clones of a connection share the unanswered-write mark; the Apps
+  list keeps its height and its action buttons their place; the card for a typed address no longer says the connection is
+  encrypted; install progress is whole only after the phone's answer; the process-wide test overrides assert the test
+  lock at run time.
+
+### Network mode, review round 4 (slow links, one list of phone states)
+
+- **A transfer under way is the link's activity (R4-2):** the heartbeat does not close a session whose ping waits behind
+  one chunk on a slow link; a half-open link still ends in bounded time.
+- **One enumeration of phone states (R4-4..R4-7):** every surface (the several-phones view, the Files pane, the page
+  banners, a lost network phone) takes its words and steps from one `PhoneState`; "Is this your phone?" asks for the end of
+  the serial from the phone's own screen; the doctor probes only the selected phone's announcements on private addresses;
+  Fetch says "dropped" only for a lost connection.
+
 ### Network mode, review round 5 (install on a slow link, a real proof, no steering by the peer)
 
 - **A bulk write is a transfer under way (R5-1):** an APK install, a backup, a restore or any stream that writes
@@ -39,8 +82,9 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   your word that it is Android 10 or older (shown as yours); the card no longer says "TLS first" while reading.
 - **A server-made name is a hint, not the proof (N5):** `adb-<serial>-<x>._adb-tls-connect` starts the identity
   check; until it passes the transport is "Is this your phone?".
-- **Honest words:** "encrypted (TLS)" protects against eavesdropping; only "verified" (pinned companion key, or the
-  identity check of a known phone) protects against an active attacker. The row shows both marks.
+- **Honest words:** (corrected in round 7: buddy no longer calls any adb transport "encrypted") a Wireless
+  debugging connection is designed to be encrypted but buddy cannot confirm it; only the companion's pinned key proves
+  who answered. The row shows both marks.
 - **Forgetting the key pairs again cleanly (N6, N7):** *Forget the key* tells the phone too (sealed session);
   *Pair again* goes over the sealed session when this program holds the phone's key, and over a plain one when
   the phone forgot; a phone that holds a key this program lost says to tap *Forget the paired computer*. The
@@ -87,8 +131,8 @@ and this file must name the same version ([RELEASING](docs/RELEASING.md)).
   verified" in the header and the list. A legacy entry without an Android ID hash asks "Is this your
   phone?" with what answered. Twins, the selection's follow and "same phone" need verified transports.
   Something else at a remembered address stops the automatic reconnect there.
-- **Encryption is told by its proof (N3):** a network transport is TLS only when its service name or the
-  server's mDNS says so, and **plaintext otherwise**; every phone's header says "not encrypted" and the tabs
+- **Plaintext unless something says otherwise (N3):** a network transport is marked Wireless-debugging-like only when
+  its service name or the server's mDNS says so (a mark, not a proof of encryption - see round 7), and **plaintext otherwise**; every phone's header says "not encrypted" and the tabs
   with private data ask once per phone and session. Hostile or unknown means plaintext.
 - **Authentication (N4):** the companion's pinned key - Keystore ECDSA on the phone, one key per
   installation here, a number on both screens at pairing over a cable or TLS - an authenticated ECDH

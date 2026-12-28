@@ -273,8 +273,8 @@ began, and the current development branch):
   against the keys it paired (`adbd_tls_verify_cert`). **The host accepts any certificate the phone shows**
   (`tls_->SetCertVerifyCallback([](X509_STORE_CTX*) { return 1; })`,
   [`transport.cpp`](https://raw.githubusercontent.com/aosp-mirror/platform_system_core/android-11.0.0_r1/adb/transport.cpp);
-  unchanged in the current branch): the adb server does not pin the phone. So "TLS" is *encrypted*, and
-  *authenticated for the phone's side only* - the companion's key is what authenticates the phone.
+  unchanged in the current branch): the adb server does not pin the phone. So the protocol encrypts when it is used (the host does not insist on it, and buddy cannot confirm it for a given transport), and
+  authenticates only this computer to the phone, never the phone to this computer - the companion's key is what authenticates the phone.
   After the handshake the client peeks a byte to learn whether the phone rejected its certificate.
 - **TLS or plain is the phone's first word.** The host sends `CNXN`; Wireless debugging's listener answers
   `STLS` (`A_STLS`), the legacy `adb tcpip` listener answers `AUTH` (`handle_new_connection` in

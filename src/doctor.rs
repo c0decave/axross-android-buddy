@@ -481,7 +481,7 @@ pub fn diagnose(f: &Facts) -> Diagnosis {
                     "Needs this phone's opt-in and the cable once",
                     Action::OlderWay,
                 ),
-                Step::say("Or keep the cable: it is encrypted by being a cable."),
+                Step::say("Or keep the cable: a cable needs no encryption."),
             ],
         );
     }

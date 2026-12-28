@@ -59,18 +59,20 @@ impl Pair {
             let mut moved = false;
             while let Some(f) = self.c.next_out(self.now) {
                 moved = true;
-                if !self.drop_c2p && self.p_err.is_none() {
-                    if let Err(e) = self.p.handle(f, self.now) {
-                        self.p_err = Some(e);
-                    }
+                if !self.drop_c2p
+                    && self.p_err.is_none()
+                    && let Err(e) = self.p.handle(f, self.now)
+                {
+                    self.p_err = Some(e);
                 }
             }
             while let Some(f) = self.p.next_out(self.now) {
                 moved = true;
-                if !self.drop_p2c && self.c_err.is_none() {
-                    if let Err(e) = self.c.handle(f, self.now) {
-                        self.c_err = Some(e);
-                    }
+                if !self.drop_p2c
+                    && self.c_err.is_none()
+                    && let Err(e) = self.c.handle(f, self.now)
+                {
+                    self.c_err = Some(e);
                 }
             }
             for e in self.p.take_effects() {
@@ -130,15 +132,15 @@ impl Pair {
 
     fn advance(&mut self, dt: Duration) {
         self.now += dt;
-        if self.c_err.is_none() {
-            if let Err(e) = self.c.tick(self.now) {
-                self.c_err = Some(e);
-            }
+        if self.c_err.is_none()
+            && let Err(e) = self.c.tick(self.now)
+        {
+            self.c_err = Some(e);
         }
-        if self.p_err.is_none() {
-            if let Err(e) = self.p.tick(self.now) {
-                self.p_err = Some(e);
-            }
+        if self.p_err.is_none()
+            && let Err(e) = self.p.tick(self.now)
+        {
+            self.p_err = Some(e);
         }
         self.p_write();
         self.settle();
@@ -436,7 +438,7 @@ fn ids_run_out_after_65535_and_opens_are_rate_limited() {
                 t.c.rst(sid, RstCode::Reset, "test", t.now);
                 t.settle();
                 // (the phone's late frames are fine; time passes so the rate is not what stops it)
-                if n % 200 == 0 {
+                if n.is_multiple_of(200) {
                     t.advance(Duration::from_secs(11));
                 }
             }

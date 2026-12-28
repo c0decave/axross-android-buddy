@@ -197,10 +197,10 @@ impl Shared {
             } else {
                 io.flags.closed.store(true, Ordering::SeqCst);
             }
-            if self.role == Role::Computer {
-                if let Some(gate) = &self.gate {
-                    gate.connection_ended();
-                }
+            if self.role == Role::Computer
+                && let Some(gate) = &self.gate
+            {
+                gate.connection_ended();
             }
         }
     }
@@ -590,10 +590,7 @@ impl Shared {
     fn housekeeper(self: Arc<Self>, accepted: Option<Receiver<Accepted>>) {
         loop {
             let got = match &accepted {
-                Some(rx) => match rx.recv_timeout(TICK) {
-                    Ok(a) => Some(a),
-                    Err(_) => None,
-                },
+                Some(rx) => rx.recv_timeout(TICK).ok(),
                 None => {
                     std::thread::sleep(TICK);
                     None

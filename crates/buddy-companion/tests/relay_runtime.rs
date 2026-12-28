@@ -90,11 +90,11 @@ fn fake_adbd(kind: Adbd) -> FakeAdbd {
                                 ended.lock().unwrap().push(Saw::Reset);
                                 return;
                             }
-                            if let Adbd::ResetAfter(limit) = kind {
-                                if total >= limit {
-                                    sock::reset_on_close(&c);
-                                    return;
-                                }
+                            if let Adbd::ResetAfter(limit) = kind
+                                && total >= limit
+                            {
+                                sock::reset_on_close(&c);
+                                return;
                             }
                         }
                         Err(_) => {

@@ -28,7 +28,9 @@ fn was_refused(c: &mut TcpStream) -> bool {
             e.kind(),
             std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
         ),
-        Ok(_) => true,
+        Ok(0) => true,
+        // (a taken connection says nothing; a byte would be a surprise)
+        Ok(_) => false,
     }
 }
 

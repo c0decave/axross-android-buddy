@@ -138,10 +138,10 @@ impl Reconnect {
         if up_for >= STABLE {
             self.next = None;
         }
-        if let EndCause::Phone(r) = cause {
-            if !r.auto_reconnect() {
-                self.held = Some(*r);
-            }
+        if let EndCause::Phone(r) = cause
+            && !r.auto_reconnect()
+        {
+            self.held = Some(*r);
         }
     }
 

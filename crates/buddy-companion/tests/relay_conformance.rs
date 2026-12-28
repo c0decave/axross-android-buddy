@@ -20,7 +20,7 @@ fn fixture() -> Value {
 }
 
 fn unhex(s: &str) -> Vec<u8> {
-    assert!(s.len() % 2 == 0, "odd hex");
+    assert!(s.len().is_multiple_of(2), "odd hex");
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
         .collect()
@@ -231,10 +231,10 @@ fn same(want: &Value, got: &Frame) -> Result<(), String> {
     if t != got.type_name() {
         return Err(format!("wanted {t}, the phone sent {got:?}"));
     }
-    if let Some(s) = want.get("sid").and_then(Value::as_u64) {
-        if s != got.sid() as u64 {
-            return Err(format!("sid {s} wanted, got {got:?}"));
-        }
+    if let Some(s) = want.get("sid").and_then(Value::as_u64)
+        && s != got.sid() as u64
+    {
+        return Err(format!("sid {s} wanted, got {got:?}"));
     }
     let bad = |what: &str| Err(format!("{what} differs: wanted {want}, got {got:?}"));
     match got {
@@ -276,13 +276,12 @@ fn same(want: &Value, got: &Frame) -> Result<(), String> {
                 return bad("credit");
             }
         }
-        Frame::Ping { token } | Frame::Pong { token } => {
+        Frame::Ping { token } | Frame::Pong { token }
             if want
                 .get("token")
-                .is_some_and(|t| t.as_str() != Some(&format!("{token:016x}")))
-            {
-                return bad("token");
-            }
+                .is_some_and(|t| t.as_str() != Some(&format!("{token:016x}"))) =>
+        {
+            return bad("token");
         }
         _ => {}
     }

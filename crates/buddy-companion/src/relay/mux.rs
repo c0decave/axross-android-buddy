@@ -509,14 +509,13 @@ impl Mux {
                     .iter()
                     .filter(|f| matches!(f, Frame::Pong { .. }))
                     .count();
-                if pongs > PONGS_MAX {
-                    if let Some(i) = self
+                if pongs > PONGS_MAX
+                    && let Some(i) = self
                         .ctl
                         .iter()
                         .position(|f| matches!(f, Frame::Pong { .. }))
-                    {
-                        self.ctl.remove(i);
-                    }
+                {
+                    self.ctl.remove(i);
                 }
                 Ok(())
             }
@@ -815,11 +814,12 @@ impl Mux {
                 }
                 continue;
             }
-            if let Some(h) = s.half_since {
-                if !(s.fin_sent && s.fin_recv) && age(h.max(s.last_activity)) >= HALF_CLOSED {
-                    dead.push((sid, "half-closed with no data"));
-                    continue;
-                }
+            if let Some(h) = s.half_since
+                && !(s.fin_sent && s.fin_recv)
+                && age(h.max(s.last_activity)) >= HALF_CLOSED
+            {
+                dead.push((sid, "half-closed with no data"));
+                continue;
             }
             if answering {
                 if s.credit_wait_since.is_some_and(|t| age(t) >= stall) {
@@ -862,11 +862,5 @@ impl Mux {
         self.ctl.push_back(Frame::Ping { token: self.token });
         self.last_ping = now;
         self.ping_deadline = Some(now + self.cfg.pong_timeout());
-    }
-
-    /// When [`Mux::tick`] next has something to do, at the latest.
-    pub fn next_wake(&self, now: Instant) -> Duration {
-        let _ = now;
-        Duration::from_millis(100)
     }
 }

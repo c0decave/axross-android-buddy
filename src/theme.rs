@@ -880,7 +880,30 @@ pub fn apply(ctx: &egui::Context, choice: &Choice, design: &Design) {
         d.insert_temp(motion_id(), design.reduce_motion);
     });
     ctx.set_theme(pref);
-    ctx.set_zoom_factor(design.scale.clamp(SCALE_MIN, SCALE_MAX));
+    let old = ctx.zoom_factor();
+    let new = design.scale.clamp(SCALE_MIN, SCALE_MAX);
+    ctx.set_zoom_factor(new);
+    // (the window's least size is in the points the pages lay out in, so the
+    // OS minimum grows with the scale: a window that was fine at 100 % is not
+    // 480 points wide at 150 % - review net-8 R8-6)
+    let monitor = ctx.input(|i| i.viewport().monitor_size);
+    ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(min_window(
+        monitor.map(|m| m * old / new),
+    )));
+}
+
+/// The least window the pages are laid out for, in points (the layout
+/// needs this much: the sidebar's rail, the pages' wrapping toolbars).
+pub const MIN_WINDOW: egui::Vec2 = egui::vec2(720.0, 480.0);
+
+/// [`MIN_WINDOW`], held to the monitor's size in the same points (a window
+/// larger than its screen cannot be moved or closed): on a smaller screen
+/// the pages scroll, as they always could.
+pub fn min_window(monitor: Option<egui::Vec2>) -> egui::Vec2 {
+    match monitor.filter(|m| m.x > 100.0 && m.y > 100.0) {
+        Some(m) => egui::vec2(MIN_WINDOW.x.min(m.x * 0.95), MIN_WINDOW.y.min(m.y * 0.9)),
+        None => MIN_WINDOW,
+    }
 }
 
 /// A child Ui whose widgets show selected in the accent's soft colour
@@ -1503,6 +1526,36 @@ pub fn oklch(l: f64, c: f64, h: f64) -> Color32 {
 
 #[cfg(test)]
 mod tests {
+    /// Review net-8 R8-6: applying a scale tells the OS the least window in
+    /// the points the pages lay out in (egui turns them into pixels with the
+    /// new zoom), held to a small monitor.
+    #[test]
+    fn the_os_minimum_follows_the_scale_and_the_monitor() {
+        let min_of = |scale: f32| {
+            let ctx = egui::Context::default();
+            let (design, _) = design_of(scale, "comfortable", 8);
+            let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                apply(ui.ctx(), &Choice::System, &design);
+            });
+            assert_eq!(ctx.zoom_factor(), scale);
+            out.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .find_map(|c| match c {
+                    egui::ViewportCommand::MinInnerSize(s) => Some(*s),
+                    _ => None,
+                })
+                .expect("a minimum size was sent")
+        };
+        for scale in [0.9, 1.0, 1.25, 1.5] {
+            assert_eq!(min_of(scale), MIN_WINDOW, "scale {scale}");
+        }
+        let small = min_window(Some(egui::vec2(640.0, 400.0)));
+        assert!(small.x < 640.0 && small.y < 400.0, "{small:?}");
+        assert_eq!(min_window(Some(egui::vec2(3000.0, 2000.0))), MIN_WINDOW);
+        assert_eq!(min_window(None), MIN_WINDOW);
+    }
+
     use super::*;
 
     #[test]

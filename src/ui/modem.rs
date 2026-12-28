@@ -1437,7 +1437,10 @@ impl ModemPane {
             ui.label(RichText::new("Reading the radio (dumpsys telephony.registry, gsm.* properties; the companion where it can)…").weak());
             return;
         };
-        egui::ScrollArea::vertical().id_salt("modem-radio").auto_shrink([false, false]).show(ui, |ui| {
+        // (under a tall header there is no room left for a scroll area of its
+        // own: its viewport would be empty and its rows out of reach - the
+        // page's own scroll carries them then: review net-8 R8-6)
+        let mut body = |ui: &mut Ui| {
             if let Some(b) = &info.baseband {
                 ui.label(format!("Baseband: {b}"));
             }
@@ -1456,37 +1459,42 @@ impl ModemPane {
                         s.slot + 1,
                         s.operator.clone().unwrap_or_else(|| "no operator".into())
                     ));
-                    egui::Grid::new(("sim", s.slot)).num_columns(2).show(ui, |ui| {
-                        let mut row = |k: &str, v: String| {
-                            ui.label(RichText::new(k).weak());
-                            ui.label(v);
-                            ui.end_row();
-                        };
-                        row("Network", s.mcc_mnc.clone().unwrap_or_else(|| "?".into()));
-                        row(
-                            "Technology",
-                            format!(
-                                "{} ({}), voice {}{}",
-                                s.data_rat.name(),
-                                s.data_rat.generation(),
-                                s.voice_rat.name(),
-                                s.nr_state.as_ref().map(|n| format!(", NR {n}")).unwrap_or_default()
-                            ),
-                        );
-                        row(
-                            "Roaming",
-                            match s.roaming {
-                                Some(true) => "yes".into(),
-                                Some(false) => "no".into(),
-                                None => "?".into(),
-                            },
-                        );
-                        row("SIM", s.sim_state.clone().unwrap_or_else(|| "?".into()));
-                        if let Some(sv) = &s.service {
-                            row("Service", sv.clone());
-                        }
-                        row("Signal", signal_text(&s.signal));
-                    });
+                    egui::Grid::new(("sim", s.slot))
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            let mut row = |k: &str, v: String| {
+                                ui.label(RichText::new(k).weak());
+                                ui.label(v);
+                                ui.end_row();
+                            };
+                            row("Network", s.mcc_mnc.clone().unwrap_or_else(|| "?".into()));
+                            row(
+                                "Technology",
+                                format!(
+                                    "{} ({}), voice {}{}",
+                                    s.data_rat.name(),
+                                    s.data_rat.generation(),
+                                    s.voice_rat.name(),
+                                    s.nr_state
+                                        .as_ref()
+                                        .map(|n| format!(", NR {n}"))
+                                        .unwrap_or_default()
+                                ),
+                            );
+                            row(
+                                "Roaming",
+                                match s.roaming {
+                                    Some(true) => "yes".into(),
+                                    Some(false) => "no".into(),
+                                    None => "?".into(),
+                                },
+                            );
+                            row("SIM", s.sim_state.clone().unwrap_or_else(|| "?".into()));
+                            if let Some(sv) = &s.service {
+                                row("Service", sv.clone());
+                            }
+                            row("Signal", signal_text(&s.signal));
+                        });
                 });
             }
             ui.add_space(6.0);
@@ -1497,41 +1505,65 @@ impl ModemPane {
             if info.cells.is_empty() {
                 ui.label(RichText::new("No cells listed (Android lists them to apps with location access; dumpsys may not have them).").weak());
             } else {
-                egui::ScrollArea::horizontal().id_salt("modem-cells").show(ui, |ui| {
-                    egui::Grid::new("modem-cells-grid").striped(true).num_columns(10).show(ui, |ui| {
-                        for h in ["", "RAT", "MCC-MNC", "Cell", "TAC/LAC", "PCI", "ARFCN", "Band", "BW", "Signal"] {
-                            ui.label(RichText::new(h).strong());
-                        }
-                        ui.end_row();
-                        for c in &info.cells {
-                            ui.label(if c.registered { "serving" } else { "neighbour" });
-                            ui.label(c.rat.name());
-                            ui.label(c.mcc_mnc.clone().unwrap_or_default());
-                            // (where the phone is: masked in privacy mode)
-                            let cell = |v: Option<u64>| match v {
-                                Some(_) if privacy => mask::DOT.to_string().repeat(4),
-                                Some(v) => v.to_string(),
-                                None => String::new(),
-                            };
-                            ui.label(cell(c.cell_id));
-                            ui.label(cell(c.tac_lac.map(u64::from)));
-                            ui.label(cell(c.pci.map(u64::from)));
-                            ui.label(c.arfcn.map(|v| v.to_string()).unwrap_or_default());
-                            ui.label(c.band.clone().unwrap_or_default());
-                            ui.label(c.bandwidth_khz.map(|v| format!("{} MHz", v / 1000)).unwrap_or_default());
-                            ui.label(signal_text(&c.signal));
-                            ui.end_row();
-                        }
+                egui::ScrollArea::horizontal()
+                    .id_salt("modem-cells")
+                    .show(ui, |ui| {
+                        egui::Grid::new("modem-cells-grid")
+                            .striped(true)
+                            .num_columns(10)
+                            .show(ui, |ui| {
+                                for h in [
+                                    "", "RAT", "MCC-MNC", "Cell", "TAC/LAC", "PCI", "ARFCN",
+                                    "Band", "BW", "Signal",
+                                ] {
+                                    ui.label(RichText::new(h).strong());
+                                }
+                                ui.end_row();
+                                for c in &info.cells {
+                                    ui.label(if c.registered { "serving" } else { "neighbour" });
+                                    ui.label(c.rat.name());
+                                    ui.label(c.mcc_mnc.clone().unwrap_or_default());
+                                    // (where the phone is: masked in privacy mode)
+                                    let cell = |v: Option<u64>| match v {
+                                        Some(_) if privacy => mask::DOT.to_string().repeat(4),
+                                        Some(v) => v.to_string(),
+                                        None => String::new(),
+                                    };
+                                    ui.label(cell(c.cell_id));
+                                    ui.label(cell(c.tac_lac.map(u64::from)));
+                                    ui.label(cell(c.pci.map(u64::from)));
+                                    ui.label(c.arfcn.map(|v| v.to_string()).unwrap_or_default());
+                                    ui.label(c.band.clone().unwrap_or_default());
+                                    ui.label(
+                                        c.bandwidth_khz
+                                            .map(|v| format!("{} MHz", v / 1000))
+                                            .unwrap_or_default(),
+                                    );
+                                    ui.label(signal_text(&c.signal));
+                                    ui.end_row();
+                                }
+                            });
                     });
-                });
             }
             if !info.sources.is_empty() {
-                ui.label(RichText::new(format!("From: {}", info.sources.join(", "))).weak().small());
+                ui.label(
+                    RichText::new(format!("From: {}", info.sources.join(", ")))
+                        .weak()
+                        .small(),
+                );
             }
             for n in &info.notes {
                 ui.label(RichText::new(n).weak().small());
             }
-        });
+        };
+        if ui.available_height() < 260.0 {
+            body(ui);
+        } else {
+            egui::ScrollArea::vertical()
+                .id_salt("modem-radio")
+                .auto_shrink([false, false])
+                .show(ui, body);
+        }
     }
 
     fn terminal(

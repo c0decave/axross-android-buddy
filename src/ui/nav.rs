@@ -18,6 +18,57 @@ use crate::jobs::DeviceKey;
 /// The sidebar's width (DESIGN.md 2.4).
 pub const SIDEBAR_W: f32 = 248.0;
 
+/// The folded sidebar's width: icons only (review net-8 R8-6).
+pub const RAIL_W: f32 = 56.0;
+
+/// A window narrower than this many points folds the sidebar to the icon
+/// rail by itself (unless the user unfolded it): the pages need room, and
+/// at the largest scale the least window is only 720 points wide.
+pub const NARROW_BELOW: f32 = 900.0;
+
+/// How the sidebar is shown: by the window's width, or as the user chose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SidebarMode {
+    /// Folded when the window is narrower than [`NARROW_BELOW`].
+    #[default]
+    Auto,
+    /// Full width, whatever the window.
+    Full,
+    /// Icons only, whatever the window.
+    Rail,
+}
+
+impl SidebarMode {
+    /// Whether the sidebar is the icon rail in a window `width` points wide.
+    pub fn is_rail(self, width: f32) -> bool {
+        match self {
+            SidebarMode::Auto => width < NARROW_BELOW,
+            SidebarMode::Full => false,
+            SidebarMode::Rail => true,
+        }
+    }
+}
+
+/// The sidebar's width now (what the panel is given).
+pub fn sidebar_width(app: &App, window_width: f32) -> f32 {
+    if app.nav.sidebar.is_rail(window_width) {
+        RAIL_W
+    } else {
+        SIDEBAR_W
+    }
+}
+
+fn rail_id() -> egui::Id {
+    egui::Id::unique("sidebar-rail")
+}
+
+/// Whether the sidebar being drawn is the rail (set by [`sidebar`]).
+fn in_rail(ui: &Ui) -> bool {
+    ui.ctx()
+        .data(|d| d.get_temp::<bool>(rail_id()))
+        .unwrap_or(false)
+}
+
 /// The navigation's own state.
 #[derive(Default)]
 pub struct Nav {
@@ -36,6 +87,9 @@ pub struct Nav {
     pub fb_info: bool,
     /// The jobs list (a click on the status bar's jobs).
     pub jobs_open: bool,
+    /// The sidebar's width: by the window, or as the user folded or
+    /// unfolded it (review net-8 R8-6).
+    pub sidebar: SidebarMode,
     /// The picker just opened: the focus goes to its current phone.
     pub picker_focus: bool,
 }
@@ -420,15 +474,52 @@ pub fn via(serial: &str) -> &'static str {
 /// the sections, Settings at the foot.
 pub fn sidebar(app: &mut App, ui: &mut Ui) {
     let p = kit::pal(ui);
+    let rail = app.nav.sidebar.is_rail(ui.ctx().content_rect().width());
+    ui.ctx().data_mut(|d| d.insert_temp(rail_id(), rail));
     ui.add_space(kit::SPACE[2]);
-    ui.horizontal(|ui| {
-        ui.add_space(4.0);
-        kit::icon(ui, Icon::Phones, p.accent_strong);
-        ui.label(kit::medium("axross buddy").color(p.ink));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let fold = |ui: &mut Ui, app: &mut App| {
+        let (glyph, tip) = if rail {
+            ("\u{00bb}", "Unfold the sidebar (labels beside the icons)")
+        } else {
+            ("\u{00ab}", "Fold the sidebar to icons")
+        };
+        let r = ui.add(egui::Button::new(glyph).small()).on_hover_text(tip);
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                if rail {
+                    "Unfold the sidebar"
+                } else {
+                    "Fold the sidebar"
+                },
+            )
+        });
+        if r.clicked() {
+            app.nav.sidebar = if rail {
+                SidebarMode::Full
+            } else {
+                SidebarMode::Rail
+            };
+        }
+    };
+    if rail {
+        ui.vertical_centered(|ui| {
+            kit::icon(ui, Icon::Phones, p.accent_strong);
+            fold(ui, app);
             super::appearance::app_menu(ui, app);
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            kit::icon(ui, Icon::Phones, p.accent_strong);
+            ui.label(kit::medium("axross buddy").color(p.ink));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                super::appearance::app_menu(ui, app);
+                fold(ui, app);
+            });
+        });
+    }
     ui.add_space(kit::SPACE[1]);
     switcher(app, ui);
     ui.add_space(kit::SPACE[1]);
@@ -443,7 +534,11 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
         Some(phones as u64),
         None,
     )
-    .on_hover_text("Every phone, its connection and state; actions on several at once")
+    .on_hover_text(if in_rail(ui) {
+        "All phones: every phone, its connection and state; actions on several at once"
+    } else {
+        "Every phone, its connection and state; actions on several at once"
+    })
     .clicked()
     {
         app.multi.open = true;
@@ -498,7 +593,9 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
                         .position(|c| c == t)
                         .map(|n| format!("Ctrl+{}", n + 1));
                     let r = nav_row(ui, t.icon(), t.label(), on, ready, count, key.as_deref());
-                    let r = if ready {
+                    let r = if ready && in_rail(ui) {
+                        r.on_hover_text(format!("{}: {}", t.label(), t.what()))
+                    } else if ready {
                         r.on_hover_text(t.what())
                     } else {
                         r.on_hover_text(format!(
@@ -529,6 +626,7 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
             None,
             Some("Ctrl+,"),
         )
+        .on_hover_text("Settings (Ctrl+,)")
         .clicked()
         {
             app.appearance.settings_open = true;
@@ -544,6 +642,16 @@ pub fn sidebar(app: &mut App, ui: &mut Ui) {
 fn section_label(ui: &mut Ui, name: &str) {
     let p = kit::pal(ui);
     ui.add_space(kit::SPACE[2]);
+    if in_rail(ui) {
+        // (the rail has no room for words: a rule between the sections; the
+        // heading stays in the accessibility tree)
+        let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 4.0), Sense::hover());
+        let label = format!("{name} pages");
+        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Heading, true, &label));
+        ui.painter()
+            .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.rule));
+        return;
+    }
     let galley = egui::WidgetText::from(kit::medium(name).small()).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
@@ -580,6 +688,7 @@ fn nav_row(
     } else {
         Sense::hover()
     };
+    let rail = in_rail(ui);
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), sense);
     // (the count painted beside it is in its name too: "Messages, 5 unread",
     // "All phones, 2 connected" - review 0.2.0 UI L3)
@@ -604,12 +713,34 @@ fn nav_row(
     kit::paint_icon(
         painter,
         Rect::from_center_size(
-            pos2(rect.left() + 8.0 + 8.0, rect.center().y),
+            pos2(
+                if rail {
+                    rect.center().x
+                } else {
+                    rect.left() + 8.0 + 8.0
+                },
+                rect.center().y,
+            ),
             vec2(16.0, 16.0),
         ),
         icon,
         dim(icon_c),
     );
+    if rail {
+        // (icons only: the label is the tooltip - the callers add it - and
+        // the accessibility name; a count is in the name and a dot)
+        if let Some(n) = count
+            && n > 0
+            && icon != Icon::Phones
+        {
+            painter.circle_filled(
+                pos2(rect.right() - 8.0, rect.top() + 7.0),
+                3.5,
+                p.accent_strong,
+            );
+        }
+        return r;
+    }
     let text = if current {
         kit::medium(label).color(p.ink)
     } else if r.hovered() {
@@ -697,11 +828,16 @@ fn switcher(app: &mut App, ui: &mut Ui) {
             None,
         ),
     };
-    let h = 48.0;
+    let rail = in_rail(ui);
+    let h = if rail { 40.0 } else { 48.0 };
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::click());
     let label = format!("Phone: {name}. Switch phone (Ctrl+P)");
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-    let r = r.on_hover_text("Switch phone (Ctrl+P, Alt+1…9)");
+    let r = if rail {
+        r.on_hover_text(format!("{name} ({sub}). Switch phone (Ctrl+P, Alt+1…9)"))
+    } else {
+        r.on_hover_text("Switch phone (Ctrl+P, Alt+1…9)")
+    };
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         painter.rect(
@@ -714,41 +850,53 @@ fn switcher(app: &mut App, ui: &mut Ui) {
         kit::paint_icon(
             painter,
             Rect::from_center_size(
-                pos2(rect.left() + 12.0 + 10.0, rect.center().y),
+                pos2(
+                    if rail {
+                        rect.center().x
+                    } else {
+                        rect.left() + 12.0 + 10.0
+                    },
+                    rect.center().y,
+                ),
                 vec2(20.0, 20.0),
             ),
             Icon::Screen,
             p.cool,
         );
-        let x = rect.left() + 44.0;
-        let g = egui::WidgetText::from(kit::medium(&name).color(p.ink)).into_galley(
-            ui,
-            Some(egui::TextWrapMode::Truncate),
-            rect.width() - 44.0 - 28.0,
-            egui::TextStyle::Body,
-        );
-        painter.galley(pos2(x, rect.top() + 6.0), g, p.ink);
-        let sub_g = painter.layout_no_wrap(sub, egui::FontId::proportional(12.0), p.muted);
-        let sub_w = sub_g.size().x;
-        painter.galley(
-            pos2(x, rect.bottom() - 6.0 - sub_g.size().y),
-            sub_g,
-            p.muted,
-        );
-        if let Some(b) = battery {
-            let bg = painter.layout_no_wrap(b, egui::FontId::monospace(12.0), p.cool);
+        if !rail {
+            let x = rect.left() + 44.0;
+            let g = egui::WidgetText::from(kit::medium(&name).color(p.ink)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                rect.width() - 44.0 - 28.0,
+                egui::TextStyle::Body,
+            );
+            painter.galley(pos2(x, rect.top() + 6.0), g, p.ink);
+            let sub_g = painter.layout_no_wrap(sub, egui::FontId::proportional(12.0), p.muted);
+            let sub_w = sub_g.size().x;
             painter.galley(
-                pos2(x + sub_w + 8.0, rect.bottom() - 6.0 - bg.size().y),
-                bg,
-                p.cool,
+                pos2(x, rect.bottom() - 6.0 - sub_g.size().y),
+                sub_g,
+                p.muted,
+            );
+            if let Some(b) = battery {
+                let bg = painter.layout_no_wrap(b, egui::FontId::monospace(12.0), p.cool);
+                painter.galley(
+                    pos2(x + sub_w + 8.0, rect.bottom() - 6.0 - bg.size().y),
+                    bg,
+                    p.cool,
+                );
+            }
+            kit::paint_icon(
+                painter,
+                Rect::from_center_size(
+                    pos2(rect.right() - 16.0, rect.center().y),
+                    vec2(16.0, 16.0),
+                ),
+                Icon::UpDown,
+                p.muted,
             );
         }
-        kit::paint_icon(
-            painter,
-            Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(16.0, 16.0)),
-            Icon::UpDown,
-            p.muted,
-        );
     }
     if r.clicked() {
         app.nav.picker_open = !app.nav.picker_open;

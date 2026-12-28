@@ -444,7 +444,7 @@ impl ToolsPane {
                         }
                         Some(Ok(cur)) => {
                             ui.label(&cur.shown);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 let enabled =
                                     cur.locked.is_none() && !busy && snap.journal_error.is_none();
                                 ui.add_enabled_ui(enabled, |ui| match sw.kind {

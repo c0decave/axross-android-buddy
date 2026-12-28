@@ -148,7 +148,7 @@ impl CertsPane {
             self.loading = Some(Instant::now());
             ops::certs_system(jobs, key.clone(), dev.clone());
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Read again").clicked() && self.loading.is_none() {
                 self.loading = Some(Instant::now());
                 ops::certs_system(jobs, key.clone(), dev.clone());
@@ -170,7 +170,7 @@ impl CertsPane {
         }
         // add or remove
         crate::ui::kit::group_frame(ui).show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("A CA file on this computer:");
                 ui.add(egui::TextEdit::singleline(&mut self.file_path).desired_width(300.0).hint_text(".crt, .pem or .der"));
                 if ui.button("Read").clicked() && !self.file_path.trim().is_empty() {

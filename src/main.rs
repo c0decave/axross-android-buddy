@@ -189,7 +189,10 @@ fn main() -> eframe::Result<()> {
                 }
             }))
             .with_inner_size(settings.window.unwrap_or([1200.0, 780.0]))
-            .with_min_inner_size([720.0, 480.0])
+            .with_min_inner_size([
+                axross_android_buddy::theme::MIN_WINDOW.x,
+                axross_android_buddy::theme::MIN_WINDOW.y,
+            ])
             .with_drag_and_drop(true),
         // (macOS: no default app menu - its Quit took ⌘Q past the question
         // asked while a change is written; src/macos_menu.rs)

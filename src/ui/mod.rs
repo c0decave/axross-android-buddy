@@ -1687,7 +1687,7 @@ impl App {
             .show(ui, |ui| nav::status_bar(self, ui));
         egui::Panel::left("sidebar")
             .resizable(false)
-            .exact_size(nav::SIDEBAR_W)
+            .exact_size(nav::sidebar_width(self, ui.ctx().content_rect().width()))
             .frame(
                 egui::Frame::new()
                     .fill(pal.chrome)

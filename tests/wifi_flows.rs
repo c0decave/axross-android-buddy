@@ -1753,11 +1753,19 @@ fn host_named_and_unparsable_serials_are_not_a_cable() {
             axross_android_buddy::linksec::Security::Plaintext,
             "{s}"
         );
-        assert_eq!(wifi::gate(&g.app, s), wifi::Gate::Plain, "{s}: private tabs open in the clear");
+        assert_eq!(
+            wifi::gate(&g.app, s),
+            wifi::Gate::Plain,
+            "{s}: private tabs open in the clear"
+        );
         assert!(!wifi::trusted(&g.app, s), "{s} is trusted as a cable");
         assert!(!buddy_adb::wifi::is_wireless_serial("USBSERIAL1"));
     }
-    assert_eq!(wifi::gate(&g.app, "USBSERIAL1"), wifi::Gate::Open, "a cable stays open");
+    assert_eq!(
+        wifi::gate(&g.app, "USBSERIAL1"),
+        wifi::Gate::Open,
+        "a cable stays open"
+    );
     // (and the worker's gate: no private adb until the question is answered)
     for s in serials {
         assert!(!axross_android_buddy::linkgate::private_adb_ok(s), "{s}");
@@ -1774,7 +1782,10 @@ fn switch_to_wifi_refreshes_a_proofless_legacy_entry() {
     f.add("R58M12345", "device", p.clone());
     let mut g = Gui::new(&f, "n8sw");
     g.until(Duration::from_secs(10), "usb opened", |a| {
-        a.selected.as_ref().and_then(|k| a.sessions.get(k)).is_some_and(|s| s.device.is_some())
+        a.selected
+            .as_ref()
+            .and_then(|k| a.sessions.get(k))
+            .is_some_and(|s| s.device.is_some())
     });
     g.app.settings.wifi_phones.push(tcpip_known(None));
     wifi::open(&mut g.app);
@@ -1784,14 +1795,23 @@ fn switch_to_wifi_refreshes_a_proofless_legacy_entry() {
     g.app.wifi.plain_optin.insert("R58M12345".into());
     wifi::switch_tcpip(&mut g.app);
     g.until(Duration::from_secs(25), "connected over Wi-Fi", |a| {
-        a.wifi.busy.is_none() && a.devices.iter().any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
+        a.wifi.busy.is_none()
+            && a.devices
+                .iter()
+                .any(|e| e.serial == "192.168.1.50:5555" && e.state.usable())
     });
     g.for_time(Duration::from_millis(400));
     let k = g.app.settings.wifi_phones.clone();
     let want = axross_android_buddy::wifi::proof_of("aaaabbbbccccdddd");
     assert_eq!(k.len(), 1, "one entry");
-    assert_eq!(k[0].proof, want, "the proof-less entry got the cable's proof");
-    assert!(g.app.wifi.origin["192.168.1.50:5555"].verified, "and the transport is verified");
+    assert_eq!(
+        k[0].proof, want,
+        "the proof-less entry got the cable's proof"
+    );
+    assert!(
+        g.app.wifi.origin["192.168.1.50:5555"].verified,
+        "and the transport is verified"
+    );
 }
 
 /// R7-6 probe: connect through the fake to a zoned link-local address.
@@ -1804,11 +1824,25 @@ fn zoned_link_local_connects_end_to_end() {
     f.set_auto_connect(false);
     let mut g = Gui::alone(&f, "n8zone");
     set_override(Some(Snapshot {
-        ifaces: vec![Iface { name: "lo".into(), label: String::new(), kind: IfaceKind::Wifi, addrs: vec![], gateway_serves: false, ssid: Some("x".into()) }],
+        ifaces: vec![Iface {
+            name: "lo".into(),
+            label: String::new(),
+            kind: IfaceKind::Wifi,
+            addrs: vec![],
+            gateway_serves: false,
+            ssid: Some("x".into()),
+        }],
         ..Default::default()
     }));
     g.app.wifi.connect_addr = "[fe80::1%lo]:37123".into();
     wifi::connect_typed(&mut g.app);
     g.for_time(Duration::from_secs(4));
-    assert!(g.app.devices.iter().any(|e| e.serial.contains("fe80") && e.state.usable()), "{}", status(&g.app));
+    assert!(
+        g.app
+            .devices
+            .iter()
+            .any(|e| e.serial.contains("fe80") && e.state.usable()),
+        "{}",
+        status(&g.app)
+    );
 }

@@ -464,9 +464,12 @@ fn over_plaintext_the_card_offers_the_companions_key_and_its_tab_is_open() {
         "no card in front of the pairing"
     );
     assert!(
-        h.query_all_by_role_and_label(egui::accesskit::Role::Button, "Continue anyway (this phone, this session)")
-            .next()
-            .is_none(),
+        h.query_all_by_role_and_label(
+            egui::accesskit::Role::Button,
+            "Continue anyway (this phone, this session)"
+        )
+        .next()
+        .is_none(),
         "no \"Continue anyway\" needed to reach the pairing"
     );
     assert!(has_text(&h, "Pairing is still safe here"));
@@ -502,8 +505,9 @@ fn adb_only_pages_carry_the_over_adb_mark_even_after_the_companion_proved_its_ke
         Tab::Modem,
         Tab::Screen,
     ];
-    let pk = buddy_companion::secure::PublicKey::new(buddy_companion::secure::Alg::Ed25519, vec![7; 32])
-        .expect("a key");
+    let pk =
+        buddy_companion::secure::PublicKey::new(buddy_companion::secure::Alg::Ed25519, vec![7; 32])
+            .expect("a key");
     for proved in [false, true] {
         let _guard = proved.then(|| {
             buddy_companion::secure::note_authenticated(
@@ -518,13 +522,19 @@ fn adb_only_pages_carry_the_over_adb_mark_even_after_the_companion_proved_its_ke
             app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = tab;
             step(&mut h);
             step(&mut h);
-            assert!(has_text(&h, OVER_ADB_MARK), "{tab:?} (proved: {proved}): no mark");
+            assert!(
+                has_text(&h, OVER_ADB_MARK),
+                "{tab:?} (proved: {proved}): no mark"
+            );
         }
         for tab in [Tab::Messages, Tab::Companion] {
             app_mut(&mut h).sessions.get_mut(&key).unwrap().tab = tab;
             step(&mut h);
             step(&mut h);
-            assert!(!has_text(&h, OVER_ADB_MARK), "{tab:?} goes through the companion");
+            assert!(
+                !has_text(&h, OVER_ADB_MARK),
+                "{tab:?} goes through the companion"
+            );
         }
     }
     set_override(None);

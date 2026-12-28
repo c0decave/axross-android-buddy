@@ -42,11 +42,15 @@ const FORBIDDEN: &[&str] = &[
 ];
 
 fn files(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
-            if p.file_name().is_some_and(|n| n == "target" || n == "tests" || n == ".git") {
+            if p.file_name()
+                .is_some_and(|n| n == "target" || n == "tests" || n == ".git")
+            {
                 continue;
             }
             files(&p, ext, out);
@@ -74,7 +78,9 @@ fn literals(src: &str) -> Vec<String> {
                 }
                 i += 2;
             }
-            '\'' if b.get(i + 2) == Some(&'\'') || (b.get(i + 1) == Some(&'\\') && b.get(i + 3) == Some(&'\'')) => {
+            '\'' if b.get(i + 2) == Some(&'\'')
+                || (b.get(i + 1) == Some(&'\\') && b.get(i + 3) == Some(&'\'')) =>
+            {
                 i += if b.get(i + 1) == Some(&'\\') { 4 } else { 3 };
             }
             'r' if matches!(b.get(i + 1), Some('"') | Some('#'))
@@ -160,8 +166,8 @@ fn overclaims(text: &str) -> Vec<String> {
         }
         let allowed = ALLOW.iter().any(|w| l.contains(w));
         let encrypt = l.contains("encrypt");
-        let safe = l.contains("wireless debugging")
-            && (l.contains(" safe") || l.contains("secure"));
+        let safe =
+            l.contains("wireless debugging") && (l.contains(" safe") || l.contains("secure"));
         if (encrypt || safe) && !allowed {
             bad.push(s.trim().to_owned());
         }
@@ -182,10 +188,16 @@ fn the_check_is_not_blind() {
     assert!(!overclaims("prefer Wireless debugging (encrypted)").is_empty());
     assert!(!overclaims("A cable or Wireless debugging is safe from that.").is_empty());
     assert!(!overclaims("The adb connection is encrypted.").is_empty());
-    assert!(overclaims("Wireless debugging is designed to be encrypted; buddy cannot confirm it.").is_empty());
+    assert!(
+        overclaims("Wireless debugging is designed to be encrypted; buddy cannot confirm it.")
+            .is_empty()
+    );
     assert!(overclaims("The companion's channel is encrypted and verified.").is_empty());
     assert!(overclaims("This adb connection is not encrypted.").is_empty());
-    assert_eq!(literals(r##"let a = "x \" y"; let c = '"'; let r = r#"raw "q" "#;"##).len(), 2);
+    assert_eq!(
+        literals(r##"let a = "x \" y"; let c = '"'; let r = r#"raw "q" "#;"##).len(),
+        2
+    );
 }
 
 #[test]
@@ -198,7 +210,10 @@ fn no_string_in_the_program_says_an_adb_connection_is_encrypted_or_safe() {
         let src = std::fs::read_to_string(f).unwrap();
         for lit in literals(&src) {
             for s in overclaims(&lit) {
-                bad.push(format!("{}: {s}", f.strip_prefix(root()).unwrap().display()));
+                bad.push(format!(
+                    "{}: {s}",
+                    f.strip_prefix(root()).unwrap().display()
+                ));
             }
         }
     }
@@ -215,10 +230,15 @@ fn no_document_says_an_adb_connection_is_encrypted_or_safe() {
     files(&root().join("docs"), "md", &mut fs);
     let mut bad = Vec::new();
     for f in &fs {
-        let Ok(text) = std::fs::read_to_string(f) else { continue };
+        let Ok(text) = std::fs::read_to_string(f) else {
+            continue;
+        };
         for para in text.split("\n\n") {
             for s in overclaims(para) {
-                bad.push(format!("{}: {s}", f.strip_prefix(root()).unwrap().display()));
+                bad.push(format!(
+                    "{}: {s}",
+                    f.strip_prefix(root()).unwrap().display()
+                ));
             }
         }
     }

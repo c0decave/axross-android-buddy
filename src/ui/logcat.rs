@@ -204,7 +204,7 @@ impl LogcatPane {
     }
 
     pub fn ui(&mut self, ui: &mut Ui, jobs: &Jobs, key: &DeviceKey, dev: &Device, _pc: &Path) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if self.running.is_some() {
                 if ui.button("⏸ Stop").clicked() {
                     self.stop();

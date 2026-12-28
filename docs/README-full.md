@@ -93,6 +93,13 @@ The live view with input, messages, the clipboard and notifications need the axr
 - **No shared Wi-Fi?** ADB through the phone's own network - Bluetooth tethering or its Wi-Fi hotspot -
   with the link in the phone's header and a slow-link mode: [PHONE-NETWORK](PHONE-NETWORK.md).
 
+**What is and is not encrypted.** On Bluetooth tethering, a phone's hotspot and `adb tcpip` the connection is not encrypted.
+Messages and the Companion use their own sealed channel (key pinned by comparing a number on both screens). Everything
+else (Files, Shell, Apps, Backup, Logcat, Screen's fast mode, ...) goes over plain adb after you answer one question per
+phone and session. Before that only the card's own reads cross, in the clear too (serial number, Android ID, model:
+[the list](PHONE-NETWORK.md#which-channel-carries-a-page)). A cable, or Wireless debugging (designed to be encrypted;
+buddy cannot confirm it), is the alternative. A sealed relay that carries adb inside the companion's channel is planned, with no date.
+
 ## Screen
 
 - **Three ways, the fastest taken by itself:** the companion's H.264, then its JPEG, then **Fast mode

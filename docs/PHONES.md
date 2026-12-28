@@ -116,6 +116,9 @@ connections): the program puts nothing on the network itself, and all of it runs
   three minutes; a pairing service announced from a public address is not paired with.
 - **No shared Wi-Fi?** The window's last tab connects through the phone's own network (Bluetooth
   tethering or its hotspot): [PHONE-NETWORK](PHONE-NETWORK.md).
+  On such a network the connection is not encrypted. Only Messages and the Companion have their own sealed channel; everything
+  else crosses in the clear after your answer ([what crosses](PHONE-NETWORK.md#which-channel-carries-a-page)). A sealed relay that
+  carries adb inside the companion's channel is planned, with no date.
 - **mDNS** is the adb server's own (`adb mdns check` tells). If missing, update platform-tools (an
   older Linux adb may need `ADB_MDNS_OPENSCREEN=1` before its server starts) and check `ADB_MDNS` is
   not `0`. Without it the QR code can't be used; the pairing code and a typed address work.

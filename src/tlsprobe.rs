@@ -64,6 +64,7 @@ static OVERRIDE: Mutex<Vec<(String, Probe)>> = Mutex::new(Vec::new());
 
 #[doc(hidden)]
 pub fn set_override(addr: &str, p: Option<Probe>) {
+    crate::hostnet::assert_turn("tlsprobe::set_override");
     let mut g = OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()); // gui-ok: tests only, never called by the window
     g.retain(|(a, _)| a != addr);
     if let Some(p) = p {
@@ -77,6 +78,7 @@ static SEQUENCE: Mutex<Vec<(String, Vec<Probe>)>> = Mutex::new(Vec::new());
 /// (a peer that answers differently each time).
 #[doc(hidden)]
 pub fn set_override_sequence(addr: &str, answers: Vec<Probe>) {
+    crate::hostnet::assert_turn("tlsprobe::set_override_sequence");
     let mut g = SEQUENCE.lock().unwrap_or_else(|e| e.into_inner()); // gui-ok: tests only, never called by the window
     g.retain(|(a, _)| a != addr);
     g.push((addr.to_owned(), answers));
@@ -226,6 +228,7 @@ mod tests {
 
     #[test]
     fn the_override_stands_in_for_the_network() {
+        let _turn = crate::hostnet::Turn::hold();
         set_override("192.168.99.1:37000", Some(Probe::Tls));
         let c = Cancel::new();
         assert_eq!(

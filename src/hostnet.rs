@@ -263,6 +263,44 @@ impl Snapshot {
     }
 }
 
+thread_local! {
+    static TURNS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Proof that the current thread holds its test binary's serialising lock
+/// (review net-7 R7-5). A test that takes the lock takes one of these with
+/// it ([`Turn::hold`]), kept as long as the lock is; every process-wide
+/// test override ([`set_override`], the probe overrides) asserts one is
+/// held by the thread that sets it, so an override set before the lock is
+/// taken - which replaces the network of a test that runs under it - panics
+/// at once instead of being a flake. Not `Send`: it belongs to one thread.
+#[doc(hidden)]
+pub struct Turn(std::marker::PhantomData<*const ()>);
+
+impl Turn {
+    /// Call right after the serialising lock is taken, on the same thread.
+    pub fn hold() -> Turn {
+        TURNS.with(|t| t.set(t.get() + 1));
+        Turn(std::marker::PhantomData)
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        TURNS.with(|t| t.set(t.get().saturating_sub(1)));
+    }
+}
+
+/// Panics unless this thread holds a [`Turn`]: `what` is the override that
+/// was set without the lock.
+#[doc(hidden)]
+pub fn assert_turn(what: &str) {
+    assert!(
+        TURNS.with(std::cell::Cell::get) > 0,
+        "{what} was called without the test binary's serialising lock held by this thread: take the lock (and a hostnet::Turn) first, or the override replaces the network of a test that runs under it"
+    );
+}
+
 /// The snapshot tests use instead of the real one (`set_override`).
 static OVERRIDE: Mutex<Option<Snapshot>> = Mutex::new(None);
 
@@ -270,6 +308,7 @@ static OVERRIDE: Mutex<Option<Snapshot>> = Mutex::new(None);
 /// one). The fakes' phones live at addresses no real network has.
 #[doc(hidden)]
 pub fn set_override(s: Option<Snapshot>) {
+    assert_turn("hostnet::set_override");
     *OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = s; // gui-ok: tests only, never called by the window
 }
 
@@ -1741,6 +1780,7 @@ wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n",
 
     #[test]
     fn the_override_serves_the_tests() {
+        let _turn = Turn::hold();
         set_override(Some(Snapshot::default()));
         assert_eq!(collect().unwrap(), Snapshot::default());
         set_override(None);

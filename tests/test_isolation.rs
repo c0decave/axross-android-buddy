@@ -1,41 +1,47 @@
-//! Review net-6 R6-3: a test that sets a process-wide override (the host's
-//! network, a probe's answer) before it takes the serialising lock replaces
-//! the network of a test that runs under the lock. In the tests that build
-//! a `Gui` (the lock is taken inside), no `set_override` may stand just
-//! before the call that takes it.
-use std::path::Path;
+//! Review net-7 R7-5: the process-wide test overrides (the host's network,
+//! a probe's answer) are guarded at run time, not by a scan of the sources:
+//! setting one without holding the test binary's serialising lock on this
+//! thread panics. (Round 6's source scan only saw one statement shape.)
+use axross_android_buddy::hostnet::{self, Turn};
+use axross_android_buddy::tlsprobe;
+
+fn panics(f: impl FnOnce() + Send + 'static) -> bool {
+    std::thread::spawn(f).join().is_err()
+}
 
 #[test]
-fn no_global_override_is_set_before_the_lock_is_taken() {
-    let mut bad = Vec::new();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    for e in std::fs::read_dir(dir).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().is_none_or(|x| x != "rs") {
-            continue;
-        }
-        let text = std::fs::read_to_string(&p).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        for (i, l) in lines.iter().enumerate() {
-            let takes =
-                l.contains("Gui::alone(") || l.contains("Gui::new(") || l.contains("Gui::shared(");
-            if !takes || l.trim_start().starts_with("//") {
-                continue;
-            }
-            // (the statement just before, in the same function)
-            let mut j = i;
-            while j > 0 {
-                j -= 1;
-                let t = lines[j].trim();
-                if t.is_empty() || t.starts_with("//") {
-                    continue;
-                }
-                if t.contains("set_override") {
-                    bad.push(format!("{}:{}", p.display(), j + 1));
-                }
-                break;
-            }
-        }
-    }
-    assert!(bad.is_empty(), "set before the lock is taken: {bad:?}");
+fn an_override_without_the_lock_panics() {
+    assert!(panics(|| hostnet::set_override(None)));
+    assert!(panics(|| tlsprobe::set_override("192.0.2.1:1", None)));
+    assert!(panics(|| tlsprobe::set_override_sequence("192.0.2.1:1", vec![])));
+}
+
+#[test]
+fn an_override_under_the_lock_is_accepted() {
+    assert!(!panics(|| {
+        let _t = Turn::hold();
+        hostnet::set_override(None);
+        tlsprobe::set_override("192.0.2.1:1", None);
+        tlsprobe::set_override_sequence("192.0.2.1:1", vec![]);
+    }));
+}
+
+#[test]
+fn the_lock_of_another_thread_does_not_count() {
+    // (the token belongs to the thread that took the lock)
+    let _t = Turn::hold();
+    assert!(panics(|| hostnet::set_override(None)));
+}
+
+#[test]
+fn the_turn_ends_with_its_guard() {
+    assert!(!panics(|| {
+        let t = Turn::hold();
+        hostnet::set_override(None);
+        drop(t);
+    }));
+    assert!(panics(|| {
+        drop(Turn::hold());
+        hostnet::set_override(None);
+    }));
 }

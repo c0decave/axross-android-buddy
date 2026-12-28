@@ -30,8 +30,9 @@ const PHONE: &str = "192.168.44.1:5555";
 /// turns, each on the Bluetooth network.
 static NET: Mutex<()> = Mutex::new(());
 
-fn on_bluetooth() -> MutexGuard<'static, ()> {
+fn on_bluetooth() -> (MutexGuard<'static, ()>, axross_android_buddy::hostnet::Turn) {
     let g = NET.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = axross_android_buddy::hostnet::Turn::hold();
     set_override(Some(Snapshot {
         ifaces: vec![Iface {
             name: "bnep0".into(),
@@ -57,7 +58,7 @@ fn on_bluetooth() -> MutexGuard<'static, ()> {
         ],
         ..Default::default()
     }));
-    g
+    (g, turn)
 }
 
 /// A fake server whose connections behave as over Bluetooth: a long round

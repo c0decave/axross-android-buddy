@@ -107,11 +107,13 @@ struct Gui {
     app: App,
     frames: u32,
     _net: std::sync::MutexGuard<'static, ()>,
+    _turn: axross_android_buddy::hostnet::Turn,
 }
 
 impl Gui {
     fn new(f: &FakeServer, name: &str, net: Snapshot) -> Gui {
         let guard = NET.lock().unwrap_or_else(|e| e.into_inner());
+        let turn = axross_android_buddy::hostnet::Turn::hold();
         axross_android_buddy::tlsprobe::set_override(
             "*",
             Some(axross_android_buddy::tlsprobe::Probe::Plain),
@@ -131,6 +133,7 @@ impl Gui {
             app,
             frames: 0,
             _net: guard,
+            _turn: turn,
         };
         for _ in 0..3 {
             g.run();
